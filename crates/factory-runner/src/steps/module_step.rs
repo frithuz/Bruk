@@ -261,10 +261,10 @@ fn run_module_step(
                 muted_suffix: None,
             });
             transcript(env, "error", false, lines);
-            log::warn!(
-                "workflow.step.module_failed run_id={} step_index={step_index} step={:?} uses={uses} err={message}",
+            log::debug!(
+                "workflow.step.module_failed run_id={} step_index={step_index} invoke_id={} uses={uses} code=module_execution",
                 env.request.run_id,
-                step.name,
+                step.id,
             );
             return Err(fail(env, message));
         }
@@ -302,10 +302,10 @@ fn run_module_step(
         cost_is_estimate: used.cost_is_estimate,
         cost_unreported: used.cost_unreported,
     });
-    log::info!(
-        "workflow.step.module_finished run_id={} step_index={step_index} step={:?} uses={uses} status={status:?} outputs={} duration_ms={duration_ms} tokens={} cost_micros={} estimate={} cost_unreported={}",
+    log::debug!(
+        "workflow.step.module_finished run_id={} step_index={step_index} invoke_id={} uses={uses} status={status:?} outputs={} duration_ms={duration_ms} tokens={} cost_micros={} estimate={} cost_unreported={}",
         env.request.run_id,
-        step.name,
+        step.id,
         outcome.outputs.len(),
         used.tokens,
         used.cost_micros,

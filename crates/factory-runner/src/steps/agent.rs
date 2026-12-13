@@ -442,7 +442,7 @@ fn step_children(
         Arc::clone(&launcher) as Arc<dyn SubagentLauncher>,
     )
     .with_wait_limit(settings.wait_limit);
-    log::info!(
+    log::debug!(
         "workflow.step.subagents run_id={} step_index={} subagents={} at_once={limit}",
         env.request.run_id,
         transcript.step_index,
@@ -1011,9 +1011,9 @@ fn steer_running_turn(
                     },
                 );
             }
-            Err(err) => {
+            Err(_) => {
                 log::info!(
-                    "workflow.step.steering_queued run_id={} step_index={} reason={err}",
+                    "workflow.step.steering_queued run_id={} step_index={} code=steering_rejected",
                     env.request.run_id,
                     transcript.step_index
                 );
@@ -1309,9 +1309,9 @@ fn run_session(
             if !transcript.mcp_blocking.is_empty() && !cancelled_for_mcp {
                 // A server the step needs didn't start: end the turn rather than work without it.
                 cancelled_for_mcp = true;
-                if let Err(err) = session.cancel() {
+                if session.cancel().is_err() {
                     log::warn!(
-                        "workflow.step.agent_cancel_failed run_id={} step_index={step_index} error={err}",
+                        "workflow.step.agent_cancel_failed run_id={} step_index={step_index} code=mcp_cancel",
                         env.request.run_id
                     );
                 }
@@ -1438,8 +1438,9 @@ fn wait_to_start_without(
     // environment is resolved again if it starts again.
     env.secrets_cache.clear_and_zeroize();
     log::info!(
-        "workflow.step.mcp_blocked run_id={} step_index={step_index} gate_id={gate_id} servers={servers:?}",
-        env.request.run_id
+        "workflow.step.mcp_blocked run_id={} step_index={step_index} gate_id={gate_id} server_count={}",
+        env.request.run_id,
+        servers.len()
     );
     let decision = env.control.wait_for_gate();
     let left_out: Vec<String> = match decision {
@@ -1453,8 +1454,9 @@ fn wait_to_start_without(
         _ => Vec::new(),
     };
     log::info!(
-        "workflow.step.mcp_blocked_decided run_id={} step_index={step_index} gate_id={gate_id} start_without={left_out:?}",
-        env.request.run_id
+        "workflow.step.mcp_blocked_decided run_id={} step_index={step_index} gate_id={gate_id} omitted_count={}",
+        env.request.run_id,
+        left_out.len()
     );
     if left_out.is_empty() {
         return false;
@@ -1990,10 +1992,10 @@ fn run_through_module(
     let mut waits = 0;
     let end = loop {
         let end = if transcript.mcp_blocking.is_empty() {
-            log::info!(
-                "workflow.step.agent_module run_id={} step_index={step_index} step={:?} provider={} module={} sandbox={:?} mcp={}",
+            log::debug!(
+                "workflow.step.agent_module run_id={} step_index={step_index} invoke_id={} provider={} module={} sandbox={:?} mcp={}",
                 env.request.run_id,
-                step.name,
+                step.id,
                 provider.as_str(),
                 module.as_deref().unwrap_or("?"),
                 bundle.sandbox,
@@ -2296,10 +2298,10 @@ fn run_through_module(
         cost_is_estimate,
         cost_unreported,
     });
-    log::info!(
-        "workflow.step.agent_finished run_id={} step_index={step_index} step={:?} via=module status={step_status:?} duration_ms={duration_ms} tokens={tokens_used} cost_micros={cost_micros} estimate={cost_is_estimate} cost_unreported={cost_unreported}",
+    log::debug!(
+        "workflow.step.agent_finished run_id={} step_index={step_index} invoke_id={} via=module status={step_status:?} duration_ms={duration_ms} tokens={tokens_used} cost_micros={cost_micros} estimate={cost_is_estimate} cost_unreported={cost_unreported}",
         env.request.run_id,
-        step.name,
+        step.id,
     );
 
     if stopped {
@@ -2342,20 +2344,20 @@ fn note_settings_change(
     );
     if !change.truncated.is_empty() {
         log::warn!(
-            "workflow.step.settings_scan_limited run_id={} step_index={} folders={:?}",
+            "workflow.step.settings_scan_limited run_id={} step_index={} folder_count={}",
             env.request.run_id,
             transcript.step_index,
-            change.truncated
+            change.truncated.len()
         );
     }
     if !change.requires_review() {
         return None;
     }
     log::info!(
-        "workflow.step.settings_changed run_id={} step_index={} step={:?} files={}",
+        "workflow.step.settings_changed run_id={} step_index={} invoke_id={} files={}",
         env.request.run_id,
         transcript.step_index,
-        step.name,
+        step.id,
         change.files.len(),
     );
     Some(StepSettingsChange {
@@ -2409,9 +2411,9 @@ fn time_out_step(
     });
     emit_live_diffs(env);
     log::info!(
-        "workflow.step.timed_out run_id={} step_index={step_index} step={:?} quiet_ms={} quiet_subagents={} duration_ms={duration_ms} tokens={} cost_micros={}",
+        "workflow.step.timed_out run_id={} step_index={step_index} invoke_id={} quiet_ms={} quiet_subagents={} duration_ms={duration_ms} tokens={} cost_micros={}",
         env.request.run_id,
-        step.name,
+        step.id,
         quiet.as_millis(),
         transcript.quiet_subagents.len(),
         used.tokens,
@@ -2472,10 +2474,14 @@ fn hold_before_session(
         },
     });
     log::info!(
-        "workflow.step.held_before_session run_id={} step_index={step_index} step={:?} provider={} why={why:?}",
+        "workflow.step.held_before_session run_id={} step_index={step_index} invoke_id={} provider={} code={}",
         env.request.run_id,
-        step.name,
+        step.id,
         bundle.provider.as_str(),
+        match why {
+            NotProvided::TurnedOff { .. } => "module_disabled",
+            NotProvided::NotLoaded { .. } => "module_unavailable",
+        },
     );
     RunnerError::Held(Box::new(RunHeldAt {
         before: HeldStep {
@@ -2554,9 +2560,9 @@ fn hold_moved_step(
     });
     emit_live_diffs(env);
     log::info!(
-        "workflow.step.checkout_moved run_id={} step_index={step_index} step={:?} provider={} duration_ms={duration_ms} tokens={} cost_micros={}",
+        "workflow.step.checkout_moved run_id={} step_index={step_index} invoke_id={} provider={} duration_ms={duration_ms} tokens={} cost_micros={}",
         env.request.run_id,
-        step.name,
+        step.id,
         transcript.provider.as_str(),
         used.tokens,
         used.cost_micros,
@@ -2652,9 +2658,9 @@ fn sign_in_step(
     });
     emit_live_diffs(env);
     log::info!(
-        "workflow.step.signed_out run_id={} step_index={step_index} step={:?} provider={} by_subagent={} duration_ms={duration_ms} tokens={} cost_micros={}",
+        "workflow.step.signed_out run_id={} step_index={step_index} invoke_id={} provider={} by_subagent={} duration_ms={duration_ms} tokens={} cost_micros={}",
         env.request.run_id,
-        step.name,
+        step.id,
         transcript.provider.as_str(),
         found_by.is_some(),
         used.tokens,

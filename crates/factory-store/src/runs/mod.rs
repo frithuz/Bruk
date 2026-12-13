@@ -142,9 +142,9 @@ pub(crate) fn sweep_old_run_folders_async() {
                         target: "bruk::workflow",
                         "workflow.run_histories.removed events={deleted}"
                     ),
-                    Err(err) => log::warn!(
+                    Err(_) => log::warn!(
                         target: "bruk::storage",
-                        "db.delete_unrecorded_run_events_failed err={err}"
+                        "db.delete_unrecorded_run_events_failed"
                     ),
                 }
             }
@@ -153,19 +153,19 @@ pub(crate) fn sweep_old_run_folders_async() {
         move |report| {
             let report = match report {
                 Ok(report) => report,
-                Err(panicked) => {
+                Err(_) => {
                     log::warn!(
                         target: "bruk::workflow",
-                        "workflow.run_dirs.sweep_failed err={panicked}"
+                        "workflow.run_dirs.sweep_failed code=worker_panic"
                     );
-                    boot_span.finish_error(panicked.to_string());
+                    boot_span.finish_error("worker_panic");
                     return;
                 }
             };
-            for (run_id, reason) in &report.kept {
-                log::info!(
+            for (run_id, _) in &report.kept {
+                log::debug!(
                     target: "bruk::workflow",
-                    "workflow.run_dir.kept run_id={run_id} reason={reason:?}"
+                    "workflow.run_dir.kept run_id={run_id}"
                 );
             }
             log::info!(

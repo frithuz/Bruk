@@ -1688,7 +1688,8 @@ impl ThrowawayCopy {
     }
 
     /// The copy's top folder.
-    pub(crate) fn root(&self) -> &Path {
+    #[cfg(test)]
+    fn root(&self) -> &Path {
         &self.folders.root
     }
 

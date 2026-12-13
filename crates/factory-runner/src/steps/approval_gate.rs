@@ -106,9 +106,9 @@ fn run_approval_gate(
     // so decrypted credentials never sit in RAM while waiting for human review.
     env.secrets_cache.clear_and_zeroize();
     log::info!(
-        "workflow.gate.requested run_id={} gate_id={gate_id} step={:?}",
+        "workflow.gate.requested run_id={} gate_id={gate_id} invoke_id={}",
         env.request.run_id,
-        step_name,
+        step.id,
     );
 
     let decision = env.control.wait_for_gate();
@@ -125,7 +125,7 @@ fn run_approval_gate(
     let decision_label = match &decision {
         GateDecision::Approve { .. } => APPROVE,
         GateDecision::RequestChanges { .. } => REQUEST_CHANGES,
-        GateDecision::Choice { id, .. } => id.as_str(),
+        GateDecision::Choice { .. } => "custom",
         GateDecision::Stop | GateDecision::StartWithout { .. } => "stop",
     };
     log::info!(

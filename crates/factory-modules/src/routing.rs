@@ -181,8 +181,14 @@ impl AgentModules {
             Err(err) => {
                 log::warn!(
                     target: "bruk::modules",
-                    "host.wait_failed provider={} error={err:?}",
-                    provider.as_str()
+                    "host.wait_failed provider={} code={}",
+                    provider.as_str(),
+                    match &err {
+                        HostWaitError::NotRunning => "not_running",
+                        HostWaitError::TimedOut(_) => "timeout",
+                        HostWaitError::Failed(_) => "startup_failed",
+                        HostWaitError::Stopped => "stopped",
+                    }
                 );
                 Err(NoHost::Unavailable(cant_start(provider, &err)))
             }

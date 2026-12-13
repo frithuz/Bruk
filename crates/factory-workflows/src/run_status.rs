@@ -175,7 +175,7 @@ impl RunExecutionState {
         match self.after(event) {
             Ok(next) if next == *self => Ok(false),
             Ok(next) => {
-                log::info!(
+                log::debug!(
                     target: "bruk::workflow",
                     "workflow.run.status {run} from={:?} to={next:?} on={event:?}",
                     *self

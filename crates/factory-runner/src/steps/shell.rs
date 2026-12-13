@@ -181,10 +181,10 @@ fn run_shell_step(
     };
     if output.output_incomplete {
         log::warn!(
-            "workflow.step.shell_output_incomplete run_id={} step_index={} step={:?} reason=pipes_held_open_after_exit",
+            "workflow.step.shell_output_incomplete run_id={} step_index={} invoke_id={} reason=pipes_held_open_after_exit",
             env.request.run_id,
             step_index,
-            step.name,
+            step.id,
         );
     }
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -260,11 +260,11 @@ fn run_shell_step(
         cost_is_estimate: false,
         cost_unreported: false,
     });
-    log::info!(
-        "workflow.step.shell_finished run_id={} step_index={} step={:?} status={step_status:?} exit_code={exit_code} duration_ms={duration_ms}",
+    log::debug!(
+        "workflow.step.shell_finished run_id={} step_index={} invoke_id={} status={step_status:?} exit_code={exit_code} duration_ms={duration_ms}",
         env.request.run_id,
         step_index,
-        step.name,
+        step.id,
     );
 
     if env.control.is_stopped() {

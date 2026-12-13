@@ -1500,10 +1500,9 @@ fn preflight_hold(
 fn run_command_path(request: &WorkflowRunRequest) -> ResolvedCommandPath {
     let resolved = request.command_path.resolve();
     match &resolved.problem {
-        Some(problem) => log::warn!(
-            "workflow.run.login_shell_path_unread run_id={} error={:?}",
+        Some(_) => log::warn!(
+            "workflow.run.login_shell_path_unread run_id={} fallback=bruk",
             request.run_id,
-            problem.to_string(),
         ),
         None => log::info!(
             "workflow.run.command_path run_id={} from={}",
@@ -1860,11 +1859,7 @@ fn prepare_checkout_once(
         &wanted_branch,
     ) {
         Ok(branch_name) => {
-            log::info!(
-                "workflow.worktree.created run_id={} branch={branch_name} path={}",
-                request.run_id,
-                worktree_dir.display()
-            );
+            log::debug!("workflow.worktree.created run_id={}", request.run_id);
             let diff_base = match pull {
                 Some(pr) => RunDiffBase {
                     commit: Some(pr.merge_base),
@@ -1882,7 +1877,7 @@ fn prepare_checkout_once(
         }
         Err(err) => {
             log::warn!(
-                "workflow.worktree.failed run_id={} branch={wanted_branch} err={err}",
+                "workflow.worktree.failed run_id={} code=checkout_creation",
                 request.run_id
             );
             Err(format!(
@@ -2440,9 +2435,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 }
                 None => log::warn!(
                     target: "bruk::workflow",
-                    "workflow.run.status_refused project={:?} workflow={:?} run_number={} state={:?} ended_as={status:?}",
-                    view.project_name,
-                    view.workflow_name,
+                    "workflow.run.status_refused run_number={} state={:?} ended_as={status:?}",
                     view.run_number,
                     view.execution_state
                 ),

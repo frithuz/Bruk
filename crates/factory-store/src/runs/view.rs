@@ -415,10 +415,10 @@ fn run_to_open(run_id: &str) -> Option<RunToOpen> {
         live.or_else(|| {
             let db = core.db.as_ref()?.lock().ok()?;
             db.get_workflow_run_by_id(run_id)
-                .inspect_err(|err| {
+                .inspect_err(|_| {
                     log::warn!(
                         target: "bruk::storage",
-                        "db.get_workflow_run_failed run_id={run_id} err={err}"
+                        "db.get_workflow_run_failed run_id={run_id}"
                     );
                 })
                 .ok()
@@ -486,11 +486,22 @@ pub fn toggle_pause_workflow_run() {
             shell().update(|shell| {
                 run_views().update(|run_views| {
                     let (project, workflow) = run_views.active_workflow_run_key.clone();
-                    let control=run_views.workflow_run_slots.get(&(project.clone(),workflow.clone())).and_then(|id|runner_registry().lock().ok()?.active_runs.get(id).map(|r|r.control.clone()));
+                    let run_id = run_views
+                        .workflow_run_slots
+                        .get(&run_views.active_workflow_run_key)
+                        .cloned();
+                    let control = run_id.as_ref().and_then(|id| {
+                        runner_registry()
+                            .lock()
+                            .ok()?
+                            .active_runs
+                            .get(id)
+                            .map(|r| r.control.clone())
+                    });
                     let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
                     if run.toggle_pause() {
-                        if let Some(control)=control {
-                            control.set_paused(run.execution_state==RunExecutionState::Paused);
+                        if let Some(control) = control {
+                            control.set_paused(run.execution_state == RunExecutionState::Paused);
                         }
                         let state_label = if run.execution_state == RunExecutionState::Paused {
                             "Paused"
@@ -500,7 +511,8 @@ pub fn toggle_pause_workflow_run() {
                         let run_no = run.run_number;
                         log::info!(
                             target: "bruk::workflow",
-                            "workflow.run.toggle_pause project={project:?} workflow={workflow:?} run_number={run_no} state={state_label}"
+                            "workflow.run.toggle_pause run_id={} run_number={run_no} state={state_label}",
+                            run_id.as_deref().unwrap_or("demo")
                         );
                         shell.status_message = Some(format!("{state_label} run #{run_no} ({workflow})"));
                     }
@@ -544,10 +556,10 @@ pub fn stop_workflow_run_by_id(run_id: &str) -> bool {
                 view.stop();
             }
         });
-        let (project, workflow) = &key;
+        let (_, workflow) = &key;
         log::info!(
             target: "bruk::workflow",
-            "workflow.run.stop_requested project={project:?} workflow={workflow:?} run_number={run_no} run_id={run_id}"
+            "workflow.run.stop_requested run_id={run_id} run_number={run_no}"
         );
         set_status_message(format!("Stopped run #{run_no} ({workflow})"));
     });
@@ -575,13 +587,18 @@ pub fn stop_workflow_run() {
             shell().update(|shell| {
                 run_views().update(|run_views| {
                     control = run_views.active_run();
+                    let run_id = run_views
+                        .workflow_run_slots
+                        .get(&run_views.active_workflow_run_key)
+                        .cloned();
                     let (project, workflow) = run_views.active_workflow_run_key.clone();
                     let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
                     if run.stop() {
                         let run_no = run.run_number;
                         log::info!(
                             target: "bruk::workflow",
-                            "workflow.run.stop_requested project={project:?} workflow={workflow:?} run_number={run_no}"
+                            "workflow.run.stop_requested run_id={} run_number={run_no}",
+                            run_id.as_deref().unwrap_or("demo")
                         );
                         shell.status_message = Some(format!("Stopped run #{run_no} ({workflow})"));
                     }
@@ -754,8 +771,8 @@ fn decide_workflow_run_review_gate(step_index: usize, choice: Option<&str>) {
                     }
                 };
                 let kept = run.execution_state.is_held();
-                if let Some(id) = run_id {
-                    if !answer_review_gate(&id, step_index, choice) {
+                if let Some(id) = run_id.as_deref() {
+                    if !answer_review_gate(id, step_index, choice) {
                         return;
                     }
                 } else if core.demo_mode && run.approve_review_gate() {
@@ -765,7 +782,8 @@ fn decide_workflow_run_review_gate(step_index: usize, choice: Option<&str>) {
                 }
                 log::info!(
                     target: "bruk::workflow",
-                    "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no} step_index={step_index} choice={choice:?}"
+                    "workflow.run.approve_gate run_id={} run_number={run_no} step_index={step_index} custom={}",
+                    run_id.as_deref().unwrap_or("demo"), choice.is_some()
                 );
                 set_status_message(review_gate_answered(run_no, label.as_deref(), kept));
             })
@@ -847,7 +865,7 @@ pub(crate) fn approve_run_review_gate(
         }
         log::info!(
             target: "bruk::workflow",
-            "workflow.run.approve_gate run_id={run_id} run_number={run_no} step_index={step_index} choice=None"
+            "workflow.run.approve_gate run_id={run_id} run_number={run_no} step_index={step_index} custom=false"
         );
         set_status_message(review_gate_answered(run_no, None, kept));
     });
@@ -957,7 +975,7 @@ pub fn start_run_step_without_mcp_server(step_index: usize, server: &str) {
     if let Some(run_id) = run_id {
         log::info!(
             target: "bruk::workflow",
-            "workflow.run.start_without_mcp run_id={run_id} step_index={step_index} servers={server:?}"
+            "workflow.run.start_without_mcp run_id={run_id} step_index={step_index} servers=one"
         );
     }
 }

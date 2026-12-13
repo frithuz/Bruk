@@ -913,11 +913,11 @@ pub(crate) fn hold_run(s: &mut AppStateMut<'_>, run: HeldRun) {
     post_mcp_notifications(notification.into_iter().collect());
     log::info!(
         target: "bruk::workflow",
-        "workflow.run.held run_id={} run_number={} state={:?} before_step={:?} started={}",
+        "workflow.run.held run_id={} run_number={} state={:?} step_index={} started={}",
         saved.id,
         saved.run_number,
         saved.status,
-        run.record.before_step.title,
+        run.record.before_step.index,
         run.record.resume.is_some()
     );
     s.held.runs.insert(saved.id.clone(), run);
@@ -978,8 +978,11 @@ pub(crate) fn keep_held_gate_answer(gate_id: &str, decision: &GateDecision) -> b
     let db = core().with_untracked(|core| core.db.clone());
     if let Some(db) = db {
         let Ok(db) = db.lock() else { return false };
-        if let Err(err) = db.save_held_gate_answer(project, &run_id, gate_id, &record) {
-            log::error!(target:"bruk::storage","db.save_held_gate_answer_failed run_id={run_id} err={err}");
+        if db
+            .save_held_gate_answer(project, &run_id, gate_id, &record)
+            .is_err()
+        {
+            log::error!(target:"bruk::storage","db.save_held_gate_answer_failed run_id={run_id}");
             return false;
         }
     } else if gate_id.contains(":gate:") {
@@ -1229,7 +1232,7 @@ pub fn keep_held_run_lane_version(run_id: &str, lane: &str) {
         Err(err) => {
             log::warn!(
                 target: "bruk::workflow",
-                "workflow.run.lane_version_failed run_id={run_id} lane={lane} err={err}"
+                "workflow.run.lane_version_failed run_id={run_id} lane={lane}"
             );
             shell().update(|shell| {
                 shell.status_message = Some(format!(
@@ -1281,7 +1284,7 @@ fn settle_held_run_settings(run_id: &str, undo: bool) {
         Err(err) => {
             log::warn!(
                 target: "bruk::workflow",
-                "workflow.run.settings_undo_failed run_id={run_id} err={err}"
+                "workflow.run.settings_undo_failed run_id={run_id}"
             );
             shell().update(|shell| shell.status_message = Some(err));
             return;
@@ -1544,11 +1547,11 @@ fn end_saved_run(
         }
         if let Some(db) = s.core.db.as_ref()
             && let Ok(db) = db.lock()
-            && let Err(err) = crate::runs::save_run_record(&db, &saved)
+            && crate::runs::save_run_record(&db, &saved).is_err()
         {
             log::error!(
                 target: "bruk::storage",
-                "db.save_workflow_run_failed run_id={run_id} err={err}"
+                "db.save_workflow_run_failed run_id={run_id}"
             );
         }
         s.held.runs.remove(&run_id);
@@ -1612,7 +1615,7 @@ fn end_saved_run(
     close_notifications(closed.into_iter().chain(closed_gates).collect());
     log::info!(
         target: "bruk::workflow",
-        "workflow.run.held_ended run_id={run_id} run_number={} outcome={outcome:?} worktree_goes={worktree_goes}",
+        "workflow.run.held_ended run_id={run_id} run_number={} worktree_goes={worktree_goes}",
         saved.run_number
     );
     if finishes_queue_item {

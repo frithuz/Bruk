@@ -96,26 +96,24 @@ pub(crate) enum RunBranchCleanup {
 }
 
 impl RunCheckoutCleanup {
-    /// For logs: "removed; branch deleted (pushed to origin/…)", "kept: it has uncommitted
-    /// changes".
-    pub(crate) fn describe(&self) -> String {
+    /// A cleanup error can contain a Git command, hook output or a remote URL.
+    /// Only publish the classification in system diagnostics.
+    pub(crate) fn log_code(&self) -> &'static str {
         match self {
-            Self::Removed(branch) => format!("removed; branch {}", branch.describe()),
-            Self::Kept(reason) => format!("kept: {reason}"),
-            Self::Failed(err) => format!("failed: {err}"),
+            Self::Removed(branch) => branch.log_code(),
+            Self::Kept(_) => "worktree_kept",
+            Self::Failed(_) => "worktree_failed",
         }
     }
 }
 
 impl RunBranchCleanup {
-    fn describe(&self) -> String {
+    fn log_code(&self) -> &'static str {
         match self {
-            Self::Merged { evidence, cleanup } => {
-                format!("{evidence}, deleted: {cleanup:?}")
-            }
-            Self::Deleted { kept_in } => format!("deleted (its commits are {kept_in})"),
-            Self::Kept(reason) => format!("kept: {reason}"),
-            Self::Failed(err) => format!("couldn't be deleted: {err}"),
+            Self::Merged { .. } => "branch_merged",
+            Self::Deleted { .. } => "branch_deleted",
+            Self::Kept(_) => "branch_kept",
+            Self::Failed(_) => "branch_failed",
         }
     }
 }
@@ -169,11 +167,6 @@ pub(crate) fn clean_up_run_checkout(
     if let Err(err) = removed {
         return RunCheckoutCleanup::Failed(err);
     }
-    log::info!(
-        target: "bruk::workflow",
-        "workflow.worktree.removed path={} branch={branch}",
-        worktree.display()
-    );
     RunCheckoutCleanup::Removed(clean_up_run_branch(
         project_root,
         branch,
@@ -233,13 +226,7 @@ fn clean_up_run_branch(
         locked_git(project_root, &["branch", "-D", branch], GIT_TIMEOUT)
     });
     match deleted {
-        Ok(_) => {
-            log::info!(
-                target: "bruk::workflow",
-                "workflow.git.branch_deleted branch={branch} tip={tip} kept_in={kept_in:?}"
-            );
-            RunBranchCleanup::Deleted { kept_in }
-        }
+        Ok(_) => RunBranchCleanup::Deleted { kept_in },
         Err(err) => RunBranchCleanup::Failed(err),
     }
 }
@@ -463,12 +450,11 @@ fn remove_run_worktree(
     };
     // Brings the base branch up to date once per project, so merges on the remote count.
     if fetched.insert((*project_root).clone())
-        && let Err(err) =
-            fetch_base_branch(project_root, base_branch, sweep.ssh_auth_sock.as_deref())
+        && fetch_base_branch(project_root, base_branch, sweep.ssh_auth_sock.as_deref()).is_err()
     {
         log::debug!(
             target: "bruk::workflow",
-            "workflow.run_dirs.fetch_failed base={base_branch} err={err}"
+            "workflow.run_dirs.fetch_failed run_id={run_id}"
         );
     }
     let checkout = RunCheckout {
@@ -481,9 +467,8 @@ fn remove_run_worktree(
         RunCheckoutCleanup::Removed(branch) => {
             log::info!(
                 target: "bruk::workflow",
-                "workflow.run_dir.worktree_removed run_id={run_id} branch={} cleanup={}",
-                checkout.branch,
-                branch.describe()
+                "workflow.run_dir.worktree_removed run_id={run_id} cleanup={}",
+                branch.log_code()
             );
             Ok(())
         }

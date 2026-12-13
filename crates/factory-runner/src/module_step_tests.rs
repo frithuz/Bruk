@@ -50,6 +50,7 @@ enum Behaviour {
     Post,
     Fail,
     LeakKey,
+    ProviderError,
     WaitForStop,
     /// Answers having used 1,100 tokens of `acme/swift-1`, billed at $3.00.
     Paid,
@@ -93,6 +94,14 @@ impl WorkflowStepHandler for FakePost {
                 .with_output("message_id", format!("m-{attempt}")))
             }
             Behaviour::Fail => Ok(StepExecOutcome::failed("Channel archived")),
+            Behaviour::ProviderError => {
+                let env = ctx.environment().agent_env(&request.env_token)?;
+                let key = env.get("API_KEY").unwrap();
+                let message = request.text_input("message").unwrap();
+                Err(ModuleError::invalid_input(format!(
+                    "Private diagnostic body {message} from {key}"
+                )))
+            }
             Behaviour::LeakKey => {
                 let env = ctx.environment().agent_env(&request.env_token)?;
                 let key = env.get("API_KEY").unwrap_or_default().to_owned();
@@ -480,6 +489,65 @@ fn the_runs_secrets_never_leave_a_module_step() {
     assert_eq!(step_finished(&events, 0).1, "Posted with [secret:API_KEY]");
     assert_eq!(tool_calls(&events, 0)[0].3, ["using [secret:API_KEY]"]);
     assert_eq!(step_finished(&events, 1).1, "id-[secret:API_KEY]");
+}
+
+#[test]
+fn system_logs_identify_a_module_failure_without_copying_the_transcript() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, _) = chat_host(temp.path(), Behaviour::ProviderError);
+    let (_store, resolver) = crate::tests::api_key_resolver(API_KEY);
+    let mut notify = post_step(
+        "notify",
+        "done",
+        json!({"channel":"#builds", "message":"{{ inputs.prompt }}"}),
+    );
+    notify.1["meta"]["bruk"]["name"] = json!("Private display title");
+    let mut req = request(
+        &repo,
+        vec![
+            shell_with_env("prepare", "notify", "printf 'Private shell command'", &[]),
+            notify,
+        ],
+        temp.path().join("rt"),
+        &host,
+    );
+    req.run_id = "run-log-test".into();
+    req.project_id = 1;
+    req.secret_resolver = Some(resolver);
+    req.inputs
+        .insert("prompt".into(), "Private module prompt".into());
+
+    let mut events = vec![];
+    let logs = crate::chart::tests::capture_logs(|| {
+        events = run_with(req, |_, _| {});
+    });
+    assert_eq!(finished(&events).0, RunExecutionState::Failed);
+    let transcript = format!("{events:?}");
+    assert!(
+        transcript.contains("Private diagnostic body Private module prompt from [secret:API_KEY]")
+    );
+    assert!(!transcript.contains(API_KEY));
+    assert!(logs.iter().any(|(level, line)| {
+        *level == log::Level::Warn
+            && line.contains("step.failed module=acme.chat")
+            && line.contains("run_id=run-log-test invoke_id=notify code=invalid_input")
+    }));
+    assert!(logs.iter().any(|(level, line)| {
+        *level == log::Level::Debug
+            && line.contains("workflow.step.shell_finished run_id=run-log-test")
+            && line.contains("invoke_id=prepare")
+    }));
+    for sensitive in [
+        API_KEY,
+        "Private module prompt",
+        "Private shell command",
+        "Private diagnostic body",
+        "Private display title",
+    ] {
+        assert!(!logs.iter().any(|(_, text)| text.contains(sensitive)));
+    }
 }
 
 #[test]

@@ -1365,16 +1365,11 @@ impl WorkflowRunViewData {
     }
 
     /// Changes the run's status as `event` says, through [`RunExecutionState::change`], which
-    /// logs the change with the run's project, workflow and number, or refuses it. `Ok(false)`
-    /// when the event leaves it as it was.
+    /// logs the change by run number or refuses it. Display names can contain private text.
+    /// `Ok(false)` when the event leaves it as it was.
     pub fn change_status(&mut self, event: RunStatusEvent) -> Result<bool, RunStatusRefused> {
-        self.execution_state.change(
-            event,
-            format_args!(
-                "project={:?} workflow={:?} run_number={}",
-                self.project_name, self.workflow_name, self.run_number
-            ),
-        )
+        self.execution_state
+            .change(event, format_args!("run_number={}", self.run_number))
     }
 
     /// How many of the run's steps run now: several at once in a parallel block's lanes

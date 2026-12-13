@@ -429,14 +429,18 @@ pub(crate) fn spawn_real_workflow_run(
             match &not_started {
                 NotStarted::HeldBack(hold) => log::info!(
                     target: "bruk::workflow",
-                    "workflow.launch.held_back project={project_name:?} workflow={workflow_id_or_name:?} state={:?} step={:?}",
-                    hold.state(),
-                    hold.step
+                    "workflow.launch.held_back state={:?}",
+                    hold.state()
                 ),
                 other => log::info!(
                     target: "bruk::workflow",
-                    "workflow.launch.refused project={project_name:?} workflow={workflow_id_or_name:?} why={:?}",
-                    other.message()
+                    "workflow.launch.refused code={}",
+                    match other {
+                        NotStarted::SwitchedOff(_) => "workflow_disabled",
+                        NotStarted::Incompatible { .. } => "incompatible_input",
+                        NotStarted::MissingInputs { .. } => "missing_inputs",
+                        _ => "launch_failed",
+                    }
                 ),
             }
             if open_run_view {
@@ -448,7 +452,7 @@ pub(crate) fn spawn_real_workflow_run(
         None => {
             log::warn!(
                 target: "bruk::workflow",
-                "workflow.launch.unresolved project={project_name:?} workflow={workflow_id_or_name:?}"
+                "workflow.launch.unresolved code=missing_definition"
             );
             let message =
                 format!("Could not resolve workflow '{workflow_id_or_name}' for '{project_name}'");
@@ -479,8 +483,8 @@ pub(crate) fn spawn_real_workflow_run(
     {
         log::warn!(
             target: "bruk::workflow",
-            "workflow.launch.skipped_no_provider project={project_name:?} workflow={:?}",
-            request.workflow.name
+            "workflow.launch.skipped_no_provider project_id={} workflow_id={}",
+            request.project_id, request.workflow.id
         );
         return Err(NotStarted::Failed(if added.is_empty() {
             "no agent is added; add one in Settings \u{203a} Providers".to_owned()
@@ -1211,11 +1215,11 @@ fn start_machine(
                         if record_is_ours
                             && let Some(db_arc) = s.core.db.as_ref()
                             && let Ok(db) = db_arc.lock()
-                            && let Err(err) = crate::runs::save_run_record(&db, &persisted)
+                            && crate::runs::save_run_record(&db, &persisted).is_err()
                         {
                             log::error!(
                                 target: "bruk::storage",
-                                "db.save_workflow_run_failed run_id={run_id} err={err}"
+                                "db.save_workflow_run_failed run_id={run_id}"
                             );
                         }
                         // A run held before a step keeps what it goes on from (BRUK-105).
@@ -1275,18 +1279,18 @@ fn start_machine(
                             && let Some(kept) = held.as_ref().or(retryable.as_ref())
                             && let Some(db_arc) = s.core.db.as_ref()
                             && let Ok(db) = db_arc.lock()
-                            && let Err(err) = db.save_workflow_run_hold(&run_id, Some(&kept.record))
+                            && db.save_workflow_run_hold(&run_id, Some(&kept.record)).is_err()
                         {
                             log::error!(
                                 target: "bruk::storage",
-                                "db.save_workflow_run_hold_failed run_id={run_id} err={err}"
+                                "db.save_workflow_run_hold_failed run_id={run_id}"
                             );
                         }
                         if let Some(run) = retryable {
                             log::info!(
                                 target: "bruk::workflow",
-                                "workflow.run.retryable run_id={run_id} run_number={run_number} step={:?}",
-                                run.record.before_step.title
+                                "workflow.run.retryable run_id={run_id} run_number={run_number} step_index={}",
+                                run.record.before_step.index
                             );
                             s.held.failed.insert(run_id.clone(), run);
                         }
@@ -1516,8 +1520,6 @@ pub(crate) async fn clean_up_finished_run_worktree(
     checkout: RunCheckout,
     ssh_auth_sock: Option<String>,
 ) {
-    let path = checkout.worktree.clone();
-    let branch = checkout.branch.clone();
     let outcome =
         spawn_blocking_task(move || clean_up_run_checkout(&checkout, ssh_auth_sock.as_deref()))
             .await
@@ -1525,15 +1527,12 @@ pub(crate) async fn clean_up_finished_run_worktree(
     match &outcome {
         RunCheckoutCleanup::Failed(_) => log::warn!(
             target: "bruk::workflow",
-            "workflow.worktree.cleanup_failed run_id={run_id} path={} branch={branch} outcome={:?}",
-            path.display(),
-            outcome.describe()
+            "workflow.worktree.cleanup_failed run_id={run_id}"
         ),
         _ => log::info!(
             target: "bruk::workflow",
-            "workflow.worktree.cleanup run_id={run_id} path={} branch={branch} outcome={:?}",
-            path.display(),
-            outcome.describe()
+            "workflow.worktree.cleanup run_id={run_id} outcome={}",
+            outcome.log_code()
         ),
     }
 }

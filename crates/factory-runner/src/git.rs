@@ -112,8 +112,8 @@ pub(crate) fn fetch_pull_request(
             Ok(PullRequestCheckout { head, merge_base })
         });
     for reference in [&head, &base] {
-        if let Err(err) = run_git(dir, &["update-ref", "--no-deref", "-d", reference]) {
-            log::warn!("Couldn't remove {reference}: {err}");
+        if run_git(dir, &["update-ref", "--no-deref", "-d", reference]).is_err() {
+            log::warn!("workflow.git.fetch_ref_cleanup_failed fetch_id={id}");
         }
     }
     result
@@ -147,11 +147,8 @@ impl RunDiffBase {
             Err(_) => None,
             Ok(changes) if changes.is_empty() && commit.is_some() => None,
             Ok(_) => snapshot_working_tree(working_dir, &scratch_index)
-                .inspect_err(|err| {
-                    log::warn!(
-                        "workflow.diff.snapshot_failed dir={} err={err}",
-                        working_dir.display()
-                    );
+                .inspect_err(|_| {
+                    log::warn!("workflow.diff.snapshot_failed code=baseline_unavailable")
                 })
                 .ok(),
         };
@@ -185,11 +182,8 @@ pub fn collect_git_diffs(
 ) -> Vec<DiffFileChange> {
     let index = match mark_untracked_files(working_dir, scratch_index) {
         Ok(()) => Some(scratch_index),
-        Err(err) => {
-            log::warn!(
-                "workflow.diff.untracked_failed dir={} err={err}",
-                working_dir.display()
-            );
+        Err(_) => {
+            log::warn!("workflow.diff.untracked_failed code=scratch_index_unavailable");
             None
         }
     };

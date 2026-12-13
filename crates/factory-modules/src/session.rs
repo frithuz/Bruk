@@ -948,10 +948,9 @@ impl HostCallbacks {
         let reason = self.shown(&state.redactor.text(&reason));
         log::info!(
             target: "bruk::modules",
-            "{} permission=refused kind={:?} tool={} mode={:?} reason={reason}",
+            "{} permission=refused kind={:?} mode={:?}",
             self.label,
             request.kind,
-            request.tool_name.as_deref().unwrap_or("-"),
             self.policy.sandbox_mode()
         );
         self.emit_locked(
@@ -1199,10 +1198,10 @@ impl SessionInner {
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
-        if let Err(err) = self.cancel() {
+        if self.cancel().is_err() {
             log::warn!(
                 target: "bruk::modules",
-                "{} session.cancel_failed error={err}",
+                "{} session.cancel_failed",
                 self.callbacks.label
             );
         }
@@ -1242,15 +1241,15 @@ impl SessionInner {
         self.turn.close();
         // A question still waiting has nobody to answer to now.
         self.callbacks.close_questions();
-        if let Err(err) = guard("closing a session", || self.session.close())
+        if guard("closing a session", || self.session.close())
             .map_err(AgentError::from)
             .and_then(|result| result)
+            .is_err()
         {
             log::warn!(
                 target: "bruk::modules",
-                "{} session.close_failed error={}",
-                self.callbacks.label,
-                self.callbacks.redact_error(err)
+                "{} session.close_failed",
+                self.callbacks.label
             );
         }
         let stopped = self.processes.stop_session(&self.token);
@@ -1273,13 +1272,11 @@ impl SessionInner {
         let Some(copy) = lock(&self.copy).take() else {
             return;
         };
-        let root = copy.root().to_path_buf();
         drop(copy);
-        log::info!(
+        log::debug!(
             target: "bruk::modules",
-            "{} session.copy_removed path={}",
-            self.callbacks.label,
-            root.display()
+            "{} session.copy_removed",
+            self.callbacks.label
         );
     }
 
@@ -1526,8 +1523,9 @@ impl QuietWatch {
         if let Err(err) = spawned {
             log::warn!(
                 target: "bruk::modules",
-                "{} turn.quiet_watch_failed error={err}",
-                inner.callbacks.label
+                "{} turn.quiet_watch_failed code={:?}",
+                inner.callbacks.label,
+                err.kind()
             );
         }
         Self(end)
@@ -1689,7 +1687,7 @@ impl HostSession {
             Err(err) => {
                 log::warn!(
                     target: "bruk::modules",
-                    "{} read_only.check_failed error={err}",
+                    "{} read_only.check_failed",
                     self.inner.callbacks.label
                 );
                 ReadOnlyCheck {
@@ -1731,10 +1729,10 @@ impl HostSession {
     /// turns it returns after cancelling.
     pub fn stop(&self, grace: Duration) {
         let turn = self.inner.turn.stopping();
-        if let Err(err) = self.cancel() {
+        if self.cancel().is_err() {
             log::warn!(
                 target: "bruk::modules",
-                "{} session.cancel_failed error={err}",
+                "{} session.cancel_failed",
                 self.inner.callbacks.label
             );
         }
@@ -1960,11 +1958,7 @@ impl ModuleHost {
                 ))
             })?;
             self.copies.add(&copy);
-            log::info!(
-                target: "bruk::modules",
-                "{label} session.copied path={}",
-                copy.root().display()
-            );
+            log::debug!(target: "bruk::modules", "{label} session.copied");
             request.working_dir = copy.working_dir().to_path_buf();
             Some(copy)
         } else {
@@ -2254,10 +2248,10 @@ impl ModuleHost {
         {
             Ok(schema) if !schema.is_empty() => schema,
             Ok(_) => return Vec::new(),
-            Err(err) => {
+            Err(_) => {
                 log::warn!(
                     target: "bruk::modules",
-                    "agent={} settings.schema_failed error={err}",
+                    "agent={} settings.schema_failed",
                     agent.descriptor.id
                 );
                 return Vec::new();
@@ -2292,10 +2286,10 @@ impl ModuleHost {
             self.shared
                 .settings
                 .load(&agent.module_id, scope)
-                .unwrap_or_else(|err: factory_module_api::services::StorageError| {
+                .unwrap_or_else(|_| {
                     log::warn!(
                         target: "bruk::modules",
-                        "agent={} settings.load_failed error={err}",
+                        "agent={} settings.load_failed",
                         agent.descriptor.id
                     );
                     SettingsMap::new()

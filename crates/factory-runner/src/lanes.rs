@@ -286,10 +286,7 @@ fn check_out_copy(parent: &Path, at: &Path, start: &str, scratch: &Path) -> Resu
             Err(err) => Err(err),
         };
         if let Err(err) = copied {
-            log::warn!(
-                "workflow.lane.ignored_copy_failed path={} err={err}",
-                src.display()
-            );
+            log::warn!("workflow.lane.ignored_copy_failed code={:?}", err.kind());
         }
     }
     Ok(())
@@ -360,11 +357,8 @@ fn normalize(path: &Path) -> PathBuf {
 /// Removes the copy at `dir`, changes and all: it's Bruk's own scratch copy, so no rule about
 /// uncommitted changes keeps it.
 pub(crate) fn remove_copy(dir: &Path) {
-    if let Err(err) = worktrees::remove_scratch_worktree(dir) {
-        log::warn!(
-            "workflow.lane.copy_remove_failed dir={} err={err}",
-            dir.display()
-        );
+    if worktrees::remove_scratch_worktree(dir).is_err() {
+        log::warn!("workflow.lane.copy_remove_failed");
     }
 }
 

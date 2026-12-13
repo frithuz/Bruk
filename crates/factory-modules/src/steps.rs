@@ -338,9 +338,9 @@ impl ModuleHost {
             sink: log,
             redactors: &self.shared.redactors,
         };
-        log::info!(
+        log::debug!(
             target: "bruk::modules",
-            "step.started module={} step_type={} run_id={} step={}",
+            "step.started module={} step_type={} run_id={} invoke_id={}",
             loaded.module_id,
             loaded.uses,
             request.run_id,
@@ -354,9 +354,21 @@ impl ModuleHost {
         let mut outcome = match outcome {
             Ok(outcome) => self.shared.redactors.redact_value(outcome),
             Err(err) => {
-                log::warn!(
+                // Host and provider errors can embed an entire request or response.
+                // Keep that detail in the redacted transcript only.
+                let code = match &err {
+                    e if e.is_cancelled() => "cancelled",
+                    HostError::Module(ModuleError::InvalidInput { .. }) => "invalid_input",
+                    HostError::Module(ModuleError::Denied { .. }) => "access_denied",
+                    HostError::Module(ModuleError::Process { .. }) => "process",
+                    HostError::Module(ModuleError::Http { .. }) => "http",
+                    HostError::Module(ModuleError::Storage { .. }) => "storage",
+                    _ => "module_execution",
+                };
+                log::log!(
                     target: "bruk::modules",
-                    "step.failed module={} step_type={} run_id={} step={} error={err}",
+                    if err.is_cancelled() { log::Level::Debug } else { log::Level::Warn },
+                    "step.failed module={} step_type={} run_id={} invoke_id={} code={code}",
                     loaded.module_id,
                     loaded.uses,
                     request.run_id,
@@ -382,9 +394,9 @@ impl ModuleHost {
             .usage
             .as_ref()
             .map_or((0, None), |usage| (usage.total_tokens(), usage.cost_micros));
-        log::info!(
+        log::debug!(
             target: "bruk::modules",
-            "step.finished module={} step_type={} run_id={} step={} status={:?} outputs={} tokens={tokens} cost_micros={cost_micros:?}",
+            "step.finished module={} step_type={} run_id={} invoke_id={} status={:?} outputs={} tokens={tokens} cost_micros={cost_micros:?}",
             loaded.module_id,
             loaded.uses,
             request.run_id,
