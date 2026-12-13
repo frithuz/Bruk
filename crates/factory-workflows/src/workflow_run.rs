@@ -537,9 +537,8 @@ pub struct WorkflowRunViewData {
     pub branch_name: String,
     pub active_provider_name: String,
     pub attempt_summary: Option<String>,
-    /// What the run waits for while a loop waits before its next attempt (BRUK-144), as its
-    /// state says it: `Waiting 30 s before attempt 2`. `None` while it doesn't.
-    pub loop_wait: Option<String>,
+    /// The timer or external event the chart is waiting for.
+    pub machine_wait: Option<String>,
     pub total_elapsed: String,
     /// Saved as `active_extensions_count` before Extensions were renamed to Modules.
     #[serde(alias = "active_extensions_count")]
@@ -581,7 +580,7 @@ impl WorkflowRunViewData {
             branch_name: String::new(),
             active_provider_name: String::new(),
             attempt_summary: None,
-            loop_wait: None,
+            machine_wait: None,
             total_elapsed: "0:00".to_owned(),
             active_modules_count: 0,
             steps: Vec::new(),
@@ -1133,7 +1132,7 @@ impl WorkflowRunViewData {
             branch_name: "release/2.8".to_owned(),
             active_provider_name: "Codex".to_owned(),
             attempt_summary: Some("attempt 2 of 5".to_owned()),
-            loop_wait: None,
+            machine_wait: None,
             total_elapsed: "4:02".to_owned(),
             active_modules_count: 4,
             steps,
@@ -1253,8 +1252,8 @@ impl WorkflowRunViewData {
         let step_num = (self.active_step_index + 1).min(self.steps.len());
         let total = self.steps.len();
         match self.execution_state {
-            // Between a loop's attempts, while it waits before the next (BRUK-144).
-            RunExecutionState::Running => match &self.loop_wait {
+            // When the chart has no runnable work.
+            RunExecutionState::Running => match &self.machine_wait {
                 Some(waiting) => waiting.clone(),
                 // Several steps at once, in parallel blocks' lanes (BRUK-175).
                 None if self.running_steps() > 1 => {
@@ -1305,7 +1304,7 @@ impl WorkflowRunViewData {
     /// Footer status summary shown on the bottom-left bar.
     pub fn footer_summary(&self) -> String {
         let suffix = self
-            .loop_wait
+            .machine_wait
             .as_deref()
             .or(self.attempt_summary.as_deref())
             .map(|s| format!(" · {s}"))
@@ -1452,7 +1451,7 @@ impl WorkflowRunViewData {
     /// Stops the step the run is at, its subagents that didn't say how they ended, and a loop's
     /// wait before its next attempt (BRUK-144): what stopping the run stops with it.
     pub fn stop_current_step(&mut self) {
-        self.loop_wait = None;
+        self.machine_wait = None;
         if let Some(step) = self.steps.get_mut(self.active_step_index) {
             step.status = RunStepStatus::Stopped;
             step.settle_subagents();

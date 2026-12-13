@@ -38,8 +38,8 @@ struct RunState {
     /// The steps running, by step index: a process or an agent, or a gate or a question waiting
     /// for a person.
     running: BTreeSet<usize>,
-    /// Whether a loop waits between its attempts, for a time or for a change.
-    loop_waiting: bool,
+    /// Whether the workflow is waiting, for a time or for a change.
+    machine_waiting: bool,
     /// The step each gate it waits at is part of, by gate id.
     gates: BTreeMap<String, usize>,
     /// The step that asked each question it waits on, by prompt id.
@@ -70,8 +70,8 @@ impl RunState {
             (true, "going on after its gate was answered")
         } else if !self.running.is_empty() {
             (false, "waiting on its steps")
-        } else if self.loop_waiting {
-            (false, "waiting between a loop's attempts")
+        } else if self.machine_waiting {
+            (false, "waiting for a workflow event")
         } else if self.started {
             (true, "between steps")
         } else {
@@ -155,8 +155,8 @@ impl RunState {
             },
             RunnerEvent::StepFinished { step_index, .. }
             | RunnerEvent::StepSkipped { step_index, .. } => self.step_ended(*step_index),
-            RunnerEvent::LoopWaiting { .. } => self.loop_waiting = true,
-            RunnerEvent::LoopWaitOver { .. } => self.loop_waiting = false,
+            RunnerEvent::MachineWaiting { .. } => self.machine_waiting = true,
+            RunnerEvent::MachineWaitOver => self.machine_waiting = false,
             RunnerEvent::RunFinished { .. } => {
                 self.ending = true;
                 self.running.clear();
@@ -405,20 +405,15 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_waiting_between_attempts_is_parked_and_a_stop_is_busy() {
+    fn a_machine_waiting_between_attempts_is_parked_and_a_stop_is_busy() {
         let mut run = RunState::default();
         run.landed(&running(0));
         run.landed(&finished(0));
-        run.landed(&RunnerEvent::LoopWaiting {
-            node_path: NodePath::new().child("attempts"),
-            attempt: 2,
-            max_attempts: 3,
-            wait_secs: 60,
+        run.landed(&RunnerEvent::MachineWaiting {
+            wait_ms: Some(60000),
         });
-        assert_eq!(run.doing(), (false, "waiting between a loop's attempts"));
-        run.landed(&RunnerEvent::LoopWaitOver {
-            node_path: NodePath::new().child("attempts"),
-        });
+        assert_eq!(run.doing(), (false, "waiting for a workflow event"));
+        run.landed(&RunnerEvent::MachineWaitOver);
         assert_eq!(run.doing(), (true, "between steps"));
         run.landed(&running(0));
         run.stopping = true;

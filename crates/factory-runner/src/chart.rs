@@ -224,6 +224,7 @@ impl<'a> Driver<'a> {
     {
         let mut clock = self.session.execution.now();
         let mut tick = Instant::now();
+        let mut waiting = false;
         loop {
             self.flush_events()?;
             if self.env.control.is_interrupted() {
@@ -282,6 +283,25 @@ impl<'a> Driver<'a> {
                 && (self.held.is_some() || self.session.execution.status() != Status::Active)
             {
                 return Ok(());
+            }
+            if !paused {
+                let idle = self.running.is_empty() && self.session.execution.pending().is_empty();
+                if idle != waiting {
+                    waiting = idle;
+                    let event = if idle {
+                        RunnerEvent::MachineWaiting {
+                            wait_ms: self
+                                .session
+                                .execution
+                                .next_deadline()
+                                .map(|due| due.saturating_sub(clock)),
+                        }
+                    } else {
+                        RunnerEvent::MachineWaitOver
+                    };
+                    let _ = self.env.tx.send(event);
+                    self.save(Phase::Running)?;
+                }
             }
             if paused {
                 tick = Instant::now();

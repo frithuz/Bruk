@@ -119,17 +119,6 @@ pub enum RunnerError {
     /// (BRUK-154).
     #[error("held at step '{}': {}", .0.before.title, .0.hold.cause)]
     Held(Box<RunHeldAt>),
-    /// A held run couldn't go on from where it stopped: its workflow no longer has the steps it
-    /// stopped among.
-    #[error("this run can't go on from where it stopped: {0}")]
-    Resume(String),
-    /// A failure an `on_failure:` handler had before the run failed with it (BRUK-170): what
-    /// failed, and what of the handler's steps failed after it.
-    #[error("{0}")]
-    Handled(String),
-    /// A `fail` step failed on purpose, with its message (BRUK-170).
-    #[error("{0}")]
-    Fail(String),
     /// An approval gate stopped waiting for a person as another step held the run (BRUK-175): it
     /// waits again, as the same step, once the run goes on.
     #[error("the run was held while this gate waited")]
@@ -428,9 +417,6 @@ pub struct WorkflowRunRequest {
 pub(crate) struct TestHooks {
     /// Advances the test clock between pull request checkout attempts.
     pub(crate) checkout_wait: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
-    /// Called with a loop's wait between its attempts in place of waiting it (BRUK-144): the test
-    /// sees the wait, and does there what it would do while the run waits.
-    pub(crate) loop_wait: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
     /// How long an agent step's Stop waits for its turn to end before the host stops the agent's
     /// processes, and how much longer the step waits for the turn after that, rather than five
     /// seconds each.
@@ -445,7 +431,6 @@ impl std::fmt::Debug for TestHooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TestHooks")
             .field("checkout_wait", &self.checkout_wait.is_some())
-            .field("loop_wait", &self.loop_wait.is_some())
             .field("stop_times", &self.stop_times)
             .field("shell_drain_timeout", &self.shell_drain_timeout)
             .finish()
@@ -1225,20 +1210,12 @@ pub enum RunnerEvent {
         step_index: usize,
         node_path: NodePath,
     },
-    /// A loop waits its `wait_between` before its attempt `attempt` (from 2) of `max_attempts`
-    /// (BRUK-144): the run view says so, in the inspector of the step it is at, until
-    /// [`RunnerEvent::LoopWaitOver`]. Stop ends the wait at once. `node_path` is the loop's.
-    LoopWaiting {
-        node_path: NodePath,
-        attempt: u32,
-        max_attempts: u32,
-        wait_secs: u64,
+    /// No host work is active. The machine awaits its next timer or an
+    /// external event. Concurrent invocations continue to show as running.
+    MachineWaiting {
+        wait_ms: Option<u64>,
     },
-    /// The wait a [`RunnerEvent::LoopWaiting`] said is over, and the loop's next attempt starts.
-    /// `node_path` is the loop's.
-    LoopWaitOver {
-        node_path: NodePath,
-    },
+    MachineWaitOver,
     /// The agent of a step running through its module asks for something the project's network
     /// policy leaves to people (a host to reach, a command to run outside its sandbox), and the
     /// step's turn waits until they answer through
@@ -1363,10 +1340,8 @@ pub enum RunnerEvent {
     RunHeld {
         report: Box<RunHoldReport>,
     },
-    /// The run failed at a step that can run again (BRUK-250): a shell command
-    /// or Comment on issue step whose failure no `on_failure:` took, or whose handler went on with
-    /// `then: fail`. Its [`RunnerEvent::RunFinished`] follows, failed. Retry Step runs the step
-    /// again from the report's `resume`.
+    /// A shell command or issue comment has a saved pre-dispatch checkpoint
+    /// for an explicitly requested retry in the same row.
     RunFailedAtStep {
         report: Box<RunRetryReport>,
     },
@@ -1415,8 +1390,6 @@ impl RunnerEvent {
             | Self::McpServersBlocked { node_path, .. }
             | Self::SessionOpenTimedOut { node_path, .. }
             | Self::StepResumed { node_path, .. }
-            | Self::LoopWaiting { node_path, .. }
-            | Self::LoopWaitOver { node_path }
             | Self::PermissionRequested { node_path, .. }
             | Self::PermissionSettled { node_path, .. }
             | Self::SubagentRunning { node_path, .. }
@@ -1429,7 +1402,9 @@ impl RunnerEvent {
             Self::SecretProblem { node_path, .. } => node_path.as_ref(),
             Self::RunHeld { report } => Some(&report.before.path),
             Self::RunFailedAtStep { report } => Some(&report.step.path),
-            Self::ChartStarted { .. }
+            Self::MachineWaiting { .. }
+            | Self::MachineWaitOver
+            | Self::ChartStarted { .. }
             | Self::RunStarted { .. }
             | Self::McpServersReady { .. }
             | Self::DiffUpdated { .. }
@@ -1966,28 +1941,24 @@ const RETRY_STEP_NOTICE: &str = "Retry Step runs this step again.";
 /// The step callout shown while the step's agent waits for a permission answer.
 const PERMISSION_CALLOUT: &str = "Waiting for your answer";
 
-/// The callout of the step a run is at while its loop waits before the next attempt (BRUK-144).
-const LOOP_WAIT_CALLOUT: &str = "Waiting between attempts";
+const WAIT_CALLOUT: &str = "Waiting for the workflow";
 
-/// What a run says while its loop waits `wait_secs` before its attempt `attempt`: `Waiting 30 s
-/// before attempt 2`.
-fn loop_wait_label(wait_secs: u64, attempt: u32) -> String {
-    let wait = if wait_secs >= 60 && wait_secs.is_multiple_of(60) {
-        format!("{} min", wait_secs / 60)
-    } else {
-        format!("{wait_secs} s")
-    };
-    format!("Waiting {wait} before attempt {attempt}")
+fn wait_label(wait_ms: Option<u64>) -> String {
+    match wait_ms {
+        None => "Waiting for an event".into(),
+        Some(n) if n >= 60000 && n.is_multiple_of(60000) => format!("Waiting {} min", n / 60000),
+        Some(n) if n >= 1000 && n.is_multiple_of(1000) => format!("Waiting {} s", n / 1000),
+        Some(n) => format!("Waiting {n} ms"),
+    }
 }
 
-/// Ends what the run view says about a loop's wait, once it's over or the run has ended.
-fn end_loop_wait(view: &mut WorkflowRunViewData) {
-    view.loop_wait = None;
+fn end_machine_wait(view: &mut WorkflowRunViewData) {
+    view.machine_wait = None;
     for step in &mut view.steps {
         if step
             .next_callout
             .as_ref()
-            .is_some_and(|(title, _)| title == LOOP_WAIT_CALLOUT)
+            .is_some_and(|(title, _)| title == WAIT_CALLOUT)
         {
             step.next_callout = None;
         }
@@ -2346,25 +2317,17 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 step.status = RunStepStatus::Running;
             }
         }
-        RunnerEvent::LoopWaiting {
-            attempt,
-            max_attempts,
-            wait_secs,
-            ..
-        } => {
-            let waiting = loop_wait_label(*wait_secs, *attempt);
-            // The step the run is at: the previous attempt's last, which the inspector shows.
+        RunnerEvent::MachineWaiting { wait_ms } => {
+            let waiting = wait_label(*wait_ms);
             if let Some(step) = view.steps.get_mut(view.active_step_index) {
                 step.next_callout = Some((
-                    LOOP_WAIT_CALLOUT.to_owned(),
-                    format!(
-                        "{waiting} of {max_attempts}. Stop Run ends the wait and stops the run."
-                    ),
+                    WAIT_CALLOUT.to_owned(),
+                    format!("{waiting}. Stop Run ends the wait and stops the run."),
                 ));
             }
-            view.loop_wait = Some(waiting);
+            view.machine_wait = Some(waiting);
         }
-        RunnerEvent::LoopWaitOver { .. } => end_loop_wait(view),
+        RunnerEvent::MachineWaitOver => end_machine_wait(view),
         RunnerEvent::PermissionRequested {
             step_index, prompt, ..
         } => {
@@ -2484,7 +2447,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     view.execution_state
                 ),
             }
-            end_loop_wait(view);
+            end_machine_wait(view);
             view.total_elapsed = format_duration_ms(*total_duration_ms);
             view.usage = RunUsage {
                 tokens: *total_tokens,
@@ -5216,6 +5179,20 @@ states:
             run_error(&events)
         );
         assert_eq!(observed.len(), 3);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, RunnerEvent::MachineWaiting { wait_ms: Some(_) }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, RunnerEvent::MachineWaitOver))
+                .count(),
+            2
+        );
         assert!(
             observed
                 .windows(2)
@@ -5558,7 +5535,7 @@ states:
     /// While a loop waits before its next attempt, the run's state and the inspector of the step it
     /// is at say so, until the wait is over or the run is stopped (BRUK-144).
     #[test]
-    fn the_run_view_says_a_loop_waits_until_the_wait_is_over_or_the_run_stops() {
+    fn the_run_view_says_a_machine_waits_until_the_wait_is_over_or_the_run_stops() {
         let mut view = WorkflowRunViewData::starting("repo", "Deploy", 1);
         let apply = |view: &mut WorkflowRunViewData, event: RunnerEvent| {
             apply_runner_event_to_view_data(view, &event);
@@ -5594,35 +5571,25 @@ states:
 
         apply(
             &mut view,
-            RunnerEvent::LoopWaiting {
-                node_path: path("poll"),
-                attempt: 2,
-                max_attempts: 3,
-                wait_secs: 30,
+            RunnerEvent::MachineWaiting {
+                wait_ms: Some(30000),
             },
         );
-        assert_eq!(view.status_pill_label(), "Waiting 30 s before attempt 2");
+        assert_eq!(view.status_pill_label(), "Waiting 30 s");
         assert!(
-            view.footer_summary()
-                .ends_with(" \u{b7} Waiting 30 s before attempt 2"),
+            view.footer_summary().ends_with(" \u{b7} Waiting 30 s"),
             "{}",
             view.footer_summary()
         );
         assert_eq!(
             view.steps[0].next_callout,
             Some((
-                "Waiting between attempts".to_owned(),
-                "Waiting 30 s before attempt 2 of 3. Stop Run ends the wait and stops the run."
-                    .to_owned()
+                "Waiting for the workflow".to_owned(),
+                "Waiting 30 s. Stop Run ends the wait and stops the run.".to_owned()
             ))
         );
 
-        apply(
-            &mut view,
-            RunnerEvent::LoopWaitOver {
-                node_path: path("poll"),
-            },
-        );
+        apply(&mut view, RunnerEvent::MachineWaitOver);
         assert_eq!(view.status_pill_label(), "Running \u{b7} step 1 of 1");
         assert!(
             view.footer_summary().ends_with(" \u{b7} Attempt 1 of 3"),
@@ -5633,14 +5600,11 @@ states:
 
         apply(
             &mut view,
-            RunnerEvent::LoopWaiting {
-                node_path: path("poll"),
-                attempt: 3,
-                max_attempts: 3,
-                wait_secs: 60,
+            RunnerEvent::MachineWaiting {
+                wait_ms: Some(60000),
             },
         );
-        assert_eq!(view.status_pill_label(), "Waiting 1 min before attempt 3");
+        assert_eq!(view.status_pill_label(), "Waiting 1 min");
         assert!(view.stop());
         assert_eq!(view.status_pill_label(), "Stopped \u{b7} step 1 of 1");
         apply(
@@ -5658,7 +5622,7 @@ states:
                 error: None,
             },
         );
-        assert_eq!(view.loop_wait, None);
+        assert_eq!(view.machine_wait, None);
         assert_eq!(view.steps[0].next_callout, None);
     }
 
