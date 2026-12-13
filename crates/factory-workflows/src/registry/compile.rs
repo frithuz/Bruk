@@ -76,7 +76,9 @@ impl Registry {
             .metadata()
             .inputs
             .iter()
-            .filter(|(_, p)| p.r#type == "string")
+            .filter(|(name, p)| {
+                p.r#type == "string" && !crate::step_context::is_untrusted_run_input(name)
+            })
             .map(|(k, _)| k.clone())
             .collect();
         let mut bindings = Bindings::default();
@@ -104,6 +106,7 @@ impl Registry {
                     doc.diagnostic(&format!("{}{suffix}", site.pointer), detail)
                 })?;
         }
+        crate::projection::Projection::inspect(doc, self).validate()?;
         Machine::compile(&chart, &bindings).map_err(|e| doc.diagnostic("", e))
     }
 

@@ -465,3 +465,13 @@ impl Registry {
         self.insert(descriptor)
     }
 }
+
+impl Registry {
+    pub(crate) fn without_composites(&self) -> Self {
+        let mut result = self.clone();
+        result
+            .entries
+            .retain(|_, d| !matches!(d.operation, Operation::Composite(_)));
+        result
+    }
+}
