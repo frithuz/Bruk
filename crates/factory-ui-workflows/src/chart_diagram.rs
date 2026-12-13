@@ -138,8 +138,10 @@ pub fn canvas(
             let anchor = element_ref();
             panel = panel
                 .element_ref(&anchor)
-                .test_id(&format!("{prefix}-selected"));
-            reveal(viewport, content, anchor);
+                .test_id(&format!("{prefix}-selected"))
+                // All three refs need their mounted geometry before a
+                // keyboard or route selection can reveal the new card.
+                .on_layout(move |_: &Bounds<Points>| reveal(viewport, content, anchor));
         }
         if let Some(message) = badges.get(&path) {
             panel = panel.child(
@@ -217,7 +219,7 @@ pub fn canvas(
     }
     scroll()
         .element_ref(&viewport)
-        .test_id(&format!("{prefix}-canvas"))
+        .test_id(&format!("{prefix}-diagram-scroll"))
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))

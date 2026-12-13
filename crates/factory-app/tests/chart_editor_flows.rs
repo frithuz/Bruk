@@ -78,6 +78,40 @@ impl Fixture {
 }
 
 #[test]
+fn keyboard_and_route_navigation_reveal_long_titles_beyond_the_first_screen() {
+    use std::fmt::Write;
+    let mut source = String::from(
+        "id: ship\ninitial: review\nstates:\n  review:\n    invoke:\n      id: approve\n      src: bruk.gate\n      onDone: {target: item47}\n",
+    );
+    let long = "Inspect review changes ".repeat(10);
+    for index in 0..48 {
+        writeln!(
+            source,
+            "  item{index}: {{type: final, meta: {{bruk: {{name: '{long}{index}'}}}}}}"
+        )
+        .unwrap();
+    }
+    let fixture = Fixture::new(&source);
+    let mut app = fixture.start();
+    app.press_key("down").unwrap();
+    app.wait_for("id:wfe-selected >> id:wfe-state-review")
+        .unwrap();
+    app.press("label:Go to item47").unwrap();
+    app.wait_for("id:wfe-selected >> id:wfe-state-item47")
+        .unwrap();
+    app.wait_until_idle().unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_inside("id:wfe-state-item47", "id:wfe-diagram-scroll");
+    layout.assert_wraps("id:wfe-state-item47 >> text:/Inspect review changes/");
+    app.press_key("up").unwrap();
+    app.wait_for("id:wfe-selected >> id:wfe-state-item46")
+        .unwrap();
+    app.wait_until_idle().unwrap();
+    Layout::of(app.screen()).assert_inside("id:wfe-state-item46", "id:wfe-diagram-scroll");
+    assert_eq!(fs::read_to_string(&fixture.file).unwrap(), source);
+}
+
+#[test]
 fn create_workflow_states_and_bind_named_shell_work() {
     let fixture =
         Fixture::new("# handwritten\nid: ship\nmeta: {bruk: {draft: true}}\nstates: {}\n");
@@ -553,12 +587,22 @@ states:
         .unwrap();
     assert!(!app.screen().shows("New review title"));
     assert!(!app.screen().shows("Build/build · Visit 3"));
+    app.press("id:wf-run-state-Review/design/ask").unwrap();
+    app.wait_for("id:wf-run-selected >> id:wf-run-state-Review/design/ask")
+        .unwrap();
+    app.wait_until_idle().unwrap();
+    Layout::of(app.screen()).assert_inside(
+        "id:wf-run-state-Review/design/ask",
+        "id:wf-run-diagram-scroll",
+    );
     app.press("id:wf-run-state-Review").unwrap();
     app.wait_for("id:wf-run-selected >> id:wf-run-state-Review")
         .unwrap();
     app.press_key("up").unwrap();
     app.wait_for("id:wf-run-selected >> id:wf-run-state-Build")
         .unwrap();
+    app.wait_until_idle().unwrap();
+    Layout::of(app.screen()).assert_inside("id:wf-run-state-Build", "id:wf-run-diagram-scroll");
     app.wait_for(&format!("Step {}", builds[1].number)).unwrap();
     for (index, build) in builds.iter().enumerate() {
         app.press(&format!("id:wf-step-card-{}", build.number))
