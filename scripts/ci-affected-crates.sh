@@ -31,6 +31,7 @@ factory-secrets
 factory-config
 factory-workflows
 factory-chat
+factory-runner-api
 factory-runner
 factory-storage
 factory-licenses

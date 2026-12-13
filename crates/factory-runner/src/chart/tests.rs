@@ -195,6 +195,7 @@ states:
   done: {type: final}
 "#,
         |control, rx| {
+            let control: factory_runner_api::RunHandle = Arc::new(control);
             while let Ok(event) = rx.recv_timeout(Duration::from_secs(3)) {
                 if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
                     control.set_paused(true);

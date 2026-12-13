@@ -88,6 +88,7 @@ pub(crate) fn sweep_old_run_folders_async() {
     if !runs_dir.is_dir() {
         return;
     }
+    let runner = crate::state::runner();
     let boot_span = factory_logging::boot_log::span("boot.async.sweep_run_folders");
     run_in_background(
         "sweeping run folders older than Log retention",
@@ -125,7 +126,7 @@ pub(crate) fn sweep_old_run_folders_async() {
                 ssh_auth_sock,
             };
             // A run waiting at an approval gate is still going, and so is a held one.
-            let report = sweep_run_folders(&sweep, |run_id| {
+            let report = sweep_run_folders(&sweep, runner.as_ref(), |run_id| {
                 held.contains(run_id)
                     || runner_registry().lock().is_ok_and(|reg| {
                         reg.active_runs.contains_key(run_id)

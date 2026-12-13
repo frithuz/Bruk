@@ -17,9 +17,9 @@ use factory_config::{
 };
 use factory_github::{NextIssueCheck, ProjectWorkQueue, QueueRunOutcome, WorkQueueStage};
 use factory_module_api::settings::SelectChoice;
-use factory_runner::{
-    PermissionPrompt, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data,
-};
+use factory_modules::PermissionPrompt;
+use factory_runner::RunControlHandle;
+use factory_runner_api::{RunnerEvent, apply_runner_event_to_view_data};
 use factory_secrets::MemoryStore;
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{
@@ -1441,7 +1441,7 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
     assert_eq!(detail.choices, choices);
 
     inbox.inbox.pending.push(gate);
-    let stopped = factory_runner::approval_gate_id("run-1", 3);
+    let stopped = factory_runner_api::approval_gate_id("run-1", 3);
     assert_eq!(inbox.settle_stopped_gate(&stopped), Some(stopped.clone()));
     assert!(inbox.inbox.pending_by_id(&stopped).is_none());
     assert!(inbox.inbox.pending_by_id("gate-run-1-4").is_some());
@@ -1490,7 +1490,7 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
 fn the_run_header_approves_only_its_runs_review_gate() {
     let gate = |run_id: &str, kind, step_index| PendingGate {
         step_index,
-        control: RunControlHandle::new(),
+        control: Arc::new(RunControlHandle::new()),
         run_id: run_id.to_owned(),
         kind,
     };
@@ -1514,7 +1514,7 @@ fn the_run_header_approves_only_its_runs_review_gate() {
     );
     for i in [2, 10] {
         reg.gates_by_id.insert(
-            factory_runner::approval_gate_id("run-1", i),
+            factory_runner_api::approval_gate_id("run-1", i),
             gate("run-1", GateKind::Review, i),
         );
     }
@@ -4448,7 +4448,7 @@ fn demo_mode_waits_for_this_bruks_runs_and_chat_replies() {
     assert_eq!(s.shell.status_message, None);
 
     let run_in = |db: Option<Arc<Mutex<ProjectDatabase>>>| ActiveRun {
-        control: RunControlHandle::new(),
+        control: Arc::new(RunControlHandle::new()),
         record: ActiveRunRecord {
             db,
             project_id: project.id,
@@ -4463,7 +4463,7 @@ fn demo_mode_waits_for_this_bruks_runs_and_chat_replies() {
             earlier_ms: 0,
             tokens: 0,
         },
-        access: factory_runner::RunAccess::new(),
+        access: factory_runner_api::RunAccess::new(),
         agents: Vec::new(),
         work: Arc::new(crate::runs::work::RunWork::start("run #1 (Fix)".to_owned())),
     };
@@ -4637,7 +4637,7 @@ fn a_bruk_tells_only_its_own_runs_which_agents_cant_run_a_step() {
     };
     let loaded = state_for(&db_path);
     let run_in = |db: Option<Arc<Mutex<ProjectDatabase>>>| ActiveRun {
-        control: RunControlHandle::new(),
+        control: Arc::new(RunControlHandle::new()),
         record: ActiveRunRecord {
             db,
             project_id: project.id,
@@ -4652,7 +4652,7 @@ fn a_bruk_tells_only_its_own_runs_which_agents_cant_run_a_step() {
             earlier_ms: 0,
             tokens: 0,
         },
-        access: factory_runner::RunAccess::new(),
+        access: factory_runner_api::RunAccess::new(),
         agents: vec![plan.clone()],
         work: Arc::new(crate::runs::work::RunWork::start("run #1 (Fix)".to_owned())),
     };
@@ -5016,7 +5016,7 @@ fn going_fix_run(
     started_at: i64,
 ) -> ActiveRun {
     ActiveRun {
-        control: RunControlHandle::new(),
+        control: Arc::new(RunControlHandle::new()),
         record: ActiveRunRecord {
             db,
             project_id: project.id,
@@ -5031,7 +5031,7 @@ fn going_fix_run(
             earlier_ms: 0,
             tokens: 0,
         },
-        access: factory_runner::RunAccess::new(),
+        access: factory_runner_api::RunAccess::new(),
         agents: Vec::new(),
         work: Arc::new(crate::runs::work::RunWork::start(format!(
             "run #{run_number} (Fix)"
@@ -5474,7 +5474,7 @@ fn the_workspace_inspects_the_run_selected_and_stops_it_by_id() {
         .run_views
         .workflow_runs_detail
         .insert(fix.clone(), running);
-    let gate_id = factory_runner::approval_gate_id("run-insp-3", 1);
+    let gate_id = factory_runner_api::approval_gate_id("run-insp-3", 1);
     let gate = ReviewGate::from_event(&RunnerEvent::ApprovalRequested {
         gate_id: gate_id.clone(),
         step_index: 1,

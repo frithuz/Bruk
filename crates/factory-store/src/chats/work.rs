@@ -130,7 +130,7 @@ impl Drop for TurnWorkDone {
 #[cfg(test)]
 mod tests {
     use factory_chat::ChatSessionStatus;
-    use factory_runner::PromptSettled;
+    use factory_modules::PromptSettled;
 
     use super::*;
 

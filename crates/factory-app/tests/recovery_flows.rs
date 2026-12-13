@@ -578,6 +578,9 @@ fn recovery_restores_only_the_unanswered_gate_and_uses_the_frozen_closure() {
     app.press("id:wf-recovery-check").unwrap();
     app.wait_for("id:wf-recovery-continue").unwrap();
     app.press("id:wf-recovery-continue").unwrap();
+    // Both cards already show these statuses in the interrupted view. Let the
+    // resumed worker dispatch the outstanding gate before reading its journal.
+    app.wait_until_idle().unwrap();
     app.wait_for("id:wf-step-card-2 >> text:Needs approval")
         .unwrap();
     app.wait_for("id:wf-step-card-1 >> text:Done").unwrap();

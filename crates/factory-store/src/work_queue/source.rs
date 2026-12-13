@@ -38,7 +38,7 @@ fn with_host<T>(
 }
 
 struct WorkingLabelUpdate {
-    source: factory_runner::RunIssueSource,
+    source: factory_runner_api::RunIssueSource,
     target: WorkTarget,
     add_labels: Vec<String>,
     remove_labels: Vec<String>,

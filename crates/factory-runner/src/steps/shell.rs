@@ -166,7 +166,7 @@ fn run_shell_step(
         .envs(&step_env)
         .env("BRUK_RUN_BRANCH", run_branch);
     #[cfg(test)]
-    let command = match env.request.test_hooks.shell_drain_timeout {
+    let command = match env.control.test_hooks.shell_drain_timeout {
         Some(drain_timeout) => command.drain_timeout(drain_timeout),
         None => command,
     };

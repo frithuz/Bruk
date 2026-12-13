@@ -1,7 +1,7 @@
 //! Reconstruct live dependencies around a frozen definition. The journal
 //! revision is checked again by the database when dispatch is claimed.
 use super::*;
-use factory_runner::chart::Launch;
+use factory_runner_api::Launch;
 use factory_workflows::{
     journal::{Journal, Phase},
     registry::Registry,
@@ -52,8 +52,8 @@ pub(crate) fn recovery_request(
             })
         })
         .ok_or("The original project is unavailable")?;
-    request.resume = (!host.working_dir.as_os_str().is_empty())
-        .then(|| factory_runner::chart::resume_info(host));
+    request.resume =
+        (!host.working_dir.as_os_str().is_empty()).then(|| factory_runner_api::resume_info(host));
     Ok((request, registry))
 }
 
@@ -87,8 +87,12 @@ pub(crate) fn resume_recovered(
             .collect::<Result<Vec<_>, _>>()?;
         (saved, events)
     };
-    let view =
-        factory_runner::run_view_from_history(project_name, &saved.workflow_name, number, &events);
+    let view = factory_runner_api::run_view_from_history(
+        project_name,
+        &saved.workflow_name,
+        number,
+        &events,
+    );
     let host = journal.checkpoint().host();
     let from_queue = queues().with_untracked(|queues| {
         saved

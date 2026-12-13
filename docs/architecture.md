@@ -11,7 +11,8 @@ Bruk is a Rust workspace of crates under `crates/`, built into one macOS app wit
   settings and views), `factory-ui-chat`, `factory-ui-workflows`, `factory-ui-ops` and
   `factory-ui-preferences`.
 - **Domain**: `factory-types`, `factory-config` (the Bruk folder), `factory-secrets`,
-  `factory-workflows` (the workflow engine), `factory-runner` (runs steps), `factory-chat`,
+  `factory-workflows` (the workflow engine), `factory-runner-api` (run requests, controls and
+  events), `factory-runner` (runs steps), `factory-chat`,
   `factory-storage` (SQLite persistence), `factory-github` and `factory-machines`. None of them
   depends on the UI or AppKit, so they build and test on Linux too. `factory-core` re-exports them
   under one name for the app's headless UI tests.
@@ -320,10 +321,15 @@ event from the moment the app starts ([Building](building.md#tests)).
 
 ## Boundaries
 
+- The store and views depend on `factory-runner-api` so Cargo can reuse them when a worker
+  changes. `factory-app` supplies `factory_runner::LocalRunner` when it initializes each store,
+  including headless ones. The store keeps it in that app's nsh runtime and passes it to
+  background jobs for recovery and lane cleanup. The runner owns dispatch, worker coordination,
+  provider checks and lane operations.
 - `factory-module-api` depends on no other `factory-*` crate.
 - `factory-acp` and the module crates (`factory-module-*`) depend only on `factory-module-api` (and
   `factory-acp`), as a module from outside Bruk would.
-- `scripts/check-module-boundaries.py` enforces both in CI.
+- `scripts/check-module-boundaries.py` enforces the module dependency rules in CI.
 
 ## Data
 
@@ -357,7 +363,7 @@ The store maintains one ordered `run_events` history beside the saved view in
 journal boundaries share the durable checkpoint transaction. A quit or crash can interrupt a
 run while leaving a usable checkpoint. Stopping a held run ends it explicitly.
 
-`factory_runner::run_view_from_history` folds a run's events with
+`factory_runner_api::run_view_from_history` folds a run's events with
 `apply_runner_event_to_view_data`, from the view a run starts with, and gives its saved view. Only
 what the run view does on its own, rather than through an event, is left out: steering in the run
 header changes its view at once, before the run's own events say so. Approve there only answers

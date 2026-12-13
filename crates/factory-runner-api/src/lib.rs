@@ -1,0 +1,126 @@
+//! The store's interface to workflow execution. The application supplies a
+//! runner for each store. Its workers report the same events that history replays.
+
+mod event;
+mod request;
+mod view;
+
+use factory_module_api::CancelToken;
+use factory_workflows::{
+    journal::RecoveryAccess,
+    run_hold::{GateAnswer, MergeConflict},
+};
+use std::{
+    path::PathBuf,
+    sync::{Arc, mpsc},
+};
+
+pub use event::{PlannedStepSummary, RunHoldReport, RunRetryReport, RunnerEvent, held_as};
+pub use request::{AgentHold, Launch, RunAccess, RunIssueSource, WorkflowRunRequest, resume_info};
+pub use view::{apply_runner_event_to_view_data, run_view_from_history};
+
+/// Operations that require the local workflow engine.
+pub trait Runner: Send + Sync {
+    fn spawn(
+        &self,
+        request: WorkflowRunRequest,
+        launch: Launch,
+    ) -> (RunHandle, mpsc::Receiver<RunnerEvent>);
+
+    /// Resolve providers on the recovery thread with the current project settings.
+    fn recovery<'a>(
+        &'a self,
+        request: &'a WorkflowRunRequest,
+        cancel: &'a CancelToken,
+    ) -> Box<dyn RecoveryAccess + 'a>;
+
+    fn keep_lane_version(
+        &self,
+        conflict: &MergeConflict,
+        lane: &str,
+    ) -> Result<Vec<String>, String>;
+    fn remove_lane_copies(&self, copies: &[PathBuf]);
+}
+
+/// A run and its pending gates share one handle to the same worker.
+pub type RunHandle = Arc<dyn RunControl>;
+
+/// Commands available to the operator. Worker and step lifetimes belong to the runner.
+pub trait RunControl: Send + Sync {
+    /// Shut down without recording an operator Stop.
+    fn interrupt(&self);
+    fn stop(&self);
+    fn is_stopped(&self) -> bool;
+    fn set_paused(&self, paused: bool);
+    /// Returns false for a stale gate or a decision the gate doesn't offer.
+    fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool;
+    fn push_steering(&self, note: String);
+    fn push_steering_to(&self, step_index: usize, note: String);
+}
+
+/// The folder of a run's runtime directory (`runs/<run_id>`) its isolated worktree is checked
+/// out in.
+pub const RUN_WORKTREE_DIR: &str = "worktree";
+
+/// What the names of the folders of a run's runtime directory its parallel blocks' writing lanes
+/// work in start with (`lane-<block>-<lane>`, BRUK-176).
+pub const LANE_COPY_PREFIX: &str = "lane-";
+
+/// The Inbox item for an approval gate, stable across holds and resumes.
+pub fn approval_gate_id(run_id: &str, step_index: usize) -> String {
+    format!("gate-{run_id}-{step_index}")
+}
+
+impl GateDecision {
+    /// The decision as a held run keeps it (BRUK-175): `None` for one only a live run takes.
+    pub fn answer(&self) -> Option<GateAnswer> {
+        match self {
+            Self::Approve { note } => Some(GateAnswer::Approve { note: note.clone() }),
+            Self::RequestChanges { note } => {
+                Some(GateAnswer::RequestChanges { note: note.clone() })
+            }
+            Self::Choice { id, note } => Some(GateAnswer::Choice {
+                id: id.clone(),
+                note: note.clone(),
+            }),
+            Self::Stop | Self::StartWithout { .. } => None,
+        }
+    }
+}
+
+impl From<&GateAnswer> for GateDecision {
+    fn from(answer: &GateAnswer) -> Self {
+        match answer {
+            GateAnswer::Approve { note } => Self::Approve { note: note.clone() },
+            GateAnswer::RequestChanges { note } => Self::RequestChanges { note: note.clone() },
+            GateAnswer::Choice { id, note } => Self::Choice {
+                id: id.clone(),
+                note: note.clone(),
+            },
+        }
+    }
+}
+
+/// Decision supplied by the operator to unblock a suspended approval gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateDecision {
+    Approve {
+        note: Option<String>,
+    },
+    RequestChanges {
+        note: Option<String>,
+    },
+    /// One of the approval gate's own choices (BRUK-171), by its id, which a gate with choices
+    /// takes in place of `Approve` and `RequestChanges`.
+    Choice {
+        id: String,
+        note: Option<String>,
+    },
+    Stop,
+    /// At a step waiting for MCP servers its agent couldn't start
+    /// ([`RunnerEvent::McpServersBlocked`]): start it again without these, rather than without
+    /// all of them as `Approve` does. Anywhere else it stops the run, as `Stop` does.
+    StartWithout {
+        servers: Vec<String>,
+    },
+}

@@ -1,6 +1,6 @@
 //! Quitting preserves committed checkpoints and stops active workers.
 
-use factory_runner::RunnerEvent;
+use factory_runner_api::RunnerEvent;
 use factory_storage::PersistedWorkflowRun;
 use factory_types::current_unix_seconds;
 use factory_workflows::WorkflowRunViewData;

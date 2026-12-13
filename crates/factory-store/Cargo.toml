@@ -24,7 +24,7 @@ factory-machines.workspace = true
 factory-module-api.workspace = true
 factory-module-github.workspace = true
 factory-modules.workspace = true
-factory-runner.workspace = true
+factory-runner-api.workspace = true
 factory-secrets.workspace = true
 factory-storage.workspace = true
 factory-types.workspace = true
@@ -52,6 +52,8 @@ objc2-app-kit = { workspace = true, features = [
 objc2-foundation = { workspace = true, features = ["NSData", "NSGeometry"] }
 
 [dev-dependencies]
+# Exercise real gates and worktree cleanup in the store tests.
+factory-runner.workspace = true
 # Watching what waits for a repository's worktree lock, for the run cleanup's tests.
 factory-modules = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

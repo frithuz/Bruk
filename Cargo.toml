@@ -18,6 +18,7 @@ members = [
     "crates/factory-config",
     "crates/factory-workflows",
     "crates/factory-chat",
+    "crates/factory-runner-api",
     "crates/factory-runner",
     "crates/factory-storage",
     "crates/factory-logging",
@@ -64,6 +65,7 @@ factory-module-openrouter = { path = "crates/factory-module-openrouter" }
 factory-module-itsaplan = { path = "crates/factory-module-itsaplan" }
 factory-modules = { path = "crates/factory-modules" }
 factory-runner = { path = "crates/factory-runner" }
+factory-runner-api = { path = "crates/factory-runner-api" }
 factory-secrets = { path = "crates/factory-secrets" }
 factory-storage = { path = "crates/factory-storage" }
 factory-store = { path = "crates/factory-store" }

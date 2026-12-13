@@ -4,7 +4,7 @@ use factory_config::{
     AttentionRequest, AttentionRequestBody, AttentionRequestKind, PermissionDetail,
     PermissionRiskTag, display_with_tilde,
 };
-use factory_runner::PermissionPrompt;
+use factory_modules::PermissionPrompt;
 use factory_types::AgentProviderId;
 
 use crate::inbox::Inbox;

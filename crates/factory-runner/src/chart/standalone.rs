@@ -38,6 +38,7 @@ pub fn standalone_journal(request: &WorkflowRunRequest) -> Option<Journal> {
 
 pub(crate) fn standalone(
     request: WorkflowRunRequest,
+    control: RunControlHandle,
 ) -> (RunControlHandle, mpsc::Receiver<RunnerEvent>) {
     let journal = if request.resume.is_some() {
         standalone_journal(&request)
@@ -64,7 +65,7 @@ pub(crate) fn standalone(
                 task: request.workflow.name.clone(),
                 input_keys: request.work_key.clone().into_iter().collect(),
             };
-            spawn(request, launch)
+            launch::spawn_with_control(request, launch, control)
         }
         Err(message) => {
             let (tx, rx) = mpsc::channel();
@@ -80,7 +81,7 @@ pub(crate) fn standalone(
                 summary: message.clone(),
                 error: Some(message),
             });
-            (RunControlHandle::new(), rx)
+            (control, rx)
         }
     }
 }

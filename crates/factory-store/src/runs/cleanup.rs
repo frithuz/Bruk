@@ -27,7 +27,7 @@ use factory_chat::{
 use factory_modules::worktrees::{
     self, GIT_TIMEOUT, GIT_WORKTREE_REMOVE_TIMEOUT, git_common_dir, locked_git,
 };
-use factory_runner::{LANE_COPY_PREFIX, RUN_WORKTREE_DIR, remove_lane_copies};
+use factory_runner_api::{LANE_COPY_PREFIX, RUN_WORKTREE_DIR, Runner};
 use factory_workflows::RunExecutionState;
 
 /// Whether a run that ended with `status` gives up its worktree: one that succeeded when the
@@ -339,6 +339,7 @@ pub(crate) struct RunFolderSweepReport {
 /// nowhere else); otherwise the folder stays with the worktree.
 pub(crate) fn sweep_run_folders(
     sweep: &RunFolderSweep,
+    runner: &dyn Runner,
     is_live: impl Fn(&str) -> bool,
 ) -> RunFolderSweepReport {
     let mut report = RunFolderSweepReport::default();
@@ -388,7 +389,7 @@ pub(crate) fn sweep_run_folders(
             Ok(())
         };
         match cleared.and_then(|()| {
-            remove_lane_copies(&lane_copies_in(&run_dir));
+            runner.remove_lane_copies(&lane_copies_in(&run_dir));
             fs::remove_dir_all(&run_dir).map_err(|err| format!("couldn't delete it: {err}"))
         }) {
             Ok(()) => {
@@ -958,7 +959,9 @@ mod tests {
                 ]),
                 ssh_auth_sock: None,
             };
-            sweep_run_folders(&sweep, |run_id| run_id == "run-live")
+            sweep_run_folders(&sweep, &factory_runner::LocalRunner, |run_id| {
+                run_id == "run-live"
+            })
         };
 
         // The sweeps' times count from when the folders were made, as the file system has it,

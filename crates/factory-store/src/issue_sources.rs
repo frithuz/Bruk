@@ -236,15 +236,15 @@ pub(crate) fn run_issue_source(
     core: &Core,
     settings: &ProjectSettings,
     key: &WorkKey,
-) -> Option<factory_runner::RunIssueSource> {
+) -> Option<factory_runner_api::RunIssueSource> {
     let source = settings.sources.get(&key.source_id)?;
     let id = &source.module_source_id;
     let info = issue_sources_untracked()
         .into_iter()
         .find(|info| info.descriptor.id.as_str() == id);
-    factory_runner::RunIssueSource::for_work(
+    factory_runner_api::RunIssueSource::for_work(
         key,
-        [factory_runner::RunIssueSource {
+        [factory_runner_api::RunIssueSource {
             source_id: source.id.clone(),
             id: id.to_owned(),
             name: info

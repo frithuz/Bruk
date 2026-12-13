@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 use factory_config::ProjectSettings;
 use factory_github::{QueueRunOutcome, issue_input_values, one_line};
 use factory_module_api::issues::{Issue, PullRequest, issue_reference};
-use factory_runner::{
-    GateDecision, RunAccess, RunHoldReport, RunRetryReport, RunnerEvent, SubagentSettings,
-    WorkflowRunRequest, approval_gate_id,
+use factory_modules::SubagentSettings;
+use factory_runner_api::{
+    GateDecision, RunAccess, RunHoldReport, RunRetryReport, RunnerEvent, WorkflowRunRequest,
+    approval_gate_id,
 };
 use factory_secrets::{SecretFix, SecretProblem};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
@@ -812,7 +813,7 @@ impl RunLaunch {
 fn start_machine(
     launch: RunLaunch,
     open_run_view: bool,
-    config: factory_runner::chart::Launch,
+    config: factory_runner_api::Launch,
 ) -> (String, u32) {
     let record = launch.active_record();
     let RunLaunch {
@@ -852,7 +853,7 @@ fn start_machine(
     // has gone: busy, or parked while it waits on something outside the app.
     let name = run_name(run_number, &wf_name);
     let work = Arc::new(RunWork::start(name.clone()));
-    let (control, rx) = factory_runner::chart::spawn(request, config);
+    let (control, rx) = crate::state::runner().spawn(request, config);
     if let Ok(mut reg) = runner_registry().lock() {
         reg.register(
             run_id.clone(),
@@ -1741,7 +1742,7 @@ states:
             reg.register(
                 id.clone(),
                 ActiveRun {
-                    control: factory_runner::RunControlHandle::new(),
+                    control: Arc::new(factory_runner::RunControlHandle::new()),
                     record: launch.active_record(),
                     access: RunAccess::new(),
                     agents: Vec::new(),
@@ -1884,7 +1885,7 @@ states:
             PendingGate {
                 step_index: 0,
                 run_id: run_id.to_owned(),
-                control,
+                control: Arc::new(control),
                 kind: GateKind::Review,
             },
         );
@@ -1991,7 +1992,7 @@ states:
                 PendingGate {
                     step_index: 0,
                     run_id,
-                    control,
+                    control: Arc::new(control),
                     kind: GateKind::Review,
                 },
             );

@@ -49,8 +49,9 @@ use factory_workflows::{
 
 use crate::{
     AgentHold, AgentModules, GateDecision, RunAccess, RunControlHandle, RunHoldReport, RunnerError,
-    RunnerEvent, WorkflowRunRequest, apply_runner_event_to_view_data, spawn_workflow_run,
+    RunnerEvent, WorkflowRunRequest, apply_runner_event_to_view_data,
     steps::tests::{alone_at, finished, run_alone},
+    tests::{run_with, run_with_control},
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -405,37 +406,9 @@ fn module_request(
         resume: None,
         subagents: crate::SubagentSettings::default(),
         step_timeout: None,
-        test_hooks: crate::TestHooks::default(),
         parallel_steps: 4,
         keep_failed_lane_copies: false,
     }
-}
-
-/// Collects a run's events until it finishes, calling `on_event` with each as it arrives.
-fn run_with(
-    req: WorkflowRunRequest,
-    mut on_event: impl FnMut(&RunControlHandle, &RunnerEvent),
-) -> Vec<RunnerEvent> {
-    let (control, rx) = spawn_workflow_run(req);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut events = Vec::new();
-    loop {
-        let event = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(event) => event,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                control.stop();
-                panic!("the run didn't finish within 60s: {events:#?}");
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        on_event(&control, &event);
-        let done = matches!(event, RunnerEvent::RunFinished { .. });
-        events.push(event);
-        if done {
-            break;
-        }
-    }
-    events
 }
 
 fn run_finished(events: &[RunnerEvent]) -> (RunExecutionState, Option<String>, u64, bool) {
@@ -1795,14 +1768,15 @@ fn a_stopped_step_whose_turn_never_ends_is_given_up_on() {
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
     let (host, rec) = fake_host(temp.path(), caps(), script);
-    let mut req = module_request(
+    let req = module_request(
         &repo,
         vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
-    req.test_hooks.stop_times = Some((Duration::from_millis(10), Duration::from_millis(10)));
-    let events = run_with(req, |control, event| {
+    let mut control = RunControlHandle::new();
+    control.test_hooks.stop_times = Some((Duration::from_millis(10), Duration::from_millis(10)));
+    let events = run_with_control(req, control, |control, event| {
         if matches!(
             event,
             RunnerEvent::TranscriptAppended {

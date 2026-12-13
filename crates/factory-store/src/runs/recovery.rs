@@ -8,7 +8,7 @@ use super::{
     registry::runner_registry,
 };
 use factory_github::work_queue::QueueRunOutcome;
-use factory_runner::RunnerEvent;
+use factory_runner_api::RunnerEvent;
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_workflows::{
     RunExecutionState, RunStatusEvent, WorkflowDef,
@@ -128,7 +128,7 @@ fn project_saved(
                 .map_err(|_| "Cannot decode the saved history")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    saved.view = factory_runner::run_view_from_history(
+    saved.view = factory_runner_api::run_view_from_history(
         &saved.project_name,
         &saved.workflow_name,
         saved.run_number,

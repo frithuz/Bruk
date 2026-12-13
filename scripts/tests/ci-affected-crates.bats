@@ -363,6 +363,23 @@ EOF
   [ "$members" = "$on_disk" ]
 }
 
+@test "Linux tests the runner API and the desktop store and views stay independent of the worker" {
+  source "$SCRIPT"
+  in_list factory-runner-api "$DOMAIN_CRATES"
+  if ! command -v cargo >/dev/null; then
+    skip "needs cargo: run it through pnpm"
+  fi
+  # The store's own tests use real workers. Only normal dependencies reach the desktop.
+  local dependents
+  dependents="$(cd "$REPO_ROOT" && cargo tree --offline --locked --target aarch64-apple-darwin \
+    -p factory-desktop --features unreleased --edges normal --invert factory-runner --prefix none)"
+  grep -q '^factory-app ' <<<"$dependents"
+  if grep -Eq '^factory-(store |ui-)' <<<"$dependents"; then
+    echo "$dependents"
+    return 1
+  fi
+}
+
 @test "the crate lists name only workspace crates" {
   source "$SCRIPT"
   local crates crate entry mapped

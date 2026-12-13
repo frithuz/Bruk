@@ -1,0 +1,78 @@
+//! The desktop runner. Only the operator's side of a control handle escapes
+//! through the store interface. Steps and their cancellation stay here.
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, mpsc},
+};
+
+use factory_module_api::CancelToken;
+use factory_runner_api::{
+    GateDecision, Launch, RunControl, RunHandle, Runner, RunnerEvent, WorkflowRunRequest,
+};
+use factory_workflows::{journal::RecoveryAccess, run_hold::MergeConflict};
+
+use crate::{RunControlHandle, chart, lanes, recovery::Providers};
+
+pub struct LocalRunner;
+
+impl Runner for LocalRunner {
+    fn spawn(
+        &self,
+        request: WorkflowRunRequest,
+        launch: Launch,
+    ) -> (RunHandle, mpsc::Receiver<RunnerEvent>) {
+        let (control, events) = chart::spawn(request, launch);
+        (Arc::new(control), events)
+    }
+
+    fn recovery<'a>(
+        &'a self,
+        request: &'a WorkflowRunRequest,
+        cancel: &'a CancelToken,
+    ) -> Box<dyn RecoveryAccess + 'a> {
+        Box::new(Providers { request, cancel })
+    }
+
+    fn keep_lane_version(
+        &self,
+        conflict: &MergeConflict,
+        lane: &str,
+    ) -> Result<Vec<String>, String> {
+        lanes::keep_lane_version(conflict, lane)
+    }
+
+    fn remove_lane_copies(&self, copies: &[PathBuf]) {
+        lanes::remove_lane_copies(copies);
+    }
+}
+
+impl RunControl for RunControlHandle {
+    fn interrupt(&self) {
+        self.interrupt();
+    }
+
+    fn stop(&self) {
+        self.stop();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.is_stopped()
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.set_paused(paused);
+    }
+
+    fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool {
+        self.resolve_gate(gate_id, decision)
+    }
+
+    fn push_steering(&self, note: String) {
+        self.push_steering(note);
+    }
+
+    fn push_steering_to(&self, step_index: usize, note: String) {
+        self.push_steering_to(step_index, note);
+    }
+}

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use factory_module_api::commands::SelectedStep;
-use factory_runner::{
+use factory_runner_api::{
     GateDecision, RunnerEvent, apply_runner_event_to_view_data, approval_gate_id,
 };
 use factory_storage::PersistedWorkflowRun;

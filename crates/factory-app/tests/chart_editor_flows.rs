@@ -59,7 +59,7 @@ impl Fixture {
         let mut registry = Registry::new();
         registry.setup(move || {
             factory_store::replace_builtin_modules(factory_store::offline_builtin_modules());
-            factory_store::init_with_database_path(&db);
+            factory_store::init_with_database_path(&db, factory_runner::LocalRunner);
             factory_store::open_workflows_for_project(1);
             factory_store::chart_editor::open("ship");
         });

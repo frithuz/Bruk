@@ -94,8 +94,8 @@ pub(crate) fn default_selected_provider_id(prefs: &AppPreferences) -> String {
 impl Core {
     /// The agents the user added, and where the module host that runs their workflow steps and
     /// chat turns is kept. Each step and turn takes the host when its session opens.
-    pub(crate) fn agent_modules(&self) -> factory_runner::AgentModules {
-        factory_runner::AgentModules::new(
+    pub(crate) fn agent_modules(&self) -> factory_modules::AgentModules {
+        factory_modules::AgentModules::new(
             module_host_slot(),
             self.preferences
                 .agent_accounts()

@@ -19,6 +19,7 @@ doc = false
 factory-config.workspace = true
 factory-module-api.workspace = true
 factory-modules.workspace = true
+factory-runner-api.workspace = true
 factory-secrets.workspace = true
 factory-types.workspace = true
 factory-workflows.workspace = true

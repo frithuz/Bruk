@@ -1,0 +1,410 @@
+use std::{path::PathBuf, time::Duration};
+
+use factory_module_api::steps::StepKind;
+use factory_modules::{ChildOutcome, PermissionPrompt, PromptSettled};
+use factory_types::{AgentProviderId, DiffFileChange};
+use factory_workflows::{
+    run_hold::{AgentStepRef, HeldStep, StepAgent},
+    workflow_run::{RunExecutionState, StepTranscriptEntry},
+};
+
+use super::*;
+use crate::{AgentHold, PlannedStepSummary, RunHoldReport};
+
+fn path(text: &str) -> NodePath {
+    text.parse().expect("a node path")
+}
+
+/// A subagent's run goes where its start call was, takes its entries as they come, says when a
+/// queued one starts and how each ended, and counts toward the step's totals as it ends, until
+/// the step's own total (its subagents' included) replaces them (BRUK-113).
+#[test]
+fn subagent_events_build_their_runs_and_count_toward_the_step_as_they_end() {
+    use factory_types::SubagentRun;
+    let mut view = WorkflowRunViewData::empty("api", "Delegate");
+    let apply = |view: &mut WorkflowRunViewData, event: RunnerEvent| {
+        apply_runner_event_to_view_data(view, &event);
+    };
+    apply(
+        &mut view,
+        RunnerEvent::StepStarted {
+            step_index: 0,
+            node_path: path("lead"),
+            step_id: "lead".to_owned(),
+            title: "Lead the work".to_owned(),
+            actor_badge: "Claude".to_owned(),
+            attempt: None,
+            max_attempts: None,
+            agent_info: Box::default(),
+            git_info: Box::default(),
+        },
+    );
+    for (id, queued) in [("helper-1", false), ("helper-2", true)] {
+        apply(
+            &mut view,
+            RunnerEvent::TranscriptAppended {
+                step_index: 0,
+                node_path: path("lead"),
+                entry: StepTranscriptEntry::Subagent {
+                    run: SubagentRun::started(id, "helper", "Helper", "A part.", queued),
+                },
+            },
+        );
+    }
+    apply(
+        &mut view,
+        RunnerEvent::SubagentTranscriptAppended {
+            step_index: 0,
+            node_path: path("lead"),
+            child_id: "helper-1".to_owned(),
+            entry: StepTranscriptEntry::Notice {
+                message: "Bruk refused something.".to_owned(),
+            },
+        },
+    );
+    let finished = |id: &str, tokens: u64| RunnerEvent::SubagentFinished {
+        step_index: 0,
+        node_path: path("lead"),
+        subagent_id: "helper".to_owned(),
+        subagent_name: "Helper".to_owned(),
+        child_id: id.to_owned(),
+        outcome: ChildOutcome::Finished,
+        report: format!("{id} done."),
+        duration_ms: Some(1_500),
+        tokens_used: tokens,
+        cost_micros: 10_000,
+        cost_is_estimate: true,
+        tokens_unreported: false,
+    };
+    apply(&mut view, finished("helper-1", 110));
+    apply(
+        &mut view,
+        RunnerEvent::SubagentRunning {
+            step_index: 0,
+            node_path: path("lead"),
+            child_id: "helper-2".to_owned(),
+        },
+    );
+    let step = &view.steps[0];
+    let helper = step.subagents().next().unwrap();
+    assert_eq!(helper.status, SubagentStatus::Finished);
+    assert_eq!(helper.report, "helper-1 done.");
+    assert_eq!(helper.entries.len(), 1);
+    assert_eq!(
+        helper.status_line(),
+        "finished \u{b7} 0:01 \u{b7} 110 tok \u{b7} ~$0.01"
+    );
+    assert_eq!(
+        step.subagents().nth(1).unwrap().status,
+        SubagentStatus::Running
+    );
+    // The step counts what its subagents used as they end.
+    assert_eq!(step.progress.tokens_used, 110);
+    assert_eq!(step.progress.tokens, "110 tok");
+    assert_eq!(step.progress.cost_micros, 10_000);
+    assert!(step.progress.cost_is_estimate);
+
+    // Once the step is over, its total stands, and a subagent that never said how it ended is
+    // stopped.
+    apply(
+        &mut view,
+        RunnerEvent::StepFinished {
+            step_index: 0,
+            node_path: path("lead"),
+            status: RunStepStatus::Stopped,
+            duration_ms: 3_000,
+            output_preview: String::new(),
+            tokens_used: 1_160,
+            cost_micros: 40_000,
+            cost_is_estimate: false,
+            cost_unreported: false,
+        },
+    );
+    let step = &view.steps[0];
+    assert_eq!(step.progress.tokens_used, 1_160);
+    assert_eq!(step.progress.tokens, "1160 tok");
+    assert_eq!(step.progress.cost_micros, 40_000);
+    assert_eq!(
+        step.subagents().nth(1).unwrap().status,
+        SubagentStatus::Stopped
+    );
+}
+
+/// A subagent Bruk gave up on before its agent reported its tokens counts none, and its line
+/// says so rather than nothing (BRUK-160).
+#[test]
+fn a_subagent_given_up_on_before_it_reported_its_tokens_says_so() {
+    use factory_types::SubagentRun;
+    let mut view = WorkflowRunViewData::empty("api", "Delegate");
+    for event in [
+        RunnerEvent::StepStarted {
+            step_index: 0,
+            node_path: path("lead"),
+            step_id: "lead".to_owned(),
+            title: "Lead the work".to_owned(),
+            actor_badge: "Codex".to_owned(),
+            attempt: None,
+            max_attempts: None,
+            agent_info: Box::default(),
+            git_info: Box::default(),
+        },
+        RunnerEvent::TranscriptAppended {
+            step_index: 0,
+            node_path: path("lead"),
+            entry: StepTranscriptEntry::Subagent {
+                run: SubagentRun::started("helper-1", "helper", "Helper", "A part.", false),
+            },
+        },
+        RunnerEvent::SubagentFinished {
+            step_index: 0,
+            node_path: path("lead"),
+            subagent_id: "helper".to_owned(),
+            subagent_name: "Helper".to_owned(),
+            child_id: "helper-1".to_owned(),
+            outcome: ChildOutcome::Stopped,
+            report: "Helper was stopped before it finished.".to_owned(),
+            duration_ms: Some(61_000),
+            tokens_used: 0,
+            cost_micros: 0,
+            cost_is_estimate: false,
+            tokens_unreported: true,
+        },
+    ] {
+        apply_runner_event_to_view_data(&mut view, &event);
+    }
+    let step = &view.steps[0];
+    let helper = step.subagents().next().unwrap();
+    assert_eq!(helper.status, SubagentStatus::Stopped);
+    assert_eq!(
+        helper.status_line(),
+        "stopped before it reported its tokens \u{b7} 1:01"
+    );
+    assert_eq!(
+        helper.usage_label(),
+        "1:01 \u{b7} stopped before it reported its tokens"
+    );
+    assert_eq!(step.progress.tokens_used, 0);
+}
+
+/// A run's history saves each event as JSON tagged with its kind, and reads it back as it came
+/// (BRUK-165): transcripts, questions, subagents and holds included, but for a diff, whose
+/// files keep their paths and how many lines each gained and lost, without what changed in
+/// them.
+#[test]
+fn every_event_reads_back_from_a_runs_history_as_it_came_but_a_diffs_contents() {
+    use factory_types::{DiffLine, DiffLineKind};
+
+    let claude = AgentProviderId::from_static("claude");
+    let events = vec![
+        RunnerEvent::RunStarted {
+            run_id: "run-1".to_owned(),
+            run_number: 3,
+            branch_name: "agent/fix".to_owned(),
+            worktree_path: PathBuf::from("/tmp/run-1/worktree"),
+            is_isolated_worktree: true,
+            steps: vec![PlannedStepSummary {
+                step_id: "review".to_owned(),
+                node_path: path("review"),
+                title: "Review".to_owned(),
+                actor_badge: "Claude".to_owned(),
+                step_kind: "agent_task".to_owned(),
+            }],
+        },
+        RunnerEvent::ChartStarted {
+            diagram: Default::default(),
+        },
+        RunnerEvent::TranscriptAppended {
+            step_index: 0,
+            node_path: path("review"),
+            entry: StepTranscriptEntry::UserSteering {
+                message: "Look at the tests first".to_owned(),
+            },
+        },
+        RunnerEvent::PermissionRequested {
+            step_index: 0,
+            node_path: path("review"),
+            step_title: "Review".to_owned(),
+            provider: claude.clone(),
+            prompt: PermissionPrompt {
+                id: "perm-1".to_owned(),
+                agent: "Claude's subagent Scout (scout-1)".to_owned(),
+                tool_call_id: "t1".to_owned(),
+                title: "Fetch the docs".to_owned(),
+                kind: factory_module_api::agent::ToolKind::Fetch,
+                network_host: Some("docs.rs".to_owned()),
+                command: None,
+                escapes_sandbox: false,
+                working_dir: PathBuf::from("/tmp/run-1/worktree"),
+                timeout: Duration::from_secs(600),
+                subagent: Some(factory_modules::PromptSubagent {
+                    label: "Scout (scout-1)".to_owned(),
+                    parent: "Review".to_owned(),
+                }),
+            },
+        },
+        RunnerEvent::PermissionSettled {
+            step_index: 0,
+            node_path: path("review"),
+            prompt_id: "perm-1".to_owned(),
+            how: PromptSettled::TimedOut,
+        },
+        RunnerEvent::SubagentFinished {
+            step_index: 0,
+            node_path: path("review"),
+            subagent_id: "scout".to_owned(),
+            subagent_name: "Scout".to_owned(),
+            child_id: "scout-1".to_owned(),
+            outcome: ChildOutcome::Refused,
+            report: "Scout couldn't start.".to_owned(),
+            duration_ms: None,
+            tokens_used: 0,
+            cost_micros: 0,
+            cost_is_estimate: false,
+            tokens_unreported: false,
+        },
+        RunnerEvent::RunHeld {
+            report: Box::new(RunHoldReport {
+                checkout_attempts: None,
+                before: HeldStep {
+                    index: 0,
+                    title: "Review".to_owned(),
+                    path: path("review"),
+                },
+                blocked: AgentStepRef {
+                    step_id: "review".to_owned(),
+                    title: "Review".to_owned(),
+                    agent: StepAgent {
+                        provider: claude.clone(),
+                        model: Some("opus".to_owned()),
+                    },
+                },
+                hold: AgentHold {
+                    needs_sign_in: false,
+                    cause: "Claude's module is turned off".to_owned(),
+                },
+                ahead: Vec::new(),
+                quiet: Some(Duration::from_secs(900)),
+                quiet_subagents: vec!["Scout (scout-1)".to_owned()],
+                signed_out: false,
+                moved: None,
+                settings_changed: false,
+                merge_conflict: None,
+                resume: None,
+            }),
+        },
+        RunnerEvent::RunFinished {
+            workflow_started: true,
+            status: RunExecutionState::TimedOut,
+            total_duration_ms: 901_000,
+            total_tokens: 12,
+            total_cost_micros: 30,
+            cost_is_estimate: true,
+            estimated_cost_micros: 30,
+            cost_unreported: false,
+            summary: "Timed out at step 'Review'".to_owned(),
+            error: None,
+        },
+    ];
+    for event in &events {
+        let json = event.to_history_json().unwrap();
+        assert_eq!(
+            RunnerEvent::from_history_json(&json).unwrap(),
+            *event,
+            "{json}"
+        );
+    }
+    assert!(
+        events
+            .last()
+            .unwrap()
+            .to_history_json()
+            .unwrap()
+            .starts_with(r#"{"kind":"run_finished","#)
+    );
+
+    let diff = RunnerEvent::DiffUpdated {
+        diffs: vec![DiffFileChange {
+            path: "notes.txt".to_owned(),
+            additions: 2,
+            deletions: 1,
+            hunk_header: "@@ -1 +1,2 @@".to_owned(),
+            lines: vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: "the plan".to_owned(),
+            }],
+        }],
+    };
+    let json = diff.to_history_json().unwrap();
+    assert!(!json.contains("the plan"), "{json}");
+    assert_eq!(
+        RunnerEvent::from_history_json(&json).unwrap(),
+        RunnerEvent::DiffUpdated {
+            diffs: vec![DiffFileChange {
+                path: "notes.txt".to_owned(),
+                additions: 2,
+                deletions: 1,
+                ..DiffFileChange::default()
+            }],
+        }
+    );
+}
+
+#[test]
+fn a_run_starting_counts_its_usage_from_nothing() {
+    let mut view = WorkflowRunViewData::empty("repo", "Fix");
+    view.usage.spent_micros = 400_000;
+    view.usage.cost_unreported = true;
+    let started = RunnerEvent::RunStarted {
+        run_id: "run-1".to_owned(),
+        run_number: 1,
+        branch_name: "agent/fix".to_owned(),
+        worktree_path: PathBuf::from("/tmp/run-1/worktree"),
+        is_isolated_worktree: true,
+        steps: Vec::new(),
+    };
+    apply_runner_event_to_view_data(&mut view, &started);
+    assert_eq!(view.usage, RunUsage::default());
+}
+
+#[test]
+fn a_run_starting_gives_each_step_its_id_and_kind() {
+    let mut view = WorkflowRunViewData::empty("repo", "Fix");
+    let planned = |step_id: &str, step_kind: &str| PlannedStepSummary {
+        step_id: step_id.to_owned(),
+        node_path: path(step_id),
+        title: step_id.to_owned(),
+        actor_badge: String::new(),
+        step_kind: step_kind.to_owned(),
+    };
+    let started = RunnerEvent::RunStarted {
+        run_id: "run-1".to_owned(),
+        run_number: 1,
+        branch_name: "agent/fix".to_owned(),
+        worktree_path: PathBuf::from("/tmp/run-1/worktree"),
+        is_isolated_worktree: true,
+        steps: vec![
+            planned("plan", "agent_task"),
+            planned("test", "shell_command"),
+        ],
+    };
+    apply_runner_event_to_view_data(&mut view, &started);
+    let kinds: Vec<(&str, Option<StepKind>)> = view
+        .steps
+        .iter()
+        .map(|step| (step.step_id.as_str(), step.kind()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("plan", Some(StepKind::AgentTask)),
+            ("test", Some(StepKind::ShellCommand)),
+        ]
+    );
+
+    // A planned summary saved before steps had kinds still reads.
+    let old: PlannedStepSummary = serde_json::from_value(serde_json::json!({
+        "step_id": "plan", "title": "Plan", "actor_badge": "Agent"
+    }))
+    .unwrap();
+    assert_eq!(old.step_kind, "");
+}

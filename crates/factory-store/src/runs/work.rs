@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use factory_runner::RunnerEvent;
+use factory_runner_api::RunnerEvent;
 use factory_workflows::RunStepStatus;
 
 use crate::in_flight::{Activity, work_in_flight};
@@ -277,7 +277,8 @@ impl RunWork {
 
 #[cfg(test)]
 mod tests {
-    use factory_runner::{PromptSettled, RunnerEvent};
+    use factory_modules::PromptSettled;
+    use factory_runner_api::RunnerEvent;
     use factory_workflows::{NodePath, RunExecutionState};
 
     use super::*;

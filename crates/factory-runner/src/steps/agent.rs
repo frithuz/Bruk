@@ -107,12 +107,12 @@ const STOP_GIVE_UP: Duration = Duration::from_secs(5);
 /// How long Stop waits for the agent to end its turn before the host stops its processes, and how
 /// much longer the step waits for a stopped turn after that: [`STOP_GRACE`] and [`STOP_GIVE_UP`],
 /// unless a test set them.
-fn stop_times(request: &WorkflowRunRequest) -> (Duration, Duration) {
+fn stop_times(control: &crate::RunControlHandle) -> (Duration, Duration) {
     #[cfg(test)]
-    if let Some(times) = request.test_hooks.stop_times {
+    if let Some(times) = control.test_hooks.stop_times {
         return times;
     }
-    let _ = request;
+    let _ = control;
     (STOP_GRACE, STOP_GIVE_UP)
 }
 /// Lines of a tool's output kept in the transcript.
@@ -1159,7 +1159,7 @@ fn run_session(
     tx: mpsc::Sender<Signal>,
     rx: mpsc::Receiver<Signal>,
 ) -> SessionEnd {
-    let (stop_grace, stop_give_up) = stop_times(env.request);
+    let (stop_grace, stop_give_up) = stop_times(&env.control);
     // Children end before their parent, however its turn ends. What they did meanwhile comes in
     // on `rx`, so it's shown after.
     let close_children = |transcript: &mut StepTranscript<'_>| {

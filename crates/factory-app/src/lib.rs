@@ -57,7 +57,7 @@ pub fn App() -> impl IntoElement {
     if let Some(age_ms) = boot_log::process_age_ms() {
         boot_log::event("boot.app.mount.enter", &format!("proc_age_ms={age_ms:.1}"));
     }
-    store::init_default();
+    store::init_default(factory_runner::LocalRunner);
     let surface = app_surface();
     boot_log::schedule_main_thread_ready(|cb| {
         drop(nsh_core::prelude::run_on_main_thread(cb));
@@ -147,6 +147,7 @@ fn AppWithHome(props: AppWithHomeProps) -> impl IntoElement {
             cache_dir: PathBuf::from(&props.cache_dir),
         },
         store::PathLookup::ExplicitPath(OsString::from(&props.path_env_override)),
+        factory_runner::LocalRunner,
     );
     app_surface()
 }
@@ -164,8 +165,12 @@ fn AppWithDb(props: AppWithDbProps) -> impl IntoElement {
         Some(path_env) => store::init_with_database_path_and_path_lookup(
             std::path::Path::new(&props.db_path),
             store::PathLookup::ExplicitPath(OsString::from(path_env)),
+            factory_runner::LocalRunner,
         ),
-        None => store::init_with_database_path(std::path::Path::new(&props.db_path)),
+        None => store::init_with_database_path(
+            std::path::Path::new(&props.db_path),
+            factory_runner::LocalRunner,
+        ),
     }
     if props.open_menubar_popover {
         store::open_menubar_popover(None);

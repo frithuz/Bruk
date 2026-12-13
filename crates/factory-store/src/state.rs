@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use factory_config::{AppPreferences, BrukHome, HomeEnvironment};
+use factory_runner_api::Runner;
 use factory_secrets::{MemoryStore, SecretStore, default_secret_store};
 use factory_storage::ProjectDatabase;
 use factory_types::{AgentProviderId, CommandPath, ProjectId};
@@ -340,8 +341,21 @@ pub(crate) fn set_app_state(loaded: AppState) {
     });
 }
 
+/// Keep the runner with its surface across folder changes. Background work
+/// takes a clone on the UI thread before leaving this Bruk's runtime.
+pub(crate) fn runner() -> Arc<dyn Runner> {
+    global::<Option<Arc<dyn Runner>>>()
+        .with_untracked(Clone::clone)
+        .expect("store initialized with a workflow runner")
+}
+
+fn install_runner(runner: impl Runner + 'static) {
+    global::<Option<Arc<dyn Runner>>>().set(Some(Arc::new(runner)));
+}
+
 /// Initializes the per-surface store from the Bruk folder configured on this machine.
-pub fn init_default() {
+pub fn init_default(runner: impl Runner + 'static) {
+    install_runner(runner);
     let init_span = factory_logging::boot_log::span("boot.store.init_default");
     let loaded = AppState::from_system();
     let appearance = loaded.core.preferences.appearance.clone();
@@ -363,21 +377,31 @@ pub fn init_default() {
 }
 
 /// Initializes the per-surface store against an explicit SQLite DB path.
-pub fn init_with_database_path(path: &Path) {
-    init_with_database_path_and_path_lookup(path, PathLookup::SystemPath);
+pub fn init_with_database_path(path: &Path, runner: impl Runner + 'static) {
+    init_with_database_path_and_path_lookup(path, PathLookup::SystemPath, runner);
 }
 
 /// Initializes the per-surface store against an explicit SQLite DB path and the `PATH` helper CLIs
 /// are looked up on.
 /// Uses an isolated in-memory secret store so tests and custom DB paths never touch the OS
 /// keychain.
-pub fn init_with_database_path_and_path_lookup(path: &Path, path_lookup: PathLookup) {
+pub fn init_with_database_path_and_path_lookup(
+    path: &Path,
+    path_lookup: PathLookup,
+    runner: impl Runner + 'static,
+) {
+    install_runner(runner);
     open_from(OpenedFrom::Database(path.to_path_buf()), path_lookup);
 }
 
 /// Initializes the per-surface store by resolving the Bruk folder from an explicit environment
 /// (first-launch setup runs when no folder is configured there).
-pub fn init_with_home_environment(environment: HomeEnvironment, path_lookup: PathLookup) {
+pub fn init_with_home_environment(
+    environment: HomeEnvironment,
+    path_lookup: PathLookup,
+    runner: impl Runner + 'static,
+) {
+    install_runner(runner);
     open_from(OpenedFrom::Environment(environment), path_lookup);
 }
 
@@ -420,4 +444,24 @@ pub(crate) fn install_state(loaded: AppState) {
     // The host starts first, so the checks below wait for it rather than finding none.
     start_module_host();
     check_agents_async();
+}
+
+#[test]
+fn each_surface_keeps_the_runner_it_installed() {
+    use nsh_core::element::Runtime;
+
+    let first = Runtime::default();
+    let second = Runtime::default();
+    let original = {
+        let _entered = first.enter();
+        install_runner(factory_runner::LocalRunner);
+        runner()
+    };
+    {
+        let _entered = second.enter();
+        install_runner(factory_runner::LocalRunner);
+        assert!(!Arc::ptr_eq(&original, &runner()));
+    }
+    let _entered = first.enter();
+    assert!(Arc::ptr_eq(&original, &runner()));
 }

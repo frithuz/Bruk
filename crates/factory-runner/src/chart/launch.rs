@@ -1,22 +1,18 @@
 use super::*;
-use factory_workflows::{frozen::Frozen, registry::Registry};
-
-/// Fresh launches freeze the exact chart closure. Resume obtains the
-/// checkpoint from the journal, with only live bindings supplied anew.
-pub struct Launch {
-    pub frozen: Frozen,
-    pub registry: Registry,
-    pub journal: Option<Journal>,
-    pub store: Arc<dyn Store>,
-    pub task: String,
-    pub input_keys: Vec<factory_types::WorkKey>,
-}
+use factory_workflows::frozen::Frozen;
 
 pub fn spawn(
     request: WorkflowRunRequest,
     launch: Launch,
 ) -> (RunControlHandle, mpsc::Receiver<RunnerEvent>) {
-    let control = RunControlHandle::new();
+    spawn_with_control(request, launch, RunControlHandle::new())
+}
+
+pub(super) fn spawn_with_control(
+    request: WorkflowRunRequest,
+    launch: Launch,
+    control: RunControlHandle,
+) -> (RunControlHandle, mpsc::Receiver<RunnerEvent>) {
     let worker = control.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -43,30 +39,6 @@ pub fn spawn(
         }
     });
     (control, rx)
-}
-
-pub fn resume_info(host: &HostState) -> RunResume {
-    RunResume {
-        working_dir: host.working_dir.clone(),
-        branch_name: host.branch_name.clone(),
-        is_isolated_worktree: host.is_isolated_worktree,
-        diff_base_commit: host.diff_base_commit.clone(),
-        diff_base_snapshot: host.diff_base_snapshot.clone(),
-
-        next_step_index: host.next_step_index,
-        total_tokens: host.usage.tokens,
-        total_cost_micros: host.usage.spent_micros,
-        cost_is_estimate: host.usage.cost_is_estimate,
-        estimated_cost_micros: host.usage.estimated_micros,
-        cost_unreported: host.usage.cost_unreported,
-        elapsed_ms: host.elapsed_ms,
-        held_at_step: None,
-        pending_settings: host.pending_settings.first().cloned(),
-        other_settings: host.pending_settings.iter().skip(1).cloned().collect(),
-        gate_answers: host.gate_answers.clone(),
-        lane_copies: host.lane_copies.iter().map(|c| c.dir.clone()).collect(),
-        failed_step: None,
-    }
 }
 
 fn inputs(frozen: &Frozen, request: &WorkflowRunRequest) -> Result<Value, String> {

@@ -669,11 +669,16 @@ fn a_conflict_holds_the_run_until_its_resolved_and_resumed() {
 /// markers, and Resume goes on after the block.
 #[test]
 fn keeping_a_lanes_version_resolves_the_conflict() {
+    use factory_runner_api::Runner;
+
     let project = Project::new(conflicting_lanes);
     let (report, worktree) = held_at_a_conflict(&project);
     let conflict = report.merge_conflict.clone().unwrap();
-    assert!(keep_lane_version(&conflict, "nope").is_err());
-    assert_eq!(keep_lane_version(&conflict, "two").unwrap(), ["app.ts"]);
+    assert!(LocalRunner.keep_lane_version(&conflict, "nope").is_err());
+    assert_eq!(
+        LocalRunner.keep_lane_version(&conflict, "two").unwrap(),
+        ["app.ts"]
+    );
     assert_eq!(
         fs::read_to_string(worktree.join("app.ts")).unwrap(),
         "export const a = 2;\n"

@@ -2,7 +2,6 @@
 //! approval gate signaling, and live `git diff` capture.
 
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
@@ -15,24 +14,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use factory_config::{
-    SandboxNetworkPolicy,
-    inbox::ReviewFileStat,
-    mcp::{McpOrigin, McpProblem},
-};
-use factory_module_api::{CancelToken, issues::IssueProject};
-use factory_modules::{ChildOutcome, worktrees};
+use factory_module_api::CancelToken;
+use factory_modules::worktrees;
 use factory_secrets::{
-    CancellationToken, ResolvedSecrets, RunSecretsCache, SecretProblem, SecretRedactor,
-    SecretResolver, SecretsCache,
+    CancellationToken, ResolvedSecrets, RunSecretsCache, SecretRedactor, SecretsCache,
 };
-use factory_types::{
-    AgentProviderId, CommandPath, DiffFileChange, GateChoice, ProjectId, ProjectSandboxMode,
-    ProviderLabel, ResolvedCommandPath, SubagentEnd, SubagentStatus,
-};
+use factory_types::{ProviderLabel, ResolvedCommandPath};
 use factory_workflows::{
     definitions::{BrukCatalog, WorkflowDef},
     node_path::NodePath,
@@ -41,11 +30,7 @@ use factory_workflows::{
         StepAgentDefaults,
     },
     run_status::{RunHold, RunStatusEvent},
-    step_context::default_step_runtime_dir,
-    workflow_run::{
-        RunExecutionState, RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo,
-        StepOutputChip, StepProgressInfo, StepTranscriptEntry, WorkflowRunViewData,
-    },
+    workflow_run::{RunExecutionState, RunStepStatus, RunUsage, StepTranscriptEntry},
 };
 
 #[cfg(test)]
@@ -54,6 +39,7 @@ pub mod chart;
 pub(crate) mod chart_lanes;
 mod git;
 mod lanes;
+mod local;
 #[cfg(test)]
 mod machine_tests;
 #[cfg(test)]
@@ -70,18 +56,17 @@ pub use lanes::{conflicts_left, keep_lane_version, remove_lane_copies};
 use steps::{RunUsageTotals, Step, StepEnv, StepInput, StepOutput, StepResult};
 
 pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, PromptSettled};
+use factory_runner_api::held_as;
+pub use factory_runner_api::{
+    AgentHold, GateDecision, LANE_COPY_PREFIX, PlannedStepSummary, RUN_WORKTREE_DIR, RunAccess,
+    RunHoldReport, RunIssueSource, RunRetryReport, RunnerEvent, WorkflowRunRequest,
+    apply_runner_event_to_view_data, approval_gate_id, run_view_from_history,
+};
+pub use local::LocalRunner;
 
 /// The file in a run's runtime directory that holds the scratch git index its diffs are taken
 /// with, so taking them never writes the repository's own index.
 const RUN_DIFF_INDEX_FILE: &str = "diff-index";
-
-/// The folder of a run's runtime directory (`runs/<run_id>`) its isolated worktree is checked
-/// out in.
-pub const RUN_WORKTREE_DIR: &str = "worktree";
-
-/// What the names of the folders of a run's runtime directory its parallel blocks' writing lanes
-/// work in start with (`lane-<block>-<lane>`, BRUK-176).
-pub const LANE_COPY_PREFIX: &str = "lane-";
 
 /// Errors produced by workflow runner setup or execution.
 #[derive(Debug, Error)]
@@ -123,68 +108,6 @@ pub enum RunnerError {
     /// waits again, as the same step, once the run goes on.
     #[error("the run was held while this gate waited")]
     HeldAtGate,
-}
-
-/// Why an agent or model can't run a step now, as Bruk's settings say. A run stops before its
-/// next step when a step it will definitely reach uses one, rather than failing at that step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentHold {
-    /// The agent needs signing in (or installing) again, rather than the run being frozen.
-    pub needs_sign_in: bool,
-    /// What can't be reached, naming the agent or the model.
-    pub cause: String,
-}
-
-impl AgentHold {
-    /// How a run held for this is held.
-    pub fn held_as(&self) -> RunHold {
-        if self.needs_sign_in {
-            RunHold::NeedsSignIn
-        } else {
-            RunHold::Frozen
-        }
-    }
-
-    /// The state a run held for this takes.
-    pub fn state(&self) -> RunExecutionState {
-        self.held_as().state()
-    }
-}
-
-/// Which agents and models can't run a step now, kept up to date by whoever started the run
-/// while it goes (Bruk follows agents being added and removed, modules turned on and off, agents
-/// signing in and out, and the models they list). The run looks before each step.
-#[derive(Clone, Default)]
-pub struct RunAccess(Arc<Mutex<BTreeMap<StepAgent, AgentHold>>>);
-
-impl RunAccess {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Says which agents and models can't run a step now: any not in `holds` can.
-    pub fn set(&self, holds: BTreeMap<StepAgent, AgentHold>) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = holds;
-    }
-
-    /// Why `agent` can't run a step now, if it can't.
-    pub fn hold_for(&self, agent: &StepAgent) -> Option<AgentHold> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(agent)
-            .cloned()
-    }
-}
-
-impl std::fmt::Debug for RunAccess {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let holds = self.0.lock().map(|holds| holds.len()).unwrap_or_default();
-        f.debug_struct("RunAccess").field("holds", &holds).finish()
-    }
 }
 
 /// Where a run stopped before a step it can't go on to, as [`RunnerError::Held`] carries it up
@@ -255,272 +178,24 @@ impl RunHeldAt {
     }
 }
 
-/// What a run that stopped before a step, or was held at one, reports
-/// ([`RunnerEvent::RunHeld`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunHoldReport {
-    /// Exhausted pull request checkout, before the workflow could start.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkout_attempts: Option<u16>,
-    /// The step it stopped before, or the agent step that timed out or found its agent signed
-    /// out, which going on runs again.
-    pub before: HeldStep,
-    /// The first step ahead that can't run, and why; the step itself when it timed out or found
-    /// its agent signed out.
-    pub blocked: AgentStepRef,
-    pub hold: AgentHold,
-    /// Every agent step the run will definitely reach, the one it is held at included.
-    pub ahead: Vec<AgentStepRef>,
-    /// Set when the step `before` timed out (BRUK-116): its agent sent nothing for this long.
-    pub quiet: Option<Duration>,
-    /// For a step `before` that timed out while its agent waited for subagents: the ones still
-    /// running, which had gone quiet too (BRUK-123), as people read them (`Reviewer
-    /// (reviewer-1)`).
-    pub quiet_subagents: Vec<String>,
-    /// Set when the step `before` found its agent signed out (BRUK-117), itself or through one of
-    /// its subagents (BRUK-126), so whoever started the run checks the agent again at once.
-    pub signed_out: bool,
-    /// Set when the step `before`, read-only, moved its checkout in a way Bruk doesn't undo
-    /// (BRUK-131): what its agent did, for people to read after its name.
-    pub moved: Option<String>,
-    /// Set when the run stopped before the agent step `before` because an earlier step changed the
-    /// agents' settings, hooks or rules (BRUK-154): `resume` has the change.
-    pub settings_changed: bool,
-    /// Set when the run is held at the join of the parallel block `before` names, as its lanes'
-    /// changes conflict (BRUK-176): the files and the lanes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge_conflict: Option<MergeConflict>,
-    /// Where it goes on from; `None` when it stopped before it started.
-    pub resume: Option<RunResume>,
-}
-
-impl RunHoldReport {
-    /// How the run is held.
-    pub fn held_as(&self) -> RunHold {
-        held_as(
-            &self.hold,
-            self.quiet,
-            self.settings_changed,
-            self.merge_conflict.is_some(),
-        )
-    }
-
-    /// The state the run is held in.
-    pub fn state(&self) -> RunExecutionState {
-        self.held_as().state()
-    }
-}
-
-/// What a run that failed at a step that can run again reports ([`RunnerEvent::RunFailedAtStep`],
-/// BRUK-250): the step, and where Retry Step runs it again from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunRetryReport {
-    /// The step it failed at: its run-view row, its name and its place in the workflow.
-    pub step: HeldStep,
-    /// Where the run was as the step started ([`RunResume::failed_step`] says what step it is).
-    pub resume: RunResume,
-}
-
-/// Timed out when the step went quiet, a merge conflict when a parallel block's lanes' changes
-/// conflict, waiting for its settings change to be kept or undone when an earlier step changed the
-/// agents' settings, and otherwise as the agent hold says.
-fn held_as(
-    hold: &AgentHold,
-    quiet: Option<Duration>,
-    settings_changed: bool,
-    merge_conflict: bool,
-) -> RunHold {
-    if quiet.is_some() {
-        RunHold::TimedOut
-    } else if merge_conflict {
-        RunHold::MergeConflict
-    } else if settings_changed {
-        RunHold::SettingsChanged
-    } else {
-        hold.held_as()
-    }
-}
-
-/// Complete configuration passed to [`spawn_workflow_run`].
-#[derive(Debug, Clone)]
-pub struct WorkflowRunRequest {
-    pub run_id: String,
-    pub run_number: u32,
-    pub project_id: ProjectId,
-    pub project_name: String,
-    pub project_root: PathBuf,
-    pub default_branch: String,
-    pub workflow: WorkflowDef,
-    pub catalog: BrukCatalog,
-    pub inputs: BTreeMap<String, String>,
-    /// Tracker item selected for this run, absent for ad hoc runs.
-    pub work_key: Option<factory_types::WorkKey>,
-    /// Private checkout metadata for a pull request, separate from template inputs.
-    pub pull_request: Option<factory_module_api::issues::PullRequest>,
-    pub checkout_retry: factory_types::CheckoutRetrySettings,
-    /// The key the run's issue's source names it by
-    /// ([`Issue::key`](factory_module_api::issues::Issue::key), `MKT-12`), which the issue steps
-    /// name it by. `None` names it `#<number>`.
-    pub issue_key: Option<String>,
-    /// The configured source matching the saved work key. Missing for ad hoc runs
-    /// and when the original connection is no longer configured.
-    pub issue_source: Option<RunIssueSource>,
-    /// Optional off-UI-thread secret resolver for Env & Internal secrets.
-    pub secret_resolver: Option<Arc<SecretResolver>>,
-    pub default_provider: AgentProviderId,
-    pub default_sandbox: ProjectSandboxMode,
-    pub model_override: Option<String>,
-    pub use_isolated_worktrees: bool,
-    pub branch_prefix: String,
-    pub project_env: BTreeMap<String, String>,
-    /// The default `PATH` for shell steps, agents and module steps, read once at run start.
-    /// With `inherit_host_path` the run uses the login shell's `PATH`, otherwise Bruk's own.
-    /// A `PATH` in `project_env` or a shell step's `env:` overrides it.
-    pub command_path: CommandPath,
-    /// `SSH_AUTH_SOCK` from Settings › Advanced for shell steps, agents and Git commands.
-    pub ssh_auth_sock: Option<String>,
-    pub runtime_root: Option<PathBuf>,
-    /// The module host that runs every agent step.
-    pub agent_modules: AgentModules,
-    /// How workspace-write steps answer network requests and sandbox escapes: the project's
-    /// policy.
-    pub sandbox_network: SandboxNetworkPolicy,
-    /// Which agents and models can't run a step now. The run stops before its next step when a
-    /// step it will definitely reach uses one (BRUK-105, BRUK-169).
-    pub access: RunAccess,
-    /// Where a run that stopped before a step goes on from: its checkout, its positions in
-    /// `workflow`'s graph and what its steps gave. `None` starts the run.
-    pub resume: Option<RunResume>,
-    /// How many subagents an agent step runs at once, and how long one wait for them lasts.
-    pub subagents: SubagentSettings,
-    /// How long an agent step's agent may send nothing before Bruk stops the step and holds the
-    /// run as timed out (BRUK-116): the project's step timeout. Time a question waits for a
-    /// person doesn't count, nor usage reports (BRUK-152), and what the step's subagents do counts
-    /// as the step's, though while they run, only the agent's own tool calls and questions do of
-    /// what it sends. `None` never times a step out.
-    pub step_timeout: Option<Duration>,
-    /// How many steps run at once at most (BRUK-175), besides the approval gates waiting for a
-    /// person: the workflow's `max_parallel_steps`, else the project's, else Preferences'.
-    pub parallel_steps: usize,
-    /// Whether the copies of the run's files that parallel blocks' writing lanes worked in, and
-    /// whose changes weren't kept, stay once the run fails or is stopped (BRUK-176): Settings ›
-    /// Advanced › Keep failed git worktrees. Once it succeeds, they go.
-    pub keep_failed_lane_copies: bool,
-    /// What this crate's tests change about how the run waits ([`TestHooks`]).
-    #[cfg(test)]
-    pub(crate) test_hooks: TestHooks,
-}
-
 /// What this crate's tests change about how a run waits, so that they needn't wait it out.
 #[cfg(test)]
 #[derive(Clone, Default)]
-pub(crate) struct TestHooks {
+struct TestHooks {
     /// Advances the test clock between pull request checkout attempts.
-    pub(crate) checkout_wait: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
+    checkout_wait: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
     /// How long an agent step's Stop waits for its turn to end before the host stops the agent's
     /// processes, and how much longer the step waits for the turn after that, rather than five
     /// seconds each.
-    pub(crate) stop_times: Option<(Duration, Duration)>,
+    stop_times: Option<(Duration, Duration)>,
     /// How long a shell step reads what its command printed once the command has exited, rather
     /// than [`factory_types::DEFAULT_DRAIN_TIMEOUT`].
-    pub(crate) shell_drain_timeout: Option<Duration>,
-}
-
-#[cfg(test)]
-impl std::fmt::Debug for TestHooks {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TestHooks")
-            .field("checkout_wait", &self.checkout_wait.is_some())
-            .field("stop_times", &self.stop_times)
-            .field("shell_drain_timeout", &self.shell_drain_timeout)
-            .finish()
-    }
+    shell_drain_timeout: Option<Duration>,
 }
 
 /// How a run's agent steps run their subagents (BRUK-111): how many at once (the workflow's own
 /// setting, else the project's, else Preferences') and how long one wait for them lasts.
 pub use factory_modules::SubagentSettings;
-
-/// The issue source a run's issue comes from, for the issue steps.
-#[derive(Debug, Clone)]
-pub struct RunIssueSource {
-    /// The connection within this project, as recorded on the work key.
-    pub source_id: factory_types::ProjectSourceId,
-    /// The module's issue source id (`github`).
-    pub id: String,
-    /// Its name, for the steps' details (`GitHub Issues`).
-    pub name: String,
-    /// The name of the module it comes from (`GitHub`).
-    pub module_name: String,
-    /// The project, as the source is told about it.
-    pub project: IssueProject,
-}
-
-impl RunIssueSource {
-    /// Resolve the original project connection, independent of source order or module ID.
-    pub fn for_work(
-        key: &factory_types::WorkKey,
-        sources: impl IntoIterator<Item = Self>,
-    ) -> Option<Self> {
-        sources
-            .into_iter()
-            .find(|source| source.source_id == key.source_id)
-    }
-}
-
-impl GateDecision {
-    /// The decision as a held run keeps it (BRUK-175): `None` for one only a live run takes.
-    pub fn answer(&self) -> Option<GateAnswer> {
-        match self {
-            Self::Approve { note } => Some(GateAnswer::Approve { note: note.clone() }),
-            Self::RequestChanges { note } => {
-                Some(GateAnswer::RequestChanges { note: note.clone() })
-            }
-            Self::Choice { id, note } => Some(GateAnswer::Choice {
-                id: id.clone(),
-                note: note.clone(),
-            }),
-            Self::Stop | Self::StartWithout { .. } => None,
-        }
-    }
-}
-
-impl From<&GateAnswer> for GateDecision {
-    fn from(answer: &GateAnswer) -> Self {
-        match answer {
-            GateAnswer::Approve { note } => Self::Approve { note: note.clone() },
-            GateAnswer::RequestChanges { note } => Self::RequestChanges { note: note.clone() },
-            GateAnswer::Choice { id, note } => Self::Choice {
-                id: id.clone(),
-                note: note.clone(),
-            },
-        }
-    }
-}
-
-/// Decision supplied by the operator to unblock a suspended approval gate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GateDecision {
-    Approve {
-        note: Option<String>,
-    },
-    RequestChanges {
-        note: Option<String>,
-    },
-    /// One of the approval gate's own choices (BRUK-171), by its id, which a gate with choices
-    /// takes in place of `Approve` and `RequestChanges`.
-    Choice {
-        id: String,
-        note: Option<String>,
-    },
-    Stop,
-    /// At a step waiting for MCP servers its agent couldn't start
-    /// ([`RunnerEvent::McpServersBlocked`]): start it again without these, rather than without
-    /// all of them as `Approve` does. Anywhere else it stops the run, as `Stop` does.
-    StartWithout {
-        servers: Vec<String>,
-    },
-}
 
 /// A gate waiting for a decision: an approval gate, or an agent step asking what to do.
 #[derive(Default)]
@@ -644,6 +319,8 @@ impl Drop for SteeringWake {
 #[derive(Clone)]
 pub struct RunControlHandle {
     shared: Arc<ControlShared>,
+    #[cfg(test)]
+    test_hooks: TestHooks,
     /// The step this handle is for, for a step's own handle.
     step: Option<(usize, Arc<StepStop>)>,
     /// The gate this handle opened last, for [`Self::wait_for_gate`] to wait at.
@@ -682,6 +359,8 @@ impl RunControlHandle {
 
     pub fn new() -> Self {
         Self {
+            #[cfg(test)]
+            test_hooks: TestHooks::default(),
             shared: Arc::new(ControlShared {
                 interrupted: AtomicBool::new(false),
                 paused: AtomicBool::new(false),
@@ -1022,6 +701,8 @@ impl RunControlHandle {
             .expect("steps mutex poisoned")
             .insert(index, Arc::clone(&step));
         RunControlHandle {
+            #[cfg(test)]
+            test_hooks: self.test_hooks.clone(),
             shared: Arc::clone(&self.shared),
             step: Some((index, step)),
             opened: Arc::default(),
@@ -1074,398 +755,12 @@ impl RunControlHandle {
     }
 }
 
-/// The Inbox item for an approval gate, stable across holds and resumes.
-pub fn approval_gate_id(run_id: &str, step_index: usize) -> String {
-    format!("gate-{run_id}-{step_index}")
-}
-
-/// Summary of one planned step emitted when a run starts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlannedStepSummary {
-    pub step_id: String,
-    /// Where the step is in the workflow (BRUK-164); empty in a summary an older Bruk saved.
-    #[serde(default, skip_serializing_if = "NodePath::is_empty")]
-    pub node_path: NodePath,
-    pub title: String,
-    pub actor_badge: String,
-    /// What kind of step it is, as [`StepKind`](factory_module_api::steps::StepKind) writes it;
-    /// empty for a module step whose source names no step type.
-    #[serde(default)]
-    pub step_kind: String,
-}
-
-/// Live events emitted by the local workflow runner for UI streaming and persistence.
-///
-/// Every event about a step names it twice (BRUK-164): by `step_index`, the order steps started
-/// in, which the run view numbers its steps by, and by `node_path`, its place in the workflow,
-/// which stays the same in every attempt of a loop.
-///
-/// A run's history saves each one as JSON, tagged with its `kind` (BRUK-165): see
-/// [`RunnerEvent::for_history`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RunnerEvent {
-    ChartStarted {
-        diagram: factory_workflows::chart::diagram::Diagram,
-    },
-    RunStarted {
-        run_id: String,
-        run_number: u32,
-        branch_name: String,
-        worktree_path: PathBuf,
-        /// The run works in a worktree of its own at `worktree_path`, rather than in the
-        /// project's checkout.
-        is_isolated_worktree: bool,
-        steps: Vec<PlannedStepSummary>,
-    },
-    /// A step is running. An agent step that waited for Bruk's agents to start is announced
-    /// again once they have, with the module that runs it in its `agent_info`.
-    StepStarted {
-        step_index: usize,
-        node_path: NodePath,
-        step_id: String,
-        title: String,
-        actor_badge: String,
-        attempt: Option<u32>,
-        max_attempts: Option<u32>,
-        agent_info: Box<StepAgentInfo>,
-        git_info: Box<StepGitInfo>,
-    },
-    TranscriptAppended {
-        step_index: usize,
-        node_path: NodePath,
-        entry: StepTranscriptEntry,
-    },
-    /// An MCP server didn't reach a step (also appended to its transcript), for notifications.
-    McpProblem {
-        step_index: usize,
-        node_path: NodePath,
-        step_title: String,
-        problem: McpProblem,
-    },
-    /// A secret or secret manager failed during preflight or step execution. `step_index` and
-    /// `node_path` are `None` for a problem found before any step, with the workflow's name for
-    /// `step_title`.
-    SecretProblem {
-        step_index: Option<usize>,
-        node_path: Option<NodePath>,
-        step_title: String,
-        problem: SecretProblem,
-    },
-    /// An agent failed to start an MCP server it was given (also sent as an `McpProblem`),
-    /// for the server's last error in the project's MCP view.
-    McpServerFailed {
-        node_path: NodePath,
-        step_title: String,
-        provider: AgentProviderId,
-        server: String,
-        reason: String,
-    },
-    /// MCP servers that started for a step, so earlier notifications about them can clear.
-    McpServersReady {
-        provider: AgentProviderId,
-        servers: Vec<(String, McpOrigin)>,
-    },
-    /// The agent of a step running through its module couldn't start MCP servers the step
-    /// needs, and the step waits for the user: [`RunControlHandle::resolve_gate`] with `gate_id`
-    /// and `GateDecision::Approve` ("Start without all of them") starts the step again without
-    /// them, `GateDecision::StartWithout` without the ones it names, anything else ends it, and
-    /// Stop ends the run.
-    McpServersBlocked {
-        gate_id: String,
-        step_index: usize,
-        node_path: NodePath,
-        step_title: String,
-        provider: AgentProviderId,
-        /// The servers, by name.
-        servers: Vec<String>,
-    },
-    /// The session of a step running through its module didn't open within `after_secs`,
-    /// whatever its MCP servers were doing, and the step waits for the user:
-    /// [`RunControlHandle::resolve_gate`] with `gate_id` and `GateDecision::Approve` ("Try Again")
-    /// opens it again, anything else fails the step, and Stop ends the run.
-    SessionOpenTimedOut {
-        gate_id: String,
-        step_index: usize,
-        node_path: NodePath,
-        step_title: String,
-        provider: AgentProviderId,
-        after_secs: Option<u64>,
-    },
-    /// A step the run skips (BRUK-173): it is in a case of a branch that took another case, or
-    /// none. It takes the run view's next number, as a step that runs does.
-    StepSkipped {
-        step_index: usize,
-        node_path: NodePath,
-        step_id: String,
-        title: String,
-        actor_badge: String,
-        #[serde(default)]
-        step_kind: String,
-        /// Where the branch is that took another case.
-        branch: NodePath,
-    },
-    /// A step that waited for the user carries on.
-    StepResumed {
-        step_index: usize,
-        node_path: NodePath,
-    },
-    /// No host work is active. The machine awaits its next timer or an
-    /// external event. Concurrent invocations continue to show as running.
-    MachineWaiting {
-        wait_ms: Option<u64>,
-    },
-    MachineWaitOver,
-    /// The agent of a step running through its module asks for something the project's network
-    /// policy leaves to people (a host to reach, a command to run outside its sandbox), and the
-    /// step's turn waits until they answer through
-    /// [`ModuleHost::answer_permission`](factory_modules::ModuleHost::answer_permission) with
-    /// `prompt.id`, or until the prompt's wait runs out. People can only allow it once.
-    PermissionRequested {
-        step_index: usize,
-        node_path: NodePath,
-        step_title: String,
-        provider: AgentProviderId,
-        prompt: PermissionPrompt,
-    },
-    /// A [`RunnerEvent::PermissionRequested`] question no longer waits: answered, denied when
-    /// nobody answered in time, or withdrawn because the turn stopped.
-    PermissionSettled {
-        step_index: usize,
-        node_path: NodePath,
-        prompt_id: String,
-        how: PromptSettled,
-    },
-    /// A queued subagent of the step's agent started running (BRUK-113). Its run was put in the
-    /// step's transcript, where its start call was, with a [`StepTranscriptEntry::Subagent`].
-    SubagentRunning {
-        step_index: usize,
-        node_path: NodePath,
-        child_id: String,
-    },
-    /// A subagent of the step's agent did something: one of its replies, tool calls or notices,
-    /// for its run in the step's transcript (BRUK-113).
-    SubagentTranscriptAppended {
-        step_index: usize,
-        node_path: NodePath,
-        /// The child's own id (`reviewer-1`).
-        child_id: String,
-        entry: StepTranscriptEntry,
-    },
-    /// A subagent the step's agent started has ended, with its report from Bruk's record of it.
-    /// What it used is in the step's `StepFinished` too; this keeps it per subagent, and counts
-    /// toward the step's totals while it runs.
-    SubagentFinished {
-        step_index: usize,
-        node_path: NodePath,
-        /// Its Bruk agent's id (`reviewer`).
-        subagent_id: String,
-        /// Its name (`Reviewer`).
-        subagent_name: String,
-        /// The child's own id (`reviewer-1`).
-        child_id: String,
-        outcome: ChildOutcome,
-        /// What it reported, redacted: its final reply, or why it has none.
-        report: String,
-        /// How long it ran; `None` for one that never started.
-        duration_ms: Option<u64>,
-        tokens_used: u64,
-        /// In millionths of a dollar.
-        cost_micros: u64,
-        cost_is_estimate: bool,
-        /// Bruk gave up on it before its agent reported its tokens, so `tokens_used` counts none
-        /// of what it used (BRUK-160).
-        tokens_unreported: bool,
-    },
-    /// A step's status changed outside its execution, such as when its lane stopped on resume.
-    StepStatusChanged {
-        /// The step occupying a newly reserved row, when the run held before it started.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        planned: Option<PlannedStepSummary>,
-        step_index: usize,
-        node_path: NodePath,
-        status: RunStepStatus,
-        output_preview: String,
-    },
-    StepFinished {
-        step_index: usize,
-        node_path: NodePath,
-        status: RunStepStatus,
-        duration_ms: u64,
-        output_preview: String,
-        tokens_used: u64,
-        /// What the step's agent or service reported it cost, in millionths of a dollar.
-        cost_micros: u64,
-        /// `cost_micros` is an agent's own figure at list prices rather than billed.
-        cost_is_estimate: bool,
-        /// The step, or one of its subagents, used tokens without reporting a cost, so
-        /// `cost_micros` covers only the rest.
-        cost_unreported: bool,
-    },
-    DiffUpdated {
-        diffs: Vec<DiffFileChange>,
-    },
-    /// What a writing lane of a parallel block has changed in its copy of the run's files so far,
-    /// from where its block started (BRUK-176), in place of what it had changed before; once the
-    /// block joins, what it changed in the end.
-    LaneDiffUpdated {
-        /// The block's place in the workflow.
-        block: NodePath,
-        /// Its name.
-        block_name: String,
-        /// The lane's id.
-        lane: String,
-        diffs: Vec<DiffFileChange>,
-    },
-    ApprovalRequested {
-        gate_id: String,
-        step_index: usize,
-        node_path: NodePath,
-        step_title: String,
-        prompt: String,
-        branch_name: String,
-        base_branch: String,
-        diff_summary: Vec<ReviewFileStat>,
-        /// The gate's own choices, which it offers in place of Approve and Request Changes
-        /// (BRUK-171): [`RunControlHandle::resolve_gate`] takes only `GateDecision::Choice`
-        /// with one of their ids, or Stop. Empty for a gate that offers those two.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        choices: Vec<GateChoice>,
-    },
-    /// The run stopped before a step, as a step it will definitely reach uses an agent or model that
-    /// can't be reached, or at an agent step that went quiet for the project's step timeout or
-    /// found its agent signed out. Its [`RunnerEvent::RunFinished`] follows, frozen, needing
-    /// sign-in or timed out. The report's `before` names the step, its place in the workflow
-    /// included.
-    RunHeld {
-        report: Box<RunHoldReport>,
-    },
-    /// A shell command or issue comment has a saved pre-dispatch checkpoint
-    /// for an explicitly requested retry in the same row.
-    RunFailedAtStep {
-        report: Box<RunRetryReport>,
-    },
-    /// A run that stopped before a step goes on from it, in its own checkout.
-    RunResumed {
-        step_index: usize,
-        /// Where the step it goes on from is in the workflow; empty for a run an older Bruk held.
-        node_path: NodePath,
-        branch_name: String,
-        /// It failed at that step, and Retry Step runs it again (BRUK-250).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        retried: bool,
-    },
-    RunFinished {
-        /// The workflow reached execution after checkout and preflight.
-        #[serde(default)]
-        workflow_started: bool,
-        status: RunExecutionState,
-        total_duration_ms: u64,
-        total_tokens: u64,
-        /// What the run's steps reported it cost, in millionths of a dollar.
-        total_cost_micros: u64,
-        /// Some of `total_cost_micros` is an agent's own figure at list prices rather than
-        /// billed.
-        cost_is_estimate: bool,
-        /// How much of `total_cost_micros` is such an estimate.
-        estimated_cost_micros: u64,
-        /// Some of the run's steps used tokens without reporting a cost, so
-        /// `total_cost_micros` covers only the others.
-        cost_unreported: bool,
-        summary: String,
-        error: Option<String>,
-    },
-}
-
-impl RunnerEvent {
-    /// Where the step (or the loop) the event is about is in the workflow; `None` for an event
-    /// about the whole run, or a secret problem found before any step.
-    pub fn node_path(&self) -> Option<&NodePath> {
-        match self {
-            Self::StepStarted { node_path, .. }
-            | Self::StepSkipped { node_path, .. }
-            | Self::TranscriptAppended { node_path, .. }
-            | Self::McpProblem { node_path, .. }
-            | Self::McpServerFailed { node_path, .. }
-            | Self::McpServersBlocked { node_path, .. }
-            | Self::SessionOpenTimedOut { node_path, .. }
-            | Self::StepResumed { node_path, .. }
-            | Self::PermissionRequested { node_path, .. }
-            | Self::PermissionSettled { node_path, .. }
-            | Self::SubagentRunning { node_path, .. }
-            | Self::SubagentTranscriptAppended { node_path, .. }
-            | Self::SubagentFinished { node_path, .. }
-            | Self::StepFinished { node_path, .. }
-            | Self::StepStatusChanged { node_path, .. }
-            | Self::ApprovalRequested { node_path, .. }
-            | Self::RunResumed { node_path, .. } => Some(node_path),
-            Self::SecretProblem { node_path, .. } => node_path.as_ref(),
-            Self::RunHeld { report } => Some(&report.before.path),
-            Self::RunFailedAtStep { report } => Some(&report.step.path),
-            Self::MachineWaiting { .. }
-            | Self::MachineWaitOver
-            | Self::ChartStarted { .. }
-            | Self::RunStarted { .. }
-            | Self::McpServersReady { .. }
-            | Self::DiffUpdated { .. }
-            | Self::LaneDiffUpdated { .. }
-            | Self::RunFinished { .. } => None,
-        }
-    }
-
-    /// The event as a run's history keeps it (BRUK-165): whole, transcripts and subagents'
-    /// transcripts included, but for a [`RunnerEvent::DiffUpdated`] or
-    /// [`RunnerEvent::LaneDiffUpdated`], whose files keep their paths and how many lines each
-    /// gained and lost, without what changed in them. The run's saved view keeps its latest diff,
-    /// which its worktree and diff base can always give again, and each lane's.
-    pub fn for_history(&self) -> Cow<'_, Self> {
-        match self {
-            Self::DiffUpdated { diffs } => Cow::Owned(Self::DiffUpdated {
-                diffs: diffs.iter().map(DiffFileChange::without_contents).collect(),
-            }),
-            Self::LaneDiffUpdated {
-                block,
-                block_name,
-                lane,
-                diffs,
-            } => Cow::Owned(Self::LaneDiffUpdated {
-                block: block.clone(),
-                block_name: block_name.clone(),
-                lane: lane.clone(),
-                diffs: diffs.iter().map(DiffFileChange::without_contents).collect(),
-            }),
-            _ => Cow::Borrowed(self),
-        }
-    }
-
-    /// The event as a run's history saves it ([`RunnerEvent::for_history`]), as JSON.
-    pub fn to_history_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(self.for_history().as_ref())
-    }
-
-    /// An event a run's history saved ([`RunnerEvent::to_history_json`]).
-    pub fn from_history_json(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
-    }
-}
-
 /// Run an in-process chart without a project database. The application
 /// supplies its transactional store through [chart::spawn].
 pub fn spawn_workflow_run(
     request: WorkflowRunRequest,
 ) -> (RunControlHandle, mpsc::Receiver<RunnerEvent>) {
-    chart::standalone(request)
-}
-
-impl WorkflowRunRequest {
-    fn runtime_root(&self) -> PathBuf {
-        self.runtime_root.clone().unwrap_or_else(|| {
-            default_step_runtime_dir(&self.run_id, 0)
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(std::env::temp_dir)
-        })
-    }
+    chart::standalone(request, RunControlHandle::new())
 }
 
 fn preflight_hold(
@@ -1784,7 +1079,7 @@ fn prepare_checkout(
             return Err(RunnerError::PullRequestCheckout { attempts, reason });
         }
         #[cfg(test)]
-        if let Some(wait) = &request.test_hooks.checkout_wait {
+        if let Some(wait) = &control.test_hooks.checkout_wait {
             wait(delay);
             continue;
         }
@@ -1933,534 +1228,6 @@ pub use factory_types::parse_unified_diff;
 /// what it said the last time.
 const RETRY_STEP_NOTICE: &str = "Retry Step runs this step again.";
 
-/// The step callout shown while the step's agent waits for a permission answer.
-const PERMISSION_CALLOUT: &str = "Waiting for your answer";
-
-const WAIT_CALLOUT: &str = "Waiting for the workflow";
-
-fn wait_label(wait_ms: Option<u64>) -> String {
-    match wait_ms {
-        None => "Waiting for an event".into(),
-        Some(n) if n >= 60000 && n.is_multiple_of(60000) => format!("Waiting {} min", n / 60000),
-        Some(n) if n >= 1000 && n.is_multiple_of(1000) => format!("Waiting {} s", n / 1000),
-        Some(n) => format!("Waiting {n} ms"),
-    }
-}
-
-fn end_machine_wait(view: &mut WorkflowRunViewData) {
-    view.machine_wait = None;
-    for step in &mut view.steps {
-        if step
-            .next_callout
-            .as_ref()
-            .is_some_and(|(title, _)| title == WAIT_CALLOUT)
-        {
-            step.next_callout = None;
-        }
-    }
-}
-
-/// Rebuilds the view of run `run_number` of `workflow_name` in `project_name` from its history
-/// (BRUK-165): its events, oldest first, applied as Bruk applies them while the run goes, from the
-/// view it starts with, and from a new one when it starts again (a run held before it started).
-/// It reads as the run's saved view, but for its diff, whose files its history keeps without what
-/// changed in them ([`RunnerEvent::for_history`]).
-pub fn run_view_from_history<'e>(
-    project_name: &str,
-    workflow_name: &str,
-    run_number: u32,
-    events: impl IntoIterator<Item = &'e RunnerEvent>,
-) -> WorkflowRunViewData {
-    let starting = || WorkflowRunViewData::starting(project_name, workflow_name, run_number);
-    let mut view = starting();
-    for event in events {
-        if matches!(event, RunnerEvent::RunStarted { .. }) {
-            view = starting();
-        }
-        apply_runner_event_to_view_data(&mut view, event);
-    }
-    view
-}
-
-/// Applies a [`RunnerEvent`] directly onto a [`WorkflowRunViewData`] model for live UI rendering.
-pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &RunnerEvent) {
-    match event {
-        RunnerEvent::ChartStarted { diagram } => view.chart = Some(diagram.clone()),
-        RunnerEvent::RunStarted {
-            run_number,
-            branch_name,
-            worktree_path,
-            is_isolated_worktree,
-            steps,
-            ..
-        } => {
-            view.run_number = *run_number;
-
-            let _ = view.change_status(RunStatusEvent::Started);
-            view.branch_name = branch_name.clone();
-            view.worktree_name = worktree_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("worktree")
-                .to_owned();
-            view.subtitle = format!("Running on {branch_name}");
-            view.usage = RunUsage::default();
-            view.steps = steps
-                .iter()
-                .enumerate()
-                .map(|(idx, s)| RunStepDetail {
-                    number: idx + 1,
-                    step_id: s.step_id.clone(),
-                    node_path: s.node_path.clone(),
-                    step_kind: s.step_kind.clone(),
-                    title: s.title.clone(),
-                    status: RunStepStatus::Queued,
-                    duration: None,
-                    loop_badge: None,
-                    actor_badge: s.actor_badge.clone(),
-                    agent: StepAgentInfo {
-                        agent_name: s.actor_badge.clone(),
-                        agent_scope: None,
-                        provider: "—".to_owned(),
-                        model: "—".to_owned(),
-                        sandbox: "—".to_owned(),
-                        config: "—".to_owned(),
-                        approvals: "—".to_owned(),
-                    },
-                    git: StepGitInfo {
-                        mode_badge: if *is_isolated_worktree {
-                            "Worktree".to_owned()
-                        } else {
-                            "Checkout".to_owned()
-                        },
-                        machine: "This Mac".to_owned(),
-                        branch: branch_name.clone(),
-                        checkout: view.worktree_name.clone(),
-                        working_dir: worktree_path.display().to_string(),
-                    },
-                    progress: StepProgressInfo {
-                        loop_label: None,
-                        exit_when: None,
-                        elapsed: "0:00".to_owned(),
-                        tokens: "0 tok".to_owned(),
-                        ..StepProgressInfo::default()
-                    },
-                    inputs: Vec::new(),
-                    outputs: Vec::new(),
-                    transcript: Vec::new(),
-                    next_callout: None,
-                    gate_id: None,
-                    gate_choices: Vec::new(),
-                    skipped_by: None,
-                })
-                .collect();
-        }
-        RunnerEvent::StepStarted {
-            step_index,
-            node_path,
-            step_id,
-            title,
-            actor_badge,
-            attempt,
-            max_attempts,
-            agent_info,
-            git_info,
-        } => {
-            while view.steps.len() <= *step_index {
-                let num = view.steps.len() + 1;
-                view.steps.push(RunStepDetail {
-                    number: num,
-                    step_id: String::new(),
-                    node_path: NodePath::new(),
-                    step_kind: String::new(),
-                    title: title.clone(),
-                    status: RunStepStatus::Queued,
-                    duration: None,
-                    loop_badge: None,
-                    actor_badge: actor_badge.clone(),
-                    agent: (**agent_info).clone(),
-                    git: (**git_info).clone(),
-                    progress: StepProgressInfo {
-                        loop_label: None,
-                        exit_when: None,
-                        elapsed: "0:00".to_owned(),
-                        tokens: "0 tok".to_owned(),
-                        ..StepProgressInfo::default()
-                    },
-                    inputs: Vec::new(),
-                    outputs: Vec::new(),
-                    transcript: Vec::new(),
-                    next_callout: None,
-                    gate_id: None,
-                    gate_choices: Vec::new(),
-                    skipped_by: None,
-                });
-            }
-            let step = &mut view.steps[*step_index];
-            if step.step_id.is_empty() {
-                step.step_id = step_id.clone();
-            }
-            // The step that started is where its event says, whichever step the run planned at
-            // its number: a loop's later attempts start steps past the ones it planned.
-            step.node_path = node_path.clone();
-            step.title = title.clone();
-            step.actor_badge = actor_badge.clone();
-            step.status = RunStepStatus::Running;
-            step.agent = (**agent_info).clone();
-            step.git = (**git_info).clone();
-            if let (Some(a), Some(max)) = (attempt, max_attempts) {
-                step.loop_badge = Some(format!("attempt {a}/{max}"));
-                step.progress.loop_label = Some(format!("Attempt {a} of {max}"));
-                view.attempt_summary = Some(format!("Attempt {a} of {max}"));
-            }
-            view.active_step_index = *step_index;
-            view.active_provider_name = agent_info.provider.clone();
-            let _ = view.change_status(RunStatusEvent::StepStarted);
-        }
-        RunnerEvent::StepSkipped {
-            step_index,
-            node_path,
-            step_id,
-            title,
-            actor_badge,
-            step_kind,
-            branch,
-        } => {
-            while view.steps.len() <= *step_index {
-                let number = view.steps.len() + 1;
-                view.steps.push(RunStepDetail {
-                    number,
-                    ..RunStepDetail::default()
-                });
-            }
-            // A step the run planned at its number is where a later step will start.
-            let step = &mut view.steps[*step_index];
-            *step = RunStepDetail {
-                number: step.number,
-                step_id: step_id.clone(),
-                node_path: node_path.clone(),
-                step_kind: step_kind.clone(),
-                title: title.clone(),
-                status: RunStepStatus::Skipped,
-                actor_badge: actor_badge.clone(),
-                agent: StepAgentInfo {
-                    agent_name: actor_badge.clone(),
-                    ..step.agent.clone()
-                },
-                git: step.git.clone(),
-                skipped_by: Some(branch.clone()),
-                ..RunStepDetail::default()
-            };
-        }
-        RunnerEvent::TranscriptAppended {
-            step_index, entry, ..
-        } => {
-            if let Some(step) = view.steps.get_mut(*step_index) {
-                step.transcript.push(entry.clone());
-            }
-        }
-        RunnerEvent::SubagentRunning {
-            step_index,
-            child_id,
-            ..
-        } => {
-            if let Some(run) = view
-                .steps
-                .get_mut(*step_index)
-                .and_then(|step| step.subagent_mut(child_id))
-                && run.status == SubagentStatus::Queued
-            {
-                run.status = SubagentStatus::Running;
-            }
-        }
-        RunnerEvent::SubagentTranscriptAppended {
-            step_index,
-            child_id,
-            entry,
-            ..
-        } => {
-            if let Some(run) = view
-                .steps
-                .get_mut(*step_index)
-                .and_then(|step| step.subagent_mut(child_id))
-            {
-                run.entries.push(entry.clone());
-            }
-        }
-        RunnerEvent::SubagentFinished {
-            step_index,
-            child_id,
-            outcome,
-            report,
-            duration_ms,
-            tokens_used,
-            cost_micros,
-            cost_is_estimate,
-            tokens_unreported,
-            ..
-        } => {
-            if let Some(step) = view.steps.get_mut(*step_index) {
-                if let Some(run) = step.subagent_mut(child_id) {
-                    run.finish(&SubagentEnd {
-                        status: outcome.status(),
-                        report: report.clone(),
-                        duration_ms: *duration_ms,
-                        tokens: *tokens_used,
-                        cost_micros: *cost_micros,
-                        cost_is_estimate: *cost_is_estimate,
-                        tokens_unreported: *tokens_unreported,
-                    });
-                }
-                // The step's totals count its subagents as they end; its own turn adds to them
-                // once it's over.
-                let progress = &mut step.progress;
-                progress.tokens_used = progress.tokens_used.saturating_add(*tokens_used);
-                progress.cost_micros = progress.cost_micros.saturating_add(*cost_micros);
-                progress.cost_is_estimate |= *cost_is_estimate && *cost_micros > 0;
-                if progress.tokens_used > 0 {
-                    progress.tokens = format!("{} tok", progress.tokens_used);
-                }
-            }
-        }
-        RunnerEvent::StepFinished {
-            step_index,
-            status,
-            duration_ms,
-            output_preview,
-            tokens_used,
-            cost_micros,
-            cost_is_estimate,
-            cost_unreported,
-            ..
-        } => {
-            if let Some(step) = view.steps.get_mut(*step_index) {
-                step.status = *status;
-                step.duration = Some(format_duration_ms(*duration_ms));
-                step.progress.elapsed = format_duration_ms(*duration_ms);
-                if *tokens_used > 0 {
-                    step.progress.tokens = format!("{tokens_used} tok");
-                }
-                // Everything the step used, its subagents' included.
-                step.progress.tokens_used = *tokens_used;
-                step.progress.cost_micros = *cost_micros;
-                step.progress.cost_is_estimate = *cost_is_estimate && *cost_micros > 0;
-                // A subagent still marked as running or queued didn't get to say how it ended.
-                step.settle_subagents();
-                if !output_preview.is_empty() && step.outputs.is_empty() {
-                    step.outputs.push(StepOutputChip {
-                        name: "output".to_owned(),
-                        pending: false,
-                    });
-                }
-            }
-            let usage = &mut view.usage;
-            usage.tokens = usage.tokens.saturating_add(*tokens_used);
-            usage.spent_micros = usage.spent_micros.saturating_add(*cost_micros);
-            usage.cost_is_estimate |= *cost_is_estimate;
-            if *cost_is_estimate {
-                usage.estimated_micros = usage.estimated_micros.saturating_add(*cost_micros);
-            }
-            usage.cost_unreported |= *cost_unreported;
-            // Once no step runs, a gate waiting for a person shows (BRUK-175).
-            view.settle_status();
-        }
-        RunnerEvent::StepStatusChanged {
-            step_index,
-            planned,
-            status,
-            ..
-        } => {
-            if let Some(plan) = planned {
-                view.steps.resize_with(
-                    view.steps.len().max(*step_index + 1),
-                    RunStepDetail::default,
-                );
-                let step = &mut view.steps[*step_index];
-                step.number = *step_index + 1;
-                step.node_path.clone_from(&plan.node_path);
-                step.step_id.clone_from(&plan.step_id);
-                step.step_kind.clone_from(&plan.step_kind);
-                step.title.clone_from(&plan.title);
-                step.actor_badge.clone_from(&plan.actor_badge);
-                step.agent.agent_name.clone_from(&plan.actor_badge);
-            }
-            if let Some(step) = view.steps.get_mut(*step_index) {
-                step.status = *status;
-                if *status == RunStepStatus::Stopped {
-                    step.next_callout = None;
-                    step.gate_choices.clear();
-                }
-            }
-            view.settle_status();
-        }
-        // The transcript entry sent alongside it carries the problem into the view.
-        RunnerEvent::McpProblem { .. }
-        | RunnerEvent::SecretProblem { .. }
-        | RunnerEvent::McpServerFailed { .. }
-        | RunnerEvent::McpServersReady { .. } => {}
-        // The run shows paused once no other step runs (BRUK-175).
-        RunnerEvent::McpServersBlocked { step_index, .. }
-        | RunnerEvent::SessionOpenTimedOut { step_index, .. } => {
-            if let Some(step) = view.steps.get_mut(*step_index) {
-                step.status = RunStepStatus::Paused;
-            }
-            view.settle_status();
-        }
-        RunnerEvent::StepResumed { step_index, .. } => {
-            let _ = view.change_status(RunStatusEvent::Unpaused);
-            if let Some(step) = view.steps.get_mut(*step_index) {
-                step.status = RunStepStatus::Running;
-            }
-        }
-        RunnerEvent::MachineWaiting { wait_ms } => {
-            let waiting = wait_label(*wait_ms);
-            if let Some(step) = view.steps.get_mut(view.active_step_index) {
-                step.next_callout = Some((
-                    WAIT_CALLOUT.to_owned(),
-                    format!("{waiting}. Stop Run ends the wait and stops the run."),
-                ));
-            }
-            view.machine_wait = Some(waiting);
-        }
-        RunnerEvent::MachineWaitOver => end_machine_wait(view),
-        RunnerEvent::PermissionRequested {
-            step_index, prompt, ..
-        } => {
-            if let Some(step) = view.steps.get_mut(*step_index) {
-                step.next_callout = Some((
-                    PERMISSION_CALLOUT.to_owned(),
-                    format!("{} Answer it in the Inbox.", prompt.question()),
-                ));
-            }
-        }
-        RunnerEvent::PermissionSettled { step_index, .. } => {
-            if let Some(step) = view.steps.get_mut(*step_index)
-                && step
-                    .next_callout
-                    .as_ref()
-                    .is_some_and(|(title, _)| title == PERMISSION_CALLOUT)
-            {
-                step.next_callout = None;
-            }
-        }
-        RunnerEvent::DiffUpdated { diffs } => {
-            view.diffs = diffs.clone();
-        }
-        RunnerEvent::LaneDiffUpdated {
-            block,
-            block_name,
-            lane,
-            diffs,
-        } => view.set_lane_diff(block, block_name, lane, diffs.clone()),
-        RunnerEvent::ApprovalRequested {
-            step_index,
-            gate_id,
-            prompt,
-            choices,
-            ..
-        } => {
-            if let Some(step) = view.steps.get_mut(*step_index) {
-                step.status = RunStepStatus::NeedsApproval;
-                step.next_callout = Some(("Review required".to_owned(), prompt.clone()));
-                step.gate_id = Some(gate_id.clone());
-                step.gate_choices.clone_from(choices);
-            }
-            // The run needs approval once no other step runs (BRUK-175).
-            view.settle_status();
-        }
-        RunnerEvent::RunHeld { report } => {
-            if let Some(step) = view.steps.get_mut(report.before.index) {
-                view.active_step_index = report.before.index;
-                // A step the run is held before that had started never reached its agent (its
-                // module was turned off as its session was about to open): it is queued again,
-                // and going on starts it.
-                if step.status == RunStepStatus::Running {
-                    step.status = RunStepStatus::Queued;
-                    step.duration = None;
-                }
-            }
-            view.attempt_summary = None;
-        }
-        // The step a run failed at that can run again is the one Retry Step runs (BRUK-250).
-        RunnerEvent::RunFailedAtStep { report } => {
-            if report.step.index < view.steps.len() {
-                view.active_step_index = report.step.index;
-            }
-        }
-        RunnerEvent::RunResumed {
-            step_index,
-            branch_name,
-            retried,
-            ..
-        } => {
-            let (event, went_on) = if *retried {
-                (RunStatusEvent::Retried, "Retrying a step")
-            } else {
-                (RunStatusEvent::Resumed, "Resumed")
-            };
-            let _ = view.change_status(event);
-            if *step_index < view.steps.len() {
-                view.active_step_index = *step_index;
-            }
-            view.subtitle = if branch_name.is_empty() {
-                went_on.to_owned()
-            } else {
-                format!("{went_on} on {branch_name}")
-            };
-        }
-        RunnerEvent::RunFinished {
-            status,
-            total_duration_ms,
-            total_tokens,
-            total_cost_micros,
-            cost_is_estimate,
-            estimated_cost_micros,
-            cost_unreported,
-            summary,
-            ..
-        } => {
-            match RunStatusEvent::ended_as(*status) {
-                // A run that ends stopped stops in its view as Stop Run stops it there, its step
-                // at the time included, whatever stopped it: Bruk quitting, Stop Run on a held
-                // run, or the run itself, the run view's own Stop Run too, though the step it
-                // stopped may have finished, or another started, since. Its view then reads the
-                // same rebuilt from its history (BRUK-165).
-                Some(RunStatusEvent::Stopped) => {
-                    if view.change_status(RunStatusEvent::Stopped).is_ok() {
-                        view.stop_current_step();
-                    }
-                }
-                Some(end) => {
-                    let _ = view.change_status(end);
-                }
-                None => log::warn!(
-                    target: "bruk::workflow",
-                    "workflow.run.status_refused run_number={} state={:?} ended_as={status:?}",
-                    view.run_number,
-                    view.execution_state
-                ),
-            }
-            end_machine_wait(view);
-            view.total_elapsed = format_duration_ms(*total_duration_ms);
-            view.usage = RunUsage {
-                tokens: *total_tokens,
-                spent_micros: *total_cost_micros,
-                cost_is_estimate: *cost_is_estimate,
-                estimated_micros: *estimated_cost_micros,
-                cost_unreported: *cost_unreported,
-            };
-            view.subtitle = summary.clone();
-        }
-    }
-}
-
-fn format_duration_ms(ms: u64) -> String {
-    let secs = ms / 1000;
-    let mins = secs / 60;
-    let rem = secs % 60;
-    format!("{mins}:{rem:02}")
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -2470,12 +1237,14 @@ mod tests {
     use crate::machine_tests::fixtures::{
         State, counted, definition, failure, gate, guarded, invoke, machine, shell,
     };
-    use factory_module_api::issues::{WorkKind, WorkTarget};
-    use factory_module_api::steps::StepKind;
+    use factory_config::SandboxNetworkPolicy;
+    use factory_module_api::issues::{IssueProject, WorkKind, WorkTarget};
     use factory_secrets::{
-        EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, SecretSource, SecretState,
-        SecretStore, SecretsMetadataSnapshot,
+        EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, SecretResolver, SecretSource,
+        SecretState, SecretStore, SecretsMetadataSnapshot,
     };
+    use factory_types::{AgentProviderId, DiffFileChange, GateChoice, ProjectSandboxMode};
+    use factory_workflows::workflow_run::WorkflowRunViewData;
     use serde_json::json;
     fn chart(states: Vec<State>) -> String {
         machine("fix", states).to_string()
@@ -2558,340 +1327,6 @@ mod tests {
             }
             fs::write(release, "").unwrap();
         }
-    }
-
-    /// A subagent's run goes where its start call was, takes its entries as they come, says when a
-    /// queued one starts and how each ended, and counts toward the step's totals as it ends, until
-    /// the step's own total (its subagents' included) replaces them (BRUK-113).
-    #[test]
-    fn subagent_events_build_their_runs_and_count_toward_the_step_as_they_end() {
-        use factory_types::SubagentRun;
-        let mut view = WorkflowRunViewData::empty("api", "Delegate");
-        let apply = |view: &mut WorkflowRunViewData, event: RunnerEvent| {
-            apply_runner_event_to_view_data(view, &event);
-        };
-        apply(
-            &mut view,
-            RunnerEvent::StepStarted {
-                step_index: 0,
-                node_path: path("lead"),
-                step_id: "lead".to_owned(),
-                title: "Lead the work".to_owned(),
-                actor_badge: "Claude".to_owned(),
-                attempt: None,
-                max_attempts: None,
-                agent_info: Box::default(),
-                git_info: Box::default(),
-            },
-        );
-        for (id, queued) in [("helper-1", false), ("helper-2", true)] {
-            apply(
-                &mut view,
-                RunnerEvent::TranscriptAppended {
-                    step_index: 0,
-                    node_path: path("lead"),
-                    entry: StepTranscriptEntry::Subagent {
-                        run: SubagentRun::started(id, "helper", "Helper", "A part.", queued),
-                    },
-                },
-            );
-        }
-        apply(
-            &mut view,
-            RunnerEvent::SubagentTranscriptAppended {
-                step_index: 0,
-                node_path: path("lead"),
-                child_id: "helper-1".to_owned(),
-                entry: StepTranscriptEntry::Notice {
-                    message: "Bruk refused something.".to_owned(),
-                },
-            },
-        );
-        let finished = |id: &str, tokens: u64| RunnerEvent::SubagentFinished {
-            step_index: 0,
-            node_path: path("lead"),
-            subagent_id: "helper".to_owned(),
-            subagent_name: "Helper".to_owned(),
-            child_id: id.to_owned(),
-            outcome: ChildOutcome::Finished,
-            report: format!("{id} done."),
-            duration_ms: Some(1_500),
-            tokens_used: tokens,
-            cost_micros: 10_000,
-            cost_is_estimate: true,
-            tokens_unreported: false,
-        };
-        apply(&mut view, finished("helper-1", 110));
-        apply(
-            &mut view,
-            RunnerEvent::SubagentRunning {
-                step_index: 0,
-                node_path: path("lead"),
-                child_id: "helper-2".to_owned(),
-            },
-        );
-        let step = &view.steps[0];
-        let helper = step.subagents().next().unwrap();
-        assert_eq!(helper.status, SubagentStatus::Finished);
-        assert_eq!(helper.report, "helper-1 done.");
-        assert_eq!(helper.entries.len(), 1);
-        assert_eq!(
-            helper.status_line(),
-            "finished \u{b7} 0:01 \u{b7} 110 tok \u{b7} ~$0.01"
-        );
-        assert_eq!(
-            step.subagents().nth(1).unwrap().status,
-            SubagentStatus::Running
-        );
-        // The step counts what its subagents used as they end.
-        assert_eq!(step.progress.tokens_used, 110);
-        assert_eq!(step.progress.tokens, "110 tok");
-        assert_eq!(step.progress.cost_micros, 10_000);
-        assert!(step.progress.cost_is_estimate);
-
-        // Once the step is over, its total stands, and a subagent that never said how it ended is
-        // stopped.
-        apply(
-            &mut view,
-            RunnerEvent::StepFinished {
-                step_index: 0,
-                node_path: path("lead"),
-                status: RunStepStatus::Stopped,
-                duration_ms: 3_000,
-                output_preview: String::new(),
-                tokens_used: 1_160,
-                cost_micros: 40_000,
-                cost_is_estimate: false,
-                cost_unreported: false,
-            },
-        );
-        let step = &view.steps[0];
-        assert_eq!(step.progress.tokens_used, 1_160);
-        assert_eq!(step.progress.tokens, "1160 tok");
-        assert_eq!(step.progress.cost_micros, 40_000);
-        assert_eq!(
-            step.subagents().nth(1).unwrap().status,
-            SubagentStatus::Stopped
-        );
-    }
-
-    /// A subagent Bruk gave up on before its agent reported its tokens counts none, and its line
-    /// says so rather than nothing (BRUK-160).
-    #[test]
-    fn a_subagent_given_up_on_before_it_reported_its_tokens_says_so() {
-        use factory_types::SubagentRun;
-        let mut view = WorkflowRunViewData::empty("api", "Delegate");
-        for event in [
-            RunnerEvent::StepStarted {
-                step_index: 0,
-                node_path: path("lead"),
-                step_id: "lead".to_owned(),
-                title: "Lead the work".to_owned(),
-                actor_badge: "Codex".to_owned(),
-                attempt: None,
-                max_attempts: None,
-                agent_info: Box::default(),
-                git_info: Box::default(),
-            },
-            RunnerEvent::TranscriptAppended {
-                step_index: 0,
-                node_path: path("lead"),
-                entry: StepTranscriptEntry::Subagent {
-                    run: SubagentRun::started("helper-1", "helper", "Helper", "A part.", false),
-                },
-            },
-            RunnerEvent::SubagentFinished {
-                step_index: 0,
-                node_path: path("lead"),
-                subagent_id: "helper".to_owned(),
-                subagent_name: "Helper".to_owned(),
-                child_id: "helper-1".to_owned(),
-                outcome: ChildOutcome::Stopped,
-                report: "Helper was stopped before it finished.".to_owned(),
-                duration_ms: Some(61_000),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                tokens_unreported: true,
-            },
-        ] {
-            apply_runner_event_to_view_data(&mut view, &event);
-        }
-        let step = &view.steps[0];
-        let helper = step.subagents().next().unwrap();
-        assert_eq!(helper.status, SubagentStatus::Stopped);
-        assert_eq!(
-            helper.status_line(),
-            "stopped before it reported its tokens \u{b7} 1:01"
-        );
-        assert_eq!(
-            helper.usage_label(),
-            "1:01 \u{b7} stopped before it reported its tokens"
-        );
-        assert_eq!(step.progress.tokens_used, 0);
-    }
-
-    /// A run's history saves each event as JSON tagged with its kind, and reads it back as it came
-    /// (BRUK-165): transcripts, questions, subagents and holds included, but for a diff, whose
-    /// files keep their paths and how many lines each gained and lost, without what changed in
-    /// them.
-    #[test]
-    fn every_event_reads_back_from_a_runs_history_as_it_came_but_a_diffs_contents() {
-        use factory_types::{DiffLine, DiffLineKind};
-
-        let claude = AgentProviderId::from_static("claude");
-        let events = vec![
-            RunnerEvent::RunStarted {
-                run_id: "run-1".to_owned(),
-                run_number: 3,
-                branch_name: "agent/fix".to_owned(),
-                worktree_path: PathBuf::from("/tmp/run-1/worktree"),
-                is_isolated_worktree: true,
-                steps: vec![PlannedStepSummary {
-                    step_id: "review".to_owned(),
-                    node_path: path("review"),
-                    title: "Review".to_owned(),
-                    actor_badge: "Claude".to_owned(),
-                    step_kind: "agent_task".to_owned(),
-                }],
-            },
-            RunnerEvent::ChartStarted {
-                diagram: Default::default(),
-            },
-            RunnerEvent::TranscriptAppended {
-                step_index: 0,
-                node_path: path("review"),
-                entry: StepTranscriptEntry::UserSteering {
-                    message: "Look at the tests first".to_owned(),
-                },
-            },
-            RunnerEvent::PermissionRequested {
-                step_index: 0,
-                node_path: path("review"),
-                step_title: "Review".to_owned(),
-                provider: claude.clone(),
-                prompt: PermissionPrompt {
-                    id: "perm-1".to_owned(),
-                    agent: "Claude's subagent Scout (scout-1)".to_owned(),
-                    tool_call_id: "t1".to_owned(),
-                    title: "Fetch the docs".to_owned(),
-                    kind: factory_module_api::agent::ToolKind::Fetch,
-                    network_host: Some("docs.rs".to_owned()),
-                    command: None,
-                    escapes_sandbox: false,
-                    working_dir: PathBuf::from("/tmp/run-1/worktree"),
-                    timeout: Duration::from_secs(600),
-                    subagent: Some(factory_modules::PromptSubagent {
-                        label: "Scout (scout-1)".to_owned(),
-                        parent: "Review".to_owned(),
-                    }),
-                },
-            },
-            RunnerEvent::PermissionSettled {
-                step_index: 0,
-                node_path: path("review"),
-                prompt_id: "perm-1".to_owned(),
-                how: PromptSettled::TimedOut,
-            },
-            RunnerEvent::SubagentFinished {
-                step_index: 0,
-                node_path: path("review"),
-                subagent_id: "scout".to_owned(),
-                subagent_name: "Scout".to_owned(),
-                child_id: "scout-1".to_owned(),
-                outcome: ChildOutcome::Refused,
-                report: "Scout couldn't start.".to_owned(),
-                duration_ms: None,
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                tokens_unreported: false,
-            },
-            RunnerEvent::RunHeld {
-                report: Box::new(RunHoldReport {
-                    checkout_attempts: None,
-                    before: HeldStep {
-                        index: 0,
-                        title: "Review".to_owned(),
-                        path: path("review"),
-                    },
-                    blocked: AgentStepRef {
-                        step_id: "review".to_owned(),
-                        title: "Review".to_owned(),
-                        agent: StepAgent {
-                            provider: claude.clone(),
-                            model: Some("opus".to_owned()),
-                        },
-                    },
-                    hold: AgentHold {
-                        needs_sign_in: false,
-                        cause: "Claude's module is turned off".to_owned(),
-                    },
-                    ahead: Vec::new(),
-                    quiet: Some(Duration::from_secs(900)),
-                    quiet_subagents: vec!["Scout (scout-1)".to_owned()],
-                    signed_out: false,
-                    moved: None,
-                    settings_changed: false,
-                    merge_conflict: None,
-                    resume: None,
-                }),
-            },
-            RunnerEvent::RunFinished {
-                workflow_started: true,
-                status: RunExecutionState::TimedOut,
-                total_duration_ms: 901_000,
-                total_tokens: 12,
-                total_cost_micros: 30,
-                cost_is_estimate: true,
-                estimated_cost_micros: 30,
-                cost_unreported: false,
-                summary: "Timed out at step 'Review'".to_owned(),
-                error: None,
-            },
-        ];
-        for event in &events {
-            let json = event.to_history_json().unwrap();
-            assert_eq!(
-                RunnerEvent::from_history_json(&json).unwrap(),
-                *event,
-                "{json}"
-            );
-        }
-        assert!(
-            events
-                .last()
-                .unwrap()
-                .to_history_json()
-                .unwrap()
-                .starts_with(r#"{"kind":"run_finished","#)
-        );
-
-        let diff = RunnerEvent::DiffUpdated {
-            diffs: vec![DiffFileChange {
-                path: "notes.txt".to_owned(),
-                additions: 2,
-                deletions: 1,
-                hunk_header: "@@ -1 +1,2 @@".to_owned(),
-                lines: vec![DiffLine {
-                    kind: DiffLineKind::Added,
-                    text: "the plan".to_owned(),
-                }],
-            }],
-        };
-        let json = diff.to_history_json().unwrap();
-        assert!(!json.contains("the plan"), "{json}");
-        assert_eq!(
-            RunnerEvent::from_history_json(&json).unwrap(),
-            RunnerEvent::DiffUpdated {
-                diffs: vec![DiffFileChange {
-                    path: "notes.txt".to_owned(),
-                    additions: 2,
-                    deletions: 1,
-                    ..DiffFileChange::default()
-                }],
-            }
-        );
     }
 
     /// The view a run's events give as they come, from the view it starts with, and what its saved
@@ -3302,66 +1737,6 @@ mod tests {
             waiter.join().unwrap(),
             GateDecision::RequestChanges { .. }
         ));
-    }
-
-    #[test]
-    fn a_run_starting_counts_its_usage_from_nothing() {
-        let mut view = WorkflowRunViewData::empty("repo", "Fix");
-        view.usage.spent_micros = 400_000;
-        view.usage.cost_unreported = true;
-        let started = RunnerEvent::RunStarted {
-            run_id: "run-1".to_owned(),
-            run_number: 1,
-            branch_name: "agent/fix".to_owned(),
-            worktree_path: PathBuf::from("/tmp/run-1/worktree"),
-            is_isolated_worktree: true,
-            steps: Vec::new(),
-        };
-        apply_runner_event_to_view_data(&mut view, &started);
-        assert_eq!(view.usage, RunUsage::default());
-    }
-
-    #[test]
-    fn a_run_starting_gives_each_step_its_id_and_kind() {
-        let mut view = WorkflowRunViewData::empty("repo", "Fix");
-        let planned = |step_id: &str, step_kind: &str| PlannedStepSummary {
-            step_id: step_id.to_owned(),
-            node_path: path(step_id),
-            title: step_id.to_owned(),
-            actor_badge: String::new(),
-            step_kind: step_kind.to_owned(),
-        };
-        let started = RunnerEvent::RunStarted {
-            run_id: "run-1".to_owned(),
-            run_number: 1,
-            branch_name: "agent/fix".to_owned(),
-            worktree_path: PathBuf::from("/tmp/run-1/worktree"),
-            is_isolated_worktree: true,
-            steps: vec![
-                planned("plan", "agent_task"),
-                planned("test", "shell_command"),
-            ],
-        };
-        apply_runner_event_to_view_data(&mut view, &started);
-        let kinds: Vec<(&str, Option<StepKind>)> = view
-            .steps
-            .iter()
-            .map(|step| (step.step_id.as_str(), step.kind()))
-            .collect();
-        assert_eq!(
-            kinds,
-            [
-                ("plan", Some(StepKind::AgentTask)),
-                ("test", Some(StepKind::ShellCommand)),
-            ]
-        );
-
-        // A planned summary saved before steps had kinds still reads.
-        let old: PlannedStepSummary = serde_json::from_value(serde_json::json!({
-            "step_id": "plan", "title": "Plan", "actor_badge": "Agent"
-        }))
-        .unwrap();
-        assert_eq!(old.step_kind, "");
     }
 
     #[test]
@@ -3797,7 +2172,6 @@ mod tests {
             resume: None,
             subagents: SubagentSettings::default(),
             step_timeout: None,
-            test_hooks: TestHooks::default(),
             parallel_steps: 4,
             keep_failed_lane_copies: false,
         }
@@ -3807,19 +2181,28 @@ mod tests {
         run_with(req, |_, _| {})
     }
 
-    /// Runs `req` to the end, showing each event to `on_event` as it arrives.
-    fn run_with(
+    /// Collects a run's events until it finishes, calling `on_event` with each as it arrives.
+    pub(super) fn run_with(
         req: WorkflowRunRequest,
+        on_event: impl FnMut(&RunControlHandle, &RunnerEvent),
+    ) -> Vec<RunnerEvent> {
+        run_with_control(req, RunControlHandle::new(), on_event)
+    }
+
+    pub(super) fn run_with_control(
+        req: WorkflowRunRequest,
+        control: RunControlHandle,
         mut on_event: impl FnMut(&RunControlHandle, &RunnerEvent),
     ) -> Vec<RunnerEvent> {
-        let (control, rx) = spawn_workflow_run(req);
+        let (control, rx) = crate::chart::standalone(req, control);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut events = Vec::new();
         loop {
-            let event = match rx.recv_timeout(Duration::from_secs(60)) {
+            let event = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     control.stop();
-                    panic!("workflow run did not finish within 60s");
+                    panic!("the run didn't finish within 60s: {events:#?}");
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
@@ -4524,7 +2907,7 @@ states:
     ) -> WorkflowRunRequest {
         let mut req = tool_only_request(repo, touch_marker_step(), runtime);
         req.use_isolated_worktrees = false;
-        req.test_hooks.checkout_wait = Some(Arc::new(|_| {}));
+        req.checkout_retry.delay_seconds = 0;
         req.work_key = Some(factory_types::WorkKey::new(
             factory_types::ProjectSourceId::new("github"),
             WorkKind::PullRequest,
@@ -4553,9 +2936,10 @@ states:
             };
             let waits = Arc::new(Mutex::new(Vec::new()));
             let clock = Arc::clone(&waits);
-            req.test_hooks.checkout_wait =
+            let mut control = RunControlHandle::new();
+            control.test_hooks.checkout_wait =
                 Some(Arc::new(move |delay| clock.lock().unwrap().push(delay)));
-            let result = prepare_checkout(&req, &runtime, &RunControlHandle::new());
+            let result = prepare_checkout(&req, &runtime, &control);
             assert!(
                 matches!(result, Err(RunnerError::PullRequestCheckout { attempts, reason })
                 if attempts == 1 + u16::from(retries) && reason.contains("Couldn't fetch"))
@@ -4578,9 +2962,11 @@ states:
         fs::write(&occupied, "x").unwrap();
         let reference = "refs/pull/7/head";
         let mut req = pull_request_run(&repo, runtime, reference);
+        req.checkout_retry.delay_seconds = 10;
+        let mut control = RunControlHandle::new();
         let waits = Arc::new(Mutex::new(0));
         let clock = Arc::clone(&waits);
-        req.test_hooks.checkout_wait = Some(Arc::new(move |delay| {
+        control.test_hooks.checkout_wait = Some(Arc::new(move |delay| {
             assert_eq!(delay, Duration::from_secs(10));
             let mut count = clock.lock().unwrap();
             *count += 1;
@@ -4592,7 +2978,7 @@ states:
                 _ => panic!("unexpected extra wait"),
             }
         }));
-        let events = run_to_end(req);
+        let events = run_with_control(req, control, |_, _| {});
         assert_eq!(
             run_status(&events),
             Some(RunExecutionState::Succeeded),
@@ -4609,10 +2995,10 @@ states:
         let (origin, repo) = repo_with_origin(temp.path());
         let runtime = temp.path().join("rt");
         let reference = "refs/pull/7/head";
-        let mut req = pull_request_run(&repo, runtime.clone(), reference);
-        let control = RunControlHandle::new();
+        let req = pull_request_run(&repo, runtime.clone(), reference);
+        let mut control = RunControlHandle::new();
         let stop = control.clone();
-        req.test_hooks.checkout_wait = Some(Arc::new(move |_| {
+        control.test_hooks.checkout_wait = Some(Arc::new(move |_| {
             git_ok(&origin, &["update-ref", reference, "main"]);
             stop.stop();
         }));
@@ -6024,7 +4410,7 @@ states:
         let repo = temp.path().join("repo");
         init_repo_with_commit(&repo);
         let runtime_root = temp.path().join("rt");
-        let mut req = tool_only_request(
+        let req = tool_only_request(
             &repo,
             &chart(vec![shell(
                 "serve",
@@ -6034,10 +4420,11 @@ states:
             runtime_root.clone(),
         );
         // What the command's background process holds is read for a moment only.
-        req.test_hooks.shell_drain_timeout = Some(Duration::from_millis(20));
+        let mut control = RunControlHandle::new();
+        control.test_hooks.shell_drain_timeout = Some(Duration::from_millis(20));
 
         let started = Instant::now();
-        let events = run_to_end(req);
+        let events = run_with_control(req, control, |_, _| {});
         let elapsed = started.elapsed();
         kill_stray(read_pid(&runtime_root.join("worktree/sleeper.pid")));
 

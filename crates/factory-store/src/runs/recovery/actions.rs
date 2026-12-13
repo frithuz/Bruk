@@ -8,7 +8,6 @@ use crate::{
     state::core,
 };
 use factory_module_api::CancelToken;
-use factory_runner::recovery::Providers;
 use factory_storage::JournalStore;
 use factory_workflows::{
     execution::VisitResult,
@@ -187,6 +186,7 @@ fn begin(id: &str, action: Action) {
     };
     let cancel = CancelToken::new();
     let worker = cancel.clone();
+    let runner = crate::state::runner();
     held_runs().update(|held| {
         if let Some(item) = held.interrupted.get_mut(id) {
             item.checking = Some(cancel.clone());
@@ -198,19 +198,18 @@ fn begin(id: &str, action: Action) {
     run_in_background(
         "Checking an interrupted workflow",
         move || {
-            let access = Providers {
-                request: &request,
-                cancel: &worker,
-            };
+            let access = runner.recovery(&request, &worker);
             let result = if !idle(journal.run_id()) {
                 Err("The previous worker is still running.".into())
             } else {
                 match action {
                     Action::Retry(operation) => journal
-                        .confirm_retry(operation, &live, &access, &store)
+                        .confirm_retry(operation, &live, access.as_ref(), &store)
                         .map(|_| ()),
-                    Action::Verify => journal.recover(&live, &access, &store),
-                    Action::Continue => journal.continue_run(&live, &access, &store).map(|_| ()),
+                    Action::Verify => journal.recover(&live, access.as_ref(), &store),
+                    Action::Continue => journal
+                        .continue_run(&live, access.as_ref(), &store)
+                        .map(|_| ()),
                 }
             };
             (journal, result)

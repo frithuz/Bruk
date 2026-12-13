@@ -21,7 +21,7 @@ use factory_chat::{
     ChatSessionSummary, ChatTokenBreakdown, ChatTurnControl, ChatUsageDelta, ChatWorkspace,
     ChatWorktree, remove_chat_worktree, worktree_has_submodules,
 };
-use factory_runner::{PermissionAnswer, PermissionPrompt};
+use factory_modules::{PermissionAnswer, PermissionPrompt};
 use factory_secrets::ChatSecretsCache;
 use factory_storage::ProjectDatabase;
 use factory_types::{

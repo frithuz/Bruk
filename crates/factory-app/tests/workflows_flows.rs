@@ -8249,6 +8249,59 @@ states:
 }
 
 #[test]
+fn two_apps_can_stop_and_approve_their_own_run_number_one() {
+    use factory_core::{ProjectDatabase, RunExecutionState};
+
+    let temp = TempDir::new().unwrap();
+    let start = |name: &str| {
+        let root = temp.path().join(name);
+        let db = root.join("factory.db");
+        let repo = root.join("repo");
+        let workflows = repo.join(".agents/bruk/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("review.yaml"),
+            r#"id: review
+meta: {bruk: {name: Review}}
+initial: approval
+states:
+  approval:
+    invoke: {id: gate, src: bruk.gate, input: {prompt: "Ready to ship?"}, onDone: {target: done}}
+  done: {type: final}
+"#,
+        )
+        .unwrap();
+        ProjectDatabase::open(&db)
+            .unwrap()
+            .register_project("repo", &repo, "main", "")
+            .unwrap();
+        let mut app = start_with_db(db.clone());
+        run_workflow_from_its_page(&mut app, "review", "Review", "id:wf-approve-gate-btn");
+        (app, db)
+    };
+    let (mut first, first_db) = start("first");
+    let (mut second, second_db) = start("second");
+
+    first.press("id:wf-header-stop").unwrap();
+    let stopped = wait_for_run_saved(&mut first, 1, RunExecutionState::Stopped);
+    second.press("id:wf-approve-gate-btn").unwrap();
+    let approved = wait_for_run_saved(&mut second, 1, RunExecutionState::Succeeded);
+    assert_ne!(stopped, approved);
+    for (app, db, id) in [
+        (&mut first, first_db, stopped),
+        (&mut second, second_db, approved),
+    ] {
+        let runs = ProjectDatabase::open(&db)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, id);
+        assert_view_rebuilds_from_history(app, &db, &runs[0]);
+    }
+}
+
+#[test]
 fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");

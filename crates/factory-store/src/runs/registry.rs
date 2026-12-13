@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use factory_config::{
     AttentionRequest, AttentionRequestBody, AttentionRequestKind, ReviewDetail, ReviewFileStat,
 };
-use factory_runner::{RunAccess, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data};
+use factory_runner_api::{RunAccess, RunHandle, RunnerEvent, apply_runner_event_to_view_data};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{GateChoice, ProjectId, WorkKey, default_provider};
 use factory_workflows::{RunExecutionState, StepAgent, WorkflowRunViewData};
@@ -38,7 +38,7 @@ pub(crate) struct RunnerRegistry {
 /// A run that is still going.
 #[derive(Clone)]
 pub(crate) struct ActiveRun {
-    pub(crate) control: RunControlHandle,
+    pub(crate) control: RunHandle,
     pub(crate) record: ActiveRunRecord,
     /// Which agents and models can't run a step now, as the run looks before each step: Bruk
     /// keeps it up to date while the run goes (`watch_run_access` in [`crate::runs::hold`]).
@@ -258,7 +258,7 @@ impl QueueItem {
 /// A gate a run waits at until the user decides it.
 pub(crate) struct PendingGate {
     pub(crate) step_index: usize,
-    pub(crate) control: RunControlHandle,
+    pub(crate) control: RunHandle,
     pub(crate) run_id: String,
     pub(crate) kind: GateKind,
 }

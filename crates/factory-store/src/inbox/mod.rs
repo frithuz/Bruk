@@ -8,7 +8,8 @@ use factory_config::{
     AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
     AttentionRequestKind, InboxFilter, InboxState,
 };
-use factory_runner::{GateDecision, PermissionAnswer};
+use factory_modules::PermissionAnswer;
+use factory_runner_api::GateDecision;
 use factory_types::ProviderLabel;
 use factory_workflows::RunDetailTab;
 use nsh_core::prelude::*;

@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
-use factory_runner::RunnerEvent;
+use factory_runner_api::RunnerEvent;
 use factory_storage::ProjectDatabase;
 use factory_types::{ProjectId, current_unix_millis};
 

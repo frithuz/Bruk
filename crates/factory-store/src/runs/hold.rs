@@ -4,7 +4,7 @@
 //!
 //! A run stops before its next step as soon as a step it will definitely reach can't run
 //! (BRUK-169), instead of failing when it gets there: the runner looks before each step at which agents and models can't
-//! run ([`factory_runner::RunAccess`]), which [`watch_run_access`] keeps up to date for every run
+//! run ([`factory_runner_api::RunAccess`]), which [`watch_run_access`] keeps up to date for every run
 //! still going, from the same reading of Bruk's settings a chat is frozen by
 //! ([`Core::chat_lock`]), except that a sign-out a session or turn found counts only once the
 //! agent's check confirms it ([`Core::step_lock`]). A run that would stop before its first step
@@ -59,7 +59,7 @@ use std::sync::{Arc, Mutex};
 use factory_config::{AttentionRequest, AttentionRequestBody, AttentionRequestKind, RunHeldDetail};
 use factory_github::QueueRunOutcome;
 use factory_modules::subagents::quiet_cause;
-use factory_runner::{AgentHold, GateDecision, RunnerEvent, apply_runner_event_to_view_data};
+use factory_runner_api::{AgentHold, GateDecision, RunnerEvent, apply_runner_event_to_view_data};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{
     AgentProviderId, DiffFileChange, ProjectId, ProviderLabel, WorkKey, current_unix_seconds,
@@ -930,7 +930,7 @@ impl HeldRun {
             .steps
             .get(row)
             .and_then(|step| step.gate_id.clone())
-            .unwrap_or_else(|| factory_runner::approval_gate_id(&self.saved.id, row))
+            .unwrap_or_else(|| factory_runner_api::approval_gate_id(&self.saved.id, row))
     }
 }
 
@@ -1223,7 +1223,7 @@ pub fn keep_held_run_lane_version(run_id: &str, lane: &str) {
         return;
     };
     let run_number = run.saved.run_number;
-    match factory_runner::keep_lane_version(conflict, lane) {
+    match crate::state::runner().keep_lane_version(conflict, lane) {
         Ok(files) => log::info!(
             target: "bruk::workflow",
             "workflow.run.lane_version_kept run_id={run_id} run_number={run_number} lane={lane} files={}",
@@ -1629,6 +1629,7 @@ fn end_saved_run(
     // do: unless failed runs keep theirs.
     let copies = record.map(held_lane_copies).unwrap_or_default();
     if may_clean_up && !keep_failed && !copies.is_empty() {
+        let runner = crate::state::runner();
         let removing = work_in_flight().start(format!(
             "{}: removing its lanes' copies",
             run_name(saved.run_number, &saved.workflow_name)
@@ -1636,8 +1637,7 @@ fn end_saved_run(
         Owner::detached().run(|| {
             spawn(async move {
                 let _removing = removing;
-                let _ =
-                    spawn_blocking_task(move || factory_runner::remove_lane_copies(&copies)).await;
+                let _ = spawn_blocking_task(move || runner.remove_lane_copies(&copies)).await;
             });
         });
     }
@@ -1703,7 +1703,7 @@ pub fn watch_run_access() {
         core().with(|core| {
             // Only this Bruk's runs: one process can hold more than one Bruk (tests do), and
             // another's runs go by its own settings.
-            let runs: Vec<(factory_runner::RunAccess, Vec<StepAgent>)> = runner_registry()
+            let runs: Vec<(factory_runner_api::RunAccess, Vec<StepAgent>)> = runner_registry()
                 .lock()
                 .map(|reg| {
                     reg.active_runs
