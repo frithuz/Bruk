@@ -2,6 +2,7 @@
 mod contents;
 mod navigation;
 mod reader;
+mod reference;
 mod search;
 
 use navigation::{Visit, navigate};
@@ -144,7 +145,8 @@ fn surface() -> impl IntoElement {
                                 .border_b_1()
                                 .border_color(palette::divider_color())
                                 .child(navigation::controls())
-                                .child(contents::outline(target)),
+                                .child(contents::outline(target))
+                                .child(reference::copy_button(target)),
                         )
                         .child(navigation::notice())
                         .child(reader::reader(visit, navigation::follow)),

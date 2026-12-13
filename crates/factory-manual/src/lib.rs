@@ -37,6 +37,13 @@ impl Page {
     pub fn heading(&self, id: &str) -> Option<&'static Heading> {
         self.headings.iter().find(|h| h.id == id)
     }
+    /// A shareable manual URI, optionally pointing at a heading on this page.
+    pub fn reference(&self, section: Option<&str>) -> Option<String> {
+        Some(match section {
+            Some(id) => format!("{}#{}", self.uri, self.heading(id)?.id),
+            None => self.uri.to_owned(),
+        })
+    }
     pub fn section(&self, id: &str) -> Option<&'static str> {
         Some(&self.markdown[self.heading(id)?.section.clone()])
     }
@@ -117,7 +124,7 @@ mod tests {
             }
             for h in p.headings {
                 assert!(
-                    matches!(citation(&format!("{}#{}",p.uri,h.id)),Some(Link::Manual(page,Some(s))) if s.id==h.id&&page.id==p.id)
+                    matches!(citation(&p.reference(Some(h.id)).unwrap()),Some(Link::Manual(page,Some(s))) if s.id==h.id&&page.id==p.id)
                 );
             }
         }

@@ -2,13 +2,12 @@
 use factory_manual::Hit;
 use nsh_base::{button, input};
 use nsh_core::{
-    RevealOptions, ScrollAlignment,
     element::{KeyOptions, on_key_with},
     keymap::When,
     prelude::*,
 };
 
-use super::{Location, contents, navigate, palette};
+use super::{Location, contents, navigate, palette, reference};
 use crate::ui::icons;
 
 const BATCH: usize = 8;
@@ -56,7 +55,7 @@ pub(super) fn sidebar() -> impl IntoElement {
     // so an older query can never replace a later one.
     let hits = computed(move || {
         query.with(|q| {
-            if q.trim().is_empty() {
+            if q.trim().is_empty() || reference::is_address(q) {
                 Vec::new()
             } else {
                 factory_manual::search(q, limit.get() + 1)
@@ -113,7 +112,7 @@ pub(super) fn sidebar() -> impl IntoElement {
                 .label("Search results")
                 .flex_1()
                 .min_h(px(0.))
-                .child(dynamic(move || results(field, hits, limit.get())))
+                .child(dynamic(move || results(field, hits, limit.get(), query)))
         }))
 }
 
@@ -151,7 +150,14 @@ fn search_field(
                     .on_blur(move |_: &()| focused.set(false))
                     .on_change(change)
                     .submit_behavior(SubmitBehavior::Submit)
-                    .on_submit(move |_: &str| {
+                    .on_submit(move |value: &str| {
+                        if reference::is_address(value) {
+                            if let Some(location) = reference::resolve(value) {
+                                navigate(location);
+                                change("");
+                            }
+                            return;
+                        }
                         let index = search().with_untracked(|s| s.highlighted);
                         if let Some(target) =
                             hits.with_untracked(|rows| rows.get(index).map(|r| r.0))
@@ -177,9 +183,28 @@ fn search_field(
     )
 }
 
-fn results(field: ElementRef, hits: Results, limit: usize) -> impl IntoElement {
+fn results(
+    field: ElementRef,
+    hits: Results,
+    limit: usize,
+    query: Memo<String>,
+) -> impl IntoElement {
     let mut list = view().px(px(10.)).pb(px(12.)).gap(px(4.));
     let results = hits.get();
+    let address = query.get();
+    if reference::is_address(&address) {
+        let prompt = if reference::resolve(&address).is_some() {
+            "Press Return to open this manual reference."
+        } else {
+            "This reference is unavailable in the installed manual. Press Escape to return to Contents."
+        };
+        return list.child(
+            text(prompt)
+                .text_size(px(13.))
+                .p(px(8.))
+                .text_color(palette::text_secondary()),
+        );
+    }
     if results.is_empty() {
         list = list.child(
             text("No matches. Try another search or press Escape to return to Contents.")
@@ -217,59 +242,50 @@ fn row(index: usize, target: Location, excerpt: &str) -> impl IntoElement {
     let page = factory_manual::page(target.page).unwrap();
     let heading = page.heading(target.section.unwrap()).unwrap();
     let lit = computed(move || search().with(|s| s.highlighted == index));
-    let anchor = element_ref();
-    effect(move || {
-        if lit.get() {
-            anchor.reveal(
-                RevealOptions::default()
-                    .vertical(ScrollAlignment::Nearest)
-                    .animated(false),
-            );
-        }
-    });
-    button()
-        .test_id(&format!("docs-hit-{}#{}", page.id, heading.id))
-        .accessibility_label(format!("{} — {}", page.title, heading.text))
-        .element_ref(&anchor)
-        .selected(move || lit.get())
-        .on_press(move || {
-            search().update(|s| s.highlighted = index);
-            navigate(target);
-        })
-        .p(px(9.))
-        .gap(px(3.))
-        .rounded(px(7.))
-        .border_1()
-        .border_color(move || {
-            if lit.get() {
-                palette::card_selected_border()
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .bg(move || {
-            if lit.get() {
-                palette::card_selected_bg()
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .hover(|s| s.bg(palette::sidebar_hover_bg()))
-        .focus_visible(|s| s.border_color(palette::link_blue()))
-        .child(
-            text(page.title)
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
-        )
-        .child(
-            text(heading.text)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(13.)),
-        )
-        .child(
-            text(excerpt.to_owned())
-                .number_of_lines(4u32)
-                .text_size(px(12.))
-                .text_color(palette::text_secondary()),
-        )
+    contents::tracked_row(lit).child(
+        button()
+            .test_id(&format!("docs-hit-{}#{}", page.id, heading.id))
+            .accessibility_label(format!("{} — {}", page.title, heading.text))
+            .selected(move || lit.get())
+            .on_press(move || {
+                search().update(|s| s.highlighted = index);
+                navigate(target);
+            })
+            .p(px(9.))
+            .gap(px(3.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(move || {
+                if lit.get() {
+                    palette::card_selected_border()
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                }
+            })
+            .bg(move || {
+                if lit.get() {
+                    palette::card_selected_bg()
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                }
+            })
+            .hover(|s| s.bg(palette::sidebar_hover_bg()))
+            .focus_visible(|s| s.border_color(palette::link_blue()))
+            .child(
+                text(page.title)
+                    .text_size(px(11.5))
+                    .text_color(palette::text_muted()),
+            )
+            .child(
+                text(heading.text)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(13.)),
+            )
+            .child(
+                text(excerpt.to_owned())
+                    .number_of_lines(4u32)
+                    .text_size(px(12.))
+                    .text_color(palette::text_secondary()),
+            ),
+    )
 }

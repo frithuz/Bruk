@@ -65,7 +65,9 @@ pub(super) fn reader(target: Memo<Visit>, follow: fn(&'static Page, &str)) -> im
                         text_view()
                             .document(move || Some(document.clone()))
                             .selectable(true)
-                            .code_block_actions(|| vec![TextViewCodeAction::new("copy")])
+                            .code_block_actions(|| {
+                                vec![TextViewCodeAction::new("copy").with_label("Copy code")]
+                            })
                             .links(TextViewLinks::Report)
                             .on_link_press(move |event: &TextViewLinkPressEvent| {
                                 follow(page, &event.url)

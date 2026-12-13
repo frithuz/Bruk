@@ -69,16 +69,13 @@ fn label(title: &'static str) -> impl IntoElement {
         .text_color(palette::text_muted())
 }
 
-fn topic(p: &'static Page, depth: usize) -> AnyElement {
-    let selected = computed(move || state().with(|s| s.current.location.page == p.id));
-    let expanded = computed(move || state().with(|s| s.expanded.contains(p.id)));
-    let children = move || {
-        p.children()
-            .filter(|child| p.parent.is_some() && child.id != MANAGING)
-    };
+/// Selection can precede the row mounting, as when a reference opens a
+/// collapsed branch or the reader returns from search.
+pub(super) fn tracked_row(selected: Memo<bool>) -> View {
     let row = element_ref();
+    let laid_out = signal(false);
     effect(move || {
-        if selected.get() {
+        if laid_out.get() && selected.get() {
             row.reveal(
                 RevealOptions::default()
                     .vertical(ScrollAlignment::Nearest)
@@ -86,10 +83,21 @@ fn topic(p: &'static Page, depth: usize) -> AnyElement {
             );
         }
     });
-    let mut line = view()
+    view()
+        .element_ref(&row)
+        .on_layout(move |_: &Bounds<Points>| laid_out.set(true))
+}
+
+fn topic(p: &'static Page, depth: usize) -> AnyElement {
+    let selected = computed(move || state().with(|s| s.current.location.page == p.id));
+    let expanded = computed(move || state().with(|s| s.expanded.contains(p.id)));
+    let children = move || {
+        p.children()
+            .filter(|child| p.parent.is_some() && child.id != MANAGING)
+    };
+    let mut line = tracked_row(selected)
         .flex_row()
         .items_center()
-        .element_ref(&row)
         .pl(px(14. * depth as f32));
     if children().next().is_some() {
         line = line.child(

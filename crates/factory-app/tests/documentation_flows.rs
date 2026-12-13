@@ -379,9 +379,107 @@ fn misses_and_more_results_leave_the_article_alone() {
     Layout::of(app.screen()).assert_inside(&last, "id:docs-results");
     app.press("id:docs-more").unwrap();
     check_results(&app, "workflow", 16);
+    let next = factory_manual::search("workflow", 9).pop().unwrap();
+    Layout::of(app.screen()).assert_inside(
+        &format!("id:docs-hit-{}#{}", next.page.id, next.heading.id),
+        "id:docs-results",
+    );
     query(&mut app, "nohitsforthisterm");
     app.wait_for("text:/No matches/").unwrap();
     assert!(!app.screen().enabled("id:docs-back").unwrap());
     app.press("id:docs-clear").unwrap();
     assert!(app.screen().selected("id:docs-topic-index").unwrap());
+}
+
+fn paste_reference(app: &mut App, uri: &str) {
+    app.press_key("mod+f").unwrap();
+    app.clear(SEARCH).unwrap();
+    app.paste(SEARCH, &nsh_core::PasteEvent::new(uri)).unwrap();
+    app.press_key("enter").unwrap();
+}
+
+fn check_reference(app: &mut App, uri: &str) {
+    app.press("id:docs-copy").unwrap();
+    assert_eq!(app.screen().clipboard(), Some(uri));
+    let Some(factory_manual::Link::Manual(page, heading)) = factory_manual::citation(uri) else {
+        panic!("invalid reference {uri}");
+    };
+    assert!(
+        app.screen()
+            .selected(&format!("id:docs-topic-{}", page.id))
+            .unwrap()
+    );
+    Layout::of(app.screen())
+        .assert_inside(&format!("id:docs-topic-{}", page.id), "id:docs-contents");
+    if let Some(h) = heading {
+        let article = Layout::of(app.screen()).edges("id:docs-article");
+        let top = heading_top(app, h.id);
+        assert!(
+            (article.top..article.bottom).contains(&top),
+            "{uri} at {top}"
+        );
+    }
+}
+
+#[test]
+fn references_round_trip_with_shared_page_and_heading_ids() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    check_reference(&mut app, "bruk://manual/index");
+    for uri in [
+        "bruk://manual/modules/host-guarantees",
+        "bruk://manual/modules/agent-providers/sessions",
+        "bruk://manual/index",
+        "bruk://manual/workflows/statecharts#approval-and-waiting-cycles",
+        "bruk://manual/workflows/statecharts#failure-and-bounded-retries",
+    ] {
+        paste_reference(&mut app, uri);
+        check_reference(&mut app, uri);
+    }
+    app.press("id:docs-back").unwrap();
+    check_reference(
+        &mut app,
+        "bruk://manual/workflows/statecharts#approval-and-waiting-cycles",
+    );
+    app.press("id:docs-forward").unwrap();
+    check_reference(
+        &mut app,
+        "bruk://manual/workflows/statecharts#failure-and-bounded-retries",
+    );
+    let page = factory_manual::page("workflows/statecharts").unwrap();
+    let yaml = page
+        .fences
+        .iter()
+        .map(|(_, r)| &page.markdown[r.clone()])
+        .find(|s| s.contains("id: retry-check"))
+        .unwrap();
+    app.press("id:docs-heading-failure-and-bounded-retries >> label:Copy code")
+        .unwrap();
+    assert_eq!(app.screen().clipboard(), Some(yaml));
+}
+
+#[test]
+fn invalid_references_preserve_both_the_article_and_forward_history() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    app.press("id:docs-topic-agents").unwrap();
+    app.press("id:docs-back").unwrap();
+    for bad in [
+        "bruk://manual/missing",
+        "bruk://manual/index#bad",
+        "bruk://manual/../docs",
+        "file:///etc/hosts",
+        "https://example.com",
+        "mailto:help@example.com",
+        "../man/README.md",
+    ] {
+        paste_reference(&mut app, bad);
+        app.wait_for("text:/reference is unavailable/").unwrap();
+        assert!(!app.screen().enabled("id:docs-back").unwrap());
+        assert!(app.screen().enabled("id:docs-forward").unwrap());
+        assert!(app.screen().matches("id:docs-heading-using-bruk").unwrap());
+    }
+    app.press_key("escape").unwrap();
+    app.press("id:docs-forward").unwrap();
+    check_reference(&mut app, "bruk://manual/agents");
 }
