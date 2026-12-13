@@ -105,6 +105,35 @@ impl Diagram {
         Self { cards }
     }
 
+    /// Associate a run row with the nearest visible invocation. The row
+    /// itself retains its full path into a composite, and two calls of the
+    /// same composite still appear under two distinct cards.
+    pub fn owners<'a>(&self, paths: impl IntoIterator<Item = &'a NodePath>) -> Vec<NodePath> {
+        let calls = self
+            .cards
+            .iter()
+            .flat_map(|card| {
+                card.invocations
+                    .iter()
+                    .map(move |call| (card.path.child(&call.id), &card.path))
+            })
+            .collect::<BTreeMap<_, _>>();
+        paths
+            .into_iter()
+            .map(|path| {
+                let mut p = path.clone();
+                loop {
+                    if let Some(owner) = calls.get(&p) {
+                        return (*owner).clone();
+                    }
+                    if p.pop().is_none() {
+                        return NodePath::new();
+                    }
+                }
+            })
+            .collect()
+    }
+
     pub fn relative(&self, current: &NodePath, delta: isize) -> Option<&NodePath> {
         let index = self.cards.iter().position(|card| &card.path == current)?;
         Some(&self.cards[index.saturating_add_signed(delta).min(self.cards.len() - 1)].path)
@@ -245,5 +274,32 @@ states:
             assert!(card.entry);
             assert!(diagram.cards[2 * index + 1].lane);
         }
+    }
+
+    #[test]
+    fn repeat_visits_and_composite_children_retain_their_own_callers() {
+        let mut diagram = Diagram::default();
+        for path in ["first", "second"] {
+            diagram.cards.push(
+                serde_json::from_value(json!({
+                    "path":path,"invocations":[{"id":"call","src":"composite/review"}],
+                    "entry":false,"lane":false,"kind":"State","title":"Review","edges":[]
+                }))
+                .unwrap(),
+            );
+        }
+        let rows: Vec<NodePath> = [
+            "first/call/ask/gate",
+            "second/call/ask/gate",
+            "first/call/ask/gate",
+        ]
+        .into_iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let owners = diagram.owners(&rows);
+        assert_eq!(
+            owners.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["first", "second", "first"]
+        );
     }
 }

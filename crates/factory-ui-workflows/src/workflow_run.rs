@@ -301,6 +301,7 @@ fn run_header_view(run: &HeaderShown) -> AnyElement {
         | RunExecutionState::NeedsSignIn
         | RunExecutionState::TimedOut
         | RunExecutionState::SettingsChanged
+        | RunExecutionState::Interrupted
         | RunExecutionState::MergeConflict => {
             (palette::pill_warning_bg(), palette::pill_warning_text())
         }
@@ -316,6 +317,7 @@ fn run_header_view(run: &HeaderShown) -> AnyElement {
         | RunExecutionState::NeedsSignIn
         | RunExecutionState::TimedOut
         | RunExecutionState::SettingsChanged
+        | RunExecutionState::Interrupted
         | RunExecutionState::MergeConflict => icons::alert_circle(pill_fg).into_element(),
         RunExecutionState::Stopped => icons::stop_square(pill_fg).into_element(),
     };
@@ -625,6 +627,7 @@ struct DiagramRun {
 /// how many steps the run has.
 #[derive(Clone, Debug, PartialEq)]
 struct DiagramShape {
+    chart: Option<factory_workflows::chart::diagram::Diagram>,
     diagram: WorkflowDiagram,
     path: RunPath,
     steps: usize,
@@ -668,6 +671,7 @@ fn run_diagram(run: Memo<WorkflowRunViewData>, selected: Memo<usize>) -> impl In
     let shape = computed(move || {
         let selected = selected.get();
         run.with(|run| DiagramShape {
+            chart: run.chart.clone(),
             path: if run.diagram.is_empty() {
                 RunPath::default()
             } else {
@@ -677,31 +681,92 @@ fn run_diagram(run: Memo<WorkflowRunViewData>, selected: Memo<usize>) -> impl In
             steps: run.steps.len(),
         })
     });
-    scroll()
-        .horizontal()
-        .test_id("wf-run-diagram")
-        .child(dynamic(move || {
-            shape.with(|shape| {
-                let run = DiagramRun {
-                    cards,
-                    selected,
-                    steps: shape.steps,
-                };
-                let content = if shape.diagram.is_empty() {
-                    let mut row = view().flex_row().items_center();
-                    for idx in 0..shape.steps {
-                        if idx > 0 {
-                            row = row.child(diagram_connector());
-                        }
-                        row = row.child(step_card(run, idx));
+    dynamic(move || {
+        shape.with(|shape| {
+            let run = DiagramRun {
+                cards,
+                selected,
+                steps: shape.steps,
+            };
+            if let Some(chart) = &shape.chart {
+                return chart_visits(run, chart);
+            }
+            let content = if shape.diagram.is_empty() {
+                let mut row = view().flex_row().items_center();
+                for idx in 0..shape.steps {
+                    if idx > 0 {
+                        row = row.child(diagram_connector());
                     }
-                    row.into_element()
-                } else {
-                    diagram_row(run, &shape.diagram.items, &shape.path)
-                };
-                view().flex_row().items_start().pb(px(2.0)).child(content)
-            })
-        }))
+                    row = row.child(step_card(run, idx));
+                }
+                row.into_element()
+            } else {
+                diagram_row(run, &shape.diagram.items, &shape.path)
+            };
+            scroll()
+                .horizontal()
+                .test_id("wf-run-diagram")
+                .child(view().flex_row().items_start().pb(px(2.)).child(content))
+                .into_element()
+        })
+    })
+}
+
+/// The diagram belongs to the run. Keep each occurrence and its transcript
+/// independently selectable even after a later visit changes its result.
+fn chart_visits(run: DiagramRun, chart: &factory_workflows::chart::diagram::Diagram) -> AnyElement {
+    let rows = run.cards.get();
+    let selected = run.selected.get();
+    let owners = chart.owners(rows.iter().map(|s| &s.node_path));
+    let current = owners.get(selected).cloned().unwrap_or_default();
+    let mut visits = std::collections::BTreeMap::<NodePath, Vec<usize>>::new();
+    let mut list = view().gap(px(6.));
+    for (i, row) in rows.iter().enumerate() {
+        let indices = visits.entry(owners[i].clone()).or_default();
+        indices.push(i);
+        let caption = format!("{} · Visit {}", row.node_path, indices.len());
+        list = list
+            .child(
+                text(caption)
+                    .test_id(&format!("wf-visit-{}", row.number))
+                    .text_size(px(11.))
+                    .text_color(palette::text_secondary()),
+            )
+            .child(step_card(run, i));
+    }
+    let badges = visits
+        .iter()
+        .map(|(path, steps)| {
+            let latest = steps
+                .iter()
+                .find(|i| **i == selected)
+                .unwrap_or_else(|| steps.last().unwrap());
+            let status = rows[*latest].status.label();
+            (path.clone(), format!("{status} · {} visits", steps.len()))
+        })
+        .collect();
+    let select = move |path: NodePath| {
+        if let Some(indices) = visits.get(&path)
+            && let Some(&step) = indices.last()
+        {
+            store::select_workflow_run_step(step);
+        }
+    };
+    let chart = crate::chart_diagram::canvas("wf-run", chart, &current, select, &badges, None);
+    view()
+        .test_id("wf-run-diagram")
+        .flex_row()
+        .gap(px(12.))
+        .h(px(234.))
+        .flex_shrink_0()
+        .child(view().flex_1().min_w(px(0.)).child(chart))
+        .child(
+            scroll()
+                .test_id("wf-visits")
+                .w(px(DIAGRAM_STEP_WIDTH + 16.))
+                .child(list),
+        )
+        .into_element()
 }
 
 /// `items` one after another, left to right.
