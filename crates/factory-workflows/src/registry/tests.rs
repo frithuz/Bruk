@@ -105,3 +105,93 @@ output: {url: example}
     assert_eq!(post.outputs.len(), 1);
     assert!(post.outputs.contains_key("url"));
 }
+
+#[test]
+fn inspection_binds_names_without_sampling_or_dispatch() {
+    use crate::machine::{Event, Status};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let yaml = r#"
+id: run
+meta:
+  bruk:
+    inputs:
+      filename: {required: true}
+    delays:
+      backoff: {type: bruk.backoff, params: {field: attempt, base_ms: 20, max_ms: 1000}}
+context: {attempt: 0}
+initial: test
+states:
+  test:
+    entry: [{type: bruk.increment, params: {field: attempt}}]
+    invoke:
+      id: check
+      src: bruk.shell
+      input:
+        command: 'test -f "$FILE"'
+        env: {FILE: "{{ inputs.filename }}"}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - guard: {type: bruk.attempts_left, params: {field: attempt, limit: 3}}
+          target: wait
+        - target: done
+      onError: {target: done}
+  wait:
+    after:
+      backoff: {target: test}
+  done: {type: final}
+output: {count: "{{ context.attempt }}"}
+"#;
+    let doc = Document::parse(yaml).unwrap();
+    let registry = Registry::default();
+    let sampled = Arc::new(AtomicUsize::new(0));
+    let count = sampled.clone();
+    let machine = registry
+        .compile_with_sample(&doc, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            0.5
+        })
+        .unwrap();
+    assert_eq!(sampled.load(Ordering::SeqCst), 0);
+    let mut run = machine.start("id", json!({"filename":"a"}), 0).unwrap();
+    let job = &run.pending()[0];
+    assert_eq!(job.input["env"]["FILE"], "a");
+    run.apply(Event::Completed(job.id.clone(), json!({"exit_code":1})))
+        .unwrap();
+    assert_eq!(run.next_deadline(), Some(20));
+    assert_eq!(sampled.load(Ordering::SeqCst), 1);
+    run.apply(Event::Time(20)).unwrap();
+    run.apply(Event::Completed(
+        run.pending()[0].id.clone(),
+        json!({"exit_code":0}),
+    ))
+    .unwrap();
+    assert_eq!(run.status(), Status::Done);
+    assert_eq!(run.output().unwrap()["count"], 2);
+    for (from, to, at) in [
+        ("bruk.shell", "not.available", "/states/test/invoke/src"),
+        (
+            "bruk.when",
+            "execute",
+            "/states/test/invoke/onDone/0/guard/type",
+        ),
+        (
+            "limit: 3",
+            "limit: -1",
+            "/states/test/invoke/onDone/1/guard",
+        ),
+        (
+            "test -f",
+            "{{ inputs.issue }}",
+            "/states/test/invoke/input/command",
+        ),
+    ] {
+        let bad = Document::parse(&yaml.replace(from, to)).unwrap();
+        let diagnostic = registry.compile(&bad).err().unwrap();
+        assert_eq!(diagnostic.pointer, at, "{diagnostic}");
+        assert!(diagnostic.line > 1);
+    }
+}

@@ -1,0 +1,242 @@
+//! Bind the computation sites in place. Targets, guard order, state order,
+//! invocation ids and event descriptors pass straight to the interpreter.
+use super::{
+    Kind, Registry, Site,
+    helpers::{Action, AttemptsLeft, Backoff},
+    sites,
+};
+use crate::{
+    chart::{Diagnostic, Document, child},
+    expressions::{Expression, Template},
+    machine::{Bindings, Machine},
+};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+fn scope(context: &Value, event: &Value) -> Value {
+    json!({"inputs":context["inputs"],"steps":context["steps"],"context":context["context"],"event":event})
+}
+
+fn code(pointer: &str) -> Value {
+    json!({"@code":pointer,"@lang":"rust"})
+}
+
+fn no_inline_code(value: &Value, at: &str) -> Result<(), String> {
+    match value {
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                no_inline_code(item, &format!("{at}/{i}"))?;
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                let path = child(at, key);
+                if matches!(key.as_str(), "@code" | "@expr" | "@lang" | "@exprLang") {
+                    return Err(path);
+                }
+                no_inline_code(item, &path)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+impl Registry {
+    pub fn compile(&self, doc: &Document) -> Result<Machine, Diagnostic> {
+        self.compile_with_sample(doc, || {
+            let bytes = *Uuid::new_v4().as_bytes();
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()) as f64 / u32::MAX as f64
+        })
+    }
+
+    pub fn compile_with_sample(
+        &self,
+        doc: &Document,
+        sample: impl Fn() -> f64 + Clone + Send + Sync + 'static,
+    ) -> Result<Machine, Diagnostic> {
+        doc.validate()?;
+        let mut chart = doc.machine().clone();
+        no_inline_code(&chart, "").map_err(|at| {
+            doc.diagnostic(
+                &at,
+                "inline code is unsupported, use a named implementation",
+            )
+        })?;
+        for key in ["actions", "guards", "actors"] {
+            if chart.get(key).is_some() {
+                return Err(doc.diagnostic(
+                    &child("", key),
+                    "use implementation names directly, without aliases",
+                ));
+            }
+        }
+        let trusted = doc
+            .metadata()
+            .inputs
+            .iter()
+            .filter(|(_, p)| p.r#type == "string")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut bindings = Bindings::default();
+        let initial = chart.get("context").cloned().unwrap_or(json!({}));
+        if !initial.is_object() {
+            return Err(doc.diagnostic("/context", "expected an object"));
+        }
+        bindings.context("start", move |input| {
+            Ok(json!({"context":initial,"inputs":input,"steps":{}}))
+        });
+        chart["context"] = code("start");
+        for (name, spec) in &doc.metadata().delays {
+            let delay = Backoff::parse(spec)
+                .map_err(|msg| doc.diagnostic(&child("/meta/bruk/delays", name), msg))?;
+            let sample = sample.clone();
+            bindings.delay(name, move |ctx, _| delay.millis(&ctx["context"], sample()));
+        }
+        for site in sites(doc.machine()) {
+            self.bind_site(&site, &trusted, &mut chart, &mut bindings)
+                .map_err(|message| {
+                    let (suffix, detail) = message
+                        .split_once(": ")
+                        .filter(|(k, _)| k.starts_with('/'))
+                        .unwrap_or(("", &message));
+                    doc.diagnostic(&format!("{}{suffix}", site.pointer), detail)
+                })?;
+        }
+        Machine::compile(&chart, &bindings).map_err(|e| doc.diagnostic("", e))
+    }
+
+    fn bind_site(
+        &self,
+        site: &Site<'_>,
+        trusted: &BTreeSet<String>,
+        chart: &mut Value,
+        bindings: &mut Bindings,
+    ) -> Result<(), String> {
+        let ptr = site.pointer.clone();
+        let value = site.value;
+        let node = chart.pointer_mut(&ptr).ok_or("missing source object")?;
+        match &site.kind {
+            Kind::State => {
+                if value.get("route").is_some() {
+                    return Err("/route: use explicit guarded transitions".into());
+                }
+            }
+            Kind::Transition { .. } => {
+                if value.get("context").is_some() {
+                    return Err(
+                        "/context: update context with an explicit bruk.assign action".into(),
+                    );
+                }
+            }
+            Kind::Invoke => {
+                let src = value["src"]
+                    .as_str()
+                    .ok_or("/src: expected a named source")?;
+                let descriptor = self.resolve(src).map_err(|e| format!("/src: {e}"))?.clone();
+                let input = value.get("input").cloned().unwrap_or(json!({}));
+                descriptor
+                    .validate(&input, trusted)
+                    .map_err(|e| format!("/input{e}"))?;
+                let template = Template::parse(&input).map_err(|e| {
+                    if e.starts_with('/') {
+                        format!("/input{e}")
+                    } else {
+                        format!("/input: {e}")
+                    }
+                })?;
+                bindings.invoke(src)?;
+                let at = format!("{ptr}/input");
+                node["input"] = code(&at);
+                bindings.expr(at.clone(), move |ctx, event, _| {
+                    template
+                        .evaluate(&scope(ctx, event))
+                        .and_then(|v| descriptor.bind(v))
+                        .map_err(|e| format!("{at}: {e}"))
+                });
+            }
+            Kind::Output => {
+                let template = Template::parse(value)?;
+                *node = code(&ptr);
+                bindings.expr(ptr.clone(), move |ctx, event, _| {
+                    template
+                        .evaluate(&scope(ctx, event))
+                        .map_err(|e| format!("{ptr}: {e}"))
+                });
+            }
+            Kind::Guard => {
+                *node = json!({"type":ptr});
+                match value["type"].as_str() {
+                    Some("bruk.attempts_left") => {
+                        let guard = AttemptsLeft::parse(value)?;
+                        bindings.guard(ptr.clone(), move |ctx, _, _| {
+                            guard
+                                .evaluate(&ctx["context"])
+                                .map_err(|e| format!("{ptr}: {e}"))
+                        });
+                    }
+                    Some("bruk.when") => {
+                        if value.as_object().is_none_or(|o| o.len() != 2)
+                            || value["params"].as_object().is_none_or(|o| o.len() != 1)
+                        {
+                            return Err("expected only type and params.expr".into());
+                        }
+                        let source = value["params"]["expr"]
+                            .as_str()
+                            .ok_or("/params/expr: expected an expression")?;
+                        let guard =
+                            Expression::parse(source).map_err(|e| format!("/params/expr: {e}"))?;
+                        bindings.guard(ptr.clone(), move |ctx, event, _| {
+                            guard
+                                .evaluate(&scope(ctx, event))
+                                .and_then(|v| {
+                                    v.as_bool()
+                                        .ok_or_else(|| "guard must return a boolean".into())
+                                })
+                                .map_err(|e| format!("{ptr}/params/expr: {e}"))
+                        });
+                    }
+                    _ => return Err("/type: expected bruk.when or bruk.attempts_left".into()),
+                }
+            }
+            Kind::Action => {
+                if matches!(
+                    value["type"].as_str(),
+                    Some("@xstate.raise" | "@xstate.emit")
+                ) {
+                    if value["event"]["type"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("xstate."))
+                    {
+                        return Err("/event/type: reserved event".into());
+                    }
+                    return Ok(());
+                }
+                let action = Action::parse(value)?;
+                let assignment = if let Action::Assign { value, .. } = &action {
+                    Some(Template::parse(value)?)
+                } else {
+                    None
+                };
+                *node = code(&ptr);
+                bindings.expr(ptr.clone(), move |ctx, event, _| {
+                    let mut context = ctx["context"].clone();
+                    let mut action = action.clone();
+                    if let (Some(template), Action::Assign { value, .. }) =
+                        (&assignment, &mut action)
+                    {
+                        *value = template
+                            .evaluate(&scope(ctx, event))
+                            .map_err(|e| format!("{ptr}/params/value: {e}"))?;
+                    }
+                    action
+                        .apply(&mut context)
+                        .map_err(|e| format!("{ptr}: {e}"))?;
+                    Ok(json!({"context":{"context":context}}))
+                });
+            }
+        }
+        Ok(())
+    }
+}

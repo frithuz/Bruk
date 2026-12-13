@@ -2,7 +2,10 @@
 //! A source includes its namespace. Resolving a source is a table lookup
 //! and cannot load a provider, run a command, or sample a delay.
 
+mod compile;
 pub mod helpers;
+mod sites;
+pub use sites::{Kind, Site, sites};
 #[cfg(test)]
 mod tests;
 
