@@ -1,7 +1,10 @@
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde_json::Value;
 
-type Handler = Box<dyn Fn(Value) -> Result<Value, &'static str> + Send + Sync>;
+use std::sync::Arc;
+use tokio::sync::{Mutex, Semaphore};
+
+type Handler = Arc<dyn Fn(Value) -> Result<Value, &'static str> + Send + Sync>;
 
 struct Route {
     tool: Tool,
@@ -11,6 +14,8 @@ struct Route {
 pub(crate) struct Help {
     version: String,
     routes: Vec<Route>,
+    capacity: Semaphore,
+    worker: Arc<Mutex<()>>,
 }
 
 impl Help {
@@ -22,6 +27,8 @@ impl Help {
         let mut help = Self {
             version,
             routes: Vec::new(),
+            capacity: Semaphore::new(16),
+            worker: Arc::default(),
         };
         crate::docs::register(&mut help);
         crate::operations::register(&mut help);
@@ -62,7 +69,7 @@ impl Help {
             );
         self.routes.push(Route {
             tool,
-            run: Box::new(move |args| {
+            run: Arc::new(move |args| {
                 run(serde_json::from_value(args)
                     .map_err(|_| "Invalid arguments. Check the tool schema.")?)
             }),
@@ -136,11 +143,28 @@ impl ServerHandler for Help {
             .iter()
             .find(|r| r.tool.name == req.name)
             .ok_or_else(ErrorData::method_not_found::<CallToolRequestMethod>)?;
-        tokio::task::yield_now().await;
-        if ctx.ct.is_cancelled() {
-            return Err(ErrorData::invalid_request("Cancelled", None));
-        }
-        let result = (route.run)(Value::Object(req.arguments.unwrap_or_default()));
+        // Keep the transport responsive while parsing or reading files. Queue
+        // only a bounded number of requests and serialize saved-data reads.
+        // A cancelled synchronous call can finish, but retains its worker
+        // slot until it does and cannot deliver its result.
+        let _slot = self.capacity.try_acquire().map_err(|_| {
+            ErrorData::invalid_request("Too many pending requests. Try again.", None)
+        })?;
+        let run = route.run.clone();
+        let work = async {
+            let guard = self.worker.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                run(Value::Object(req.arguments.unwrap_or_default()))
+            })
+            .await
+            .unwrap_or(Err("Cannot process this request."))
+        };
+        let result = tokio::select! {
+            biased;
+            _ = ctx.ct.cancelled() => return Err(ErrorData::invalid_request("Cancelled", None)),
+            result = work => result,
+        };
         Ok(match result {
             Ok(value) if value.to_string().len() <= 128 * 1024 => CallToolResult::structured(value),
             Ok(_) => CallToolResult::error(vec![ContentBlock::text(
@@ -149,5 +173,90 @@ impl ServerHandler for Help {
             Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
         }
         .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::{ServiceExt, transport::async_rw::AsyncRwTransport};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // Drive the newline-delimited JSON transport used by stdio. Hold the
+    // worker while cancelling a real request so the test cannot race it.
+    #[tokio::test]
+    async fn cancellation_and_catalog_parity() {
+        let help = Help::new("test".into(), None, None);
+        let blocked = help.worker.clone().lock_owned().await;
+        let (client, server) = tokio::io::duplex(256 * 1024);
+        let (input, output) = tokio::io::split(server);
+        let task = tokio::spawn(async move {
+            help.serve(AsyncRwTransport::new_server(input, output))
+                .await
+                .unwrap()
+                .waiting()
+                .await
+                .unwrap()
+        });
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut lines = BufReader::new(reader).lines();
+        macro_rules! send {
+            ($($message:tt)*) => {
+                writer.write_all(format!("{}\n", json!({ "jsonrpc": "2.0", $($message)* })).as_bytes()).await.unwrap()
+            }
+        }
+        macro_rules! receive {
+            () => {{
+                let line =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            }};
+        }
+        send!("id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"}
+        });
+        assert_eq!(receive!()["id"], 1);
+        send!("method": "notifications/initialized");
+        send!("id": 2, "method": "tools/call", "params": {"name":"list_docs","arguments": {}});
+        send!("method": "notifications/cancelled", "params": {"requestId": 2});
+        // rmcp suppresses the cancelled reply. A ping still goes through
+        // while the worker is occupied, then subsequent tool calls proceed.
+        send!("id": 10, "method": "ping");
+        assert_eq!(receive!()["id"], 10);
+        drop(blocked);
+
+        for (i, query) in [
+            "Intake settings",
+            "How do I retry a failed check?",
+            "retry-check",
+            "onDone",
+        ]
+        .iter()
+        .enumerate()
+        {
+            send!("id": i+3, "method": "tools/call", "params": {
+                "name": "search_docs", "arguments": {"query":query,"limit":5}
+            });
+            let reply = receive!();
+            assert_eq!(reply["id"], i + 3);
+            let hits = reply["result"]["structuredContent"]["matches"]
+                .as_array()
+                .unwrap();
+            let direct = factory_manual::search(query, 5);
+            assert_eq!(hits.len(), direct.len());
+            for (hit, expected) in hits.iter().zip(direct) {
+                assert_eq!(hit["page_id"], expected.page.id);
+                assert_eq!(hit["section_id"], expected.heading.id);
+                assert_eq!(hit["excerpt"], expected.excerpt);
+            }
+        }
+        writer.shutdown().await.unwrap();
+        task.await.unwrap();
     }
 }

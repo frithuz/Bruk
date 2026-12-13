@@ -47,6 +47,7 @@ pub fn run_if_asked(version: impl FnOnce() -> String) -> Option<i32> {
     // Even a panic in a parser must not log an argument or an excerpt.
     std::panic::set_hook(Box::new(|_| eprintln!("Bruk mcp: internal error")));
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()
     else {

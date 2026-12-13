@@ -94,7 +94,7 @@ class Protocol(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertFalse(bad.stdout)
         self.assertNotIn(b"SENTINEL", bad.stderr)
-        self.client.proc.stdin.write(b'SENTINEL\n')
+        self.client.proc.stdin.write(b'SENTINEL\n' + b'SENTINEL' * 36000 + b'\n')
         self.client.proc.stdin.flush()
         self.assertIn("result", self.client.request("ping"))
 
