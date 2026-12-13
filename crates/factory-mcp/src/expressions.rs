@@ -1,4 +1,5 @@
 use crate::server::Help;
+use factory_workflows::expressions::{Expression, Template};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -10,8 +11,6 @@ pub fn register(help: &mut Help) {
         evaluate,
     );
 }
-
-use factory_workflows::expressions::{Expression, Template};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +35,12 @@ struct Sample {
 }
 
 fn evaluate(a: Sample) -> Result<Value, &'static str> {
-    let scope = json!({"inputs":a.inputs,"steps":a.steps,"context":a.context,"event":a.event});
+    let scope = json!({
+        "inputs": a.inputs,
+        "steps": a.steps,
+        "context": a.context,
+        "event": a.event
+    });
     let result = match a.mode {
         Mode::Expression => Expression::parse(&a.source).and_then(|expr| expr.evaluate(&scope)),
         Mode::Template => {
@@ -44,7 +48,7 @@ fn evaluate(a: Sample) -> Result<Value, &'static str> {
         }
     };
     Ok(match result {
-        Ok(value) => json!({"value":value}),
-        Err(diagnostic) => json!({"diagnostic":diagnostic}),
+        Ok(value) => json!({"value": value}),
+        Err(diagnostic) => json!({"diagnostic": diagnostic}),
     })
 }

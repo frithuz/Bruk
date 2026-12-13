@@ -1,7 +1,10 @@
 use crate::server::Help;
+use factory_workflows::BrukCatalog;
+use factory_workflows::{AgentDef, CatalogError, DefinitionOrigin, validate_identifier};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 pub fn register(help: &mut Help) {
     help.add(
@@ -26,9 +29,6 @@ pub fn register(help: &mut Help) {
     );
 }
 
-use factory_workflows::BrukCatalog;
-use std::sync::LazyLock;
-
 pub static BUILTINS: LazyLock<BrukCatalog> = LazyLock::new(BrukCatalog::builtin_only);
 
 #[derive(Deserialize, JsonSchema)]
@@ -41,12 +41,16 @@ fn list(_: Empty) -> Result<Value, &'static str> {
         .iter()
         .map(|a| {
             json!({
-            "id":a.id,"canonical_id":a.canonical_id(),"name":a.name,"description":a.description,
-            "sandbox":a.sandbox,"origin":a.origin.namespace()
+                "id": a.id,
+                "canonical_id": a.canonical_id(),
+                "name": a.name,
+                "description": a.description,
+                "sandbox": a.sandbox,
+                "origin": a.origin.namespace()
             })
         })
         .collect::<Vec<_>>();
-    Ok(json!({"agents":agents}))
+    Ok(json!({"agents": agents}))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -62,20 +66,42 @@ fn describe(a: Agent) -> Result<Value, &'static str> {
     let r = BUILTINS
         .resolve_agent(&raw.canonical_id())
         .map_err(|_| "Cannot resolve built-in inheritance.")?;
-    Ok(
-        json!({"id":r.id,"canonical_id":r.canonical_id,"name":r.name,"description":r.description,
- "extends":raw.extends,"lineage":r.lineage,"instructions":r.instructions,"skills":r.skills,"tools":r.tools,
- "sandbox":r.sandbox,"mcp":r.mcp,"subagents":r.subagents,"include_repo_instructions":r.include_repo_instructions,
- "provider":r.provider,"model":r.model,"reasoning_effort":r.reasoning_effort,
- "defaults":"An unset provider or model is chosen by the project or step."}),
-    )
+    Ok(json!({
+        "id": r.id,
+        "canonical_id": r.canonical_id,
+        "name": r.name,
+        "description": r.description,
+        "extends": raw.extends,
+        "lineage": r.lineage,
+        "instructions": r.instructions,
+        "skills": r.skills,
+        "tools": r.tools,
+        "sandbox": r.sandbox,
+        "mcp": r.mcp,
+        "subagents": r.subagents,
+        "include_repo_instructions": r.include_repo_instructions,
+        "provider": r.provider,
+        "model": r.model,
+        "reasoning_effort": r.reasoning_effort,
+        "defaults": "An unset provider or model is chosen by the project or step."
+    }))
 }
 
 fn skills(_: Empty) -> Result<Value, &'static str> {
-    let skills=BUILTINS.effective_skills().iter().map(|s|json!({
- "id":s.id,"canonical_id":s.canonical_id(),"name":s.name,"description":s.description,"origin":s.origin.namespace()
- })).collect::<Vec<_>>();
-    Ok(json!({"skills":skills}))
+    let skills = BUILTINS
+        .effective_skills()
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "canonical_id": s.canonical_id(),
+                "name": s.name,
+                "description": s.description,
+                "origin": s.origin.namespace()
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"skills": skills}))
 }
 
 #[test]
@@ -85,7 +111,6 @@ fn skill_references_resolve() {
     }
 }
 
-use factory_workflows::{AgentDef, CatalogError, DefinitionOrigin, validate_identifier};
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Draft {
@@ -132,7 +157,7 @@ pub fn parse(
 fn validate(a: Draft) -> Result<Value, &'static str> {
     let (agent, unknown) = match parse(&a.markdown, a.fallback_id.as_deref()) {
         Ok(result) => result,
-        Err(message) => return Ok(json!({"valid":false,"errors":[message],"warnings":[]})),
+        Err(message) => return Ok(json!({"valid": false, "errors": [message], "warnings": []})),
     };
     let mut warnings = unknown
         .iter()
@@ -162,5 +187,10 @@ fn validate(a: Draft) -> Result<Value, &'static str> {
     if let Ok(r) = BUILTINS.resolve_agent_draft(&agent) {
         warnings.extend(r.notices);
     }
-    Ok(json!({"valid":errors.is_empty(),"id":agent.id,"errors":errors,"warnings":warnings}))
+    Ok(json!({
+        "valid": errors.is_empty(),
+        "id": agent.id,
+        "errors": errors,
+        "warnings": warnings
+    }))
 }

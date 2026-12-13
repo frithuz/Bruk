@@ -1,19 +1,24 @@
 use crate::server::Help;
+use factory_config::mcp::{self, ProjectMcpConfig, ProjectMcpFile, ProjectMcpState};
+use factory_module_api::agent::{BRUK_MCP_SERVER, mcp_server_name_reads_as};
+use factory_module_api::agent::{ToolCheck, ToolPolicy};
+use factory_types::ProjectSandboxMode;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub fn register(help: &mut Help) {
-    help.add("explain_permissions","Evaluate agent and step rules against proposed tool and server names. No command arguments.",permissions);
+    help.add(
+        "explain_permissions",
+        "Evaluate agent and step rules against proposed tool and server names. No command arguments.",
+        permissions,
+    );
     help.add(
         "validate_mcp_config",
         "Check MCP JSON and selection using variable names only. Omit all credentials.",
         validate,
     );
 }
-
-use factory_config::mcp::{self, ProjectMcpConfig, ProjectMcpFile, ProjectMcpState};
-use factory_module_api::agent::{BRUK_MCP_SERVER, mcp_server_name_reads_as};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +34,13 @@ fn reserved(name: &str) -> bool {
 }
 
 fn parse(source: &str) -> Result<ProjectMcpState, Value> {
-    let (servers,invalid)=mcp::parse_mcp_json(source).map_err(|e|json!({"valid":false,"error":"Expected a JSON object with an mcpServers map.","line":e.line}))?;
+    let (servers, invalid) = mcp::parse_mcp_json(source).map_err(|e| {
+        json!({
+            "valid": false,
+            "error": "Expected a JSON object with an mcpServers map.",
+            "line": e.line
+        })
+    })?;
     Ok(ProjectMcpState::Loaded(ProjectMcpConfig {
         file: ProjectMcpFile::RootMcpJson,
         servers,
@@ -76,11 +87,17 @@ fn validate(a: Draft) -> Result<Value, &'static str> {
                     .available_variables
                     .as_ref()
                     .map(|v| v.iter().any(|n| n.eq_ignore_ascii_case(&name)));
-                json!({"name":name,"fallback":fallback,"available":available})
+                json!({"name": name, "fallback": fallback, "available": available})
             })
             .collect::<Vec<_>>();
-        servers.push(json!({"name":s.name,"kind":s.transport.kind_label(),"enabled":!s.disabled,
- "reserved":is_reserved,"selected":!is_reserved&&set.server(&s.name).is_some(),"variables":variables}));
+        servers.push(json!({
+            "name": s.name,
+            "kind": s.transport.kind_label(),
+            "enabled": !s.disabled,
+            "reserved": is_reserved,
+            "selected": !is_reserved && set.server(&s.name).is_some(),
+            "variables": variables
+        }));
     }
     // Never forward parser messages. Even malformed values may contain credentials.
     let invalid = config
@@ -89,13 +106,13 @@ fn validate(a: Draft) -> Result<Value, &'static str> {
         .map(|e| {
             let safe = mcp::validate_server_name(&e.name).is_ok();
             let reason = if e.reason.contains("both 'command'") {
-                "Choose command or URL, not both."
+                "Choose either command or URL."
             } else if !safe {
                 "Invalid server name."
             } else {
                 "Check command, URL, args, env and headers."
             };
-            json!({"name":safe.then_some(&e.name),"reason":reason})
+            json!({"name": safe.then_some(&e.name), "reason": reason})
         })
         .collect::<Vec<_>>();
     let missing = a
@@ -106,13 +123,14 @@ fn validate(a: Draft) -> Result<Value, &'static str> {
                 && !config.servers.iter().any(|s| s.name == **name)
         })
         .collect::<Vec<_>>();
-    Ok(
-        json!({"valid":valid,"servers":servers,"invalid":invalid,"missing":missing,"variable_scope":if a.available_variables.is_some(){"provided"}else{"unknown"}}),
-    )
+    Ok(json!({
+        "valid": valid,
+        "servers": servers,
+        "invalid": invalid,
+        "missing": missing,
+        "variable_scope": if a.available_variables.is_some() { "provided" } else { "unknown" }
+    }))
 }
-
-use factory_module_api::agent::{ToolCheck, ToolPolicy};
-use factory_types::ProjectSandboxMode;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -217,24 +235,47 @@ fn permissions(a: Proposal) -> Result<Value, &'static str> {
         .iter()
         .map(|s| {
             let (decision, reason) = server(s);
-            json!({"name":s,"decision":decision,"reason":reason})
+            json!({"name": s, "decision": decision, "reason": reason})
         })
         .collect::<Vec<_>>();
-    let tools=a.tools.iter().map(|t|{
- let selection=t.strip_prefix("mcp__").and_then(|s|s.split_once("__")).map(|(name,_)|server(name));
- let (decision,reason)=match policy.check(t,None){
- ToolCheck::Denied(_)=>("denied","Matched tools.deny, which takes precedence."),
- ToolCheck::NotAllowed=>("denied","Outside tools.allow or requires a matching command."),
- ToolCheck::Allowed=>match selection{
- Some(("excluded",why))=>("denied",why),
- Some(("unknown",why))=>("unknown",why),
- _ if sandbox==Some(ProjectSandboxMode::ReadOnly)&&factory_module_api::agent::EDIT_TOOLS.contains(&t.as_str())=>("denied","The sandbox is read-only."),
- _=>("conditional","Tool lists permit this name. Check provider enforcement and sandbox restrictions.")
- }
- };
- json!({"name":t,"decision":decision,"reason":reason})
- }).collect::<Vec<_>>();
-    Ok(
-        json!({"sandbox":sandbox,"servers":servers,"tools":tools,"scope":"Policy only. Provider support, command patterns, credentials and live approvals can further restrict calls."}),
-    )
+    let tool = |name: &str| {
+        let selection = name
+            .strip_prefix("mcp__")
+            .and_then(|s| s.split_once("__"))
+            .map(|(name, _)| server(name));
+        match policy.check(name, None) {
+            ToolCheck::Denied(_) => ("denied", "Matched tools.deny, which takes precedence."),
+            ToolCheck::NotAllowed => (
+                "denied",
+                "Outside tools.allow or requires a matching command.",
+            ),
+            ToolCheck::Allowed => match selection {
+                Some(("excluded", why)) => ("denied", why),
+                Some(("unknown", why)) => ("unknown", why),
+                _ if sandbox == Some(ProjectSandboxMode::ReadOnly)
+                    && factory_module_api::agent::EDIT_TOOLS.contains(&name) =>
+                {
+                    ("denied", "The sandbox is read-only.")
+                }
+                _ => (
+                    "conditional",
+                    "Tool lists permit this name. Check provider and sandbox restrictions.",
+                ),
+            },
+        }
+    };
+    let tools = a
+        .tools
+        .iter()
+        .map(|name| {
+            let (decision, reason) = tool(name);
+            json!({"name": name, "decision": decision, "reason": reason})
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "sandbox": sandbox,
+        "servers": servers,
+        "tools": tools,
+        "scope": "Policy only. Provider support, command patterns, credentials and live approvals can further restrict calls."
+    }))
 }

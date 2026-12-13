@@ -1,4 +1,11 @@
+use crate::operations::OFFLINE;
 use crate::server::Help;
+use factory_workflows::{
+    DefinitionOrigin, WorkflowDef,
+    chart::{Diagnostic, Document},
+    frozen::Frozen,
+    projection::Projection,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,14 +22,6 @@ pub fn register(help: &mut Help) {
         validate,
     );
 }
-
-use crate::operations::OFFLINE;
-use factory_workflows::{
-    DefinitionOrigin, WorkflowDef,
-    chart::{Diagnostic, Document},
-    frozen::Frozen,
-    projection::Projection,
-};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -81,13 +80,21 @@ impl Analysis {
                 .iter()
                 .map(|d| {
                     json!({
-                    "message":d.message,"pointer":d.pointer,"line":d.line,"column":d.column
+                        "message": d.message,
+                        "pointer": d.pointer,
+                        "line": d.line,
+                        "column": d.column
                     })
                 })
                 .collect::<Vec<_>>()
         };
-        json!({"valid":self.frozen.is_some(),"parsed":self.doc.is_some(),"errors":diagnostics(&self.graph.errors),"warnings":diagnostics(&self.graph.warnings),
- "scope":"Offline syntax, graph and binding. Project-only sources may be unavailable. Runtime inputs, provider access, enabled modules and credentials remain unchecked."})
+        json!({
+            "valid": self.frozen.is_some(),
+            "parsed": self.doc.is_some(),
+            "errors": diagnostics(&self.graph.errors),
+            "warnings": diagnostics(&self.graph.warnings),
+            "scope": "Offline syntax, graph and binding. Project-only sources may be unavailable. Runtime inputs, provider access, enabled modules and credentials remain unchecked."
+        })
     }
 }
 fn validate(a: Draft) -> Result<Value, &'static str> {
@@ -108,8 +115,11 @@ fn explain(a: Draft) -> Result<Value, &'static str> {
             .states
             .iter()
             .map(|s| json!({
-            "path":s.path,"id":s.id,"kind":format!("{:?}",s.kind),"initial":s.initial,
-            "entry":doc.machine().pointer(&s.pointer).and_then(|n|n.get("entry"))
+                "path": s.path,
+                "id": s.id,
+                "kind": format!("{:?}",s.kind),
+                "initial": s.initial,
+                "entry": doc.machine().pointer(&s.pointer).and_then(|n|n.get("entry"))
             }))
             .collect::<Vec<_>>()
     );
@@ -118,17 +128,37 @@ fn explain(a: Draft) -> Result<Value, &'static str> {
             .transitions
             .iter()
             .map(|t| json!({
-            "from":t.from,"to":t.to,"trigger":t.trigger,"invoke_id":t.invoke_id,"guard":t.guard,
-            "unguarded":t.guard.is_none(),"pointer":t.pointer
+                "from": t.from,
+                "to": t.to,
+                "trigger": t.trigger,
+                "invoke_id": t.invoke_id,
+                "guard": t.guard,
+                "unguarded": t.guard.is_none(),
+                "pointer": t.pointer
             }))
             .collect::<Vec<_>>()
     );
     result["delays"] = json!(doc.metadata().delays);
-    result["invocations"]=json!(sites(doc.machine()).into_iter().filter(|s|s.kind==Kind::Invoke).map(|s|{
- let src=s.value["src"].as_str().unwrap_or_default();
- let effects=OFFLINE.registry.resolve(src).map(crate::operations::effects).unwrap_or(json!("unknown"));
- json!({"path":s.state,"invoke_id":s.value["id"],"src":src,"timeout":s.value["timeout"],"effects":effects,
- "declared_writes":s.value["input"]["writes"]})
- }).collect::<Vec<_>>());
+    let invocations = sites(doc.machine())
+        .into_iter()
+        .filter(|site| site.kind == Kind::Invoke)
+        .map(|site| {
+            let src = site.value["src"].as_str().unwrap_or_default();
+            let effects = OFFLINE
+                .registry
+                .resolve(src)
+                .map(crate::operations::effects)
+                .unwrap_or_else(|_| json!("unknown"));
+            json!({
+                "path": site.state,
+                "invoke_id": site.value["id"],
+                "src": src,
+                "timeout": site.value["timeout"],
+                "effects": effects,
+                "declared_writes": site.value["input"]["writes"]
+            })
+        })
+        .collect();
+    result["invocations"] = Value::Array(invocations);
     Ok(result)
 }

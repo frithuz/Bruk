@@ -1,4 +1,6 @@
 use crate::server::Help;
+use factory_types::WorkKind;
+use factory_workflows::{DefinitionOrigin, WorkflowInputSpec, catalog::Entry, intake_problem};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -10,9 +12,6 @@ pub fn register(help: &mut Help) {
         check,
     );
 }
-
-use factory_types::WorkKind;
-use factory_workflows::{DefinitionOrigin, WorkflowInputSpec, catalog::Entry, intake_problem};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +32,13 @@ pub fn compatibility(inputs: &[WorkflowInputSpec], kind: WorkKind) -> Value {
     } else {
         None
     };
-    json!({"compatible":reason.is_none(),"fills":target.map(|i|&i.name),"blocking":blocker.map(|i|&i.name),"reason":reason,"suggestion":suggestion})
+    json!({
+        "compatible": reason.is_none(),
+        "fills": target.map(|i|&i.name),
+        "blocking": blocker.map(|i|&i.name),
+        "reason": reason,
+        "suggestion": suggestion
+    })
 }
 
 fn check(a: Intake) -> Result<Value, &'static str> {

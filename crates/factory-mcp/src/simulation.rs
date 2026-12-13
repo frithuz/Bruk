@@ -1,16 +1,4 @@
 use crate::server::Help;
-use schemars::JsonSchema;
-use serde::Deserialize;
-use serde_json::{Value, json};
-
-pub fn register(help: &mut Help) {
-    help.add(
-        "simulate_workflow",
-        "Follow synthetic completed, failed and timer outcomes. Attempts start at 1 per path.",
-        simulate,
-    );
-}
-
 use crate::{draft::analyze, operations::OFFLINE};
 use factory_workflow_runtime::{execution::Execution, session::Session};
 use factory_workflows::{
@@ -19,7 +7,18 @@ use factory_workflows::{
     projection::Transition,
     registry::SimulationObserver,
 };
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+
+pub fn register(help: &mut Help) {
+    help.add(
+        "simulate_workflow",
+        "Follow synthetic completed, failed and timer outcomes. Attempts start at 1 per path.",
+        simulate,
+    );
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +55,13 @@ impl SimulationObserver for Edges {
     fn transition(&self, parent: &NodePath, edge: &Transition) {
         let mut edges = self.0.lock().unwrap();
         if edges.len() <= 256 {
-            edges.push(json!({"parent":parent,"from":edge.from,"to":edge.to,"trigger":edge.trigger,"pointer":edge.pointer}));
+            edges.push(json!({
+                "parent": parent,
+                "from": edge.from,
+                "to": edge.to,
+                "trigger": edge.trigger,
+                "pointer": edge.pointer
+            }));
         }
     }
 }
@@ -67,8 +72,24 @@ fn attempt(run: &Execution, job: &Work) -> usize {
         .count()
 }
 fn snapshot(run: &Execution) -> Value {
-    let pending=run.pending().iter().map(|w|json!({"invoke_id":w.invoke_id,"path":w.id.path,"attempt":attempt(run,w),"src":w.src})).collect::<Vec<_>>();
-    json!({"time_ms":run.now(),"states":run.active_states(),"pending":pending,"timer_ms":run.next_deadline()})
+    let pending = run
+        .pending()
+        .iter()
+        .map(|w| {
+            json!({
+                "invoke_id": w.invoke_id,
+                "path": w.id.path,
+                "attempt": attempt(run, w),
+                "src": w.src
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "time_ms": run.now(),
+        "states": run.active_states(),
+        "pending": pending,
+        "timer_ms": run.next_deadline()
+    })
 }
 fn simulate(a: Simulation) -> Result<Value, &'static str> {
     if a.outcomes.len() > 64 {
@@ -159,5 +180,9 @@ fn simulate(a: Simulation) -> Result<Value, &'static str> {
         Status::Error => "failed",
         Status::Stopped => "stopped",
     };
-    Ok(json!({"status":if limit.is_some(){"limit"}else{status},"limit":limit,"trace":trace}))
+    Ok(json!({
+        "status": if limit.is_some() { "limit" } else { status },
+        "limit": limit,
+        "trace": trace
+    }))
 }

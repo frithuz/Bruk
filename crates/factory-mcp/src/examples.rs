@@ -1,7 +1,10 @@
+use crate::operations::OFFLINE;
 use crate::server::Help;
+use factory_workflows::chart::Document;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 pub fn register(help: &mut Help) {
     help.add(
@@ -15,10 +18,6 @@ pub fn register(help: &mut Help) {
         list,
     );
 }
-
-use crate::operations::OFFLINE;
-use factory_workflows::chart::Document;
-use std::sync::LazyLock;
 
 struct Example {
     id: String,
@@ -35,7 +34,13 @@ impl Example {
                 let name = &self.doc.metadata().name;
                 if name.is_empty() { &self.topic } else { name }
             });
-        json!({"id":self.id,"kind":self.kind,"topic":self.topic,"purpose":purpose,"source":self.source})
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "topic": self.topic,
+            "purpose": purpose,
+            "source": self.source
+        })
     }
 }
 static EXAMPLES: LazyLock<Vec<Example>> = LazyLock::new(|| {
@@ -52,7 +57,7 @@ static EXAMPLES: LazyLock<Vec<Example>> = LazyLock::new(|| {
                 id: format!("manual/{}/{}", p.id, doc.id()),
                 kind: "manual",
                 topic: h.text.into(),
-                source: json!({"page_id":p.id,"section_id":h.id,"uri":p.uri}),
+                source: json!({"page_id": p.id, "section_id": h.id, "uri": p.uri}),
                 doc,
             });
         }
@@ -66,7 +71,7 @@ static EXAMPLES: LazyLock<Vec<Example>> = LazyLock::new(|| {
             id: format!("{kind}/{}", entry.canonical_id()),
             kind,
             topic: entry.document.metadata().name.clone(),
-            source: json!({"definition_id":entry.canonical_id()}),
+            source: json!({"definition_id": entry.canonical_id()}),
             doc: entry.document.clone(),
         });
     }
@@ -88,7 +93,7 @@ fn list(a: Filter) -> Result<Value, &'static str> {
         .map(Example::summary)
         .filter(|e| e.to_string().to_lowercase().contains(&q))
         .collect::<Vec<_>>();
-    Ok(json!({"examples":examples}))
+    Ok(json!({"examples": examples}))
 }
 
 #[test]

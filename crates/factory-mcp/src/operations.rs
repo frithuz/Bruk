@@ -1,7 +1,12 @@
 use crate::server::Help;
+use factory_workflows::{
+    catalog::{Catalog, builtins},
+    registry::{Operation, Registry},
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 pub fn register(help: &mut Help) {
     help.add(
@@ -9,14 +14,12 @@ pub fn register(help: &mut Help) {
         "Read an invocation contract, binding rules and possible effects.",
         describe,
     );
-    help.add("list_operations","List shipped invoke.src names. Filter by kind (builtin, module, composite) or owner namespace.",list);
+    help.add(
+        "list_operations",
+        "List shipped invoke.src names. Filter by kind (builtin, module, composite) or owner namespace.",
+        list,
+    );
 }
-
-use factory_workflows::{
-    catalog::{Catalog, builtins},
-    registry::{Operation, Registry},
-};
-use std::sync::LazyLock;
 
 pub fn registry() -> Registry {
     let mut registry = Registry::default();
@@ -64,12 +67,13 @@ fn list(a: Filter) -> Result<Value, &'static str> {
             {
                 return None;
             }
-            Some(json!({"src":d.src,"title":d.title,"kind":kind,"owner":owner}))
+            Some(json!({"src": d.src, "title": d.title, "kind": kind, "owner": owner}))
         })
         .collect::<Vec<_>>();
-    Ok(
-        json!({"scope":"Shipped operations only. No installation or credential checks.","operations":operations}),
-    )
+    Ok(json!({
+        "scope": "Shipped operations only. No installation or credential checks.",
+        "operations": operations
+    }))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -87,16 +91,29 @@ pub fn effects(d: &factory_workflows::registry::Descriptor) -> Value {
         Operation::Composite(_) => Some("Depends on the operations reached inside the composite."),
         _ => None,
     };
-    json!({"writes":d.writes,"condition":condition,"capabilities":d.capabilities,"operation":d.operation})
+    json!({
+        "writes": d.writes,
+        "condition": condition,
+        "capabilities": d.capabilities,
+        "operation": d.operation
+    })
 }
 
 fn describe(a: Source) -> Result<Value, &'static str> {
     let d = OFFLINE.registry.resolve(&a.src).map_err(
         |_| "Unknown shipped source. Check list_operations or your project definitions.",
     )?;
-    Ok(
-        json!({"src":d.src,"title":d.title,"inputs":d.inputs,"outputs":d.outputs,"errors":d.error_fields(),
- "binding_rules":{"Literal":"No interpolation","Expression":"Accepts literals and templates. A single expression retains its type.","Command":"Use literal code or one trusted text input. Pass other values through env."},
- "effects":effects(d)}),
-    )
+    Ok(json!({
+        "src": d.src,
+        "title": d.title,
+        "inputs": d.inputs,
+        "outputs": d.outputs,
+        "errors": d.error_fields(),
+        "binding_rules": {
+            "Literal": "No interpolation",
+            "Expression": "Accepts literals and templates. A single expression retains its type.",
+            "Command": "Use literal code or one trusted text input. Pass other values through env."
+        },
+        "effects": effects(d)
+    }))
 }
