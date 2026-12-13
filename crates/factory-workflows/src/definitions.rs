@@ -4418,7 +4418,7 @@ pub fn validate_identifier(id: &str) -> Result<(), CatalogError> {
     Ok(())
 }
 
-fn validate_module_name(name: &str) -> Result<(), CatalogError> {
+pub(crate) fn validate_module_name(name: &str) -> Result<(), CatalogError> {
     if name == BUILTIN_NAMESPACE || name == PROJECT_NAMESPACE || validate_identifier(name).is_err()
     {
         return Err(CatalogError::InvalidModuleName(name.to_owned()));
@@ -4426,7 +4426,7 @@ fn validate_module_name(name: &str) -> Result<(), CatalogError> {
     Ok(())
 }
 
-fn resolve_module_directory(
+pub(crate) fn resolve_module_directory(
     project_root: &Path,
     module: &ModuleDecl,
 ) -> Result<PathBuf, CatalogError> {
@@ -4482,7 +4482,7 @@ fn split_frontmatter(raw: &str, source_path: &str) -> Result<(String, String), C
     })
 }
 
-fn sorted_files_with_extensions(dir: &Path, extensions: &[&str]) -> Vec<PathBuf> {
+pub(crate) fn sorted_files_with_extensions(dir: &Path, extensions: &[&str]) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };

@@ -1,0 +1,327 @@
+//! Resolve statechart sources before binding any of their references. The
+//! registry holds both the effective winner and each explicit namespace.
+//! A file is parsed once for both the editor and the frozen run definition.
+
+use crate::{
+    BRUK_CONFIG_DIR, BRUK_MANIFEST_FILE, BrukManifest, CatalogDiagnostic, DefinitionOrigin,
+    DiagnosticSeverity, ModuleDefinitions, WorkflowInputSpec,
+    chart::Document,
+    definitions::{resolve_module_directory, sorted_files_with_extensions, validate_module_name},
+    registry::{Kind, Registry, parameter_port, sites},
+    validate_identifier,
+};
+use factory_module_api::definitions::{DefinitionBundle, DefinitionKind};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub origin: DefinitionOrigin,
+    pub document: Document,
+}
+
+impl Entry {
+    pub fn canonical_id(&self) -> String {
+        self.origin.canonical_id(self.document.id())
+    }
+    pub fn inputs(&self) -> Vec<WorkflowInputSpec> {
+        self.document
+            .metadata()
+            .inputs
+            .iter()
+            .map(|(name, p)| WorkflowInputSpec {
+                name: name.clone(),
+                work_kind: p.r#type.parse().ok(),
+                required: p.required,
+                default: p.default.as_ref().map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                }),
+                description:
+                    self.document.authored()["meta"]["bruk"]["inputs"][name]["description"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+            })
+            .collect()
+    }
+
+    /// Human-readable location, including for definitions with no disk file.
+    fn location(&self, kind: DefinitionKind) -> String {
+        self.origin
+            .display_path(kind.folder(), &format!("{}.yaml", self.document.id()))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Layered {
+    entries: BTreeMap<String, Entry>,
+    effective: BTreeMap<String, String>,
+}
+
+impl Layered {
+    fn get(&self, reference: &str) -> Option<&Entry> {
+        self.entries.get(
+            self.effective
+                .get(reference)
+                .map_or(reference, String::as_str),
+        )
+    }
+    fn insert(&mut self, entry: Entry) -> Result<(), String> {
+        let canonical = entry.canonical_id();
+        if self.entries.contains_key(&canonical) {
+            return Err(format!("Duplicate definition '{canonical}'"));
+        }
+        self.effective
+            .insert(entry.document.id().to_owned(), canonical.clone());
+        self.entries.insert(canonical, entry);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    workflows: Layered,
+    composites: Layered,
+    pub registry: Registry,
+    pub diagnostics: Vec<CatalogDiagnostic>,
+}
+
+impl Catalog {
+    pub fn workflow(&self, reference: &str) -> Option<&Entry> {
+        self.workflows.get(reference)
+    }
+    pub fn composite(&self, reference: &str) -> Option<&Entry> {
+        self.composites.get(reference)
+    }
+    pub fn workflows(&self) -> impl Iterator<Item = &Entry> {
+        self.workflows
+            .effective
+            .values()
+            .map(|key| &self.workflows.entries[key])
+    }
+    pub fn composites(&self) -> impl Iterator<Item = &Entry> {
+        self.composites
+            .effective
+            .values()
+            .map(|key| &self.composites.entries[key])
+    }
+
+    /// Registration of enabled module *operations* is independent of loading
+    /// definition bundles from those modules.
+    pub fn load(
+        root: Option<&Path>,
+        builtins: &DefinitionBundle,
+        modules: &[ModuleDefinitions],
+        registry: Registry,
+    ) -> Self {
+        let mut catalog = Self {
+            registry,
+            ..Default::default()
+        };
+        catalog.bundle(builtins, DefinitionOrigin::BuiltIn);
+        let dir = root.map(|p| p.join(BRUK_CONFIG_DIR));
+        let manifest = dir
+            .as_deref()
+            .map(|d| d.join(BRUK_MANIFEST_FILE))
+            .filter(|p| p.is_file())
+            .and_then(|p| {
+                let read = fs::read_to_string(&p)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| {
+                        serde_saphyr::from_str::<BrukManifest>(&raw).map_err(|e| e.to_string())
+                    });
+                match read {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        catalog.problem(p.display().to_string(), e);
+                        None
+                    }
+                }
+            })
+            .unwrap_or_default();
+        let mut namespaces: BTreeSet<_> = manifest
+            .modules
+            .iter()
+            .map(|m| m.name.as_str())
+            .chain(["project", "builtin"])
+            .collect();
+        for module in modules {
+            let id = module.module_id.as_str();
+            if !namespaces.insert(id) {
+                catalog.problem(id.into(), "Definition namespace is already in use".into());
+                continue;
+            }
+            catalog.bundle(
+                &module.bundle,
+                DefinitionOrigin::InstalledModule {
+                    module_id: id.into(),
+                    module_name: module.module_name.clone(),
+                },
+            );
+        }
+        if let (Some(root), Some(dir)) = (root, dir) {
+            for pack in &manifest.modules {
+                match validate_module_name(&pack.name)
+                    .and_then(|()| resolve_module_directory(root, pack))
+                {
+                    Ok(directory) => {
+                        catalog.directory(&directory, |file_path| DefinitionOrigin::Module {
+                            name: pack.name.clone(),
+                            source: pack.source.display_source(),
+                            file_path,
+                        })
+                    }
+                    Err(e) => catalog.problem(pack.name.clone(), e.to_string()),
+                }
+            }
+            catalog.directory(&dir, |file_path| DefinitionOrigin::Project { file_path });
+        }
+        catalog.resolve();
+        catalog
+    }
+
+    fn resolve(&mut self) {
+        for (name, canonical) in self
+            .composites
+            .effective
+            .iter()
+            .chain(self.composites.entries.keys().map(|k| (k, k)))
+        {
+            let entry = &self.composites.entries[canonical];
+            if !entry.document.metadata().draft
+                && let Err(message) = self.registry.composite(name, canonical, &entry.document)
+            {
+                self.diagnostics
+                    .push(problem(entry.location(DefinitionKind::Composite), message));
+            }
+        }
+        for (kind, layer) in [
+            (DefinitionKind::Composite, &self.composites),
+            (DefinitionKind::Workflow, &self.workflows),
+        ] {
+            for entry in layer.entries.values() {
+                if let Err(e) = self.registry.compile(&entry.document) {
+                    self.diagnostics
+                        .push(problem(entry.location(kind), e.to_string()));
+                }
+            }
+        }
+    }
+
+    fn problem(&mut self, subject: String, message: String) {
+        self.diagnostics.push(problem(subject, message));
+    }
+
+    fn bundle(&mut self, bundle: &DefinitionBundle, origin: DefinitionOrigin) {
+        for kind in [DefinitionKind::Workflow, DefinitionKind::Composite] {
+            for def in bundle.of_kind(kind) {
+                let subject = origin.display_path(kind.folder(), &format!("{}.yaml", def.id));
+                if let Err(message) = self.add(kind, &def.source, origin.clone(), Some(&def.id)) {
+                    self.problem(subject, message);
+                }
+            }
+        }
+    }
+
+    fn directory(&mut self, root: &Path, origin: impl Fn(PathBuf) -> DefinitionOrigin) {
+        for kind in [DefinitionKind::Workflow, DefinitionKind::Composite] {
+            for file in sorted_files_with_extensions(&root.join(kind.folder()), &["yaml", "yml"]) {
+                let result = fs::read_to_string(&file)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| self.add(kind, &raw, origin(file.clone()), None));
+                if let Err(message) = result {
+                    self.problem(file.display().to_string(), message);
+                }
+            }
+        }
+    }
+
+    fn add(
+        &mut self,
+        kind: DefinitionKind,
+        raw: &str,
+        origin: DefinitionOrigin,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        let document = Document::parse_draft(raw).map_err(|e| e.to_string())?;
+        if !document.metadata().draft {
+            document.validate().map_err(|e| e.to_string())?;
+        }
+        validate_identifier(document.id()).map_err(|e| e.to_string())?;
+        if expected.is_some_and(|id| id != document.id()) {
+            return Err(format!(
+                "Machine id '{}' differs from its bundle id",
+                document.id()
+            ));
+        }
+        if !document.metadata().draft {
+            validate_parameters(&document)?;
+        }
+        let entry = Entry { origin, document };
+        if kind == DefinitionKind::Workflow {
+            self.workflows.insert(entry)
+        } else {
+            self.composites.insert(entry)
+        }
+    }
+}
+
+fn problem(subject: String, message: String) -> CatalogDiagnostic {
+    CatalogDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        subject,
+        message,
+    }
+}
+
+fn validate_parameters(doc: &Document) -> Result<(), String> {
+    let meta = doc.metadata();
+    for (name, param) in &meta.inputs {
+        validate_identifier(name).map_err(|e| e.to_string())?;
+        parameter_port(name, param)?;
+        if matches!(param.r#type.as_str(), "issue" | "pull_request") && param.default.is_some() {
+            return Err(format!("Work input '{name}' cannot have a default"));
+        }
+    }
+    for (name, p) in &meta.outputs {
+        validate_identifier(name).map_err(|e| e.to_string())?;
+        parameter_port(name, p)?;
+        if doc.machine()["output"].get(name).is_none() {
+            return Err(format!("Declared output '{name}' is missing from output"));
+        }
+    }
+    // A child's references are local. Resolve this independently of any caller.
+    for site in sites(doc.machine()) {
+        if site.kind != Kind::Invoke {
+            continue;
+        }
+        if let Some(input) = site.value.get("input") {
+            check_input_names(doc, input, &site.pointer)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_input_names(doc: &Document, value: &Value, pointer: &str) -> Result<(), String> {
+    for path in crate::expressions::Template::parse(value)?.references() {
+        if path.first().is_some_and(|s| s == "inputs")
+            && let Some(key) = path.get(1)
+            && !doc.metadata().inputs.contains_key(key)
+            && key != "run"
+        {
+            return Err(doc
+                .diagnostic(pointer, format!("Unknown input '{key}'"))
+                .to_string());
+        }
+    }
+    Ok(())
+}
