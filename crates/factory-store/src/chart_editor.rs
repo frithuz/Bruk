@@ -372,8 +372,12 @@ pub fn save() {
 }
 
 pub(crate) fn forget_project(name: &str) {
-    global::<Sessions>().update(|s| s.sessions.retain(|(project, _), _| project != name));
-    global::<Fields>().update(|s| s.0.retain(|(project, _), _| project != name));
+    if let Some(sessions) = try_global::<Sessions>() {
+        sessions.update(|s| s.sessions.retain(|(project, _), _| project != name));
+    }
+    if let Some(fields) = try_global::<Fields>() {
+        fields.update(|s| s.0.retain(|(project, _), _| project != name));
+    }
 }
 
 pub(crate) fn refresh_registry() {
