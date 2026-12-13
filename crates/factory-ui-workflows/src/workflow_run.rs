@@ -381,8 +381,10 @@ fn recovery_banner(banner: store::RecoveryBanner) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::pill_warning_text()),
         );
+    let mut details = view().gap(px(8.0));
     for operation in banner.operations {
-        panel = panel.child(
+        let name = format!("Confirm Retry for {}", operation.summary);
+        details = details.child(
             text(operation.summary)
                 .selectable(true)
                 .text_size(px(12.0))
@@ -390,15 +392,33 @@ fn recovery_banner(banner: store::RecoveryBanner) -> impl IntoElement {
         );
         if let Some(id) = operation.retry {
             let run = banner.run_id.clone();
-            panel=panel.child(view().gap(px(5.0))
-                .child(text("This action may already have taken effect. Retrying it can duplicate the result.")
-                    .test_id("wf-recovery-warning").text_size(px(12.5)).text_color(palette::destructive_text()))
-                .child(view().flex_row().child(held_banner_button(
-                    &format!("wf-recovery-retry-{id}"), "Confirm Retry".into(),
-                    move|| store::confirm_uncertain_retry(&run,id),
-                ))));
+            let warning = text(
+                "This action may already have taken effect. Retrying it can duplicate the result.",
+            )
+            .test_id("wf-recovery-warning")
+            .text_size(px(12.5))
+            .text_color(palette::destructive_text());
+            let confirm = held_banner_button(
+                &format!("wf-recovery-retry-{id}"),
+                "Confirm Retry".into(),
+                move || store::confirm_uncertain_retry(&run, id),
+            )
+            .accessibility_label(name);
+            details = details.child(
+                view()
+                    .gap(px(5.0))
+                    .child(warning)
+                    .child(view().flex_row().child(confirm)),
+            );
         }
     }
+    // Even a wide parallel chart leaves Verify, Continue and Stop in reach.
+    panel = panel.child(
+        scroll()
+            .test_id("wf-recovery-operations")
+            .max_h(px(180.0))
+            .child(details),
+    );
     if let Some(error) = banner.error {
         panel = panel.child(
             text(error)
@@ -672,7 +692,7 @@ fn held_banner_button(
     test_id: &str,
     label: String,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> nsh_base::ButtonElement {
     button()
         .test_id(test_id)
         .accessibility_label(label.clone())

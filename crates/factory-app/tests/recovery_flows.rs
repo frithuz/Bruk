@@ -217,8 +217,8 @@ fn crash_boundary() {
     if tracker.mode() == "timer" {
         cut_at_timer(&root);
     }
-    if tracker.mode() == "gate" {
-        cut_between_approvals(&root);
+    if matches!(tracker.mode().as_str(), "gate" | "many") {
+        cut_between_approvals(&root, tracker.mode() == "many");
     }
     let _modules = use_modules(vec![Arc::new(tracker)]);
     let path = root.join("bruk.db");
@@ -301,6 +301,19 @@ fn exact_receipts_result_in_one_post_and_one_timeline_after_recovery() {
         app.press("id:wf-recovery-check").unwrap();
         if matches!(mode, "unrelated" | "partial" | "unsupported") {
             app.wait_for("id:wf-recovery-warning").unwrap();
+            let label = app
+                .screen()
+                .texts()
+                .into_iter()
+                .find(|text| text.contains("Outcome unknown"))
+                .map(|summary| format!("label:Confirm Retry for {summary}"))
+                .unwrap();
+            assert_eq!(
+                app.screen().id(&label).unwrap(),
+                app.screen()
+                    .id(&format!("id:wf-recovery-retry-{op}"))
+                    .unwrap()
+            );
             assert!(!app.screen().matches("id:wf-recovery-continue").unwrap());
             assert_eq!(tracker.ids("requests"), [op.to_string()]);
             if mode == "unrelated" {
@@ -463,14 +476,36 @@ fn start_approvals(app: &mut App) {
     app.press("id:wfo-run-start").unwrap();
 }
 
-fn cut_between_approvals(root: &Path) -> ! {
+fn cut_between_approvals(root: &Path, many: bool) -> ! {
     write_approval_flow(root, "old");
+    if many {
+        let calls = (0..18)
+            .map(|n| {
+                json!({
+                    "id": format!("review{n}"),
+                    "src": "bruk.gate",
+                    "input": {"prompt": format!("Approval {n}")}
+                })
+            })
+            .collect::<Vec<_>>();
+        fs::write(
+            root.join("checkout/.agents/bruk/workflows/approve.yaml"),
+            json!({"id":"approve","initial":"checks","states":{"checks":{"invoke":calls}}})
+                .to_string(),
+        )
+        .unwrap();
+    }
     let path = root.join("bruk.db");
     let db = ProjectDatabase::open(&path).unwrap();
     db.register_project("checkout", root.join("checkout"), "main", "")
         .unwrap();
     let mut app = start_with_db(path);
     start_approvals(&mut app);
+    if many {
+        app.wait_for("id:wf-step-card-1 >> text:Needs approval")
+            .unwrap();
+        std::process::exit(CUT)
+    }
     for row in [1, 2] {
         app.wait_for(&format!("id:wf-step-card-{row} >> text:Needs approval"))
             .unwrap();
@@ -493,6 +528,36 @@ fn cut_between_approvals(root: &Path) -> ! {
     )
     .unwrap();
     std::process::exit(CUT)
+}
+
+#[test]
+fn recovery_actions_remain_in_reach_with_many_pending_gates() {
+    let temp = TempDir::new().unwrap();
+    run_child(temp.path(), "many");
+    let path = temp.path().join("bruk.db");
+    let mut app = open_interrupted(&path);
+    app.wait_until_idle().unwrap();
+    let layout = Layout::of(app.screen());
+    let viewport = layout.edges("id:wf-recovery-operations");
+    assert!(viewport.height() > 0.0 && viewport.height() <= 180.0);
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|v| v.contains("checks/review17"))
+    );
+    for id in ["wf-recovery-check", "wf-recovery-stop"] {
+        let selector = format!("id:{id}");
+        layout.assert_inside(&selector, "id:wf-run-canvas");
+        assert!(layout.edges(&selector).top >= viewport.bottom);
+    }
+    app.press("id:wf-recovery-stop").unwrap();
+    app.wait_until_idle().unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    assert_eq!(
+        db.list_all_workflow_runs().unwrap()[0].status,
+        RunExecutionState::Stopped
+    );
 }
 
 #[test]
