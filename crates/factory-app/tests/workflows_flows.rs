@@ -198,7 +198,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     app.press("role:button[Edit intake rules]").unwrap();
     app.wait_for("api-gateway · Issues & intake").unwrap();
     assert!(app.screen().shows("Project settings"));
-    assert!(app.screen().shows("Intake rules"));
+    assert!(app.screen().shows("Intakes"));
     assert!(app.screen().shows("GitHub"));
     assert!(app.screen().shows("Module \u{b7} GitHub"));
 
@@ -210,7 +210,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
         .unwrap();
     app.press("role:button[Edit intake rules]").unwrap();
     app.wait_for("marketing-site · Issues & intake").unwrap();
-    assert!(app.screen().shows("Intake rules"));
+    assert!(app.screen().shows("Intakes"));
     assert!(app.screen().shows("GitHub"));
     // The repository pull requests go to is under General.
     app.press("id:ps-tab-general").unwrap();
@@ -1000,6 +1000,56 @@ fn held_run_badges_are_cut_inside_the_compact_sidebars_rows() {
 }
 
 #[test]
+fn empty_intake_settings_save_project_controls_without_a_source() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("empty");
+    std::fs::create_dir_all(&repo).unwrap();
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("empty", &repo, "main", "").unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty("empty", &repo.display().to_string(), "main");
+    settings.sources = Default::default();
+    db.save_project_settings(project.id, &settings).unwrap();
+
+    {
+        let mut app = start_with_db(db_path.clone());
+        app.press_key("mod+shift+,").unwrap();
+        app.wait_for("id:ps-project-controls").unwrap();
+        assert!(
+            app.screen()
+                .shows("No sources yet. Set up a source before adding an intake.")
+        );
+        assert!(
+            app.screen()
+                .shows("Enable an intake to choose completion states.")
+        );
+        assert!(!app.screen().matches("id:ps-intake-rules-table").unwrap());
+        assert!(!app.screen().matches("id:ps-source-sync-btn").unwrap());
+        app.press("id:ps-auto-start-checkbox").unwrap();
+        app.press("role:button[Increase project concurrent runs]")
+            .unwrap();
+        app.press("role:button[Check for new work more often]")
+            .unwrap();
+    }
+
+    let saved = db.load_project_settings(project.id).unwrap().unwrap();
+    assert!(saved.auto_start_matching_work);
+    assert_eq!(saved.max_concurrent_runs, 3);
+    assert_eq!(saved.issue_check_minutes, 4);
+    assert!(saved.sources.first().is_none());
+    let mut app = start_with_db(db_path);
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("id:ps-project-controls >> text:4 min")
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:ps-project-controls >> text:3")
+            .unwrap()
+    );
+}
+
+#[test]
 fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -1026,12 +1076,20 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     assert!(app.screen().shows("Environment"));
     assert!(app.screen().shows("Agents & limits"));
 
-    // Verify Issues & intake content matches 05 ProjectSettings.png.
-    assert!(app.screen().shows("Issue source"));
-    assert!(
-        app.screen()
-            .shows("Where this project's work comes from. Each project uses one source.")
-    );
+    // Project sections follow the order in which work is routed and configured.
+    let layout = Layout::of(app.screen());
+    let sections = [
+        "Intakes",
+        "Sources",
+        "What counts as done",
+        "For the whole project",
+    ];
+    for pair in sections.windows(2) {
+        assert!(
+            layout.edges(&format!("text:{}", pair[0])).bottom
+                <= layout.edges(&format!("text:{}", pair[1])).top
+        );
+    }
     assert!(app.screen().shows("GitHub"));
     assert!(
         app.screen()
@@ -1042,21 +1100,23 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     assert!(app.screen().shows("It's a Plan"));
     assert!(app.screen().shows("Issues from one It's a Plan project"));
     assert!(app.screen().shows("Module \u{b7} It's a Plan"));
-    assert_eq!(
-        app.screen().input_text("id:ps-concurrency-input").unwrap(),
-        Some("2")
+    assert!(
+        app.screen()
+            .matches("id:ps-project-controls >> text:2")
+            .unwrap()
     );
     assert!(
         app.screen()
             .shows("Connected · 14 open issues · synced 1 min ago")
     );
 
-    assert!(app.screen().shows("Intake rules"));
-    assert!(app.screen().shows(
-        "The first matching intake picks the workflow. Leave conditions empty to match all issues."
-    ));
+    assert!(app.screen().shows("Intakes"));
+    assert!(
+        app.screen()
+            .shows("Work goes to the first intake it matches, from the top.")
+    );
     assert!(app.screen().shows("Order"));
-    assert!(app.screen().shows("When the issue"));
+    assert!(app.screen().shows("Filters"));
     assert!(app.screen().shows("Run workflow"));
     assert!(
         app.screen()
@@ -1070,7 +1130,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     assert!(app.screen().shows("Docs refresh"));
     assert!(app.screen().shows("has label agent-ready"));
     assert!(app.screen().shows("Triage new issues"));
-    assert!(app.screen().shows("Add Rule"));
+    assert!(app.screen().shows("Add Intake"));
     assert!(app.screen().shows("Runs at once for this project"));
 
     assert!(
@@ -1083,7 +1143,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     assert!(app.screen().shows("Start matching work automatically"));
     assert!(
         app.screen()
-            .shows("Off: issues wait in Ready for agents until you press Start.")
+            .shows("When off, queued work waits in Ready for agents until you press Start Now.")
     );
     assert!(app.screen().shows("Update the issue as work moves"));
     assert!(
@@ -1115,7 +1175,15 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
             .shows("Connected · 14 open issues · synced 1 min ago")
     );
 
-    // Toggle the trusted-author, auto-start and issue-update checkboxes.
+    // Both sources share a single set of project controls.
+    for control in [
+        "id:ps-auto-start-checkbox",
+        "text:Runs at once for this project",
+        "text:Check for new work every",
+    ] {
+        assert_eq!(app.screen().count(control).unwrap(), 1);
+    }
+    // Toggle the trusted-author, auto-start and issue-update controls.
     app.press("id:ps-trusted-authors-checkbox-github").unwrap();
     app.press("id:ps-auto-start-checkbox").unwrap();
     app.press("id:ps-update-working-label").unwrap();

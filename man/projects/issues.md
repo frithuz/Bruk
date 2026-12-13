@@ -11,8 +11,13 @@ in the middle of a sync.
 
 ## Intake
 
-In **Project Settings › Issues & intake**, choose which open issues or pull requests to queue
-and which workflow each runs. Set up each kind of work separately on sources that offer both.
+In **Project Settings › Issues & intake**, **Intakes** lists issues and pull requests together
+in the order Bruk checks for a match. Set up connections under **Sources**. Each intake uses
+one source and one kind of work. Intakes for the same source and kind share the states you
+choose under **What counts as done**.
+
+**For the whole project** controls automatic starts, the shared limit on concurrent runs and
+how often Bruk checks for new work. You can set these before connecting a source.
 
 When a pull request intake runs **Review a pull request**, it fills **pr** and leaves
 **focus** blank. Even when **Start matching work automatically**
@@ -27,7 +32,7 @@ access to comment or change labels and status, including on pull requests from f
   in the source's words: **members and collaborators** for GitHub, and **trusted authors**
   for It's a Plan, whose projects each choose who they are (see
   [Trusted authors](#trusted-authors)).
-- **Intake rules** run in order. The first matching intake for the source and kind of work
+- **Intakes** run in order. The first matching intake for the source and kind of work
   picks the workflow. To catch everything else, leave the last intake's conditions empty.
   The workflow needs an input matching the intake (`issue` or `pull_request`). Every other
   required input needs a default (see [Inputs](definitions.md#inputs)). Project Settings and
@@ -43,7 +48,7 @@ access to comment or change labels and status, including on pull requests from f
   Ready for agents until you press **Start Now**, which starts one whatever that limit says, its
   workflow getting the issue or pull request. Two of the project's runs failing in a row turn it off (see
   [Runs that fail in a row](#runs-that-fail-in-a-row)).
-- **Check for new issues every N minutes** (1 to 60, 5 unless changed) is how often Bruk syncs the
+- **Check for new work every** (1 to 60, 5 unless changed) is how often Bruk syncs the
   project by itself (see [Syncing](#syncing)).
 - **Update the issue as work moves**: **Add the label agent-working while a run is active**, and,
   with a GitHub source, **Link the pull request so merging closes the issue**, which adds
@@ -100,7 +105,7 @@ and starts only work it could verify. The other sources can still queue and star
 the project's shared limit for runs at once.
 
 Once a source has synced successfully, Bruk checks it in the background at launch and then
-every **Check for new issues every N minutes**, whichever project is open. Each source counts
+at the interval set under **Check for new work every**, whichever project is open. Each source counts
 from the end of its own last sync or check, even one that failed. Background checks update the
 Work Queue and each source's status and can start matching work. They leave the status line
 alone. Bruk skips archived projects and sources whose modules are off.

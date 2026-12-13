@@ -1194,9 +1194,10 @@ fn registered_project_without_demo_mode_shows_clean_empty_project_views() {
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("my-service · Issues & intake").unwrap();
     assert!(app.window_state("project-settings").unwrap().is_none());
-    assert!(app.screen().shows(
-        "No intake rules configured yet. Add a rule to route labeled issues to a workflow."
-    ));
+    assert!(
+        app.screen()
+            .shows("No intakes yet. Add an intake to route issues or pull requests to a workflow.")
+    );
     assert!(!app.screen().shows("acme/my-service"));
 
     app.press("id:ps-tab-workflows").unwrap();

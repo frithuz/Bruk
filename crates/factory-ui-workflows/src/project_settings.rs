@@ -1,6 +1,4 @@
 //! Project Settings view inside the main panel with section sidebar and detail panes.
-//!
-//! Default `Issues & intake` pane matches `05 ProjectSettings.png`.
 
 mod completion;
 
@@ -60,7 +58,7 @@ fn project_settings_empty_state() -> impl IntoElement {
                 .text_color(palette::text_primary()),
         )
         .child(
-            text("Register a local repository to configure its issue source, intake rules, and environment.")
+            text("Register a local repository to configure its sources, intakes, and environment.")
                 .text_size(px(13.0))
                 .text_color(palette::text_muted()),
         )
@@ -189,17 +187,9 @@ fn settings_content_pane() -> impl IntoElement {
         ))
 }
 
-// --- Issues & Intake Tab (matching 05 ProjectSettings.png) ------------------------------
-//
-// Issue sources come from modules (`issues.backend`): one card per source a module that is on
-// contributes, with the module named on it (test id `ps-source-<source id>`). A source's settings
-// are drawn from its schema by the shared settings form (test ids `ps-source-setting-<field id>`);
-// `ps-source-sync-btn` is its *Test & Sync*.
+// --- Issues & Intake ---------------------------------------------------------------------
 
 fn issues_and_intake_tab() -> impl IntoElement {
-    let add_rule_open = signal(false);
-    let draft_rule_label = signal(String::new());
-    let draft_rule_workflow = signal("Fix issue".to_owned());
     // Created once, outside anything drawn again, so typed text survives redraws.
     let form = SettingsFormState::new();
 
@@ -209,17 +199,10 @@ fn issues_and_intake_tab() -> impl IntoElement {
             .px(px(26.0))
             .py(px(22.0))
             .gap(px(20.0))
-            .child(issue_source_section(form))
-            .child(intake_rules_section(
-                add_rule_open,
-                draft_rule_label,
-                draft_rule_workflow,
-            ))
+            .child(intakes_section())
+            .child(sources_section(form))
             .child(completion::section())
-            .child(trusted_authors_card())
-            .child(auto_start_card())
-            .child(issue_check_card())
-            .child(update_issue_fieldset())
+            .child(project_controls())
             .child(settings_messages_strip()),
     )
 }
@@ -250,12 +233,12 @@ fn clause_for(id: &str, value: String, negated: bool) -> IssueFilterClause {
     }
 }
 
-fn issue_source_section(form: SettingsFormState) -> impl IntoElement {
+fn sources_section(form: SettingsFormState) -> impl IntoElement {
     view()
         .gap(px(12.0))
         .child(section_heading(
-            "Issue source",
-            "Where this project's work comes from. Each project uses one source.",
+            "Sources",
+            "Choose a source to configure its connection for this project.",
         ))
         .child(dynamic(move || {
             let selected = store::active_project_settings().issue_source();
@@ -295,7 +278,24 @@ fn issue_source_section(form: SettingsFormState) -> impl IntoElement {
             }
             cards
         }))
-        .child(dynamic(move || module_source_details(form)))
+        .child(when(
+            || store::active_project_settings().sources.first().is_none(),
+            || {
+                text("No sources yet. Set up a source before adding an intake.")
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted())
+            },
+        ))
+        .child(when(
+            || store::active_project_settings().sources.first().is_some(),
+            move || {
+                view()
+                    .gap(px(12.0))
+                    .child(dynamic(move || module_source_details(form)))
+                    .child(trusted_authors_card())
+                    .child(update_issue_fieldset())
+            },
+        ))
 }
 
 struct SourceCard {
@@ -866,40 +866,50 @@ fn pull_request_rows(
         )
 }
 
-fn intake_rules_section(
-    add_rule_open: Signal<bool>,
-    draft_rule_label: Signal<String>,
-    draft_rule_workflow: Signal<String>,
-) -> impl IntoElement {
-    let concurrency_draft = signal(
-        store::active_project_settings()
-            .max_concurrent_runs
-            .to_string(),
-    );
+fn intakes_section() -> impl IntoElement {
+    let add_rule_open = signal(false);
+    let draft_rule_label = signal(String::new());
+    let draft_rule_workflow = signal("Fix issue".to_owned());
     let draft_rule_qualifier = signal(active_qualifiers()[0].id.clone());
     let draft_rule_negated = signal(false);
     let draft_rule_clauses = signal(Vec::<IssueFilterClause>::new());
+
+    let toggle_editor = move || {
+        store::clear_project_settings_messages();
+        draft_rule_qualifier.set(active_qualifiers()[0].id.clone());
+        draft_rule_negated.set(false);
+        draft_rule_clauses.set(Vec::new());
+        draft_rule_label.set(String::new());
+        draft_rule_workflow.set("Fix issue".to_owned());
+        add_rule_open.update(|open| *open = !*open);
+    };
 
     view()
         .gap(px(12.0))
         .child(
             view()
-                .gap(px(3.0))
-                .child(
-                    text("Intake rules")
-                        .text_size(px(14.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    text("The first matching intake picks the workflow. Leave conditions empty to match all issues.")
-                        .text_size(px(12.0))
-                        .text_color(palette::text_muted()),
-                ),
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(view().flex_1().min_w(px(0.0)).child(section_heading(
+                    "Intakes",
+                    "Work goes to the first intake it matches, from the top.",
+                )))
+                .child(when(
+                    || store::active_project_settings().sources.first().is_some(),
+                    move || secondary_button("ps-add-rule-btn", "Add Intake", toggle_editor),
+                )),
         )
         .child(dynamic(move || {
             let settings = store::active_project_settings();
-
+            if settings.intakes.iter().len() == 0 {
+                return view().child(
+                    text("No intakes yet. Add an intake to route issues or pull requests to a workflow.")
+                        .text_size(px(12.5))
+                        .text_color(palette::text_muted()),
+                );
+            }
             let mut table = view()
                 .test_id("ps-intake-rules-table")
                 .rounded(px(10.0))
@@ -924,7 +934,7 @@ fn intake_rules_section(
                         )
                         .child(
                             view().flex_1().min_w(px(0.0)).child(
-                                text("When the issue")
+                                text("Filters")
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette::text_muted()),
@@ -940,71 +950,13 @@ fn intake_rules_section(
                         ),
                 );
 
-            if settings.intakes.iter().len() == 0 {
-                table = table.child(card_divider()).child(
-                    view().px(px(16.0)).py(px(14.0)).child(
-                        text("No intake rules configured yet. Add a rule to route labeled issues to a workflow.")
-                            .text_size(px(12.5))
-                            .text_color(palette::text_muted()),
-                    ),
-                );
-            } else {
-                for (idx, rule) in settings.intakes.iter().enumerate() {
-                    table = table
-                        .child(card_divider())
-                        .child(intake_rule_row(idx + 1, rule));
-                }
+            for (idx, rule) in settings.intakes.iter().enumerate() {
+                table = table
+                    .child(card_divider())
+                    .child(intake_rule_row(idx + 1, rule));
             }
             table
         }))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(secondary_button("ps-add-rule-btn", "Add Rule", move || {
-                    store::clear_project_settings_messages();
-                    draft_rule_qualifier.set(active_qualifiers()[0].id.clone());
-                    draft_rule_negated.set(false);
-                    draft_rule_clauses.set(Vec::new());
-                    draft_rule_label.set(String::new());
-                    draft_rule_workflow.set("Fix issue".to_owned());
-                    add_rule_open.update(|open| *open = !*open);
-                }))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            text("Runs at once for this project")
-                                .text_size(px(12.5))
-                                .text_color(palette::text_muted()),
-                        )
-                        .child(
-                            input()
-                                .test_id("ps-concurrency-input")
-                                .w(px(62.0))
-                                .value(move || concurrency_draft.get())
-                                .on_change(move |v: &str| {
-                                    concurrency_draft.set(v.to_owned());
-                                    if !v.trim().is_empty() {
-                                        store::set_project_max_concurrent_runs_str(v);
-                                    }
-                                })
-                                .px(px(10.0))
-                                .py(px(5.5))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::card_inset_bg())
-                                .text_size(px(12.5))
-                                .tabular_nums()
-                                .text_color(palette::text_primary()),
-                        ),
-                ),
-        )
         .child(when(
             move || add_rule_open.get(),
             move || {
@@ -1071,7 +1023,7 @@ fn intake_rules_section(
                     .bg(palette::card_bg())
                     .gap(px(10.0))
                     .child(
-                        text("Add intake rule")
+                        text("Add Intake")
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_secondary()),
@@ -1232,7 +1184,7 @@ fn intake_rules_section(
                                 draft_rule_clauses.set(Vec::new());
                                 add_rule_open.set(false);
                             }))
-                            .child(primary_button("ps-rule-save", "Save Rule", save_rule)),
+                            .child(primary_button("ps-rule-save", "Save Intake", save_rule)),
                     )
             },
         ))
@@ -1512,89 +1464,46 @@ fn trusted_authors_card() -> impl IntoElement {
     })
 }
 
-fn auto_start_card() -> impl IntoElement {
-    dynamic(|| {
-        let checked = store::active_project_settings().auto_start_matching_work;
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(16.0))
-            .px(px(16.0))
-            .py(px(13.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_bg())
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap(px(2.0))
-                    .child(
-                        text("Start matching work automatically")
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text_primary()),
-                    )
-                    .child(
-                        text("Off: issues wait in Ready for agents until you press Start.")
-                            .text_size(px(11.5))
-                            .text_color(palette::text_muted()),
-                    ),
-            )
-            .child(macos_checkbox(
-                "ps-auto-start-checkbox",
-                "Start matching work automatically",
-                checked,
-                store::toggle_project_auto_start,
-            ))
-    })
+fn runs_at_once_row(limit: u32) -> impl IntoElement {
+    setting_row(
+        "Runs at once for this project",
+        "Maximum parallel workflow runs scheduled in this repository.",
+        stepper_control(
+            limit.to_string(),
+            "Decrease project concurrent runs",
+            "Increase project concurrent runs",
+            || store::step_project_max_concurrent_runs(-1),
+            || store::step_project_max_concurrent_runs(1),
+        ),
+    )
 }
 
-/// How often Bruk checks the project's issue source for new issues by itself (BRUK-141).
-fn issue_check_card() -> impl IntoElement {
+fn project_controls() -> impl IntoElement {
     dynamic(|| {
-        let minutes = store::active_project_settings().issue_check_minutes;
-        let every = if minutes == 1 {
-            "1 minute".to_owned()
-        } else {
-            format!("{minutes} minutes")
-        };
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(16.0))
-            .px(px(16.0))
-            .py(px(13.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_bg())
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap(px(2.0))
-                    .child(
-                        text(format!("Check for new issues every {every}"))
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text_primary()),
-                    )
-                    .child(
-                        text("Once its issues have synced, Bruk syncs this project at launch and this often, whichever project is open. Sync checks now.")
-                            .text_size(px(11.5))
-                            .text_color(palette::text_muted()),
-                    ),
-            )
-            .child(stepper_control(
-                format!("{minutes} min"),
-                "Check for new issues more often",
-                "Check for new issues less often",
-                || store::step_project_issue_check_minutes(-1),
-                || store::step_project_issue_check_minutes(1),
+        let settings = store::active_project_settings();
+        grouped_card("For the whole project")
+            .test_id("ps-project-controls")
+            .child(card_divider())
+            .child(toggle_row_with_id(
+                Some("ps-auto-start-checkbox".to_owned()),
+                "Start matching work automatically",
+                "When off, queued work waits in Ready for agents until you press Start Now.",
+                settings.auto_start_matching_work,
+                store::toggle_project_auto_start,
+            ))
+            .child(card_divider())
+            .child(runs_at_once_row(settings.max_concurrent_runs))
+            .child(card_divider())
+            .child(setting_row(
+                "Check for new work every",
+                "Bruk checks each connected source on this schedule, even when another project is open.",
+                stepper_control(
+                    format!("{} min", settings.issue_check_minutes),
+                    "Check for new work more often",
+                    "Check for new work less often",
+                    || store::step_project_issue_check_minutes(-1),
+                    || store::step_project_issue_check_minutes(1),
+                ),
             ))
     })
 }
@@ -2907,17 +2816,7 @@ fn agents_and_limits_tab() -> impl IntoElement {
 
                 let mut concurrency_card = grouped_card("Concurrency & timeouts")
                 .child(card_divider())
-                .child(setting_row(
-                    "Runs at once for this project",
-                    "Maximum parallel workflow runs scheduled in this repository.",
-                    stepper_control(
-                        settings.max_concurrent_runs.to_string(),
-                        "Decrease project concurrent runs",
-                        "Increase project concurrent runs",
-                        || store::step_project_max_concurrent_runs(-1),
-                        || store::step_project_max_concurrent_runs(1),
-                    ),
-                ))
+                .child(runs_at_once_row(settings.max_concurrent_runs))
                 .child(card_divider())
                 .child(setting_row(
                     "Subagents at once",
