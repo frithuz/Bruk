@@ -15,10 +15,36 @@ pub(crate) struct Help {
 
 impl Help {
     pub fn new(version: String) -> Self {
-        Self {
+        let mut help = Self {
             version,
             routes: Vec::new(),
-        }
+        };
+        crate::docs::register(&mut help);
+        help
+    }
+
+    pub fn add<T: serde::de::DeserializeOwned + schemars::JsonSchema + 'static>(
+        &mut self,
+        name: &'static str,
+        description: &'static str,
+        run: impl Fn(T) -> Result<Value, &'static str> + Send + Sync + 'static,
+    ) {
+        let tool = Tool::new(name, description, JsonObject::new())
+            .with_input_schema::<T>()
+            .with_annotations(
+                ToolAnnotations::new()
+                    .read_only(true)
+                    .destructive(false)
+                    .idempotent(true)
+                    .open_world(false),
+            );
+        self.routes.push(Route {
+            tool,
+            run: Box::new(move |args| {
+                run(serde_json::from_value(args)
+                    .map_err(|_| "Invalid arguments. Check the tool schema.")?)
+            }),
+        });
     }
 }
 

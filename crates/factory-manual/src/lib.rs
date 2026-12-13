@@ -134,3 +134,5 @@ mod tests {
         assert_eq!(p.headings[1].own.end, p.headings[2].own.start);
     }
 }
+mod search;
+pub use search::{Hit, search};

@@ -77,7 +77,11 @@ class Protocol(unittest.TestCase):
     def test_protocol(self):
         self.assertEqual(self.info["serverInfo"], {"name": "bruk-help", "version": version})
         self.assertIn("tools", self.info["capabilities"])
-        self.assertEqual(self.tools, [])
+        for tool in self.tools:
+            self.assertTrue(tool["annotations"]["readOnlyHint"])
+            self.assertFalse(tool["annotations"]["openWorldHint"])
+            self.assertEqual(tool["inputSchema"]["type"], "object")
+            self.client.rejects(tool["name"], unexpected="SENTINEL")
         self.client.rejects("unknown")
         self.client.send("notifications/cancelled", {"requestId": 99})
         self.assertIn("result", self.client.request("ping"))
@@ -105,6 +109,19 @@ class Protocol(unittest.TestCase):
             self.assertEqual(result["text"].encode(), path.read_bytes())
         for uri in ["file:///tmp/x", "bruk://manual/../docs", "bruk://manual/missing"]:
             self.assertIn("error", self.client.request("resources/read", uri=uri))
+
+    def test_search(self):
+        def find(q):
+            return self.client.call("search_docs", query=q, limit=5)["matches"]
+        self.assertIn("intake", [m["section_id"] for m in find("Intake settings")])
+        self.assertEqual(find("zzzzznotfound"), [])
+        self.assertEqual(find("retry-check")[0]["section_id"], "failure-and-bounded-retries")
+        self.assertEqual(find("onDone"), find("ONDONE"))
+        hits = find("How do I retry a failed check?")
+        self.assertTrue({"retry-step-on-a-failed-run", "failure-and-bounded-retries"}
+                        <= {m["section_id"] for m in hits})
+        self.client.rejects("search_docs", query="")
+        self.client.rejects("search_docs", query="abc", limit=26)
 
 
 if __name__ == "__main__":

@@ -26,3 +26,7 @@ as `bruk://manual/workflows`. A page adds its name without the file extension.
 Read the page URI as Markdown. To cite a passage, append its heading ID, as in
 `bruk://manual/workflows/statecharts#failure-and-bounded-retries`. The server reports
 the installed Bruk version during initialization.
+## Finding instructions
+
+Call `search_docs` with `{"query":"Intake settings","limit":5}`. Each result gives a
+heading, an excerpt and the IDs to cite. Ask for up to 25 sections.
