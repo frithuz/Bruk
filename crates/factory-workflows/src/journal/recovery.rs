@@ -1,0 +1,175 @@
+//! Verification is an explicit, read-only operation. Persist its outcome
+//! before allowing a separate Continue action to send any event.
+
+use super::*;
+use crate::{
+    machine::Event,
+    registry::{Registry, verification::VerificationMethod},
+};
+use serde_json::Value;
+
+#[cfg(test)]
+mod tests;
+
+/// No dispatch capability. Implementations check current permissions and
+/// resolve the original provider before performing a read-only receipt lookup.
+pub trait RecoveryAccess {
+    fn authorize(&self, session: &Session, host: &HostState) -> Result<(), String>;
+    fn destination(&self, work: &Work) -> Result<Destination, String>;
+    fn lookup(&self, work: &Work, operation: OperationId) -> Result<Option<Evidence>, String>;
+
+    /// Return host history events for the recovered outcome, to be
+    /// persisted together with the resulting actor and usage.
+    fn history(
+        &self,
+        _host: &mut HostState,
+        _event: &Event,
+        _emitted: &[Value],
+    ) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+}
+
+impl Request {
+    pub fn uncertain(&self) -> bool {
+        !matches!(
+            self.evidence().map(|e| &e.outcome),
+            Some(
+                Verification::Completed(_) | Verification::Failed(_) | Verification::NeverExecuted
+            )
+        )
+    }
+}
+
+impl Journal {
+    fn authorized(&self, live: &Registry, access: &dyn RecoveryAccess) -> Result<Session, String> {
+        if !matches!(self.phase, Phase::Running | Phase::Interrupted) {
+            return Err("This run is not interrupted".into());
+        }
+        self.verify()?;
+        let session = self.checkpoint.restore(live)?;
+        access.authorize(&session, self.checkpoint.host())?;
+        for request in &self.issued {
+            let work = pending(&session, &request.work)?;
+            if access.destination(work)?.bind(work)? != request.correlation {
+                return Err("The original provider, account or target has changed".into());
+            }
+        }
+        Ok(session)
+    }
+
+    /// Run only on Recover Run. A successful receipt is durable even if
+    /// verification of another lane is interrupted. Unknown can be checked
+    /// again, but can never be substituted for an execution failure.
+    pub fn recover(
+        &mut self,
+        live: &Registry,
+        access: &dyn RecoveryAccess,
+        store: &dyn Store,
+    ) -> Result<(), String> {
+        let session = self.authorized(live, access)?;
+        let mut next = self.clone();
+        next.phase = Phase::Interrupted;
+        *self = next.save(store, &[])?;
+        for index in 0..self.issued.len() {
+            let request = &self.issued[index];
+            if !request.uncertain() {
+                continue;
+            }
+            let work = pending(&session, &request.work)?;
+            let descriptor = session.execution.descriptor(&work.id)?;
+            let id = request.operation_id();
+            let evidence = match descriptor.verification_method() {
+                VerificationMethod::Provider => {
+                    let receipt = access.lookup(work, id).unwrap_or_default();
+                    let current = access.destination(work)?.bind(work)?;
+                    request.correlation.accept(descriptor, &current, receipt)
+                }
+                _ => Evidence::new(id, Verification::Unknown),
+            };
+            let mut next = self.clone();
+            next.issued[index].evidence = Some(evidence);
+            *self = next.save(store, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Delivers confirmed outcomes once, without running an executor.
+    /// Uncertain work in *any* active region blocks the entire continuation.
+    pub fn continue_run(
+        &mut self,
+        live: &Registry,
+        access: &dyn RecoveryAccess,
+        store: &dyn Store,
+    ) -> Result<Session, String> {
+        if self.phase != Phase::Interrupted || self.issued.iter().any(Request::uncertain) {
+            return Err("Complete verification or decide each uncertain operation first".into());
+        }
+        let mut session = self.authorized(live, access)?;
+        let mut host = self.checkpoint.host().clone();
+        let mut events = vec![];
+        // Results accepted before a pause retain their original order and
+        // accounting. A winning transition can cancel a later result.
+        for (id, result) in std::mem::take(&mut host.buffered) {
+            if pending(&session, &id).is_ok() {
+                let event = match result {
+                    Ok(output) => Event::Completed(id, output),
+                    Err(error) => Event::Failed(id, error),
+                };
+                session.apply(event)?;
+            }
+        }
+        for request in &self.issued {
+            let evidence = request.evidence().ok_or("Missing verified result")?;
+            let id = request.work.clone();
+            let event = match &evidence.outcome {
+                Verification::NeverExecuted => continue,
+                Verification::Completed(value) => Event::Completed(id.clone(), value.clone()),
+                Verification::Failed(error) => Event::Failed(id.clone(), error.clone()),
+                _ => return Err("The original operation has an uncertain outcome".into()),
+            };
+            if let Some(report) = &evidence.usage {
+                let usage = &mut host.usage;
+                usage.tokens = usage.tokens.saturating_add(report.total_tokens());
+                if let Some(cost) = report.cost_micros {
+                    usage.spent_micros = usage.spent_micros.saturating_add(cost);
+                    if report.cost_is_estimate {
+                        usage.cost_is_estimate = true;
+                        usage.estimated_micros = usage.estimated_micros.saturating_add(cost);
+                    }
+                } else {
+                    usage.cost_unreported |= report.total_tokens() > 0;
+                }
+            }
+            if pending(&session, &id).is_ok() {
+                let emitted = session.apply(event.clone())?;
+                events.extend(access.history(&mut host, &event, &emitted)?);
+            }
+        }
+        access.authorize(&session, &host)?;
+        let mut next = self.update(&session, &host, Phase::Running)?;
+        next.issued.clear();
+        *self = next.save(store, &events)?;
+        Ok(session)
+    }
+
+    /// Stop never needs to contact or load the original provider.
+    pub fn stop_interrupted(&mut self, store: &dyn Store, events: &[String]) -> Result<(), String> {
+        if !matches!(self.phase, Phase::Running | Phase::Interrupted) {
+            return Err("This run is no longer interrupted".into());
+        }
+        let mut next = self.clone();
+        next.phase = Phase::Stopped;
+        *self = next.save(store, events)?;
+        Ok(())
+    }
+}
+
+fn pending<'a>(session: &'a Session, id: &WorkId) -> Result<&'a Work, String> {
+    session
+        .execution
+        .pending()
+        .iter()
+        .find(|w| w.id == *id)
+        .ok_or("Stale operation in run recovery".into())
+}

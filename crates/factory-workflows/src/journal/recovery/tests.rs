@@ -1,0 +1,251 @@
+use super::*;
+use crate::{catalog::Catalog, execution::VisitResult};
+use factory_module_api::{agent::UsageReport, definitions::DefinitionBundle};
+use serde_json::json;
+use std::{cell::Cell, sync::Mutex};
+
+#[derive(Default)]
+struct Storage {
+    latest: Mutex<Option<Journal>>,
+    fail: Mutex<Option<u64>>,
+}
+
+impl Store for Storage {
+    fn commit(&self, journal: &Journal, _: &[String]) -> Result<(), String> {
+        journal.verify()?;
+        let mut latest = self.latest.lock().unwrap();
+        if latest.as_ref().map_or(0, Journal::revision) + 1 != journal.revision() {
+            return Err("stale revision".into());
+        }
+        if *self.fail.lock().unwrap() == Some(journal.revision()) {
+            return Err("simulated crash".into());
+        }
+        *latest = Some(serde_json::from_slice(&serde_json::to_vec(journal).unwrap()).unwrap());
+        Ok(())
+    }
+}
+
+impl Storage {
+    fn reload(&self) -> Journal {
+        self.latest.lock().unwrap().clone().unwrap()
+    }
+}
+
+const TWO: &str = r#"
+id: recover
+initial: lanes
+states:
+  lanes:
+    type: parallel
+    states:
+      one:
+        initial: posting
+        states:
+          posting:
+            invoke:
+              id: post
+              src: bruk.comment
+              input: {body: Review}
+              onDone:
+                - guard: {type: bruk.when, params: {expr: event.output.exit_code == 1}}
+                  target: done
+                - target: wrong
+          wrong: {invoke: {id: wrong, src: bruk.gate}}
+          done: {type: final}
+      two:
+        initial: pending
+        states:
+          pending:
+            invoke:
+              id: message
+              src: bruk.comment
+              input: {body: Notify}
+              onError: {target: done}
+          done: {type: final}
+    onDone: {target: closed}
+  closed: {type: final}
+"#;
+fn start(yaml: &str) -> (Session, Storage, Journal) {
+    let defs = DefinitionBundle::new().with_workflow("recover", yaml);
+    let catalog = Catalog::load(None, &defs, &[], Registry::default());
+    let session = Session::start(
+        catalog.freeze("recover").unwrap(),
+        &catalog.registry,
+        "r",
+        json!({}),
+        0,
+    )
+    .unwrap();
+    let storage = Storage::default();
+    let mut host = HostState::default();
+    let mut journal = Journal::start(&session, &host, &storage, &[]).unwrap();
+    for job in session.execution.pending() {
+        host.row(&job.id);
+        journal
+            .dispatch(
+                &session,
+                &host,
+                &job.id,
+                Destination::local(job).unwrap(),
+                &storage,
+                &[],
+            )
+            .unwrap();
+    }
+    (session, storage, journal)
+}
+
+#[derive(Default)]
+struct Access {
+    revoked: Cell<bool>,
+    calls: Cell<usize>,
+    lookup_error: Cell<bool>,
+    never: Cell<bool>,
+}
+
+impl RecoveryAccess for Access {
+    fn authorize(&self, _: &Session, _: &HostState) -> Result<(), String> {
+        if self.revoked.get() {
+            Err("access revoked".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn destination(&self, work: &Work) -> Result<Destination, String> {
+        Destination::local(work)
+    }
+    fn lookup(&self, work: &Work, id: OperationId) -> Result<Option<Evidence>, String> {
+        self.calls.set(self.calls.get() + 1);
+        if self.never.get() {
+            return Ok(Some(Evidence::new(id, Verification::NeverExecuted)));
+        }
+        if work.invoke_id == "post" {
+            let outcome = Verification::Completed(
+                json!({"output":"saved","exit_code":1,"status":"completed"}),
+            );
+            let usage = UsageReport::default()
+                .with_output_tokens(24)
+                .with_cost_micros(98);
+            Ok(Some(Evidence::new(id, outcome).with_usage(usage)))
+        } else if self.lookup_error.get() {
+            Err("private provider error".into())
+        } else {
+            Ok(Some(Evidence::new(
+                id,
+                Verification::Failed(json!({"message":"original failure"})),
+            )))
+        }
+    }
+}
+
+#[test]
+fn interrupted_parallel_verification_keeps_each_receipt_and_delivers_results_once() {
+    let (session, storage, _) = start(TWO);
+    let access = Access::default();
+    let live = Registry::default();
+    let mut journal = storage.reload();
+    journal.checkpoint.restore(&live).unwrap();
+    assert!(journal.continue_run(&live, &access, &storage).is_err());
+    access.revoked.set(true);
+    assert!(journal.recover(&live, &access, &storage).is_err());
+    assert_eq!(access.calls.get(), 0);
+    access.revoked.set(false);
+    // Enter recovery, write the first receipt, lose the second acknowledgement.
+    *storage.fail.lock().unwrap() = Some(journal.revision() + 3);
+    assert!(journal.recover(&live, &access, &storage).is_err());
+    let mut journal = storage.reload();
+    assert_eq!(journal.issued.iter().filter(|r| r.uncertain()).count(), 1);
+    assert_eq!(access.calls.get(), 2);
+    *storage.fail.lock().unwrap() = None;
+    journal.recover(&live, &access, &storage).unwrap();
+    assert_eq!(access.calls.get(), 3);
+    assert_eq!(
+        journal.checkpoint.state().snapshot.history(),
+        session.execution.history()
+    );
+    let mut duplicate = storage.reload();
+    access.revoked.set(true);
+    assert!(journal.continue_run(&live, &access, &storage).is_err());
+    access.revoked.set(false);
+    let resumed = journal.continue_run(&live, &access, &storage).unwrap();
+    assert_eq!(resumed.execution.value(), "closed");
+    let history = resumed.execution.history();
+    assert!(
+        history
+            .iter()
+            .any(|v| matches!(&v.result,VisitResult::Completed(o) if o["output"]=="saved"))
+    );
+    assert!(
+        history.iter().any(
+            |v| matches!(&v.result,VisitResult::Failed(e) if e["message"]=="original failure")
+        )
+    );
+    assert!(duplicate.continue_run(&live, &access, &storage).is_err());
+    assert!(journal.continue_run(&live, &access, &storage).is_err());
+    let saved = storage.reload();
+    assert_eq!(saved.checkpoint.host().usage.tokens, 24);
+    assert_eq!(saved.checkpoint.host().usage.spent_micros, 98);
+    assert!(saved.issued.is_empty());
+    assert!(
+        saved
+            .checkpoint
+            .restore(&live)
+            .unwrap()
+            .execution
+            .pending()
+            .is_empty()
+    );
+}
+
+#[test]
+fn missing_receipts_block_all_work_and_late_verification_cannot_undo_stop() {
+    let (session, storage, mut journal) = start(TWO);
+    let access = Access::default();
+    access.lookup_error.set(true);
+    let live = Registry::default();
+    journal.recover(&live, &access, &storage).unwrap();
+    assert!(journal.issued.iter().any(Request::uncertain));
+    assert!(
+        !serde_json::to_string(&journal)
+            .unwrap()
+            .contains("private provider error")
+    );
+    assert!(journal.continue_run(&live, &access, &storage).is_err());
+    assert_eq!(
+        storage.reload().checkpoint.state().snapshot.history(),
+        session.execution.history()
+    );
+    let mut late = journal.clone();
+    journal.stop_interrupted(&storage, &[]).unwrap();
+    access.lookup_error.set(false);
+    let calls = access.calls.get();
+    assert!(late.recover(&live, &access, &storage).is_err());
+    assert!(journal.recover(&live, &access, &storage).is_err());
+    assert_eq!(calls, access.calls.get());
+    assert_eq!(storage.reload().phase(), Phase::Stopped);
+}
+
+#[test]
+fn proven_unexecuted_requests_may_be_dispatched_once_after_a_separate_continue() {
+    let (_, storage, mut journal) = start(TWO);
+    let live = Registry::default();
+    let access = Access::default();
+    access.never.set(true);
+    let id = journal.issued[0].operation_id();
+    journal.recover(&live, &access, &storage).unwrap();
+    let resumed = journal.continue_run(&live, &access, &storage).unwrap();
+    let job = &resumed.execution.pending()[0];
+    let host = journal.checkpoint.host().clone();
+    let mut send = || {
+        journal.dispatch(
+            &resumed,
+            &host,
+            &job.id,
+            Destination::local(job).unwrap(),
+            &storage,
+            &[],
+        )
+    };
+    assert_eq!(send().unwrap(), id);
+    assert!(send().is_err());
+}

@@ -3,13 +3,15 @@
 //! issued operation with no recorded outcome is uncertain, even if the
 //! process died before its worker managed to start.
 
-pub use crate::registry::verification::OperationId;
+mod recovery;
+pub use crate::registry::verification::{Evidence, OperationId, Verification};
 use crate::{
     checkpoint::{Checkpoint, HostState},
     machine::{Work, WorkId},
     registry::verification::Correlation,
     session::Session,
 };
+pub use recovery::RecoveryAccess;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -84,9 +86,14 @@ pub struct Request {
     pub work: WorkId,
     pub destination: Destination,
     correlation: Correlation,
+    evidence: Option<Evidence>,
 }
 
 impl Request {
+    pub fn evidence(&self) -> Option<&Evidence> {
+        self.evidence.as_ref()
+    }
+
     pub fn operation_id(&self) -> OperationId {
         self.correlation.id()
     }
@@ -153,7 +160,17 @@ impl Journal {
                 .iter()
                 .find(|v| v.work.id == request.work && v.ended_ms.is_none())
                 .ok_or("Unexpected outstanding operation")?;
-            if !seen.insert(&request.work)
+            if request
+                .evidence
+                .as_ref()
+                .is_some_and(|e| e.operation_id != request.operation_id())
+                || self
+                    .checkpoint
+                    .host()
+                    .buffered
+                    .iter()
+                    .any(|(id, _)| id == &request.work)
+                || !seen.insert(&request.work)
                 || request.destination.bind(&visit.work)? != request.correlation
             {
                 return Err("Operation identity has changed".into());
@@ -199,6 +216,7 @@ impl Journal {
             work: id.clone(),
             destination,
             correlation,
+            evidence: None,
         });
         *self = next.save(store, events)?;
         Ok(operation)
@@ -218,6 +236,9 @@ impl Journal {
         store: &dyn Store,
         events: &[String],
     ) -> Result<(), String> {
+        if self.phase == Phase::Interrupted {
+            return Err("Finish recovery before resuming this run".into());
+        }
         *self = self.update(session, host, phase)?.save(store, events)?;
         Ok(())
     }
