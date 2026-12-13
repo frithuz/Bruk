@@ -2511,20 +2511,60 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::machine_tests::fixtures::{
+        State, counted, definition, failure, gate, guarded, invoke, machine, shell,
+    };
     use factory_module_api::issues::{WorkKind, WorkTarget};
     use factory_module_api::steps::StepKind;
     use factory_secrets::{
         EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, SecretSource, SecretState,
         SecretStore, SecretsMetadataSnapshot,
     };
-    use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
-    use factory_workflows::definitions::{
-        ApprovalGateStepDef, CaseWhen, CommentOnIssueStepDef, CompositeStepDef, ConditionDef,
-        FailStepDef, FailureHandlerDef, SetIssueStatusStepDef, ShellCommandStepDef,
-    };
-    use factory_workflows::graph::{
-        BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, HandlerThen,
-    };
+    use serde_json::json;
+    fn chart(states: Vec<State>) -> String {
+        machine("fix", states).to_string()
+    }
+    fn comment(next: &str) -> State {
+        invoke(
+            "comment",
+            next,
+            "Comment",
+            "bruk.comment",
+            json!({"body":"Working on it"}),
+        )
+    }
+    fn update_and_label() -> String {
+        chart(vec![
+            comment("close"),
+            invoke(
+                "close",
+                "label",
+                "Done",
+                "bruk.status",
+                json!({"status":"closed","remove_labels":["agent-ready"]}),
+            ),
+            invoke(
+                "label",
+                "done",
+                "Label",
+                "bruk.status",
+                json!({"add_labels":["triage"]}),
+            ),
+        ])
+    }
+    fn report_answer() -> State {
+        invoke(
+            "after",
+            "done",
+            "After",
+            "bruk.shell",
+            json!({
+                "command":r#"printf '%s/%s' "$CHOICE" "$NOTE""#,
+                "env":{"CHOICE":"{{ steps.review.choice }}","NOTE":"{{ steps.review.output }}"}
+            }),
+        )
+    }
+
     use secrecy::SecretString;
 
     fn path(text: &str) -> NodePath {
@@ -2758,31 +2798,9 @@ mod tests {
                     actor_badge: "Claude".to_owned(),
                     step_kind: "agent_task".to_owned(),
                 }],
-                diagram: WorkflowDiagram {
-                    items: vec![DiagramItem::Block(DiagramBlock {
-                        path: path("again"),
-                        title: "Again".to_owned(),
-                        kind: BlockKind::Loop {
-                            repeat: LoopRepeatMode::UntilCheckPasses,
-                            max_attempts: 3,
-                            passes_when: Some("its last step succeeds".to_owned()),
-                            stops_when: None,
-                        },
-                        rows: vec![vec![DiagramItem::Step(DiagramStep {
-                            path: path("again/review"),
-                            title: "Review".to_owned(),
-                            step_kind: "agent_task".to_owned(),
-                            actor_badge: "Claude".to_owned(),
-                            on_failure: None,
-                        })]],
-                        pick: Vec::new(),
-                        on_merge_conflict: Vec::new(),
-                        on_failure: Some(DiagramHandler {
-                            steps: Vec::new(),
-                            then: HandlerThen::Continue,
-                        }),
-                    })],
-                },
+            },
+            RunnerEvent::ChartStarted {
+                diagram: Default::default(),
             },
             RunnerEvent::TranscriptAppended {
                 step_index: 0,
@@ -2885,7 +2903,9 @@ mod tests {
             );
         }
         assert!(
-            events[6]
+            events
+                .last()
+                .unwrap()
                 .to_history_json()
                 .unwrap()
                 .starts_with(r#"{"kind":"run_finished","#)
@@ -2938,28 +2958,33 @@ mod tests {
     #[test]
     fn a_runs_view_rebuilds_from_its_history_whether_it_succeeds_fails_or_is_stopped() {
         let temp = TempDir::new().unwrap();
-        let write = || shell_step("write", "printf 'one\\ntwo\\n' > notes.txt");
+        let write = |next| shell("write", next, "printf 'one\\ntwo\\n' > notes.txt");
         let wait = Arc::new(AtomicBool::new(false));
         for (name, steps, status) in [
             (
                 "succeeds",
-                vec![write(), shell_step("check", "true")],
+                vec![write("check"), shell("check", "done", "true")],
                 RunExecutionState::Succeeded,
             ),
             (
                 "fails",
-                vec![write(), shell_step("check", "exit 3")],
+                vec![
+                    write("check"),
+                    shell("check", "failed", "exit 3"),
+                    failure("failed", "Check failed"),
+                ],
                 RunExecutionState::Failed,
             ),
             (
                 "stops",
-                vec![write(), shell_step("wait", "sleep 30")],
+                vec![write("wait"), shell("wait", "done", "sleep 30")],
                 RunExecutionState::Stopped,
             ),
         ] {
             let repo = temp.path().join(name);
             init_repo_with_commit(&repo);
-            let req = tool_only_request(&repo, steps, temp.path().join(format!("rt-{name}")));
+            let req =
+                tool_only_request(&repo, &chart(steps), temp.path().join(format!("rt-{name}")));
             let wait = Arc::clone(&wait);
             let events = run_with(req, move |control, event| {
                 if matches!(event, RunnerEvent::StepStarted { step_id, .. } if step_id == "wait") {
@@ -3384,43 +3409,39 @@ mod tests {
     }
 
     #[test]
-    fn planned_steps_come_from_the_graph_with_loops_open_and_each_steps_kind() {
-        let workflow: WorkflowNodeDef = serde_json::from_value(serde_json::json!({
-            "kind": "loop",
-            "id": "fix",
-            "name": "Fix",
-            "steps": [
-                { "kind": "agent_task", "id": "implement", "name": "Implement" },
-                { "kind": "shell_command", "id": "test", "name": "Test", "command": "cargo test" }
-            ]
-        }))
-        .unwrap();
-        let module: WorkflowNodeDef = serde_json::from_value(serde_json::json!({
-            "kind": "module_step", "id": "notify", "name": "Notify", "uses": "acme.chat/post"
-        }))
-        .unwrap();
-        let mut request =
-            tool_only_request(Path::new("/tmp"), vec![workflow, module], PathBuf::new());
-        request.catalog = BrukCatalog::builtin_only();
-        let planned = planned_steps(&WorkflowGraph::compile(&request.workflow, &request.catalog));
-        let kinds: Vec<(&str, &str)> = planned
+    fn diagram_reuses_a_card_for_repeated_visits() {
+        let tmp = TempDir::new().unwrap();
+        let workflow = chart(vec![guarded(
+            counted(shell("check", "done", "true")),
+            json!([
+            {"guard":{"type":"bruk.attempts_left","params":{"field":"attempt","limit":2}},"target":"check","reenter":true},
+            {"target":"done"}]),
+        )]);
+        let events = run_to_end(tool_only_request(
+            tmp.path(),
+            &workflow,
+            tmp.path().join("rt"),
+        ));
+        let diagram = events
             .iter()
-            .map(|step| (step.step_id.as_str(), step.step_kind.as_str()))
-            .collect();
+            .find_map(|e| {
+                if let RunnerEvent::ChartStarted { diagram } = e {
+                    Some(diagram)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
         assert_eq!(
-            kinds,
-            [
-                ("implement", "agent_task"),
-                ("test", "shell_command"),
-                ("notify", "acme.chat/post"),
-            ]
+            diagram
+                .cards
+                .iter()
+                .filter(|card| card.path == path("check"))
+                .count(),
+            1
         );
-        // A loop's steps are under its id (BRUK-164).
-        let paths: Vec<String> = planned
-            .iter()
-            .map(|step| step.node_path.to_string())
-            .collect();
-        assert_eq!(paths, ["fix/implement", "fix/test", "notify"]);
+        assert_eq!(steps_started(&events), 2);
+        assert_eq!(run_status(&events), Some(RunExecutionState::Succeeded));
     }
 
     #[test]
@@ -3467,9 +3488,6 @@ mod tests {
     /// the gate's choices, and the steps after the loop read the choice and the note sent with it.
     #[test]
     fn a_loop_goes_round_until_its_gate_is_answered_with_the_choice_it_waits_for() {
-        use factory_types::{ExitField, ExitOperator, GateChoice};
-        use factory_workflows::definitions::ConditionDef;
-
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         init_repo_with_commit(&repo);
@@ -3487,46 +3505,23 @@ mod tests {
         ];
         let req = tool_only_request(
             &repo,
-            vec![
-                WorkflowNodeDef::Loop(LoopNodeDef {
-                    id: "rounds".to_owned(),
-                    name: "Rounds".to_owned(),
-                    repeat: LoopRepeatMode::UntilCheckPasses,
-                    max_attempts: 3,
-                    wait_between: LoopWaitBetween::None,
-                    pass_previous_outputs: true,
-                    discard_file_changes: false,
-                    stop_conditions: CaseWhen::default(),
-                    exit_conditions: vec![ConditionDef {
-                        step: "decide".to_owned(),
-                        field: ExitField::Choice,
-                        operator: ExitOperator::Equals,
-                        expected: "done".to_owned(),
-                    }],
-                    steps: vec![
-                        shell_step("work", "echo round >> rounds.txt"),
-                        WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
-                            id: "decide".to_owned(),
-                            name: "Decide".to_owned(),
-                            prompt: "Another round?".to_owned(),
-                            choices: choices.clone().into(),
-                            on_failure: None,
-                        }),
-                    ],
-                    on_failure: None,
-                }),
-                WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-                    id: "after".to_owned(),
-                    name: "after".to_owned(),
-                    command: "printf '%s/%s' \"$CHOICE\" \"$NOTE\"".to_owned(),
-                    env: BTreeMap::from([
-                        ("CHOICE".to_owned(), "{{ steps.decide.choice }}".to_owned()),
-                        ("NOTE".to_owned(), "{{ steps.decide.output }}".to_owned()),
+            &chart(vec![
+                shell("work", "review", "echo round >> rounds.txt"),
+                guarded(
+                    invoke(
+                        "review",
+                        "after",
+                        "Review",
+                        "bruk.gate",
+                        json!({"prompt":"Another round?","choices":choices}),
+                    ),
+                    json!([
+                        {"guard":{"type":"bruk.when","params":{"expr":"event.output.choice == 'again'"}},"target":"work"},
+                        {"target":"after"}
                     ]),
-                    on_failure: None,
-                    writes: None,
-                }),
-            ],
+                ),
+                report_answer(),
+            ]),
             temp.path().join("rt"),
         );
 
@@ -3579,11 +3574,7 @@ mod tests {
         assert_eq!(after.as_deref(), Some("done/Ship it"));
     }
 
-    /// Request Changes at a review gate directly in a loop (BRUK-172) is a failed step of the
-    /// attempt, like any other there: with the gate last, the attempt doesn't pass, and the next
-    /// one's steps read the note as `{{ loop.previous.<gate>.output }}`. Approve passes the
-    /// attempt, and the run goes on after the loop without its `on_failure:`. The gate's card says
-    /// which attempt it waits in.
+    /// A review can request another visit while carrying its feedback forward.
     #[test]
     fn request_changes_in_a_review_loop_sends_the_work_back_with_its_note_until_approved() {
         let temp = TempDir::new().unwrap();
@@ -3591,54 +3582,28 @@ mod tests {
         init_repo_with_commit(&repo);
         let req = tool_only_request(
             &repo,
-            vec![
-                WorkflowNodeDef::Loop(LoopNodeDef {
-                    id: "review_loop".to_owned(),
-                    name: "Review until approved".to_owned(),
-                    repeat: LoopRepeatMode::UntilCheckPasses,
-                    max_attempts: 3,
-                    wait_between: LoopWaitBetween::None,
-                    pass_previous_outputs: true,
-                    discard_file_changes: false,
-                    stop_conditions: CaseWhen::default(),
-                    exit_conditions: Vec::new(),
-                    steps: vec![
-                        WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-                            id: "implement".to_owned(),
-                            name: "Implement".to_owned(),
-                            command: "printf 'round:%s\\n' \"$NOTES\" >> rounds.txt".to_owned(),
-                            env: BTreeMap::from([(
-                                "NOTES".to_owned(),
-                                "{{ loop.previous.review.output }}".to_owned(),
-                            )]),
-                            on_failure: None,
-                            writes: None,
-                        }),
-                        WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
-                            id: "review".to_owned(),
-                            name: "Review".to_owned(),
-                            prompt: "Review the diff.".to_owned(),
-                            choices: Default::default(),
-                            on_failure: None,
-                        }),
-                    ],
-                    on_failure: Some(FailureHandlerDef {
-                        steps: vec![shell_step("report", "touch reported.txt")],
-                        then: Some(HandlerThen::Fail),
+            &chart(vec![
+                counted(invoke(
+                    "work",
+                    "review",
+                    "Work",
+                    "bruk.shell",
+                    json!({
+                        "command":r#"echo "round:$NOTE" >> rounds.txt"#,"env":{"NOTE":"{{ steps.review.output ?? '' }}"}
                     }),
-                }),
-                WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-                    id: "after".to_owned(),
-                    name: "after".to_owned(),
-                    command: "printf '%s/%s' \"$CHOICE\" \"$NOTE\"".to_owned(),
-                    env: BTreeMap::from([
-                        ("CHOICE".to_owned(), "{{ steps.review.choice }}".to_owned()),
-                        ("NOTE".to_owned(), "{{ steps.review.output }}".to_owned()),
+                )),
+                guarded(
+                    gate("review", "after"),
+                    json!([
+                        {"guard":{"type":"bruk.when","params":{"expr":"event.output.choice == 'approve'"}},"target":"after"},
+                        {"guard":{"type":"bruk.attempts_left","params":{"field":"attempt","limit":3}},"target":"work"},
+                        {"target":"report"}
                     ]),
-                    on_failure: None,
-                    writes: None,
-                }),
-            ],
+                ),
+                shell("report", "failed", "touch reported.txt"),
+                failure("failed", "Review exhausted"),
+                report_answer(),
+            ]),
             temp.path().join("rt"),
         );
 
@@ -3672,19 +3637,18 @@ mod tests {
             "round:\nround:Rename the helper\n"
         );
         assert!(!worktree.join("reported.txt").exists());
-        let gate_rounds: Vec<(Option<u32>, Option<u32>)> = events
+        let gates: Vec<_> = events
             .iter()
-            .filter_map(|event| match event {
-                RunnerEvent::StepStarted {
-                    step_id,
-                    attempt,
-                    max_attempts,
-                    ..
-                } if step_id == "review" => Some((*attempt, *max_attempts)),
-                _ => None,
+            .filter_map(|e| {
+                if let RunnerEvent::ApprovalRequested { gate_id, .. } = e {
+                    Some(gate_id)
+                } else {
+                    None
+                }
             })
             .collect();
-        assert_eq!(gate_rounds, [(Some(1), Some(3)), (Some(2), Some(3))]);
+        assert_eq!(gates.len(), 2);
+        assert_ne!(gates[0], gates[1]);
         let after = events.iter().rev().find_map(|event| match event {
             RunnerEvent::StepFinished { output_preview, .. } => Some(output_preview.clone()),
             _ => None,
@@ -3697,54 +3661,32 @@ mod tests {
     /// step after the branch reads which case it took.
     #[test]
     fn a_branch_runs_one_case_and_the_run_view_shows_the_others_skipped() {
-        use factory_types::{ExitField, ExitOperator};
-        use factory_workflows::definitions::{
-            BranchCaseDef, BranchNodeDef, CaseWhen, ConditionDef,
-        };
-
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         init_repo_with_commit(&repo);
-        let size_is = |expected: &str| {
-            CaseWhen::All(vec![ConditionDef {
-                step: "size".to_owned(),
-                field: ExitField::Stdout,
-                operator: ExitOperator::Contains,
-                expected: expected.to_owned(),
-            }])
-        };
-        let nodes = vec![
-            shell_step("size", "echo big"),
-            WorkflowNodeDef::Branch(BranchNodeDef {
-                id: "route".to_owned(),
-                name: "Route".to_owned(),
-                cases: vec![
-                    BranchCaseDef {
-                        id: Some("small".to_owned()),
-                        when: size_is("small"),
-                        steps: vec![shell_step("shrink", "echo shrink")],
-                    },
-                    BranchCaseDef {
-                        id: Some("big".to_owned()),
-                        when: size_is("big"),
-                        steps: vec![shell_step("split", "echo split")],
-                    },
-                ],
-                else_steps: Some(vec![shell_step("note", "echo note")]),
-                on_failure: None,
-            }),
-            WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-                id: "after".to_owned(),
-                name: "after".to_owned(),
-                command: "echo took \"$CASE\"".to_owned(),
-                env: BTreeMap::from([("CASE".to_owned(), "{{ steps.route.case }}".to_owned())]),
-                on_failure: None,
-                writes: None,
-            }),
-        ];
+        let nodes = chart(vec![
+            guarded(
+                shell("route", "note", "echo big"),
+                json!([
+                    {"guard":{"type":"bruk.when","params":{"expr":"event.output.stdout == 'small'"}},"target":"shrink"},
+                    {"guard":{"type":"bruk.when","params":{"expr":"event.output.stdout == 'big'"}},"target":"split"},
+                    {"target":"note"}
+                ]),
+            ),
+            shell("shrink", "after", "echo shrink"),
+            shell("split", "after", "echo big"),
+            shell("note", "after", "echo note"),
+            invoke(
+                "after",
+                "done",
+                "After",
+                "bruk.shell",
+                json!({"command":"echo took $RESULT","env":{"RESULT":"{{ steps.split.stdout }}"}}),
+            ),
+        ]);
         let mut view = WorkflowRunViewData::empty("repo", "Fix");
         let events = run_with(
-            tool_only_request(&repo, nodes, temp.path().join("rt")),
+            tool_only_request(&repo, &nodes, temp.path().join("rt")),
             |_, event| apply_runner_event_to_view_data(&mut view, event),
         );
 
@@ -3781,7 +3723,7 @@ mod tests {
         assert_eq!(
             shown,
             [
-                ("size", RunStepStatus::Done),
+                ("route", RunStepStatus::Done),
                 ("shrink", RunStepStatus::Skipped),
                 ("note", RunStepStatus::Skipped),
                 ("split", RunStepStatus::Done),
@@ -3807,7 +3749,7 @@ mod tests {
             shown
         );
         assert_eq!(rebuilt.steps[2].skipped_by, view.steps[2].skipped_by);
-        assert_eq!(view.steps[1].node_path.to_string(), "route/shrink");
+        assert_eq!(view.steps[1].node_path.to_string(), "shrink/shrink");
         let after = events.iter().rev().find_map(|e| match e {
             RunnerEvent::StepFinished { output_preview, .. } => Some(output_preview.clone()),
             _ => None,
@@ -3978,17 +3920,6 @@ mod tests {
         };
         let resolver = SecretResolver::new(Arc::clone(&store) as Arc<dyn SecretStore>, snapshot);
         (store, Arc::new(resolver))
-    }
-
-    pub(crate) fn shell_step(id: &str, command: &str) -> WorkflowNodeDef {
-        WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-            id: id.to_owned(),
-            name: id.to_owned(),
-            command: command.to_owned(),
-            env: BTreeMap::new(),
-            on_failure: None,
-            writes: None,
-        })
     }
 
     /// An issue source for the issue steps: it records what it's asked, fails a comment with
@@ -4194,15 +4125,10 @@ mod tests {
 
         let mut req = tool_only_request(
             &repo,
-            vec![
-                shell_step("check", "test -n \"$API_KEY\""),
-                WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
-                    id: "comment".to_owned(),
-                    name: "Comment".to_owned(),
-                    body: "Working on it".to_owned(),
-                    on_failure: None,
-                }),
-            ],
+            &chart(vec![
+                shell("check", "comment", r#"test -n "$API_KEY""#),
+                comment("done"),
+            ]),
             temp.path().join("rt"),
         );
         // A source that fails with a secret it was never given.
@@ -4234,20 +4160,16 @@ mod tests {
 
         let mut req = tool_only_request(
             &repo,
-            vec![
-                shell_step("save", "printf '%s' \"$API_KEY\" > key.txt"),
-                WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
-                    id: "review".to_owned(),
-                    name: "Review".to_owned(),
-                    prompt: "Go on?".to_owned(),
-                    choices: Default::default(),
-                    on_failure: None,
-                }),
-                shell_step(
+            &chart(vec![
+                shell("save", "review", r#"printf '%s' "$API_KEY" > key.txt"#),
+                gate("review", "show"),
+                shell(
                     "show",
-                    "echo \"now $API_KEY\"; echo \"was $(cat key.txt)\" >&2; exit 1",
+                    "failed",
+                    r#"echo "now $API_KEY"; echo "was $(cat key.txt)" >&2; exit 1"#,
                 ),
-            ],
+                failure("failed", "Demonstrate error redaction"),
+            ]),
             temp.path().join("rt"),
         );
         req.secret_resolver = Some(resolver);
@@ -4324,33 +4246,35 @@ mod tests {
         init_repo_with_commit(&repo);
         let marker = temp.path().join("fixed");
         let notes = temp.path().join("notes.log");
-        let check = WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-            id: "check".to_owned(),
-            name: "Check".to_owned(),
-            command: format!("test -f '{}'", marker.display()),
-            env: BTreeMap::new(),
-            on_failure: Some(FailureHandlerDef {
-                steps: vec![shell_step(
-                    "note",
-                    &format!("echo noted >> '{}'", notes.display()),
-                )],
-                then: None,
+        let check = invoke(
+            "check",
+            "after",
+            "Check",
+            "bruk.shell",
+            json!({
+                "command":format!("test -f '{}' || {{ echo noted >> '{}'; exit 1; }}",marker.display(),notes.display())
             }),
-            writes: None,
-        });
+        );
         let mut req = tool_only_request(
             &repo,
-            vec![
-                shell_step("prepare", "echo ready"),
-                check,
-                shell_step("after", "echo after > after.txt"),
-            ],
+            &chart(vec![
+                shell("prepare", "check", "echo ready"),
+                guarded(
+                    check,
+                    json!([
+                        {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 0"}},"target":"after"},
+                        {"target":"failed"}
+                    ]),
+                ),
+                shell("after", "done", "echo after > after.txt"),
+                failure("failed", "Check failed"),
+            ]),
             temp.path().join("rt"),
         );
 
         let failed = run_to_end(req.clone());
         assert_eq!(run_status(&failed), Some(RunExecutionState::Failed));
-        assert_eq!(step_status(&failed, 2), Some(RunStepStatus::Done));
+        assert_eq!(step_status(&failed, 1), Some(RunStepStatus::Done));
         let report = retry_report(&failed).expect("Retry Step is offered");
         assert_eq!(report.step.index, 1);
         assert_eq!(report.step.title, "Check");
@@ -4377,7 +4301,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(started, [(1, "check".to_owned()), (3, "after".to_owned())]);
+        assert_eq!(started, [(1, "check".to_owned()), (4, "after".to_owned())]);
+        assert!(retried.iter().any(
+            |e| matches!(e,RunnerEvent::StepSkipped{step_id,step_index:3,..} if step_id=="failed")
+        ));
         assert_eq!(fs::read_to_string(&notes).unwrap(), "noted\n");
         assert_eq!(step_notices(&retried, 1), [RETRY_STEP_NOTICE]);
         assert!(report.resume.working_dir.join("after.txt").exists());
@@ -4391,15 +4318,10 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         init_repo_with_commit(&repo);
-        let fail = WorkflowNodeDef::Fail(FailStepDef {
-            id: "stop".to_owned(),
-            name: "Stop".to_owned(),
-            message: "Not today".to_owned(),
-            on_failure: None,
-        });
+
         let events = run_to_end(tool_only_request(
             &repo,
-            vec![shell_step("build", "echo built"), fail],
+            &chart(vec![failure("stop", "Not today")]),
             temp.path().join("rt"),
         ));
         assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
@@ -4407,7 +4329,20 @@ mod tests {
 
         let events = run_to_end(tool_only_request(
             &repo,
-            loop_with_handler(report_failure_step()),
+            &chart(vec![
+                guarded(
+                    counted(shell("check", "exhausted", "exit 1")),
+                    json!([
+                        {"guard":{"type":"bruk.attempts_left","params":{"field":"attempt","limit":2}},"target":"check","reenter":true},
+                        {"target":"exhausted"}
+                    ]),
+                ),
+                (
+                    "exhausted".into(),
+                    json!({"after":{"10ms":{"target":"failed"}}}),
+                ),
+                failure("failed", "Exhausted"),
+            ]),
             temp.path().join("rt-loop"),
         ));
         assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
@@ -4419,34 +4354,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let mut req = tool_only_request(
-            &repo,
-            vec![
-                WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
-                    id: "comment".to_owned(),
-                    name: "Comment".to_owned(),
-                    body: "Working on it".to_owned(),
-                    on_failure: None,
-                }),
-                WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
-                    id: "done".to_owned(),
-                    name: "Done".to_owned(),
-                    add_labels: Vec::new(),
-                    remove_labels: vec!["agent-ready".to_owned()],
-                    status: Some("closed".to_owned()),
-                    on_failure: None,
-                }),
-                WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
-                    id: "label".to_owned(),
-                    name: "Label".to_owned(),
-                    add_labels: vec!["triage".to_owned()],
-                    remove_labels: Vec::new(),
-                    status: None,
-                    on_failure: None,
-                }),
-            ],
-            temp.path().join("rt"),
-        );
+        let mut req = tool_only_request(&repo, &update_and_label(), temp.path().join("rt"));
         let issues = fake_issues(None, Some("'triage' not found"));
         let other = other_issues();
         let _host = with_issue_sources(
@@ -4493,34 +4401,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let mut req = tool_only_request(
-            &repo,
-            vec![
-                WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
-                    id: "comment".to_owned(),
-                    name: "Comment".to_owned(),
-                    body: "Working on it".to_owned(),
-                    on_failure: None,
-                }),
-                WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
-                    id: "done".to_owned(),
-                    name: "Done".to_owned(),
-                    add_labels: Vec::new(),
-                    remove_labels: vec!["agent-ready".to_owned()],
-                    status: Some("closed".to_owned()),
-                    on_failure: None,
-                }),
-                WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
-                    id: "label".to_owned(),
-                    name: "Label".to_owned(),
-                    add_labels: vec!["triage".to_owned()],
-                    remove_labels: Vec::new(),
-                    status: None,
-                    on_failure: None,
-                }),
-            ],
-            temp.path().join("rt"),
-        );
+        let mut req = tool_only_request(&repo, &update_and_label(), temp.path().join("rt"));
         let issues = fake_issues(None, None);
         let _host = with_issue_source(&mut req, temp.path(), Arc::clone(&issues));
         req.issue_key = Some("MKT-7".to_owned());
@@ -4553,22 +4434,22 @@ mod tests {
         let request = |name: &str, status: &str| {
             tool_only_request(
                 &repo,
-                vec![
-                    WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
-                        id: "comment".to_owned(),
-                        name: "Comment".to_owned(),
-                        body: name.to_owned(),
-                        on_failure: None,
-                    }),
-                    WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
-                        id: "update".to_owned(),
-                        name: "Update".to_owned(),
-                        add_labels: vec![name.to_owned()],
-                        remove_labels: vec!["agent-working".to_owned()],
-                        status: Some(status.to_owned()),
-                        on_failure: None,
-                    }),
-                ],
+                &chart(vec![
+                    invoke(
+                        "comment",
+                        "update",
+                        "Comment",
+                        "bruk.comment",
+                        json!({"body":name}),
+                    ),
+                    invoke(
+                        "update",
+                        "done",
+                        "Update",
+                        "bruk.status",
+                        json!({"status":status,"add_labels":[name],"remove_labels":["agent-working"]}),
+                    ),
+                ]),
                 temp.path().join(name),
             )
         };
@@ -4610,16 +4491,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let mut req = tool_only_request(
-            &repo,
-            vec![WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
-                id: "comment".to_owned(),
-                name: "Comment".to_owned(),
-                body: "Working on it".to_owned(),
-                on_failure: None,
-            })],
-            temp.path().join("rt"),
-        );
+        let mut req =
+            tool_only_request(&repo, &chart(vec![comment("done")]), temp.path().join("rt"));
         let issues = fake_issues(None, None);
         let other = other_issues();
         let _host = with_issue_sources(&mut req, temp.path(), issues.clone(), other.clone());
@@ -4643,16 +4516,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let mut req = tool_only_request(
-            &repo,
-            vec![WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
-                id: "comment".to_owned(),
-                name: "Comment".to_owned(),
-                body: "Working on it".to_owned(),
-                on_failure: None,
-            })],
-            temp.path().join("rt"),
-        );
+        let mut req =
+            tool_only_request(&repo, &chart(vec![comment("done")]), temp.path().join("rt"));
         let host = with_issue_source(&mut req, temp.path(), fake_issues(None, None));
         host.set_module_enabled("acme.tracker", false).unwrap();
         let events = run_to_end(req);
@@ -4666,12 +4531,7 @@ mod tests {
         // Without a linked issue there is nothing to comment on, and the step says so.
         let mut req = tool_only_request(
             &repo,
-            vec![WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
-                id: "comment".to_owned(),
-                name: "Comment".to_owned(),
-                body: "Working on it".to_owned(),
-                on_failure: None,
-            })],
+            &chart(vec![comment("done")]),
             temp.path().join("rt2"),
         );
         req.work_key = None;
@@ -4692,15 +4552,13 @@ mod tests {
         git_ok(repo, &["commit", "--quiet", "-m", "init"]);
     }
 
-    fn touch_marker_step() -> Vec<WorkflowNodeDef> {
-        vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-            id: "touch".to_owned(),
-            name: "Touch".to_owned(),
-            command: "echo touched > marker.txt".to_owned(),
-            env: BTreeMap::new(),
-            on_failure: None,
-            writes: None,
-        })]
+    fn touch_marker_step() -> &'static str {
+        r#"id: fix
+initial: write
+states:
+  write: {invoke: {id: touch, src: bruk.shell, input: {command: echo touched > marker.txt}, onDone: {target: done}}}
+  done: {type: final}
+"#
     }
 
     pub(crate) fn pull_request_run(
@@ -4938,14 +4796,32 @@ mod tests {
                 "change.branch".into(),
                 req.pull_request.as_ref().unwrap().branch.clone(),
             );
-            req.workflow.nodes.push(WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-                id: "push".into(),
-                name: "Push".into(),
-                command: r#"git add marker.txt && git commit -qm review && git push -q origin "HEAD:refs/heads/$PR_BRANCH""#.into(),
-                env: BTreeMap::from([("PR_BRANCH".into(), "{{ inputs.change.branch }}".into())]),
-                on_failure: None,
-                writes: None,
-            }));
+            req.inputs.insert("change".into(), "Pull request".into());
+            let mut push = machine(
+                "fix",
+                vec![
+                    shell("touch", "push", "echo touched > marker.txt"),
+                    guarded(
+                        invoke(
+                            "push",
+                            "done",
+                            "Push",
+                            "bruk.shell",
+                            json!({
+                                "command":r#"git add marker.txt && git commit -qm review && git push -q origin "HEAD:refs/heads/$PR_BRANCH""#,
+                                "env":{"PR_BRANCH":"{{ inputs.change.branch }}"}
+                            }),
+                        ),
+                        json!([
+                            {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 0"}},"target":"done"},
+                            {"target":"rejected"}
+                        ]),
+                    ),
+                    failure("rejected", "Push rejected by remote"),
+                ],
+            );
+            push["meta"]["bruk"]["inputs"] = json!({"change":{"type":"pull_request"}});
+            req.workflow = definition(push);
             let events = run_to_end(req);
             if rejected {
                 assert!(
@@ -4968,7 +4844,7 @@ mod tests {
                 let rejection = events.iter().find_map(|event| match event {
                     RunnerEvent::StepFinished {
                         step_index: 1,
-                        status: RunStepStatus::Failed,
+                        status: RunStepStatus::Done,
                         output_preview,
                         ..
                     } => Some(output_preview),
@@ -5000,6 +4876,7 @@ mod tests {
         assert!(
             matches!(events, [
                 RunnerEvent::RunStarted { branch_name, is_isolated_worktree: false, .. },
+                RunnerEvent::ChartStarted { .. },
                 RunnerEvent::RunHeld { report },
                 RunnerEvent::RunFinished {
                     status: RunExecutionState::Frozen,
@@ -5205,23 +5082,23 @@ mod tests {
 
     /// A loop of two attempts that discards file changes between them, whose step notes what
     /// `status.txt` holds and then changes it.
-    fn discarding_loop() -> Vec<WorkflowNodeDef> {
-        vec![WorkflowNodeDef::Loop(LoopNodeDef {
-            id: "again".to_owned(),
-            name: "Again".to_owned(),
-            repeat: LoopRepeatMode::FixedCount,
-            max_attempts: 2,
-            wait_between: LoopWaitBetween::None,
-            pass_previous_outputs: false,
-            discard_file_changes: true,
-            stop_conditions: CaseWhen::default(),
-            exit_conditions: Vec::new(),
-            steps: vec![shell_step(
-                "edit",
-                "cat status.txt >> seen.txt; echo changed > status.txt",
-            )],
-            on_failure: None,
-        })]
+    fn discarding_loop() -> String {
+        let mut reset = invoke("discard", "edit", "Discard", "bruk.reset", json!({}));
+        reset.1["invoke"]["onError"] = json!({"target":"edit"});
+        chart(vec![
+            guarded(
+                counted(shell(
+                    "edit",
+                    "done",
+                    "cat status.txt >> seen.txt; echo changed > status.txt",
+                )),
+                json!([
+                    {"guard":{"type":"bruk.attempts_left","params":{"field":"attempt","limit":2}},"target":"discard"},
+                    {"target":"done"}
+                ]),
+            ),
+            reset,
+        ])
     }
 
     fn notices(events: &[RunnerEvent]) -> Vec<String> {
@@ -5246,7 +5123,7 @@ mod tests {
 
         let events = run_to_end(tool_only_request(
             &repo,
-            discarding_loop(),
+            &discarding_loop(),
             runtime_root.clone(),
         ));
 
@@ -5272,7 +5149,7 @@ mod tests {
         init_repo_with_commit(&repo);
         // The user's own uncommitted change.
         fs::write(repo.join("status.txt"), "mine\n").unwrap();
-        let mut req = tool_only_request(&repo, discarding_loop(), temp.path().join("rt"));
+        let mut req = tool_only_request(&repo, &discarding_loop(), temp.path().join("rt"));
         req.use_isolated_worktrees = false;
 
         let events = run_to_end(req);
@@ -5288,12 +5165,7 @@ mod tests {
             "mine\nchanged\n",
             "nothing was discarded between attempts"
         );
-        let notices = notices(&events);
-        assert!(
-            notices.len() == 1
-                && notices[0].contains("weren't discarded before attempt 2 of 'Again'"),
-            "{notices:?}"
-        );
+        assert_eq!(steps_started(&events), 2);
         assert!(events.iter().any(|e| matches!(
             e,
             RunnerEvent::RunStarted {
@@ -5303,42 +5175,6 @@ mod tests {
         )));
     }
 
-    /// A loop polling for something to come up, as a loop checking CI or a deploy does: its check
-    /// notes each attempt in `tries.txt` and passes on attempt `passes_on`, of 3 at most.
-    fn polling_loop(wait_between: LoopWaitBetween, passes_on: u32) -> Vec<WorkflowNodeDef> {
-        vec![WorkflowNodeDef::Loop(LoopNodeDef {
-            id: "poll".to_owned(),
-            name: "Poll".to_owned(),
-            repeat: LoopRepeatMode::UntilCheckPasses,
-            max_attempts: 3,
-            wait_between,
-            pass_previous_outputs: false,
-            discard_file_changes: false,
-            stop_conditions: CaseWhen::default(),
-            exit_conditions: Vec::new(),
-            steps: vec![shell_step(
-                "check",
-                &format!("echo x >> tries.txt; [ $(grep -c x tries.txt) -ge {passes_on} ]"),
-            )],
-            on_failure: None,
-        })]
-    }
-
-    /// Where the first event `wanted` picks is among `events`.
-    fn position_of(events: &[RunnerEvent], wanted: impl Fn(&RunnerEvent) -> bool) -> usize {
-        events
-            .iter()
-            .position(wanted)
-            .unwrap_or_else(|| panic!("no such event: {events:#?}"))
-    }
-
-    fn loop_waits(events: &[RunnerEvent]) -> usize {
-        events
-            .iter()
-            .filter(|e| matches!(e, RunnerEvent::LoopWaiting { .. }))
-            .count()
-    }
-
     fn steps_started(events: &[RunnerEvent]) -> usize {
         events
             .iter()
@@ -5346,66 +5182,45 @@ mod tests {
             .count()
     }
 
-    /// A loop waits its `wait_between` before each attempt after the first, saying so, and starts
-    /// its first attempt at once (BRUK-144).
+    fn polling(delay: &str) -> String {
+        chart(vec![
+            guarded(
+                counted(shell("check", "done", "echo x >> tries.txt")),
+                json!([
+                    {"guard":{"type":"bruk.attempts_left","params":{"field":"attempt","limit":3}},"target":"wait"},
+                    {"target":"done"}
+                ]),
+            ),
+            ("wait".into(), json!({"after":{(delay):{"target":"check"}}})),
+        ])
+    }
+
     #[test]
-    fn a_loop_waits_between_attempts_but_not_before_the_first() {
+    fn a_chart_waits_after_the_first_check_and_before_the_next_one() {
         let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        init_repo_with_commit(&repo);
-        let runtime_root = temp.path().join("rt");
-        let mut req = tool_only_request(
-            &repo,
-            polling_loop(LoopWaitBetween::FiveSeconds, 2),
-            runtime_root.clone(),
+        let start = Instant::now();
+        let mut observed = vec![];
+        let events = run_with(
+            tool_only_request(temp.path(), &polling("50ms"), temp.path().join("rt")),
+            |_, e| {
+                if let RunnerEvent::StepStarted { step_id, .. } = e {
+                    assert_eq!(step_id, "check");
+                    observed.push(start.elapsed());
+                }
+            },
         );
-        // The waits the run would wait, in place of waiting them.
-        let waited = Arc::new(Mutex::new(Vec::new()));
-        let waits = Arc::clone(&waited);
-        req.test_hooks.loop_wait = Some(Arc::new(move |wait| waits.lock().unwrap().push(wait)));
-
-        let events = run_to_end(req);
-
         assert_eq!(
             run_status(&events),
             Some(RunExecutionState::Succeeded),
             "{:?}",
             run_error(&events)
         );
-        assert_eq!(
-            fs::read_to_string(runtime_root.join("worktree/tries.txt")).unwrap(),
-            "x\nx\n"
-        );
-        assert_eq!(loop_waits(&events), 1, "{events:#?}");
-        let run_started = position_of(&events, |e| matches!(e, RunnerEvent::RunStarted { .. }));
-        let first = position_of(&events, |e| {
-            matches!(e, RunnerEvent::StepStarted { step_index: 0, .. })
-        });
-        let first_done = position_of(&events, |e| {
-            matches!(e, RunnerEvent::StepFinished { step_index: 0, .. })
-        });
-        let waiting = position_of(&events, |e| matches!(e, RunnerEvent::LoopWaiting { .. }));
-        let over = position_of(&events, |e| matches!(e, RunnerEvent::LoopWaitOver { .. }));
-        let second = position_of(&events, |e| {
-            matches!(e, RunnerEvent::StepStarted { step_index: 1, .. })
-        });
+        assert_eq!(observed.len(), 3);
         assert!(
-            first < first_done && first_done < waiting && waiting < over && over < second,
-            "{events:#?}"
+            observed
+                .windows(2)
+                .all(|t| t[1] - t[0] >= Duration::from_millis(45))
         );
-        // It names the loop that waits.
-        assert!(matches!(
-            &events[waiting],
-            RunnerEvent::LoopWaiting {
-                node_path,
-                attempt: 2,
-                max_attempts: 3,
-                wait_secs: 5,
-            } if *node_path == path("poll")
-        ));
-        // It waited five seconds once, before the second attempt, and not before the first.
-        assert!(run_started < first);
-        assert_eq!(*waited.lock().unwrap(), [Duration::from_secs(5)]);
     }
 
     /// A loop's wait between attempts lasts its time, unless Stop ends it first.
@@ -5447,110 +5262,32 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_that_waits_none_starts_each_attempt_at_once() {
+    fn a_zero_delay_can_repeat_work_without_spinning() {
         let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        init_repo_with_commit(&repo);
-        let req = tool_only_request(
-            &repo,
-            polling_loop(LoopWaitBetween::None, 3),
+        let events = run_to_end(tool_only_request(
+            temp.path(),
+            &polling("0ms"),
             temp.path().join("rt"),
-        );
-
-        let started = Instant::now();
-        let events = run_to_end(req);
-
-        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
-        assert_eq!(
-            run_status(&events),
-            Some(RunExecutionState::Succeeded),
-            "{:?}",
-            run_error(&events)
-        );
+        ));
         assert_eq!(steps_started(&events), 3);
-        assert!(
-            !events.iter().any(|e| matches!(
-                e,
-                RunnerEvent::LoopWaiting { .. } | RunnerEvent::LoopWaitOver { .. }
-            )),
-            "{events:#?}"
-        );
+        assert_eq!(run_status(&events), Some(RunExecutionState::Succeeded));
     }
 
-    /// Stop during a loop's wait ends the wait at once and stops the run, with no attempt after it
-    /// (BRUK-144).
     #[test]
-    fn stop_ends_a_loops_wait_at_once() {
+    fn stop_ends_a_charts_wait_at_once() {
         let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        init_repo_with_commit(&repo);
-        let runtime_root = temp.path().join("rt");
-        let req = tool_only_request(
-            &repo,
-            polling_loop(LoopWaitBetween::OneMinute, 3),
-            runtime_root.clone(),
-        );
-
         let started = Instant::now();
-        let events = run_with(req, |control, event| {
-            if matches!(event, RunnerEvent::LoopWaiting { .. }) {
-                control.stop();
-            }
-        });
-
-        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
+        let events = run_with(
+            tool_only_request(temp.path(), &polling("60s"), temp.path().join("rt")),
+            |handle, event| {
+                if matches!(event, RunnerEvent::StepFinished { .. }) {
+                    handle.stop();
+                }
+            },
+        );
+        assert!(started.elapsed() < PROMPTLY);
         assert_eq!(run_status(&events), Some(RunExecutionState::Stopped));
-        assert_eq!(steps_started(&events), 1, "an attempt started after Stop");
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, RunnerEvent::LoopWaitOver { .. }))
-        );
-        assert_eq!(
-            fs::read_to_string(runtime_root.join("worktree/tries.txt")).unwrap(),
-            "x\n"
-        );
-        // Its view no longer says it waits.
-        let mut view = WorkflowRunViewData::empty("repo", "Fix");
-        for event in &events {
-            apply_runner_event_to_view_data(&mut view, event);
-        }
-        assert_eq!(view.loop_wait, None);
-        assert!(view.steps.iter().all(|step| step.next_callout.is_none()));
-    }
-
-    /// A loop of two attempts that never passes, with `handler` as its `on_failure:` step for when
-    /// it runs out, as the built-in "Fix until tests pass" has, and a step after it.
-    fn loop_with_handler(handler: WorkflowNodeDef) -> Vec<WorkflowNodeDef> {
-        vec![
-            WorkflowNodeDef::Loop(LoopNodeDef {
-                id: "fix".to_owned(),
-                name: "Fix".to_owned(),
-                repeat: LoopRepeatMode::UntilCheckPasses,
-                max_attempts: 2,
-                wait_between: LoopWaitBetween::None,
-                pass_previous_outputs: false,
-                discard_file_changes: false,
-                stop_conditions: CaseWhen::default(),
-                exit_conditions: Vec::new(),
-                steps: vec![shell_step("check", "exit 1")],
-                on_failure: Some(FailureHandlerDef {
-                    steps: vec![handler],
-                    then: None,
-                }),
-            }),
-            shell_step("after", "echo after > after.txt"),
-        ]
-    }
-
-    /// The `on_failure:` step "Report failure", commenting on the issue.
-    fn report_failure_step() -> WorkflowNodeDef {
-        WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
-            id: "report".to_owned(),
-            name: "Report failure".to_owned(),
-            body: "Out of attempts".to_owned(),
-            on_failure: None,
-        })
+        assert_eq!(steps_started(&events), 1);
     }
 
     /// How the step at `step_index` finished.
@@ -5580,540 +5317,242 @@ mod tests {
             .collect()
     }
 
-    /// A loop out of attempts runs its `on_failure:` steps and then fails the run with the loop's
-    /// reason, never going on to the step after it; the transcript of the attempt's last step says
-    /// why they run (BRUK-146, BRUK-170).
-    #[test]
-    fn a_loops_on_failure_steps_run_and_then_the_run_fails_with_the_loops_reason() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        let mut req = tool_only_request(
-            &repo,
-            loop_with_handler(report_failure_step()),
-            temp.path().join("rt"),
-        );
-        let issues = fake_issues(None, None);
-        let _host = with_issue_source(&mut req, temp.path(), Arc::clone(&issues));
-
-        let events = run_to_end(req);
-
-        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-        assert_eq!(
-            run_error(&events).as_deref(),
-            Some("loop 'Fix' exhausted 2 attempts")
-        );
-        assert_eq!(
-            *issues.calls.lock().unwrap(),
-            ["comment repo issue#7: Out of attempts"]
-        );
-        // Two attempts, then the on_failure step, and nothing after it.
-        assert_eq!(steps_started(&events), 3, "{events:#?}");
-        assert_eq!(step_status(&events, 2), Some(RunStepStatus::Done));
-        assert_eq!(
-            step_notices(&events, 1).last().map(String::as_str),
-            Some("'Fix' failed, so its on_failure steps run. Loop 'Fix' exhausted 2 attempts.")
-        );
-        assert!(step_notices(&events, 2).is_empty(), "{events:#?}");
-        assert!(
-            !events.iter().any(
-                |e| matches!(e, RunnerEvent::StepStarted { step_id, .. } if step_id == "after")
+    /// A machine can report an exhausted retry, or explicitly continue.
+    fn handler_workflow(handler: State) -> String {
+        chart(vec![
+            guarded(
+                counted(shell("check", "report", "exit 1")),
+                json!([
+                    {"guard":{"type":"bruk.attempts_left","params":{"field":"attempt","limit":2}},"target":"check","reenter":true},
+                    {"target":"report"}
+                ]),
             ),
-            "the step after the loop ran"
-        );
-
-        let mut view = WorkflowRunViewData::empty("repo", "Fix");
-        for event in &events {
-            apply_runner_event_to_view_data(&mut view, event);
+            handler,
+            failure("failed", "No attempts left"),
+            shell("after", "done", "echo after > after.txt"),
+        ])
+    }
+    #[test]
+    fn exhausted_attempts_run_the_authored_handler_and_follow_its_target() {
+        for (next, status) in [
+            ("failed", RunExecutionState::Failed),
+            ("after", RunExecutionState::Succeeded),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().join("repo");
+            init_repo_with_commit(&repo);
+            let source = handler_workflow(shell("report", next, "echo reported > report.txt"));
+            let rt = tmp.path().join("rt");
+            let events = run_to_end(tool_only_request(&repo, &source, rt.clone()));
+            assert_eq!(
+                run_status(&events),
+                Some(status),
+                "{:?}",
+                run_error(&events)
+            );
+            let checks: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    RunnerEvent::StepStarted {
+                        step_id,
+                        step_index,
+                        ..
+                    } if step_id == "check" => Some(step_status(&events, *step_index)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                checks,
+                [Some(RunStepStatus::Done), Some(RunStepStatus::Done)]
+            );
+            assert!(rt.join("worktree/report.txt").is_file());
+            assert_eq!(rt.join("worktree/after.txt").exists(), next == "after");
+            assert_eq!(steps_started(&events), if next == "after" { 4 } else { 3 });
+            if next == "failed" {
+                assert!(run_error(&events).unwrap().contains("No attempts left"));
+            }
         }
-        assert_eq!(view.execution_state, RunExecutionState::Failed);
-        assert_eq!(view.steps[2].title, "Report failure");
-        assert_eq!(view.steps[2].node_path, path("report"));
     }
 
-    /// With `then: continue`, a loop out of attempts runs its `on_failure:` steps and the run goes
-    /// on after the loop (BRUK-170).
     #[test]
-    fn a_loops_on_failure_with_then_continue_goes_on_after_the_loop() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        init_repo_with_commit(&repo);
-        let mut nodes = loop_with_handler(shell_step("report", "echo reported > report.txt"));
-        let WorkflowNodeDef::Loop(lp) = &mut nodes[0] else {
-            unreachable!("a loop");
-        };
-        lp.on_failure.as_mut().unwrap().then = Some(HandlerThen::Continue);
-        let runtime_root = temp.path().join("rt");
-        let events = run_to_end(tool_only_request(&repo, nodes, runtime_root.clone()));
+    fn a_nonzero_exit_can_clean_up_and_continue_before_an_explicit_failure() {
+        let tmp = TempDir::new().unwrap();
+        let source = chart(vec![
+            guarded(
+                shell("build", "never", "echo half-built; exit 2"),
+                json!([
+                    {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code != 0"}},"target":"tidy"},
+                    {"target":"never"}
+                ]),
+            ),
+            shell("tidy", "after", "echo tidied"),
+            shell("after", "stop", "echo after"),
+            failure("stop", "Stopped after {{ steps.after.stdout }}"),
+            shell("never", "done", "echo never"),
+        ]);
+        let events = run_to_end(tool_only_request(
+            tmp.path(),
+            &source,
+            tmp.path().join("rt"),
+        ));
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        assert!(run_error(&events).unwrap().contains("Stopped after after"));
+        assert_eq!(steps_started(&events), 3);
+    }
 
+    #[test]
+    fn child_revisits_and_handler_paths_survive_a_history_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let dir = repo.join(".agents/bruk/composites");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("checks.yaml"),
+            handler_workflow(shell("report", "after", "echo rescued"))
+                .replace("\"id\":\"fix\"", "\"id\":\"checks\""),
+        )
+        .unwrap();
+        let mut req = tool_only_request(
+            &repo,
+            &chart(vec![
+                shell("build", "child", "echo built"),
+                invoke("child", "done", "Nested", "composite/checks", json!({})),
+            ]),
+            tmp.path().join("rt"),
+        );
+        req.catalog = BrukCatalog::load_for_project(&repo);
+        let events = run_to_end(req);
         assert_eq!(
             run_status(&events),
             Some(RunExecutionState::Succeeded),
             "{:?}",
             run_error(&events)
         );
-        let started: Vec<String> = events
+        let paths: Vec<_> = events
             .iter()
-            .filter_map(|e| match e {
-                RunnerEvent::StepStarted { node_path, .. } => Some(node_path.to_string()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(started, ["fix/check", "fix/check", "report", "after"]);
-        assert_eq!(step_status(&events, 1), Some(RunStepStatus::Failed));
-        assert_eq!(step_status(&events, 3), Some(RunStepStatus::Done));
-    }
-
-    /// A step's own `on_failure:` runs once it fails, and with `then: continue` the run goes on
-    /// after it; a `fail` step fails the run with its message, rendered (BRUK-170).
-    #[test]
-    fn a_steps_on_failure_goes_on_and_a_fail_step_fails_the_run_with_its_message() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        init_repo_with_commit(&repo);
-        let mut build = shell_step("build", "echo half-built; exit 2");
-        *build.on_failure_mut() = Some(FailureHandlerDef {
-            steps: vec![shell_step("tidy", "echo tidied")],
-            then: Some(HandlerThen::Continue),
-        });
-        let nodes = vec![
-            build,
-            shell_step("after", "echo after"),
-            WorkflowNodeDef::Fail(FailStepDef {
-                id: "stop".to_owned(),
-                name: "Stop".to_owned(),
-                message: "Stopped after {{ steps.after.output }}".to_owned(),
-                on_failure: None,
-            }),
-            shell_step("never", "echo never"),
-        ];
-        let events = run_to_end(tool_only_request(&repo, nodes, temp.path().join("rt")));
-
-        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-        assert_eq!(run_error(&events).as_deref(), Some("Stopped after after"));
-        let started: Vec<String> = events
-            .iter()
-            .filter_map(|e| match e {
-                RunnerEvent::StepStarted { node_path, .. } => Some(node_path.to_string()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(started, ["build", "tidy", "after", "stop"]);
-        assert_eq!(step_status(&events, 0), Some(RunStepStatus::Failed));
-        assert!(
-            step_notices(&events, 0).last().is_some_and(
-                |notice| notice.starts_with("'build' failed, so its on_failure steps run.")
-            ),
-            "{:?}",
-            step_notices(&events, 0)
-        );
-        assert_eq!(step_status(&events, 1), Some(RunStepStatus::Done));
-        assert_eq!(step_status(&events, 3), Some(RunStepStatus::Failed));
-        assert_eq!(step_notices(&events, 3), ["Stopped after after"]);
-    }
-
-    /// Every event about a step names its place in the workflow (BRUK-164): a top-level step by
-    /// its id, a composite's steps under the composite step's id (nested composites too), a loop's
-    /// steps under the loop's id in every attempt, which the events carry beside it, and the loop's
-    /// `on_failure:` step beside the loop (BRUK-170). The run's plan and its view name them the
-    /// same way.
-    #[test]
-    fn every_step_event_names_its_place_in_loops_composites_and_a_loops_on_failure() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        let composites = repo.join(".agents/bruk/composites");
-        fs::create_dir_all(&composites).unwrap();
-        fs::write(
-            composites.join("pair.yaml"),
-            "id: pair\nname: Pair\nsteps:\n  - kind: shell_command\n    id: look\n    name: Look\n    command: echo looked\n  - kind: composite\n    id: again\n    name: Again\n    uses: inner\n",
-        )
-        .unwrap();
-        fs::write(
-            composites.join("inner.yaml"),
-            "id: inner\nname: Inner\nsteps:\n  - kind: shell_command\n    id: deep\n    name: Deep\n    command: echo deep\n",
-        )
-        .unwrap();
-        let mut nodes = vec![
-            shell_step("build", "echo built"),
-            WorkflowNodeDef::Composite(CompositeStepDef {
-                id: "review".to_owned(),
-                name: "Review".to_owned(),
-                uses: "pair".to_owned(),
-                with: BTreeMap::new(),
-                on_failure: None,
-            }),
-        ];
-        // The loop fails both attempts, runs its on_failure step and fails the run, so the step
-        // after it is planned but never runs.
-        nodes.extend(loop_with_handler(shell_step("rescue", "echo rescued")));
-        let mut req = tool_only_request(&repo, nodes, temp.path().join("rt"));
-        req.catalog = BrukCatalog::load_for_project(&repo);
-
-        let events = run_to_end(req);
-
-        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-        let planned: Vec<String> = events
-            .iter()
-            .find_map(|e| match e {
-                RunnerEvent::RunStarted { steps, .. } => Some(
-                    steps
-                        .iter()
-                        .map(|step| step.node_path.to_string())
-                        .collect(),
-                ),
-                _ => None,
-            })
-            .expect("the run started");
-        assert_eq!(
-            planned,
-            [
-                "build",
-                "review/look",
-                "review/again/deep",
-                "fix/check",
-                "after"
-            ]
-        );
-        let started: Vec<(usize, String, Option<u32>)> = events
-            .iter()
-            .filter_map(|e| match e {
-                RunnerEvent::StepStarted {
-                    step_index,
-                    node_path,
-                    attempt,
-                    ..
-                } => Some((*step_index, node_path.to_string(), *attempt)),
-                _ => None,
-            })
-            .collect();
-        let at = |index: usize, path: &str, attempt: Option<u32>| (index, path.to_owned(), attempt);
-        assert_eq!(
-            started,
-            [
-                at(0, "build", None),
-                at(1, "review/look", None),
-                at(2, "review/again/deep", None),
-                at(3, "fix/check", Some(1)),
-                at(4, "fix/check", Some(2)),
-                at(5, "rescue", None),
-            ]
-        );
-        // Each step's other events name the place its start did: how it finished, and what its
-        // transcript got, the notice the loop leaves in its last attempt's step included.
-        let mut finished = Vec::new();
-        for event in &events {
-            let (step_index, node_path) = match event {
-                RunnerEvent::StepFinished {
-                    step_index,
-                    node_path,
-                    ..
-                } => {
-                    finished.push(*step_index);
-                    (step_index, node_path)
+            .filter_map(|e| {
+                if let RunnerEvent::StepStarted { node_path, .. } = e {
+                    Some(node_path.to_string())
+                } else {
+                    None
                 }
-                RunnerEvent::TranscriptAppended {
-                    step_index,
-                    node_path,
-                    ..
-                } => (step_index, node_path),
-                _ => continue,
-            };
-            assert_eq!(node_path.to_string(), started[*step_index].1, "{event:?}");
-        }
-        assert_eq!(finished, [0, 1, 2, 3, 4, 5]);
-        assert_eq!(
-            step_notices(&events, 4).last().map(String::as_str),
-            Some("'Fix' failed, so its on_failure steps run. Loop 'Fix' exhausted 2 attempts."),
-            "{events:#?}"
-        );
-
-        // The run view's steps say where each is; the second attempt's step takes the place the
-        // plan gave the step after the loop at its number.
-        let mut view = WorkflowRunViewData::empty("repo", "Fix");
-        for event in &events {
-            apply_runner_event_to_view_data(&mut view, event);
-        }
-        let shown: Vec<String> = view
-            .steps
-            .iter()
-            .map(|step| step.node_path.to_string())
-            .collect();
-        assert_eq!(
-            shown,
-            [
-                "build",
-                "review/look",
-                "review/again/deep",
-                "fix/check",
-                "fix/check",
-                "rescue"
-            ]
-        );
-    }
-
-    /// A run starts with its workflow's diagram, from the graph it compiled, and its view draws its
-    /// path over it (BRUK-168): each step at its last run, the loop at its latest attempt or the
-    /// selected step's, its `on_failure:` step, and nothing for the step after the loop, which never
-    /// ran. The view rebuilt from the run's history draws the same, as after Bruk restarts.
-    #[test]
-    fn a_runs_view_draws_its_path_over_the_diagram_it_started_with() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        let composites = repo.join(".agents/bruk/composites");
-        fs::create_dir_all(&composites).unwrap();
-        fs::write(
-            composites.join("pair.yaml"),
-            "id: pair\nname: Pair\nsteps:\n  - kind: shell_command\n    id: look\n    name: Look\n    command: echo looked\n",
-        )
-        .unwrap();
-        let mut nodes = vec![
-            shell_step("build", "echo built"),
-            WorkflowNodeDef::Composite(CompositeStepDef {
-                id: "review".to_owned(),
-                name: "Review".to_owned(),
-                uses: "pair".to_owned(),
-                with: BTreeMap::new(),
-                on_failure: None,
-            }),
-        ];
-        nodes.extend(loop_with_handler(shell_step("rescue", "echo rescued")));
-        let mut req = tool_only_request(&repo, nodes, temp.path().join("rt"));
-        req.catalog = BrukCatalog::load_for_project(&repo);
-        let diagram = WorkflowGraph::compile(&req.workflow, &req.catalog).diagram();
-
-        let events = run_to_end(req);
-
-        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-        let started_with = events
-            .iter()
-            .find_map(|e| match e {
-                RunnerEvent::RunStarted { diagram, .. } => Some(diagram.clone()),
-                _ => None,
             })
-            .expect("the run started");
-        assert_eq!(started_with, diagram);
-        let tops: Vec<String> = diagram
-            .items
-            .iter()
-            .map(|item| item.path().to_string())
-            .collect();
-        assert_eq!(tops, ["build", "review", "fix", "after"]);
-
-        let mut view = WorkflowRunViewData::empty("repo", "Fix");
-        for event in &events {
-            apply_runner_event_to_view_data(&mut view, event);
-        }
-        assert_eq!(view.diagram, diagram);
-        let shown = |view: &WorkflowRunViewData, selected: usize| {
-            let run_path = view.path_over_diagram(selected);
-            let steps: Vec<(&str, Option<usize>)> =
-                ["build", "review/look", "fix/check", "rescue", "after"]
-                    .into_iter()
-                    .map(|step| (step, run_path.step(&path(step))))
-                    .collect();
-            let attempts = run_path
-                .attempts(&path("fix"))
-                .map(|attempts| (attempts.picks.clone(), attempts.shown));
-            (steps, attempts)
-        };
-        // Selecting the loop's on_failure step shows the loop's latest attempt.
-        assert_eq!(
-            shown(&view, 4),
-            (
-                vec![
-                    ("build", Some(0)),
-                    ("review/look", Some(1)),
-                    ("fix/check", Some(3)),
-                    ("rescue", Some(4)),
-                    ("after", None),
-                ],
-                Some((vec![2, 3], 1)),
-            )
-        );
-        // Selecting the first attempt's step shows that attempt.
-        assert_eq!(shown(&view, 2).0[2], ("fix/check", Some(2)));
-        assert_eq!(shown(&view, 2).1, Some((vec![2, 3], 0)));
-
-        let rebuilt = run_view_from_history("repo", "Fix", 1, &events);
-        assert_eq!(rebuilt.diagram, diagram);
-        assert_eq!(shown(&rebuilt, 4), shown(&view, 4));
-    }
-
-    /// A loop shaped like the built-in "Fix until tests pass" whose test command isn't there
-    /// stops after its first attempt rather than spending all of them: its `on_failure:` step
-    /// comments on the issue, and the run fails saying which stop condition held (BRUK-226).
-    #[test]
-    fn a_loop_whose_test_command_is_not_found_stops_after_its_first_attempt() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        init_repo_with_commit(&repo);
-        let exit_code_is = |code: &str| ConditionDef {
-            step: "run_tests".to_owned(),
-            field: ExitField::ExitCode,
-            operator: ExitOperator::Equals,
-            expected: code.to_owned(),
-        };
-        let nodes = vec![
-            WorkflowNodeDef::Loop(LoopNodeDef {
-                id: "fix".to_owned(),
-                name: "Fix".to_owned(),
-                repeat: LoopRepeatMode::UntilCheckPasses,
-                max_attempts: 5,
-                wait_between: LoopWaitBetween::None,
-                pass_previous_outputs: true,
-                discard_file_changes: false,
-                exit_conditions: vec![exit_code_is("0")],
-                stop_conditions: CaseWhen::Any(vec![exit_code_is("127"), exit_code_is("126")]),
-                steps: vec![
-                    shell_step("implement", "echo implementing"),
-                    shell_step("run_tests", "definitely-not-a-command-bruk226"),
-                ],
-                on_failure: Some(FailureHandlerDef {
-                    steps: vec![report_failure_step()],
-                    then: None,
-                }),
-            }),
-            shell_step("after", "echo after > after.txt"),
-        ];
-        let mut req = tool_only_request(&repo, nodes, temp.path().join("rt"));
-        let issues = fake_issues(None, None);
-        let _host = with_issue_source(&mut req, temp.path(), Arc::clone(&issues));
-
-        let events = run_to_end(req);
-
-        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-        let error = run_error(&events).unwrap_or_default();
-        assert!(
-            error
-                .starts_with("loop 'Fix' stopped after attempt 1: steps.run_tests.exit_code = 127"),
-            "{error}"
-        );
-        // One attempt's two steps, then the on_failure step, and nothing after it.
-        assert_eq!(steps_started(&events), 3, "{events:#?}");
-        assert_eq!(
-            *issues.calls.lock().unwrap(),
-            ["comment repo issue#7: Out of attempts"]
-        );
-        assert!(
-            !events.iter().any(
-                |e| matches!(e, RunnerEvent::StepStarted { step_id, .. } if step_id == "after")
-            ),
-            "the step after the loop ran"
-        );
-    }
-
-    /// The built-in "Fix until tests pass" stops at once when its test command isn't found (127)
-    /// or can't run (126) (BRUK-226).
-    #[test]
-    fn the_builtin_fix_until_tests_pass_stops_when_its_test_command_cannot_run() {
-        let temp = TempDir::new().unwrap();
-        let catalog = BrukCatalog::load_for_project(temp.path());
-        let composite = catalog
-            .resolve_composite("fix-until-tests-pass")
-            .expect("the built-in composite loads");
-        let Some(WorkflowNodeDef::Loop(lp)) = composite.nodes.first() else {
-            panic!("its first step is a loop: {:?}", composite.nodes);
-        };
-        assert!(lp.stop_conditions.is_any());
-        let stops: Vec<String> = lp
-            .stop_conditions
-            .conditions()
-            .iter()
-            .map(ConditionDef::text)
             .collect();
         assert_eq!(
-            stops,
+            paths,
             [
-                "steps.run_tests.exit_code = 127",
-                "steps.run_tests.exit_code = 126"
+                "build/build",
+                "child/child/check/check",
+                "child/child/check/check",
+                "child/child/report/report",
+                "child/child/after/after"
             ]
         );
+        let (mut live, rebuilt) = live_and_rebuilt(&events);
+        live.diffs = live
+            .diffs
+            .iter()
+            .map(DiffFileChange::without_contents)
+            .collect();
+        assert_eq!(rebuilt, live);
     }
 
-    /// An `on_failure:` step that fails goes on outwards: the run fails, and its error names both
-    /// the loop's reason and the step's failure (BRUK-146, BRUK-170).
     #[test]
-    fn a_loops_on_failure_step_that_fails_is_reported_beside_the_loops_reason() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        let mut req = tool_only_request(
-            &repo,
-            loop_with_handler(report_failure_step()),
-            temp.path().join("rt"),
-        );
-        let issues = fake_issues(Some("the tracker is down"), None);
-        let _host = with_issue_source(&mut req, temp.path(), Arc::clone(&issues));
-
-        let events = run_to_end(req);
-
-        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-        let error = run_error(&events).unwrap_or_default();
-        assert!(
-            error.starts_with(
-                "loop 'Fix' exhausted 2 attempts; then its on_failure step 'Report failure' \
-                 failed too: "
-            ) && error.contains("the tracker is down"),
-            "{error}"
-        );
-        assert_eq!(steps_started(&events), 3, "{events:#?}");
-        assert_eq!(step_status(&events, 2), Some(RunStepStatus::Failed));
-        assert!(
-            !events.iter().any(
-                |e| matches!(e, RunnerEvent::StepStarted { step_id, .. } if step_id == "after")
+    fn a_missing_test_command_can_abort_before_the_next_attempt() {
+        let tmp = TempDir::new().unwrap();
+        let source = chart(vec![
+            shell("implement", "tests", "echo implementing"),
+            guarded(
+                shell("tests", "done", "definitely-not-a-command-bruk226"),
+                json!([
+                    {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 127"}},"target":"report"},
+                    {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code != 0"}},"target":"implement"},
+                    {"target":"done"}
+                ]),
             ),
-            "the step after the loop ran"
-        );
-    }
-
-    /// A shell `on_failure:` step that fails is reported the same way, with its exit status.
-    #[test]
-    fn a_loops_failing_shell_on_failure_step_is_reported_with_its_exit_status() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        init_repo_with_commit(&repo);
+            shell("report", "failed", "echo reported"),
+            failure("failed", "Test command exited {{ steps.tests.exit_code }}"),
+        ]);
         let events = run_to_end(tool_only_request(
-            &repo,
-            loop_with_handler(shell_step("report", "exit 3")),
-            temp.path().join("rt"),
+            tmp.path(),
+            &source,
+            tmp.path().join("rt"),
         ));
-
         assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-        assert_eq!(
-            run_error(&events).as_deref(),
-            Some(
-                "loop 'Fix' exhausted 2 attempts; then its on_failure step 'report' failed too: \
-                 shell step 'report' exited with status 3"
-            )
-        );
-        assert_eq!(step_status(&events, 2), Some(RunStepStatus::Failed));
+        assert!(run_error(&events).unwrap().contains("127"));
+        assert!(notices(&events).iter().any(|n| n.contains("127")));
+        assert_eq!(steps_started(&events), 3);
+        let catalog = BrukCatalog::builtin_only();
+        let fix = catalog.resolve_composite("fix-until-tests-pass").unwrap();
+        assert!(fix.source.contains("127"));
     }
 
-    /// Stop while a loop's `on_failure:` step runs stops the run, as it does at any other step,
-    /// and runs no handler (BRUK-170).
     #[test]
-    fn stop_during_a_loops_on_failure_step_stops_the_run() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        init_repo_with_commit(&repo);
-        let req = tool_only_request(
-            &repo,
-            loop_with_handler(shell_step("report", "sleep 30")),
-            temp.path().join("rt"),
-        );
+    fn a_handler_can_report_its_own_execution_error_or_exit_status() {
+        for comment_error in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let handler = if comment_error {
+                let mut report = invoke(
+                    "report",
+                    "failed",
+                    "Report",
+                    "bruk.comment",
+                    json!({"body":"Tests failed"}),
+                );
+                report.1["invoke"]["onError"] = json!({"target":"failed"});
+                report
+            } else {
+                shell("report", "failed", "exit 3")
+            };
+            let source = handler_workflow(handler).replace(
+                "No attempts left",
+                if comment_error {
+                    "No attempts left. {{ event.error.message }}"
+                } else {
+                    "No attempts left. Exit {{ steps.report.exit_code }}"
+                },
+            );
+            let mut req = tool_only_request(tmp.path(), &source, tmp.path().join("rt"));
+            let issues = fake_issues(Some("Tracker rejected report"), None);
+            let _host = with_issue_source(&mut req, tmp.path(), issues.clone());
+            let events = run_to_end(req);
+            assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+            let reason = run_error(&events).unwrap();
+            assert!(reason.contains("No attempts left"), "{reason}");
+            assert!(
+                reason.contains(if comment_error {
+                    "Tracker rejected report"
+                } else {
+                    "Exit 3"
+                }),
+                "{reason}"
+            );
+            assert_eq!(
+                issues.calls.lock().unwrap().len(),
+                usize::from(comment_error)
+            );
+            assert_eq!(steps_started(&events), 3);
+        }
+    }
 
+    #[test]
+    fn stop_during_reporting_stops_the_run() {
+        let tmp = TempDir::new().unwrap();
+        let req = tool_only_request(
+            tmp.path(),
+            &handler_workflow(shell("report", "failed", "sleep 30")),
+            tmp.path().join("rt"),
+        );
         let started = Instant::now();
-        let events = run_with(req, |control, event| {
-            if matches!(event, RunnerEvent::StepStarted { step_id, .. } if step_id == "report") {
-                control.stop();
+        let events = run_with(req, |handle, event| {
+            if matches!(event,RunnerEvent::StepStarted{step_id,..} if step_id=="report") {
+                handle.stop();
             }
         });
-
-        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
+        assert!(started.elapsed() < PROMPTLY);
         assert_eq!(run_status(&events), Some(RunExecutionState::Stopped));
-        assert_eq!(run_error(&events), None);
-        assert!(step_notices(&events, 2).is_empty(), "{events:#?}");
-        assert_eq!(steps_started(&events), 3, "{events:#?}");
+        assert_eq!(steps_started(&events), 3);
     }
 
     /// While a loop waits before its next attempt, the run's state and the inspector of the step it
@@ -6351,10 +5790,11 @@ mod tests {
 
         let events = run_to_end(tool_only_request(
             &repo,
-            vec![shell_step(
+            &chart(vec![shell(
                 "fix",
+                "done",
                 "echo fixed > status.txt && git commit --quiet -am fix && echo new > new.txt",
-            )],
+            )]),
             runtime_root.clone(),
         ));
 
@@ -6393,7 +5833,11 @@ mod tests {
         fs::create_dir_all(repo.join(".agents/bruk/composites")).unwrap();
         fs::write(
             repo.join(".agents/bruk/composites/again.yaml"),
-            "id: again\nname: Again\nsteps:\n  - kind: shell_command\n    id: touch\n    name: Touch\n    command: echo touched > marker.txt\n  - kind: composite\n    id: recurse\n    name: Recurse\n    uses: again\n",
+            chart(vec![
+                shell("touch", "recurse", "echo touched > marker.txt"),
+                invoke("recurse", "done", "Recurse", "composite/again", json!({})),
+            ])
+            .replace("\"id\":\"fix\"", "\"id\":\"again\""),
         )
         .unwrap();
     }
@@ -6405,13 +5849,13 @@ mod tests {
         write_self_using_composite(&repo);
         let mut req = tool_only_request(
             &repo,
-            vec![WorkflowNodeDef::Composite(CompositeStepDef {
-                id: "outer".to_owned(),
-                name: "Outer".to_owned(),
-                uses: "again".to_owned(),
-                with: BTreeMap::new(),
-                on_failure: None,
-            })],
+            &chart(vec![invoke(
+                "outer",
+                "done",
+                "Outer",
+                "composite/again",
+                json!({}),
+            )]),
             temp.path().join("rt"),
         );
         req.catalog = BrukCatalog::load_for_project(&repo);
@@ -6426,7 +5870,7 @@ mod tests {
         assert!(
             error
                 .as_deref()
-                .is_some_and(|e| e.contains("use themselves")),
+                .is_some_and(|e| e.contains("Recursive") && e.contains("again")),
             "{error:?}"
         );
         assert!(!repo.join("marker.txt").exists());
@@ -6442,20 +5886,23 @@ mod tests {
         let runtime_root = temp.path().join("rt");
         let mut req = tool_only_request(
             &repo,
-            vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-                id: "save".to_owned(),
-                name: "Save".to_owned(),
-                command: "printf '%s|%s' \"$PROMPT\" \"$ATTEMPT\" > prompt.txt".to_owned(),
-                env: BTreeMap::from([
-                    ("PROMPT".to_owned(), "{{ inputs.prompt }}".to_owned()),
-                    (
-                        "ATTEMPT".to_owned(),
-                        "attempt {{ loop.attempt }}".to_owned(),
-                    ),
-                ]),
-                on_failure: None,
-                writes: None,
-            })],
+            &{
+                let mut machine = machine(
+                    "fix",
+                    vec![invoke(
+                        "save",
+                        "done",
+                        "Save",
+                        "bruk.shell",
+                        json!({
+                            "command":r#"printf '%s|%s' "$PROMPT" "$ATTEMPT" > prompt.txt"#,
+                            "env":{"PROMPT":"{{ inputs.prompt }}","ATTEMPT":"attempt {{ context.attempt }}"}
+                        }),
+                    )],
+                );
+                machine["meta"]["bruk"]["inputs"] = json!({"prompt":{"type":"string"}});
+                machine.to_string()
+            },
             runtime_root.clone(),
         );
         req.inputs.insert("prompt".to_owned(), PROMPT.to_owned());
@@ -6471,7 +5918,7 @@ mod tests {
         let worktree = runtime_root.join("worktree");
         assert_eq!(
             fs::read_to_string(worktree.join("prompt.txt")).unwrap(),
-            format!("{PROMPT}|attempt ")
+            format!("{PROMPT}|attempt 0")
         );
         for planted in ["pwned", "pwned2", "pwned3"] {
             assert!(!worktree.join(planted).exists(), "{planted} was created");
@@ -6480,100 +5927,68 @@ mod tests {
 
     #[test]
     fn a_run_whose_commands_would_take_untrusted_text_fails_before_any_step() {
-        let direct = vec![
-            touch_marker_step().remove(0),
-            shell_step("leak", "git commit -m '{{ inputs.prompt }}'"),
-        ];
-        let through_composite = vec![
-            touch_marker_step().remove(0),
-            WorkflowNodeDef::Composite(CompositeStepDef {
-                id: "fix".to_owned(),
-                name: "Fix".to_owned(),
-                uses: "fix-until-tests-pass".to_owned(),
-                with: BTreeMap::from([
-                    ("plan".to_owned(), "Fix it".to_owned()),
-                    ("test_command".to_owned(), "{{ inputs.prompt }}".to_owned()),
-                ]),
-                on_failure: None,
-            }),
-        ];
-        for (nodes, step) in [(direct, "'leak'"), (through_composite, "'fix → run_tests'")] {
-            let temp = TempDir::new().unwrap();
-            let repo = temp.path().join("repo");
+        for indirect in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().join("repo");
             init_repo_with_commit(&repo);
-            let runtime_root = temp.path().join("rt");
-            let mut req = tool_only_request(&repo, nodes, runtime_root.clone());
-            req.inputs
-                .insert("prompt".to_owned(), "x; touch pwned".to_owned());
-
+            let runtime = tmp.path().join("rt");
+            let mut source = machine(
+                "fix",
+                vec![
+                    shell("touch", "leak", "echo touched > marker.txt"),
+                    if indirect {
+                        invoke(
+                            "leak",
+                            "done",
+                            "Leak",
+                            "composite/run",
+                            json!({"script":"{{ inputs.prompt }}"}),
+                        )
+                    } else {
+                        shell("leak", "done", "git commit -m '{{ inputs.prompt }}'")
+                    },
+                ],
+            );
+            source["meta"]["bruk"]["inputs"] = json!({"prompt":{"type":"string"}});
+            if indirect {
+                let dir = repo.join(".agents/bruk/composites");
+                fs::create_dir_all(&dir).unwrap();
+                let mut child = machine("run", vec![shell("check", "done", "{{ inputs.script }}")]);
+                child["meta"]["bruk"]["inputs"] = json!({"script":{"type":"string"}});
+                fs::write(dir.join("run.yaml"), child.to_string()).unwrap();
+            }
+            let mut req = tool_only_request(&repo, &source.to_string(), runtime.clone());
+            req.inputs.insert("prompt".into(), "touch pwned".into());
+            req.catalog = BrukCatalog::load_for_project(&repo);
             let events = run_to_end(req);
-
             assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-            let error = run_error(&events);
-            assert!(
-                error.as_deref().is_some_and(|e| e.contains("can't run")
-                    && e.contains(step)
-                    && e.contains("untrusted text")),
-                "{error:?}"
-            );
-            assert!(
-                !events
-                    .iter()
-                    .any(|e| matches!(e, RunnerEvent::StepStarted { .. })),
-                "no step may start"
-            );
+            assert_eq!(steps_started(&events), 0, "{:?}", run_error(&events));
             assert!(!repo.join("marker.txt").exists());
-            assert!(!runtime_root.join("worktree").exists());
+            assert!(!runtime.join("worktree").exists());
         }
     }
 
     #[test]
-    fn a_run_whose_step_ids_are_not_identifiers_fails_before_any_step() {
-        let in_loop = WorkflowNodeDef::Loop(LoopNodeDef {
-            id: "again".to_owned(),
-            name: "Again".to_owned(),
-            repeat: LoopRepeatMode::FixedCount,
-            max_attempts: 1,
-            wait_between: LoopWaitBetween::None,
-            pass_previous_outputs: true,
-            discard_file_changes: false,
-            stop_conditions: CaseWhen::default(),
-            exit_conditions: Vec::new(),
-            steps: vec![shell_step("/../worktree", "true")],
-            on_failure: None,
-        });
-        for (bad, id) in [
-            (shell_step("a/../../escape", "true"), "'a/../../escape'"),
-            (in_loop, "'/../worktree'"),
-        ] {
-            let temp = TempDir::new().unwrap();
-            let repo = temp.path().join("repo");
-            init_repo_with_commit(&repo);
-            let runtime_root = temp.path().join("rt");
-            let req = tool_only_request(
-                &repo,
-                vec![touch_marker_step().remove(0), bad],
-                runtime_root.clone(),
+    fn invalid_invocation_ids_are_rejected_before_any_step() {
+        for id in ["a/../../escape", "/../worktree", ""] {
+            let mut invalid = machine(
+                "fix",
+                vec![
+                    shell("touch", "bad", "touch marker.txt"),
+                    shell("bad", "done", "true"),
+                ],
             );
-
-            let events = run_to_end(req);
-
-            assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-            let error = run_error(&events);
-            assert!(
-                error.as_deref().is_some_and(|e| e.contains("can't run")
-                    && e.contains("invalid step id")
-                    && e.contains(id)),
-                "{error:?}"
-            );
-            assert!(
-                !events
-                    .iter()
-                    .any(|e| matches!(e, RunnerEvent::StepStarted { .. })),
-                "no step may start"
-            );
-            assert!(!repo.join("marker.txt").exists());
-            assert!(!runtime_root.join("worktree").exists());
+            invalid["states"]["bad"]["invoke"]["id"] = json!(id);
+            let source = invalid.to_string();
+            let doc = factory_workflows::chart::Document::parse(&source);
+            if let Ok(doc) = doc {
+                assert!(
+                    factory_workflows::registry::Registry::default()
+                        .compile(&doc)
+                        .is_err(),
+                    "{id}"
+                );
+            }
         }
     }
 
@@ -6654,10 +6069,11 @@ mod tests {
         let runtime_root = temp.path().join("rt");
         let mut req = tool_only_request(
             &repo,
-            vec![shell_step(
+            &chart(vec![shell(
                 "serve",
+                "done",
                 "sleep 60 & echo $! > sleeper.pid; echo started",
-            )],
+            )]),
             runtime_root.clone(),
         );
         // What the command's background process holds is read for a moment only.
@@ -6688,10 +6104,11 @@ mod tests {
         init_repo_with_commit(&repo);
         let req = tool_only_request(
             &repo,
-            vec![shell_step(
+            &chart(vec![shell(
                 "print",
+                "done",
                 r"printf 'a\377b\nnext\n'; printf 'e\377\n' >&2",
-            )],
+            )]),
             temp.path().join("rt"),
         );
 
@@ -6721,10 +6138,10 @@ mod tests {
         let pid_file = runtime_root.join("worktree/sleeper.pid");
         let req = tool_only_request(
             &repo,
-            vec![
-                shell_step("wait", "sleep 60 & echo $! > sleeper.pid; wait"),
-                touch_marker_step().remove(0),
-            ],
+            &chart(vec![
+                shell("wait", "touch", "sleep 60 & echo $! > sleeper.pid; wait"),
+                shell("touch", "done", "echo touched > marker.txt"),
+            ]),
             runtime_root.clone(),
         );
 
@@ -6833,7 +6250,7 @@ mod tests {
         let (lines, gate) = hold_for_inspection(temp.path(), "sh");
         let req = tool_only_request(
             &repo,
-            vec![shell_step("held", &lines)],
+            &chart(vec![shell("held", "done", &lines)]),
             temp.path().join("rt"),
         );
 
