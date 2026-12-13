@@ -136,11 +136,34 @@ Filters and rules use the source's qualifiers. Bruk checks the standard ones (la
 author, milestone, mentions, missing fields, text, comments, dates and search expressions of those)
 on the issues the source lists, and leaves the source's own (GitHub's `involves:`) to it.
 
+## Finding work in the queue and Run…
+
+In **Work Queue**, use **Board** or **List** to see the same work by stage. When the project
+has several sources or kinds of work, check the source, kind and identifier together.
+For example, **GitHub · Issue #12**, **GitHub · Pull request #12** and
+**It's a Plan · Issue MKT-12** each have their own run history.
+
+Choose a source and, when available, **Issues** or **Pull requests** to narrow the cards,
+stage counts and **Unmatched**. **All sources** or **All kinds** clears one choice.
+**Clear filters** shows everything. If a filter hides your selection, the inspector shows
+another visible item or **No item selected**. Check its heading before choosing **Start Now**,
+**Stop**, **Re-queue Issue** or **Retry Step**. Each acts on the item in the inspector.
+
+These filters leave intake rules, queue order and the project's run limit unchanged.
+The sidebar counts ready and running work across the project. **Sync all** checks every
+source with an enabled intake, even when the queue shows just one.
+
+In **Workflows**, choose a workflow and **Run…** to pick work directly. Each input lists
+open work of its kind across sources, including unmatched work, regardless of queue filters.
+Search by title, number or tracker key such as `MKT-12`. Check the source and kind beside
+the identifier before choosing a result. If work is missing, sync from the Work Queue.
+
 ## Syncing
 
-**Sync** on the Work Queue, **Project › Sync Issues** and the command palette check every
-source with an enabled intake. Bruk also syncs after you resume held issues. **Test & Sync**
-checks just the source you press it for. With no enabled intakes it tests the connection alone.
+**Sync** (or **Sync all** with multiple sources) on the Work Queue, **Project › Sync Issues**
+and the command palette check every source with an enabled intake. Bruk also syncs after
+you resume held issues. **Test & Sync** checks just the source you press it for. With no
+enabled intakes it tests the connection alone.
 
 Sources can sync at the same time. If one is already syncing, **Sync** checks the others.
 Each list updates only its own source and kind of work. For example, a list of pull requests

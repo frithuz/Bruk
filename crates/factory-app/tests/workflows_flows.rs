@@ -115,18 +115,14 @@ fn untrusted_author_requires_confirmation_for_each_manual_start() {
     assert!(!ready.automatic_start_allowed(ready.work_item(&key).unwrap()));
 }
 
-#[test]
-fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
-    use factory_github::{ProjectWorkQueue, QueueRunOutcome, WorkQueueStage};
+fn mixed_queue() -> (
+    factory_github::ProjectWorkQueue,
+    [factory_types::WorkKey; 3],
+) {
+    use factory_github::ProjectWorkQueue;
     use factory_module_api::issues::{Issue, IssueList, PullRequest};
     use factory_types::{ProjectSourceId, WorkKey, WorkKind};
 
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-    let repo = temp.path().join("app");
-    std::fs::create_dir_all(&repo).unwrap();
-    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
-    let project = db.register_project("app", repo, "main", "").unwrap();
     let mut queue = ProjectWorkQueue::empty("app");
 
     let github = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 12);
@@ -181,6 +177,126 @@ fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
             &IssueList::new("acme/app", vec![issue, outside]),
         );
     }
+    (queue, [github, plan, pr])
+}
+
+#[cfg(unix)]
+#[test]
+fn filtered_queue_stops_requeues_and_retries_only_the_visible_work_key() {
+    use factory_core::RunExecutionState;
+    use factory_github::{QueueRunOutcome, WorkQueueStage};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = github_repo_dir(temp.path(), "app");
+    let workflows = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let gate = Gate::new(temp.path().join("stop.gate"));
+    let fixed = temp.path().join("fixed");
+    let started = temp.path().join("started");
+    std::fs::write(workflows.join("fix-issue.yaml"), format!(
+        "id: fix-issue\nname: Fix issue\ninputs:\n  item: {{type: issue, required: true}}\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: if test ! -f '{}'; then touch '{}' && read _ < '{}'; else test -f '{}'; fi\n",
+        started.display(), started.display(), gate.path().display(), fixed.display()
+    )).unwrap();
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("app", &repo, "main", "").unwrap();
+    let (queue, [github, plan, pr]) = mixed_queue();
+    let mut settings =
+        factory_config::ProjectSettings::empty("app", &repo.to_string_lossy(), "main");
+    settings
+        .sources
+        .add(factory_config::ProjectSource::new(
+            plan.source_id.clone(),
+            "itsaplan",
+        ))
+        .unwrap();
+    for key in [&github, &plan] {
+        settings
+            .sources
+            .settings_mut(&key.source_id)
+            .unwrap()
+            .add_working_label = false;
+    }
+    settings.intakes = queue.intakes.clone();
+    db.save_project_settings(project.id, &settings).unwrap();
+    db.save_project_work_queue(project.id, &queue).unwrap();
+    let saved = || db.load_project_work_queue(project.id).unwrap().unwrap();
+
+    let mut app = start_with_db(db_path.clone());
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press("id:wq-card-github-pull_request-12").unwrap();
+    app.press("id:wq-filter-source-itsaplan").unwrap();
+    app.press("id:wq-filter-issue").unwrap();
+    app.wait_for("It's a Plan · Issue MKT-12").unwrap();
+    app.press("id:wq-inspector-start-now").unwrap();
+    wait_until(&mut app, "first step to start", || started.exists());
+    app.press("id:wq-inspector-stop").unwrap();
+    app.wait_for("Run #1 stopped").unwrap();
+    app.wait_for("id:wq-count-WorkedOn >> text:1").unwrap();
+    runs_once_saved(&mut app, &db_path, |n, status| {
+        n == 1 && status == RunExecutionState::Stopped
+    });
+
+    app.press("id:wq-filter-source-github").unwrap();
+    app.wait_for("GitHub · Issue #12").unwrap();
+    app.press("id:wq-inspector-start-now").unwrap();
+    app.wait_for("Run #2 failed").unwrap();
+    app.wait_for("id:wq-inspector-retry").unwrap();
+
+    // A failed run exists for the same number, but stopped work can only be re-queued.
+    app.press("role:button[List]").unwrap();
+    app.press("id:wq-filter-source-itsaplan").unwrap();
+    app.wait_for("Run #1 stopped").unwrap();
+    assert!(!app.screen().matches("id:wq-inspector-retry").unwrap());
+    app.press("id:wq-inspector-requeue").unwrap();
+    app.wait_for("Re-queued issue MKT-12").unwrap();
+    app.wait_for("id:wq-count-WorkedOn >> text:0").unwrap();
+    assert_eq!(
+        saved().work_item(&github).unwrap().run_outcome,
+        Some(QueueRunOutcome::Failed)
+    );
+
+    app.press("id:wq-filter-source-github").unwrap();
+    app.wait_for("Run #2 failed").unwrap();
+    std::fs::write(fixed, "").unwrap();
+    app.press("id:wq-inspector-retry").unwrap();
+    let runs = runs_once_saved(&mut app, &db_path, |n, status| {
+        n == 2 && status == RunExecutionState::Succeeded
+    });
+    assert_eq!(runs.len(), 2);
+    for (number, key) in [(1, &plan), (2, &github)] {
+        assert_eq!(
+            runs.iter()
+                .find(|run| run.run_number == number)
+                .unwrap()
+                .work_key
+                .as_ref(),
+            Some(key)
+        );
+    }
+    let queue = saved();
+    assert_eq!(
+        queue.work_item(&github).unwrap().run_outcome,
+        Some(QueueRunOutcome::Succeeded)
+    );
+    for key in [&plan, &pr] {
+        let item = queue.work_item(key).unwrap();
+        assert_eq!(item.stage, WorkQueueStage::ReadyForAgents);
+        assert_eq!(item.run_number, None);
+    }
+}
+
+#[test]
+fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
+    use factory_github::{QueueRunOutcome, WorkQueueStage};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("app");
+    std::fs::create_dir_all(&repo).unwrap();
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("app", repo, "main", "").unwrap();
+    let (mut queue, [github, plan, _]) = mixed_queue();
     let mut settings =
         factory_config::ProjectSettings::empty("app", &project.root_path.to_string_lossy(), "main");
     settings
@@ -4387,8 +4503,9 @@ mod its_a_plan {
             app.screen()
                 .shows(&format!("Completed in It's a Plan \u{b7} {completed_day}"))
         );
+        // The sidebar counts ready and running work across both sources, excluding Done.
+        app.wait_for("id:sidebar-work-queue-1 >> text:2").unwrap();
         // What Bruk will do to a waiting issue leaves out linking a pull request.
-        assert!(app.screen().shows("It's a Plan \u{b7} 2"));
         app.press("id:wq-card-itsaplan-issue-12").unwrap();
         app.wait_for_within("Bruk will update the issue", WAIT)
             .unwrap();
