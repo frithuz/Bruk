@@ -195,3 +195,96 @@ fn outline_jumps_and_the_sidebar_fits_at_minimum_size() {
     assert!(article.right <= 760.);
     layout.assert_within_sides("id:docs-outline", "id:docs-article");
 }
+
+fn heading_top(app: &App, id: &str) -> f32 {
+    Layout::of(app.screen())
+        .edges(&format!("id:docs-heading-{id}"))
+        .top
+}
+
+#[test]
+fn links_and_history_restore_the_reading_position() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    assert!(!app.screen().enabled("id:docs-back").unwrap());
+    app.press("id:docs-article >> text:Authoring a workflow")
+        .unwrap();
+    app.wait_for("id:docs-heading-failure-and-bounded-retries")
+        .unwrap();
+    assert!(
+        app.screen()
+            .selected("id:docs-topic-workflows/statecharts")
+            .unwrap()
+    );
+    app.press("id:docs-outline").unwrap();
+    app.press("role:option[Failure and bounded retries]")
+        .unwrap();
+    app.scroll("id:docs-article", nsh_core::prelude::px(96.))
+        .unwrap();
+    let saved = heading_top(&app, "failure-and-bounded-retries");
+    app.press("id:docs-article >> text:Retry Step").unwrap();
+    app.wait_for("id:docs-heading-retry-step-on-a-failed-run")
+        .unwrap();
+    let retry = heading_top(&app, "retry-step-on-a-failed-run");
+    assert!((80.0..720.0).contains(&retry), "{retry}");
+    app.press("id:docs-back").unwrap();
+    assert_eq!(heading_top(&app, "failure-and-bounded-retries"), saved);
+    app.press("id:docs-forward").unwrap();
+    assert_eq!(heading_top(&app, "retry-step-on-a-failed-run"), retry);
+    app.press("id:docs-back").unwrap();
+    app.press("id:docs-back").unwrap();
+    assert!(heading_top(&app, "authoring-a-workflow") > 0.);
+    app.press("id:docs-topic-projects").unwrap();
+    assert!(!app.screen().enabled("id:docs-forward").unwrap());
+}
+
+#[test]
+fn outside_links_stay_here_and_nested_links_resolve_from_their_page() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    app.press("id:docs-topic-agents").unwrap();
+    app.press("id:docs-article >> text:Agent Client Protocol")
+        .unwrap();
+    app.wait_for("This link goes outside the offline manual.")
+        .unwrap();
+    app.press("id:docs-dismiss").unwrap();
+    app.press("id:docs-back").unwrap();
+    assert!(app.screen().selected("id:docs-topic-index").unwrap());
+    app.press("id:docs-toggle-modules").unwrap();
+    app.press("id:docs-toggle-modules/agent-providers").unwrap();
+    app.press("id:docs-topic-modules/agent-providers/settings")
+        .unwrap();
+    app.press("id:docs-article >> text:Picking one of Bruk's secrets")
+        .unwrap();
+    app.wait_for("id:docs-heading-picking-one-of-bruks-secrets")
+        .unwrap();
+    assert!(
+        app.screen()
+            .selected("id:docs-topic-modules/settings-panes")
+            .unwrap()
+    );
+}
+
+#[test]
+fn same_page_visits_restore_offsets_without_recording_scrolls() {
+    use nsh_core::prelude::px;
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    app.press("id:docs-topic-workflows").unwrap();
+    app.press("id:docs-article >> text:A project's runs")
+        .unwrap();
+    app.scroll("id:docs-article", px(68.)).unwrap();
+    let first = heading_top(&app, "a-projects-runs");
+    app.press("id:docs-outline").unwrap();
+    app.press("role:option[Parallel blocks]").unwrap();
+    app.scroll("id:docs-article", px(42.)).unwrap();
+    let second = heading_top(&app, "parallel-blocks");
+    assert!(heading_top(&app, "a-projects-runs") < first);
+    app.press("id:docs-back").unwrap();
+    assert_eq!(heading_top(&app, "a-projects-runs"), first);
+    app.press("id:docs-forward").unwrap();
+    assert_eq!(heading_top(&app, "parallel-blocks"), second);
+    app.press_window_close("documentation").unwrap();
+    palette(&mut app, "docs", "documentation");
+    assert_eq!(heading_top(&app, "parallel-blocks"), second);
+}

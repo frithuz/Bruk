@@ -8,7 +8,7 @@ use nsh_base::{
 };
 use nsh_core::prelude::*;
 
-use super::Location;
+use super::Visit;
 
 fn parse(source: &str) -> Document {
     Parser::new()
@@ -40,15 +40,13 @@ fn group(page: &Page, heading: &Heading) -> Document {
     document
 }
 
-pub(super) fn reader(target: Memo<Location>, follow: fn(&'static Page, &str)) -> impl IntoElement {
-    let page = computed(move || target.get().page);
+pub(super) fn reader(target: Memo<Visit>, follow: fn(&'static Page, &str)) -> impl IntoElement {
+    let page = computed(move || target.with(|v| v.location.page));
     dynamic(move || {
         let page = factory_manual::page(page.get()).expect("validated manual page");
         let viewport = element_ref();
-        let body = element_ref();
         let ready = signal(false);
         let mut article = view()
-            .element_ref(&body)
             .on_layout(move |_: &Bounds<Points>| ready.set(true))
             .min_w(px(0.))
             .p(px(24.))
@@ -83,28 +81,26 @@ pub(super) fn reader(target: Memo<Location>, follow: fn(&'static Page, &str)) ->
                 return;
             }
             let requested = target.get();
-            let Some((_, anchor)) = anchors
+            if let Some(offset) = requested.position.get() {
+                viewport.scroll_to(point(px(0.), offset), false);
+            } else if let Some((_, anchor)) = anchors
                 .iter()
-                .copied()
-                .find(|(id, _)| Some(*id) == requested.section)
-            else {
-                viewport.scroll_to_offset(px(0.), false);
-                return;
-            };
-            spawn(async move {
-                let (start, item) = (body.measure(), anchor.measure());
-                if let (Some(start), Some(item)) = (start.await, item.await)
-                    && target.try_get() == Some(requested)
-                {
-                    viewport.scroll_to(
-                        point(px(0.), px(((item.page.y - start.page.y).0 - 16.).max(0.))),
-                        false,
-                    );
-                }
-            });
+                .find(|(id, _)| Some(*id) == requested.location.section)
+            {
+                anchor.reveal(nsh_core::RevealOptions::default().animated(false));
+            } else {
+                viewport.scroll_to(point(px(0.), px(0.)), false);
+            }
         });
 
         scroll()
+            .on_scroll(move |event: &ScrollEvent| {
+                target.with_untracked(|visit| {
+                    if visit.location.page == page.id {
+                        visit.position.set(Some(event.offset.y));
+                    }
+                });
+            })
             .element_ref(&viewport)
             .test_id("docs-article")
             .flex_1()
@@ -171,15 +167,19 @@ mod tests {
     #[component]
     fn ReaderFixture() -> impl IntoElement {
         let section = signal("approval-and-waiting-cycles");
-        let target = computed(move || Location {
-            page: "workflows/statecharts",
-            section: Some(section.get()),
+        let target = computed(move || Visit {
+            location: super::super::Location {
+                page: "workflows/statecharts",
+                section: Some(section.get()),
+            },
+            ..Default::default()
         });
         view()
             .flex_1()
             .child(
                 nsh_base::button()
                     .test_id("jump")
+                    .h(px(32.))
                     .on_press(move || section.set("notes-and-payloads"))
                     .child(text("Jump")),
             )

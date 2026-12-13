@@ -1,6 +1,9 @@
 //! The installed manual, independent of the project and of the help server.
 mod contents;
+mod navigation;
 mod reader;
+
+use navigation::{Visit, navigate};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Location {
@@ -29,7 +32,10 @@ use super::palette;
 struct Documentation {
     open: bool,
     window: Option<WindowRef>,
-    current: Location,
+    current: Visit,
+    back: Vec<Visit>,
+    forward: Vec<Visit>,
+    notice: Option<&'static str>,
     expanded: std::collections::BTreeSet<&'static str>,
 }
 
@@ -65,13 +71,6 @@ pub(crate) fn close_if_focused() -> bool {
     focused
 }
 
-fn navigate(location: Location) {
-    state().update(|s| {
-        s.current = location;
-        s.expand_parents();
-    });
-}
-
 pub(crate) fn documentation_window() -> impl IntoElement {
     let mut title_bar = TitleBarOptions::default();
     title_bar.style = TitleBarStyle::Hidden;
@@ -101,7 +100,8 @@ pub(crate) fn documentation_window() -> impl IntoElement {
 
 fn surface() -> impl IntoElement {
     state().update(|s| s.window = Some(current_window()));
-    let target = computed(|| state().with(|s| s.current));
+    let visit = computed(|| state().with(|s| s.current.clone()));
+    let target = computed(move || visit.with(|v| v.location));
     view()
         .flex_1()
         .min_h(px(0.))
@@ -150,17 +150,11 @@ fn surface() -> impl IntoElement {
                                 .gap(px(10.))
                                 .border_b_1()
                                 .border_color(palette::divider_color())
+                                .child(navigation::controls())
                                 .child(contents::outline(target)),
                         )
-                        .child(reader::reader(target, |source, url| {
-                            if let factory_manual::Link::Manual(page, heading) = source.resolve(url)
-                            {
-                                navigate(Location {
-                                    page: page.id,
-                                    section: heading.map(|h| h.id),
-                                });
-                            }
-                        })),
+                        .child(navigation::notice())
+                        .child(reader::reader(visit, navigation::follow)),
                 ),
         )
 }

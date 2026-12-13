@@ -25,7 +25,7 @@ fn topics(index: &'static Page) -> Vec<&'static Page> {
 
 impl Documentation {
     pub(super) fn expand_parents(&mut self) {
-        let mut id = self.current.page;
+        let mut id = self.current.location.page;
         while id != MANAGING
             && let Some(parent) = page(id).and_then(|p| p.parent)
         {
@@ -70,7 +70,7 @@ fn label(title: &'static str) -> impl IntoElement {
 }
 
 fn topic(p: &'static Page, depth: usize) -> AnyElement {
-    let selected = computed(move || state().with(|s| s.current.page == p.id));
+    let selected = computed(move || state().with(|s| s.current.location.page == p.id));
     let expanded = computed(move || state().with(|s| s.expanded.contains(p.id)));
     let children = move || {
         p.children()
