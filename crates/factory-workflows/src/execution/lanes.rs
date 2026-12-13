@@ -68,6 +68,17 @@ impl Execution {
     }
 
     pub fn lane_stack(&self, id: &WorkId) -> Result<Vec<Lane>, String> {
+        self.lane_stack_with(id, |_| false)
+    }
+
+    /// A project can restrict agents to read-only work. Consult the sandbox
+    /// for every literal agent declaration in the region before assigning a
+    /// copy. Unknown agents and calls with no policy stay writable by default.
+    pub fn lane_stack_with(
+        &self,
+        id: &WorkId,
+        read_only_agent: impl Fn(Option<&str>) -> bool,
+    ) -> Result<Vec<Lane>, String> {
         let mut prefix = self.owner(id)?;
         let mut stack = vec![];
         loop {
@@ -95,11 +106,14 @@ impl Execution {
                     let src = call.value["src"]
                         .as_str()
                         .ok_or("Missing invocation source")?;
-                    if self
-                        .registry
-                        .resolve(src)?
-                        .writes_workspace(&call.value["input"])
+                    let descriptor = self.registry.resolve(src)?;
+                    let input = &call.value["input"];
+                    if descriptor.operation == Operation::Agent
+                        && read_only_agent(input["agent"].as_str())
                     {
+                        continue;
+                    }
+                    if descriptor.writes_workspace(input) {
                         writes = true;
                         break;
                     }

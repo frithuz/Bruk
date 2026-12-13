@@ -118,7 +118,14 @@ impl ChartLanes {
         ) && !descriptor.writes_workspace(&work.input);
         self.tx = Some(env.tx.clone());
         self.set_redactor(&env.redactor);
-        let (dir, copy, shared) = self.begin(run, work, checked)?;
+        let lanes = run.lane_stack_with(&work.id, |name| {
+            let sandbox = name
+                .and_then(|name| env.request.catalog.resolve_agent(name).ok())
+                .and_then(|agent| agent.sandbox)
+                .unwrap_or(env.request.default_sandbox);
+            sandbox == factory_types::ProjectSandboxMode::ReadOnly
+        })?;
+        let (dir, copy, shared) = self.begin(lanes, work, checked)?;
         env.working_dir = dir;
         env.shared_working_dir = shared;
         if let Some(copy) = copy {
@@ -135,11 +142,10 @@ impl ChartLanes {
 
     fn begin(
         &mut self,
-        run: &Execution,
+        lanes: Vec<Lane>,
         work: &Work,
         checked: bool,
     ) -> Result<(PathBuf, Option<LaneCopy>, bool), String> {
-        let lanes = run.lane_stack(&work.id)?;
         let mut dir = self.checkout.clone();
         let mut copy = None;
         for lane in &lanes {
@@ -165,7 +171,10 @@ impl ChartLanes {
             }
             if !block.copies.contains_key(&lane.id) {
                 if let Some(error) = lanes::needs_git(&dir) {
-                    return Err(error);
+                    return Err(format!(
+                        "Parallel state '{}' has lanes that change files. {error}",
+                        lane.block
+                    ));
                 }
                 std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
                 let scratch = self.root.join("copy.index");
@@ -251,10 +260,15 @@ impl ChartLanes {
             let tree = lanes::tree_of(&copy.dir, &self.root.join("changes.index"), &copy.links)?;
             let mut changes = lanes::changes_between(&copy.dir, &copy.start, &tree)?;
             self.redactor.redact_diffs(&mut changes.files);
+            let files = changes
+                .files
+                .iter()
+                .map(factory_types::DiffFileChange::without_contents)
+                .collect::<Vec<_>>();
             self.publish(lane, changes.files);
-            json!({"summary":self.redactor.redact(&changes.summary),"diff":self.redactor.redact(&changes.diff)})
+            json!({"summary":self.redactor.redact(&changes.summary),"diff":self.redactor.redact(&changes.diff),"files":files})
         } else {
-            json!({"summary":lanes::NO_CHANGES,"diff":""})
+            json!({"summary":lanes::NO_CHANGES,"diff":"","files":[]})
         };
         if let Some(map) = result.as_object_mut() {
             // A provider can publish its own field called changes.

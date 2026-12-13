@@ -87,16 +87,22 @@ impl ChartLanes {
                 if json!(conflict.files) != work.input["conflicts"] {
                     return Err("Resolution refers to a different conflict".into());
                 }
-                if let Some(lane) = work.input["keep"].as_str() {
+                if !applied.held
+                    && let Some(lane) = work.input["keep"].as_str()
+                {
                     lanes::keep_lane_version(conflict, lane)?;
                 }
                 let remaining = lanes::conflicts_left(conflict);
-                if remaining.is_empty() {
-                    applied.conflict = None;
-                    applied.held = false;
+                if !remaining.is_empty() {
+                    // The resolver has already run. Persist only this check
+                    // so resume cannot run it or apply the merge twice.
+                    applied.held = true;
+                    return Ok(None);
                 }
+                applied.conflict = None;
+                applied.held = false;
                 Ok(Some(
-                    json!({"resolved":remaining.is_empty(),"conflicts":remaining,"output":"","exit_code":0,"status":"completed"}),
+                    json!({"resolved":true,"conflicts":[],"output":"","exit_code":0,"status":"completed"}),
                 ))
             }
             _ => Err("Expected a merge, verification, or cancellation barrier".into()),

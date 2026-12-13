@@ -49,14 +49,12 @@ impl Work {
                     .into_iter()
                     .flatten()
                     .map(|lane| {
-                        let label = lane["changes"]["summary"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(|summary| {
-                                format!("{} · {summary}", lane["id"].as_str().unwrap_or_default())
-                            })
-                            .unwrap_or_else(|| lane["id"].as_str().unwrap_or_default().to_owned());
-                        json!({"id":lane["id"],"label":label})
+                        let id = lane["id"].as_str().unwrap_or_default();
+                        let files = lane["changes"]["files"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        json!({"id":id,"label":format!("Keep {id}"),"files":files})
                     })
                     .collect(),
             );

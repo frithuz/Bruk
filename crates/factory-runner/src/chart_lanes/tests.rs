@@ -71,7 +71,9 @@ fn edit(host: &mut ChartLanes, run: &mut Execution, common: bool) {
         .pending()
         .iter()
         .map(|work| {
-            let (dir, copy, shared) = host.begin(run, work, false).unwrap();
+            let (dir, copy, shared) = host
+                .begin(run.lane_stack(&work.id).unwrap(), work, false)
+                .unwrap();
             assert!(copy.is_some() && !shared);
             assert_ne!(dir, host.checkout);
             assert_eq!(
@@ -215,7 +217,9 @@ fn cancellation_acknowledgment_suppresses_partial_diff_and_precedes_merge() {
     let first = run.pending()[0].clone();
     let loser = run.pending()[1].clone();
     for work in [&first, &loser] {
-        let (dir, _, _) = host.begin(&run, work, false).unwrap();
+        let (dir, _, _) = host
+            .begin(run.lane_stack(&work.id).unwrap(), work, false)
+            .unwrap();
         fs::write(dir.join(&work.invoke_id), "edited\n").unwrap();
     }
     host.complete(&first.id, &mut json!({})).unwrap();
@@ -242,7 +246,14 @@ fn missing_git_failed_merge_and_read_only_writes_cannot_leak() {
     let temp = tempfile::tempdir().unwrap();
     let mut host = ChartLanes::new(temp.path().join("run"), temp.path().to_owned());
     let mut run = start(FLOW);
-    assert!(host.begin(&run, &run.pending()[0], false).is_err());
+    assert!(
+        host.begin(
+            run.lane_stack(&run.pending()[0].id).unwrap(),
+            &run.pending()[0],
+            false
+        )
+        .is_err()
+    );
     let (_dir, mut host) = workspace();
     edit(&mut host, &mut run, false);
     let copy = host.copies()[0].dir.clone();
@@ -252,7 +263,9 @@ fn missing_git_failed_merge_and_read_only_writes_cannot_leak() {
     host.cleanup();
     let run = start(&FLOW.replace("command: prepare", "command: prepare, writes: false"));
     let job = &run.pending()[0];
-    let (dir, copy, shared) = host.begin(&run, job, true).unwrap();
+    let (dir, copy, shared) = host
+        .begin(run.lane_stack(&job.id).unwrap(), job, true)
+        .unwrap();
     assert!(copy.is_none() && shared);
     fs::write(dir.join("source"), "accidental\n").unwrap();
     let error = host.complete(&job.id, &mut json!({})).unwrap_err();
