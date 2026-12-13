@@ -8,6 +8,10 @@ use factory_workflows::definitions::{
 use super::*;
 use crate::steps::step_outputs;
 
+mod adapter;
+#[path = "../workflow_behavior.rs"]
+mod behavior;
+
 /// The graph of the workflow `yaml` (its id `wf`), with the composites `composites` (by file
 /// name).
 fn compile(yaml: &str, composites: &[(&str, &str)]) -> WorkflowGraph {
@@ -722,11 +726,8 @@ steps:
     }
 }
 
-/// A handler step that fails goes on outwards, past its own handler, and the run's error names
-/// both failures (BRUK-170).
-#[test]
-fn a_failing_handler_step_goes_on_outwards_and_the_error_names_both_failures() {
-    let graph = compile(
+fn failing_handler() -> WorkflowGraph {
+    compile(
         "id: wf
 name: Wf
 steps:
@@ -755,7 +756,14 @@ steps:
   - { kind: shell_command, id: check, name: Check, command: check }
 ",
         )],
-    );
+    )
+}
+
+/// A handler step that fails goes on outwards, past its own handler, and the run's error names
+/// both failures (BRUK-170).
+#[test]
+fn a_failing_handler_step_goes_on_outwards_and_the_error_names_both_failures() {
+    let graph = failing_handler();
     // The look step's handler takes its failure; its own step failing goes to the composite's.
     let run = failed(&graph, start(&graph, inputs(&[])), "look broke");
     assert_eq!(step(&run), "review/note");
@@ -1471,6 +1479,9 @@ struct Lanes<'g> {
     end: Option<Result<(), String>>,
     /// The steps the runner was told to stop, by path.
     stop: Vec<String>,
+    skipped: Vec<String>,
+    /// Earliest next start after the requested wait, in seconds on the fake clock.
+    ready_at: u64,
     notices: Vec<String>,
     /// What brings the changes of each block's kept lanes in as it joins (BRUK-176): by default,
     /// nothing changed.
@@ -1489,6 +1500,10 @@ struct Lanes<'g> {
 
 impl<'g> Lanes<'g> {
     fn new(graph: &'g WorkflowGraph) -> Self {
+        Self::from_schedule(graph, start(graph, inputs(&[])))
+    }
+
+    fn from_schedule(graph: &'g WorkflowGraph, schedule: Schedule) -> Self {
         let mut lanes = Self {
             graph,
             waiting: Vec::new(),
@@ -1496,6 +1511,8 @@ impl<'g> Lanes<'g> {
             ended: Vec::new(),
             end: None,
             stop: Vec::new(),
+            skipped: Vec::new(),
+            ready_at: 0,
             notices: Vec::new(),
             merge: Box::new(|_, _, _| LaneMerge::default()),
             kept: Vec::new(),
@@ -1503,12 +1520,23 @@ impl<'g> Lanes<'g> {
             checked: Vec::new(),
             picked: Vec::new(),
         };
-        lanes.take(start(graph, inputs(&[])));
+        lanes.take(schedule);
         lanes
+    }
+
+    fn record(&mut self, schedule: &Schedule) {
+        self.skipped.extend(skipped_steps(self.graph, schedule));
+        for start in &schedule.attempts {
+            let RegionKind::Loop { def, .. } = &self.graph.region(start.region).kind else {
+                panic!("expected a loop attempt");
+            };
+            self.ready_at += def.wait_between.seconds();
+        }
     }
 
     /// Takes where the run goes on, as the runner does, and settles its parallel blocks.
     fn take(&mut self, schedule: Schedule) {
+        self.record(&schedule);
         let Schedule {
             start,
             ended,
@@ -1562,6 +1590,7 @@ impl<'g> Lanes<'g> {
             self.stop.push(self.graph.node(node).path.to_string());
         }
         for joined in settled.joined {
+            self.record(&joined);
             assert!(joined.start.is_empty() && joined.ended.is_empty());
             self.notices.extend(joined.notices);
             self.end_with(joined.end);
