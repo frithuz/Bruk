@@ -39,6 +39,7 @@ impl Help {
             crate::workflows::register(&mut help, root);
         }
         if let Some(saved) = saved {
+            crate::runs::register(&mut help, saved.clone());
             crate::projects::register(&mut help, saved);
         }
         help

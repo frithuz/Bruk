@@ -519,6 +519,48 @@ class Protocol(unittest.TestCase):
         for cause in ["Missing workflow", "cannot fill", "composite", "disabled module"]:
             self.assertIn(cause, str(result))
 
+    def test_explain_run(self):
+        root, db = self.installation()
+        db.executescript("""
+            INSERT INTO projects VALUES(1,'A','PRIVATE'),(2,'B','PRIVATE');
+            CREATE TABLE workflow_runs(id TEXT PRIMARY KEY,project_id INTEGER,status TEXT,hold_json TEXT,view_json TEXT);
+            CREATE TABLE workflow_journals(run_id TEXT,project_id INTEGER,terminal INTEGER,state_json TEXT);
+            CREATE TABLE run_events(run_id TEXT,project_id INTEGER,seq INTEGER,event_json TEXT);
+        """)
+        secret = {key: "PRIVATE" for key in ("prompt", "command", "error", "inputs", "outputs",
+                                             "diffs", "credentials", "transcript", "checkpoint")}
+        c = self.connect(root, "--app-data")
+
+        def read(status):
+            db.execute("INSERT OR REPLACE INTO workflow_runs VALUES('run-42',1,?,?,?)",
+                       [json.dumps(status), json.dumps(dict(resume=secret)), json.dumps(secret)])
+            db.commit()
+            result = c.call("explain_run", project_id=1, run_id="run-42")
+            self.assertNotIn("PRIVATE", str(result))
+            self.assertIn("may have changed", result["snapshot"])
+            page, _, section = result["manual"].removeprefix("bruk://manual/").partition("#")
+            c.call("read_docs", page_id=page, section_id=section or None)
+            return result
+
+        c.rejects("explain_run", project_id=1, run_id="missing")
+        self.assertIsNone(read("running")["attempt"])
+        c.rejects("explain_run", project_id=2, run_id="run-42")
+        for seq, attempt in enumerate([1, 2, 2]):
+            event = dict(secret, kind="step_started", step_index=3, attempt=attempt)
+            db.execute("INSERT INTO run_events VALUES('run-42',1,?,?)", [seq, json.dumps(event)])
+        db.execute("INSERT INTO run_events VALUES('run-42',1,4,'incomplete')")
+        failure = read("failed")
+        self.assertEqual((failure["last_recorded_step_index"], failure["attempt"]), (3, 2))
+        self.assertIn("Retry Step", failure["action"])
+        self.assertEqual(read("needs_approval")["reason"], "approval")
+        self.assertEqual(read("stopped")["reason"], "stopped")
+        self.assertEqual(read("succeeded")["reason"], "completed")
+        db.execute("INSERT INTO workflow_journals VALUES('run-42',1,0,?)",
+                   [json.dumps(dict(phase="Interrupted", issued=[secret], checkpoint=secret))])
+        recovery = read("interrupted")
+        self.assertTrue(recovery["outcome_uncertain"])
+        self.assertIn("Recover Run", recovery["action"])
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

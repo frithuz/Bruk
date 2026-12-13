@@ -393,3 +393,81 @@ impl Saved {
         })
     }
 }
+
+use factory_workflow_runtime::journal::Phase;
+use factory_workflows::RunExecutionState;
+
+pub struct RunSnapshot {
+    pub state: Option<RunExecutionState>,
+    pub retry_record: bool,
+    pub checkout_attempts: Option<u16>,
+    pub phase: Option<Phase>,
+    pub pending: Option<u32>,
+    pub step_index: Option<u32>,
+    pub attempt: Option<u32>,
+}
+
+// Project only fixed keys. In particular, never deserialize a checkpoint,
+// payload or transcript just to find the current row and attempt number.
+impl Saved {
+    pub fn run(&self, project: i64, run: &str) -> Result<RunSnapshot, Unavailable> {
+        self.read(|conn| {
+            lookup(conn, project)?;
+            let key = (run, project);
+            let record = conn.query_row(
+                "SELECT substr(status,1,64),
+                        CASE WHEN json_valid(hold_json) THEN json_type(hold_json,'$.resume')='object' END,
+                        CASE WHEN json_valid(hold_json) THEN json_extract(hold_json,'$.checkout_attempts') END
+                 FROM workflow_runs WHERE id=?1 AND project_id=?2",
+                key,
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<bool>>(1)?, row.get::<_, Option<u16>>(2)?)),
+            ).optional()?;
+            let journal = conn.query_row(
+                "SELECT CASE WHEN json_valid(state_json) THEN substr(json_quote(json_extract(state_json,'$.phase')),1,64) END,
+                        CASE WHEN json_valid(state_json) THEN json_array_length(state_json,'$.issued') END
+                 FROM workflow_journals WHERE run_id=?1 AND project_id=?2 AND terminal=0",
+                key,
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<u32>>(1)?)),
+            ).optional()?;
+            let (phase, pending) = journal.unwrap_or_default();
+            let phase = phase.and_then(|s| serde_json::from_str(&s).ok());
+            if record.is_none() && phase.is_none() {
+                return Err(Unavailable);
+            }
+            let (status, retry, checkout_attempts) = record.unwrap_or_default();
+            let mut snapshot = RunSnapshot {
+                state: serde_json::from_str(&status).ok(),
+                retry_record: retry == Some(true),
+                checkout_attempts,
+                phase,
+                pending,
+                step_index: None,
+                attempt: None,
+            };
+            let mut stmt = conn.prepare(
+                "SELECT json_extract(event_json,'$.kind'),
+                        coalesce(json_extract(event_json,'$.step_index'),
+                                 json_extract(event_json,'$.report.step.index'),
+                                 json_extract(event_json,'$.report.before.index')),
+                        json_extract(event_json,'$.attempt')
+                 FROM (SELECT seq, event_json FROM run_events
+                       WHERE run_id=?1 AND project_id=?2 ORDER BY seq DESC LIMIT 256)
+                 WHERE CASE WHEN length(event_json)<=1048576 AND json_valid(event_json)
+                            THEN json_extract(event_json,'$.kind') IN
+                            ('step_started','step_finished','approval_requested','run_failed_at_step','run_held') END ORDER BY seq DESC"
+            )?;
+            let mut events = stmt.query(key)?;
+            while let Some(row) = events.next()? {
+                let Ok(index) = row.get::<_, u32>(1) else { continue };
+                if *snapshot.step_index.get_or_insert(index) == index
+                    && row.get::<_, String>(0)? == "step_started"
+                {
+                    // A repeated announcement of a step isn't a new attempt.
+                    snapshot.attempt = row.get(2).ok();
+                    break;
+                }
+            }
+            Ok(snapshot)
+        })
+    }
+}

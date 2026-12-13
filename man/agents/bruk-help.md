@@ -162,3 +162,13 @@ sending filter values or checking a tracker.
 Enable both grants for the same project and call `diagnose_project` with `{"project_id":1}`.
 Review missing references, unavailable operations, disabled modules and incompatible intake
 inputs. A skipped check means Bruk lacked the necessary information. No changes are applied.
+
+## Understanding a saved run
+
+With `--app-data`, use `explain_run` with `{"project_id":1,"run_id":"run-42"}`.
+Substitute your project ID and run ID. The snapshot shows the saved status, the last
+recorded step and attempt when available, and what to check in Bruk. A live run can
+change. The server leaves out transcripts, commands and checkpoint contents.
+
+For [interrupted work](../workflows/held-runs.md#checking-interrupted-work), check the
+destination before deciding whether to retry. Repeating an action can repeat its effects.
