@@ -358,7 +358,7 @@ pub use workflow_editor::{
     workflow_editor_validation,
 };
 pub use workflows_overview::{
-    active_catalog_agents, active_catalog_composites, active_catalog_skills,
+    active_catalog_agents, active_catalog_composites, active_catalog_skills, active_chart_catalog,
     active_project_unloaded_definitions, active_workflows_overview, close_workflows_run_form,
     create_overview_workflow, create_workflow_from_template, delete_overview_workflow,
     duplicate_overview_workflow, duplicate_selected_overview_workflow, export_overview_workflow,

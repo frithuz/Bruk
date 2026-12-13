@@ -381,6 +381,27 @@ impl<K: Ord> SettingsSaves<K> {
     }
 }
 
+/// Collect the live, enabled operations without holding on to a module
+/// instance. The executor obtains the provider again at dispatch.
+pub(crate) fn chart_registry(
+    slot: &ModuleHostSlot,
+) -> Result<factory_workflows::registry::Registry, String> {
+    let mut registry = factory_workflows::registry::Registry::default();
+    if let HostState::Ready(host) = slot.state() {
+        for info in host.step_types() {
+            let Some(owner) = host.module_for_step_type(&info.uses).filter(|m| m.enabled) else {
+                continue;
+            };
+            registry.module(
+                info.module_id,
+                &info.descriptor,
+                &owner.manifest.capabilities,
+            )?;
+        }
+    }
+    Ok(registry)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;

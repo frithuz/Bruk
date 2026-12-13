@@ -1082,3 +1082,31 @@ fn prompt_input() -> BTreeMap<String, InputParamDef> {
         },
     )])
 }
+
+/// Read on opening or refreshing the editor. The open document owns its
+/// original source revision independently of later catalog refreshes.
+pub fn active_chart_catalog() -> factory_workflows::catalog::Catalog {
+    let root =
+        core().with_untracked(|core| core.project_root_by_name(&core.selected_project_name()));
+    let slot = module_host_slot();
+    let (registry, problem) = match crate::host::chart_registry(&slot) {
+        Ok(r) => (r, None),
+        Err(e) => (Default::default(), Some(e)),
+    };
+    let mut catalog = factory_workflows::catalog::Catalog::load(
+        root.as_deref(),
+        &factory_module_api::definitions::DefinitionBundle::new(),
+        &crate::host::module_definitions_in(&slot),
+        registry,
+    );
+    if let Some(message) = problem {
+        catalog
+            .diagnostics
+            .push(factory_workflows::CatalogDiagnostic {
+                severity: factory_workflows::DiagnosticSeverity::Error,
+                subject: "Module operations".into(),
+                message,
+            });
+    }
+    catalog
+}
