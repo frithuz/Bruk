@@ -2,6 +2,8 @@
 //! the statechart chooses transitions. The host supplies the clock and raw
 //! outcomes of the operations exposed by `pending`.
 
+mod preflight;
+pub use preflight::PlannedWork;
 mod snapshot;
 pub use snapshot::Snapshot;
 #[cfg(test)]
