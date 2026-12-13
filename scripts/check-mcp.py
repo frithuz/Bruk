@@ -42,6 +42,9 @@ class Client:
         assert not result.get("isError"), result
         return result["structuredContent"]
 
+    def chart(self, name):
+        return self.call("get_example", id="manual/workflows/statecharts/" + name)["yaml"]
+
     def rejects(self, name, **arguments):
         result = self.request("tools/call", name=name, arguments=arguments)
         assert "error" in result or result["result"]["isError"], result
@@ -203,6 +206,23 @@ class Protocol(unittest.TestCase):
         composite = self.client.call("get_example", id="composite/builtin/fix-until-tests-pass")
         self.assertIn("plan", composite["inputs"])
         self.client.rejects("get_example", id="../../.env")
+
+    def test_validate_workflow(self):
+        def check(yaml):
+            return self.client.call("validate_workflow", yaml=yaml)
+        source = self.client.chart("retry-check")
+        broken = source.replace("bruk.shell", "bruk.shel")
+        for draft in ["[", broken, source.replace("command:", "wrong:"),
+                      source.replace("target: passed", "target: absent"),
+                      source.replace("launch_error", "run_check"),
+                      "id: loop\ninitial: a\nstates: {a: {always: {target: a}}}"]:
+            report = check(draft)
+            self.assertFalse(report["valid"], draft)
+            self.assertGreater(report["errors"][0]["line"], 0)
+            self.assertGreater(report["errors"][0]["column"], 0)
+        self.assertTrue(check("id: test\ninitial: a\nstates: {a: {type: final}, b: {type: final}}")["warnings"])
+        self.client.rejects("validate_workflow", yaml="x" * 65537)
+        self.assertTrue(check(broken.replace("bruk.shel", "bruk.shell"))["valid"])
 
 
 if __name__ == "__main__":

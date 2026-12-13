@@ -57,3 +57,10 @@ The directory includes complete examples from this manual and shipped definition
 Pass an ID to `get_example`, for example `{"id":"manual/workflows/statecharts/retry-check"}`.
 It returns the original YAML, including any commands, plus inputs and operation names.
 Review the commands before using them.
+
+## Checking a workflow
+
+Call `validate_workflow` with `{"yaml":"id: hello\ninitial: done\nstates: {done: {type: final}}"}`.
+Use the one-based line and column to fix errors. The offline compiler knows shipped operations
+and composites. Project definitions, provider access and live inputs can change what runs.
+Supply at most 65,536 bytes of YAML.
