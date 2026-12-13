@@ -368,8 +368,11 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
                     for agent in &info.manifest.contributions.agent_providers {
                         crate::agent_pages::agent_module_switched(agent);
                     }
-                    // Its agents, composites, workflows and skills join or leave every catalog.
-                    if !info.manifest.contributions.definitions.is_empty() {
+                    // A module can provide only an operation referenced from a
+                    // project chart, without shipping any definitions of its own.
+                    if !info.manifest.contributions.definitions.is_empty()
+                        || !info.manifest.contributions.step_types.is_empty()
+                    {
                         crate::workflows_overview::reload_catalogs_for_modules();
                     }
                     // Its issue sources join or leave Project Settings › Issues & intake.

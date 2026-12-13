@@ -474,20 +474,19 @@ pub(crate) fn reload_catalogs_once_modules_start() {
         "reading workflow catalogs once modules start",
         move || {
             slot.wait(HOST_START_LIMIT, &|| false)
-                .is_ok_and(|host| !host.definitions().is_empty())
+                .is_ok_and(|host| !host.definitions().is_empty() || !host.step_types().is_empty())
         },
-        |has_definitions| {
-            if has_definitions == Ok(true) {
+        |has_contributions| {
+            if has_contributions == Ok(true) {
                 reload_catalogs_for_modules();
             }
         },
     );
 }
 
-/// Reads every project's catalog again on a worker thread, with the definitions of the modules
-/// that are on now: after a module that adds definitions was turned on or off, or the module host
-/// started. Demo Mode keeps no project catalogs; it reads Bruk's built-in one, modules included,
-/// where it's shown.
+/// Reads every project's catalog again on a worker thread, with enabled module operations
+/// and definitions after a module change or host startup. Demo Mode reads the built-in
+/// catalog where it is shown and keeps no project catalogs.
 pub(crate) fn reload_catalogs_for_modules() {
     let projects: Vec<(String, PathBuf)> = core().with_untracked(|core| {
         if core.demo_mode {
@@ -507,10 +506,12 @@ pub(crate) fn reload_catalogs_for_modules() {
         "reading workflow catalogs again",
         move || {
             let modules = crate::host::module_definitions_in(&slot);
+            let registry = crate::host::chart_registry(&slot).unwrap_or_default();
             projects
                 .into_iter()
                 .map(|(name, root)| {
-                    let catalog = BrukCatalog::load_for_project_with_modules(&root, &modules);
+                    let catalog =
+                        BrukCatalog::load_with_registry(&root, &modules, registry.clone());
                     (name, catalog)
                 })
                 .collect::<Vec<_>>()
