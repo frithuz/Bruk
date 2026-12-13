@@ -68,3 +68,8 @@ Supply at most 65,536 bytes of YAML.
 Use `explain_workflow` with `{"yaml":"id: hello\ninitial: done\nstates: {done: {type: final}}"}`
 to inspect possible paths, ordered transitions and side effects. An incomplete draft may
 have only a partial graph.
+
+Call `evaluate_expression` with
+`{"mode":"expression","source":"steps.test.exit_code == 0","steps":{"test":{"exit_code":0}}}`.
+Use `"mode":"template"` to try text containing `{{ steps.test.exit_code }}`.
+Only the supplied inputs, steps, context and event are available.

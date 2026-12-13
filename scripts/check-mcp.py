@@ -236,6 +236,18 @@ class Protocol(unittest.TestCase):
         self.assertGreaterEqual(len({w["path"] for w in reviews["invocations"]}), 3)
         self.assertTrue(self.client.call("explain_workflow", yaml="[")["partial"])
 
+    def test_evaluate_expression(self):
+        def evaluate(source, mode="expression", **scope):
+            return self.client.call("evaluate_expression", source=source, mode=mode, **scope)
+        self.assertEqual(evaluate("event.choice", event={"choice": "yes"})["value"], "yes")
+        self.assertEqual(evaluate("event.choice ?? 4")["value"], 4)
+        self.assertFalse(evaluate("exists(event.choice)")["value"])
+        self.assertIn("diagnostic", evaluate("event.choice"))
+        self.assertIn("diagnostic", evaluate("true + 1"))
+        for template, expected in [("{{ steps.test.exit_code }}", 7), ("code {{ steps.test.exit_code }}", "code 7")]:
+            self.assertEqual(evaluate(template, "template", steps={"test": {"exit_code": 7}})["value"], expected)
+        self.assertEqual(evaluate("{{ inputs.a }}", "template", inputs={"a": "{{ inputs.b }}"})["value"], "{{ inputs.b }}")
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

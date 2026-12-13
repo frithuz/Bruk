@@ -2,6 +2,7 @@
 mod docs;
 mod draft;
 mod examples;
+mod expressions;
 mod operations;
 mod server;
 
