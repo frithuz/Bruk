@@ -246,7 +246,7 @@ impl WorkflowTemplateKind {
         match self {
             Self::Blank => "Start with one step",
             Self::FixAnIssue => "Plan, fix in a loop, review, PR",
-            Self::ReviewPullRequest => "Two models compare notes",
+            Self::ReviewPullRequest => "Approve before posting findings",
         }
     }
 
@@ -1277,25 +1277,28 @@ impl ProjectWorkflowsOverview {
             ),
             WorkflowTemplateKind::ReviewPullRequest => (
                 "Review a pull request",
-                "Two models compare notes on a pull request diff",
+                "Review the changes read-only and post the findings as a comment after approval.",
                 vec![
                     WorkflowStepGroup::Single(WorkflowStepPreview {
                         number: 1,
-                        name: "Primary diff review".to_owned(),
-                        actor: "Claude".to_owned(),
+                        name: "Review changes".to_owned(),
+                        actor: "Reviewer".to_owned(),
                     }),
                     WorkflowStepGroup::Single(WorkflowStepPreview {
                         number: 2,
-                        name: "Second-opinion audit".to_owned(),
-                        actor: "Codex".to_owned(),
+                        name: "Review findings".to_owned(),
+                        actor: "You".to_owned(),
                     }),
                     WorkflowStepGroup::Single(WorkflowStepPreview {
                         number: 3,
-                        name: "Synthesize & comment".to_owned(),
-                        actor: "Claude".to_owned(),
+                        name: "Post findings".to_owned(),
+                        actor: "Issue source".to_owned(),
                     }),
                 ],
-                vec![WorkflowInputSpec::text("prompt").required()],
+                vec![
+                    WorkflowInputSpec::pull_request("pr").required(),
+                    WorkflowInputSpec::text("focus"),
+                ],
             ),
         };
 

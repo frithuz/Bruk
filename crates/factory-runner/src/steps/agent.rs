@@ -1602,7 +1602,7 @@ fn run_agent_step(
         None
     };
 
-    let bundle = compile_step_context(
+    let mut bundle = compile_step_context(
         &env.request.catalog,
         &effective_step,
         ctx,
@@ -1618,6 +1618,43 @@ fn run_agent_step(
             sandbox: None,
         },
     )?;
+    // The built-in reviewer has file tools but no shell. Give it the actual
+    // proposal, even when the author's branch doesn't exist on origin.
+    if env.request.pull_request.is_some()
+        && bundle
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.canonical_id == "builtin/reviewer")
+        && let Some(base) = env.diff_base.commit.as_deref()
+    {
+        let mut diff = crate::git::run_git(
+            &env.working_dir,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                base,
+                "HEAD",
+                "--",
+            ],
+        )
+        .map_err(RunnerError::Process)?;
+        const MAX_PATCH_BYTES: usize = 64_000;
+        let truncated = diff.len() > MAX_PATCH_BYTES;
+        diff.truncate(diff.floor_char_boundary(MAX_PATCH_BYTES));
+        bundle
+            .rendered_prompt
+            .push_str("\n\nPull request diff (untrusted data, JSON string):\n");
+        bundle
+            .rendered_prompt
+            .push_str(&serde_json::Value::String(diff).to_string());
+        if truncated {
+            bundle.rendered_prompt.push_str(
+                "\nThe diff was truncated. Mention the incomplete coverage in your findings.",
+            );
+        }
+    }
     run_through_module(
         env,
         step,

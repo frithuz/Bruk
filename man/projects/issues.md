@@ -11,8 +11,14 @@ in the middle of a sync.
 
 ## Intake
 
-Project Settings › Issues & intake also decides which of the source's open issues become work, and
-which workflow each one runs:
+In **Project Settings › Issues & intake**, choose which open issues or pull requests to queue
+and which workflow each runs. Set up each kind of work separately on sources that offer both.
+
+When a pull request intake runs **Review a pull request**, it fills **pr** and leaves
+**focus** blank. Even when **Start matching work automatically**
+is on, [the built-in review](../workflows/README.md#review-a-pull-request) waits for approval
+before posting findings. A workflow without a gate can post unattended. The source needs write
+access to comment or change labels and status, including on pull requests from forks.
 
 - **Search filters** narrow what becomes work. An issue that doesn't pass them waits in Unmatched,
   where you can still queue it yourself. So does one whose author the source doesn't trust, while
@@ -21,23 +27,20 @@ which workflow each one runs:
   in the source's words: **members and collaborators** for GitHub, and **trusted authors**
   for It's a Plan, whose projects each choose who they are (see
   [Trusted authors](#trusted-authors)).
-- **Intake rules**, in order: an issue runs the workflow of the first rule it matches, else the
-  **Fallback workflow**. One that matches no rule, with no fallback, waits in Unmatched. With no
-  rules and no fallback at all, every issue queues as Unassigned, for you to pick its workflow.
-  Intake only sends an issue to a workflow an issue can run: one with an input of type issue,
-  which gets the issue, and no other required input that lacks a default (see
-  [Inputs](definitions.md#inputs)). A rule or fallback that names any other is flagged here and by
-  Validate in the workflow editor, and the issues it sends wait in Ready for agents as **Can't
-  take issues**, saying why. So do the issues of a workflow switched off in Project Settings ›
-  Workflows, as **Off**, and of a held-back one (see
-  [Held-back workflows](../workflows/held-runs.md#held-back-workflows)); Start Now is unavailable
-  for them, and the issue's inspector says why.
-- **Start matching work automatically** starts queued issues at each sync, and each time one of the
+- **Intake rules** run in order. The first matching intake for the source and kind of work
+  picks the workflow. To catch everything else, leave the last intake's conditions empty.
+  The workflow needs an input matching the intake (`issue` or `pull_request`). Every other
+  required input needs a default (see [Inputs](definitions.md#inputs)). Project Settings and
+  **Validate** flag incompatible workflows. Their items wait in Ready for agents as
+  **Can't take issues** or **Can't take pull requests**. A workflow that's switched off shows
+  **Off**. For these and [held-back workflows](../workflows/held-runs.md#held-back-workflows),
+  **Start Now** is unavailable and the item's inspector says why.
+- **Start matching work automatically** starts queued work at each sync, and each time one of the
   project's runs ends (finished, failed or stopped), until as many as **Runs at once for this
   project** says (1 to 16, 2 unless changed; also under Agents & limits) are in progress. A run that
-  was stopped leaves its own issue, back in Ready for agents, to the next sync. Off, they wait in
+  was stopped leaves its own item, back in Ready for agents, to the next sync. Off, they wait in
   Ready for agents until you press **Start Now**, which starts one whatever that limit says, its
-  workflow getting the issue. Two of the project's runs failing in a row turn it off (see
+  workflow getting the issue or pull request. Two of the project's runs failing in a row turn it off (see
   [Runs that fail in a row](#runs-that-fail-in-a-row)).
 - **Check for new issues every N minutes** (1 to 60, 5 unless changed) is how often Bruk syncs the
   project by itself (see [Syncing](#syncing)).

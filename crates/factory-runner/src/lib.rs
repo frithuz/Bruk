@@ -6280,9 +6280,9 @@ mod tests {
 
     /// An issue source for the issue steps: it records what it's asked, fails a comment with
     /// `comment_error` and an added label with `label_error`.
-    struct FakeIssues {
+    pub(super) struct FakeIssues {
         id: &'static str,
-        calls: Mutex<Vec<String>>,
+        pub(super) calls: Mutex<Vec<String>>,
         comment_error: Option<String>,
         label_error: Option<String>,
     }
@@ -6451,6 +6451,15 @@ mod tests {
         req.issue_source =
             RunIssueSource::for_work(req.work_key.as_ref().unwrap(), [other, original]);
         host
+    }
+
+    pub(super) fn recording_issue_module() -> (Arc<dyn factory_module_api::Module>, Arc<FakeIssues>)
+    {
+        let issues = fake_issues(None, None);
+        (
+            Arc::new(FakeIssuesModule(other_issues(), issues.clone())),
+            issues,
+        )
     }
 
     fn fake_issues(comment_error: Option<&str>, label_error: Option<&str>) -> Arc<FakeIssues> {

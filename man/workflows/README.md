@@ -12,14 +12,13 @@ given.
 - **Run…**, in the Workflows page's inspector and the workflow editor's header (Run › Run…, ⌘R,
   for the selected workflow or the one the editor has open), opens a form built from the
   workflow's inputs: a box for each text input, its default filled in and a required one marked,
-  and a pick of the project's issues, those the Work Queue knows, for an input of type issue.
-  **Start** waits until every required input without a default has a value. The run's title is
-  its issue's title when it has one, else the workflow's name, and its run view opens. A project's
-  Workspace page offers the same **Run…** for the workflow picked there (see
-  [A project's runs](#a-projects-runs)).
-- **Intake** runs a workflow for an issue: one with an input of type issue and no other required
-  input that lacks a default (see [Intake](../projects/issues.md#intake)). **Start Now** on a
-  queued issue starts its workflow with that issue.
+  and a picker for each issue or pull request input. Pick from the project's Work Queue.
+  **Start** waits until every required input without a default has a value. The run opens with
+  a title such as **Pull request #48: Fix retries** or **Issue #7: Fix retries**. Without a work
+  item, the title is the workflow's name. The project's Workspace page offers the same
+  **Run…** for the selected workflow (see [A project's runs](#a-projects-runs)).
+- [Intake](../projects/issues.md#intake) fills an input matching the kind of work it queues.
+  Every other required input needs a default. **Start Now** runs the queued item's workflow.
 
 The Workflows page lists each workflow's inputs, and its inspector says whether it starts from
 intake or only from Run…; the **Picks up issues** filter shows the workflows an issue can run.
@@ -33,6 +32,28 @@ why (see [Definitions](../projects/definitions.md)).
 - [Held runs](held-runs.md): runs that stop before a step whose agent or model can't be reached, or
   at a step that went quiet or moved its checkout, and workflows held back from new runs.
 - [Costs](../costs/README.md): what a run uses, and the costs its agents and services report.
+
+## Review a pull request
+
+Choose **Review a pull request** and **Run…**, pick a pull request in **pr**, and optionally
+enter a **focus** such as “Check how retries handle timeouts.” You can also route pull requests
+to this workflow through [intake](../projects/issues.md#intake).
+
+Bruk fetches the latest pull request head and target branch from the project's `origin` and
+creates an isolated worktree, even if the project normally runs in your checkout. The read-only
+reviewer gets the diff from the branches' common ancestor and can inspect the files. For a diff
+over 64,000 bytes, Bruk sends the first part and asks the reviewer to flag incomplete coverage.
+Forks work without push access to the author's branch. The built-in workflow never pushes.
+
+At **Review findings**, read the proposed comment in the Inbox. **Approve** posts those findings
+as one conversation comment on the selected pull request. Your gate note stays out of the comment.
+**Request Changes** fails the run without posting. Stopping at the gate also leaves the findings
+unpublished. This decision controls publication only and doesn't submit a formal GitHub review.
+
+For unattended reviews, create a workflow from the template, remove **Review findings**, save
+and enable it. **Post findings** then publishes as soon as the reviewer finishes. Custom workflows
+can also change labels and status through [workflow steps](../projects/definitions.md#steps).
+If you add a push step, the remote decides whether the push is allowed when that step runs.
 
 ## A project's runs
 

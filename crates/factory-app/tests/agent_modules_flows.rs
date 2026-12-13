@@ -6194,6 +6194,8 @@ fn add_intake_project(db_path: &Path, name: &str, repo_dir: &Path, workflow: &st
     let project = db.register_project(name, repo_dir, "main", "").unwrap();
     let mut settings =
         factory_config::ProjectSettings::empty(name, &repo_dir.display().to_string(), "main");
+    // This project uses the fake tracker alone. Selecting it retains existing connections.
+    settings.sources = factory_config::ProjectSources::default();
     settings.set_issue_source(factory_types::IssueSourceKind::Module(ISSUES.to_owned()));
     settings.auto_start_matching_work = true;
     let mut row = factory_types::ProjectIntake::new(

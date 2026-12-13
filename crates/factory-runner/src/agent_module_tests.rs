@@ -3162,6 +3162,99 @@ fn a_step_whose_module_the_host_has_off_holds_the_run_before_it_saying_so() {
 }
 
 #[test]
+fn pull_request_review_posts_only_when_the_workflow_allows_it() {
+    use crate::tests::{git_ok, pull_request_run, recording_issue_module, repo_with_origin};
+    use factory_module_api::issues::IssueProject;
+
+    for (gated, approve) in [(true, true), (true, false), (false, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        fs::write(repo.join("status.txt"), "proposed").unwrap();
+        git_ok(&repo, &["commit", "-qam", "proposal"]);
+        git_ok(&repo, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        git_ok(&repo, &["reset", "--hard", "origin/main"]);
+        let mut req = pull_request_run(&repo, temp.path().join("rt"), "refs/pull/7/head");
+        req.workflow = req.catalog.resolve_workflow("review-pr").unwrap().clone();
+        req.inputs.insert("pr".into(), "Review candidate #7".into());
+        req.inputs.insert("pr.key".into(), "#7".into());
+        if gated {
+            req.inputs.insert("focus".into(), "Check retries".into());
+        } else {
+            req.workflow.id = "unattended".into();
+            req.workflow
+                .nodes
+                .retain(|n| !matches!(n, WorkflowNodeDef::ApprovalGate(_)));
+        }
+        let (tracker, issues) = recording_issue_module();
+        let rec = Arc::new(Recorded::default());
+        let module = FakeModule {
+            agent: Arc::new(FakeClaude {
+                capabilities: caps(),
+                side_effects: WorkspaceSideEffects::default(),
+                script: Arc::new(|turn| {
+                    turn.send(AgentEvent::message("Missing retry limit."));
+                    Ok(PromptOutcome::new(StopReason::EndTurn))
+                }),
+                rec: rec.clone(),
+                open_check: None,
+            }),
+        };
+        let host = Arc::new(ModuleHost::start(
+            ModuleHostConfig::new(temp.path().join("modules")),
+            vec![Arc::new(module), tracker],
+        ));
+        req.agent_modules = modules(&host);
+        req.issue_source = Some(crate::RunIssueSource {
+            source_id: req.work_key.as_ref().unwrap().source_id.clone(),
+            id: "tracker".into(),
+            name: "Tracker".into(),
+            module_name: "Tracker Kit".into(),
+            project: IssueProject::new(1, "repo", &repo),
+        });
+        let mut gates = 0;
+        let events = run_with(req, |control, event| {
+            if let RunnerEvent::ApprovalRequested {
+                gate_id, prompt, ..
+            } = event
+            {
+                gates += 1;
+                assert!(lock(&issues.calls).is_empty());
+                assert!(prompt.contains("Missing retry limit."));
+                assert!(prompt.contains("#7"));
+                let decision = if approve {
+                    GateDecision::Approve {
+                        note: Some("Private note".into()),
+                    }
+                } else {
+                    GateDecision::RequestChanges { note: None }
+                };
+                assert!(control.resolve_gate(gate_id, decision));
+            }
+        });
+        assert_eq!(gates, usize::from(gated), "{events:#?}");
+        let status = run_finished(&events).0;
+        if approve {
+            assert_eq!(status, RunExecutionState::Succeeded, "{events:#?}");
+            assert_eq!(
+                *lock(&issues.calls),
+                ["comment repo pull_request#7: Missing retry limit."]
+            );
+        } else {
+            assert_eq!(status, RunExecutionState::Failed);
+            assert!(lock(&issues.calls).is_empty());
+        }
+        let starts = lock(&rec.starts);
+        assert_eq!(starts[0].sandbox_mode, SandboxMode::ReadOnly);
+        assert!(starts[0].is_isolated_worktree);
+        let prompt = &rec.prompt_texts()[0];
+        assert!(prompt.contains("Review candidate #7"));
+        assert_eq!(prompt.contains("Check retries"), gated);
+        assert!(prompt.contains("+proposed"), "{prompt}");
+        assert!(git_ok(&origin, &["branch", "--list", "fork-topic"]).is_empty());
+    }
+}
+
+#[test]
 fn pull_request_run_resumes_only_in_its_own_worktree_after_a_hold() {
     use crate::tests::{git_ok, pull_request_run, repo_with_origin};
 

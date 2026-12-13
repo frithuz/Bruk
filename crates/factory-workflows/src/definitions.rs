@@ -7529,7 +7529,10 @@ steps:
 
         let review = catalog.resolve_workflow("review-pr").unwrap();
         assert_eq!(review.issue_input(), None);
-        assert!(review.inputs["prompt"].needs_value());
+        assert_eq!(review.work_input(WorkKind::PullRequest), Some("pr"));
+        assert!(review.inputs["pr"].needs_value());
+        assert!(!review.inputs["focus"].needs_value());
+        assert_eq!(review.intake_problem(WorkKind::PullRequest), None);
         assert_eq!(
             review.issue_problem().as_deref(),
             Some("it has no input of type issue")

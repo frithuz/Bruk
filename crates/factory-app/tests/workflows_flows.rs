@@ -1248,7 +1248,7 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     assert!(app.screen().shows("Fix an issue"));
     assert!(app.screen().shows("Plan, fix in a loop, review, PR"));
     assert!(app.screen().shows("Review a pull request"));
-    assert!(app.screen().shows("Two models compare notes"));
+    assert!(app.screen().shows("Approve before posting findings"));
 
     // Verify default right-hand inspector for Fix issue.
     assert!(app.screen().shows("Edit"));
@@ -1317,7 +1317,7 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
 
     // Create a draft workflow from the Review a pull request template card.
     app.press("id:wfo-template-review-pr").unwrap();
-    app.wait_for("Primary diff review").unwrap();
+    app.wait_for("Review changes").unwrap();
     assert!(app.screen().shows("api-gateway · 7 workflows · 3 running"));
 
     // Create a custom workflow via the header + New Workflow drawer.
