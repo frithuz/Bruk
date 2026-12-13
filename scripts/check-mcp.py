@@ -171,6 +171,18 @@ class Protocol(unittest.TestCase):
         self.assertFalse(self.client.call("list_operations", namespace="absent")["operations"])
         self.assertTrue(self.client.call("list_operations", kind="module")["operations"])
 
+    def test_describe_operation(self):
+        def describe(src):
+            return self.client.call("describe_operation", src=src)
+        shell = describe("bruk.shell")
+        self.assertEqual(shell["inputs"]["command"]["binding"], "Command")
+        self.assertTrue(shell["inputs"]["command"]["port"]["required"])
+        self.assertEqual(shell["inputs"]["env"]["binding"], "Expression")
+        self.assertIn("choice", describe("bruk.gate")["outputs"])
+        self.assertIn("plan", describe("composite/fix-until-tests-pass")["inputs"])
+        self.assertTrue(describe("module/bruk.openrouter/model_call")["inputs"])
+        self.client.rejects("describe_operation", src="missing")
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

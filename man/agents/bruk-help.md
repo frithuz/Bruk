@@ -44,3 +44,7 @@ chunks without separators.
 
 Call `list_operations` with `{}` or `{"kind":"module"}`. Use the returned `src` as
 `invoke.src`. The list describes shipped features. Check locally which modules are enabled.
+
+Use `describe_operation` with `{"src":"bruk.shell"}` for required input ports,
+bindings, outputs and error fields. The writes flag describes expected workspace changes.
+A shell command can still have side effects.
