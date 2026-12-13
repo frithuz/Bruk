@@ -1,7 +1,6 @@
-//! Layered Bruk workflow/agent/skill definitions (YAML + embedded builtins),
-//! the graph a workflow compiles into and its diagram, visual workflow editor, workflows overview,
-//! the registry of projects, run view models and a run's path over its diagram, and per-step
-//! context compilation.
+//! Bruk statecharts, layered definitions, source editing, validation and execution.
+//! The projection supplies diagrams and preflight. Only the interpreter
+//! selects transitions. The host owns side effects and checkpoint storage.
 
 pub mod catalog;
 pub mod chart;

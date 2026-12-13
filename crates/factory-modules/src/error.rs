@@ -19,7 +19,7 @@ pub enum HostError {
     /// No loaded module provides this issue source (`issues.backend`).
     #[error("no module provides the issue source `{0}`")]
     UnknownIssueSource(String),
-    /// No loaded module provides the step type a workflow's `uses:` names (`step.type`).
+    /// No loaded module provides the step type the invocation names (`step.type`).
     #[error("no module provides the step type `{0}`")]
     UnknownStepType(String),
     /// No module that is on lists the command (`<module id>/<command id>`).

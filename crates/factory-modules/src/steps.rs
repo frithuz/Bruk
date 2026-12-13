@@ -1,7 +1,7 @@
 //! Workflow step types (`step.type`): the steps modules contribute, and running them for the
 //! workflow runner.
 //!
-//! A step type is named by what a workflow's `uses:` says, `<module id>/<step type id>`, so two
+//! A workflow names a type as `module/<module id>/<step type id>` in `invoke.src`, so two
 //! modules' types never clash. Its descriptor and form are asked for once, when the module is
 //! turned on, and checked: the descriptor on its own, and the form against the descriptor's
 //! inputs. Each step runs while the module counts as busy (so it can't be turned off under a
@@ -35,7 +35,7 @@ pub struct StepTypeInfo {
     pub module_id: ModuleId,
     /// The name of the module it comes from, for its badge.
     pub module_name: String,
-    /// What a workflow's `uses:` names it by: `<module id>/<step type id>`.
+    /// Host routing key without the source prefix: `<module id>/<step type id>`.
     pub uses: String,
     pub descriptor: StepTypeDescriptor,
     /// The step inspector's form, whose values are a step's `with:`.
@@ -201,7 +201,7 @@ impl ModuleHost {
         infos
     }
 
-    /// The step type a workflow's `uses:` names, while its module is on.
+    /// The step type the invocation names, while its module is on.
     pub fn step_type(&self, uses: &str) -> Option<StepTypeInfo> {
         self.step_types_ref()
             .get(uses.trim())

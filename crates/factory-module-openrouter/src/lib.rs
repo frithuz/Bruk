@@ -8,7 +8,7 @@
 //!   ([`DEFAULT_MODEL`] to start with, which lets OpenRouter pick); notes about spend for whoever
 //!   sets Bruk up; and *Test Connection*, which asks OpenRouter about the key and shows its name,
 //!   what it has used and what it may still spend.
-//! - **The *Model call* step type** (`uses: bruk.openrouter/model_call`): one prompt, with an
+//! - **The *Model call* step type** (`src: module/bruk.openrouter/model_call`): one prompt, with an
 //!   optional system prompt, to one model, answered as text or as JSON (any JSON object, or one
 //!   that matches a JSON Schema). The reply is the step's output, and its tokens and cost, as
 //!   OpenRouter reports them, count toward the run's tokens and cost. A step can name its own

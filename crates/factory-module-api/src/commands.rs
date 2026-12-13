@@ -433,7 +433,7 @@ pub struct SelectedStep {
     pub id: String,
     pub name: String,
     /// What kind of step it is; `None` when Bruk doesn't know (a run an older Bruk saved, or a
-    /// module step whose `uses:` names no step type).
+    /// module step whose source names no step type).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<StepKind>,
     /// Its number in the run open in the run view, from 1, as

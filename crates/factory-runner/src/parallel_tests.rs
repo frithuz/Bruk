@@ -699,7 +699,7 @@ fn worktree_of(project: &Project) -> PathBuf {
         .join("worktree")
 }
 
-/// A person resolves the conflict at an approval gate in `on_merge_conflict:`, which reads it in
+/// A person resolves the conflict at an approval gate in the conflict handler, which reads it in
 /// `conflicts`: once they approve, the run goes on after the block, which gives `ok`. Approved with
 /// the markers still there, the run is held as a merge conflict at the block, and goes on once
 /// they're resolved and it's resumed, without asking at the gate again.
@@ -776,7 +776,7 @@ fn a_person_resolves_the_conflict_at_a_gate_in_on_merge_conflict() {
     }
 }
 
-/// A person decides how to resolve the conflict at a gate with choices in `on_merge_conflict:`,
+/// A person decides how to resolve the conflict at a gate with choices in the conflict handler,
 /// and a branch on their choice resolves it: here, keeping lane `two`'s version. When they choose
 /// to resolve it themselves, no case holds, the markers are still there, and the run is held as a
 /// merge conflict.
@@ -857,7 +857,7 @@ fn a_person_decides_at_a_gate_and_a_branch_resolves_the_conflict() {
     }
 }
 
-/// A shell step in `on_merge_conflict:` resolves the conflict, reading the files in
+/// A shell step in the conflict handler resolves the conflict, reading the files in
 /// `conflicts.files`.
 #[test]
 fn a_shell_step_resolves_the_files_in_conflicts_files() {
@@ -882,7 +882,7 @@ fn a_shell_step_resolves_the_files_in_conflicts_files() {
     );
 }
 
-/// An `on_merge_conflict:` step that fails fails the block, and with no `on_failure:` the run,
+/// An unhandled conflict-resolution error fails the run,
 /// saying what conflicted and what failed; the step after the block doesn't run.
 #[test]
 fn a_failing_on_merge_conflict_step_fails_the_run() {

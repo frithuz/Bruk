@@ -2868,7 +2868,7 @@ fn a_run_with_an_unreachable_step_ahead_never_starts() {
     );
 }
 
-/// A run whose loop's `on_failure:` step uses an agent that can't be reached starts, as it may
+/// A run whose failure handler uses an agent that can't be reached starts, as it may
 /// never go there; it stops before that step only once its loop runs out of attempts, keeping the
 /// failure it handles, and goes on from it once the agent is back (BRUK-169, BRUK-170).
 #[test]
@@ -5052,7 +5052,7 @@ fn a_winning_lanes_settings_change_holds_the_parent_until_kept_or_undone() {
     }
 }
 
-/// An agent step in a parallel block's `on_merge_conflict:` (BRUK-177) resolves the conflict its
+/// An agent step in a parallel state's conflict handler (BRUK-177) resolves the conflict its
 /// lanes' changes left in the run's directory, reading it in `conflicts` and `conflicts.files`;
 /// once no conflict is left, the run goes on after the block.
 #[test]

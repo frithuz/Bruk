@@ -178,136 +178,63 @@ chat), and each wait a `SubagentWait` entry; later events update the run in plac
 their step's, in the run's view, and with the chat's transcript. A step's progress counts each
 child's tokens and cost as it ends, until the step's own total replaces them.
 
-Subagent definitions are checked (BRUK-114) by `BrukCatalog::subagent_problems`, given the agent
-the parent runs on and the models each agent listed at its last check (`AgentModels`). The
-catalog alone knows only an agent definition's own `provider:`, so its `validate` checks no
-models, and the workflow editor's `validate_with_catalog`, which resolves each step's agent as a
-run does, is where a model the step's agent doesn't offer shows; such warnings
-(`ValidationReport::warnings`) leave the workflow valid. It also reports, for each step, what
-`BrukCatalog::used_definition_problems` finds in the agents, skills and composites the step uses
-(BRUK-142): `extends` conflicts, unknown skills, keys Bruk doesn't read, a composite's own
-problems, and a file in `BrukCatalog::unloaded` that would have been what the step names. That
-list, of what was left out of the catalog and why, is also what the Workflows page and Project
-Settings › Workflows show. A workflow's `max_concurrent_subagents` is refused as its file is read,
-so no workflow in a catalog has one below 1.
+Subagent checks depend on the resolved agent and the models currently offered by its provider.
+The catalog supplies definition diagnostics. The host rechecks availability when an agent is
+about to run, including when a previously suspended invocation resumes.
 
 Children end before their parent: on Stop the runner or the chat turn closes the children (stops
 them and waits) before it stops its own turn, and closes any still running once its turn is over;
 the host cancels and closes sessions newest first when Bruk quits, since a child always opens after
 its parent. Each agent's own subagents are turned off in `factory_acp::sandbox`, in every session.
 
-## Workflow graphs
+## Workflow statecharts
 
-`factory-workflows/src/graph/` compiles a workflow, with the catalog its composites come from, into
-a `WorkflowGraph` (BRUK-167). Each step is a node keyed by its `NodePath`, and so is the point
-where a loop judges an attempt, at the loop's own path. Edges say how a run goes on from each:
-next, approve (from a gate), loop back and loop exit (from a loop's check), and failure (BRUK-170:
-where a step's failure, or a loop's once it runs out of attempts, goes: to the first step of the
-nearest `on_failure:` handler outwards, on in the attempt of the loop it is directly in, or to the
-run's failed end; a `fail` step has only a failure edge). Loops, composites and handlers are
-regions; a composite's has a template scope of its own, what its steps' `inputs.` and `steps.`
-read. A handler's region is at the path of what it handles, its steps beside that in the same
-block, and directly in a loop its `then:` is always `continue`. A composite the catalog
-doesn't have, or one that uses itself, stays a step, as the run view lists it. A composite is also
-compiled on its own, for its own checks (`WorkflowGraph::compile_composite`).
+`factory-workflows::chart` reads one supported XState MachineJSON document from YAML for either
+a workflow or a composite. The source and its ranges live alongside the machine so a visual edit
+can patch just the affected ranges and reject a stale write. Comments and object descriptions
+stay out of execution and its digest. Open data maps reserve a separate spelling for notes so
+a provider's `description` argument remains data.
 
-The checks of a workflow's shape live there (`WorkflowGraph::problems`): composites that use
-themselves, step ids that aren't identifiers or that two steps of one template scope share, steps
-nothing leads to, and step outputs read where they give nothing or may give nothing, when the step
-that gives one doesn't always run first (no way to the reader avoids it). The first three keep a
-run from starting (`WorkflowGraph::refusal`); the others are warnings. The runner compiles its
-workflow once, refuses it on one of those, and lists the steps the run plans to run from the
-graph's straight-through walk (`WorkflowGraph::planned_steps`). `BrukCatalog::validate` and the
-editor's `validate_with_catalog` report the problems of each workflow's graph, and of each
-composite's.
+The catalog resolves layers and the registry binds names to typed operations. Validation,
+the editor and the host share descriptors, including enabled modules' ports and capabilities.
+The projection describes state paths, ordered transitions and invocation sites for diagnostics,
+cycle and parallel ownership checks, agent preflight and diagrams. It never chooses a transition.
+The registry compiles the supported named actions, guards, delays and input expressions on
+demand. The pure evaluator has per-expression and aggregate budgets.
 
-The runner runs the graph (BRUK-169). A run's positions in it (`RunPosition`) stay on the run's
-own thread: each is the node the run is at, the template scopes it renders with (the workflow's,
-then one for each composite it is in) and the attempt of each loop it is in, with what that
-attempt's steps gave. `factory-runner/src/scheduler.rs` is a pure function of those: `start` and
-`resume` give the first steps to start, and `advance` takes a position and how its step ended
-and gives the new positions and the steps to start, the loop attempts to begin on the way (a loop
-waits its `wait_between` and discards its changes before each), or how the run ends. It follows
-the edges: in and out of regions it opens and closes their scopes (a composite's inputs, its
-outputs into the scope around it), at a loop's check it judges the attempt and goes back, on or
-along the failure edge. A failure travels with the move until a handler takes it, which keeps it in
-the position (`RunPosition::failures`) while its steps run and says why in the transcript; coming
-out of a handler, `then: fail` sends it on outwards, and a handler step's own failure goes on with
-both named. A failure that comes out of a composite or loop in an attempt is a failed step of the
-attempt, and a failure no handler took ends the run with it. Stop and holds never come here. It has
-its own tests, which run no step.
+`machine` confines the pinned `xmachines-runtime` work and snapshot types to an adapter.
+`execution` owns each run's mutable machine and any child machines. Each scope sees its inputs,
+latest named results, context and current event. Each parallel region starts from shared data
+and sees its own writes until the join. A child receives explicitly bound arguments and
+publishes only declared outputs. State paths distinguish nested sites, stable invocation IDs
+address results and a separate attempt identity survives rewind. The event history retains
+every visit.
 
-A parallel block (BRUK-175) compiles to a fork and a join at the block's path: the fork's edges
-start each lane's first step, and a lane that ends parks as a position at the block's path with its
-`lane_end` (`ok`, `failed` or `stopped`). `scheduler::settle` reads the parked positions: under
-`join: all` with `cancel`, one failed lane stops the others, and under `join: first`, one ok lane
-does; it drops the waiting starts of stopped lanes, and joins a block once every lane has ended,
-merging the lanes' outputs and giving the block's `status` and `lanes`, then goes on or fails at
-the join. It has no state of its own, so a held run's parked positions resume as they were.
+The runner's chart driver services pending work within the run's concurrency limit. It owns
+checkouts, isolated lane copies, agents, commands, gates, Git, module calls, cancellation and
+redaction. A nonzero exit or a negative answer is completed data. Execution errors, time events
+and completed results go back to the interpreter. Leaving a state withdraws its outstanding
+requests. Operational holds, pause and Stop are host controls. Manual retry restores an eligible
+checkpoint with a fresh identity. Ordinary retry decisions, backoff and exhaustion are authored
+states and transitions.
 
-The runner (`GraphRun` in `lib.rs`) starts each step it gives through the step code (`steps/`), on
-a thread of its own inside `std::thread::scope`, up to the run's `parallel_steps` (the workflow's
-`max_parallel_steps`, else the project's, else Preferences'); an approval gate takes no slot, and
-waiting starts go in node order, which is lane order. Each running step gets a fork of the run's
-`StepEnv` (secrets cache, redactor and usage), absorbed back when it ends, and its own
-`RunControlHandle` (`for_step`), whose stop and cancel tokens chain to the run's, so a stopped
-lane's step stops alone. Gates are kept by id (`ControlShared::gates`), steering can go to one
-step (`push_steering_to`), and the secrets cache is cleared only once every running step is a gate.
-The first ending wins by rank (Stopped, Failed, Held, Succeeded): a failure stops every running
-step; a hold starts no new step and saves every position once the running steps end, gate answers given meanwhile going in `RunResume::gate_answers`. Shell and
-module steps that say they don't write open a `ReadOnlyWindow` over the workspace
-(`factory_modules::check_read_only`) that every step starting while it's open joins; it's checked
-once none of them runs (a step waiting for a person at its own gate doesn't count), failing the
-last to end with what changed and every step's name, or holding the run as Frozen when `HEAD`
-moved. A hold calls `hold_step` on every running step: a wait for a person (an approval gate, an
-agent step's start gate) ends at once with `HeldAtGate`, and the step is a position again. A
-writing lane (`WorkflowGraph::writing_lanes`) gets a copy of the directory its block works in as
-its first step starts (`lanes.rs`: a detached, unchecked-out worktree filled by `clonefile(2)`,
-or checked out from the block's starting tree), its steps work there (`StepEnv::working_dir`,
-`StepEnv::lane`), and `scheduler::settle` asks the runner to merge the kept lanes at the join
-(`git merge-tree` on commits of the lanes' trees, applied with a two-way `read-tree` in a scratch
-index). A conflict holds the run at the join (`RunPosition::conflict`, `RunExecutionState::MergeConflict`), unless the block has
-`on_merge_conflict:` steps (BRUK-177): they compile to a `ConflictHandler` region in the block that
-the join's `MergeConflict` edge leads to and whose exits lead back to the join, and their failures
-are the block's. The join gives the block's `conflicts` and `conflicts.files` and moves on into
-them carrying the conflict (`RunPosition::resolving`); coming back to the join along an edge gives
-the position to the runner in `Schedule::checked`, which goes on after the block once no file holds
-markers (`scheduler::past_conflict`), or holds the run there. The run's status goes through
-`end_status`, and its view settles on what its steps do (`WorkflowRunViewData::settle_status`).
+### Checkpoints and recovery
 
-Before each step, the run holds for an agent or model that can't be reached only when a step it
-will definitely reach uses it (`definite_agent_steps`): those on the straight-through walk from
-the step (`WorkflowGraph::walk_from`), taking each step to succeed, each gate to be approved and
-each loop to pass. An `on_failure:` handler's steps are off that walk until the run is in them, so
-they count only once they start; before the first step, and for a workflow held back from new runs, the walk
-starts at the graph's entry. A held run saves its positions in `RunResume`, and Resume and Retry
-Step go on from them once `scheduler::resume` finds the workflow still has each one's step in the
-same blocks; a run held by a Bruk that walked workflows saved none and can't go on.
+Launch freezes the root and its resolved composite closure. Credentials, permissions, agents and
+enabled operations remain live dependencies. The store constructs the same runner request for
+manual and intake launches and rebuilds live dependencies around the saved definitions on resume.
 
-A run that fails at a shell command, Open pull request or Comment on issue step
-(`RetryableStep::of`) can run that step again (BRUK-250). The runner ends such a step with
-`StepEnd::Retryable`, and the scheduler's `Failure` carries where it started (`Failure::retry`,
-its row included) through the `on_failure:` handlers around it (`HandledFailure::retry`), so the
-run still fails with `Ending::FailedAt` when a handler's own step fails after it; `then: continue`
-drops it, as does a lane, a loop, a merge-conflict handler or a pick. The runner then sends
-`RunFailedAtStep` with a `RunResume` of that one position (`RunResume::failed_step`), and the
-store saves it with the failed run, in `hold_json` as a held run's record (`HeldRuns::failed`,
-`list_retryable_workflow_runs`). Retry Step resumes the run from it, which runs the step again in
-its row, with `RunStatusEvent::Retried` taking the run from Failed back to Running and its work
-queue item back to In progress (`ProjectWorkQueue::retry_item_run`). Saving the run again clears
-the record unless the run is held, so a run that fails again keeps one only when the runner sends a
-new one.
+The journal records the checkpoint, outstanding requests and host state. Each dispatch gets an
+operation ID before its effect starts. The SQLite journal store commits the new revision and
+ordered history together. Revision checks reject stale writers. A callback must still match a
+pending attempt. Retry cannot make an earlier result current again.
 
-A graph draws as a `WorkflowDiagram` (`WorkflowGraph::diagram`, BRUK-168): its steps in order, and
-each loop and composite a block of its steps in a row, a branch a row for each case and a parallel
-block one for each lane, drawn side by side, with its `on_merge_conflict:` steps under them, a loop's block with its attempts and when one passes, and each step and block with its
-`on_failure:` handler (`DiagramHandler`): its steps, and whether the run goes on after them.
-The runner sends the diagram with `RunStarted` and the run's view keeps it, so a run draws as its
-workflow was when it started, after a restart too; a run saved before has none, and its view lists
-its steps in a row. `WorkflowRunViewData::path_over_diagram` (`run_diagram.rs`) lays the run's
-steps over the diagram: each step at its path's last run in the attempt its loop shows, a loop's
-attempts split where its steps come again. The workflow editor lays out its spine from its
-workflow's diagram too (`WorkflowEditorDocument::spine`).
+Startup identifies interrupted runs without starting work. Operator review may invoke a
+read-only verifier for an outstanding operation. Only evidence for that exact attempt can
+restore its complete result or execution error, or establish that dispatch never happened.
+Otherwise the outcome remains unknown until a separately confirmed retry or Stop. Continuing
+applies recorded outcomes through the same interpreter. An explicit Stop is terminal. There is
+no importer for old workflow files or position-based checkpoints.
 
 ## Windows
 
@@ -425,13 +352,10 @@ needs clearing in `forget_what_outlives_the_folder`.
 
 ### A run's history
 
-Each run keeps every event it reported, in order, in `run_events` (BRUK-165), beside the view saved
-with its record in `workflow_runs.view_json`. The store saves each burst of a run's events as it
-receives them (`factory-store/src/runs/history.rs`), up to the run's end, on a thread of its own so
-that writing them never holds up the UI, numbered from 1 and timed as received. An end the runner
-never sent goes in too: Bruk quitting during a run, and Stop Run on a held run, each give it one.
-The events are redacted already, as the run's view is: the runner redacts them before it sends
-them.
+The store maintains one ordered `run_events` history beside the saved view in
+`workflow_runs.view_json`. The runner redacts events before publication. Events recorded at
+journal boundaries share the durable checkpoint transaction. A quit or crash can interrupt a
+run while leaving a usable checkpoint. Stopping a held run ends it explicitly.
 
 `factory_runner::run_view_from_history` folds a run's events with
 `apply_runner_event_to_view_data`, from the view a run starts with, and gives its saved view. Only
@@ -447,20 +371,11 @@ it changes, as an agent edits files and after each step, so its diff is the one 
 history that would grow with every change, and each copy is out of date by the next. `view_json` keeps the latest diff in full, and any
 diff can be worked out again from the run's worktree and its diff base (`RunDiffBase`).
 
-A run's history goes with its record, when its project is removed (`run_events` cascades from
-`projects`, as `workflow_runs` does). Run cleanup's startup sweep of old run folders takes the
-history of a run among them that has no record: one that never ended, as when Bruk stopped during
-it without quitting.
+Removing a project removes its run records and events. Interrupted runs retain their history.
 
 ### A run's status
 
-A run's status (`RunExecutionState`) changes only through `RunExecutionState::after`
-(`factory-workflows/src/run_status.rs`, BRUK-166), which takes the state a run is in and what
-happened to it (`RunStatusEvent`) and gives the state it goes to, or refuses a change that makes no
-sense. A run that succeeded takes nothing, and a failed one only Retry Step (`Retried`); a stopped one takes only the end its runner
-reports, since the run view stops a run at once and its runner may have ended otherwise before it
-saw the stop; a held one only goes on, starts, stops or is held another way. The runner works out
-how a run ended through it. The fold of a run's events, the ends the store gives a run Bruk quits
-during and a held run Stop Run ends included, the run view's Pause, Stop and Approve, and the
-store's Resume change a run's view through `WorkflowRunViewData::change_status`. `RunExecutionState::change` logs each change, and each
-change it refuses as a warning.
+`RunExecutionState` describes the public lifecycle. The view folds events through
+`WorkflowRunViewData::change_status`. Failed, held and interrupted runs offer distinct
+actions. This lifecycle controls what the operator can request. The machine still decides
+which workflow state follows a result.

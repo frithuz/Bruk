@@ -2385,10 +2385,8 @@ impl BrukCatalog {
         problems
     }
 
-    /// Validates all effective agents, composites, and workflows in this catalog. Subagents'
-    /// models aren't checked: a subagent runs on its step's or chat's agent, which only a step
-    /// knows, so Validate checks them for each step
-    /// ([`crate::WorkflowEditorDocument::validate_with_catalog`]), with what each agent offers.
+    /// Validate effective definitions. Checking a subagent's model also
+    /// needs its resolved parent provider and current list of models.
     pub fn validate(&self) -> Vec<CatalogDiagnostic> {
         let models = AgentModels::default();
         let mut diagnostics = self.load_diagnostics.clone();

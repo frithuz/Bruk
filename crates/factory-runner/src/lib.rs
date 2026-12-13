@@ -1089,7 +1089,7 @@ pub struct PlannedStepSummary {
     pub title: String,
     pub actor_badge: String,
     /// What kind of step it is, as [`StepKind`](factory_module_api::steps::StepKind) writes it;
-    /// empty for a module step whose `uses:` names no step type.
+    /// empty for a module step whose source names no step type.
     #[serde(default)]
     pub step_kind: String,
 }
@@ -4200,7 +4200,7 @@ mod tests {
 
     /// A shell step the run failed at runs again with Retry Step once what it checks is fixed, in
     /// its own row, from where a Bruk that opened again since reads it (BRUK-250). Its
-    /// `on_failure:` step, which ran when it failed, doesn't run again, and the run goes on after
+    /// failure handler, which ran when it failed, doesn't run again, and the run goes on after
     /// it.
     #[test]
     fn retry_step_runs_a_failed_shell_step_again_and_the_run_goes_on_past_its_handler() {
