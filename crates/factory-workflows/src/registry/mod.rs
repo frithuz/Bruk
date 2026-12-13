@@ -110,6 +110,7 @@ impl Descriptor {
             }
         }
         self.check(&input, None)?;
+        parallel::picker::filter(&self.operation, &mut input)?;
         Ok(input)
     }
 
@@ -181,6 +182,9 @@ impl Descriptor {
                 }
             }
             Operation::Gate => {
+                if values.contains_key("lanes") && input["choices"] != "lanes" {
+                    return Err("/choices: expected lanes when supplying lane options".into());
+                }
                 if let Some(choices) = values.get("choices")
                     && choices != "lanes"
                 {
@@ -334,6 +338,7 @@ impl Default for Registry {
                 ("mcp", StringList, false, Literal),
                 ("inputs", Json, false, Expression),
                 ("outputs", StringList, false, Literal),
+                ("lanes", Json, false, Expression),
             ],
             &[],
         );
@@ -357,6 +362,7 @@ impl Default for Registry {
             &[
                 ("prompt", Text, false, Expression),
                 ("choices", Json, false, Literal),
+                ("lanes", Json, false, Expression),
             ],
             &[("choice", Text), ("note", Text)],
         );

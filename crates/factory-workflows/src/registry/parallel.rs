@@ -6,6 +6,7 @@ use super::{Kind, Site, compile::code, helpers::parameters, scope::Scope};
 use crate::{NodePath, expressions::Template, machine::Bindings};
 use serde_json::{Value, json};
 
+pub(super) mod picker;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,13 @@ pub(super) fn bind(
     chart: &mut Value,
     bindings: &mut Bindings,
 ) -> Result<bool, String> {
+    if matches!(
+        (&site.kind, site.value["type"].as_str()),
+        (Kind::Guard, Some("bruk.valid_pick")) | (Kind::Action, Some("bruk.pick"))
+    ) {
+        picker::bind(site, Scope::at(&site.state, sites), chart, bindings)?;
+        return Ok(true);
+    }
     if site.kind == Kind::Guard {
         let status = match site.value["type"].as_str() {
             Some("bruk.lane_succeeded") => "ok",
@@ -95,7 +103,8 @@ pub(super) fn bind(
                 Some(v) if v == "all" => Policy::All,
                 Some(v) if v == "first" => Policy::First,
                 Some(v) if v == "cancel" => Policy::Cancel,
-                _ => return Err("Expected join policy all, first or cancel".into()),
+                Some(v) if v == "pick" => Policy::Pick,
+                _ => return Err("Expected join policy all, first, cancel or pick".into()),
             };
             let block = Group::owner(&site.state, sites)?;
             let transition = sites
@@ -139,6 +148,7 @@ enum Policy {
     All,
     First,
     Cancel,
+    Pick,
 }
 
 struct Group {
@@ -201,7 +211,10 @@ impl Group {
             Policy::All | Policy::Cancel if successful.len() == lanes.len() => successful.clone(),
             _ => vec![],
         };
-        let ok = !kept.is_empty() || lanes.is_empty();
+        let ok = match policy {
+            Policy::Pick => !successful.is_empty(),
+            _ => !kept.is_empty() || lanes.is_empty(),
+        };
         json!({"status":if ok{"ok"}else{"failed"},"lanes":lanes,"successful":successful,"kept":kept})
     }
 }

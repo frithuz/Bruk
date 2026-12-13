@@ -161,7 +161,10 @@ impl Projection {
         let writes: Vec<_> = sites
             .iter()
             .filter(|s| s.kind == Kind::Action)
-            .filter(|s| Action::parse(s.value).is_ok() || s.value["type"] == "bruk.join")
+            .filter(|s| {
+                Action::parse(s.value).is_ok()
+                    || matches!(s.value["type"].as_str(), Some("bruk.join" | "bruk.pick"))
+            })
             .filter_map(|s| s.value["params"]["field"].as_str().map(|key| (s, key)))
             .collect();
         for parallel in self.states.iter().filter(|s| s.kind == StateKind::Parallel) {

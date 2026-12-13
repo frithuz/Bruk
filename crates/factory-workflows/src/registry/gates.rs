@@ -30,7 +30,15 @@ impl Work {
                 if choices
                     .as_array()
                     .is_some_and(|items| items.iter().any(|item| item["id"] == *id))
-                    || (choices == "lanes" && eligible_lanes.contains(id)) =>
+                    || (choices == "lanes"
+                        && self.input["lanes"].as_array().map_or_else(
+                            || eligible_lanes.contains(id),
+                            |options| {
+                                options
+                                    .iter()
+                                    .any(|lane| lane["id"] == *id && lane["status"] == "ok")
+                            },
+                        )) =>
             {
                 (id.as_str(), note)
             }

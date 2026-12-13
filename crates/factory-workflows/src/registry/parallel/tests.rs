@@ -344,3 +344,120 @@ fn cancel_on_failure_never_applies_a_late_success() {
             .any(|v| v.work.src == "bruk.merge")
     );
 }
+
+fn picking(agent: bool) -> Session {
+    let src = if agent { "bruk.agent" } else { "bruk.gate" };
+    let choices = if agent { "" } else { "choices: lanes," };
+    let select = r#"
+  select:
+    invoke:
+      id: picker
+      src: SOURCE
+      input: {CHOICES prompt: Decide, lanes: "{{ context.results.lanes }}"}
+      onDone:
+        - guard: {type: bruk.valid_pick, params: {field: results}}
+          actions: [{type: bruk.pick, params: {field: results}}]
+          target: merge
+        - target: handler
+      onError: {target: handler}
+  merge:
+"#
+    .replace("SOURCE", src)
+    .replace("CHOICES", choices);
+    let yaml = ALL
+        .replace("field: results}", "field: results, policy: pick}")
+        .replace("target: merge", "target: select")
+        .replace("\n  merge:\n", &select);
+    start(&yaml)
+}
+
+#[test]
+fn picker_offers_only_eligible_results_and_keeps_exactly_one_lane() {
+    for agent in [true, false] {
+        let mut run = picking(agent);
+        reject(&mut run, "fe");
+        complete(&mut run, "be", result("be"));
+        let picker = work(&run, "picker");
+        assert_eq!(picker.input["lanes"].as_array().unwrap().len(), 1);
+        assert_eq!(picker.input["lanes"][0]["id"], "backend");
+        let args = picker.dispatch_input();
+        assert!(args.get("lanes").is_none());
+        assert!(args["prompt"].as_str().unwrap().contains("+be"));
+        assert_eq!(
+            run.execution.context()["context"]["results"]["kept"],
+            json!([])
+        );
+        run = reopen(&run);
+        assert_eq!(work(&run, "picker"), picker);
+        if agent {
+            complete(&mut run, "picker", json!({"output":"  backend\n"}));
+        } else {
+            assert_eq!(args["choices"][0]["id"], "backend");
+            let choose = |name: &str| {
+                picker.answer_gate(
+                    &picker.gate_id().unwrap(),
+                    &crate::GateAnswer::Choice {
+                        id: name.to_owned(),
+                        note: None,
+                    },
+                    &[],
+                )
+            };
+            assert!(choose("frontend").is_err());
+            run.apply(choose("backend").unwrap()).unwrap();
+        }
+        assert_eq!(work(&run, "apply").input["lanes"], json!(["backend"]));
+        assert_eq!(
+            run.execution.context()["context"]["results"]["picked"],
+            "backend"
+        );
+        assert_eq!(
+            run.execution.context()["context"]["results"]["output"],
+            "be"
+        );
+        complete(&mut run, "apply", json!({"conflicts":[]}));
+        assert_eq!(
+            run.execution.context()["context"]["results"]["lanes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn picker_and_merge_failures_follow_authored_transitions() {
+    for case in [
+        "all_failed",
+        "invalid",
+        "failed_lane",
+        "picker_error",
+        "merge_error",
+    ] {
+        let mut run = picking(true);
+        reject(&mut run, "fe");
+        if case == "all_failed" {
+            reject(&mut run, "be");
+        } else {
+            complete(&mut run, "be", result("be"));
+            match case {
+                "invalid" => complete(&mut run, "picker", json!({"output":"elsewhere"})),
+                "failed_lane" => complete(&mut run, "picker", json!({"output":"frontend"})),
+                "picker_error" => reject(&mut run, "picker"),
+                _ => {
+                    complete(&mut run, "picker", json!({"output":"backend"}));
+                    reject(&mut run, "apply");
+                }
+            }
+        }
+        assert_eq!(run.execution.value(), "handler", "{case}");
+        assert_eq!(
+            run.execution
+                .history()
+                .iter()
+                .any(|v| v.work.src == "bruk.merge"),
+            case == "merge_error"
+        );
+    }
+}
