@@ -199,8 +199,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     app.wait_for("api-gateway · Issues & intake").unwrap();
     assert!(app.screen().shows("Project settings"));
     assert!(app.screen().shows("Intakes"));
-    assert!(app.screen().shows("GitHub"));
-    assert!(app.screen().shows("Module \u{b7} GitHub"));
+    assert!(app.screen().matches("id:ps-source-edit-github").unwrap());
 
     // Switch to another project's Work queue and verify "Edit intake rules" opens that project's settings.
     app.press("role:button[marketing-site]").unwrap();
@@ -211,7 +210,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     app.press("role:button[Edit intake rules]").unwrap();
     app.wait_for("marketing-site · Issues & intake").unwrap();
     assert!(app.screen().shows("Intakes"));
-    assert!(app.screen().shows("GitHub"));
+    assert!(app.screen().matches("id:ps-source-edit-github").unwrap());
     // The repository pull requests go to is under General.
     app.press("id:ps-tab-general").unwrap();
     app.wait_for("id:ps-github-repo").unwrap();
@@ -1094,16 +1093,10 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
                 <= layout.edges(&format!("text:{}", pair[1])).top
         );
     }
-    assert!(app.screen().shows("GitHub"));
-    assert!(
-        app.screen()
-            .shows("Issues and pull requests from one repository")
-    );
-    // Each source names the module that provides it.
-    assert!(app.screen().shows("Module \u{b7} GitHub"));
-    assert!(app.screen().shows("It's a Plan"));
-    assert!(app.screen().shows("Issues from one It's a Plan project"));
-    assert!(app.screen().shows("Module \u{b7} It's a Plan"));
+    assert!(app.screen().matches("id:ps-source-edit-github").unwrap());
+    assert!(app.screen().shows("Add It's a Plan"));
+    assert!(!app.screen().matches("id:ps-update-working-label").unwrap());
+    app.press("id:ps-source-edit-github").unwrap();
     assert!(
         app.screen()
             .matches("id:ps-project-controls >> text:2")
@@ -1168,11 +1161,11 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
 
     // Switch issue source to It's a Plan, whose issues no pull request closes, so linking one
     // isn't offered, and back to the already verified GitHub connection.
-    app.press("id:ps-source-itsaplan").unwrap();
+    app.press("id:ps-source-add-itsaplan").unwrap();
     app.wait_for_gone("id:ps-update-link-pr", std::time::Duration::from_secs(10))
         .unwrap();
     assert!(app.screen().shows("Ready to verify · press Test & Sync"));
-    app.press("id:ps-source-github").unwrap();
+    app.press("id:ps-source-edit-github").unwrap();
     app.wait_for("id:ps-update-link-pr").unwrap();
     assert!(
         app.screen()
@@ -1188,7 +1181,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
         assert_eq!(app.screen().count(control).unwrap(), 1);
     }
     // Toggle the trusted-author, auto-start and issue-update controls.
-    app.press("id:ps-trusted-authors-checkbox-github").unwrap();
+    app.press("id:ps-trusted-authors-checkbox").unwrap();
     app.press("id:ps-auto-start-checkbox").unwrap();
     app.press("id:ps-update-working-label").unwrap();
     app.press("id:ps-update-link-pr").unwrap();
@@ -1471,6 +1464,7 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
     // Issues & intake: no issue comment option.
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("api-gateway · Issues & intake").unwrap();
+    app.press("id:ps-source-edit-github").unwrap();
     assert!(
         app.screen()
             .shows("Add the label agent-working while a run is active")
@@ -2181,6 +2175,7 @@ exit 0
         // The GitHub module's settings start from the repository's `acme/billing-api` origin.
         app.press_key("mod+shift+,").unwrap();
         app.wait_for("billing-api · Issues & intake").unwrap();
+        app.press("id:ps-source-edit-github").unwrap();
         app.wait_for("id:ps-source-setting-repository").unwrap();
         assert_eq!(
             app.screen()
@@ -2310,6 +2305,7 @@ exit 0
         std::fs::write(&unauthorized, "").unwrap();
         reopened.press_key("mod+shift+,").unwrap();
         reopened.wait_for("billing-api · Issues & intake").unwrap();
+        reopened.press("id:ps-source-edit-github").unwrap();
         reopened
             .wait_for("id:ps-source-setting-repository")
             .unwrap();
@@ -2349,6 +2345,7 @@ fn github_settings_saved_before_the_module_become_its_settings() {
     let mut app = start_with_db(db_path);
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("legacy-api · Issues & intake").unwrap();
+    app.press("id:ps-source-edit-github").unwrap();
     app.wait_for("id:ps-source-setting-repository").unwrap();
     assert_eq!(
         app.screen()
@@ -2936,14 +2933,19 @@ mod its_a_plan {
         // project, in that order, and linking pull requests isn't offered.
         app.press_key("mod+shift+,").unwrap();
         app.wait_for("web · Issues & intake").unwrap();
-        app.wait_for_within("id:ps-source-itsaplan", WAIT).unwrap();
-        assert!(app.screen().shows("Issues from one It's a Plan project"));
-        assert!(app.screen().shows("Module \u{b7} It's a Plan"));
+        app.wait_for_within("id:ps-source-add-itsaplan", WAIT)
+            .unwrap();
+        app.press("id:ps-source-edit-github").unwrap();
         assert!(app.screen().matches("id:ps-update-link-pr").unwrap());
         // GitHub's page reads itself first, and the press waits for it to be drawn again.
         app.wait_for_within("id:ps-source-setting-repository", WAIT)
             .unwrap();
-        app.press("id:ps-source-itsaplan").unwrap();
+        // Add GitHub's intake before adding the second connection.
+        app.press("id:ps-add-rule-btn").unwrap();
+        app.wait_for("id:ps-new-rule-workflow").unwrap();
+        app.clear("id:ps-new-rule-workflow").unwrap();
+        app.press("id:ps-rule-save").unwrap();
+        app.press("id:ps-source-add-itsaplan").unwrap();
         app.wait_for_within("id:ps-source-setting-project", WAIT)
             .unwrap();
         app.wait_until_idle().unwrap();
@@ -3114,6 +3116,7 @@ mod its_a_plan {
         // A key picked for the project is the one its syncs use.
         app.press_key("mod+shift+,").unwrap();
         app.wait_for("web · Issues & intake").unwrap();
+        app.press("id:ps-source-edit-itsaplan").unwrap();
         app.wait_for_within("id:ps-source-setting-api_key", WAIT)
             .unwrap();
         app.press("id:ps-source-setting-api_key").unwrap();
@@ -3146,7 +3149,7 @@ mod its_a_plan {
         assert!(sent.iter().all(|(_, key)| key == PROJECT_KEY), "{sent:?}");
 
         // Back on GitHub, linking pull requests is offered again, and it syncs from GitHub.
-        app.press("id:ps-source-github").unwrap();
+        app.press("id:ps-source-edit-github").unwrap();
         app.wait_for_within("id:ps-source-setting-repository", WAIT)
             .unwrap();
         app.wait_until_idle().unwrap();
@@ -3154,11 +3157,6 @@ mod its_a_plan {
         app.type_text("id:ps-source-setting-repository", "acme/web")
             .unwrap();
         app.press("id:ps-source-setting-repository-save").unwrap();
-        // Without a GitHub intake Test & Sync only verifies the connection.
-        app.press("id:ps-add-rule-btn").unwrap();
-        app.wait_for("id:ps-new-rule-workflow").unwrap();
-        app.clear("id:ps-new-rule-workflow").unwrap();
-        app.press("id:ps-rule-save").unwrap();
         app.press("id:ps-source-sync-btn-github").unwrap();
         app.wait_for_within(
             "Connected \u{b7} 0 open issues \u{b7} synced just now",
@@ -3189,6 +3187,9 @@ mod its_a_plan {
             app.screen()
                 .shows("Connected · 0 open issues · synced just now")
         );
+        // GitHub is the second connection. Editing it must leave both Plan switches on.
+        app.press("id:ps-trusted-authors-checkbox").unwrap();
+        app.press("id:ps-update-working-label").unwrap();
         app.press("id:ps-update-link-pr").unwrap();
         wait_until(
             &mut app,
@@ -3200,6 +3201,67 @@ mod its_a_plan {
                     .unwrap()
                     .is_some_and(|settings| !settings.link_pr_closes_issue)
             },
+        );
+
+        drop(app);
+        let mut reopened =
+            start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
+        reopened.press_key("mod+shift+,").unwrap();
+        reopened.wait_for("web · Issues & intake").unwrap();
+        reopened.press("id:ps-source-edit-github").unwrap();
+        reopened
+            .wait_for_within("id:ps-source-setting-repository", WAIT)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .screen()
+                .input_text("id:ps-source-setting-repository")
+                .unwrap(),
+            Some("acme/web")
+        );
+        reopened.press("id:ps-source-edit-itsaplan").unwrap();
+        // The test secret store is ephemeral, so verify the saved project ref and key selection.
+        reopened
+            .wait_for_within("It's a Plan · acme.MKT", WAIT)
+            .unwrap();
+        reopened.wait_for_within("WEB_PLAN_KEY", WAIT).unwrap();
+        assert!(
+            !reopened
+                .screen()
+                .matches("id:ps-source-setting-repository")
+                .unwrap()
+        );
+        assert_eq!(
+            reopened
+                .screen()
+                .count("id:ps-trusted-authors-checkbox")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .screen()
+                .count("id:ps-update-working-label")
+                .unwrap(),
+            1
+        );
+        let saved = ProjectDatabase::open(&db_path)
+            .unwrap()
+            .load_project_settings(project_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.sources.first().unwrap().module_source_id, "itsaplan");
+        for (module, enabled) in [("github", false), ("itsaplan", true)] {
+            let source = saved.sources.by_module(module).unwrap();
+            assert_eq!(source.settings.trusted_authors_only, enabled);
+            assert_eq!(source.settings.add_working_label, enabled);
+        }
+        reopened.press("id:ps-source-edit-itsaplan").unwrap();
+        assert!(
+            !reopened
+                .screen()
+                .matches("id:ps-update-working-label")
+                .unwrap()
         );
     }
 }
@@ -5175,6 +5237,7 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
 
     // Name the repository on the GitHub module's settings, and add an optional assignee search
     // filter (`assignee:factory-bot`).
+    app.press("id:ps-source-edit-github").unwrap();
     app.wait_for("id:ps-source-setting-repository").unwrap();
     app.type_text("id:ps-source-setting-repository", "acme/filters-demo")
         .unwrap();
@@ -5222,6 +5285,7 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
     // Let anyone's issues in and sync again: #503 is queued too.
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("filters-demo · Issues & intake").unwrap();
+    app.press("id:ps-source-edit-github").unwrap();
     app.press("id:ps-trusted-authors-checkbox").unwrap();
     app.press("id:ps-source-sync-btn-github").unwrap();
     app.wait_for("Synced acme/filters-demo — 3 open (3 ready, 1 newly queued, 0 unmatched)")
@@ -5278,6 +5342,7 @@ fi
     // Every open issue labeled agent-ready goes to Fix issue; the first sync reads both.
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("billing-api · Issues & intake").unwrap();
+    app.press("id:ps-source-edit-github").unwrap();
     app.wait_for("id:ps-source-setting-repository").unwrap();
     app.type_text("id:ps-source-setting-repository", "acme/billing-api")
         .unwrap();
@@ -7695,24 +7760,19 @@ fn a_long_intake_workflow_and_trusted_host_are_cut_inside_their_rows() {
     assert!(layout.edges(&name).right <= layout.edges(&remove).left);
     layout.assert_one_line(&format!("id:ps-rule-workflow-{fallback_id}"));
 
-    // A source's title keeps to one line beside its radio circle in its card at 1100 points, and
-    // at 740 points it's cut with an ellipsis, the radio circle still on the card.
-    let (card, title, radio) = (
-        "id:ps-source-itsaplan",
-        "id:ps-source-itsaplan-title",
-        "id:ps-source-itsaplan-radio",
-    );
+    // Both source actions remain on the row when the window narrows.
     let check = |layout: &Layout| {
-        layout.assert_inside(title, card);
-        layout.assert_inside(radio, card);
-        assert!(layout.edges(title).right <= layout.edges(radio).left);
+        let row = "id:ps-source-status-github";
+        let title = "id:ps-source-title-github";
+        let edit = "id:ps-source-edit-github";
+        layout.assert_inside(title, row);
+        layout.assert_inside(edit, row);
+        layout.assert_inside("id:ps-source-sync-btn-github", row);
+        assert!(layout.edges(title).right <= layout.edges(edit).left);
     };
     check(&layout);
-    layout.assert_one_line(title);
     app.set_viewport(Size::new(px(740.0), px(920.0))).unwrap();
-    let layout = Layout::of(app.screen());
-    check(&layout);
-    layout.assert_truncated(title, EllipsizeMode::Tail);
+    check(&Layout::of(app.screen()));
     app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
 
     app.press("id:ps-tab-agents-limits").unwrap();

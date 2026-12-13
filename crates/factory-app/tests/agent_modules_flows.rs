@@ -6644,6 +6644,7 @@ fn the_trusted_authors_switch_and_unmatched_speak_in_the_sources_words() {
     app.press_key("mod+shift+,").unwrap();
     app.wait_for_within("intake-words · Issues & intake", WAIT)
         .unwrap();
+    app.press("id:ps-source-edit-test-issues").unwrap();
     let screen = app.screen();
     assert!(screen.shows("Only queue issues from trusted authors"));
     assert!(screen.shows(

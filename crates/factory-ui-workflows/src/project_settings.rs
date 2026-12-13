@@ -190,9 +190,6 @@ fn settings_content_pane() -> impl IntoElement {
 // --- Issues & Intake ---------------------------------------------------------------------
 
 fn issues_and_intake_tab() -> impl IntoElement {
-    // Created once, outside anything drawn again, so typed text survives redraws.
-    let form = SettingsFormState::new();
-
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view()
             .flex_1()
@@ -200,7 +197,7 @@ fn issues_and_intake_tab() -> impl IntoElement {
             .py(px(22.0))
             .gap(px(20.0))
             .child(intakes_section())
-            .child(sources_section(form))
+            .child(sources_section())
             .child(completion::section())
             .child(project_controls())
             .child(settings_messages_strip()),
@@ -233,225 +230,48 @@ fn clause_for(id: &str, value: String, negated: bool) -> IssueFilterClause {
     }
 }
 
-fn sources_section(form: SettingsFormState) -> impl IntoElement {
+#[derive(Clone, Copy)]
+struct SourceEditor {
+    // A module can contribute at most one connection per project.
+    open: Signal<Option<(String, String)>>,
+    form: SettingsFormState,
+}
+
+impl SourceEditor {
+    fn toggle(self, project: &str, module: &str) {
+        let key = (project.to_owned(), module.to_owned());
+        self.form.reset();
+        self.open.update(|open| {
+            *open = (open.as_ref() != Some(&key)).then_some(key);
+        });
+    }
+}
+
+fn sources_section() -> impl IntoElement {
+    let editor = SourceEditor {
+        open: signal(None),
+        form: SettingsFormState::new(),
+    };
     view()
         .gap(px(12.0))
         .child(section_heading(
             "Sources",
-            "Choose a source to configure its connection for this project.",
+            "Manage each connection and how Bruk handles its issues.",
         ))
-        .child(dynamic(move || {
-            let selected = store::active_project_settings().issue_source();
-            let mut cards = view().flex_row().gap(px(12.0));
-            let sources = store::issue_sources();
-            for source in &sources {
-                let id = source.descriptor.id.as_str().to_owned();
-                let kind = IssueSourceKind::Module(id.clone());
-                cards = cards.child(source_option_card(SourceCard {
-                    test_id: format!("ps-source-{id}"),
-                    badge: source.descriptor.badge.clone(),
-                    title: source.descriptor.name.clone(),
-                    description: source.descriptor.description.clone(),
-                    module: Some(source.module_name.clone()),
-                    selected: selected.as_ref() == Some(&kind),
-                    disabled: false,
-                    kind,
-                }));
-            }
-            // The project's source when no module that is on offers it any more.
-            let Some(selected) = selected else {
-                return cards;
-            };
-            let id = selected.module_source();
-            if !sources.iter().any(|s| s.descriptor.id.as_str() == id) {
-                cards = cards.child(source_option_card(SourceCard {
-                    test_id: format!("ps-source-{id}"),
-                    badge: "?".to_owned(),
-                    title: id.to_owned(),
-                    description: store::issue_source_unavailable(&selected)
-                        .unwrap_or_else(|| "Starting modules\u{2026}".to_owned()),
-                    module: None,
-                    selected: true,
-                    disabled: true,
-                    kind: selected.clone(),
-                }));
-            }
-            cards
-        }))
-        .child(when(
-            || store::active_project_settings().sources.first().is_none(),
-            || {
-                text("No sources yet. Set up a source before adding an intake.")
-                    .text_size(px(12.0))
-                    .text_color(palette::text_muted())
-            },
-        ))
-        .child(when(
-            || store::active_project_settings().sources.first().is_some(),
-            move || {
-                view()
-                    .gap(px(12.0))
-                    .child(dynamic(move || module_source_details(form)))
-                    .child(trusted_authors_card())
-                    .child(update_issue_fieldset())
-            },
-        ))
+        .child(dynamic(move || module_source_details(editor)))
 }
 
-struct SourceCard {
-    test_id: String,
-    badge: String,
-    title: String,
-    description: String,
-    /// The module the source comes from, named on the card.
-    module: Option<String>,
-    selected: bool,
-    disabled: bool,
-    kind: IssueSourceKind,
-}
-
-fn source_option_card(card: SourceCard) -> impl IntoElement {
-    let SourceCard {
-        test_id,
-        badge,
-        title,
-        description,
-        module,
-        selected,
-        disabled,
-        kind,
-    } = card;
-    let bg = if selected {
-        palette::card_selected_bg()
-    } else {
-        palette::card_bg()
-    };
-    let border = if selected {
-        palette::card_selected_border()
-    } else {
-        palette::border_color()
-    };
-    let title_color = if disabled {
-        palette::text_muted()
-    } else {
-        palette::text_primary()
-    };
-
-    let mut body = button()
-        .test_id(&test_id)
-        .accessibility_label(title.clone())
-        .disabled(disabled)
-        .on_press(move || store::set_project_issue_source(kind.clone()))
-        .flex_1()
-        .min_w(px(0.0))
-        .p(px(14.0))
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .items_start()
-        .gap(px(8.0))
-        .hover(move |s| {
-            if selected || disabled {
-                s
-            } else {
-                s.bg(palette::card_inset_bg())
-            }
-        })
-        .active(|s| s.opacity(0.9))
-        .disabled_style(|s| s.opacity(0.65))
-        // A long title is cut with an ellipsis, so the radio circle stays on the card.
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .flex_shrink(1.0)
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded(px(6.0))
-                                .flex_shrink_0()
-                                .items_center()
-                                .justify_center()
-                                .bg(palette::provider_badge_bg())
-                                .child(
-                                    text(badge)
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(title_color),
-                                ),
-                        )
-                        .child(
-                            text(title)
-                                .test_id(&format!("{test_id}-title"))
-                                .shrink_and_truncate()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(title_color),
-                        ),
-                )
-                .child(radio_circle(selected, disabled).test_id(&format!("{test_id}-radio"))),
-        )
-        .child(
-            text(description)
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
-        );
-    if let Some(module) = module {
-        body = body.child(
-            text(format!("Module \u{b7} {module}"))
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_muted()),
-        );
-    }
-    body
-}
-
-fn radio_circle(selected: bool, disabled: bool) -> View {
-    let outer = view()
-        .w(px(16.0))
-        .h(px(16.0))
-        .rounded_full()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center();
-
-    if selected {
-        outer.bg(palette::nav_active_bg()).child(
-            view()
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded_full()
-                .bg(palette::nav_active_fg()),
-        )
-    } else {
-        outer
-            .border_1()
-            .border_color(if disabled {
-                palette::divider_color()
-            } else {
-                palette::border_color()
-            })
-            .bg(palette::card_inset_bg())
-    }
-}
-
-/// Keep all connections visible while the picker selects which settings to edit.
-fn module_source_details(form: SettingsFormState) -> impl IntoElement {
+fn module_source_details(editor: SourceEditor) -> impl IntoElement {
     let settings = store::active_project_settings();
     let mut details = view().gap(px(12.0));
-    for (index, source) in settings.sources.iter().enumerate() {
+    if settings.sources.first().is_none() {
+        details = details.child(
+            text("No sources yet. Set up a source before adding an intake.")
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        );
+    }
+    for source in settings.sources.iter() {
         let module = &source.module_source_id;
         store::ensure_issue_source_page(module);
         let page = store::issue_source_page(module);
@@ -463,27 +283,11 @@ fn module_source_details(form: SettingsFormState) -> impl IntoElement {
                 .schema
                 .as_ref()
                 .is_none_or(|schema| schema.check_values(&page.values).is_empty());
-        if index == 0 && unavailable.is_none() {
-            if let Some(schema) = page.schema.clone() {
-                let module = module.clone();
-                details = details.child(
-                    SettingsForm::new("ps-source-setting", schema, page.values.clone(), form)
-                        .problems(page.problems.clone())
-                        .secret_choices(store::pickable_secrets())
-                        .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
-                        .on_change(move |field, value| {
-                            store::set_issue_source_setting(&module, field, value)
-                        })
-                        .render(),
-                );
-            } else if page.loading {
-                details = details.child(
-                    text("Loading the source’s settings…")
-                        .text_size(px(12.5))
-                        .text_color(palette::text_muted()),
-                );
-            }
-        }
+        let project = settings.project_name.clone();
+        let editing = editor.open.with(|open| {
+            open.as_ref()
+                .is_some_and(|(name, id)| name == &project && id == module)
+        });
         let name = store::issue_source(module).map_or_else(
             || match module.as_str() {
                 factory_types::GITHUB_ISSUE_SOURCE => "GitHub".to_owned(),
@@ -512,7 +316,15 @@ fn module_source_details(form: SettingsFormState) -> impl IntoElement {
             Some(value) => format!("{name} · {value}"),
             None => name,
         };
-        details = details.child(source_status_card(source, title, complete));
+        let edit_module = module.clone();
+        details = details.child(source_status_card(
+            source,
+            title,
+            complete,
+            editing,
+            move || editor.toggle(&project, &edit_module),
+        ));
+        let available = unavailable.is_none();
         if let Some(why) = unavailable {
             details = details.child(
                 text(why)
@@ -528,6 +340,50 @@ fn module_source_details(form: SettingsFormState) -> impl IntoElement {
                     .text_color(palette::destructive_text()),
             );
         }
+        if editing && available {
+            if let Some(schema) = page.schema {
+                let module = module.clone();
+                details = details.child(
+                    SettingsForm::new("ps-source-setting", schema, page.values, editor.form)
+                        .problems(page.problems)
+                        .secret_choices(store::pickable_secrets())
+                        .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
+                        .on_change(move |field, value| {
+                            store::set_issue_source_setting(&module, field, value)
+                        })
+                        .render(),
+                );
+            } else if page.loading {
+                details = details.child(
+                    text("Loading the source’s settings…")
+                        .text_size(px(12.5))
+                        .text_color(palette::text_muted()),
+                );
+            }
+        }
+        if editing {
+            details = details
+                .child(trusted_authors_card(source))
+                .child(update_issue_fieldset(&settings, source));
+        }
+    }
+    for info in store::issue_sources() {
+        let module = info.descriptor.id.as_str().to_owned();
+        if settings.sources.by_module(&module).is_some() {
+            continue;
+        }
+        let project = settings.project_name.clone();
+        let label = format!("Add {}", info.descriptor.name);
+        details = details.child(
+            view().items_start().child(
+                factory_ui_common::settings_form::secondary_button(label.clone(), move || {
+                    store::set_project_issue_source(IssueSourceKind::Module(module.clone()));
+                    editor.toggle(&project, &module);
+                })
+                .test_id(&format!("ps-source-add-{}", info.descriptor.id.as_str()))
+                .accessibility_label(label),
+            ),
+        );
     }
     details
 }
@@ -536,6 +392,8 @@ fn source_status_card(
     source: &factory_config::ProjectSource,
     title: String,
     complete: bool,
+    editing: bool,
+    on_edit: impl Fn() + 'static,
 ) -> impl IntoElement {
     let now = factory_github::github::current_unix_seconds();
     let status_text = source.settings.status_text_at(now);
@@ -544,12 +402,15 @@ fn source_status_card(
     let source_id = source.id.clone();
     let syncing = store::project_issue_source_syncing(&source_id);
     let action = if syncing { "Syncing…" } else { "Test & Sync" };
+    let edit = if editing { "Done" } else { "Edit" };
     let mut summary = view()
         .flex_1()
         .min_w(px(0.0))
         .gap(px(4.0))
         .child(
             text(title.clone())
+                .test_id(&format!("ps-source-title-{}", source_id.as_str()))
+                .shrink_and_truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .text_size(px(13.0)),
         )
@@ -584,6 +445,11 @@ fn source_status_card(
         .px(px(16.0))
         .py(px(11.0))
         .child(summary)
+        .child(
+            factory_ui_common::settings_form::secondary_button(edit.to_owned(), on_edit)
+                .test_id(&format!("ps-source-edit-{}", source_id.as_str()))
+                .accessibility_label(format!("{edit} {title}")),
+        )
         .child(
             button()
                 .test_id(&format!("ps-source-sync-btn-{}", source_id.as_str()))
@@ -1423,67 +1289,50 @@ fn intake_rule_row(order: usize, rule: &ProjectIntake) -> impl IntoElement {
 /// What's under the trusted authors switch when the project's source has nothing of its own to say.
 const TRUSTED_AUTHORS_NOTE: &str = "Anyone can open an issue. Issues from others wait in Unmatched, where you can still queue them yourself.";
 
-fn trusted_authors_card() -> impl IntoElement {
-    dynamic(|| {
-        let settings = store::active_project_settings();
-        let multiple = settings.sources.iter().nth(1).is_some();
-        let mut cards = view().gap(px(12.0));
-        for source in settings.sources.iter() {
-            let id = source.id.clone();
-            let info = store::issue_source(&source.module_source_id);
-            let descriptor = info.as_ref().map(|info| &info.descriptor);
-            let trusted =
-                descriptor.map_or(DEFAULT_TRUSTED_AUTHORS, |d| d.trusted_authors_phrase());
-            let note = descriptor
-                .and_then(|d| d.trusted_authors_note())
-                .unwrap_or(TRUSTED_AUTHORS_NOTE)
-                .to_owned();
-            let mut title = format!("Only queue issues from {trusted}");
-            let mut test_id = "ps-trusted-authors-checkbox".to_owned();
-            if multiple {
-                let name = descriptor.map_or(source.module_source_id.as_str(), |d| d.name.as_str());
-                title = format!("{name} · {title}");
-                test_id = format!("{test_id}-{}", id.as_str());
-            }
-            cards = cards.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .px(px(16.0))
-                    .py(px(13.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(palette::border_color())
-                    .bg(palette::card_bg())
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(2.0))
-                            .child(
-                                text(title.clone())
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette::text_primary()),
-                            )
-                            .child(
-                                text(note)
-                                    .text_size(px(11.5))
-                                    .text_color(palette::text_muted()),
-                            ),
-                    )
-                    .child(macos_checkbox(
-                        &test_id,
-                        title,
-                        source.settings.trusted_authors_only,
-                        move || store::toggle_project_trusted_authors_only(&id),
-                    )),
-            );
-        }
-        cards
-    })
+fn trusted_authors_card(source: &factory_config::ProjectSource) -> impl IntoElement {
+    let id = source.id.clone();
+    let info = store::issue_source(&source.module_source_id);
+    let descriptor = info.as_ref().map(|info| &info.descriptor);
+    let trusted = descriptor.map_or(DEFAULT_TRUSTED_AUTHORS, |d| d.trusted_authors_phrase());
+    let note = descriptor
+        .and_then(|d| d.trusted_authors_note())
+        .unwrap_or(TRUSTED_AUTHORS_NOTE)
+        .to_owned();
+    let title = format!("Only queue issues from {trusted}");
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .px(px(16.0))
+        .py(px(13.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    text(title.clone())
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text(note)
+                        .text_size(px(11.5))
+                        .text_color(palette::text_muted()),
+                ),
+        )
+        .child(macos_checkbox(
+            "ps-trusted-authors-checkbox",
+            title,
+            source.settings.trusted_authors_only,
+            move || store::toggle_project_trusted_authors_only(&id),
+        ))
 }
 
 fn runs_at_once_row(limit: u32) -> impl IntoElement {
@@ -1530,63 +1379,58 @@ fn project_controls() -> impl IntoElement {
     })
 }
 
-fn update_issue_fieldset() -> impl IntoElement {
-    dynamic(|| {
-        let settings = store::active_project_settings();
-        let mut fields = view()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_bg())
-            .px(px(16.0))
-            .pt(px(18.0))
-            .pb(px(14.0))
-            .gap(px(11.0))
-            .child(checkbox_line(
-                "ps-update-working-label",
-                "Add the label agent-working while a run is active",
-                settings
-                    .sources
-                    .first()
-                    .is_some_and(|s| s.settings.add_working_label),
-                store::toggle_project_add_working_label,
-            ));
-        // Saved, but runs don't post this comment yet.
-        if factory_flags::pending_settings() {
-            fields = fields.child(checkbox_line(
-                "ps-update-comment-summary",
-                "Comment with the run link and the final summary",
-                settings.comment_with_run_summary,
-                store::toggle_project_comment_summary,
-            ));
-        }
-        // Only a GitHub Issues source's issues can be closed by a pull request.
-        if settings
-            .issue_source()
-            .is_some_and(|s| s.pull_requests_close_issues())
-        {
-            fields = fields.child(checkbox_line(
-                "ps-update-link-pr",
-                "Link the pull request so merging closes the issue",
-                settings.link_pr_closes_issue,
-                store::toggle_project_link_pr_closes_issue,
-            ));
-        }
-        view().relative().pt(px(9.0)).child(fields).child(
-            view()
-                .absolute()
-                .top(px(0.0))
-                .left(px(12.0))
-                .px(px(6.0))
-                .bg(palette::canvas_bg())
-                .child(
-                    text("Update the issue as work moves")
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                ),
-        )
-    })
+fn update_issue_fieldset(
+    settings: &factory_config::ProjectSettings,
+    source: &factory_config::ProjectSource,
+) -> impl IntoElement {
+    let id = source.id.clone();
+    let mut fields = view()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .px(px(16.0))
+        .pt(px(18.0))
+        .pb(px(14.0))
+        .gap(px(11.0))
+        .child(checkbox_line(
+            "ps-update-working-label",
+            "Add the label agent-working while a run is active",
+            source.settings.add_working_label,
+            move || store::toggle_project_add_working_label(&id),
+        ));
+    // Saved, but runs don't post this comment yet.
+    if factory_flags::pending_settings() {
+        fields = fields.child(checkbox_line(
+            "ps-update-comment-summary",
+            "Comment with the run link and the final summary",
+            settings.comment_with_run_summary,
+            store::toggle_project_comment_summary,
+        ));
+    }
+    // Only a GitHub Issues source's issues can be closed by a pull request.
+    if IssueSourceKind::Module(source.module_source_id.clone()).pull_requests_close_issues() {
+        fields = fields.child(checkbox_line(
+            "ps-update-link-pr",
+            "Link the pull request so merging closes the issue",
+            settings.link_pr_closes_issue,
+            store::toggle_project_link_pr_closes_issue,
+        ));
+    }
+    view().relative().pt(px(9.0)).child(fields).child(
+        view()
+            .absolute()
+            .top(px(0.0))
+            .left(px(12.0))
+            .px(px(6.0))
+            .bg(palette::canvas_bg())
+            .child(
+                text("Update the issue as work moves")
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary()),
+            ),
+    )
 }
 
 // --- General Tab ------------------------------------------------------------------------

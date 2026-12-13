@@ -55,6 +55,15 @@ pub struct SettingsFormState {
 }
 
 impl SettingsFormState {
+    /// Clear drafts and open controls before showing another connection's fields.
+    pub fn reset(self) {
+        self.drafts.set(BTreeMap::new());
+        self.errors.set(BTreeMap::new());
+        self.open_choice.set(None);
+        self.choice_filter.set(String::new());
+        self.confirming.set(None);
+    }
+
     pub fn new() -> Self {
         Self {
             drafts: signal(BTreeMap::new()),

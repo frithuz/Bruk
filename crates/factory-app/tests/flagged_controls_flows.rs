@@ -87,6 +87,7 @@ fn project_settings_and_preferences_offer_the_pending_settings() {
     // Issues & intake: the issue comment option.
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("api-gateway · Issues & intake").unwrap();
+    app.press("id:ps-source-edit-github").unwrap();
     assert!(
         app.screen()
             .shows("Comment with the run link and the final summary")

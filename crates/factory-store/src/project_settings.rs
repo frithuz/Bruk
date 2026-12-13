@@ -718,11 +718,11 @@ pub fn toggle_project_trusted_authors_only(source_id: &ProjectSourceId) {
     });
 }
 
-pub fn toggle_project_add_working_label() {
+pub fn toggle_project_add_working_label(source_id: &ProjectSourceId) {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {
             let settings = settings_state.ensure_project_settings_mut(core);
-            if let Some(source) = settings.sources.first_settings_mut() {
+            if let Some(source) = settings.sources.settings_mut(source_id) {
                 source.add_working_label = !source.add_working_label;
             }
             settings_state.persist_active_project_settings(core);
