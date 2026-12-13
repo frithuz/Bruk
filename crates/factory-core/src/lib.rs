@@ -45,9 +45,8 @@ pub use chat_attachment::{
 };
 pub use chat_git::{
     ChatApplyResult, ChatCommitResult, ChatCommitSummary, ChatGitError, ChatGitStatus,
-    ChatPullRequestRequest, ChatPullRequestResult, apply_chat_worktree_to_checkout,
-    commit_chat_changes, inspect_chat_git_status, open_chat_pull_request, open_dir_in_terminal,
-    open_url_in_browser,
+    apply_chat_worktree_to_checkout, commit_chat_changes, inspect_chat_git_status,
+    open_dir_in_terminal,
 };
 pub use dashboard::{
     DashboardDataset, DashboardGranularity, DashboardInsight, DashboardQuery, DashboardSnapshot,

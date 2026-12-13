@@ -1,5 +1,5 @@
-//! GitHub as the place a project's code lives: the `gh` CLI and the sign-in pull requests are
-//! opened with, the repository a project's `origin` points at, and how its name is written.
+//! GitHub as the place a project's code lives: the `gh` CLI and sign-in for merged pull
+//! request checks, the repository a project's `origin` points at, and how its name is written.
 //!
 //! Issues are a different matter: they come from the project's issue source, which for GitHub
 //! Issues is Bruk's GitHub module (`factory-module-github`).
@@ -33,7 +33,7 @@ pub const GH_DEBUG_ENV_VARS: [&str; 2] = ["GH_DEBUG", "DEBUG"];
 /// Label added to an issue while an agent run works on it, when the project asks for one.
 pub const AGENT_WORKING_LABEL: &str = "agent-working";
 
-/// How `gh` signs in to GitHub to open pull requests.
+/// How `gh` signs in to GitHub to check for merged pull requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitHubAuth {
     /// Use the user's existing `gh` CLI login session.
@@ -293,15 +293,6 @@ fn is_executable_file(path: &Path) -> bool {
     {
         true
     }
-}
-
-/// Keeps `gh`'s verbose output off for `cmd`, whatever the user's environment says, so its
-/// stderr never carries request headers or tokens.
-pub fn disable_gh_debug_output(cmd: &mut Command) -> &mut Command {
-    for var in GH_DEBUG_ENV_VARS {
-        cmd.env_remove(var);
-    }
-    cmd
 }
 
 /// Formats a relative sync label (e.g. `"synced just now"`, `"synced 3 min ago"`).

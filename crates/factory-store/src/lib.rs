@@ -77,7 +77,7 @@ pub use chats::composer::{
 pub use chats::git::{
     ActiveChatChanges, ChatGitSummary, active_chat_changes, apply_active_chat_to_checkout,
     ask_agent_to_commit_active_chat, chat_changes_open, open_active_chat_in_terminal,
-    open_active_chat_pr, open_active_chat_pr_url, refresh_active_chat_changes, toggle_chat_changes,
+    refresh_active_chat_changes, toggle_chat_changes,
 };
 pub use chats::prune::{
     can_prune_merged_worktrees, prune_merged_worktrees, pruning_merged_worktrees,
@@ -212,8 +212,8 @@ pub use project_settings::{
     step_project_permission_timeout, step_project_step_timeout, toggle_project_add_working_label,
     toggle_project_archived, toggle_project_auto_cleanup_worktrees,
     toggle_project_auto_reload_workflows, toggle_project_auto_start,
-    toggle_project_comment_summary, toggle_project_draft_prs, toggle_project_inherit_host_path,
-    toggle_project_intake, toggle_project_isolated_worktrees, toggle_project_load_dotenv,
+    toggle_project_comment_summary, toggle_project_inherit_host_path, toggle_project_intake,
+    toggle_project_isolated_worktrees, toggle_project_load_dotenv,
     toggle_project_require_approval_for_ci, toggle_project_trusted_authors_only,
     toggle_project_workflow, use_project_github_cli,
 };

@@ -3597,7 +3597,7 @@ fn wait_for_chat_git_status(app: &mut App) {
 
 #[cfg(unix)]
 #[test]
-fn chat_changes_drawer_inspects_diffs_applies_commits_and_opens_pr() {
+fn chat_changes_drawer_inspects_applies_and_commits_without_pr_controls() {
     let fake = Fake::ready();
     fake.script(|turn| {
         if turn.text.contains("create a git commit") {
@@ -3626,23 +3626,8 @@ fn chat_changes_drawer_inspects_diffs_applies_commits_and_opens_pr() {
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("changes-repo");
     init_repo(&repo_dir);
-    add_origin(&repo_dir, &temp.path().join("origin.git"));
-
-    // Opening the pull request goes through `gh`.
-    let bin_dir = temp.path().join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    let gh_log = temp.path().join("gh-calls.log");
-    write_fake_cli(
-        &bin_dir,
-        "gh",
-        &format!(
-            "#!/bin/sh\necho \"$*\" > '{}'\necho 'https://github.com/acme/changes-repo/pull/77'\n",
-            gh_log.display()
-        ),
-    );
-
     add_agents(&db_path, &[AgentProviderId::from_static("claude")]);
-    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.into_os_string());
+    let mut app = start_with_db(db_path);
     open_chats_for(&mut app, "changes-repo", &repo_dir);
 
     // Start a worktree chat and let the agent edit README.md + create hello.rs.
@@ -3695,20 +3680,21 @@ fn chat_changes_drawer_inspects_diffs_applies_commits_and_opens_pr() {
     app.wait_for("Branch diff · 2 files").unwrap();
     wait_for_chat_git_status(&mut app);
     assert!(app.screen().shows("1 commit ahead of main"));
+    assert!(!app.screen().shows("Open PR"));
+    assert!(!app.screen().shows("Pull request ready"));
+    for id in [
+        "chat-changes-pr-toggle",
+        "chat-pr-form",
+        "chat-pr-title-input",
+        "chat-pr-body-input",
+        "chat-pr-draft-toggle",
+        "chat-pr-submit",
+        "chat-pr-link-card",
+        "chat-pr-open-link",
+    ] {
+        assert!(!app.screen().matches(&format!("id:{id}")).unwrap(), "{id}");
+    }
     assert!(!app.screen().shows("Uncommitted changes"));
-
-    // Push branch and open a Pull Request via the inline PR form.
-    app.press("id:chat-changes-pr-toggle").unwrap();
-    app.wait_for("id:chat-pr-form").unwrap();
-    app.press("id:chat-pr-submit").unwrap();
-    app.wait_for("id:chat-pr-link-card").unwrap();
-    assert!(
-        app.screen()
-            .shows("https://github.com/acme/changes-repo/pull/77")
-    );
-    let gh_args = std::fs::read_to_string(&gh_log).unwrap();
-    assert!(gh_args.contains("pr create"));
-    assert!(gh_args.contains("Add hello module"));
 }
 
 #[test]

@@ -1,7 +1,7 @@
-//! The GitHub sign-in pull requests are opened with (Project Settings › General › Pull requests).
+//! GitHub sign-in for checking merged pull requests (Project Settings › General › Pull requests).
 
 use factory_github::GitHubAuth;
-use factory_secrets::{CancellationToken, SecretId, SecretRedactor, SecretResolver};
+use factory_secrets::{CancellationToken, SecretId, SecretResolver};
 use factory_types::IssueSourceAuthMode;
 use secrecy::ExposeSecret;
 
@@ -9,9 +9,9 @@ pub(crate) fn resolve_github_auth_off_thread(
     mode: IssueSourceAuthMode,
     pat_secret_id: Option<&SecretId>,
     resolver: &SecretResolver,
-) -> Result<(GitHubAuth, SecretRedactor), String> {
+) -> Result<GitHubAuth, String> {
     match mode {
-        IssueSourceAuthMode::GitHubCli => Ok((GitHubAuth::GitHubCli, SecretRedactor::empty())),
+        IssueSourceAuthMode::GitHubCli => Ok(GitHubAuth::GitHubCli),
         IssueSourceAuthMode::PersonalToken => {
             let Some(secret_id) = pat_secret_id else {
                 return Err(
@@ -30,8 +30,7 @@ pub(crate) fn resolve_github_auth_off_thread(
                         .to_owned(),
                 );
             }
-            let redactor = SecretRedactor::from_secrets([("internal", &secret)]);
-            Ok((GitHubAuth::PersonalToken(raw), redactor))
+            Ok(GitHubAuth::PersonalToken(raw))
         }
     }
 }

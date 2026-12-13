@@ -127,7 +127,6 @@ pub struct ProjectSettings {
     pub git_remote: String,
     pub branch_prefix: String,
     pub use_isolated_worktrees: bool,
-    pub open_prs_as_draft: bool,
     pub auto_cleanup_worktrees: bool,
     pub archived: bool,
 
@@ -291,7 +290,6 @@ impl ProjectSettings {
             git_remote: String::new(),
             branch_prefix: "agent/".to_owned(),
             use_isolated_worktrees: true,
-            open_prs_as_draft: false,
             auto_cleanup_worktrees: true,
             archived: false,
 
@@ -365,7 +363,6 @@ impl ProjectSettings {
             git_remote: "origin · git@github.com:acme/api-gateway.git".to_owned(),
             branch_prefix: "agent/".to_owned(),
             use_isolated_worktrees: true,
-            open_prs_as_draft: false,
             auto_cleanup_worktrees: true,
             archived: false,
 
@@ -535,12 +532,12 @@ impl ProjectSettings {
         }
     }
 
-    /// How pull requests sign in to GitHub, for the `Sign-in` row under General › Pull requests.
+    /// GitHub sign-in for merge checks, for the `Sign-in` row under General › Pull requests.
     pub fn sign_in_summary(&self) -> String {
         self.sign_in_summary_with_pat(None, None)
     }
 
-    /// The pull requests' GitHub sign-in, naming the selected GitHub PAT when available.
+    /// GitHub sign-in for merge checks, naming the selected GitHub PAT when available.
     pub fn sign_in_summary_with_pat(
         &self,
         pat_name: Option<&str>,
@@ -685,7 +682,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_chat_draft_preference_survives_saving_pull_request_settings() {
+    fn saving_drops_unused_pull_request_settings() {
         let mut json =
             serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
         json["open_prs_as_draft"] = true.into();
@@ -693,9 +690,8 @@ mod tests {
         json["require_review_before_pr"] = true.into();
 
         let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
-        assert!(loaded.open_prs_as_draft);
         let saved = serde_json::to_value(loaded).unwrap();
-        assert_eq!(saved["open_prs_as_draft"], true);
+        assert!(saved.get("open_prs_as_draft").is_none());
         assert!(saved.get("link_pr_closes_issue").is_none());
         assert!(saved.get("require_review_before_pr").is_none());
     }

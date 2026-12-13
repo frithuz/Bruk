@@ -23,8 +23,7 @@ use crate::state::core;
 impl Chats {
     /// Whether the chat `chat_id` has to wait while prune checks its worktree, saying so when it
     /// does. Prune may be removing the worktree and archiving the chat, so deleting or archiving
-    /// the chat, opening a pull request from it or applying it to the checkout meanwhile would
-    /// race it.
+    /// the chat or applying its changes to the checkout meanwhile would race it.
     pub(crate) fn refuse_while_pruning(&self, shell: &mut Shell, chat_id: &str) -> bool {
         if !self.chats_pruning.contains(chat_id) {
             return false;
@@ -228,7 +227,7 @@ pub fn prune_merged_worktrees() {
             // Without `gh` (or its auth), only merges git can see locally count.
             let github = resolve_github_auth_off_thread(auth_mode, pat_id.as_ref(), &resolver)
                 .ok()
-                .and_then(|(github_auth, _)| {
+                .and_then(|github_auth| {
                     resolve_gh_binary(path_env.as_deref())
                         .ok()
                         .map(|gh_binary| GitHubPullRequestLookup {

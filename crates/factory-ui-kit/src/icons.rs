@@ -369,7 +369,7 @@ pub fn git_commit(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     .text_color(color)
 }
 
-/// Pull request icon for opening a PR from a chat branch.
+/// Pull request icon.
 pub fn git_pr(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.5" cy="3.8" r="1.5"/><circle cx="4.5" cy="12.2" r="1.5"/><circle cx="11.5" cy="12.2" r="1.5"/><path d="M4.5 5.3v5.4"/><path d="M9 3.8h1.3a1.2 1.2 0 0 1 1.2 1.2v5.7"/><path d="M10.2 2.4 8.6 3.8l1.6 1.4"/></svg>"#,
@@ -378,7 +378,7 @@ pub fn git_pr(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     .text_color(color)
 }
 
-/// External link arrow icon for opening a PR URL in the browser.
+/// External link arrow icon.
 pub fn external_link(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5H4a1.2 1.2 0 0 0-1.2 1.2V12A1.2 1.2 0 0 0 4 13.2h7.3a1.2 1.2 0 0 0 1.2-1.2V9.5"/><path d="M9.2 2.8h4v4"/><path d="M13 3 7.5 8.5"/></svg>"#,

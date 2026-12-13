@@ -755,7 +755,6 @@ impl AppState {
                 chat_git_busy: BTreeSet::new(),
                 chat_git_errors: BTreeMap::new(),
                 chat_git_feedback: BTreeMap::new(),
-                chat_pr_urls: BTreeMap::new(),
                 worktree_prune_projects: BTreeSet::new(),
                 chats_pruning: BTreeSet::new(),
                 deleted_chat_turns: BTreeMap::new(),

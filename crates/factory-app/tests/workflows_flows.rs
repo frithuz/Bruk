@@ -904,12 +904,17 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     app.wait_for("marketing-site · Issues & intake").unwrap();
     assert!(app.screen().shows("Intakes"));
     assert!(app.screen().matches("id:ps-source-edit-github").unwrap());
-    // The repository pull requests go to is under General.
+    // The repository and sign-in for merge checks are under General.
     app.press("id:ps-tab-general").unwrap();
     app.wait_for("id:ps-github-repo").unwrap();
     assert_eq!(
         app.screen().input_text("id:ps-github-repo").unwrap(),
         Some("acme/marketing-site")
+    );
+    assert!(app.screen().matches("id:ps-sign-in-row").unwrap());
+    assert!(
+        !app.screen()
+            .shows("Open pull requests as drafts by default")
     );
 }
 

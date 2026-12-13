@@ -1,9 +1,9 @@
-//! Git inspection, diff capture, commit, pull request, and checkout-apply actions for Chats.
+//! Git inspection, diff capture, commit, and checkout-apply actions for Chats.
 //!
 //! Chats can work either in the project's own checkout or in an isolated git worktree under
 //! `chats/<chat-id>/worktree`. This module inspects both working-tree changes (staged, unstaged,
 //! and untracked) and branch commits ahead of the base branch, and provides safe git operations
-//! to commit changes, push & open a GitHub pull request, or apply worktree changes back to the
+//! to commit changes or apply worktree changes back to the
 //! main project checkout.
 
 use std::{
@@ -20,9 +20,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use factory_github::github::{
-    GH_DEBUG_ENV_VARS, GitHubAuth, disable_gh_debug_output, resolve_gh_binary,
-};
+use factory_github::github::{GH_DEBUG_ENV_VARS, GitHubAuth};
 use factory_modules::worktrees;
 use factory_secrets::SecretRedactor;
 use factory_types::{
@@ -67,8 +65,6 @@ pub enum ChatGitError {
     NotAGitRepository,
     #[error("commit message cannot be empty")]
     EmptyCommitMessage,
-    #[error("pull request title cannot be empty")]
-    EmptyPrTitle,
     #[error("there are no uncommitted changes to commit")]
     NothingToCommit,
     #[error("there are no changes in this worktree to apply")]
@@ -138,14 +134,6 @@ impl ChatGitStatus {
         self.has_uncommitted_changes() || self.commits_ahead > 0
     }
 
-    /// Whether a pull request can be opened from this branch right now.
-    pub fn can_open_pr(&self) -> bool {
-        self.commits_ahead > 0
-            && !self.branch.is_empty()
-            && self.branch != "HEAD"
-            && self.branch != self.base_branch
-    }
-
     /// Redacts any known secret values from diff lines and commit subjects.
     pub fn redact(&mut self, redactor: &SecretRedactor) {
         if redactor.is_empty() {
@@ -165,29 +153,6 @@ pub struct ChatCommitResult {
     pub short_sha: String,
     pub subject: String,
     pub files_changed: usize,
-}
-
-/// Parameters for pushing a chat branch and opening a GitHub pull request.
-#[derive(Debug, Clone)]
-pub struct ChatPullRequestRequest {
-    pub working_dir: PathBuf,
-    pub branch: String,
-    pub base_branch: Option<String>,
-    pub title: String,
-    pub body: String,
-    pub draft: bool,
-    pub github_auth: Option<GitHubAuth>,
-    pub gh_binary: Option<PathBuf>,
-    pub ssh_auth_sock: Option<String>,
-    pub path_env: Option<OsString>,
-}
-
-/// Result returned after pushing a branch and opening a GitHub pull request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatPullRequestResult {
-    pub url: String,
-    pub branch: String,
-    pub draft: bool,
 }
 
 /// Result returned after applying a chat worktree's changes to the main project checkout.
@@ -314,138 +279,6 @@ pub fn commit_chat_changes(
     })
 }
 
-/// Pushes the chat's branch to `origin` and opens a GitHub pull request via `gh pr create`.
-pub fn open_chat_pull_request(
-    request: &ChatPullRequestRequest,
-) -> Result<ChatPullRequestResult, ChatGitError> {
-    if !request.working_dir.is_dir() {
-        return Err(ChatGitError::DirectoryMissing(request.working_dir.clone()));
-    }
-    let title = request.title.trim();
-    if title.is_empty() {
-        return Err(ChatGitError::EmptyPrTitle);
-    }
-
-    let status =
-        inspect_chat_git_status(&request.working_dir, request.base_branch.as_deref(), true)?;
-    if status.commits_ahead == 0 {
-        if status.has_uncommitted_changes() {
-            return Err(ChatGitError::CommandFailed(
-                "Commit your changes first before opening a pull request.".to_owned(),
-            ));
-        }
-        return Err(ChatGitError::CommandFailed(format!(
-            "Branch '{}' has no commits ahead of '{}'.",
-            status.branch, status.base_branch
-        )));
-    }
-    if status.branch == status.base_branch {
-        return Err(ChatGitError::CommandFailed(format!(
-            "Cannot open a pull request from base branch '{}'.",
-            status.branch
-        )));
-    }
-
-    let branch = if request.branch.trim().is_empty() {
-        status.branch.clone()
-    } else {
-        request.branch.trim().to_owned()
-    };
-
-    // Push branch to origin first so `gh pr create` has a remote ref.
-    let mut push_cmd = Command::new("git");
-    push_cmd
-        .args(["push", "-u", "origin", &branch])
-        .current_dir(&request.working_dir);
-    if let Some(sock) = request
-        .ssh_auth_sock
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        push_cmd.env(SSH_AUTH_SOCK_ENV, sock);
-    }
-    let push_out = push_cmd
-        .output()
-        .map_err(|err| ChatGitError::CommandFailed(format!("couldn't run git push: {err}")))?;
-    if !push_out.status.success() {
-        let stderr = String::from_utf8_lossy(&push_out.stderr);
-        return Err(ChatGitError::CommandFailed(
-            last_lines(&stderr, 3).unwrap_or_else(|| format!("git push -u origin {branch} failed")),
-        ));
-    }
-
-    let gh_bin = match request.gh_binary.as_ref() {
-        Some(bin) => bin.clone(),
-        None => resolve_gh_binary(request.path_env.as_deref())
-            .map_err(|err| ChatGitError::CommandFailed(err.to_string()))?,
-    };
-
-    let mut pr_cmd = Command::new(gh_bin);
-    disable_gh_debug_output(&mut pr_cmd);
-    pr_cmd.current_dir(&request.working_dir).args([
-        "pr",
-        "create",
-        "--title",
-        title,
-        "--body",
-        request.body.trim(),
-    ]);
-    if let Some(base) = request
-        .base_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|b| !b.is_empty() && *b != branch)
-    {
-        pr_cmd.args(["--base", base]);
-    }
-    if request.draft {
-        pr_cmd.arg("--draft");
-    }
-    if let Some(path_env) = request.path_env.as_ref() {
-        pr_cmd.env("PATH", path_env);
-    }
-    if let Some(GitHubAuth::PersonalToken(token)) = request.github_auth.as_ref() {
-        pr_cmd.env("GH_TOKEN", token);
-    }
-
-    let pr_out = pr_cmd
-        .output()
-        .map_err(|err| ChatGitError::CommandFailed(format!("couldn't run gh pr create: {err}")))?;
-    if !pr_out.status.success() {
-        let redactor = request
-            .github_auth
-            .as_ref()
-            .map(GitHubAuth::redactor)
-            .unwrap_or_default();
-        let stderr = redactor.redact(&String::from_utf8_lossy(&pr_out.stderr));
-        return Err(ChatGitError::CommandFailed(
-            last_lines(&stderr, 4).unwrap_or_else(|| "gh pr create failed".to_owned()),
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&pr_out.stdout);
-    let url = stdout
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| line.starts_with("https://") || line.starts_with("http://"))
-        .unwrap_or_else(|| stdout.trim())
-        .to_owned();
-
-    log::info!(
-        target: "bruk::chat",
-        "chat.git.pr_opened branch={branch} draft={} url={url}",
-        request.draft
-    );
-
-    Ok(ChatPullRequestResult {
-        url,
-        branch,
-        draft: request.draft,
-    })
-}
-
 /// Applies changes from a chat's isolated worktree back to `project_root`.
 ///
 /// - If the worktree has **uncommitted changes only**, checks for conflicts and applies the
@@ -513,37 +346,6 @@ pub fn open_dir_in_terminal(dir: &Path) -> Result<(), ChatGitError> {
         let _ = dir;
         Err(ChatGitError::CommandFailed(
             "Opening Terminal is only supported on macOS.".to_owned(),
-        ))
-    }
-}
-
-/// Opens an `http://` or `https://` URL in the default macOS browser.
-pub fn open_url_in_browser(url: &str) -> Result<(), ChatGitError> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err(ChatGitError::CommandFailed(
-            "Only http:// and https:// links can be opened.".to_owned(),
-        ));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let status = Command::new("/usr/bin/open")
-            .arg(trimmed)
-            .status()
-            .map_err(|err| ChatGitError::CommandFailed(format!("couldn't open link: {err}")))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(ChatGitError::CommandFailed(
-                "Could not open link in browser.".to_owned(),
-            ))
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = trimmed;
-        Err(ChatGitError::CommandFailed(
-            "Opening browser links is only supported on macOS.".to_owned(),
         ))
     }
 }
@@ -1862,7 +1664,6 @@ mod tests {
         assert_eq!(status.uncommitted_additions(), 2);
         assert_eq!(status.uncommitted_deletions(), 0);
         assert_eq!(status.commits_ahead, 0);
-        assert!(!status.can_open_pr());
     }
 
     #[test]
@@ -1887,7 +1688,6 @@ mod tests {
         assert_eq!(status.commits.len(), 1);
         assert_eq!(status.commits[0].subject, "Add greeting and notes");
         assert_eq!(status.committed_file_count(), 2);
-        assert!(status.can_open_pr());
     }
 
     #[test]
@@ -2190,115 +1990,6 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("both commits and uncommitted edits")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pushes_branch_and_opens_pull_request_via_gh() {
-        let temp = TempDir::new().unwrap();
-        let bare = temp.path().join("origin.git");
-        fs::create_dir_all(&bare).unwrap();
-        git_output(&bare, &["init", "--bare"]).unwrap();
-
-        let repo = temp.path().join("repo");
-        init_git_repo(&repo);
-        git_output(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]).unwrap();
-        git_output(&repo, &["push", "-u", "origin", "main"]).unwrap();
-
-        let worktree = temp.path().join("wt");
-        add_worktree(&repo, &worktree, "agent/chat-pr");
-        fs::write(worktree.join("README.md"), "hello\npr\n").unwrap();
-        commit_chat_changes(&worktree, "Add PR line", None).unwrap();
-
-        let bin_dir = temp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let gh_log = temp.path().join("gh.log");
-        let gh_bin = bin_dir.join("gh");
-        fs::write(
-            &gh_bin,
-            format!(
-                "#!/bin/sh\necho \"$*\" > '{}'\necho 'https://github.com/acme/repo/pull/42'\n",
-                gh_log.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let result = open_chat_pull_request(&ChatPullRequestRequest {
-            working_dir: worktree.clone(),
-            branch: "agent/chat-pr".to_owned(),
-            base_branch: Some("main".to_owned()),
-            title: "Add PR line".to_owned(),
-            body: "Summary from chat".to_owned(),
-            draft: true,
-            github_auth: Some(GitHubAuth::GitHubCli),
-            gh_binary: Some(gh_bin),
-            ssh_auth_sock: None,
-            path_env: None,
-        })
-        .unwrap();
-
-        assert_eq!(result.url, "https://github.com/acme/repo/pull/42");
-        assert!(result.draft);
-        let args = fs::read_to_string(&gh_log).unwrap();
-        assert!(args.contains("pr create"));
-        assert!(args.contains("--draft"));
-        assert!(args.contains("--base main"));
-
-        // Confirm branch was pushed to bare origin.
-        let remote_heads = git_output(&bare, &["branch", "--list"]).unwrap();
-        assert!(remote_heads.contains("agent/chat-pr"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_pull_request_never_shows_the_personal_token() {
-        let temp = TempDir::new().unwrap();
-        let bare = temp.path().join("origin.git");
-        fs::create_dir_all(&bare).unwrap();
-        git_output(&bare, &["init", "--bare"]).unwrap();
-
-        let repo = temp.path().join("repo");
-        init_git_repo(&repo);
-        git_output(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]).unwrap();
-        git_output(&repo, &["push", "-u", "origin", "main"]).unwrap();
-
-        let worktree = temp.path().join("wt");
-        add_worktree(&repo, &worktree, "agent/chat-pr-fail");
-        fs::write(worktree.join("README.md"), "hello\npr\n").unwrap();
-        commit_chat_changes(&worktree, "Add PR line", None).unwrap();
-
-        let bin_dir = temp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let gh_bin = bin_dir.join("gh");
-        fs::write(
-            &gh_bin,
-            "#!/bin/sh\necho \"HTTP 403: token $GH_TOKEN can't create pull requests\" >&2\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let token = "ghp_leaky_secret_1234567890";
-        let err = open_chat_pull_request(&ChatPullRequestRequest {
-            working_dir: worktree,
-            branch: "agent/chat-pr-fail".to_owned(),
-            base_branch: Some("main".to_owned()),
-            title: "Add PR line".to_owned(),
-            body: "Summary from chat".to_owned(),
-            draft: false,
-            github_auth: Some(GitHubAuth::PersonalToken(token.to_owned())),
-            gh_binary: Some(gh_bin),
-            ssh_auth_sock: None,
-            path_env: None,
-        })
-        .unwrap_err()
-        .to_string();
-
-        assert!(!err.contains(token), "{err}");
-        assert!(
-            err.contains("token [secret:GH_TOKEN] can't create"),
-            "{err}"
         );
     }
 

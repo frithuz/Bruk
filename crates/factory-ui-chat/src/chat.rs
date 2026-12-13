@@ -4287,10 +4287,6 @@ fn changes_button(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
 fn changes_panel() -> impl IntoElement {
     let changes = computed(store::active_chat_changes);
     let scope = signal(ChatDiffScope::Uncommitted);
-    let pr_form_open = signal(false);
-    let pr_title = signal(String::new());
-    let pr_body = signal(String::new());
-    let pr_draft = signal(false);
     let collapsed_files = signal(BTreeSet::<String>::new());
 
     let refresh_disabled = move || changes.get().is_some_and(|c| c.loading || c.busy);
@@ -4383,105 +4379,21 @@ fn changes_panel() -> impl IntoElement {
                     .pb(px(16.0))
                     .gap(px(12.0))
                     .child(dynamic(move || match changes.get() {
-                        Some(data) => changes_panel_body(
-                            data,
-                            scope,
-                            pr_form_open,
-                            pr_title,
-                            pr_body,
-                            pr_draft,
-                            collapsed_files,
-                        )
-                        .into_element(),
+                        Some(data) => {
+                            changes_panel_body(data, scope, collapsed_files).into_element()
+                        }
                         None => view().into_element(),
                     })),
             ),
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn changes_panel_body(
     data: ActiveChatChanges,
     scope: Signal<ChatDiffScope>,
-    pr_form_open: Signal<bool>,
-    pr_title: Signal<String>,
-    pr_body: Signal<String>,
-    pr_draft: Signal<bool>,
     collapsed_files: Signal<BTreeSet<String>>,
 ) -> impl IntoElement {
-    let mut body = view().gap(px(10.0));
-
-    // Action toolbar
-    body = body.child(changes_action_bar(
-        &data,
-        pr_form_open,
-        pr_title,
-        pr_body,
-        pr_draft,
-    ));
-
-    // Inline Open PR form
-    if pr_form_open.get() {
-        body = body.child(pr_form_card(
-            &data.default_branch,
-            data.busy || data.running,
-            pr_form_open,
-            pr_title,
-            pr_body,
-            pr_draft,
-        ));
-    }
-
-    // PR URL banner
-    if let Some(url) = data.pr_url.clone() {
-        body = body.child(
-            view()
-                .test_id("chat-pr-link-card")
-                .p(px(10.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(palette::intake_banner_border())
-                .bg(palette::intake_banner_bg())
-                .gap(px(6.0))
-                .child(
-                    text("Pull request ready")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::link_blue()),
-                )
-                .child(
-                    text(url)
-                        .selectable(true)
-                        .app_class("font-mono")
-                        .text_size(px(11.0))
-                        .text_color(palette::text_secondary()),
-                )
-                .child(
-                    button()
-                        .test_id("chat-pr-open-link")
-                        .accessibility_label("Open pull request in browser")
-                        .on_press(store::open_active_chat_pr_url)
-                        .self_start()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(icons::external_link(palette::link_blue()))
-                        .child(
-                            text("Open in Browser")
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        ),
-                ),
-        );
-    }
+    let mut body = view().gap(px(10.0)).child(changes_action_bar(&data));
 
     // Feedback & error callouts
     if let Some(feedback) = data.feedback.clone() {
@@ -4688,20 +4600,11 @@ fn changes_panel_body(
     body
 }
 
-fn changes_action_bar(
-    data: &ActiveChatChanges,
-    pr_form_open: Signal<bool>,
-    pr_title: Signal<String>,
-    pr_body: Signal<String>,
-    pr_draft: Signal<bool>,
-) -> impl IntoElement {
+fn changes_action_bar(data: &ActiveChatChanges) -> impl IntoElement {
     let status = data.status.as_ref();
     let has_uncommitted = status.is_some_and(ChatGitStatus::has_uncommitted_changes);
-    let can_open_pr = status.is_some_and(ChatGitStatus::can_open_pr);
     let has_any = status.is_some_and(ChatGitStatus::has_any_changes);
     let locked = data.busy || data.running;
-    let default_pr_title = data.title.clone();
-    let default_draft = data.open_prs_as_draft;
     let working_dir = data.working_dir.clone();
 
     let mut row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
@@ -4710,44 +4613,18 @@ fn changes_action_bar(
     row = row.child(action_chip_button(
         "chat-changes-commit-btn",
         "Commit",
-        false,
         !has_uncommitted || locked,
         icons::git_commit(palette::text_secondary()),
-        move || {
-            pr_form_open.set(false);
+        || {
             store::ask_agent_to_commit_active_chat();
         },
     ));
-
-    // Open PR button (worktree or feature branch)
-    let show_pr = data.is_worktree || can_open_pr;
-    if show_pr {
-        row = row.child(action_chip_button(
-            "chat-changes-pr-toggle",
-            "Open PR",
-            pr_form_open.get(),
-            !can_open_pr || locked,
-            icons::git_pr(palette::text_secondary()),
-            move || {
-                let next = !pr_form_open.get_untracked();
-                pr_form_open.set(next);
-                if next {
-                    if pr_title.get_untracked().trim().is_empty() {
-                        pr_title.set(default_pr_title.clone());
-                    }
-                    pr_body.set(String::new());
-                    pr_draft.set(default_draft);
-                }
-            },
-        ));
-    }
 
     // Apply to Checkout (worktree chats only)
     if data.is_worktree {
         row = row.child(action_chip_button(
             "chat-changes-apply-btn",
             "Apply to Checkout",
-            false,
             !has_any || locked,
             icons::download_tray(palette::text_secondary()),
             store::apply_active_chat_to_checkout,
@@ -4758,7 +4635,6 @@ fn changes_action_bar(
     row = row.child(action_chip_button(
         "chat-changes-terminal-btn",
         "Terminal",
-        false,
         !working_dir.is_dir(),
         icons::terminal_prompt(palette::text_secondary()),
         store::open_active_chat_in_terminal,
@@ -4769,7 +4645,6 @@ fn changes_action_bar(
     row = row.child(action_chip_button(
         "chat-changes-finder-btn",
         "Finder",
-        false,
         !working_dir.is_dir(),
         icons::folder(palette::text_secondary()),
         move || {
@@ -4792,7 +4667,6 @@ fn changes_action_bar(
 fn action_chip_button(
     test_id: &'static str,
     label: &'static str,
-    active: bool,
     disabled: bool,
     icon: impl IntoElement,
     on_press: impl Fn() + 'static,
@@ -4809,16 +4683,8 @@ fn action_chip_button(
         .px(px(8.5))
         .rounded(px(6.5))
         .border_1()
-        .border_color(if active {
-            palette::card_selected_border()
-        } else {
-            palette::border_color()
-        })
-        .bg(if active {
-            palette::card_selected_bg()
-        } else {
-            palette::control_bg()
-        })
+        .border_color(palette::border_color())
+        .bg(palette::control_bg())
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .disabled_style(|s| s.opacity(0.42))
         .child(icon)
@@ -4827,155 +4693,6 @@ fn action_chip_button(
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_primary()),
-        )
-}
-
-fn pr_form_card(
-    base_branch: &str,
-    disabled: bool,
-    pr_form_open: Signal<bool>,
-    pr_title: Signal<String>,
-    pr_body: Signal<String>,
-    pr_draft: Signal<bool>,
-) -> impl IntoElement {
-    let submit = move || {
-        let title = pr_title.get_untracked();
-        if title.trim().is_empty() {
-            return;
-        }
-        let body = pr_body.get_untracked();
-        let draft = pr_draft.get_untracked();
-        pr_form_open.set(false);
-        store::open_active_chat_pr(title, body, draft);
-    };
-
-    view()
-        .test_id("chat-pr-form")
-        .p(px(10.0))
-        .rounded(px(8.5))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_bg())
-        .gap(px(8.0))
-        .child(
-            text(format!("Push branch & open PR into {base_branch}"))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::text_primary()),
-        )
-        .child(
-            input()
-                .test_id("chat-pr-title-input")
-                .value(move || pr_title.get())
-                .placeholder("Pull request title")
-                .on_change(move |v: &str| pr_title.set(v.to_owned()))
-                .on_submit(move |_: &str| submit())
-                .h(px(30.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::control_bg())
-                .text_size(px(12.0))
-                .text_color(palette::text_primary()),
-        )
-        .child(
-            input()
-                .test_id("chat-pr-body-input")
-                .value(move || pr_body.get())
-                .placeholder("Description (optional)")
-                .on_change(move |v: &str| pr_body.set(v.to_owned()))
-                .h(px(30.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::control_bg())
-                .text_size(px(12.0))
-                .text_color(palette::text_primary()),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    button()
-                        .test_id("chat-pr-draft-toggle")
-                        .accessibility_label("Open as draft pull request")
-                        .on_press(move || pr_draft.set(!pr_draft.get_untracked()))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(7.0))
-                        .py(px(3.5))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || {
-                            if pr_draft.get() {
-                                palette::card_selected_border()
-                            } else {
-                                palette::border_color()
-                            }
-                        })
-                        .bg(move || {
-                            if pr_draft.get() {
-                                palette::card_selected_bg()
-                            } else {
-                                palette::control_bg()
-                            }
-                        })
-                        .child(
-                            text(move || {
-                                if pr_draft.get() {
-                                    "✓ Draft PR"
-                                } else {
-                                    "Draft PR"
-                                }
-                            })
-                            .text_size(px(11.0))
-                            .text_color(palette::text_secondary()),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            button()
-                                .accessibility_label("Cancel pull request")
-                                .on_press(move || pr_form_open.set(false))
-                                .px(px(9.0))
-                                .py(px(4.5))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                .child(
-                                    text("Cancel")
-                                        .text_size(px(11.5))
-                                        .text_color(palette::text_secondary()),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .test_id("chat-pr-submit")
-                                .accessibility_label("Push and open pull request")
-                                .disabled(move || disabled || pr_title.get().trim().is_empty())
-                                .on_press(submit)
-                                .px(px(10.0))
-                                .py(px(4.5))
-                                .rounded(px(6.0))
-                                .bg(palette::nav_active_bg())
-                                .disabled_style(|s| s.opacity(0.45))
-                                .child(
-                                    text("Push & Open PR")
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::nav_active_fg()),
-                                ),
-                        ),
-                ),
         )
 }
 

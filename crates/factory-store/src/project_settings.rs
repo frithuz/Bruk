@@ -842,16 +842,6 @@ pub fn toggle_project_isolated_worktrees() {
     });
 }
 
-pub fn toggle_project_draft_prs() {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            settings.open_prs_as_draft = !settings.open_prs_as_draft;
-            settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
 pub fn toggle_project_auto_cleanup_worktrees() {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {

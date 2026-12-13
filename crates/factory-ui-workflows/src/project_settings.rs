@@ -550,7 +550,7 @@ fn source_status_card(
 
 // --- Pull requests (General) ----------------------------------------------------------------
 //
-// Project repository and GitHub sign-in for chat pull requests.
+// Project repository and GitHub sign-in for checking merged chat worktrees.
 // Issues come from the project's issue source, which signs in on its own.
 
 fn pull_requests_section(
@@ -562,7 +562,7 @@ fn pull_requests_section(
         .gap(px(12.0))
         .child(section_heading(
             "Pull requests",
-            "The project's GitHub repository and the sign-in used to open pull requests from chat.",
+            "When pruning chat worktrees, Bruk checks GitHub for merged pull requests using this sign-in.",
         ))
         .child(
             view()
@@ -1398,13 +1398,6 @@ fn general_tab() -> impl IntoElement {
                                 "Each run checks out a clean worktree so local edits in your primary checkout are untouched.",
                                 settings.use_isolated_worktrees,
                                 store::toggle_project_isolated_worktrees,
-                            ))
-                            .child(card_divider())
-                            .child(toggle_row(
-                                "Open pull requests as drafts by default",
-                                "Start with Draft selected when opening a pull request from chat.",
-                                settings.open_prs_as_draft,
-                                store::toggle_project_draft_prs,
                             ))
                             .child(card_divider())
                             .child(toggle_row(

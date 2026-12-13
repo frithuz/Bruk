@@ -11,20 +11,23 @@ staged, and newly created file, plus the commits the chat's branch has ahead of 
 default branch (**Uncommitted** and **Branch** switch between the two diffs when there are both),
 updated automatically after each reply, with per-file folding and a **Collapse all / Expand all**
 toggle. Its button in the header shows how many files and lines changed, or how many commits are
-ahead. From the drawer you can ask the agent to commit your uncommitted edits (**Commit**), push a
-branch and open a GitHub pull request (**Open PR**), apply a worktree's patch or commits back to
-your main project checkout (**Apply to Checkout**), or jump straight into **Terminal** or
-**Finder**. **Commit**, **Open PR** and **Apply to Checkout** wait while the agent replies.
+ahead. **Commit** asks the agent to commit your edits. **Terminal** and **Finder** open the
+chat's working directory. **Commit** and **Apply to Checkout** wait while the agent replies.
 
-**Open PR** opens a form whose **Push & Open PR** pushes the branch to `origin` and opens a pull
-request into the project's default branch with `gh pr create`, signing in to GitHub as Project
-Settings › General › Pull requests says. The title starts as the chat's, the description is
-optional, and **Draft PR** starts on when "Open pull requests as drafts by default" is on in
-Project Settings › General. A branch needs commits ahead of the default branch first.
 **Apply to Checkout** copies a worktree's uncommitted edits into the checkout, or brings its
 commits onto the checkout's current branch (fast-forward, or cherry-pick when the checkout has
 moved on), which needs a checkout with no uncommitted changes of its own; a worktree with both
 commits and uncommitted edits asks you to commit first.
+
+## Opening a pull request
+
+Commit your changes, open **Terminal** from **Changes**, and run `git push -u origin HEAD` to
+publish the chat branch. Open a pull request on GitHub from that branch into the project's
+default branch, or run `gh pr create` and follow the prompts.
+
+You can also ask the agent to push the branch and open a pull request. It needs a signed-in
+`gh` in its environment and a sandbox that allows network access. The project's
+[GitHub sign-in for cleanup](../projects/secrets.md#github-in-chats) stays separate.
 
 ## Pruning merged worktrees
 

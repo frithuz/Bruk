@@ -27,8 +27,8 @@ Plan*. Credentials stay sealed: no agent, chat or shell step gets one in its env
 
 What each kind is for:
 
-- **GitHub tokens** are what a project can sign in to GitHub with. Pick one for chat pull requests
-  under Project Settings › General › Pull requests, or for the
+- **GitHub tokens** are what a project can sign in to GitHub with. Pick one for worktree
+  cleanup under Project Settings › General › Pull requests, or for the
   [GitHub](issues.md#github) source. A GitHub token's row lists the projects that
   sign in with it. **Use a Token Instead...** on a project's Sign-in row saves the token you paste
   as a GitHub token named after the project, e.g. *web GitHub token*.
@@ -40,9 +40,20 @@ GitHub tokens saved before credentials had kinds became GitHub token credentials
 wherever they were. Their Keychain items take the new names the next time Bruk starts and can
 reach the Keychain.
 
+## GitHub in chats
+
+Under **Project Settings › General › Pull requests**, check the repository and choose a
+**Sign-in**. When you prune chat worktrees, Bruk uses that sign-in to ask GitHub whether a
+branch's pull request merged. Choosing a token here doesn't give it to the agent.
+
+To [open a pull request](../chats/worktrees.md#opening-a-pull-request) yourself, commit your
+changes and use **Changes › Terminal** to run `git push -u origin HEAD`. Then open the pull
+request on GitHub or run `gh pr create`. An agent can do this for you only if `gh` is
+signed in for the agent and its sandbox allows network access.
+
 ## GitHub CLI in shell steps
 
-The GitHub credentials you select for chat and issue sources stay separate from workflow
+The GitHub credentials you select for worktree cleanup and issue sources stay separate from workflow
 shell commands. To [open a pull request](../workflows/README.md#open-a-pull-request) with
 `gh`, sign in with `gh auth login` beforehand or add `GH_TOKEN` as an environment secret
 under **Project Settings › Environment** with **Agent and steps** access. That access also

@@ -70,18 +70,16 @@ pub(crate) struct Chats {
     /// Chats asked for a fresh git status while one was being read: the read in flight may
     /// predate what changed (an agent's commit, say), so it's read again once it ends.
     pub(crate) chat_git_refresh_pending: BTreeSet<String>,
-    /// Chats currently running a git action (commit, PR, apply).
+    /// Chats currently applying changes to the checkout.
     pub(crate) chat_git_busy: BTreeSet<String>,
     /// Latest git inspection or action error for a chat.
     pub(crate) chat_git_errors: BTreeMap<String, String>,
     /// Latest git action feedback banner for a chat.
     pub(crate) chat_git_feedback: BTreeMap<String, String>,
-    /// Pull request URL opened from this chat during the current session.
-    pub(crate) chat_pr_urls: BTreeMap<String, String>,
     /// Projects whose merged chat worktrees are being looked for and pruned.
     pub(crate) worktree_prune_projects: BTreeSet<ProjectId>,
     /// Chats whose worktree is being checked for pruning; they take no messages meanwhile, and
-    /// can't be deleted, archived, opened as a pull request or applied to the checkout.
+    /// can't be deleted, archived or applied to the checkout.
     pub(crate) chats_pruning: BTreeSet<String>,
     /// Chats deleted while replying, by id, kept out of sight until their turn ends so that what
     /// the rest of the turn uses still counts on the Dashboard.
@@ -371,7 +369,6 @@ impl Chats {
         self.chat_git_busy.remove(id);
         self.chat_git_errors.remove(id);
         self.chat_git_feedback.remove(id);
-        self.chat_pr_urls.remove(id);
         self.chat_secrets_caches.remove(id);
         shell.status_message = Some(match worktree {
             Some(worktree) => format!(

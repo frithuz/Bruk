@@ -5598,7 +5598,7 @@ fn a_chat_waits_to_be_deleted_archived_or_shipped_while_prune_checks_its_worktre
     chat_in(&mut s, &project, id, "Ship it");
     s.chats.chats_pruning.insert(id.to_owned());
 
-    // Opening a pull request from it or applying it to the checkout waits.
+    // Applying changes to the checkout waits.
     assert!(s.chats.refuse_while_pruning(&mut s.shell, id));
     assert_eq!(s.shell.status_message.as_deref(), Some(CHAT_PRUNING));
     s.shell.status_message = None;
