@@ -22,6 +22,23 @@ use std::{
 };
 
 mod merge;
+
+/// Branch movement requires an operator decision. Other unsafe writes
+/// are restored and sent to the invocation's error transition.
+#[derive(Debug)]
+pub(crate) struct WorkspaceFailure {
+    pub message: String,
+    pub moved: Option<String>,
+}
+
+impl From<String> for WorkspaceFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            moved: None,
+        }
+    }
+}
 #[cfg(test)]
 mod tests;
 
@@ -219,12 +236,12 @@ impl ChartLanes {
         Ok((dir, copy, shared))
     }
 
-    fn end(&mut self, id: &WorkId) -> Result<Active, String> {
+    fn end(&mut self, id: &WorkId) -> Result<Active, WorkspaceFailure> {
         let index = self
             .active
             .iter()
             .position(|a| &a.id == id)
-            .ok_or("Lane work is not running")?;
+            .ok_or_else(|| "Lane work is not running".to_owned())?;
         let job = self.active.remove(index);
         if job.checked
             && !self
@@ -235,19 +252,23 @@ impl ChartLanes {
         {
             let check = factory_modules::check_read_only(&snapshot)?;
             if !check.is_clean() {
-                return Err(super::read_only_failure(
-                    &[(id.path.to_string(), true)],
-                    &check,
-                ));
+                return Err(WorkspaceFailure {
+                    message: super::read_only_failure(&[(id.path.to_string(), true)], &check),
+                    moved: check.head_moved,
+                });
             }
         }
         Ok(job)
     }
 
-    pub(crate) fn complete(&mut self, id: &WorkId, result: &mut Value) -> Result<(), String> {
+    pub(crate) fn complete(
+        &mut self,
+        id: &WorkId,
+        result: &mut Value,
+    ) -> Result<(), WorkspaceFailure> {
         let job = self.end(id)?;
         if job.canceled {
-            return Err("Lane was canceled".into());
+            return Err("Lane was canceled".to_owned().into());
         }
         let Some(lane) = job.lanes.last() else {
             return Ok(());

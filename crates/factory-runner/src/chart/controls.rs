@@ -36,7 +36,7 @@ pub(super) fn preflight(
         if let Some(hold) = request.access.hold_for(&agent.agent) {
             let mut report = preflight_hold(&[], agent.clone(), hold, ahead);
             if let Some(first) = session.execution.pending().first() {
-                report.before = before(host, first);
+                report.before = before(host, first, history::pending_title(session, first));
             }
             return Ok(Some(Box::new(report)));
         }
@@ -44,9 +44,9 @@ pub(super) fn preflight(
     Ok(None)
 }
 
-fn before(host: &HostState, work: &Work) -> HeldStep {
+fn before(host: &HostState, work: &Work, title: String) -> HeldStep {
     HeldStep {
-        title: work.invoke_id.clone(),
+        title,
         path: work.id.path.clone(),
         index: host
             .rows
@@ -57,6 +57,31 @@ fn before(host: &HostState, work: &Work) -> HeldStep {
 }
 
 impl Driver<'_> {
+    pub(super) fn workspace_hold(
+        &self,
+        work: &Work,
+        cause: String,
+    ) -> Result<Box<RunHeldAt>, String> {
+        let mut hold = preflight_hold(
+            &[],
+            AgentStepRef {
+                step_id: work.invoke_id.clone(),
+                title: self.title(work),
+                agent: StepAgent {
+                    provider: self.env.request.default_provider.clone(),
+                    model: None,
+                },
+            },
+            AgentHold {
+                needs_sign_in: false,
+                cause: self.env.redactor.redact(&cause),
+            },
+            agents(self.env.request, &self.session)?,
+        );
+        hold.before = before(&self.host, work, self.title(work));
+        Ok(Box::new(hold))
+    }
+
     pub(super) fn check_access(
         &self,
         work: &Work,
@@ -68,7 +93,7 @@ impl Driver<'_> {
         if work.src != "bruk.agent" {
             return Ok(None);
         }
-        let step = dispatch::arguments::<AgentTaskStepDef>(work, &work.invoke_id)
+        let step = dispatch::arguments::<AgentTaskStepDef>(work, &self.title(work))
             .map_err(|e| e.to_string())?;
         let blocked = agent_defaults(env.request)
             .agent_step(&step)
@@ -90,7 +115,7 @@ impl Driver<'_> {
             });
         let Some(hold) = why else { return Ok(None) };
         let mut report = preflight_hold(&[], blocked, hold, agents(env.request, &self.session)?);
-        report.before = before(&self.host, work);
+        report.before = before(&self.host, work, self.title(work));
         report.settings_changed = settings.is_some();
         Ok(Some(Box::new(report)))
     }
@@ -110,9 +135,20 @@ impl Driver<'_> {
                 Ok(output) => Event::Completed(id, output),
                 Err(error) => Event::Failed(id, error),
             };
-            let emitted = self.session.apply(event)?;
-            self.observe(emitted);
+            self.transition(event)?;
         }
         self.save(Phase::Running)
+    }
+}
+
+impl RunControlHandle {
+    /// Buffered outcomes can withdraw a gate before it opens again.
+    pub(super) fn forget_gate_decision(&self, gate_id: &str) {
+        self.shared
+            .gates
+            .lock()
+            .expect("gate mutex poisoned")
+            .kept
+            .remove(gate_id);
     }
 }

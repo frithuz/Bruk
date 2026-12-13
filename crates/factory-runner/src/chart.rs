@@ -6,8 +6,8 @@ use factory_module_api::{steps::StepValueType, verification::OperationId};
 use factory_workflows::{
     checkpoint::HostState,
     definitions::{
-        AgentTaskStepDef, ApprovalGateStepDef, CommentOnIssueStepDef, ModuleStepDef, SetIssueStatusStepDef,
-        ShellCommandStepDef,
+        AgentTaskStepDef, ApprovalGateStepDef, CommentOnIssueStepDef, ModuleStepDef,
+        SetIssueStatusStepDef, ShellCommandStepDef,
     },
     machine::{Event, Status, Work, WorkId},
     registry::{Descriptor, Operation},
@@ -100,9 +100,48 @@ impl<'a> Driver<'a> {
     }
 
     fn apply(&mut self, event: Event) -> Result<(), String> {
-        let emitted = self.session.apply(event)?;
-        self.observe(emitted);
+        self.transition(event)?;
         self.save(Phase::Running)
+    }
+
+    fn transition(&mut self, event: Event) -> Result<(), String> {
+        // A completion buffered during a hold can withdraw a pending
+        // sibling that has no live worker left to acknowledge cancellation.
+        let completing = match &event {
+            Event::Completed(id, _) | Event::Failed(id, _) => Some(id),
+            _ => None,
+        };
+        let waiting = self
+            .session
+            .execution
+            .pending()
+            .iter()
+            .filter(|work| Some(&work.id) != completing && !self.running.contains_key(&work.id))
+            .filter_map(|work| {
+                self.host.rows.iter().find_map(|(&index, id)| {
+                    (id == &work.id).then(|| (index, work.id.clone(), work.gate_id()))
+                })
+            })
+            .collect::<Vec<_>>();
+        let emitted = self.session.apply(event)?;
+        for (index, id, gate) in waiting {
+            if self.active(&id) {
+                continue;
+            }
+            if let Some(gate) = gate {
+                self.env.control.forget_gate_decision(&gate);
+                self.host.gate_answers.remove(&gate);
+            }
+            let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
+                step_index: index,
+                node_path: id.path,
+                planned: None,
+                status: RunStepStatus::Stopped,
+                output_preview: String::new(),
+            });
+        }
+        self.observe(emitted);
+        Ok(())
     }
 
     fn observe(&mut self, emitted: Vec<Value>) {
@@ -181,7 +220,9 @@ impl<'a> Driver<'a> {
                 if !self.active(id) {
                     self.lanes.cancel(id);
                     self.env.control.stop_step(job.index);
-                } else if self.held.is_some() && job.gate {
+                } else if self.held.is_some() {
+                    // Wake gates and sessions waiting for permission. Running
+                    // processes may still finish and buffer their result.
                     self.env.control.hold_step(job.index);
                 }
             }
@@ -368,29 +409,9 @@ impl<'a> Driver<'a> {
             Ok(None) => {
                 self.journal.undispatched(&work.id);
                 if let Some(conflict) = self.lanes.conflict() {
-                    let mut hold = preflight_hold(
-                        &[],
-                        AgentStepRef {
-                            step_id: work.invoke_id.clone(),
-                            title: work.invoke_id.clone(),
-                            agent: StepAgent {
-                                provider: self.env.request.default_provider.clone(),
-                                model: None,
-                            },
-                        },
-                        AgentHold {
-                            needs_sign_in: false,
-                            cause: conflict.cause(),
-                        },
-                        controls::agents(self.env.request, &self.session)?,
-                    );
-                    hold.before = HeldStep {
-                        index,
-                        title: work.invoke_id,
-                        path: work.id.path,
-                    };
+                    let mut hold = self.workspace_hold(&work, conflict.cause())?;
                     hold.merge_conflict = Some(conflict.clone());
-                    self.held = Some(Box::new(hold));
+                    self.held = Some(hold);
                 }
                 self.save(Phase::Running)
             }
@@ -412,7 +433,10 @@ impl<'a> Driver<'a> {
             return Ok(());
         };
         self.env.control.end_step(job.index);
-        let lane_dir = env.lane.is_some().then(|| env.working_dir.clone());
+        let lane = env
+            .lane
+            .as_ref()
+            .map(|scope| (scope.lane.clone(), env.working_dir.clone()));
         self.env.absorb(env);
         self.lanes.set_redactor(&self.env.redactor);
         if !self.active(&work.id) || self.env.control.is_stopped() {
@@ -430,7 +454,10 @@ impl<'a> Driver<'a> {
         let result =
             result.map_err(|_| format!("Worker for {} terminated unexpectedly", work.src))?;
         if let Some(mut change) = result.settings_change {
-            change.dir = lane_dir;
+            if let Some((lane, dir)) = lane {
+                change.lane = Some(lane);
+                change.dir = Some(dir);
+            }
             self.host.pending_settings.push(change);
         }
         if result.outcome.is_err() {
@@ -452,10 +479,25 @@ impl<'a> Driver<'a> {
                 return self.save(Phase::Running);
             }
             Err(e) => Err(e.to_string()),
-            Ok(output) => completed(&work, &desc, output).and_then(|mut result| {
-                self.lanes.complete(&work.id, &mut result)?;
-                Ok(result)
-            }),
+            Ok(output) => match completed(&work, &desc, output) {
+                Ok(mut value) => match self.lanes.complete(&work.id, &mut value) {
+                    Ok(()) => Ok(value),
+                    Err(issue) => {
+                        if let Some(moved) = issue.moved {
+                            let mut hold = self.workspace_hold(&work, issue.message)?;
+                            hold.moved = Some(moved);
+                            self.held.get_or_insert(hold);
+                            self.journal.undispatched(&work.id);
+                            return self.save(Phase::Running);
+                        }
+                        Err(issue.message)
+                    }
+                },
+                Err(error) => {
+                    self.lanes.stopped(&work.id);
+                    Err(error)
+                }
+            },
         };
         if self.env.control.is_paused() || self.held.is_some() {
             self.journal.undispatched(&work.id);

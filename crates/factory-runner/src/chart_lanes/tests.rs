@@ -269,7 +269,7 @@ fn missing_git_failed_merge_and_read_only_writes_cannot_leak() {
     assert!(copy.is_none() && shared);
     fs::write(dir.join("source"), "accidental\n").unwrap();
     let error = host.complete(&job.id, &mut json!({})).unwrap_err();
-    assert!(error.contains("writes: false"));
+    assert!(error.message.contains("writes: false"));
     assert_eq!(
         fs::read_to_string(dir.join("source")).unwrap(),
         "original\n"
