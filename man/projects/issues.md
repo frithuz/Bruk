@@ -136,8 +136,15 @@ Each list updates only its own source and kind of work. For example, a list of p
 leaves issues alone. Turning off the last intake for one kind stops those checks and clears
 its waiting and unmatched work. Runs and history stay.
 
-The status line shows how each source did. If one fails or its module is off, look under
-**Project Settings › Issues & intake** for the reason. Bruk keeps that source's waiting work
+The status line shows how each source did. On the [Workspace](README.md#a-projects-workspace),
+the **Work queue** card lists the project’s sources. A banner names each source that failed to
+sync and shows its error. Open **Project Settings › Issues & intake**, edit that source and
+choose **Test & Sync** to check the fix. If the banner says its module is off, turn it on in
+**Settings › Modules**. The Workspace also names enabled intakes whose source is missing or
+whose workflow can’t take the selected kind of work. Choose **Edit** beside the intake to
+select another source or workflow.
+
+Bruk keeps a failing source's waiting work
 and starts only work it could verify. The other sources can still queue and start work, up to
 the project's shared limit for runs at once.
 

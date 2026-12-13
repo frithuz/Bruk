@@ -729,15 +729,16 @@ fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
     let mut settings = ProjectSettings::empty("web", "/tmp/web", "main");
 
     // A fresh project has nothing queued and no issue source, so intake isn't mentioned.
-    let fresh = WorkspaceQueue::of(&queue, &settings);
+    let sources = crate::issue_sources::issue_sources_untracked();
+    let fresh = WorkspaceQueue::of(&queue, &settings, &sources);
     assert_eq!(fresh.active(), 0);
     assert_eq!(fresh.counts_label(), "0 queued \u{b7} 0 in progress");
     assert_eq!(fresh.source_label(), "No issue source connected");
     assert_eq!(fresh.intake_label(), None);
     assert_eq!(fresh.intake, WorkspaceIntake::Paused);
 
-    queue.tracker_name = "GitHub Issues".to_owned();
-    queue.repo_slug = "acme/web".to_owned();
+    settings.github_repo = "acme/web".to_owned();
+    queue.repo_slug = "stale/slug".to_owned();
     queue.items = vec![
         item(1, WorkQueueStage::ReadyForAgents),
         item(2, WorkQueueStage::ReadyForAgents),
@@ -747,13 +748,13 @@ fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
         item(6, WorkQueueStage::Done),
     ];
     settings.auto_start_matching_work = true;
-    let summary = WorkspaceQueue::of(&queue, &settings);
+    let summary = WorkspaceQueue::of(&queue, &settings, &sources);
     assert_eq!(summary.active(), 3);
     assert_eq!(
         summary.counts_label(),
         "2 queued \u{b7} 1 in progress \u{b7} 2 need you"
     );
-    assert_eq!(summary.source_label(), "GitHub Issues \u{b7} acme/web");
+    assert_eq!(summary.source_label(), "GitHub \u{b7} acme/web");
     assert_eq!(
         summary.intake_label().as_deref(),
         Some("Automatic intake on")
@@ -761,7 +762,7 @@ fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
 
     queue.items.retain(|item| item.work_key.number != 5);
     settings.auto_start_matching_work = false;
-    let summary = WorkspaceQueue::of(&queue, &settings);
+    let summary = WorkspaceQueue::of(&queue, &settings, &sources);
     assert_eq!(
         summary.counts_label(),
         "2 queued \u{b7} 1 in progress \u{b7} 1 needs you"
@@ -915,8 +916,14 @@ fn the_workspace_says_what_needs_fixing_in_the_project() {
         s.as_mut()
             .register_project_with_branch("web", &web.display().to_string(), "main")
     );
-    let health =
-        |s: &AppState| selected_project_workspace_health(&s.core, &s.settings, &s.workflows);
+    let health = |s: &AppState| {
+        selected_project_workspace_health(
+            &s.core,
+            &s.settings,
+            &s.workflows,
+            &crate::issue_sources::issue_sources_untracked(),
+        )
+    };
 
     // Bruk's built-in workflows run agents, and none is added, so they're held back.
     let found = health(&s);
@@ -953,13 +960,13 @@ fn the_workspace_says_what_needs_fixing_in_the_project() {
     assert_eq!(
         found.source_error.as_deref(),
         Some(
-            "Sync error: GitHub said the token expired. Check the issue source in Project Settings \u{203a} Issues & intake."
+            "GitHub · Sync error: GitHub said the token expired.\nCheck Project Settings \u{203a} Issues & intake."
         )
     );
     assert_eq!(
         found.intake_problem.as_deref(),
         Some(
-            "An issue can't run 'Tag': it has no input of type issue. Items sent there wait in the Work queue."
+            "Tag · An issue can't run 'Tag': it has no input of type issue. Items sent there wait in the Work queue."
         )
     );
 

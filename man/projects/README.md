@@ -57,12 +57,12 @@ The page sums the project up, and each part follows the project as it changes:
 - Its header names the project and its checkout, with buttons for its Work queue, Workflows, Chats
   and Project Settings.
 - Banners say what needs fixing: definitions that didn't load, workflows held back from new runs
-  (see [Held-back workflows](../workflows/held-runs.md#held-back-workflows)), a failed sync with
-  its issue source, and intake rules naming a workflow an issue can't run (see
-  [Intake](issues.md#intake)).
+  (see [Held-back workflows](../workflows/held-runs.md#held-back-workflows)), sources that failed to
+  sync or whose modules are off, and [intakes](issues.md#intake) with a missing source or
+  incompatible workflow. Each warning names the affected sources or intakes.
 - **Active & held runs** counts its runs going, waiting for approval and held; pressing it opens
   the project's Run history. **Work queue**
-  counts its issues queued, in progress and needing you, names its issue source and says whether
+  counts its issues queued, in progress and needing you, lists its sources and says whether
   automatic intake is on or paused; pressing it opens the Work queue. **Usage** gives this week's
   tokens and reported cost as the Dashboard counts them (see [Costs](../costs/README.md)).
 - **Waiting in Inbox** lists its Inbox items, the one waiting longest first; pressing one opens the

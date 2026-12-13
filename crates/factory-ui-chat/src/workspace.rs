@@ -226,7 +226,7 @@ fn health_banners() -> impl IntoElement {
                     ("workspace-held-back-banner", "Held back", health.held_back),
                     (
                         "workspace-source-error-banner",
-                        "Issue source",
+                        "Issue sources",
                         health.source_error,
                     ),
                     ("workspace-intake-banner", "Intake", health.intake_problem),

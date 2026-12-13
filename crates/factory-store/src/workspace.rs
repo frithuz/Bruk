@@ -22,14 +22,14 @@
 //! used this week as the Dashboard counts it, and its latest chats. Each follows what it's read
 //! from as it changes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use factory_chat::ChatSessionSummary;
 use factory_config::{InboxFilter, InboxState, ProjectSettings};
 use factory_github::{ProjectWorkQueue, WorkQueueStage};
 use factory_storage::dashboard::COVERAGE_NOTE;
 use factory_storage::{DashboardDataset, DashboardGranularity, DashboardQuery, format_tokens};
-use factory_types::{Project, ProjectId, format_cost_cents};
+use factory_types::{GITHUB_ISSUE_SOURCE, Project, ProjectId, format_cost_cents};
 use factory_workflows::{
     ProjectWorkflowsOverview, RunExecutionState, UnloadedDefinition, WorkflowOverviewEntry,
 };
@@ -38,6 +38,7 @@ use nsh_core::prelude::*;
 use crate::chats::chat_summaries_for_project;
 use crate::dashboard::dashboard;
 use crate::inbox::inbox;
+use crate::issue_sources::{IssueSourceInfo, issue_source_name, issue_sources, unavailable_in};
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::run_form::{entry_switched_off, reset_run_form, run_form};
 use crate::runs::held_back::{WorkflowHold, project_workflow_hold};
@@ -649,22 +650,43 @@ pub struct WorkspaceQueue {
     pub in_progress: usize,
     /// Issues that need someone: a review, or setup before their run can start.
     pub needs_you: usize,
-    /// Its issue source and repository, as the Work queue's header names them: `GitHub Issues ·
-    /// acme/api-gateway`. `None` until one is connected.
+    /// All project connections in settings order, including sources whose module is off.
     pub source: Option<String>,
     pub intake: WorkspaceIntake,
 }
 
 impl WorkspaceQueue {
     /// `queue`, the work queue of a project with `settings`.
-    pub(crate) fn of(queue: &ProjectWorkQueue, settings: &ProjectSettings) -> Self {
+    pub(crate) fn of(
+        queue: &ProjectWorkQueue,
+        settings: &ProjectSettings,
+        sources: &[IssueSourceInfo],
+    ) -> Self {
+        // A new project starts with an empty GitHub form even without a remote.
+        let mut labels = Vec::new();
+        for source in settings.sources.iter() {
+            let module = &source.module_source_id;
+            let mut label = issue_source_name(sources, module);
+            if module == GITHUB_ISSUE_SOURCE {
+                let repo = settings.github_repo.trim();
+                if !repo.is_empty() {
+                    label.push_str(&format!(" · {repo}"));
+                } else if settings.sources.iter().count() == 1
+                    && settings.intakes.iter().next().is_none()
+                    && source.settings == factory_config::SourceSettings::default()
+                    && unavailable_in(sources, module).is_none()
+                {
+                    continue;
+                }
+            }
+            labels.push(label);
+        }
         Self {
             queued: queue.stage_count(WorkQueueStage::ReadyForAgents),
             in_progress: queue.stage_count(WorkQueueStage::InProgress),
             needs_you: queue.stage_count(WorkQueueStage::NeedsYou)
                 + queue.stage_count(WorkQueueStage::NeedsSetup),
-            source: (!queue.repo_slug.is_empty())
-                .then(|| format!("{} \u{b7} {}", queue.tracker_name, queue.repo_slug)),
+            source: (!labels.is_empty()).then(|| labels.join("\n")),
             intake: WorkspaceIntake::of(settings),
         }
     }
@@ -788,38 +810,56 @@ impl WorkspaceHealth {
     }
 }
 
-/// What to say when the sync with a project's issue source failed with `error`.
-fn source_error_notice(error: Option<&str>) -> Option<String> {
-    let error = error?.trim().trim_end_matches('.');
-    (!error.is_empty()).then(|| {
-        format!(
-            "Sync error: {error}. Check the issue source in Project Settings \u{203a} Issues & intake."
-        )
-    })
+/// A disabled module can block discovery before the first sync attempt.
+fn source_error_notice(settings: &ProjectSettings, sources: &[IssueSourceInfo]) -> Option<String> {
+    let mut problems = Vec::new();
+    for source in settings.sources.iter() {
+        let module = &source.module_source_id;
+        if let Some(reason) = unavailable_in(sources, module) {
+            problems.push(format!("{} · {reason}", issue_source_name(sources, module)));
+        } else if let Some(error) = source
+            .settings
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|error| !error.is_empty())
+        {
+            problems.push(format!(
+                "{} · Sync error: {error}",
+                issue_source_name(sources, module)
+            ));
+        }
+    }
+    if problems.is_empty() {
+        return None;
+    }
+    problems.push("Check Project Settings › Issues & intake.".into());
+    Some(problems.join("\n"))
 }
 
-/// What to say when enabled issue intakes in `settings` name workflows of
-/// `overview` an issue can't run, as Project Settings › Issues & intake flags them: their issues
-/// wait in the Work queue.
+/// Name each affected intake, even when several share a workflow.
 fn intake_problem_notice(
     settings: &ProjectSettings,
     overview: &ProjectWorkflowsOverview,
 ) -> Option<String> {
-    let mut named = BTreeSet::new();
-    let problems: Vec<String> = settings
-        .intakes
-        .iter()
-        .filter(|row| row.enabled)
-        .filter_map(|row| Some((row.workflow_name.as_deref()?.trim(), row.kind)))
-        .filter(|pair| named.insert(*pair))
-        .filter_map(|(name, kind)| overview_intake_problem(overview, name, kind))
-        .collect();
-    (!problems.is_empty()).then(|| {
-        format!(
-            "{} Items sent there wait in the Work queue.",
-            problems.join(" ")
-        )
-    })
+    let mut problems = Vec::new();
+    for row in settings.intakes.iter().filter(|row| row.enabled) {
+        if settings.sources.get(&row.source_id).is_none() {
+            problems.push(format!(
+                "{} · This intake’s source is no longer connected.",
+                row.name
+            ));
+        } else if let Some(problem) = row
+            .assigned_workflow()
+            .and_then(|name| overview_intake_problem(overview, name, row.kind))
+        {
+            problems.push(format!(
+                "{} · {problem} Items sent there wait in the Work queue.",
+                row.name
+            ));
+        }
+    }
+    (!problems.is_empty()).then(|| problems.join("\n"))
 }
 
 /// What needs fixing in the selected project, as its Workspace page's banners say it. Which of its
@@ -828,6 +868,7 @@ pub(crate) fn selected_project_workspace_health(
     core: &Core,
     settings: &ProjectSettingsState,
     workflows: &Workflows,
+    sources: &[IssueSourceInfo],
 ) -> WorkspaceHealth {
     let picker =
         selected_project_workspace_workflows(core, settings, workflows, &Workspace::default());
@@ -837,12 +878,7 @@ pub(crate) fn selected_project_workspace_health(
     WorkspaceHealth {
         unloaded: picker.unloaded_notice(),
         held_back: picker.held_back_notice(),
-        source_error: source_error_notice(
-            project_settings
-                .sources
-                .iter()
-                .find_map(|s| s.settings.last_error.as_deref()),
-        ),
+        source_error: source_error_notice(&project_settings, sources),
         intake_problem: intake_problem_notice(&project_settings, &overview),
     }
 }
@@ -853,8 +889,9 @@ pub(crate) fn selected_project_workspace_health(
 pub fn workspace_health() -> WorkspaceHealth {
     core().with(|core| {
         project_settings().with(|settings| {
-            workflows()
-                .with(|workflows| selected_project_workspace_health(core, settings, workflows))
+            workflows().with(|workflows| {
+                selected_project_workspace_health(core, settings, workflows, &issue_sources())
+            })
         })
     })
 }
@@ -882,9 +919,23 @@ pub fn workspace_queue() -> WorkspaceQueue {
         project_settings().with(|settings| {
             queues().with(|queues| {
                 let project = core.selected_project_name();
+                let mut settings = settings.active_project_settings_clone(core);
+                // The GitHub module may override the repository detected from origin.
+                if settings.sources.by_module(GITHUB_ISSUE_SOURCE).is_some()
+                    && !core.using_sample_projects
+                {
+                    crate::ensure_issue_source_page(GITHUB_ISSUE_SOURCE);
+                    let page = crate::issue_source_page(GITHUB_ISSUE_SOURCE);
+                    if page.is_for(&project, GITHUB_ISSUE_SOURCE)
+                        && let Some(repo) = page.values.get("repository").and_then(|v| v.as_str())
+                    {
+                        settings.github_repo = repo.to_owned();
+                    }
+                }
                 WorkspaceQueue::of(
                     &queues.queue_for_name(core, &project),
-                    &settings.active_project_settings_clone(core),
+                    &settings,
+                    &issue_sources(),
                 )
             })
         })

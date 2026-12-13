@@ -114,6 +114,25 @@ pub fn issue_source(id: &str) -> Option<IssueSourceInfo> {
         .find(|source| source.descriptor.id.as_str() == id)
 }
 
+/// Keep a connected source recognizable even while its module is off.
+pub fn issue_source_name(sources: &[IssueSourceInfo], id: &str) -> String {
+    sources
+        .iter()
+        .find(|info| info.descriptor.id.as_str() == id)
+        .map(|info| info.descriptor.name.clone())
+        .or_else(|| {
+            offline_sources()
+                .into_iter()
+                .find(|info| info.descriptor.id.as_str() == id)
+                .map(|info| info.descriptor.name)
+        })
+        .unwrap_or_else(|| match id {
+            GITHUB_ISSUE_SOURCE => "GitHub".to_owned(),
+            factory_types::ITS_A_PLAN_ISSUE_SOURCE => "It's a Plan".to_owned(),
+            _ => id.to_owned(),
+        })
+}
+
 /// The filter qualifiers of `source`, for the intake editors and how clauses read: none for a
 /// source no module that is on contributes.
 pub fn issue_source_qualifiers(
@@ -139,8 +158,11 @@ fn qualifiers_in(
 /// Why a project can't use its module source now, as Project Settings says it: the module is
 /// turned off, or no module provides it. `None` when it can, or the host hasn't started.
 pub fn issue_source_unavailable(source: &IssueSourceKind) -> Option<String> {
-    let id = source.module_source();
-    if issue_source(id).is_some() {
+    unavailable_in(&issue_sources(), source.module_source())
+}
+
+pub(crate) fn unavailable_in(sources: &[IssueSourceInfo], id: &str) -> Option<String> {
+    if sources.iter().any(|info| info.descriptor.id.as_str() == id) {
         return None;
     }
     let HostState::Ready(host) = module_host_slot().state() else {

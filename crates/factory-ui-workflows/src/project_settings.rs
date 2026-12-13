@@ -489,6 +489,7 @@ fn source_status_card(
         )
         .child(
             text(status_text)
+                .test_id(&format!("ps-source-status-text-{}", source_id.as_str()))
                 .text_size(px(12.5))
                 .text_color(if status_ok {
                     palette::success_text()
@@ -828,14 +829,7 @@ fn pull_request_rows(
 }
 
 fn source_name(module: &str) -> String {
-    store::issue_source(module).map_or_else(
-        || match module {
-            factory_types::GITHUB_ISSUE_SOURCE => "GitHub".to_owned(),
-            factory_types::ITS_A_PLAN_ISSUE_SOURCE => "It's a Plan".to_owned(),
-            _ => module.to_owned(),
-        },
-        |info| info.descriptor.name,
-    )
+    store::issue_source_name(&store::issue_sources(), module)
 }
 
 fn intakes_section() -> impl IntoElement {

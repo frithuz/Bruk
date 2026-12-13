@@ -643,14 +643,23 @@ fn source_fields(
         .child(dynamic(move || {
             let id = module.get();
             let Some(info) = store::issue_source(&id) else {
-                return text("Choose an available source or enable its module in Settings.")
+                let message = store::issue_source_unavailable(&IssueSourceKind::Module(id.clone()))
+                    .filter(|_| !id.is_empty())
+                    .unwrap_or_else(|| "Choose an available source or enable its module in Settings.".into());
+                return text(message).test_id("ps-intake-source-error")
                     .text_size(px(12.0)).text_color(palette::warning_text()).into_element();
             };
             let mut fields = view().gap(px(8.0));
             if info.descriptor.work_kinds.len() > 1 {
                 fields = fields.child(take_picker(kind, error, routing));
             }
-            if store::active_project_settings().sources.by_module(&id).is_none() {
+            let settings = store::active_project_settings();
+            let source = settings.sources.by_module(&id);
+            if let Some(message) = source.and_then(|s| s.settings.last_error.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+                fields = fields.child(text(format!("Sync error · {message}"))
+                    .test_id("ps-intake-source-error").text_size(px(12.0)).text_color(palette::warning_text()));
+            }
+            if source.is_none() {
                 fields = fields.child(view().items_start().gap(px(6.0))
                     .child(text("Connect this source to the project. The connection stays if you cancel the intake.")
                         .text_size(px(12.0)).text_color(palette::text_secondary()))
@@ -750,6 +759,7 @@ fn picker(
                     .find(|(id, _)| id == &selected)
                     .map_or_else(|| accessibility_label.to_owned(), |(_, label)| label)
             })
+            .test_id(&format!("{test_id}-label"))
             .shrink_and_truncate()
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)

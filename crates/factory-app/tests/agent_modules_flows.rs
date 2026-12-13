@@ -6498,6 +6498,12 @@ fn sync_with_unavailable_board(disabled: bool) {
     let mut app = start_with_claude(path.clone());
     if disabled {
         switch_agent_module(&mut app, "board", "Board", false);
+        // A module going away is visible even before another sync records an error.
+        app.press("id:sidebar-project-1").unwrap();
+        app.wait_for_within("id:workspace-source-error-banner", WAIT)
+            .unwrap();
+        assert!(app.screen().shows("Fake Board · The Fake Board module, which this source comes from, is turned off. Turn it on in Settings › Modules.\nCheck Project Settings › Issues & intake."));
+        assert!(app.screen().shows("Fake Issues\nFake Board"));
     }
     sync_intake(&mut app);
     let (status, reason) = if disabled {

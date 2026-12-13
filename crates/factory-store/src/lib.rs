@@ -143,9 +143,9 @@ pub use inbox::{
     toggle_pause_all_agents, toggle_snooze_notifications,
 };
 pub use issue_sources::{
-    IssueSourceInfo, IssueSourcePage, ensure_issue_source_page, issue_source, issue_source_page,
-    issue_source_qualifiers, issue_source_unavailable, issue_sources, load_issue_source_page,
-    lookup_work, set_issue_source_setting, tracker_states,
+    IssueSourceInfo, IssueSourcePage, ensure_issue_source_page, issue_source, issue_source_name,
+    issue_source_page, issue_source_qualifiers, issue_source_unavailable, issue_sources,
+    load_issue_source_page, lookup_work, set_issue_source_setting, tracker_states,
 };
 pub use machines::{
     add_machine, disconnect_machine, machines, machines_add_drawer_open, machines_changes_expanded,

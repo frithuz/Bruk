@@ -999,11 +999,76 @@ fn held_run_badges_are_cut_inside_the_compact_sidebars_rows() {
 }
 
 #[test]
+fn long_intake_names_and_source_errors_fit_settings_dialog_and_workspace() {
+    use factory_config::ProjectSource;
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKind};
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let name = "Customer service escalations for all supported production installations ".repeat(4);
+    let error = "Access was denied while reading issues from the repository. ".repeat(6);
+    let repo = format!("acme/{}", "infrastructure".repeat(8));
+    let row = ProjectIntake::new(&name, ProjectSourceId::new("github"), WorkKind::Issue);
+    let id = row.id;
+    let mut app =
+        project_settings_at_1100(&temp, "many", "ps-tab-issues-intake", |_, _, settings| {
+            settings.github_repo = repo.clone();
+            settings
+                .sources
+                .first_settings_mut()
+                .unwrap()
+                .apply_sync_error(&error);
+            let mut plan = ProjectSource::new(ProjectSourceId::new("marketing"), "itsaplan");
+            plan.settings.apply_sync_error("Server unreachable.");
+            settings.sources.add(plan).unwrap();
+            settings.intakes.add(row).unwrap();
+        });
+    app.wait_for(&format!("GitHub · {repo}")).unwrap();
+    let layout = Layout::of(app.screen());
+    let status = "id:ps-source-status-text-github";
+    layout.assert_wraps(status);
+    layout.assert_inside(status, "id:ps-source-status-github");
+    assert!(layout.edges(status).right <= layout.edges("id:ps-source-edit-github").left);
+    layout.assert_truncated("id:ps-source-title-github", EllipsizeMode::Tail);
+    let intake = format!("id:ps-intake-{id}");
+    let label = format!("{intake} >> text:{}", name.trim());
+    layout.assert_truncated(&label, EllipsizeMode::Tail);
+    layout.assert_inside(&label, &intake);
+
+    app.press(&format!("id:ps-intake-edit-{id}")).unwrap();
+    app.wait_for("id:ps-intake-source-error").unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_truncated("id:ps-intake-source-label", EllipsizeMode::Tail);
+    layout.assert_wraps("id:ps-intake-source-error");
+    for control in [
+        "id:ps-intake-name",
+        "id:ps-intake-source-label",
+        "id:ps-intake-source-error",
+        "id:ps-rule-save",
+    ] {
+        layout.assert_inside(control, "id:ps-intake-dialog");
+    }
+    app.press("id:ps-rule-cancel").unwrap();
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-source-error-banner").unwrap();
+    let summary = "id:workspace-queue-summary-source";
+    let message = "id:workspace-source-error-banner-message";
+    assert!(app.screen().shows(&format!("GitHub · {repo}\nIt's a Plan")));
+    assert!(app.screen().shows(&format!("GitHub · Sync error: {}\nIt's a Plan · Sync error: Server unreachable.\nCheck Project Settings › Issues & intake.",error.trim())));
+    let layout = Layout::of(app.screen());
+    layout.assert_inside(summary, "id:workspace-queue-summary");
+    assert!(layout.lines(summary) > 2);
+    layout.assert_inside(message, "id:workspace-source-error-banner");
+    assert!(layout.lines(message) > 3);
+}
+
+#[test]
 fn missing_intake_source_does_not_resolve_a_module_with_the_same_id() {
     use factory_types::{ProjectIntake, ProjectSourceId, WorkKind};
 
     let temp = TempDir::new().unwrap();
-    let row = ProjectIntake::new("Orphan", ProjectSourceId::new("itsaplan"), WorkKind::Issue);
+    let name = "Escalations from an unavailable board ".repeat(6);
+    let row = ProjectIntake::new(&name, ProjectSourceId::new("itsaplan"), WorkKind::Issue);
     let selector = format!("id:ps-intake-{}", row.id);
     let mut app =
         project_settings_at_1100(&temp, "orphan", "ps-tab-issues-intake", |_, _, settings| {
@@ -1014,6 +1079,18 @@ fn missing_intake_source_does_not_resolve_a_module_with_the_same_id() {
     assert!(
         app.screen()
             .shows("This intake’s source is no longer connected.")
+    );
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-intake-banner").unwrap();
+    assert!(app.screen().shows(&format!(
+        "{} · This intake’s source is no longer connected.",
+        name.trim()
+    )));
+    let layout = Layout::of(app.screen());
+    layout.assert_wraps("id:workspace-intake-banner-message");
+    layout.assert_inside(
+        "id:workspace-intake-banner-message",
+        "id:workspace-intake-banner",
     );
 }
 
