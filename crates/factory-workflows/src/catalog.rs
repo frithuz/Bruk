@@ -492,3 +492,28 @@ impl Catalog {
         *effective_composites = self.composites.effective.clone();
     }
 }
+
+impl Catalog {
+    /// Bind a standalone authored workflow against this catalog's composite
+    /// and operation registry. No other workflow definition is consulted.
+    pub fn freeze_document(
+        &self,
+        workflow: &crate::WorkflowDef,
+    ) -> Result<crate::frozen::Frozen, String> {
+        let document = workflow.document()?;
+        validate_parameters(&document)?;
+        if document.id() != workflow.id {
+            return Err("The launch ID does not match the chart".into());
+        }
+        let mut catalog = self.clone();
+        let key = workflow.canonical_id();
+        catalog.workflows.entries.insert(
+            key.clone(),
+            Entry {
+                origin: workflow.origin.clone(),
+                document,
+            },
+        );
+        catalog.freeze(&key)
+    }
+}

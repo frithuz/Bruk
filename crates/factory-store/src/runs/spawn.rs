@@ -11,7 +11,7 @@ use factory_github::{QueueRunOutcome, issue_input_values, one_line};
 use factory_module_api::issues::{Issue, PullRequest, issue_reference};
 use factory_runner::{
     GateDecision, RunAccess, RunHoldReport, RunRetryReport, RunnerEvent, SubagentSettings,
-    WorkflowRunRequest, approval_gate_id, spawn_workflow_run,
+    WorkflowRunRequest, approval_gate_id,
 };
 use factory_secrets::{SecretFix, SecretProblem};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
@@ -21,8 +21,8 @@ use factory_types::{
 };
 use factory_workflows::{
     BrukCatalog, HeldRunRecord, RecentRunStatus, RunExecutionState, RunOutcomeDot, RunResume,
-    RunStatusEvent, RunStepStatus, StepAgent, StepAgentDefaults, WorkflowDef, WorkflowNodeDef,
-    WorkflowRunViewData, agent_steps,
+    RunStatusEvent, RunStepStatus, StepAgent, StepAgentDefaults, WorkflowDef, WorkflowRunViewData,
+    agent_steps,
 };
 use nsh_core::prelude::*;
 
@@ -55,39 +55,11 @@ use crate::work_queue::{queues, start_matching_work};
 use crate::workflows_overview::workflows;
 
 pub(crate) fn workflow_requires_agent(workflow: &WorkflowDef, catalog: &BrukCatalog) -> bool {
-    nodes_require_agent(&workflow.nodes, catalog, &mut Vec::new())
+    let mut found = false;
+    factory_workflows::visit_agent_steps(workflow, catalog, &mut |_| found = true);
+    found
 }
 
-/// Whether `nodes` run an agent; `composite_stack` holds the composites being looked into, so a
-/// composite that uses itself isn't looked into again.
-fn nodes_require_agent(
-    nodes: &[WorkflowNodeDef],
-    catalog: &BrukCatalog,
-    composite_stack: &mut Vec<String>,
-) -> bool {
-    nodes.iter().any(|node| match node {
-        WorkflowNodeDef::AgentTask(_) => true,
-        // A branch may run any of its cases (BRUK-173).
-        WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) => node
-            .inner_step_lists()
-            .into_iter()
-            .any(|steps| nodes_require_agent(steps, catalog, composite_stack)),
-        WorkflowNodeDef::Composite(c) => catalog.resolve_composite(&c.uses).is_some_and(|comp| {
-            let id = comp.canonical_id();
-            if composite_stack.contains(&id) {
-                return false;
-            }
-            composite_stack.push(id);
-            let needs_agent = nodes_require_agent(&comp.nodes, catalog, composite_stack);
-            composite_stack.pop();
-            needs_agent
-        }),
-        _ => false,
-    })
-}
-
-/// Returns whether the runner accepted the decision or a held run kept it for later. One the
-/// runner accepted keeps the run busy in its Bruk's work in flight until it has gone on.
 pub(crate) fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) -> bool {
     if let Ok(mut reg) = runner_registry().lock()
         && let Some(gate) = reg.gates_by_id.get(gate_id)
@@ -526,7 +498,8 @@ pub(crate) fn spawn_real_workflow_run(
         }));
     }
 
-    Ok(launch_run(launch, open_run_view))
+    let config = machine::prepare(&launch, None).map_err(NotStarted::Failed)?;
+    Ok(start_machine(launch, open_run_view, config))
 }
 
 /// What a run is launched with, besides its request.
@@ -651,7 +624,7 @@ fn workflow_agents(request: &WorkflowRunRequest) -> Vec<StepAgent> {
         default_provider: &request.default_provider,
         model_override: request.model_override.as_deref(),
     };
-    let mut agents: Vec<StepAgent> = agent_steps(&request.workflow.nodes, defaults)
+    let mut agents: Vec<StepAgent> = agent_steps(&request.workflow, defaults)
         .into_iter()
         .map(|step| step.agent)
         .collect();
@@ -760,6 +733,17 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
             saved.run_number
         ));
     };
+    let journal = launch
+        .db
+        .as_ref()
+        .ok_or("Run storage unavailable")?
+        .lock()
+        .map_err(|e| e.to_string())?
+        .workflow_journal(saved.project_id, &saved.id)
+        .map_err(|e| e.to_string())?
+        .ok_or("No machine checkpoint for this run")?;
+    let config = machine::prepare(&launch, Some(journal))?;
+
     if let Some(key) = queues()
         .with_untracked(|queues| held.queue_key(queues.work_queues.get(&saved.project_name)?))
         && (!retried || retry_queue_item(&saved.project_name, &key, saved.run_number))
@@ -777,7 +761,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
         saved.run_number,
         held.record.resume.is_some()
     );
-    launch_run(launch, true);
+    start_machine(launch, true, config);
     Ok(())
 }
 
@@ -826,21 +810,10 @@ impl RunLaunch {
 
 /// Starts `launch`'s run on the runner and applies what it reports back as it goes. Only a run
 /// someone started to watch (`open_run_view`) opens the run view on itself.
-fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
-    start(launch, open_run_view, None)
-}
-
 fn start_machine(
     launch: RunLaunch,
     open_run_view: bool,
     config: factory_runner::chart::Launch,
-) -> (String, u32) {
-    start(launch, open_run_view, Some(config))
-}
-fn start(
-    launch: RunLaunch,
-    open_run_view: bool,
-    config: Option<factory_runner::chart::Launch>,
 ) -> (String, u32) {
     let record = launch.active_record();
     let RunLaunch {
@@ -880,10 +853,7 @@ fn start(
     // has gone: busy, or parked while it waits on something outside the app.
     let name = run_name(run_number, &wf_name);
     let work = Arc::new(RunWork::start(name.clone()));
-    let (control, rx) = match config {
-        Some(machine) => factory_runner::chart::spawn(request, machine),
-        None => spawn_workflow_run(request),
-    };
+    let (control, rx) = factory_runner::chart::spawn(request, config);
     if let Ok(mut reg) = runner_registry().lock() {
         reg.register(
             run_id.clone(),
@@ -1575,6 +1545,7 @@ pub(crate) async fn clean_up_finished_run_worktree(
 
 #[cfg(test)]
 mod tests {
+    use factory_runner::spawn_workflow_run;
     use std::path::PathBuf;
 
     use factory_types::CommandPath;
@@ -1588,7 +1559,7 @@ mod tests {
         use factory_types::ProjectSourceId;
 
         let workflow = workflow_from(
-            "id: wf\nname: Review\ninputs:\n  change: {type: pull_request, required: true}\nsteps: []",
+            "id: wf\nmeta: {bruk: {name: Review, inputs: {change: {type: pull_request, required: true}}}}\ninitial: done\nstates: {done: {type: final}}",
         );
         let key = WorkKey::new(ProjectSourceId::new("github"), WorkKind::PullRequest, 48);
         let pull = PullRequest::new(
@@ -1682,12 +1653,11 @@ Body: "Stop\u000a\u202e$(id)""#
         let state = state_for(&db_path);
         let workflow = workflow_from(
             "id: wf
-name: Review
-inputs:
-  item: {type: issue}
-  change: {type: pull_request}
-steps:
-  - {kind: approval_gate, id: review, name: Review}
+meta: {bruk: {name: Review, inputs: {item: {type: issue}, change: {type: pull_request}}}}
+initial: review
+states:
+  review: {invoke: {id: review, src: bruk.gate, input: {prompt: Review}, onDone: {target: done}}}
+  done: {type: final}
 ",
         );
         let github = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 12);
@@ -1819,9 +1789,11 @@ steps:
                 BrukCatalog::load_for_project(&root),
                 workflow_from(
                     "id: wf
-name: Tools
-steps:
-  - {kind: shell_command, id: test, name: Test, command: pnpm test}
+meta: {bruk: {name: Tools}}
+initial: test
+states:
+  test: {invoke: {id: test, src: bruk.shell, input: {command: pnpm test}, onDone: {target: done}}}
+  done: {type: final}
 ",
                 ),
                 &RunStart::again(BTreeMap::new(), None, None, None, "Tools"),
@@ -1874,9 +1846,13 @@ steps:
         let mut state = state_for(&db_path);
         let workflow = workflow_from(
             "id: wf
-name: Reviews
-steps:
-  - {kind: approval_gate, id: review, name: Review, choices: [{id: ship, label: Ship it}]}
+meta: {bruk: {name: Reviews}}
+initial: review
+states:
+  review:
+    meta: {bruk: {name: Review}}
+    invoke: {id: review, src: bruk.gate, input: {prompt: Review, choices: [{id: ship, label: Ship it}]}, onDone: {target: done}}
+  done: {type: final}
 ",
         );
         let run_id = "rejected-choice";
@@ -1991,9 +1967,13 @@ steps:
                 BrukCatalog::load_for_project(&root),
                 workflow_from(
                     "id: wf
-name: Reviews
-steps:
-  - {kind: approval_gate, id: review, name: Review}
+meta: {bruk: {name: Reviews}}
+initial: review
+states:
+  review:
+    meta: {bruk: {name: Review}}
+    invoke: {id: review, src: bruk.gate, input: {prompt: Review}, onDone: {target: done}}
+  done: {type: final}
 ",
                 ),
                 &RunStart::again(BTreeMap::new(), None, None, None, "Review"),

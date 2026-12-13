@@ -28,8 +28,8 @@ use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueStage};
 use factory_types::{AgentProviderId, ProjectId, WorkKey, WorkKind, default_provider};
 use factory_workflows::{
-    BrukCatalog, RunExecutionState, StepAgentDefaults, WorkflowDef, WorkflowGraph,
-    case_agent_steps, definite_agent_steps_from_start,
+    BrukCatalog, RunExecutionState, StepAgentDefaults, WorkflowDef, case_agent_steps,
+    definite_agent_steps_from_start,
 };
 use nsh_core::prelude::*;
 
@@ -238,8 +238,8 @@ impl Core {
     ) -> Option<WorkflowHold> {
         let provider = settings.map_or_else(default_provider, |s| s.default_provider.clone());
         let defaults = step_agent_defaults(catalog, settings, &provider);
-        let graph = WorkflowGraph::compile(workflow, catalog);
-        let steps = definite_agent_steps_from_start(&graph, defaults);
+
+        let steps = definite_agent_steps_from_start(workflow, defaults);
         let (step, lock) = self.first_locked_step(&steps)?;
         Some(WorkflowHold {
             workflow_name: workflow.name.clone(),
@@ -259,8 +259,8 @@ impl Core {
     ) -> Vec<BranchHold> {
         let provider = settings.map_or_else(default_provider, |s| s.default_provider.clone());
         let defaults = step_agent_defaults(catalog, settings, &provider);
-        let graph = WorkflowGraph::compile(workflow, catalog);
-        case_agent_steps(&graph, defaults)
+
+        case_agent_steps(workflow, defaults)
             .into_iter()
             .filter_map(|step| {
                 let lock = self.chat_lock(&step.agent.provider, step.agent.model.as_deref())?;

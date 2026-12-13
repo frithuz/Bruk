@@ -48,7 +48,7 @@ pub fn resume_info(host: &HostState) -> RunResume {
         is_isolated_worktree: host.is_isolated_worktree,
         diff_base_commit: host.diff_base_commit.clone(),
         diff_base_snapshot: host.diff_base_snapshot.clone(),
-        positions: vec![],
+
         next_step_index: host.next_step_index,
         total_tokens: host.usage.tokens,
         total_cost_micros: host.usage.spent_micros,
@@ -248,6 +248,15 @@ fn execute(
             branch_name: host.branch_name.clone(),
             retried,
         });
+        if retried && let Some(work) = first {
+            let _ = tx.send(RunnerEvent::TranscriptAppended {
+                step_index: index,
+                node_path: work.id.path.clone(),
+                entry: StepTranscriptEntry::Notice {
+                    message: RETRY_STEP_NOTICE.into(),
+                },
+            });
+        }
     } else {
         let _ = tx.send(RunnerEvent::RunStarted {
             run_id: request.run_id.clone(),
@@ -256,7 +265,6 @@ fn execute(
             worktree_path: host.working_dir.clone(),
             is_isolated_worktree: host.is_isolated_worktree,
             steps: vec![],
-            diagram: Default::default(),
         });
         let _ = tx.send(RunnerEvent::ChartStarted {
             diagram: diagram.clone(),
@@ -318,7 +326,7 @@ fn execute(
     };
     d.save(Phase::Running)?;
     if d.held.is_none() && failure.is_none() {
-        if let Err(e) = preflight_workflow_secrets(&mut d.env) {
+        if let Err(e) = preflight_workflow_secrets(&mut d.env, d.session.execution.frozen()) {
             failure = Some(e.to_string())
         } else {
             d.drive()?;
@@ -352,6 +360,7 @@ impl Driver<'_> {
                 .extend(self.env.control.kept_gate_answers());
             let resume = started.then(|| {
                 let mut r = resume_info(&self.host);
+                r.next_step_index = h.before.index;
                 r.held_at_step = h.step_status();
                 r
             });

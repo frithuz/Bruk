@@ -68,7 +68,9 @@ impl Driver<'_> {
             step: HeldStep {
                 index,
                 path: point.id.path.clone(),
-                title: work.invoke_id.clone(),
+                title: self
+                    .plan(work, self.session.execution.descriptor(&work.id)?)
+                    .title,
             },
             resume,
         };

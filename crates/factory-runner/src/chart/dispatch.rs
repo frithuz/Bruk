@@ -46,7 +46,6 @@ pub(super) fn dispatch(
                 uses: factory_module_api::steps::step_type_uses(module, step),
                 with: serde_json::from_value(work.input.clone())
                     .map_err(|e| RunnerError::ModuleStep(e.to_string()))?,
-                on_failure: None,
             }
             .run(env, &input),
             Operation::Reset => {

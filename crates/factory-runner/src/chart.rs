@@ -6,7 +6,7 @@ use factory_module_api::{steps::StepValueType, verification::OperationId};
 use factory_workflows::{
     checkpoint::HostState,
     definitions::{
-        AgentTaskStepDef, CommentOnIssueStepDef, ModuleStepDef, SetIssueStatusStepDef,
+        AgentTaskStepDef, ApprovalGateStepDef, CommentOnIssueStepDef, ModuleStepDef, SetIssueStatusStepDef,
         ShellCommandStepDef,
     },
     machine::{Event, Status, Work, WorkId},
@@ -20,7 +20,10 @@ pub use controls::agents;
 mod history;
 mod launch;
 mod retry;
+mod standalone;
 pub use launch::{Launch, resume_info, spawn};
+pub(super) use standalone::standalone;
+pub use standalone::standalone_journal;
 mod dispatch;
 
 use dispatch::{completed, dispatch};

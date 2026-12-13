@@ -27,7 +27,7 @@ use crate::{RunControlHandle, RunnerError, RunnerEvent, WorkflowRunRequest, git:
 
 mod agent;
 mod approval_gate;
-mod fail;
+
 mod issue;
 mod module_step;
 mod shell;

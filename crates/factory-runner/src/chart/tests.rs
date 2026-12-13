@@ -92,7 +92,8 @@ fn controlled(
 #[test]
 fn launched_commands_supply_data_even_for_nonzero_exits() {
     let dir = tempfile::tempdir().unwrap();
-    let request = crate::tests::tool_only_request(dir.path(), vec![], dir.path().join("rt"));
+    let request =
+        crate::tests::tool_only_request(dir.path(), crate::tests::NO_WORK, dir.path().join("rt"));
     let run = run(
         request,
         Registry::default(),
@@ -141,8 +142,11 @@ states:
 #[test]
 fn launch_error_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let request =
-        crate::tests::tool_only_request(&dir.path().join("missing"), vec![], dir.path().join("rt"));
+    let request = crate::tests::tool_only_request(
+        &dir.path().join("missing"),
+        crate::tests::NO_WORK,
+        dir.path().join("rt"),
+    );
     let run = run(
         request,
         Registry::default(),
@@ -169,7 +173,8 @@ states:
 #[test]
 fn pause_queues_a_real_gate_answer_until_unpaused() {
     let dir = tempfile::tempdir().unwrap();
-    let request = crate::tests::tool_only_request(dir.path(), vec![], dir.path().join("rt"));
+    let request =
+        crate::tests::tool_only_request(dir.path(), crate::tests::NO_WORK, dir.path().join("rt"));
     let (session, held) = controlled(
         request,
         Registry::default(),
@@ -234,7 +239,11 @@ states:
   done: {type: final}
 "#;
     for stop in [true, false] {
-        let request = crate::tests::tool_only_request(dir.path(), vec![], dir.path().join("rt"));
+        let request = crate::tests::tool_only_request(
+            dir.path(),
+            crate::tests::NO_WORK,
+            dir.path().join("rt"),
+        );
         let (session, held) = controlled(request, Registry::default(), yaml, |control, rx| {
             if !stop {
                 return;
@@ -260,7 +269,11 @@ states:
 fn an_agent_only_needed_on_error_does_not_block_launch() {
     for blocked in [true, false] {
         let dir = tempfile::tempdir().unwrap();
-        let request = crate::tests::tool_only_request(dir.path(), vec![], dir.path().join("rt"));
+        let request = crate::tests::tool_only_request(
+            dir.path(),
+            crate::tests::NO_WORK,
+            dir.path().join("rt"),
+        );
         request.access.set(BTreeMap::from([(
             StepAgent {
                 provider: request.default_provider.clone(),
@@ -314,7 +327,7 @@ fn launch_for(dir: &Path, yaml: &str, store: &Arc<Memory>) -> (WorkflowRunReques
         registry.clone(),
     );
     let frozen = catalog.freeze("test").unwrap();
-    let mut request = crate::tests::tool_only_request(dir, vec![], dir.join("rt"));
+    let mut request = crate::tests::tool_only_request(dir, crate::tests::NO_WORK, dir.join("rt"));
     request.use_isolated_worktrees = false;
     request.workflow = WorkflowDef::from_frozen(&frozen).unwrap();
     let launch = Launch {
@@ -448,7 +461,7 @@ states:
   done: {type: final}
 "#;
     let mut retry = None;
-    let mut attempts = BTreeSet::new();
+    let mut attempts = std::collections::BTreeSet::new();
     for attempt in 0..3 {
         let (mut req, mut launch) = launch_for(dir.path(), yaml, &store);
         if attempt > 0 {

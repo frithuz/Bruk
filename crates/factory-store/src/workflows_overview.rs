@@ -5,12 +5,11 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use factory_modules::HOST_START_LIMIT;
 
-use factory_types::{ProjectId, default_provider};
+use factory_types::ProjectId;
 use factory_workflows::{
-    AgentDef, AgentTaskStepDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, CompositeDef, DefinitionOrigin,
-    InputParamDef, ProjectWorkflowsOverview, SkillDef, UnloadedDefinition, WorkflowDef,
-    WorkflowNodeDef, WorkflowTemplateKind, WorkflowsFilter, WorkflowsSort,
-    new_workflow_prompt_input, sync_project_workflows_from_catalog,
+    AgentDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, CompositeDef, DefinitionOrigin,
+    ProjectWorkflowsOverview, SkillDef, UnloadedDefinition, WorkflowDef, WorkflowTemplateKind,
+    WorkflowsFilter, WorkflowsSort, sync_project_workflows_from_catalog,
 };
 use nsh_core::prelude::*;
 
@@ -604,29 +603,12 @@ pub fn create_overview_workflow(name: &str, description: &str, as_draft: bool) -
                 return;
             }
             let id = slugify_workflow_id(trimmed_name);
-            let wf = WorkflowDef {
-                id: id.clone(),
-                name: trimmed_name.to_owned(),
-                description: desc_owned.trim().to_owned(),
-                draft: as_draft,
-                inputs: prompt_input(),
-                nodes: vec![WorkflowNodeDef::AgentTask(AgentTaskStepDef {
-                    id: "step_1".to_owned(),
-                    name: "Run task".to_owned(),
-                    agent: Some("implementer".to_owned()),
-                    provider: Some(default_provider()),
-                    model: None,
-                    skills: Vec::new(),
-                    prompt: "Complete the requested task: {{ inputs.prompt }}".to_owned(),
-                    inputs: BTreeMap::new(),
-                    outputs: Vec::new(),
-                    mcp: Vec::new(),
-                    on_failure: None,
-                })],
-                max_concurrent_subagents: None,
-                has_triggers: false,
-                origin: DefinitionOrigin::BuiltIn,
-                max_parallel_steps: None,
+            let wf = match starter_workflow(&id, trimmed_name, desc_owned.trim(), as_draft) {
+                Ok(wf) => wf,
+                Err(err) => {
+                    s.shell.status_message = Some(err);
+                    return;
+                }
             };
             match BrukCatalog::save_project_workflow(&project_root, &wf) {
                 Ok(_) => {
@@ -686,33 +668,26 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                                 WorkflowTemplateKind::FixAnIssue => "fix-issue",
                                 WorkflowTemplateKind::ReviewPullRequest => "review-pr",
                             };
-                            let mut wf = catalog
-                                .resolve_workflow(&format!("builtin/{base_id}"))
-                                .cloned()
-                                .unwrap_or_else(|| WorkflowDef {
-                                    id: "custom-workflow".to_owned(),
-                                    name: "Custom workflow".to_owned(),
-                                    description: "Blank starter workflow".to_owned(),
-                                    draft: true,
-                                    inputs: prompt_input(),
-                                    nodes: vec![WorkflowNodeDef::AgentTask(AgentTaskStepDef {
-                                        id: "step_1".to_owned(),
-                                        name: "Step 1".to_owned(),
-                                        agent: Some("planner".to_owned()),
-                                        provider: Some(default_provider()),
-                                        model: None,
-                                        skills: Vec::new(),
-                                        prompt: "{{ inputs.prompt }}".to_owned(),
-                                        inputs: BTreeMap::new(),
-                                        outputs: Vec::new(),
-                                        mcp: Vec::new(),
-                                        on_failure: None,
-                                    })],
-                                    max_concurrent_subagents: None,
-                                    has_triggers: false,
-                                    origin: DefinitionOrigin::BuiltIn,
-                                    max_parallel_steps: None,
-                                });
+                            let source = if template == WorkflowTemplateKind::Blank {
+                                starter_workflow(
+                                    base_id,
+                                    "Custom workflow",
+                                    "Blank starter workflow",
+                                    true,
+                                )
+                            } else {
+                                catalog
+                                    .resolve_workflow(&format!("builtin/{base_id}"))
+                                    .cloned()
+                                    .ok_or_else(|| format!("Missing workflow template {base_id}"))
+                            };
+                            let wf = match source {
+                                Ok(wf) => wf,
+                                Err(err) => {
+                                    shell.status_message = Some(err);
+                                    return;
+                                }
+                            };
                             let mut candidate = wf.id.clone();
                             let mut suffix = 2u32;
                             while catalog
@@ -722,11 +697,25 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                                 candidate = format!("{}-{suffix}", wf.id);
                                 suffix += 1;
                             }
-                            if candidate != wf.id {
-                                wf.name = format!("{} ({})", wf.name, suffix - 1);
-                                wf.id = candidate.clone();
-                            }
-                            wf.draft = true;
+                            let name = if candidate == wf.id {
+                                wf.name.clone()
+                            } else {
+                                format!("{} ({})", wf.name, suffix - 1)
+                            };
+                            let wf = match wf.document().and_then(|doc| {
+                                doc.set("/id", serde_json::json!(candidate))
+                                    .and_then(|d| d.set("/meta/bruk/name", serde_json::json!(name)))
+                                    .and_then(|d| {
+                                        d.set("/meta/bruk/draft", serde_json::json!(true))
+                                    })
+                                    .map_err(|e| e.to_string())
+                            }) {
+                                Ok(doc) => WorkflowDef::from_chart(&doc, DefinitionOrigin::BuiltIn),
+                                Err(err) => {
+                                    shell.status_message = Some(err);
+                                    return;
+                                }
+                            };
                             match BrukCatalog::save_project_workflow(&project_root, &wf) {
                                 Ok(_) => {
                                     workflows.reload_catalog_for_project(core, settings, &project);
@@ -1065,19 +1054,39 @@ pub fn open_workflow_run_from_overview(workflow_name: &str) {
     }
 }
 
-/// The input a workflow created from scratch asks for: a required `prompt`, what the run should
-/// do, which its one step reads.
-fn prompt_input() -> BTreeMap<String, InputParamDef> {
-    let spec = new_workflow_prompt_input();
-    BTreeMap::from([(
-        spec.name,
-        InputParamDef {
-            r#type: "string".to_owned(),
-            required: spec.required,
-            default: spec.default,
-            description: spec.description,
-        },
-    )])
+fn starter_workflow(
+    id: &str,
+    name: &str,
+    description: &str,
+    draft: bool,
+) -> Result<WorkflowDef, String> {
+    let source = format!(
+        r#"id: {id}
+description: {description}
+meta:
+  bruk:
+    name: {name}
+    draft: {draft}
+    inputs:
+      prompt: {{type: string, required: true, description: "What should the agent do?"}}
+initial: task
+states:
+  task:
+    meta: {{bruk: {{name: Run task}}}}
+    invoke:
+      id: step_1
+      src: bruk.agent
+      input:
+        agent: implementer
+        prompt: "Complete the requested task: {{{{ inputs.prompt }}}}"
+      onDone: {{target: done}}
+  done: {{type: final}}
+"#,
+        name = serde_json::json!(name),
+        description = serde_json::json!(description),
+        id = serde_json::json!(id)
+    );
+    WorkflowDef::parse_yaml(id, &source, DefinitionOrigin::BuiltIn, id).map_err(|e| e.to_string())
 }
 
 /// Read on opening or refreshing the editor. The open document owns its

@@ -10,7 +10,6 @@ use factory_secrets::SecretsCache;
 use factory_types::DiffFileChange;
 use factory_workflows::{
     definitions::ApprovalGateStepDef,
-    graph::GATE_CHOICE_OUTPUT,
     workflow_run::{RunStepStatus, StepAgentInfo, StepTranscriptEntry},
 };
 
@@ -233,7 +232,7 @@ fn gate_output(
     let note = note.unwrap_or_default();
     let mut outputs: BTreeMap<String, String> =
         step_outputs(step_id, exit_code, &note, stderr, &note);
-    outputs.insert(format!("{step_id}.{GATE_CHOICE_OUTPUT}"), choice.to_owned());
+    outputs.insert(format!("{step_id}.choice"), choice.to_owned());
     StepOutput {
         capture: StepOutputCapture {
             exit_code,
