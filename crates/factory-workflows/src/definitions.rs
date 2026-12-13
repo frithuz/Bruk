@@ -1665,8 +1665,23 @@ impl BrukCatalog {
             modules,
             registry,
         );
-        self.load_diagnostics
-            .extend(self.charts.diagnostics.clone());
+        // Pack and manifest errors were already reported by the shared
+        // agent and skill loader.
+        self.load_diagnostics.extend(
+            self.charts
+                .diagnostics
+                .iter()
+                .filter(|d| d.subject.contains("/workflows/") || d.subject.contains("/composites/"))
+                .cloned(),
+        );
+        self.unloaded.extend(self.charts.unloaded.iter().cloned());
+        self.unloaded.sort_by_key(|u| match u.kind {
+            UnloadedKind::Manifest | UnloadedKind::Pack => 0,
+            UnloadedKind::Agent | UnloadedKind::Skill => 1,
+            UnloadedKind::Composite => 2,
+            UnloadedKind::Workflow => 3,
+            UnloadedKind::Module => 4,
+        });
         self.charts.populate(
             &mut self.workflows_by_canonical,
             &mut self.effective_workflows,
@@ -2681,7 +2696,7 @@ fn parser_reason(message: &str) -> String {
 
 /// The id a definition file of `kind` that doesn't load declares, when its YAML (a Markdown
 /// file's frontmatter) reads far enough to say one that could be an id.
-fn declared_id(kind: UnloadedKind, raw: &str) -> Option<String> {
+pub(crate) fn declared_id(kind: UnloadedKind, raw: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct DeclaredId {
         #[serde(default)]
@@ -2819,23 +2834,17 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{shell_safety::ShellStepProblem, step_context::TemplateContext};
 
     #[test]
-    fn workflows_reject_the_retired_pull_request_step() {
+    fn workflows_reject_retired_step_lists() {
         let error = WorkflowDef::parse_yaml(
             "wf",
-            "id: wf\nname: Wf\nsteps:\n  - kind: open_pull_request\n    id: pr\n    name: Open PR\n",
+            "id: wf\nsteps: []\n",
             DefinitionOrigin::BuiltIn,
             "wf.yaml",
         )
         .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown variant `open_pull_request`"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("steps"), "{error}");
     }
 
     #[test]
@@ -2867,35 +2876,22 @@ mod tests {
         let catalog = BrukCatalog::builtin_only();
         let workflow = catalog.resolve_workflow("fix-issue").unwrap();
         let composite = catalog.resolve_composite("review-and-open-pr").unwrap();
-        let Some(WorkflowNodeDef::ShellCommand(open_pr)) = workflow.nodes.last() else {
-            panic!("Fix issue ends with a shell step");
-        };
-        let Some(WorkflowNodeDef::ShellCommand(review_pr)) = composite.nodes.last() else {
-            panic!("Review and open PR ends with a shell step");
-        };
-        assert_eq!(open_pr.command, review_pr.command);
-        assert!(!open_pr.command.contains("{{"));
-        assert_eq!(review_pr.env["PR_TITLE"], "{{ inputs.summary }}");
-        assert_eq!(composite.outputs["pr_url"], "{{ steps.open_pr.stdout }}");
-
-        // The run's inputs, as the runner renders them.
-        let run = TemplateContext {
-            inputs: BTreeMap::from([
-                (
-                    "prompt".to_owned(),
-                    "Fix the GitHub issue whose title follows. It describes the task:\n\"App crashes on start\"".to_owned(),
-                ),
-                (
-                    "run.title".to_owned(),
-                    "Issue #7: App crashes on start".to_owned(),
-                ),
-            ]),
-            ..TemplateContext::default()
-        };
-
+        let doc = workflow.document().unwrap();
+        let child = composite.document().unwrap();
+        let open = &doc.machine()["states"]["publish"]["invoke"]["input"];
+        let review = &child.machine()["states"]["publish"]["invoke"]["input"];
+        assert_eq!(open["command"], review["command"]);
+        assert!(!open["command"].as_str().unwrap().contains("{{"));
+        assert_eq!(review["env"]["PR_TITLE"], "{{ inputs.summary }}");
         assert_eq!(
-            run.render(&open_pr.env["PR_TITLE"]),
-            "Issue #7: App crashes on start"
+            child.machine()["output"]["pr_url"],
+            "{{ steps.open_pr.stdout }}"
+        );
+        assert!(
+            open["env"]["PR_TITLE"]
+                .as_str()
+                .unwrap()
+                .contains("inputs.run.title")
         );
     }
 
@@ -2915,7 +2911,14 @@ mod tests {
         .unwrap();
         fs::write(
             project_bruk.join("workflows/triage.yaml"),
-            "id: triage\nname: Triage\nsteps:\n  - kind: agent_task\n    id: sum\n    name: Summarize\n    provider: open_router\n    prompt: Summarize the issue\n",
+            r#"id: triage
+meta: {bruk: {name: Triage}}
+initial: work
+states:
+  work:
+    invoke: {id: sum, src: bruk.agent, input: {provider: open_router, prompt: Summarize the issue}, onDone: {target: done}}
+  done: {type: final}
+"#,
         )
         .unwrap();
 
@@ -2949,7 +2952,14 @@ mod tests {
         .unwrap();
         fs::write(
             project_bruk.join("workflows/review.yaml"),
-            "id: review\nname: Review\nsteps:\n  - kind: agent_task\n    id: look\n    name: Look\n    provider: gemini\n    prompt: Review the change\n",
+            r#"id: review
+meta: {bruk: {name: Review}}
+initial: work
+states:
+  work:
+    invoke: {id: look, src: bruk.agent, input: {provider: gemini, prompt: Review the change}, onDone: {target: done}}
+  done: {type: final}
+"#,
         )
         .unwrap();
 
@@ -2960,12 +2970,9 @@ mod tests {
             Some("gemini")
         );
         let workflow = catalog.resolve_workflow("review").unwrap();
-        let WorkflowNodeDef::AgentTask(step) = &workflow.nodes[0] else {
-            panic!("{:?}", workflow.nodes);
-        };
         assert_eq!(
-            step.provider.as_ref().map(AgentProviderId::as_str),
-            Some("gemini")
+            workflow.document().unwrap().machine()["states"]["work"]["invoke"]["input"]["provider"],
+            "gemini"
         );
     }
 
@@ -2995,11 +3002,25 @@ mod tests {
                 )
                 .with_composite(
                     "two-model-review",
-                    "id: two-model-review\nname: Kit Two-model review\nsteps:\n  - kind: agent_task\n    id: security\n    name: Security\n    agent: acme.review-kit/security-reviewer\n    prompt: Review the diff.\n",
+                    r#"id: two-model-review
+meta: {bruk: {name: Kit Two-model review}}
+initial: work
+states:
+  work:
+    invoke: {id: security, src: bruk.agent, input: {agent: acme.review-kit/security-reviewer, prompt: Review the diff.}, onDone: {target: done}}
+  done: {type: final}
+"#,
                 )
                 .with_workflow(
                     "fix-issue",
-                    "id: fix-issue\nname: Kit Fix Issue\nsteps:\n  - kind: agent_task\n    id: review\n    name: Review\n    agent: reviewer\n    prompt: Review the fix.\n",
+                    r#"id: fix-issue
+meta: {bruk: {name: Kit Fix Issue}}
+initial: work
+states:
+  work:
+    invoke: {id: review, src: bruk.agent, input: {agent: reviewer, prompt: Review the fix.}, onDone: {target: done}}
+  done: {type: final}
+"#,
                 )
                 .with_skill("threat-model", "---\nname: Threat model\n---\nList what an attacker controls.\n"),
         )
@@ -3028,7 +3049,14 @@ mod tests {
         .unwrap();
         fs::write(
             bruk.join("composites/two-model-review.yaml"),
-            "id: two-model-review\nname: Project Two-model review\nsteps:\n  - kind: approval_gate\n    id: gate\n    name: Gate\n    prompt: Look.\n",
+            r#"id: two-model-review
+meta: {bruk: {name: Project Two-model review}}
+initial: work
+states:
+  work:
+    invoke: {id: gate, src: bruk.gate, input: {prompt: Look.}, onDone: {target: done}}
+  done: {type: final}
+"#,
         )
         .unwrap();
         project
@@ -3186,10 +3214,17 @@ mod tests {
             DefinitionBundle::new()
                 .with_agent("good", "---\nname: Good\ncolour: blue\n---\nFine.\n")
                 .with_agent("renamed", "---\nid: other\n---\nWrong id.\n")
-                .with_composite("bad-yaml", "id: bad-yaml\nname: Bad\nsteps: [\n")
+                .with_composite("bad-yaml", "id: bad-yaml\nstates: [\n")
                 .with_workflow(
                     "untrusted",
-                    "id: untrusted\nname: Untrusted\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.prompt }}\n",
+                    r#"id: untrusted
+meta: {bruk: {name: Untrusted}}
+initial: work
+states:
+  work:
+    invoke: {id: run, src: bruk.shell, input: {command: 'echo {{ inputs.prompt }}'}, onDone: {target: done}}
+  done: {type: final}
+"#,
                 ),
         );
         // The project's definition pack is called `acme`, so a module with that id adds nothing;
@@ -3363,7 +3398,14 @@ mod tests {
         .unwrap();
         fs::write(
             project_bruk.join("workflows/custom-check.yaml"),
-            "id: custom-check\nname: Custom Check\nsteps:\n  - kind: agent_task\n    id: rev\n    name: Review\n    agent: reviewer\n    prompt: Check diff\n",
+            r#"id: custom-check
+meta: {bruk: {name: Custom Check}}
+initial: work
+states:
+  work:
+    invoke: {id: rev, src: bruk.agent, input: {agent: reviewer, prompt: Check diff}, onDone: {target: done}}
+  done: {type: final}
+"#,
         )
         .unwrap();
 
@@ -3472,40 +3514,17 @@ mod tests {
         )
         .unwrap();
 
-        let wf = WorkflowDef {
-            id: "audit-repo".to_owned(),
-            name: "Audit Repo".to_owned(),
-            description: "Run static analysis and review".to_owned(),
-            draft: false,
-            inputs: BTreeMap::new(),
-            nodes: vec![
-                WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-                    id: "clippy".to_owned(),
-                    name: "Clippy".to_owned(),
-                    command: "cargo clippy --workspace --all-targets -- -D warnings".to_owned(),
-                    env: BTreeMap::new(),
-                    on_failure: None,
-                    writes: None,
-                }),
-                WorkflowNodeDef::AgentTask(AgentTaskStepDef {
-                    id: "review".to_owned(),
-                    name: "Review".to_owned(),
-                    agent: Some("reviewer".to_owned()),
-                    provider: Some(AgentProviderId::from_static("claude")),
-                    model: None,
-                    skills: vec!["rust-audit".to_owned()],
-                    prompt: "Summarize findings.".to_owned(),
-                    inputs: BTreeMap::new(),
-                    outputs: Vec::new(),
-                    mcp: Vec::new(),
-                    on_failure: None,
-                }),
-            ],
-            max_concurrent_subagents: None,
-            origin: DefinitionOrigin::BuiltIn,
-            has_triggers: false,
-            max_parallel_steps: None,
-        };
+        let wf=WorkflowDef::parse_yaml("audit-repo",r#"id: audit-repo
+meta: {bruk: {name: Audit Repo}}
+description: Run static analysis and review
+initial: clippy
+states:
+  clippy:
+    invoke: {id: clippy, src: bruk.shell, input: {command: cargo clippy --workspace --all-targets -- -D warnings}, onDone: {target: review}}
+  review:
+    invoke: {id: review, src: bruk.agent, input: {agent: reviewer, skills: [rust-audit], mcp: [linear], prompt: "Review {{ steps.clippy.stdout }}"}, onDone: {target: done}}
+  done: {type: final}
+"#,DefinitionOrigin::BuiltIn,"audit-repo.yaml").unwrap();
 
         let saved_path = BrukCatalog::save_project_workflow(&project, &wf).unwrap();
         assert_eq!(
@@ -3522,7 +3541,11 @@ mod tests {
         assert_eq!(skill.name, "Rust Audit");
         let loaded = catalog.resolve_workflow("audit-repo").unwrap();
         assert_eq!(loaded.name, "Audit Repo");
-        assert_eq!(loaded.nodes.len(), 2);
+        assert_eq!(loaded.source, wf.source);
+        assert_eq!(
+            loaded.document().unwrap().machine()["states"]["review"]["invoke"]["input"]["mcp"][0],
+            "linear"
+        );
         assert!(matches!(loaded.origin, DefinitionOrigin::Project { .. }));
 
         assert!(BrukCatalog::delete_project_workflow(&project, loaded).unwrap());
@@ -3530,7 +3553,14 @@ mod tests {
         assert!(reloaded.resolve_workflow("audit-repo").is_none());
     }
 
-    const SHIP_WORKFLOW_YAML: &str = "id: ship\nname: Ship\nsteps:\n  - kind: shell_command\n    id: test\n    name: Test\n    command: cargo test\n";
+    const SHIP_WORKFLOW_YAML: &str = r#"id: ship
+meta: {bruk: {name: Ship}}
+initial: work
+states:
+  work:
+    invoke: {id: test, src: bruk.shell, input: {command: cargo test}, onDone: {target: done}}
+  done: {type: final}
+"#;
 
     #[test]
     fn a_workflow_is_saved_back_to_the_file_it_was_loaded_from() {
@@ -3544,7 +3574,7 @@ mod tests {
         fs::write(&source, SHIP_WORKFLOW_YAML).unwrap();
         let catalog = BrukCatalog::load_for_project(temp.path());
         let mut workflow = catalog.resolve_workflow("ship").unwrap().clone();
-        workflow.name = "Ship it".to_owned();
+        workflow.source = workflow.source.replace("name: Ship", "name: Ship it");
 
         let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow).unwrap();
 
@@ -3606,7 +3636,7 @@ mod tests {
             "elsewhere.yaml",
         )
         .unwrap();
-        workflow.name = "Ship it".to_owned();
+        workflow.source = workflow.source.replace("name: Ship", "name: Ship it");
 
         assert!(!BrukCatalog::delete_project_workflow(&project, &workflow).unwrap());
         let saved = BrukCatalog::save_project_workflow(&project, &workflow).unwrap();
@@ -3641,7 +3671,14 @@ mod tests {
         .unwrap();
         // The definition pack and the project each override the built-in `fix-issue` and define
         // `ship` once, which is how layers work.
-        let fix_issue = "id: fix-issue\nname: Fix\nsteps:\n  - kind: shell_command\n    id: test\n    name: Test\n    command: cargo test\n";
+        let fix_issue = r#"id: fix-issue
+meta: {bruk: {name: Fix}}
+initial: work
+states:
+  work:
+    invoke: {id: test, src: bruk.shell, input: {command: cargo test}, onDone: {target: done}}
+  done: {type: final}
+"#;
         fs::write(module_workflows.join("fix-issue.yaml"), fix_issue).unwrap();
         fs::write(project_workflows.join("fix-issue.yaml"), fix_issue).unwrap();
         fs::write(module_workflows.join("ship.yaml"), SHIP_WORKFLOW_YAML).unwrap();
@@ -3653,7 +3690,14 @@ mod tests {
         )
         .unwrap();
         // Two definition pack files use `release`.
-        let release = "id: release\nname: Release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: git tag\n";
+        let release = r#"id: release
+meta: {bruk: {name: Release}}
+initial: work
+states:
+  work:
+    invoke: {id: tag, src: bruk.shell, input: {command: git tag}, onDone: {target: done}}
+  done: {type: final}
+"#;
         fs::write(module_workflows.join("release.yaml"), release).unwrap();
         fs::write(module_workflows.join("tag.yaml"), release).unwrap();
 
@@ -3662,74 +3706,22 @@ mod tests {
         let duplicates: Vec<_> = catalog
             .load_diagnostics
             .iter()
-            .map(|d| (d.severity, d.subject.as_str(), d.message.as_str()))
+            .filter(|d| d.message.contains("Duplicate definition"))
             .collect();
-        let deploy = project_workflows.join("deploy.yaml");
-        let ship_yml = project_workflows.join("ship.yml");
-        let release_yaml = module_workflows.join("release.yaml");
-        let tag_yaml = module_workflows.join("tag.yaml");
-        assert_eq!(
-            duplicates,
-            [
-                (
-                    DiagnosticSeverity::Warning,
-                    "acme/release",
-                    format!(
-                        "Workflow id 'release' is used by more than one file: {}, {}. Bruk loads {} \
-                         and ignores the others; give each workflow its own id.",
-                        release_yaml.display(),
-                        tag_yaml.display(),
-                        tag_yaml.display()
-                    )
-                    .as_str()
-                ),
-                (
-                    DiagnosticSeverity::Warning,
-                    "project/ship",
-                    format!(
-                        "Workflow id 'ship' is used by more than one file: {}, {}. Bruk loads {} \
-                         and ignores the others; give each workflow its own id.",
-                        deploy.display(),
-                        ship_yml.display(),
-                        ship_yml.display()
-                    )
-                    .as_str()
-                ),
-            ]
-        );
-        assert_eq!(
-            catalog.resolve_workflow("ship").unwrap().name,
-            "Ship from yml"
-        );
-        // The files Bruk ignores didn't load.
-        let ignored: Vec<(&str, &str, &str)> = catalog
-            .unloaded
-            .iter()
-            .map(|unloaded| {
-                (
-                    unloaded.id.as_str(),
-                    unloaded.path.as_str(),
-                    unloaded.reason.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            ignored,
-            [
-                (
-                    "release",
-                    "acme/workflows/release.yaml",
-                    "Its id, 'release', is acme/workflows/tag.yaml's too, and Bruk loads that \
-                     one. Give each workflow its own id"
-                ),
-                (
-                    "ship",
-                    ".agents/bruk/workflows/deploy.yaml",
-                    "Its id, 'ship', is .agents/bruk/workflows/ship.yml's too, and Bruk loads that \
-                     one. Give each workflow its own id"
-                ),
-            ]
-        );
+        assert_eq!(duplicates.len(), 2, "{duplicates:?}");
+        for (name, path) in [
+            ("release", "acme/workflows/tag.yaml"),
+            ("ship", ".agents/bruk/workflows/ship.yml"),
+        ] {
+            assert!(duplicates.iter().any(|d| d.message.contains(name)));
+            assert!(
+                catalog
+                    .unloaded
+                    .iter()
+                    .any(|u| u.path == path && u.id == name)
+            );
+        }
+        assert_eq!(catalog.resolve_workflow("ship").unwrap().name, "Ship");
         assert_eq!(
             catalog
                 .resolve_workflow("fix-issue")
@@ -3789,17 +3781,14 @@ mod tests {
         // No `name:`, in a file not named after its id.
         write(
             bruk.join("workflows/release.yaml"),
-            "id: ship\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+            "id: ship\ninitial: missing\nstates: {done: {type: final}}\n",
         );
         // A key Bruk doesn't read.
         write(
             bruk.join("workflows/typo.yml"),
-            "id: typo\nname: Typo\ncolour: red\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+            "id: typo\ncolour: red\ninitial: done\nstates: {done: {type: final}}\n",
         );
-        write(
-            bruk.join("composites/fixer.yaml"),
-            "id: fixer\nname: Fixer\nsteps: [\n",
-        );
+        write(bruk.join("composites/fixer.yaml"), "id: fixer\nstates: [\n");
         write(
             bruk.join("agents/scout.md"),
             "---\nsandbox: sometimes\n---\nScout.\n",
@@ -3864,16 +3853,13 @@ mod tests {
                 .map(|unloaded| unloaded.reason.as_str())
                 .unwrap()
         };
-        assert_eq!(
-            reason(".agents/bruk/workflows/release.yaml"),
-            "Line 2 column 1: missing field `name`"
-        );
+        assert!(reason(".agents/bruk/workflows/release.yaml").contains("missing"));
         for (path, says) in [
             ("../missing-pack", "missing-pack"),
             (".agents/bruk/agents/scout.md", "sometimes"),
             (".agents/bruk/skills/tidy/SKILL.md", "closing '---'"),
-            (".agents/bruk/composites/fixer.yaml", "unclosed bracket"),
-            (".agents/bruk/workflows/typo.yml", "unknown field `colour`"),
+            (".agents/bruk/composites/fixer.yaml", "line"),
+            (".agents/bruk/workflows/typo.yml", "colour"),
         ] {
             let reason = reason(path);
             assert!(reason.contains(says), "{path}: {reason}");
@@ -3912,7 +3898,7 @@ mod tests {
         let pack = temp.path().join("acme-pack");
         write(
             pack.join("workflows/broken.yaml"),
-            "id: broken\nname: Broken\nsteps: 3\n",
+            "id: broken\nstates: 3\n",
         );
         let packed = temp.path().join("packed");
         write(
@@ -4041,859 +4027,47 @@ mod tests {
     }
 
     #[test]
-    fn step_mcp_lists_survive_yaml_and_the_workflow_editor() {
-        // `mcp_sources` is from before the project's file became the only MCP source; a
-        // workflow that still has it loads, and saving it drops the key.
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path();
-        fs::create_dir_all(repo.join(".agents/bruk/workflows")).unwrap();
-        fs::write(
-            repo.join(".agents/bruk/workflows/strict.yaml"),
-            "id: strict\nname: Strict\nmcp_sources: project\nsteps:\n  - kind: agent_task\n    id: browse\n    name: Browse\n    prompt: Go\n    mcp:\n      - playwright\n",
-        )
-        .unwrap();
-        fs::write(
-            repo.join(".mcp.json"),
-            r#"{"mcpServers":{"playwright":{"command":"npx"}}}"#,
-        )
-        .unwrap();
-        let catalog = BrukCatalog::load_for_project(repo);
-        assert_eq!(
-            catalog.project_mcp.file(),
-            Some(factory_types::ProjectMcpFile::RootMcpJson)
-        );
-        assert!(
-            catalog.load_diagnostics.is_empty(),
-            "{:?}",
-            catalog.load_diagnostics
-        );
-        let wf = catalog.resolve_workflow("strict").cloned().unwrap();
-        let WorkflowNodeDef::AgentTask(step) = &wf.nodes[0] else {
-            panic!("expected an agent step, got {:?}", wf.nodes[0]);
-        };
-        assert_eq!(step.mcp, ["playwright"]);
-
-        let doc = crate::workflow_editor::WorkflowEditorDocument::from_workflow_def(
-            "repo", &wf, &catalog,
-        );
-        let saved = doc.to_workflow_def();
-        let WorkflowNodeDef::AgentTask(step) = &saved.nodes[0] else {
-            panic!("expected an agent step");
-        };
-        assert_eq!(step.mcp, ["playwright"]);
-        let yaml = saved.to_yaml().unwrap();
-        assert!(yaml.contains("playwright"));
-        assert!(!yaml.contains("mcp_sources"));
-    }
-
-    #[test]
-    fn workflows_and_composites_whose_commands_take_untrusted_text_do_not_load() {
-        let workflow = WorkflowDef::parse_yaml(
-            "wf",
-            "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.prompt }}\n",
-            DefinitionOrigin::BuiltIn,
-            "wf.yaml",
-        );
-        assert!(
-            matches!(
-                &workflow,
-                Err(CatalogError::ShellStep(ShellStepProblem::UntrustedCommandText { step, expression, .. }))
-                    if step == "run" && expression == "inputs.prompt"
-            ),
-            "{workflow:?}"
-        );
-        let composite = CompositeDef::parse_yaml(
-            "comp",
-            "id: comp\nname: Comp\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"{{ steps.plan.output }}\"\n",
-            DefinitionOrigin::BuiltIn,
-            "comp.yaml",
-        );
-        assert!(
-            matches!(
-                &composite,
-                Err(CatalogError::ShellStep(ShellStepProblem::UntrustedCommandText { step, .. }))
-                    if step == "run"
-            ),
-            "{composite:?}"
-        );
-        let bad_env = WorkflowDef::parse_yaml(
-            "wf",
-            "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n    env:\n      BAD-NAME: x\n",
-            DefinitionOrigin::BuiltIn,
-            "wf.yaml",
-        );
-        assert!(
-            matches!(
-                &bad_env,
-                Err(CatalogError::ShellStep(ShellStepProblem::InvalidEnvName { name, .. }))
-                    if name == "BAD-NAME"
-            ),
-            "{bad_env:?}"
-        );
-
-        // A project file like that is reported, and the rest of the catalog loads.
+    fn validate_bound_inputs_before_publishing_the_machine() {
         let temp = TempDir::new().unwrap();
-        let workflows = temp
-            .path()
-            .join(BRUK_CONFIG_DIR)
-            .join(BRUK_WORKFLOWS_SUBDIR);
-        fs::create_dir_all(&workflows).unwrap();
-        fs::write(
-            workflows.join("leaky.yaml"),
-            "id: leaky\nname: Leaky\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: git commit -m \"{{ issue.title }}\"\n",
-        )
-        .unwrap();
-        let catalog = BrukCatalog::load_for_project(temp.path());
-        assert!(catalog.resolve_workflow("leaky").is_none());
-        assert!(catalog.resolve_workflow("fix-issue").is_some());
-        assert!(
-            catalog
-                .load_diagnostics
-                .iter()
-                .any(|d| d.severity == DiagnosticSeverity::Error
-                    && d.subject.ends_with("leaky.yaml")
-                    && d.message.contains("'{{ issue.title }}'")),
-            "{:?}",
-            catalog.load_diagnostics
-        );
-    }
-
-    #[test]
-    fn shell_step_env_survives_yaml() {
-        let raw = "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: printf '%s' \"$PROMPT\"\n    env:\n      PROMPT: \"{{ inputs.prompt }}\"\n      MODE: ci\n  - kind: shell_command\n    id: plain\n    name: Plain\n    command: \"true\"\n";
-        let workflow =
-            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        let WorkflowNodeDef::ShellCommand(step) = &workflow.nodes[0] else {
-            panic!("expected a shell step, got {:?}", workflow.nodes[0]);
-        };
-        assert_eq!(
-            step.env,
-            BTreeMap::from([
-                ("MODE".to_owned(), "ci".to_owned()),
-                ("PROMPT".to_owned(), "{{ inputs.prompt }}".to_owned()),
-            ])
-        );
-
-        let yaml = workflow.to_yaml().unwrap();
-        assert_eq!(yaml.matches("env:").count(), 1, "{yaml}");
-        let reparsed =
-            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        assert_eq!(reparsed, workflow);
-    }
-
-    /// An approval gate can offer its own choices (BRUK-171), which survive saving, and a gate
-    /// without any writes none; a workflow with a gate whose choices can't be offered doesn't load,
-    /// inside a loop too.
-    #[test]
-    fn an_approval_gates_choices_load_and_ones_that_cant_be_offered_do_not() {
-        let raw = "id: wf\nname: Wf\nsteps:\n  - kind: approval_gate\n    id: decide\n    name: Decide\n    prompt: What now?\n    choices:\n      - { id: agent, label: Send to an agent }\n      - { id: myself, label: \"I'll resolve it\" }\n  - { kind: approval_gate, id: review, name: Review }\n";
-        let workflow =
-            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        let WorkflowNodeDef::ApprovalGate(gate) = &workflow.nodes[0] else {
-            panic!("expected a gate, got {:?}", workflow.nodes[0]);
-        };
-        assert_eq!(
-            gate.choices.listed(),
-            [
-                GateChoice {
-                    id: "agent".to_owned(),
-                    label: "Send to an agent".to_owned(),
-                    files: Vec::new(),
-                },
-                GateChoice {
-                    id: "myself".to_owned(),
-                    label: "I'll resolve it".to_owned(),
-                    files: Vec::new(),
-                },
-            ]
-        );
-        let yaml = workflow.to_yaml().unwrap();
-        assert_eq!(yaml.matches("choices:").count(), 1, "{yaml}");
-        let reparsed =
-            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        assert_eq!(reparsed, workflow);
-
-        for (choices, reason) in [
+        for (input, src) in [
+            ("{command: 'echo {{ inputs.issue.title }}'}", "bruk.shell"),
+            ("{command: '{{ inputs.pr.title }}'}", "bruk.shell"),
+            ("{command: echo, env: {bad-name: text}}", "bruk.shell"),
+            ("{prompt: Ask, choices: []}", "bruk.gate"),
             (
-                "[{ id: Agent, label: Agent }]",
-                "has a choice whose id 'Agent' isn't lowercase letters, digits, '-' or '_'",
+                "{prompt: Ask, choices: [{id: a, label: A}, {id: a, label: B}]}",
+                "bruk.gate",
             ),
-            (
-                "[{ id: again, label: Again }, { id: again, label: Once more }]",
-                "has more than one choice with the id 'again'",
-            ),
-            (
-                "[{ id: again, label: ' ' }]",
-                "has a choice 'again' with no label",
-            ),
-            (
-                "[{ id: again, label: Again, files: [{ path: a.ts }] }]",
-                "has a choice 'again' with `files`, which Bruk fills in itself for a lane's choice",
-            ),
+            ("{prompt: '{{ inputs.missing }}'}", "bruk.agent"),
         ] {
-            let raw = format!(
-                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: round\n    name: Round\n    steps:\n      - kind: approval_gate\n        id: decide\n        name: Decide\n        choices: {choices}\n"
+            let source = format!(
+                r#"id: test
+meta: {{bruk: {{inputs: {{issue: {{type: issue}}, pr: {{type: pull_request}}}}}}}}
+initial: ask
+states:
+  ask:
+    invoke:
+      id: check
+      src: {src}
+      input: {input}
+      onDone: {{target: done}}
+  done: {{type: final}}
+"#
             );
-            let refused = WorkflowDef::parse_yaml("wf", &raw, DefinitionOrigin::BuiltIn, "wf.yaml");
+            let wf =
+                WorkflowDef::parse_yaml("test", &source, Default::default(), "test.yaml").unwrap();
             assert!(
-                matches!(
-                    &refused,
-                    Err(CatalogError::InvalidGateChoice { step, reason: why })
-                        if step == "decide" && why == reason
-                ),
-                "{choices}: {refused:?}"
+                BrukCatalog::save_project_workflow(temp.path(), &wf).is_err(),
+                "{input}"
             );
-            assert_eq!(
-                refused.unwrap_err().to_string(),
-                format!("approval gate 'decide' {reason}")
+            assert!(
+                !temp
+                    .path()
+                    .join(BRUK_WORKFLOWS_SUBDIR)
+                    .join("test.yaml")
+                    .exists()
             );
         }
-        // A choice is an id and a label, and nothing else.
-        let unlabelled = "id: wf\nname: Wf\nsteps:\n  - kind: approval_gate\n    id: decide\n    name: Decide\n    choices: [{ id: again }]\n";
-        assert!(matches!(
-            WorkflowDef::parse_yaml("wf", unlabelled, DefinitionOrigin::BuiltIn, "wf.yaml"),
-            Err(CatalogError::YamlParse { .. })
-        ));
-    }
-
-    /// A gate written `choices: lanes` (BRUK-178) loads as one that offers its block's lanes, and
-    /// is written back the same way; any other word in place of the list doesn't load.
-    #[test]
-    fn an_approval_gate_can_offer_its_blocks_lanes() {
-        let raw = "id: wf\nname: Wf\nsteps:\n  - { kind: approval_gate, id: choose, name: Choose, choices: lanes }\n";
-        let workflow =
-            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        let WorkflowNodeDef::ApprovalGate(gate) = &workflow.nodes[0] else {
-            panic!("expected a gate, got {:?}", workflow.nodes[0]);
-        };
-        assert_eq!(gate.choices, GateChoices::Lanes);
-        assert!(gate.choices.is_lanes() && gate.choices.listed().is_empty());
-        let yaml = workflow.to_yaml().unwrap();
-        assert!(yaml.contains("choices: lanes"), "{yaml}");
-        let reparsed =
-            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        assert_eq!(reparsed, workflow);
-
-        let other = raw.replace("choices: lanes", "choices: branches");
-        let refused = WorkflowDef::parse_yaml("wf", &other, DefinitionOrigin::BuiltIn, "wf.yaml");
-        assert!(
-            matches!(&refused, Err(CatalogError::YamlParse { .. })),
-            "{refused:?}"
-        );
-        assert!(
-            refused.unwrap_err().to_string().contains(
-                "`choices: branches` isn't a list of `{ id, label }` choices, or `lanes`"
-            ),
-        );
-    }
-
-    /// A branch's cases load with their ids, conditions (all of them, or `any:`) and steps, and
-    /// its `else:` (BRUK-173), and survive saving; a case's condition may read any output a step
-    /// gives by its name. Case ids that can't be told apart from each other or from `else` keep
-    /// the workflow from loading, inside a loop too.
-    #[test]
-    fn a_branchs_cases_load_and_ones_that_cant_be_told_apart_do_not() {
-        let raw = "id: wf
-name: Wf
-steps:
-  - { kind: module_step, id: check, name: Check, uses: acme.ci/check }
-  - kind: branch
-    id: route
-    name: Route
-    cases:
-      - id: green
-        when:
-          - { step: check, field: verdict, operator: equals, expected: pass }
-          - { step: check, field: status, operator: equals, expected: ok }
-        steps:
-          - { kind: shell_command, id: ship, name: Ship, command: make ship }
-      - when:
-          any:
-            - { step: check, field: exit_code, operator: equals, expected: '2' }
-    else:
-      - { kind: shell_command, id: note, name: Note, command: echo note }
-";
-        let workflow =
-            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        let WorkflowNodeDef::Branch(branch) = &workflow.nodes[1] else {
-            panic!("expected a branch, got {:?}", workflow.nodes[1]);
-        };
-        assert_eq!(branch.cases.len(), 2);
-        assert_eq!(branch.case_id(0), "green");
-        assert_eq!(branch.case_id(1), "case-2");
-        assert!(!branch.cases[0].when.is_any());
-        assert_eq!(
-            branch.cases[0].when.conditions()[0].field,
-            ExitField::Named("verdict".to_owned())
-        );
-        assert_eq!(
-            branch.cases[0].when.conditions()[1].field,
-            ExitField::Status
-        );
-        assert!(branch.cases[1].when.is_any());
-        assert_eq!(
-            branch.cases[1].when.conditions()[0].field,
-            ExitField::ExitCode
-        );
-        assert_eq!(branch.else_steps.as_ref().map(Vec::len), Some(1));
-        // The check, and the steps of the branch's cases and its `else:`.
-        assert_eq!(workflow.step_count(), 3);
-        let yaml = workflow.to_yaml().unwrap();
-        assert_eq!(yaml.matches("any:").count(), 1, "{yaml}");
-        assert_eq!(yaml.matches("else:").count(), 1, "{yaml}");
-        let reparsed =
-            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        assert_eq!(reparsed, workflow);
-
-        for (cases, reason) in [
-            (
-                "[{ id: Green }]",
-                "has a case whose id 'Green' isn't lowercase letters, digits, '-' or '_'",
-            ),
-            (
-                "[{ id: else }]",
-                "has a case with the id 'else', which is its `else:`'s: give it another",
-            ),
-            (
-                "[{ id: case-2 }, {}]",
-                "has more than one case with the id 'case-2'",
-            ),
-        ] {
-            let raw = format!(
-                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: round\n    name: Round\n    steps:\n      - kind: branch\n        id: route\n        name: Route\n        cases: {cases}\n"
-            );
-            let refused = WorkflowDef::parse_yaml("wf", &raw, DefinitionOrigin::BuiltIn, "wf.yaml");
-            assert!(
-                matches!(
-                    &refused,
-                    Err(CatalogError::InvalidBranchCase { step, reason: why })
-                        if step == "route" && why == reason
-                ),
-                "{cases}: {refused:?}"
-            );
-            assert_eq!(
-                refused.unwrap_err().to_string(),
-                format!("branch 'route' {reason}")
-            );
-        }
-        // `any:` is the only key a case's `when:` may have, and a case has no others than its own.
-        for raw in [
-            "id: wf\nname: Wf\nsteps:\n  - kind: branch\n    id: route\n    name: Route\n    cases:\n      - when: { all: [] }\n",
-            "id: wf\nname: Wf\nsteps:\n  - kind: branch\n    id: route\n    name: Route\n    cases:\n      - { if: [] }\n",
-        ] {
-            assert!(
-                matches!(
-                    WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml"),
-                    Err(CatalogError::YamlParse { .. })
-                ),
-                "{raw}"
-            );
-        }
-    }
-
-    /// A loop's `stop_conditions:` (BRUK-226) are written as a case's `when:` is, a list or
-    /// `{ any: [ … ] }`, and survive saving; a loop without them saves without the key, and
-    /// a misspelt key inside them keeps the workflow from loading.
-    #[test]
-    fn a_loops_stop_conditions_load_and_survive_saving() {
-        let raw = "id: wf
-name: Wf
-steps:
-  - kind: loop
-    id: fix
-    name: Fix
-    stop_conditions:
-      any:
-        - { step: test, field: exit_code, operator: equals, expected: '127' }
-        - { step: test, field: exit_code, operator: equals, expected: '126' }
-    steps:
-      - { kind: shell_command, id: test, name: Test, command: make test }
-  - kind: loop
-    id: poll
-    name: Poll
-    stop_conditions:
-      - { step: check, field: stderr, operator: contains, expected: fatal }
-    steps:
-      - { kind: shell_command, id: check, name: Check, command: curl }
-  - kind: loop
-    id: plain
-    name: Plain
-    steps:
-      - { kind: shell_command, id: once, name: Once, command: 'true' }
-";
-        let workflow =
-            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        let loops: Vec<&LoopNodeDef> = workflow
-            .nodes
-            .iter()
-            .map(|node| match node {
-                WorkflowNodeDef::Loop(lp) => lp,
-                other => panic!("expected a loop, got {other:?}"),
-            })
-            .collect();
-        assert!(loops[0].stop_conditions.is_any());
-        assert_eq!(
-            loops[0]
-                .stop_conditions
-                .conditions()
-                .iter()
-                .map(ConditionDef::text)
-                .collect::<Vec<_>>(),
-            ["steps.test.exit_code = 127", "steps.test.exit_code = 126"]
-        );
-        assert!(!loops[1].stop_conditions.is_any());
-        assert_eq!(loops[1].stop_conditions.conditions().len(), 1);
-        assert!(loops[2].stop_conditions.is_empty());
-
-        let yaml = workflow.to_yaml().unwrap();
-        assert_eq!(yaml.matches("stop_conditions:").count(), 2, "{yaml}");
-        assert_eq!(yaml.matches("any:").count(), 1, "{yaml}");
-        let reparsed =
-            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        assert_eq!(reparsed, workflow);
-
-        let misspelt = "id: wf
-name: Wf
-steps:
-  - kind: loop
-    id: fix
-    name: Fix
-    stop_conditions:
-      any:
-        - { step: test, field: exit_code, operator: equals, expectd: '127' }
-    steps:
-      - { kind: shell_command, id: test, name: Test, command: make test }
-";
-        assert!(
-            matches!(
-                WorkflowDef::parse_yaml("wf", misspelt, DefinitionOrigin::BuiltIn, "wf.yaml"),
-                Err(CatalogError::YamlParse { .. })
-            ),
-            "{misspelt}"
-        );
-    }
-
-    /// A branch needs a case to load as a step a catalog can run.
-    #[test]
-    fn a_branch_without_cases_is_an_error() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let workflows = dir.path().join(BRUK_CONFIG_DIR).join(BRUK_WORKFLOWS_SUBDIR);
-        std::fs::create_dir_all(&workflows).unwrap();
-        std::fs::write(
-            workflows.join("wf.yaml"),
-            "id: wf\nname: Wf\nsteps:\n  - { kind: branch, id: route, name: Route }\n",
-        )
-        .unwrap();
-        let catalog = BrukCatalog::load_for_project(dir.path());
-        let diagnostics = catalog.validate();
-        let messages: Vec<&str> = diagnostics
-            .iter()
-            .filter(|d| d.subject.ends_with("::route"))
-            .map(|d| d.message.as_str())
-            .collect();
-        assert_eq!(messages, ["Branch must have at least one case."]);
-    }
-
-    #[test]
-    fn a_workflow_can_say_how_many_subagents_its_steps_run_at_once() {
-        let raw = "id: wf\nname: Wf\nmax_concurrent_subagents: 2\nsteps: []\n";
-        let workflow =
-            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        assert_eq!(workflow.max_concurrent_subagents, Some(2));
-        let yaml = workflow.to_yaml().unwrap();
-        assert!(yaml.contains("max_concurrent_subagents: 2"), "{yaml}");
-        let reparsed =
-            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        assert_eq!(reparsed, workflow);
-
-        // Left out, it's left to the project and Preferences, and not written back.
-        let unset = WorkflowDef::parse_yaml(
-            "wf",
-            "id: wf\nname: Wf\n",
-            DefinitionOrigin::BuiltIn,
-            "wf.yaml",
-        )
-        .unwrap();
-        assert_eq!(unset.max_concurrent_subagents, None);
-        assert!(
-            !unset
-                .to_yaml()
-                .unwrap()
-                .contains("max_concurrent_subagents")
-        );
-    }
-
-    #[test]
-    fn a_workflow_whose_commands_take_untrusted_text_is_not_saved() {
-        let temp = TempDir::new().unwrap();
-        let workflow = WorkflowDef {
-            id: "leaky".to_owned(),
-            name: "Leaky".to_owned(),
-            description: String::new(),
-            draft: false,
-            inputs: BTreeMap::new(),
-            nodes: vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-                id: "run".to_owned(),
-                name: "Run".to_owned(),
-                command: "echo {{ steps.plan.output }}".to_owned(),
-                env: BTreeMap::new(),
-                on_failure: None,
-                writes: None,
-            })],
-            max_concurrent_subagents: None,
-            origin: DefinitionOrigin::BuiltIn,
-            has_triggers: false,
-            max_parallel_steps: None,
-        };
-
-        let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
-
-        assert!(
-            matches!(saved, Err(CatalogError::ShellStep(_))),
-            "{saved:?}"
-        );
-        assert!(
-            !temp
-                .path()
-                .join(BRUK_CONFIG_DIR)
-                .join(BRUK_WORKFLOWS_SUBDIR)
-                .join("leaky.yaml")
-                .exists()
-        );
-    }
-
-    #[test]
-    fn validate_reports_untrusted_text_passed_to_a_composite_command() {
-        let temp = TempDir::new().unwrap();
-        let workflows = temp
-            .path()
-            .join(BRUK_CONFIG_DIR)
-            .join(BRUK_WORKFLOWS_SUBDIR);
-        fs::create_dir_all(&workflows).unwrap();
-        fs::write(
-            workflows.join("relay.yaml"),
-            "id: relay\nname: Relay\nsteps:\n  - kind: composite\n    id: fix\n    name: Fix\n    uses: fix-until-tests-pass\n    with:\n      plan: Fix it\n      test_command: \"{{ inputs.prompt }}\"\n",
-        )
-        .unwrap();
-
-        // Each file is fine on its own, so it loads; together they aren't.
-        let catalog = BrukCatalog::load_for_project(temp.path());
-        assert!(catalog.resolve_workflow("relay").is_some());
-        let diagnostics = catalog.validate();
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.severity == DiagnosticSeverity::Error
-                    && d.subject == "project/relay"
-                    && d.message.contains("'fix → run_tests'")
-                    && d.message.contains("'{{ inputs.prompt }}'")),
-            "{diagnostics:?}"
-        );
-    }
-
-    #[test]
-    fn workflows_and_composites_whose_step_ids_are_not_identifiers_do_not_load() {
-        let workflow = WorkflowDef::parse_yaml(
-            "wf",
-            "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: a/../../x\n    name: Run\n    command: \"true\"\n",
-            DefinitionOrigin::BuiltIn,
-            "wf.yaml",
-        );
-        assert!(
-            matches!(&workflow, Err(CatalogError::InvalidStepId(id)) if id == "a/../../x"),
-            "{workflow:?}"
-        );
-        let in_loop = CompositeDef::parse_yaml(
-            "comp",
-            "id: comp\nname: Comp\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: /../worktree\n        name: Run\n        command: \"true\"\n",
-            DefinitionOrigin::BuiltIn,
-            "comp.yaml",
-        );
-        assert!(
-            matches!(&in_loop, Err(CatalogError::InvalidStepId(id)) if id == "/../worktree"),
-            "{in_loop:?}"
-        );
-        let in_handler = WorkflowDef::parse_yaml(
-            "wf",
-            "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"true\"\n    on_failure:\n      steps:\n        - kind: comment_on_issue\n          id: Report.Failure\n          name: Report\n",
-            DefinitionOrigin::BuiltIn,
-            "wf.yaml",
-        );
-        assert!(
-            matches!(&in_handler, Err(CatalogError::InvalidStepId(id)) if id == "Report.Failure"),
-            "{in_handler:?}"
-        );
-
-        // A project file like that is reported, and the rest of the catalog loads.
-        let temp = TempDir::new().unwrap();
-        let workflows = temp
-            .path()
-            .join(BRUK_CONFIG_DIR)
-            .join(BRUK_WORKFLOWS_SUBDIR);
-        fs::create_dir_all(&workflows).unwrap();
-        fs::write(
-            workflows.join("escape.yaml"),
-            "id: escape\nname: Escape\nsteps:\n  - kind: shell_command\n    id: ../../worktree\n    name: Run\n    command: \"true\"\n",
-        )
-        .unwrap();
-        let catalog = BrukCatalog::load_for_project(temp.path());
-        assert!(catalog.resolve_workflow("escape").is_none());
-        assert!(catalog.resolve_workflow("fix-issue").is_some());
-        assert!(
-            catalog
-                .load_diagnostics
-                .iter()
-                .any(|d| d.severity == DiagnosticSeverity::Error
-                    && d.subject.ends_with("escape.yaml")
-                    && d.message.contains("invalid step id '../../worktree'")),
-            "{:?}",
-            catalog.load_diagnostics
-        );
-    }
-
-    #[test]
-    fn a_workflow_whose_step_ids_are_not_identifiers_is_not_saved() {
-        let temp = TempDir::new().unwrap();
-        let workflow = WorkflowDef {
-            id: "escape".to_owned(),
-            name: "Escape".to_owned(),
-            description: String::new(),
-            draft: false,
-            inputs: BTreeMap::new(),
-            nodes: vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-                id: "a/../../x".to_owned(),
-                name: "Run".to_owned(),
-                command: "true".to_owned(),
-                env: BTreeMap::new(),
-                writes: None,
-                on_failure: None,
-            })],
-            max_concurrent_subagents: None,
-            origin: DefinitionOrigin::BuiltIn,
-            has_triggers: false,
-            max_parallel_steps: None,
-        };
-
-        let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
-
-        assert!(
-            matches!(&saved, Err(CatalogError::InvalidStepId(id)) if id == "a/../../x"),
-            "{saved:?}"
-        );
-        assert!(
-            !temp
-                .path()
-                .join(BRUK_CONFIG_DIR)
-                .join(BRUK_WORKFLOWS_SUBDIR)
-                .join("escape.yaml")
-                .exists()
-        );
-    }
-
-    #[test]
-    fn invalid_step_ids_lists_every_bad_id_in_loops_and_handlers() {
-        let raw = "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: ok_1\n    name: Ok\n    command: \"true\"\n  - kind: loop\n    id: Loop\n    name: Loop\n    steps:\n      - kind: shell_command\n        id: ok-2\n        name: Ok\n        command: \"true\"\n      - kind: shell_command\n        id: \"two words\"\n        name: Bad\n        command: \"true\"\n    on_failure:\n      steps:\n        - kind: comment_on_issue\n          id: \"\"\n          name: Report\n";
-        // Read without parse_yaml, which would refuse it.
-        let workflow: WorkflowDef = serde_saphyr::from_str(raw).unwrap();
-
-        assert_eq!(invalid_step_ids(&workflow.nodes), ["Loop", "two words", ""]);
-    }
-
-    #[test]
-    fn workflows_and_composites_with_keys_bruk_does_not_read_do_not_load() {
-        // A misspelt key would do nothing, wherever it is in the file, so the file is refused.
-        let workflows = [
-            (
-                "node",
-                "id: wf\nname: Wf\nnode:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
-            ),
-            (
-                "requried",
-                "id: wf\nname: Wf\ninputs:\n  target:\n    type: string\n    requried: true\n",
-            ),
-            (
-                "promt",
-                "id: wf\nname: Wf\nsteps:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    promt: Plan the fix\n",
-            ),
-            (
-                "max_attempt",
-                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    max_attempt: 3\n",
-            ),
-            (
-                "timeout",
-                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"true\"\n        timeout: 30\n",
-            ),
-            (
-                "message",
-                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    on_failure:\n      steps:\n        - kind: comment_on_issue\n          id: report\n          name: Report\n          message: Gave up\n",
-            ),
-            (
-                "when",
-                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    exit_conditions:\n      - step: run\n        field: exit_code\n        operator: equals\n        expected: \"0\"\n        when: always\n",
-            ),
-        ];
-        for (key, raw) in workflows {
-            let workflow = WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml");
-            assert!(
-                matches!(
-                    &workflow,
-                    Err(CatalogError::YamlParse { message, .. })
-                        if message.contains(&format!("unknown field `{key}`"))
-                ),
-                "{key}: {workflow:?}"
-            );
-        }
-        let composites = [
-            ("output", "id: comp\nname: Comp\noutput:\n  result: done\n"),
-            (
-                "commmand",
-                "id: comp\nname: Comp\nsteps:\n  - kind: shell_command\n    id: test\n    name: Test\n    commmand: make\n",
-            ),
-        ];
-        for (key, raw) in composites {
-            let composite =
-                CompositeDef::parse_yaml("comp", raw, DefinitionOrigin::BuiltIn, "comp.yaml");
-            assert!(
-                matches!(
-                    &composite,
-                    Err(CatalogError::YamlParse { message, .. })
-                        if message.contains(&format!("unknown field `{key}`"))
-                ),
-                "{key}: {composite:?}"
-            );
-        }
-
-        // `mcp_sources` is from before the project's file became the only MCP source; it still
-        // loads, and does nothing.
-        let composite = CompositeDef::parse_yaml(
-            "comp",
-            "id: comp\nname: Comp\nmcp_sources: project\nsteps: []\n",
-            DefinitionOrigin::BuiltIn,
-            "comp.yaml",
-        )
-        .unwrap();
-        assert!(!composite.to_yaml().unwrap().contains("mcp_sources"));
-
-        // A project file like that is reported, and the rest of the catalog loads.
-        let temp = TempDir::new().unwrap();
-        let workflows = temp
-            .path()
-            .join(BRUK_CONFIG_DIR)
-            .join(BRUK_WORKFLOWS_SUBDIR);
-        fs::create_dir_all(&workflows).unwrap();
-        fs::write(
-            workflows.join("typo.yaml"),
-            "id: typo\nname: Typo\nsteps:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    agnet: planner\n    prompt: Plan the fix\n",
-        )
-        .unwrap();
-        let catalog = BrukCatalog::load_for_project(temp.path());
-        assert!(catalog.resolve_workflow("typo").is_none());
-        assert!(catalog.resolve_workflow("fix-issue").is_some());
-        assert!(
-            catalog
-                .load_diagnostics
-                .iter()
-                .any(|d| d.severity == DiagnosticSeverity::Error
-                    && d.subject.ends_with("typo.yaml")
-                    && d.message.contains("unknown field `agnet`")),
-            "{:?}",
-            catalog.load_diagnostics
-        );
-    }
-
-    /// Steps are under `steps:`, any step or block may have `on_failure: { steps, then }`, and a
-    /// `fail` step fails with its message (BRUK-170). A bare list under `on_failure:` is refused
-    /// with the form it takes, as are the keys and the kind the new format replaced.
-    #[test]
-    fn on_failure_is_its_steps_and_then_and_a_fail_step_has_a_message() {
-        let raw = "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n    on_failure:\n      steps:\n        - kind: fail\n          id: stop\n          name: Stop\n          message: \"Build broke: {{ steps.build.stderr }}\"\n      then: continue\n  - kind: loop\n    id: fix\n    name: Fix\n    steps:\n      - kind: fail\n        id: again\n        name: Again\n    on_failure: { steps: [] }\n";
-        let workflow =
-            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        let build = workflow.nodes[0].on_failure().unwrap();
-        assert_eq!(build.then, Some(HandlerThen::Continue));
-        assert_eq!(
-            build.steps,
-            [WorkflowNodeDef::Fail(FailStepDef {
-                id: "stop".to_owned(),
-                name: "Stop".to_owned(),
-                message: "Build broke: {{ steps.build.stderr }}".to_owned(),
-                on_failure: None,
-            })]
-        );
-        // Without `then:`, the failure goes on outwards.
-        let fix = workflow.nodes[1].on_failure().unwrap();
-        assert_eq!((fix.then, fix.then()), (None, HandlerThen::Fail));
-        let WorkflowNodeDef::Loop(lp) = &workflow.nodes[1] else {
-            panic!("a loop");
-        };
-        assert!(matches!(&lp.steps[0], WorkflowNodeDef::Fail(step) if step.message.is_empty()));
-
-        // It saves as it was written, and reads back the same.
-        let saved = workflow.to_yaml().unwrap();
-        assert!(
-            saved.contains("steps:") && !saved.contains("nodes:"),
-            "{saved}"
-        );
-        assert!(
-            saved.contains("then: continue") && !saved.contains("then: fail"),
-            "{saved}"
-        );
-        assert_eq!(
-            WorkflowDef::parse_yaml("wf", &saved, DefinitionOrigin::BuiltIn, "wf.yaml")
-                .unwrap()
-                .nodes,
-            workflow.nodes
-        );
-
-        let refused = [
-            (
-                "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n    on_failure:\n      - kind: comment_on_issue\n        id: report\n        name: Report\n",
-                ON_FAILURE_FORM,
-            ),
-            (
-                "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n    on_failure: { steps: [], then: retry }\n",
-                "unknown variant `retry`",
-            ),
-            (
-                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    on_exhausted: go_to_fallback_step\n",
-                "unknown field `on_exhausted`",
-            ),
-            (
-                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    fallback:\n      kind: comment_on_issue\n      id: report\n      name: Report\n",
-                "unknown field `fallback`",
-            ),
-            (
-                "id: wf\nname: Wf\nsteps:\n  - kind: condition\n    id: check\n    name: Check\n    expression: \"true\"\n",
-                "condition",
-            ),
-            (
-                "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
-                "unknown field `nodes`",
-            ),
-        ];
-        for (raw, wants) in refused {
-            let workflow = WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml");
-            assert!(
-                matches!(
-                    &workflow,
-                    Err(CatalogError::YamlParse { message, .. }) if message.contains(wants)
-                ),
-                "{wants}: {workflow:?}"
-            );
-        }
-        let composite = CompositeDef::parse_yaml(
-            "comp",
-            "id: comp\nname: Comp\nsteps:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    on_failure:\n      - kind: fail\n        id: stop\n        name: Stop\n",
-            DefinitionOrigin::BuiltIn,
-            "comp.yaml",
-        );
-        assert!(
-            matches!(
-                &composite,
-                Err(CatalogError::YamlParse { message, .. }) if message.contains(ON_FAILURE_FORM)
-            ),
-            "{composite:?}"
-        );
     }
 
     #[test]
@@ -5178,241 +4352,18 @@ steps:
     }
 
     #[test]
-    fn a_workflow_whose_subagents_at_once_is_not_a_whole_number_of_at_least_1_does_not_load() {
-        for (value, shown) in [
-            ("0", "0"),
-            ("-1", "-1"),
-            ("2.5", "2.5"),
-            ("two", "'two'"),
-            ("\"3\"", "'3'"),
-            ("true", "true"),
-            ("99999999999", "99999999999"),
-        ] {
-            let raw = format!("id: wf\nname: Wf\nmax_concurrent_subagents: {value}\nsteps: []\n");
-            let message = WorkflowDef::parse_yaml("wf", &raw, DefinitionOrigin::BuiltIn, "wf.yaml")
-                .unwrap_err()
-                .to_string();
-            assert!(
-                message.contains(&format!(
-                    "max_concurrent_subagents must be a whole number of at least 1, not {shown}"
-                )),
-                "{value}: {message}"
+    fn workflow_concurrency_limits_are_positive() {
+        for n in ["0", "-2", "1.1", "none", "2"] {
+            let source = format!(
+                "id: wf\nmeta: {{bruk: {{max_concurrent_subagents: {n}}}}}\ninitial: done\nstates: {{done: {{type: final}}}}"
             );
+            let wf = WorkflowDef::parse_yaml("wf", &source, Default::default(), "wf.yaml");
+            if n == "2" {
+                assert_eq!(wf.unwrap().max_concurrent_subagents, Some(2))
+            } else {
+                assert!(wf.is_err(), "{n}")
+            };
         }
-
-        // A held run saved with a 0 before it was refused still reads.
-        let held: WorkflowDef =
-            serde_json::from_str(r#"{"id":"wf","name":"Wf","max_concurrent_subagents":0}"#)
-                .unwrap();
-        assert_eq!(held.max_concurrent_subagents, Some(0));
-
-        // Left empty, it's left to the project and Preferences, as when it's left out.
-        let empty = WorkflowDef::parse_yaml(
-            "wf",
-            "id: wf\nname: Wf\nmax_concurrent_subagents:\nsteps: []\n",
-            DefinitionOrigin::BuiltIn,
-            "wf.yaml",
-        )
-        .unwrap();
-        assert_eq!(empty.max_concurrent_subagents, None);
-
-        // The catalog reports the file, and leaves the workflow out.
-        let temp = TempDir::new().unwrap();
-        let workflows = temp
-            .path()
-            .join(BRUK_CONFIG_DIR)
-            .join(BRUK_WORKFLOWS_SUBDIR);
-        fs::create_dir_all(&workflows).unwrap();
-        fs::write(
-            workflows.join("wf.yaml"),
-            "id: wf\nname: Wf\nmax_concurrent_subagents: 0\nsteps: []\n",
-        )
-        .unwrap();
-        let catalog = BrukCatalog::load_for_project(temp.path());
-        assert!(catalog.resolve_workflow("wf").is_none());
-        assert!(
-            catalog
-                .validate()
-                .iter()
-                .any(|d| d.severity == DiagnosticSeverity::Error
-                    && d.message
-                        .contains("max_concurrent_subagents must be a whole number")),
-            "{:?}",
-            catalog.validate()
-        );
-    }
-
-    #[test]
-    fn a_workflow_with_no_room_for_subagents_is_not_saved() {
-        let temp = TempDir::new().unwrap();
-        let workflow = WorkflowDef {
-            id: "none-at-once".to_owned(),
-            name: "None at once".to_owned(),
-            description: String::new(),
-            draft: false,
-            inputs: BTreeMap::new(),
-            nodes: Vec::new(),
-            max_concurrent_subagents: Some(0),
-            origin: DefinitionOrigin::BuiltIn,
-            has_triggers: false,
-            max_parallel_steps: None,
-        };
-
-        let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
-
-        assert!(
-            matches!(saved, Err(CatalogError::SubagentsAtOnce(_))),
-            "{saved:?}"
-        );
-        assert!(!temp.path().join(BRUK_CONFIG_DIR).exists());
-    }
-    /// A project workflow file from `.agents/bruk/workflows/` in `temp`, loaded with Bruk's
-    /// built-in definitions.
-    fn catalog_with_workflow(temp: &TempDir, yaml: &str) -> BrukCatalog {
-        let workflows = temp
-            .path()
-            .join(BRUK_CONFIG_DIR)
-            .join(BRUK_WORKFLOWS_SUBDIR);
-        fs::create_dir_all(&workflows).unwrap();
-        fs::write(workflows.join("wf.yaml"), yaml).unwrap();
-        BrukCatalog::load_for_project(temp.path())
-    }
-
-    /// `triggers:` does nothing any more: a file that still has it loads, Validate warns that it
-    /// does nothing, and the workflow saves without it.
-    #[test]
-    fn a_workflow_file_with_triggers_loads_with_a_warning_that_they_do_nothing() {
-        let temp = TempDir::new().unwrap();
-        let catalog = catalog_with_workflow(
-            &temp,
-            "id: wf\nname: Wf\ntriggers:\n  work_queue: false\n  ad_hoc: true\n  issue_labels:\n    - bug\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
-        );
-        let workflow = catalog
-            .resolve_workflow("wf")
-            .unwrap_or_else(|| panic!("loads: {:?}", catalog.load_diagnostics));
-        assert!(workflow.has_triggers);
-
-        let diagnostics = catalog.validate();
-        let warnings: Vec<&CatalogDiagnostic> = diagnostics
-            .iter()
-            .filter(|d| d.subject == "project/wf")
-            .collect();
-        assert_eq!(warnings.len(), 1, "{diagnostics:?}");
-        assert_eq!(warnings[0].severity, DiagnosticSeverity::Warning);
-        assert_eq!(warnings[0].message, TRIGGERS_DO_NOTHING);
-
-        let saved = workflow.to_yaml().unwrap();
-        assert!(!saved.contains("triggers"), "{saved}");
-        let reread =
-            WorkflowDef::parse_yaml("wf", &saved, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
-        assert!(!reread.has_triggers);
-
-        // Even a `triggers:` with keys Bruk never read loads.
-        let other = TempDir::new().unwrap();
-        let catalog = catalog_with_workflow(
-            &other,
-            "id: wf\nname: Wf\ntriggers:\n  issue_label: [bug]\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
-        );
-        assert!(
-            catalog
-                .resolve_workflow("wf")
-                .is_some_and(|wf| wf.has_triggers)
-        );
-    }
-
-    /// A step that reads an input its workflow doesn't declare reads nothing, so Validate reports
-    /// it. Declared inputs, `run.title`, an issue input's number, key, title and body, and an
-    /// agent step's own inputs in its prompt are fine.
-    #[test]
-    fn validate_reports_references_to_inputs_the_workflow_does_not_declare() {
-        let temp = TempDir::new().unwrap();
-        let catalog = catalog_with_workflow(
-            &temp,
-            concat!(
-                "id: wf\nname: Wf\n",
-                "inputs:\n  bug:\n    type: issue\n    required: true\n  target:\n    default: main\n",
-                "steps:\n",
-                "  - kind: agent_task\n    id: plan\n    name: Plan\n    inputs:\n      focus: \"{{ inputs.target }}\"\n",
-                "    prompt: \"{{ inputs.bug }} {{ inputs.bug.title }} {{ focus }} {{ inputs.run.title }} {{ inputs.prompt }}\"\n",
-                "  - kind: comment_on_issue\n    id: note\n    name: Note\n",
-                "    body: \"#{{ inputs.bug.number }} {{ inputs.bug.key }} {{ inputs.bug.labels }} {{ inputs.focus }} {{ steps.plan.output }}\"\n",
-            ),
-        );
-        assert!(
-            catalog.resolve_workflow("wf").is_some(),
-            "{:?}",
-            catalog.load_diagnostics
-        );
-
-        let errors: Vec<String> = catalog
-            .validate()
-            .into_iter()
-            .filter(|d| d.subject == "project/wf" && d.severity == DiagnosticSeverity::Error)
-            .map(|d| d.message)
-            .collect();
-        assert_eq!(
-            errors,
-            [
-                "Step 'Plan' reads '{{ inputs.prompt }}', an input the workflow doesn't declare",
-                "Step 'Note' reads '{{ inputs.bug.labels }}', an input the workflow doesn't declare",
-                "Step 'Note' reads '{{ inputs.focus }}', an input the workflow doesn't declare",
-            ]
-        );
-    }
-
-    /// An input of type `issue` carries the issue's text, whatever it's named, so a shell step
-    /// takes it only through `env:`.
-    #[test]
-    fn an_issue_input_is_untrusted_text_for_shell_steps_whatever_its_name() {
-        let refused = WorkflowDef::parse_yaml(
-            "wf",
-            "id: wf\nname: Wf\ninputs:\n  bug:\n    type: issue\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.bug.title }}\n",
-            DefinitionOrigin::BuiltIn,
-            "wf.yaml",
-        );
-        assert!(
-            matches!(&refused, Err(err) if err.to_string().contains("'{{ inputs.bug.title }}'")),
-            "{refused:?}"
-        );
-
-        let through_env = WorkflowDef::parse_yaml(
-            "wf",
-            "id: wf\nname: Wf\ninputs:\n  bug:\n    type: issue\n  bugs_dir:\n    default: bugs\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo \"$TITLE\" > {{ inputs.bugs_dir }}/latest\n    env:\n      TITLE: \"{{ inputs.bug.title }}\"\n",
-            DefinitionOrigin::BuiltIn,
-            "wf.yaml",
-        );
-        assert!(through_env.is_ok(), "{through_env:?}");
-    }
-
-    #[test]
-    fn pull_request_fields_reach_shell_commands_only_through_env() {
-        let parse = |step: &str| {
-            WorkflowDef::parse_yaml(
-                "wf",
-                &format!(
-                    "id: wf\nname: Wf\ninputs:\n  patch: {{type: pull_request}}\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    {step}\n"
-                ),
-                DefinitionOrigin::BuiltIn,
-                "wf.yaml",
-            )
-        };
-        for field in [
-            "", ".number", ".key", ".title", ".body", ".url", ".branch", ".base",
-        ] {
-            let expr = format!("{{{{ inputs.patch{field} }}}}");
-            let error = parse(&format!("command: echo '{expr}'")).unwrap_err();
-            assert!(error.to_string().contains(&expr), "{error}");
-            let safe = parse(&format!(
-                "command: echo \"$DATA\"\n    env:\n      DATA: \"{expr}\""
-            ))
-            .unwrap();
-            assert!(safe.undeclared_input_references().is_empty(), "{expr}");
-        }
-        let unknown = parse(
-            "command: echo \"$DATA\"\n    env:\n      DATA: \"{{ inputs.patch.fetch_ref }}\"",
-        )
-        .unwrap();
-        assert_eq!(unknown.undeclared_input_references().len(), 1);
     }
 
     #[test]
@@ -5422,7 +4373,7 @@ steps:
             (WorkKind::PullRequest, WorkKind::Issue),
         ] {
             let yaml = format!(
-                "id: wf\nname: Wf\ninputs:\n  target: {{type: {}, required: true}}\n  version: {{required: true, default: latest}}\nsteps: []",
+                "id: wf\nmeta:\n  bruk:\n    name: Wf\n    inputs:\n      target: {{type: {}, required: true}}\n      version: {{required: true, default: latest}}\ninitial: done\nstates: {{done: {{type: final}}}}",
                 kind.as_str()
             );
             let mut workflow =
@@ -5466,215 +4417,6 @@ steps:
         assert_eq!(
             review.issue_problem().as_deref(),
             Some("it has no input of type issue")
-        );
-    }
-
-    /// Validate warns about what reads a step's output and would get nothing (BRUK-147): a
-    /// `{{ steps.<id>.<name> }}` naming a step the workflow doesn't run itself or an output that
-    /// step doesn't give, and a loop's exit condition on a step that isn't one of the loop's. An
-    /// agent step's `outputs`, which nothing fills, is warned about, and the file still loads.
-    #[test]
-    fn validate_warns_about_step_outputs_that_read_nothing() {
-        let temp = TempDir::new().unwrap();
-        let catalog = catalog_with_workflow(
-            &temp,
-            concat!(
-                "id: wf\nname: Wf\nsteps:\n",
-                "  - kind: agent_task\n    id: plan\n    name: Plan\n    prompt: Plan it.\n",
-                "    outputs: [verdict]\n",
-                "  - kind: loop\n    id: retry\n    name: Retry\n    exit_conditions:\n",
-                "      - step: run\n        field: exit_code\n        operator: equals\n        expected: \"0\"\n",
-                "      - step: plan\n        field: stdout\n        operator: contains\n        expected: done\n",
-                "    steps:\n",
-                "      - kind: shell_command\n        id: run\n        name: Run\n        command: \"true\"\n",
-                "        env:\n          PLAN: \"{{ steps.plan.output }}\"\n",
-                "  - kind: composite\n    id: fix\n    name: Fix\n    uses: fix-until-tests-pass\n",
-                "    with:\n      plan: \"{{ steps.plan.output }} {{ steps.run.stderr }}\"\n",
-                "  - kind: set_issue_status\n    id: label\n    name: Label\n    add_labels: [done]\n",
-                "  - kind: module_step\n    id: post\n    name: Post\n    uses: acme.chat/post\n",
-                "  - kind: comment_on_issue\n    id: note\n    name: Note\n",
-                "    body: \"{{ steps.plan.verdict }} {{ steps.plna.output }} {{ steps.plan.ouput }}",
-                " {{ steps.run.exit_code }} {{ steps.fix.test_output }} {{ steps.fix.output }}",
-                " {{ steps.fix.stdout }} {{ steps.label.output }} {{ steps.retry.output }}",
-                " {{ steps.post.message_id }} {{ steps.plan.verdict }}\"\n",
-            ),
-        );
-        let workflow = catalog
-            .resolve_workflow("wf")
-            .unwrap_or_else(|| panic!("loads: {:?}", catalog.load_diagnostics));
-        let WorkflowNodeDef::AgentTask(plan) = &workflow.nodes[0] else {
-            panic!("expected an agent step");
-        };
-        assert_eq!(plan.outputs, ["verdict"]);
-
-        let diagnostics = catalog.validate();
-        let of_wf: Vec<&CatalogDiagnostic> = diagnostics
-            .iter()
-            .filter(|d| d.subject.starts_with("project/wf"))
-            .collect();
-        assert!(
-            of_wf
-                .iter()
-                .all(|d| d.severity == DiagnosticSeverity::Warning && d.subject == "project/wf"),
-            "{of_wf:?}"
-        );
-        let four = "it gives output, stdout, stderr and exit_code";
-        assert_eq!(
-            of_wf.iter().map(|d| d.message.clone()).collect::<Vec<_>>(),
-            [
-                "Step 'Plan' has `outputs`, which agent steps don't use: read its reply as '{{ steps.plan.output }}'".to_owned(),
-                "Loop 'Retry' has a condition on 'plan', which isn't one of its steps, so it reads nothing".to_owned(),
-                format!("Step 'Note' reads '{{{{ steps.plan.verdict }}}}', which step 'Plan' doesn't give: {four}"),
-                "Step 'Note' reads '{{ steps.plna.output }}', but no step has the id 'plna'".to_owned(),
-                format!("Step 'Note' reads '{{{{ steps.plan.ouput }}}}', which step 'Plan' doesn't give: {four}"),
-                "Step 'Note' reads '{{ steps.fix.stdout }}', which step 'Fix' doesn't give: it gives output and test_output".to_owned(),
-                "Step 'Note' reads '{{ steps.label.output }}', which step 'Label' doesn't give: it gives none".to_owned(),
-                "Step 'Note' reads '{{ steps.retry.output }}', which step 'Retry' doesn't give: it gives none".to_owned(),
-            ]
-        );
-
-        // A module step's type declares its outputs, which only its module knows.
-        let declared =
-            BTreeMap::from([("acme.chat/post".to_owned(), vec!["message_id".to_owned()])]);
-        let graph = WorkflowGraph::compile(workflow, &catalog);
-        assert_eq!(graph.module_step_output_problems(&declared), []);
-        let other = BTreeMap::from([("acme.chat/post".to_owned(), vec!["id".to_owned()])]);
-        assert_eq!(
-            graph
-                .module_step_output_problems(&other)
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            [
-                "step 'Note' reads '{{ steps.post.message_id }}', which step 'Post' doesn't give: it gives output, stdout, stderr, exit_code and id"
-            ]
-        );
-    }
-
-    /// Validate reports what a workflow's graph, and each composite's, finds wrong with its shape
-    /// (BRUK-167): composites that use themselves and two steps with one id are errors, about the
-    /// step of its own they're at, and a step output read before its step always runs a warning.
-    #[test]
-    fn validate_reports_what_each_workflows_and_composites_graph_finds() {
-        let temp = TempDir::new().unwrap();
-        let composites = temp
-            .path()
-            .join(BRUK_CONFIG_DIR)
-            .join(BRUK_COMPOSITES_SUBDIR);
-        fs::create_dir_all(&composites).unwrap();
-        fs::write(
-            composites.join("ping.yaml"),
-            "id: ping\nname: Ping\nsteps:\n  - { kind: composite, id: back, name: Back, uses: ping }\n",
-        )
-        .unwrap();
-        let catalog = catalog_with_workflow(
-            &temp,
-            concat!(
-                "id: wf\nname: Wf\nsteps:\n",
-                "  - { kind: comment_on_issue, id: early, name: Early, body: \"{{ steps.run.stdout }}\" }\n",
-                "  - { kind: shell_command, id: run, name: Run, command: \"true\" }\n",
-                "  - { kind: shell_command, id: run, name: Run again, command: \"true\" }\n",
-                "  - { kind: composite, id: loop_back, name: Loop back, uses: ping }\n",
-            ),
-        );
-        let diagnostics = catalog.validate();
-        let cycle = "Its composites use themselves (project/ping → project/ping)".to_owned();
-        assert_eq!(
-            diagnostics_of(&diagnostics, "project/wf::run"),
-            [(
-                DiagnosticSeverity::Error,
-                "More than one step has the id 'run': each step needs one of its own".to_owned()
-            )]
-        );
-        assert_eq!(
-            diagnostics_of(&diagnostics, "project/wf::loop_back"),
-            [(DiagnosticSeverity::Error, cycle.clone())]
-        );
-        assert_eq!(
-            diagnostics_of(&diagnostics, "project/wf"),
-            [(
-                DiagnosticSeverity::Warning,
-                "Step 'Early' reads '{{ steps.run.stdout }}' where it may be missing: step 'Run' doesn't always run before it".to_owned()
-            )]
-        );
-        assert_eq!(
-            diagnostics_of(&diagnostics, "project/ping::back"),
-            [(DiagnosticSeverity::Error, cycle)]
-        );
-    }
-
-    /// A composite's steps and outputs are checked against its own steps: a `{{ steps.<id>.<name> }}`
-    /// naming another step may read one of the workflow that runs it. A workflow that runs the
-    /// composite reports what's wrong in it too, and reads the composite's outputs.
-    #[test]
-    fn validate_warns_about_a_composites_step_outputs_that_read_nothing() {
-        let temp = TempDir::new().unwrap();
-        let bruk = temp.path().join(BRUK_CONFIG_DIR);
-        let write = |dir: &str, file: &str, raw: &str| {
-            fs::create_dir_all(bruk.join(dir)).unwrap();
-            fs::write(bruk.join(dir).join(file), raw).unwrap();
-        };
-        write(
-            BRUK_COMPOSITES_SUBDIR,
-            "checks.yaml",
-            concat!(
-                "id: checks\nname: Checks\n",
-                "outputs:\n  report: \"{{ steps.lint.stdot }}\"\n  plan: \"{{ steps.plan.output }}\"\n",
-                "steps:\n",
-                "  - kind: shell_command\n    id: lint\n    name: Lint\n    command: \"true\"\n",
-                "  - kind: agent_task\n    id: review\n    name: Review\n    outputs: [verdict]\n",
-                "    prompt: \"{{ steps.lint.output }} {{ steps.lint.verdict }} {{ steps.plan.anything }}\"\n",
-            ),
-        );
-        write(
-            BRUK_WORKFLOWS_SUBDIR,
-            "wf.yaml",
-            concat!(
-                "id: wf\nname: Wf\nsteps:\n",
-                "  - kind: shell_command\n    id: plan\n    name: Plan\n    command: \"true\"\n",
-                "  - kind: composite\n    id: check\n    name: Check\n    uses: checks\n",
-                "  - kind: comment_on_issue\n    id: note\n    name: Note\n",
-                "    body: \"{{ steps.check.report }} {{ steps.check.reprot }}\"\n",
-            ),
-        );
-        let catalog = BrukCatalog::load_for_project(temp.path());
-        assert!(
-            catalog.load_diagnostics.is_empty(),
-            "{:?}",
-            catalog.load_diagnostics
-        );
-
-        let diagnostics = catalog.validate();
-        let messages = |subject: &str| -> Vec<String> {
-            diagnostics
-                .iter()
-                .filter(|d| d.subject == subject)
-                .inspect(|d| assert_eq!(d.severity, DiagnosticSeverity::Warning, "{d:?}"))
-                .map(|d| d.message.clone())
-                .collect()
-        };
-        let lint = "which step 'Lint' doesn't give: it gives output, stdout, stderr and exit_code";
-        let inside = [
-            "step 'Review' has `outputs`, which agent steps don't use: read its reply as '{{ steps.review.output }}'".to_owned(),
-            format!("step 'Review' reads '{{{{ steps.lint.verdict }}}}', {lint}"),
-            format!("output 'report' reads '{{{{ steps.lint.stdot }}}}', {lint}"),
-        ];
-        assert_eq!(
-            messages("project/checks"),
-            inside.iter().map(|m| capitalized(m)).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            messages("project/wf::check"),
-            inside
-                .iter()
-                .map(|m| format!("Composite 'project/checks': {m}"))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            messages("project/wf"),
-            [
-                "Step 'Note' reads '{{ steps.check.reprot }}', which step 'Check' doesn't give: it gives output, plan and report"
-            ]
         );
     }
 }

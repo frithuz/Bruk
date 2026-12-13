@@ -116,6 +116,7 @@ pub struct Catalog {
     composites: Layered,
     pub registry: Registry,
     pub diagnostics: Vec<CatalogDiagnostic>,
+    pub(crate) unloaded: Vec<crate::UnloadedDefinition>,
 }
 
 impl Catalog {
@@ -227,16 +228,28 @@ impl Catalog {
                     .push(problem(entry.location(DefinitionKind::Composite), message));
             }
         }
+        let mut errors = Vec::new();
         for (kind, layer) in [
             (DefinitionKind::Composite, &self.composites),
             (DefinitionKind::Workflow, &self.workflows),
         ] {
             for entry in layer.entries.values() {
                 if let Err(e) = self.registry.compile(&entry.document) {
-                    self.diagnostics
-                        .push(problem(entry.location(kind), e.to_string()));
+                    if entry.document.metadata().draft {
+                        continue;
+                    }
+                    errors.push((
+                        kind,
+                        entry.origin.clone(),
+                        entry.document.id().to_owned(),
+                        entry.location(kind),
+                        e.to_string(),
+                    ));
                 }
             }
+        }
+        for (kind, origin, id, subject, message) in errors {
+            self.refused(kind, &origin, &id, subject, message);
         }
     }
 
@@ -249,7 +262,7 @@ impl Catalog {
             for def in bundle.of_kind(kind) {
                 let subject = origin.display_path(kind.folder(), &format!("{}.yaml", def.id));
                 if let Err(message) = self.add(kind, &def.source, origin.clone(), Some(&def.id)) {
-                    self.problem(subject, message);
+                    self.refused(kind, &origin, &def.id, subject, message);
                 }
             }
         }
@@ -258,14 +271,52 @@ impl Catalog {
     fn directory(&mut self, root: &Path, origin: impl Fn(PathBuf) -> DefinitionOrigin) {
         for kind in [DefinitionKind::Workflow, DefinitionKind::Composite] {
             for file in sorted_files_with_extensions(&root.join(kind.folder()), &["yaml", "yml"]) {
-                let result = fs::read_to_string(&file)
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw| self.add(kind, &raw, origin(file.clone()), None));
+                let origin = origin(file.clone());
+                let raw = fs::read_to_string(&file);
+                let result = match &raw {
+                    Ok(raw) => self.add(kind, raw, origin.clone(), None),
+                    Err(e) => Err(e.to_string()),
+                };
                 if let Err(message) = result {
-                    self.problem(file.display().to_string(), message);
+                    let id = raw
+                        .as_deref()
+                        .ok()
+                        .and_then(|raw| crate::definitions::declared_id(unloaded_kind(kind), raw))
+                        .unwrap_or_else(|| {
+                            file.file_stem()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
+                        });
+                    self.refused(kind, &origin, &id, file.display().to_string(), message);
                 }
             }
         }
+    }
+
+    fn refused(
+        &mut self,
+        kind: DefinitionKind,
+        origin: &DefinitionOrigin,
+        id: &str,
+        subject: String,
+        message: String,
+    ) {
+        self.unloaded.push(crate::UnloadedDefinition {
+            kind: unloaded_kind(kind),
+            namespace: origin.namespace().into(),
+            id: id.into(),
+            path: origin.display_path(kind.folder(), &format!("{id}.yaml")),
+            reason: format!(
+                "Invalid chart {}",
+                message
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+            ),
+        });
+        self.problem(subject, message);
     }
 
     fn add(
@@ -295,6 +346,14 @@ impl Catalog {
         } else {
             self.composites.insert(entry)
         }
+    }
+}
+
+fn unloaded_kind(kind: DefinitionKind) -> crate::UnloadedKind {
+    match kind {
+        DefinitionKind::Workflow => crate::UnloadedKind::Workflow,
+        DefinitionKind::Composite => crate::UnloadedKind::Composite,
+        _ => unreachable!("chart definitions are workflows and composites"),
     }
 }
 
@@ -328,6 +387,15 @@ fn validate_parameters(doc: &Document) -> Result<(), String> {
             continue;
         }
         if let Some(input) = site.value.get("input") {
+            if site.value["src"] == "bruk.agent"
+                && let Some(provider) = input["provider"].as_str()
+                && factory_types::is_retired_provider(provider)
+            {
+                return Err(format!(
+                    "{}/input/provider: `{provider}` is an agent Bruk no longer offers",
+                    site.pointer
+                ));
+            }
             check_input_names(doc, input, &site.pointer)?;
         }
     }
@@ -490,6 +558,30 @@ impl Catalog {
             })
             .collect();
         *effective_composites = self.composites.effective.clone();
+        // Keep authored documents available to the editor, while excluding
+        // refused files from the launch picker.
+        for rejected in &self.unloaded {
+            let key = format!("{}/{}", rejected.namespace, rejected.id);
+            if rejected.kind == crate::UnloadedKind::Workflow
+                && self
+                    .workflows
+                    .entries
+                    .get(&key)
+                    .is_some_and(|e| e.location(DefinitionKind::Workflow) == rejected.path)
+            {
+                workflows.remove(&key);
+                effective_workflows.retain(|_, id| *id != key);
+            } else if rejected.kind == crate::UnloadedKind::Composite
+                && self
+                    .composites
+                    .entries
+                    .get(&key)
+                    .is_some_and(|e| e.location(DefinitionKind::Composite) == rejected.path)
+            {
+                composites.remove(&key);
+                effective_composites.retain(|_, id| *id != key);
+            }
+        }
     }
 }
 
