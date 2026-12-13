@@ -2,6 +2,7 @@
 //! The editor keeps the authored bytes. The adapter reads the execution view.
 
 mod edit;
+pub mod editor;
 mod history;
 mod notes;
 #[cfg(test)]
