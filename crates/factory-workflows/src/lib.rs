@@ -19,13 +19,11 @@ pub mod projection;
 pub mod registry;
 pub mod repository_deny_rules;
 pub mod repository_hooks;
-pub mod run_diagram;
 pub mod run_hold;
 pub mod run_status;
 pub mod session;
 pub mod shell_safety;
 pub mod step_context;
-pub mod workflow_editor;
 pub mod workflow_run;
 pub mod workflows_overview;
 
@@ -46,6 +44,7 @@ pub use definitions::{
     sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{FactoryError, FactoryState};
+pub use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 pub use graph::{
     BRANCH_CASE_OUTPUT, BlockKind, DiagramBlock, DiagramCase, DiagramHandler, DiagramItem,
     DiagramLane, DiagramStep, EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT, GraphEdge, GraphNode,
@@ -56,7 +55,6 @@ pub use graph::{
 pub use node_path::{InvalidNodePath, NodePath};
 pub use repository_deny_rules::{ClaudeBrukDenials, claude_bruk_denial_warning};
 pub use repository_hooks::{ClaudeRepositoryHooks, claude_hook_warning};
-pub use run_diagram::{LoopAttempts, RunPath};
 pub use run_hold::{
     AgentStepRef, ConflictFile, ConflictLane, GateAnswer, HandledFailure, HeldRunRecord, HeldStep,
     LaneCopy, LaneEnd, LanePick, LaneStatus, LoopAttempt, LoopStepCapture, MergeConflict,
@@ -72,13 +70,6 @@ pub use shell_safety::{
 pub use step_context::{
     StepContextBundle, StepContextError, SubagentContextSpec, TemplateContext, TemplateRef,
     compile_step_context, default_step_runtime_dir, step_provider_and_model,
-};
-pub use workflow_editor::{
-    DropSlot, EditorBranchBlock, EditorBranchCase, EditorLane, EditorLoopBlock, EditorModuleStep,
-    EditorNode, EditorParallelBlock, EditorRevision, EditorSelection, EditorStep, ExitField,
-    ExitOperator, LoopExitCondition, LoopRepeatMode, LoopWaitBetween, ModuleStepType, MoveOutcome,
-    MoveRefusal, PaletteCategory, SpineItem, StepList, StepTypeKind, ValidationReport,
-    WorkflowEditorDocument, inputs_summary,
 };
 pub use workflow_run::{
     AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, LaneDiff, RunDetailTab,

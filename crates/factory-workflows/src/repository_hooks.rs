@@ -214,7 +214,6 @@ mod tests {
     use super::*;
     use crate::{
         BRUK_AGENTS_SUBDIR, BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BRUK_WORKFLOWS_SUBDIR,
-        WorkflowEditorDocument,
     };
 
     fn write(root: &Path, path: &str, text: &str) {
@@ -387,19 +386,6 @@ steps:
         assert!(
             warning.starts_with("The repository's Claude hooks run in step 'Write', which"),
             "{warning}"
-        );
-
-        // The editor's document warns the same way.
-        let doc = WorkflowEditorDocument::from_workflow_def("app", &workflow, &catalog);
-        assert_eq!(
-            doc.repository_hook_warning(
-                &catalog,
-                &claude,
-                ProjectSandboxMode::WorkspaceWrite,
-                &hooks
-            )
-            .as_deref(),
-            Some(expected)
         );
     }
 }

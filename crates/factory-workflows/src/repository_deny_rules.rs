@@ -156,7 +156,6 @@ mod tests {
     use super::*;
     use crate::{
         BRUK_AGENTS_SUBDIR, BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BRUK_WORKFLOWS_SUBDIR,
-        WorkflowEditorDocument,
     };
 
     fn write(root: &Path, path: &str, text: &str) {
@@ -311,13 +310,5 @@ steps:
         // On a project whose default agent is Codex, none of them runs on Claude.
         let codex = AgentModels::new(Some(AgentProviderId::from_static("codex")));
         assert_eq!(warn(&codex, &denials), None);
-
-        // The editor's document warns the same way.
-        let doc = WorkflowEditorDocument::from_workflow_def("app", &workflow, &catalog);
-        assert_eq!(
-            doc.repository_deny_warning(&catalog, &claude, &denials)
-                .as_deref(),
-            Some(expected)
-        );
     }
 }

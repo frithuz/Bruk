@@ -12,9 +12,7 @@ pub use factory_module_api::issues;
 pub use factory_runner as runner;
 pub use factory_storage::{dashboard, secrets_migration, storage};
 pub use factory_types::{ProjectSourceId, WorkKey, WorkKind, model};
-pub use factory_workflows::{
-    definitions, engine, step_context, workflow_editor, workflow_run, workflows_overview,
-};
+pub use factory_workflows::{definitions, engine, step_context, workflow_run, workflows_overview};
 pub mod secrets {
     pub use factory_runner::{WorkflowSecretRequirements, collect_workflow_secret_requirements};
     pub use factory_secrets::*;
@@ -66,6 +64,7 @@ pub use definitions::{
     sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{FactoryError, FactoryState};
+pub use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 pub use github::{
     AGENT_WORKING_LABEL, DetectedGitRemote, GH_BINARY_NAME, GitHubAuth, GitHubError,
     current_unix_seconds, detect_git_remote_info, format_synced_relative,
@@ -122,11 +121,6 @@ pub use storage::{
 pub use work_queue::{
     IntakeDiff, ProjectWorkQueue, ProjectWorkflowSummary, UnmatchedIssue, WorkQueueError,
     WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
-};
-pub use workflow_editor::{
-    EditorBranchBlock, EditorBranchCase, EditorLoopBlock, EditorNode, EditorRevision,
-    EditorSelection, EditorStep, ExitField, ExitOperator, LoopExitCondition, LoopRepeatMode,
-    LoopWaitBetween, PaletteCategory, StepTypeKind, ValidationReport, WorkflowEditorDocument,
 };
 pub use workflow_run::{
     AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, RunDetailTab, RunExecutionState,
