@@ -102,23 +102,25 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
         editor.0.set(None);
     };
 
-    let save_rule = move || {
+    let snapshot = move |action: &str| {
         let settings = store::active_project_settings();
         let selected = module.get_untracked();
         let Some(source) = settings.sources.by_module(&selected) else {
-            error.set(Some("Connect a source before saving this intake.".into()));
-            return;
+            error.set(Some(format!(
+                "Connect a source before {action} this intake."
+            )));
+            return None;
         };
         let take = kind.get_untracked();
         if supported_kind(&selected, take) != Some(take) {
             error.set(Some("Choose an available source and work kind.".into()));
-            return;
+            return None;
         }
         let (clauses, workflow) = match routing.values() {
             Ok(values) => values,
             Err(message) => {
                 error.set(Some(message.into()));
-                return;
+                return None;
             }
         };
         let apply = |draft: &mut ProjectIntake| {
@@ -142,11 +144,53 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
             Err(IntakeError::BlankName | IntakeError::DuplicateName(_)) => error.set(None),
             Err(problem) => error.set(Some(problem.to_string())),
             Ok(()) => {
-                if store::save_project_intakes(rows) {
-                    editor.0.set(None);
-                } else {
-                    error.set(store::project_settings_error());
+                error.set(None);
+                return Some(rows);
+            }
+        }
+        None
+    };
+
+    let generation = signal(0_u64);
+    let preview = signal(Preview::Idle);
+    let source_values = computed(move || store::issue_source_page(&module.get()).values);
+    // Observe raw edits, including blank filter rows that values() omits.
+    effect(move || {
+        name.with(|_| ());
+        module.with(|_| ());
+        source_values.with(|_| ());
+        kind.get();
+        routing.filters.with(|_| ());
+        routing.workflow.with(|_| ());
+        accept_done.get();
+        history.get();
+        generation.update(|n| *n += 1);
+        preview.set(Preview::Idle);
+    });
+    let preview_rule = {
+        let snapshot = snapshot.clone();
+        move || {
+            generation.update(|n| *n += 1);
+            let request = generation.get_untracked();
+            let Some(rows) = snapshot("previewing") else {
+                preview.set(Preview::Idle);
+                return;
+            };
+            preview.set(Preview::Loading);
+            store::preview_project_intake(id, rows, move |result| {
+                // The worker can outlive this dialog or a subsequent Preview.
+                if generation.try_get() == Some(request) {
+                    preview.set(Preview::Finished(result));
                 }
+            });
+        }
+    };
+    let save_rule = move || {
+        if let Some(rows) = snapshot("saving") {
+            if store::save_project_intakes(rows) {
+                editor.0.set(None);
+            } else {
+                error.set(store::project_settings_error());
             }
         }
     };
@@ -212,6 +256,7 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
             }
             switches
         }))
+        .child(dynamic(move || preview_status(preview.get())))
         .child(when(
             move || error.get().is_some(),
             move || {
@@ -282,6 +327,11 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
                     .child(view().flex_1());
             }
             actions
+                .child(secondary_button(
+                    "ps-intake-preview",
+                    "Preview",
+                    preview_rule.clone(),
+                ))
                 .child(secondary_button("ps-rule-cancel", "Cancel", cancel))
                 .child(primary_button("ps-rule-save", "Save", save_rule.clone()))
         }));
@@ -304,6 +354,33 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
                 .bg(rgba(0x00000055))
                 .child(panel),
         )
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Preview {
+    Idle,
+    Loading,
+    Finished(Result<factory_github::IntakePreview, String>),
+}
+
+fn preview_status(state: Preview) -> impl IntoElement {
+    let (message, color) = match state {
+        Preview::Idle => return view().into_element(),
+        Preview::Loading => ("Previewing…".to_owned(), palette::text_muted()),
+        Preview::Finished(Err(message)) => (message, palette::destructive_text()),
+        Preview::Finished(Ok(result)) => (
+            format!(
+                "{} matching · {} eligible",
+                result.matching, result.eligible
+            ),
+            palette::text_secondary(),
+        ),
+    };
+    text(message)
+        .test_id("ps-intake-preview-status")
+        .text_size(px(12.0))
+        .text_color(color)
+        .into_element()
 }
 
 fn deletion_impact(

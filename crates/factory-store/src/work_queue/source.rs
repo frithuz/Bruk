@@ -630,6 +630,64 @@ fn sync_summary(list: &IssueList, diff: &factory_github::work_queue::IntakeDiff)
     )
 }
 
+/// Read a private queue snapshot. Preview never reserves a sync, updates
+/// verification or completion history, or starts matching work.
+pub fn preview_project_intake(
+    id: factory_types::IntakeId,
+    intakes: factory_types::ProjectIntakes,
+    done: impl FnOnce(Result<factory_github::IntakePreview, String>) + 'static,
+) {
+    let mut settings = crate::active_project_settings();
+    settings.intakes = intakes;
+    let Some(row) = settings.intakes.get(id) else {
+        return done(Err("This intake is no longer available.".into()));
+    };
+    let kind = row.kind;
+    let Some(connection) = settings.sources.get(&row.source_id) else {
+        return done(Err("Connect a source to preview this intake.".into()));
+    };
+    let source = connection.module_source_id.clone();
+    let Some(info) = crate::issue_source(&source) else {
+        return done(Err("This source is unavailable.".into()));
+    };
+    let Some(project) = core().with_untracked(|core| issue_project(core, &settings)) else {
+        return done(Err("Register the project before previewing work.".into()));
+    };
+    let mut queue = crate::active_work_queue();
+    apply_project_settings_to_queue(&settings, &mut queue);
+    let slot = module_host_slot();
+    let saves = crate::issue_sources::source_saves();
+    let pane_saves = crate::module_pages::pane_saves();
+    run_in_background(
+        "previewing an intake",
+        move || {
+            pane_saves.wait_for(&info.module_id.as_str().to_owned());
+            saves.wait_for(&(settings.project_name, source.clone()));
+            let host = slot
+                .wait(HOST_START_LIMIT, &|| false)
+                .map_err(|err| err.to_string())?;
+            let cancel = CancelToken::new();
+            queue.preview_intake(
+                id,
+                |filters| {
+                    match kind {
+                        WorkKind::Issue => host.list_issues(&source, &project, filters, &cancel),
+                        WorkKind::PullRequest => {
+                            host.list_pull_requests(&source, &project, filters, &cancel)
+                        }
+                    }
+                    .map_err(|err| host_error(&err))
+                },
+                |target| {
+                    host.lookup_work(&source, &project, target, &cancel)
+                        .map_err(|err| host_error(&err))
+                },
+            )
+        },
+        move |answer| done(flatten_worker_result(answer)),
+    );
+}
+
 fn launch_sync(job: SyncJob) {
     let SyncJob {
         report,

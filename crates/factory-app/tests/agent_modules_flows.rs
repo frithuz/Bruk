@@ -6049,6 +6049,7 @@ const ISSUES: &str = "test-issues";
 /// A module whose issue source lists one open issue, #7, from someone the project trusts, and,
 /// with `completed`, #8, which the tracker completed on 5 December.
 struct FakeIssuesModule {
+    on_list: Option<Arc<dyn Fn() + Send + Sync>>,
     completed: bool,
     /// Also lists #9, which mallory opened, and #10, which the tracker says nobody opened, from
     /// authors the project doesn't trust.
@@ -6061,6 +6062,7 @@ impl FakeIssuesModule {
     /// The source with #7 alone, or with #8 completed too.
     fn new(completed: bool) -> Self {
         Self {
+            on_list: None,
             completed,
             untrusted: false,
             words: None,
@@ -6080,6 +6082,7 @@ impl Module for FakeIssuesModule {
 
     fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
         vec![Arc::new(FakeIssueSource {
+            on_list: self.on_list.clone(),
             offline: false,
             completed: self.completed,
             untrusted: self.untrusted,
@@ -6089,6 +6092,7 @@ impl Module for FakeIssuesModule {
 }
 
 struct FakeIssueSource {
+    on_list: Option<Arc<dyn Fn() + Send + Sync>>,
     offline: bool,
     completed: bool,
     untrusted: bool,
@@ -6141,6 +6145,9 @@ impl IssueSourceProvider for FakeIssueSource {
         _filters: &[IssueFilterClause],
         _cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
+        if let Some(on_list) = &self.on_list {
+            on_list();
+        }
         if self.offline {
             return Err(ModuleError::other("Board unavailable"));
         }
@@ -6235,6 +6242,69 @@ fn completion_project() -> (TempDir, ProjectDatabase, u64) {
     write_held_workflow(&repo_dir, "review-it", false, None);
     let project = add_intake_project(&db_path, "completion", &repo_dir, "review-it");
     (temp, ProjectDatabase::open(&db_path).unwrap(), project)
+}
+
+#[test]
+fn intake_preview_only_reads_on_request_and_discards_late_results() {
+    use std::sync::mpsc;
+    let (requests, calls) = mpsc::channel();
+    let (answered, answers) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(Fake::ready())),
+        Arc::new(FakeIssuesModule {
+            on_list: Some(Arc::new(move || {
+                requests.send(()).unwrap();
+                factory_store::wait_outside(|| lock(&gate).recv_timeout(WAIT)).unwrap();
+                answered.send(()).unwrap();
+            })),
+            ..FakeIssuesModule::new(true)
+        }),
+    ]);
+    let (temp, db, project) = completion_project();
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press_key("mod+shift+,").unwrap();
+    let settings = db.load_project_settings(project).unwrap().unwrap();
+    let queue = db.load_project_work_queue(project).unwrap();
+    let id = settings.intakes.iter().next().unwrap().id;
+    app.press(&format!("id:ps-intake-edit-{id}")).unwrap();
+    app.type_text("id:ps-intake-name", " draft").unwrap();
+    app.press("id:ps-intake-accept-done").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(calls.try_recv().is_err());
+
+    let preview = "id:ps-intake-preview";
+    let status = "id:ps-intake-preview-status";
+    app.press(preview).unwrap();
+    calls.recv_timeout(WAIT).unwrap();
+    app.wait_for("Previewing…").unwrap();
+    app.press("id:ps-intake-history").unwrap();
+    assert!(!app.screen().matches(status).unwrap());
+    release.send(()).unwrap();
+    answers.recv_timeout(WAIT).unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(!app.screen().matches(status).unwrap());
+    assert!(calls.try_recv().is_err());
+
+    // Only the unsaved draft takes the already-completed issue.
+    release.send(()).unwrap();
+    app.press(preview).unwrap();
+    calls.recv_timeout(WAIT).unwrap();
+    app.wait_for("2 matching · 2 eligible").unwrap();
+    app.press("id:ps-intake-accept-done").unwrap();
+    assert!(!app.screen().matches(status).unwrap());
+    app.press("id:ps-rule-cancel").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(calls.try_recv().is_err());
+    assert_eq!(
+        db.load_project_settings(project).unwrap().unwrap(),
+        settings
+    );
+    assert_eq!(db.load_project_work_queue(project).unwrap(), queue);
+    assert!(db.list_all_workflow_runs().unwrap().is_empty());
+    assert!(db.list_held_workflow_runs().unwrap().is_empty());
 }
 
 const SAVE_COMPLETION: &str = "id:ps-done-test-issues-issue-save";
@@ -6446,6 +6516,7 @@ impl Module for OfflineBoard {
 
     fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
         vec![Arc::new(FakeIssueSource {
+            on_list: None,
             offline: true,
             completed: false,
             untrusted: false,

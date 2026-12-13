@@ -310,7 +310,9 @@ pub use updater::{
     updater_banner_visible, updater_state,
 };
 pub use work_queue::checks::watch_issue_checks;
-pub use work_queue::source::{sync_work_queue, test_and_sync_project_issue_source};
+pub use work_queue::source::{
+    preview_project_intake, sync_work_queue, test_and_sync_project_issue_source,
+};
 pub use work_queue::{
     active_work_queue, all_issue_sources_syncing, approve_work_queue_review,
     has_queued_work_issues, intake_workflow_problem, open_work_queue_issue_url,
