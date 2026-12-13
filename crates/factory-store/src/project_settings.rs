@@ -355,6 +355,22 @@ pub fn move_project_intake(id: factory_types::IntakeId, position: usize) {
     });
 }
 
+/// The confirmation describes routing under a particular set of saved intakes.
+pub fn delete_project_intake(
+    project: &str,
+    expected: &factory_types::ProjectIntakes,
+    id: factory_types::IntakeId,
+) -> bool {
+    edit_project_routing("delete intake", |_, settings, queue| {
+        if settings.project_name != project || &settings.intakes != expected {
+            return Err("Intakes have changed. Reopen the intake before deleting it.".into());
+        }
+        settings.intakes.remove(id).map_err(|err| err.to_string())?;
+        queue.reconcile_intakes(expected, &settings.intakes);
+        Ok(())
+    })
+}
+
 /// Save the entire ordered list only if all assigned workflows accept their intake's work.
 pub fn save_project_intakes(intakes: factory_types::ProjectIntakes) -> bool {
     edit_project_routing("save intakes", |core, settings, queue| {

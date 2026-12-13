@@ -42,6 +42,11 @@ unmatched work. For example, turning off the last GitHub issues intake leaves Gi
 pull requests and issues from other trackers alone. Active runs continue and Bruk keeps
 run history. If a module is off, its intakes stay listed with a warning.
 
+To delete an intake, choose **Edit** and then **Delete…**. Check the saved intake name
+and the effect on waiting work before choosing **Delete Intake**. Waiting work goes to
+the first remaining intake it matches or to **Unmatched**, unless this was the last
+enabled intake for that source and kind. **Cancel** returns to your unsaved edits.
+
 To disconnect a source, choose **Edit** under **Sources**, then **Remove source**.
 You can do this even when the module is off. If Bruk lists active or held runs, finish or
 stop them first. Review the intakes Bruk will delete before you confirm. Removal stops
@@ -185,7 +190,8 @@ that run to end before handing off.
 
 ### Repeating completed work
 
-By default, intakes skip completed work. If you enable completed work on an intake,
+By default, intakes skip completed work. In **Add Intake** or **Edit Intake**, turn on
+**Take done work back when it matches** to allow repeats. With this setting on,
 **every successful sync can queue it again, even when nothing changed**. The first
 eligible intake wins. Bruk waits while the item is queued, running or held. Finishing
 a run returns it to Done until the next sync. With automatic starts on, a workflow
@@ -193,7 +199,7 @@ that posts a comment could post it again on every check.
 
 By default this applies only to work completed since you enabled the option. If the
 tracker supplies no completion date, Bruk uses the first change it sees from open to
-Done. Opt in to include already completed work to cover older items and those first
+Done. Turn on **Include work already done when enabled** to cover older items and those first
 seen complete without a date. The source's discovery window still limits which older
 items Bruk finds.
 

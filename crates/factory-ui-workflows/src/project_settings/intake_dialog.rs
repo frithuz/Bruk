@@ -82,7 +82,21 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
     let kind = signal(supported_kind(&initial, row.kind).unwrap_or(row.kind));
     let name = signal(row.name.clone());
     let routing = Routing::new(module, kind, &row, editing);
+    let accept_done = signal(row.accept_done);
+    let history = signal(row.accept_done && row.include_already_completed);
+    let confirming = signal(false);
     let error = signal(None::<String>);
+    let impact = deletion_impact(&row, &settings.intakes, &initial);
+    let saved = stored((settings.project_name, settings.intakes));
+    let delete = move || {
+        let deleted = saved.with(|(project, rows)| store::delete_project_intake(project, rows, id));
+        if deleted {
+            editor.0.set(None);
+        } else {
+            confirming.set(false);
+            error.set(store::project_settings_error());
+        }
+    };
     let cancel = move || {
         store::clear_project_settings_messages();
         editor.0.set(None);
@@ -113,6 +127,8 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
             draft.name = name.get_untracked();
             draft.filters = clauses;
             draft.workflow_name = workflow;
+            draft.accept_done = accept_done.get_untracked();
+            draft.include_already_completed = draft.accept_done && history.get_untracked();
         };
         let mut rows = settings.intakes;
         let result = if editing {
@@ -174,6 +190,28 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
         }))
         .child(source_fields(module, kind, error, routing))
         .child(routing.fields())
+        .child(dynamic(move || {
+            let mut switches = view().child(super::toggle_row_with_id(
+                Some("ps-intake-accept-done".into()),
+                "Take done work back when it matches",
+                "Matching completed work may run on every sync, even when nothing changes.",
+                accept_done.get(),
+                move || {
+                    accept_done.update(|value| *value = !*value);
+                    history.set(false);
+                },
+            ));
+            if accept_done.get() {
+                switches = switches.child(super::toggle_row_with_id(
+                    Some("ps-intake-history".into()),
+                    "Include work already done when enabled",
+                    "When off, only work completed since you enabled repeats qualifies.",
+                    history.get(),
+                    move || history.update(|value| *value = !*value),
+                ));
+            }
+            switches
+        }))
         .child(when(
             move || error.get().is_some(),
             move || {
@@ -199,19 +237,64 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
                 .text_color(palette::text_primary()),
         )
         .child(scroll().flex_shrink(1.0).child(fields))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
+        .child(dynamic(move || {
+            let mut actions = view().flex_row().items_center().justify_end().gap(px(8.0));
+            if confirming.get() {
+                return saved.with(|(_, rows)| {
+                    let row = rows.get(id).expect("editing an existing intake");
+                    view()
+                        .gap(px(8.0))
+                        .child(
+                            text(format!("Delete “{}”?", row.name))
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            text(impact.clone())
+                                .text_size(px(13.0))
+                                .text_color(palette::text_secondary()),
+                        )
+                        .child(
+                            text("Active runs continue and run history stays intact.")
+                                .text_size(px(12.0))
+                                .text_color(palette::text_muted()),
+                        )
+                        .child(
+                            actions
+                                .child(secondary_button(
+                                    "ps-intake-delete-cancel",
+                                    "Cancel",
+                                    move || confirming.set(false),
+                                ))
+                                .child(delete_button(
+                                    "ps-intake-delete-confirm",
+                                    "Delete Intake",
+                                    delete,
+                                )),
+                        )
+                });
+            }
+            if editing {
+                actions = actions
+                    .child(delete_button("ps-intake-delete", "Delete…", move || {
+                        confirming.set(true)
+                    }))
+                    .child(view().flex_1());
+            }
+            actions
                 .child(secondary_button("ps-rule-cancel", "Cancel", cancel))
-                .child(primary_button("ps-rule-save", "Save", save_rule)),
-        );
+                .child(primary_button("ps-rule-save", "Save", save_rule.clone()))
+        }));
     nsh_base::dialog()
         .label(title)
         .animation(nsh_core::ModalAnimation::None)
-        .on_cancel(cancel)
+        .on_cancel(move || {
+            if confirming.get_untracked() {
+                confirming.set(false);
+            } else {
+                cancel();
+            }
+        })
         .child(
             view()
                 .flex_1()
@@ -220,6 +303,52 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
                 .justify_center()
                 .bg(rgba(0x00000055))
                 .child(panel),
+        )
+}
+
+fn deletion_impact(
+    row: &ProjectIntake,
+    rows: &factory_types::ProjectIntakes,
+    module: &str,
+) -> String {
+    if !row.enabled {
+        return "This intake is off. Deleting it won’t change waiting work.".into();
+    }
+    if rows.iter().any(|other| {
+        other.id != row.id
+            && other.enabled
+            && other.source_id == row.source_id
+            && other.kind == row.kind
+    }) {
+        return "Waiting work goes to the first remaining intake it matches. Work with no match goes to Unmatched.".into();
+    }
+    let source = if module.is_empty() {
+        row.source_id.as_str().to_owned()
+    } else {
+        super::source_name(module)
+    };
+    let kind = match row.kind {
+        WorkKind::Issue => "issues",
+        WorkKind::PullRequest => "pull requests",
+    };
+    format!(
+        "This is the last enabled intake for {source} {kind}. Bruk will stop checking for them and clear waiting and unmatched {kind} from this source."
+    )
+}
+
+fn delete_button(id: &str, label: &'static str, action: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .test_id(id)
+        .accessibility_label(label)
+        .on_press(action)
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .child(
+            text(label)
+                .text_size(px(12.5))
+                .text_color(palette::destructive_text()),
         )
 }
 

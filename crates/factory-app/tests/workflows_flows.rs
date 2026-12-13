@@ -1235,6 +1235,130 @@ fn intake_dialog_rejects_duplicate_names_discards_drafts_and_preserves_identity(
 }
 
 #[test]
+fn intake_dialog_opts_in_to_repeating_completed_work_and_history_separately() {
+    let temp = TempDir::new().unwrap();
+    let mut app = project_settings_at_1100(&temp, "repeat", "ps-tab-issues-intake", |_, _, _| {});
+    let saved = || {
+        let db = factory_core::ProjectDatabase::open(temp.path().join("factory.db")).unwrap();
+        let project = db.list_projects().unwrap()[0].id;
+        db.load_project_settings(project)
+            .unwrap()
+            .unwrap()
+            .intakes
+            .iter()
+            .next()
+            .unwrap()
+            .clone()
+    };
+    let done = "id:ps-intake-accept-done";
+    let history = "id:ps-intake-history";
+    app.press("id:ps-add-rule-btn").unwrap();
+    assert!(!app.screen().matches("id:ps-intake-delete").unwrap());
+    assert!(!app.screen().matches(history).unwrap());
+    let off = app.screen().view_style(done).unwrap();
+    app.press(done).unwrap();
+    app.wait_for("Matching completed work may run on every sync, even when nothing changes.")
+        .unwrap();
+    assert_eq!(app.screen().view_style(history).unwrap(), off);
+    app.press("id:ps-rule-save").unwrap();
+    let first = saved();
+    assert!(first.accept_done && !first.include_already_completed);
+    assert!(first.accept_done_since_ms.is_some());
+    let edit = format!("id:ps-intake-edit-{}", first.id);
+    app.press(&edit).unwrap();
+    app.press(history).unwrap();
+    app.press("id:ps-rule-save").unwrap();
+    let both = saved();
+    assert!(both.accept_done && both.include_already_completed);
+    assert_eq!(both.accept_done_since_ms, first.accept_done_since_ms);
+    app.press(&edit).unwrap();
+    assert_ne!(app.screen().view_style(history).unwrap(), off);
+    app.press(done).unwrap();
+    assert!(!app.screen().matches(history).unwrap());
+    app.press("id:ps-rule-cancel").unwrap();
+    assert_eq!(saved(), both);
+    app.press(&edit).unwrap();
+    app.press(done).unwrap();
+    app.press("id:ps-rule-save").unwrap();
+    let neither = saved();
+    assert!(!neither.accept_done && !neither.include_already_completed);
+    assert_eq!(neither.accept_done_since_ms, None);
+}
+
+#[test]
+fn intake_dialog_confirms_rerouting_then_cleanup_for_the_last_enabled_intake() {
+    use factory_github::ProjectWorkQueue;
+    use factory_module_api::issues::{Issue, IssueList};
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let source = ProjectSourceId::new("github");
+    let key = WorkKey::new(source.clone(), WorkKind::Issue, 1);
+    let mut rows = ["First", "Second", "Off"]
+        .map(|name| ProjectIntake::new(name, source.clone(), WorkKind::Issue));
+    rows[2].enabled = false;
+    let mut app = project_settings_at_1100(
+        &temp,
+        "deletion",
+        "ps-tab-issues-intake",
+        |db, id, settings| {
+            let mut queue = ProjectWorkQueue::empty("deletion");
+            for row in &rows {
+                queue.intakes.add(row.clone()).unwrap();
+            }
+            settings.intakes = queue.intakes.clone();
+            queue.apply_issue_list(
+                &source,
+                WorkKind::Issue,
+                "Tracker",
+                &IssueList::new(
+                    "repo",
+                    vec![Issue::new(1, "Work", "").with_author_trusted(true)],
+                ),
+            );
+            db.save_project_work_queue(id, &queue).unwrap();
+        },
+    );
+    let saved = || {
+        let db = factory_core::ProjectDatabase::open(temp.path().join("factory.db")).unwrap();
+        let project = db.list_projects().unwrap()[0].id;
+        let queue = db.load_project_work_queue(project).unwrap().unwrap();
+        (
+            queue,
+            db.load_project_settings(project).unwrap().unwrap().intakes,
+        )
+    };
+    app.press("role:button[Edit intake First]").unwrap();
+    app.clear("id:ps-intake-name").unwrap();
+    app.type_text("id:ps-intake-name", "Second").unwrap();
+    app.press("id:ps-intake-delete").unwrap();
+    app.wait_for("Delete “First”?").unwrap();
+    app.wait_for("Waiting work goes to the first remaining intake it matches. Work with no match goes to Unmatched.").unwrap();
+    app.press("id:ps-intake-delete-cancel").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:ps-intake-name").unwrap(),
+        Some("Second")
+    );
+    assert_eq!(
+        saved().0.work_item(&key).unwrap().intake_id,
+        Some(rows[0].id)
+    );
+    app.press("id:ps-intake-delete").unwrap();
+    app.press("id:ps-intake-delete-confirm").unwrap();
+    assert_eq!(
+        saved().0.work_item(&key).unwrap().intake_id,
+        Some(rows[1].id)
+    );
+    app.press("role:button[Edit intake Second]").unwrap();
+    app.press("id:ps-intake-delete").unwrap();
+    app.wait_for("This is the last enabled intake for GitHub issues. Bruk will stop checking for them and clear waiting and unmatched issues from this source.").unwrap();
+    app.press("id:ps-intake-delete-confirm").unwrap();
+    let (queue, intakes) = saved();
+    assert!(queue.work_item(&key).is_none());
+    assert_eq!(intakes.iter().collect::<Vec<_>>(), [&rows[2]]);
+}
+
+#[test]
 fn intake_order_by_drag_and_keyboard_survives_restart_and_changes_the_first_match() {
     use factory_github::ProjectWorkQueue;
     use factory_module_api::issues::{Issue, IssueList};
@@ -8221,8 +8345,8 @@ fn a_long_intake_workflow_and_trusted_host_are_cut_inside_their_rows() {
             }
         },
     );
-    let remove = format!("id:ps-remove-rule-{rule_id}");
-    app.wait_for(&remove).unwrap();
+    let edit = format!("id:ps-intake-edit-{rule_id}");
+    app.wait_for(&edit).unwrap();
     let layout = Layout::of(app.screen());
 
     let column = format!("id:ps-rule-workflow-column-{rule_id}");
@@ -8232,10 +8356,10 @@ fn a_long_intake_workflow_and_trusted_host_are_cut_inside_their_rows() {
     layout.assert_inside(&name, &column);
     let switch = format!("id:ps-intake-switch-{rule_id}");
     layout.assert_inside(&switch, &column);
-    layout.assert_inside(&remove, &column);
-    layout.assert_one_line(&format!("{remove} >> text:Remove"));
+    layout.assert_inside(&edit, &column);
+    layout.assert_one_line(&format!("{edit} >> text:Edit"));
     assert!(layout.edges(&name).right <= layout.edges(&switch).left);
-    assert!(layout.edges(&switch).right <= layout.edges(&remove).left);
+    assert!(layout.edges(&switch).right <= layout.edges(&edit).left);
     layout.assert_one_line(&format!("id:ps-rule-workflow-{fallback_id}"));
 
     // Both source actions remain on the row when the window narrows.

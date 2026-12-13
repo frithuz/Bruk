@@ -1119,29 +1119,7 @@ fn intake_rule_row(
                                 .text_size(px(12.0))
                                 .text_color(palette::link_blue()),
                         ),
-                )
-                .child({
-                    let remove_id = format!("ps-remove-rule-{rule_id}");
-                    button()
-                        .test_id(&remove_id)
-                        .accessibility_label(format!("Remove intake {}", rule.name))
-                        .on_press(move || {
-                            let mut rows = store::active_project_settings().intakes;
-                            if rows.remove(rule_id).is_ok() {
-                                store::save_project_intakes(rows);
-                            }
-                        })
-                        .flex_shrink_0()
-                        .px(px(7.0))
-                        .py(px(2.5))
-                        .rounded(px(5.0))
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(
-                            text("Remove")
-                                .text_size(px(11.0))
-                                .text_color(palette::destructive_text()),
-                        )
-                }),
+                ),
         );
     let mut block = view()
         .test_id(&format!("ps-intake-{rule_id}"))

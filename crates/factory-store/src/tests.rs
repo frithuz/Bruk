@@ -7488,8 +7488,13 @@ fn intake_edits_persist_routing_and_leave_run_history_alone() {
     assert_eq!(queue.unmatched_issues.len(), 1);
     assert_eq!(queue.unmatched_issues[0].work_key, github_issue(2));
     update_app_state(|s| s.set(restarted));
+    let mut stale = rows.clone();
+    stale.edit(first.id, |row| row.enabled = true).unwrap();
+    assert!(!crate::delete_project_intake("web", &stale, second.id));
+    assert!(!crate::delete_project_intake("other", &rows, second.id));
+    assert_eq!(crate::active_project_settings().intakes, rows);
+    assert!(crate::delete_project_intake("web", &rows, second.id));
     rows.remove(second.id).unwrap();
-    assert!(crate::save_project_intakes(rows.clone()));
     let restarted = state_for(&path);
     let queue = &restarted.queues.work_queues["web"];
     assert_eq!(queue.items, [done]);
