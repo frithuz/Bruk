@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use factory_config::{FailedRun, ProjectSettings};
+use factory_config::ProjectSettings;
 use factory_github::{QueueRunOutcome, issue_input_values, one_line};
 use factory_module_api::issues::{Issue, PullRequest, issue_reference};
 use factory_runner::{
@@ -1183,7 +1183,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         total_tokens,
                         total_cost_micros,
                         ref summary,
-                        ref error,
+                        workflow_started,
                         ..
                     } = event
                     {
@@ -1376,9 +1376,15 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 RunExecutionState::Stopped => QueueRunOutcome::Stopped,
                                 _ => QueueRunOutcome::Failed,
                             };
-                            if s.queues.ensure_queue_mut(s.core, &proj_name)
-                                .finish_item_run(key, run_number, outcome)
-                            {
+                            let queue = s.queues.ensure_queue_mut(s.core, &proj_name);
+                            // Finishing can hand the item to a different intake.
+                            let routing = queue.work_item(key).and_then(|item| item.run_routing);
+                            if queue.finish_item_run(key, run_number, outcome) {
+                                if record_is_ours && workflow_started
+                                    && let Some(id) = routing.and_then(|route| route.intake_id)
+                                {
+                                    count_run_end(s.core, s.settings, queue, id, status, retried);
+                                }
                                 s.queues.persist_work_queue_by_name(s.core, &proj_name);
                             }
                         }
@@ -1394,33 +1400,11 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     .is_none_or(|ps| ps.auto_cleanup_worktrees),
                                 s.core.preferences.advanced.keep_worktrees_on_failure,
                             );
-                        // Runs that fail in a row turn automatic starting off (BRUK-153). A run
-                        // held, stopped, or stopped by Bruk as it quits counts for nothing.
-                        // A run Retry Step ran again counted toward the runs that failed in a row
-                        // when it first failed (BRUK-250).
-                        let counts = !(retried && status == RunExecutionState::Failed);
-                        let auto_start_off = if record_is_ours && held.is_none() && counts {
-                            count_run_end(s.core, s.settings, s.inbox, &proj_name, status, || {
-                                FailedRun {
-                                    run_number,
-                                    workflow_name: wf_name.clone(),
-                                    error: error.clone().unwrap_or_else(|| summary.clone()),
-                                }
-                            })
-                        } else {
-                            None
-                        };
                         match held {
                             Some(held) => hold_run(s, held),
-                            // A run Bruk stopped as it quits starts nothing, and neither does one
-                            // that turned automatic starting off.
-                            None if record_is_ours && auto_start_off.is_none() => {
-                                start_next_after = Some(queue_item);
-                            }
+                            // Other intakes can fill a slot even when this one just suspended.
+                            None if record_is_ours => start_next_after = Some(queue_item),
                             None => {}
-                        }
-                        if let Some(off) = auto_start_off {
-                            post_mcp_notifications(off.notification.into_iter().collect());
                         }
                     }
                 });

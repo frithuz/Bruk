@@ -5845,14 +5845,10 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
     assert!(!started(303));
 }
 
-/// In a project that starts matching work automatically, two runs failing in a row turn that off
-/// and post an Inbox item naming them and their errors, and nothing more starts. Turned back on,
-/// with the item's Turn Back On or in Project Settings, it counts from nothing again, and the item
-/// goes; dismissed, the item goes and automatic starting stays off (BRUK-153). Its project and
-/// issues have names of their own: runs going are known across the tests that run at once.
+/// Two failures suspend the matching intake while leaving the project enabled.
 #[cfg(unix)]
 #[test]
-fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_on() {
+fn two_failed_runs_suspend_only_their_intake() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let bin_dir = temp.path().join("bin");
@@ -5875,11 +5871,7 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
     let started = |issue: u32| marks.join(format!("{issue}.started")).exists();
 
     let search = temp.path().join("search.json");
-    std::fs::write(
-        &search,
-        issue_list_json("flaky-api", &[311, 312, 313, 314, 315, 316, 317]),
-    )
-    .unwrap();
+    std::fs::write(&search, issue_list_json("flaky-api", &[311, 312, 313])).unwrap();
     write_fake_cli(
         &bin_dir,
         "gh",
@@ -5906,94 +5898,16 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
             .unwrap()
             .unwrap()
     };
-    let counted = || -> Vec<u32> {
-        saved_settings()
-            .failed_runs_in_a_row
-            .iter()
-            .map(|run| run.run_number)
-            .collect()
-    };
-    let item = "label:Select Automatic starting turned off";
-    let gone = std::time::Duration::from_secs(10);
-
-    // The check at launch starts #311, whose failure starts #312, whose failure turns automatic
-    // starting off, so #313 waits.
     let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
     wait_until(&mut app, "#312's run to start", || started(312));
-    wait_until(&mut app, "automatic starting to turn off", || {
-        !saved_settings().auto_start_matching_work
+    wait_until(&mut app, "the intake to suspend", || {
+        saved_settings().intakes.iter().next().unwrap().suspended
     });
-    assert_eq!(counted(), [1, 2]);
     app.wait_until_idle().unwrap();
+    let saved = saved_settings();
+    assert!(saved.auto_start_matching_work);
+    assert_eq!(saved.intakes.iter().next().unwrap().failure_streak, 2);
     assert!(!started(313));
-
-    // The Inbox says why, naming both runs and their errors.
-    app.press("id:sidebar-inbox-btn").unwrap();
-    app.wait_for(item).unwrap();
-    app.press(item).unwrap();
-    app.wait_for("id:inbox-auto-start-off").unwrap();
-    {
-        let screen = app.screen();
-        assert!(screen.shows("Runs #1 and #2 failed in a row."));
-        assert!(screen.shows("Run #1 \u{b7} Fix issue"));
-        assert!(screen.shows("Run #2 \u{b7} Fix issue"));
-        assert!(
-            screen.shows("process execution failed: shell step 'Work' exited with status 3"),
-            "{:?}",
-            screen.texts()
-        );
-    }
-
-    // Turn Back On turns it back on, counting from nothing again, and the item goes.
-    app.press("id:inbox-auto-start-on").unwrap();
-    app.wait_for_gone(item, gone).unwrap();
-    assert!(saved_settings().auto_start_matching_work);
-    assert!(counted().is_empty());
-
-    // Started by hand, #313 fails, the first in a row, so #314 starts. Its failure turns automatic
-    // starting off again.
-    app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-github-issue-313").unwrap();
-    app.press_key("alt+mod+enter").unwrap();
-    wait_until(&mut app, "#314's run to start", || started(314));
-    wait_until(&mut app, "automatic starting to turn off again", || {
-        !saved_settings().auto_start_matching_work
-    });
-    assert_eq!(counted(), [3, 4]);
-
-    // Turned back on in Project Settings, it counts from nothing again, and the item goes too.
-    app.press_key("mod+shift+,").unwrap();
-    app.wait_for("id:ps-auto-start-checkbox").unwrap();
-    app.press("id:ps-auto-start-checkbox").unwrap();
-    wait_until(&mut app, "automatic starting to be back on", || {
-        saved_settings().auto_start_matching_work
-    });
-    assert!(counted().is_empty());
-    app.press("id:sidebar-inbox-btn").unwrap();
-    app.wait_for_gone(item, gone).unwrap();
-
-    // Once more off, the item dismissed goes, and automatic starting stays off with nothing
-    // counted, so the item isn't filed again when Bruk opens.
-    app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-github-issue-315").unwrap();
-    app.press_key("alt+mod+enter").unwrap();
-    wait_until(&mut app, "#316's run to start", || started(316));
-    wait_until(&mut app, "automatic starting to turn off once more", || {
-        !saved_settings().auto_start_matching_work
-    });
-    app.press("id:sidebar-inbox-btn").unwrap();
-    app.wait_for(item).unwrap();
-    app.press(item).unwrap();
-    app.wait_for("id:inbox-auto-start-dismiss").unwrap();
-    assert!(app.screen().shows("Runs #5 and #6 failed in a row."));
-    app.press("id:inbox-auto-start-dismiss").unwrap();
-    app.wait_for_gone(item, gone).unwrap();
-    wait_until(&mut app, "the runs to be forgotten", || {
-        counted().is_empty()
-    });
-    assert!(!saved_settings().auto_start_matching_work);
-    app.wait_until_idle().unwrap();
-    assert!(!started(317));
 }
 
 #[cfg(unix)]

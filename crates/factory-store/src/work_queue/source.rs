@@ -335,7 +335,13 @@ impl Listing {
                 rows: intakes
                     .iter()
                     .filter(|row| row.enabled && &row.source_id == source && row.kind == kind)
-                    .cloned()
+                    // A run ending during sync cannot invalidate the search.
+                    // Apply the live suspension when deciding what may start.
+                    .map(|row| ProjectIntake {
+                        failure_streak: 0,
+                        suspended: false,
+                        ..row.clone()
+                    })
                     .collect(),
             })
             .collect()
@@ -936,7 +942,6 @@ mod tests {
             row.accept_done = true;
             row.include_already_completed = true;
             if name == "Paused" {
-                row.suspended = true;
                 row.filters.push(IssueFilterClause::label("paused"));
             }
             settings.intakes.add(row).unwrap();
@@ -965,6 +970,15 @@ mod tests {
             },
             |_| unreachable!(),
         );
+        // The intake suspends after discovery starts. Its results still belong in the queue.
+        let paused = settings.intakes.iter().next().unwrap().id;
+        settings
+            .intakes
+            .edit(paused, |row| {
+                row.failure_streak = 2;
+                row.suspended = true;
+            })
+            .unwrap();
         apply_listings(
             Ok(vec![(listing, result)]),
             &mut settings,

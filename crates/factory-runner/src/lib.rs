@@ -1386,6 +1386,9 @@ pub enum RunnerEvent {
         retried: bool,
     },
     RunFinished {
+        /// The workflow reached execution after checkout and preflight.
+        #[serde(default)]
+        workflow_started: bool,
         status: RunExecutionState,
         total_duration_ms: u64,
         total_tokens: u64,
@@ -1706,6 +1709,7 @@ pub fn execute_workflow_blocking(
     // that goes on, from the positions it was held at, rendering with what its steps gave before.
     // A run held at a parallel block's join for a merge conflict (BRUK-176) goes on from there once
     // no conflict is left.
+    let mut workflow_started = false;
     let result = checkout
         .and_then(|_| preflight_workflow_secrets(&mut run.env))
         .inspect(|()| {
@@ -1732,7 +1736,10 @@ pub fn execute_workflow_blocking(
                 Vec::new(),
             )),
         })
-        .and_then(|(schedule, conflicts)| run.run(schedule, conflicts));
+        .and_then(|(schedule, conflicts)| {
+            workflow_started = true;
+            run.run(schedule, conflicts)
+        });
     let steps_executed = run.next_step_index;
     let RunUsageTotals {
         tokens: total_tokens,
@@ -1930,6 +1937,7 @@ pub fn execute_workflow_blocking(
     }
 
     let _ = tx.send(RunnerEvent::RunFinished {
+        workflow_started,
         status,
         total_duration_ms,
         total_tokens,
@@ -2058,6 +2066,7 @@ fn finish_held_before_start(
         }),
     });
     let _ = tx.send(RunnerEvent::RunFinished {
+        workflow_started: false,
         status,
         total_duration_ms: 0,
         total_tokens: 0,
@@ -5146,6 +5155,7 @@ mod tests {
                 }),
             },
             RunnerEvent::RunFinished {
+                workflow_started: true,
                 status: RunExecutionState::TimedOut,
                 total_duration_ms: 901_000,
                 total_tokens: 12,
@@ -5296,6 +5306,7 @@ mod tests {
             diagram: WorkflowDiagram::default(),
         };
         let finished = |status, total_duration_ms, summary: &str| RunnerEvent::RunFinished {
+            workflow_started: true,
             status,
             total_duration_ms,
             total_tokens: 0,
@@ -5454,6 +5465,7 @@ mod tests {
             cost_unreported: false,
         };
         let finished = |status| RunnerEvent::RunFinished {
+            workflow_started: true,
             status,
             total_duration_ms: 2_000,
             total_tokens: 0,
@@ -7721,6 +7733,13 @@ mod tests {
                 .is_some_and(|e| e.contains("isolated worktree")),
             "{error:?}"
         );
+        assert!(matches!(
+            events.last(),
+            Some(RunnerEvent::RunFinished {
+                workflow_started: false,
+                ..
+            })
+        ));
         assert!(
             !repo.join("marker.txt").exists(),
             "no step may run in the user's checkout"
@@ -8795,6 +8814,7 @@ mod tests {
         apply(
             &mut view,
             RunnerEvent::RunFinished {
+                workflow_started: true,
                 status: RunExecutionState::Stopped,
                 total_duration_ms: 2_000,
                 total_tokens: 0,

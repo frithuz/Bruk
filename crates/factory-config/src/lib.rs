@@ -23,10 +23,10 @@ pub use bruk_home::{
 pub use factory_types::{IntakeError, IntakeId, IntakeRoute, ProjectIntake, ProjectIntakes};
 pub use inbox::{
     AgentsMovedDetail, AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
-    AttentionRequestKind, AutoStartOffDetail, InboxFilter, InboxState, LoopAttemptSummary,
-    LoopExhaustedDetail, McpProblemDetail, ModuleNoticeDetail, PermissionDetail, PermissionRiskTag,
-    QuestionDetail, QuestionOption, ReviewDetail, ReviewFileStat, RunHeldDetail,
-    SecretProblemDetail, WaitingRulesConfig,
+    AttentionRequestKind, InboxFilter, InboxState, LoopAttemptSummary, LoopExhaustedDetail,
+    McpProblemDetail, ModuleNoticeDetail, PermissionDetail, PermissionRiskTag, QuestionDetail,
+    QuestionOption, ReviewDetail, ReviewFileStat, RunHeldDetail, SecretProblemDetail,
+    WaitingRulesConfig,
 };
 pub use parallel_steps::{DEFAULT_PARALLEL_STEPS, MAX_PARALLEL_STEPS, parallel_steps_at_once};
 pub use preferences::{
@@ -37,11 +37,10 @@ pub use preferences::{
     detected_ssh_auth_sock, format_dollars_cents, format_whole_or_cents,
 };
 pub use project_settings::{
-    DEFAULT_ISSUE_CHECK_MINUTES, DEFAULT_STEP_TIMEOUT_MINUTES, FAILED_RUNS_BEFORE_AUTO_START_OFF,
-    FailedRun, IssueSourceAuthMode, IssueSourceKind, MAX_ISSUE_CHECK_MINUTES,
-    MAX_STEP_TIMEOUT_MINUTES, MIN_ISSUE_CHECK_MINUTES, MIN_STEP_TIMEOUT_MINUTES, ProjectEnvVar,
-    ProjectSandboxMode, ProjectSettings, ProjectSettingsError, ProjectSettingsTab,
-    ProjectWorkflowSetting,
+    DEFAULT_ISSUE_CHECK_MINUTES, DEFAULT_STEP_TIMEOUT_MINUTES, IssueSourceAuthMode,
+    IssueSourceKind, MAX_ISSUE_CHECK_MINUTES, MAX_STEP_TIMEOUT_MINUTES, MIN_ISSUE_CHECK_MINUTES,
+    MIN_STEP_TIMEOUT_MINUTES, ProjectEnvVar, ProjectSandboxMode, ProjectSettings,
+    ProjectSettingsError, ProjectSettingsTab, ProjectWorkflowSetting,
 };
 pub use project_sources::{ProjectSource, ProjectSources, SourceError, SourceSettings};
 pub use reset::LeftBehind;

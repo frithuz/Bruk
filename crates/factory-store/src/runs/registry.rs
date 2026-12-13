@@ -133,6 +133,7 @@ impl ActiveRunRecord {
         let summary = format!("Stopped '{}': {}", self.workflow_name, why.says());
         let spent = view.usage.clone();
         let ended = RunnerEvent::RunFinished {
+            workflow_started: false,
             status: RunExecutionState::Stopped,
             total_duration_ms: duration_ms,
             total_tokens: self.tokens,

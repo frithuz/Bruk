@@ -345,6 +345,7 @@ mod tests {
 
     fn run_finished() -> RunnerEvent {
         RunnerEvent::RunFinished {
+            workflow_started: true,
             status: RunExecutionState::Succeeded,
             total_duration_ms: 10,
             total_tokens: 0,

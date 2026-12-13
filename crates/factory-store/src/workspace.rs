@@ -603,8 +603,6 @@ pub enum WorkspaceIntake {
     On,
     /// Its queued issues wait until someone presses Start.
     Paused,
-    /// Bruk paused it after this many of its runs failed in a row (BRUK-153).
-    PausedAfterFailures(usize),
     /// The project is archived.
     Archived,
 }
@@ -617,11 +615,7 @@ impl WorkspaceIntake {
         } else if settings.auto_start_matching_work {
             Self::On
         } else {
-            settings
-                .auto_start_turned_off_after()
-                .map_or(Self::Paused, |failed| {
-                    Self::PausedAfterFailures(failed.len())
-                })
+            Self::Paused
         }
     }
 
@@ -631,9 +625,6 @@ impl WorkspaceIntake {
             Self::On => "Automatic intake on".to_owned(),
             Self::Paused => {
                 "Automatic intake paused: queued issues wait until you press Start".to_owned()
-            }
-            Self::PausedAfterFailures(failed) => {
-                format!("Automatic intake paused after {failed} failed runs in a row")
             }
             Self::Archived => "Automatic intake paused: the project is archived".to_owned(),
         }

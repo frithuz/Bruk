@@ -63,7 +63,7 @@ use crate::runs::spawn::{
 use crate::shell::ActiveView;
 use crate::state::{AppState, PathLookup, update_app_state};
 use crate::updater::Updater;
-use crate::work_queue::auto_start::{AutoStartTurnedOff, count_run_end, turn_auto_start_on};
+use crate::work_queue::auto_start::count_run_end;
 use crate::work_queue::checks::{IssueChecks, sources_due};
 use crate::work_queue::take_matching_work;
 
@@ -700,7 +700,7 @@ fn the_workspace_lists_the_projects_items_waiting_in_the_inbox() {
 #[test]
 fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
     use crate::workspace::{WorkspaceIntake, WorkspaceQueue};
-    use factory_config::{FailedRun, ProjectSettings};
+    use factory_config::ProjectSettings;
     use factory_github::WorkQueueItem;
 
     let item = |number: u32, stage: WorkQueueStage| WorkQueueItem {
@@ -772,23 +772,6 @@ fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
         Some("Automatic intake paused: queued issues wait until you press Start")
     );
 
-    // Turned off after runs failed in a row (BRUK-153), and archived.
-    settings.auto_start_matching_work = true;
-    for run_number in [7, 8] {
-        settings.note_run_failed(FailedRun {
-            run_number,
-            workflow_name: "Fix issue".to_owned(),
-            error: "tests failed".to_owned(),
-        });
-    }
-    assert_eq!(
-        WorkspaceIntake::of(&settings),
-        WorkspaceIntake::PausedAfterFailures(2)
-    );
-    assert_eq!(
-        WorkspaceIntake::PausedAfterFailures(2).label(),
-        "Automatic intake paused after 2 failed runs in a row"
-    );
     settings.archived = true;
     assert_eq!(WorkspaceIntake::of(&settings), WorkspaceIntake::Archived);
     assert_eq!(
@@ -6174,262 +6157,61 @@ fn every_folders_resolver_keeps_what_it_reads_for_the_rest_of_the_launch() {
     );
 }
 
-/// A Bruk folder at `db_path` with project web, which starts matching work automatically.
-fn auto_starting_project(db_path: &Path) {
-    let db = ProjectDatabase::open(db_path).unwrap();
-    let root = db_path.parent().unwrap().join("web");
+#[test]
+fn workflow_failures_suspend_only_the_original_intake_across_restarts() {
+    use RunExecutionState::{Failed, Frozen, NeedsSignIn, Stopped, Succeeded, TimedOut};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let root = temp.path().join("web");
     let project = db.register_project("web", &root, "main", "").unwrap();
     let mut settings =
         factory_config::ProjectSettings::empty("web", &root.display().to_string(), "main");
-    settings.set_auto_start_matching_work(true);
+    settings.auto_start_matching_work = true;
+    let mut bugs = issue_intake("Fix issue", Some("bug"));
+    bugs.name = "Bugs".into();
+    let other = issue_intake("Fix issue", None);
+    let (a, b) = (bugs.id, other.id);
+    settings.intakes.add(bugs).unwrap();
+    settings.intakes.add(other).unwrap();
     db.save_project_settings(project.id, &settings).unwrap();
-}
 
-/// Run `run_number` of web's Fix issue, ending as `status`, as a run's end counts it.
-fn end_web_run(
-    s: &mut AppState,
-    run_number: u32,
-    status: RunExecutionState,
-) -> Option<AutoStartTurnedOff> {
-    count_run_end(
-        &s.core,
-        &mut s.settings,
-        &mut s.inbox,
-        "web",
-        status,
-        || failed_web_run(run_number),
-    )
-}
-
-fn failed_web_run(run_number: u32) -> factory_config::FailedRun {
-    factory_config::FailedRun {
-        run_number,
-        workflow_name: "Fix issue".to_owned(),
-        error: format!("step 'Work' failed: exit status {run_number}"),
-    }
-}
-
-fn web_settings(s: &AppState) -> &factory_config::ProjectSettings {
-    s.settings.project_settings.get("web").unwrap()
-}
-
-/// Web's Inbox item about its automatic starting being off: the runs it names.
-fn auto_start_off_item(s: &AppState) -> Option<Vec<u32>> {
-    s.inbox
-        .inbox
-        .pending
-        .iter()
-        .find_map(|req| match &req.body {
-            AttentionRequestBody::AutoStartOff(detail) if req.project_name == "web" => Some(
-                detail
-                    .failed_runs
-                    .iter()
-                    .map(|run| run.run_number)
-                    .collect(),
-            ),
-            _ => None,
-        })
-}
-
-/// Web's work queue, its issues #1 to #3 queued for Fix issue.
-fn queued_web_issues() -> ProjectWorkQueue {
-    let mut queue = ProjectWorkQueue::empty("web");
-    queue.intakes.add(issue_intake("Fix issue", None)).unwrap();
-    let issues: Vec<_> = (1..=3)
-        .map(|number| {
-            factory_module_api::issues::Issue::new(
-                number,
-                format!("Issue {number}"),
-                format!("https://github.com/acme/web/issues/{number}"),
-            )
-            .with_author_trusted(true)
-        })
-        .collect();
-    queue.apply_issues("acme/web", &issues);
-    queue
-}
-
-/// Two of a project's runs failing in a row turn its automatic starting off and post an Inbox item
-/// naming them and their errors, as a notification too, and then nothing more starts by itself
-/// (BRUK-153).
-#[test]
-fn two_failed_runs_in_a_row_turn_automatic_starting_off_and_post_an_inbox_item() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-    auto_starting_project(&db_path);
-    let mut s = state_for(&db_path);
-
-    assert!(end_web_run(&mut s, 1, RunExecutionState::Failed).is_none());
-    assert!(web_settings(&s).auto_start_matching_work);
-    assert_eq!(auto_start_off_item(&s), None);
-
-    let off = end_web_run(&mut s, 2, RunExecutionState::Failed).expect("turned off");
-    assert!(!web_settings(&s).auto_start_matching_work);
-    assert_eq!(auto_start_off_item(&s), Some(vec![1, 2]));
-    let item = s
-        .inbox
-        .inbox
-        .pending_by_id("auto-start-off:web")
-        .unwrap()
-        .clone();
-    assert_eq!(item.kind, AttentionRequestKind::Setup);
-    assert_eq!(item.inbox_title, "Automatic starting turned off");
-    assert_eq!(item.inbox_subtitle, "Runs #1 and #2 failed in a row.");
-    assert!(
-        item.why_text.starts_with(
-            "Runs #1 and #2 of web failed in a row, so Bruk turned Start matching work automatically off"
-        ),
-        "{}",
-        item.why_text
-    );
-    assert_eq!(item.primary_action_label(), "Turn Back On");
-    assert_eq!(item.badge_agent(), None);
-    let AttentionRequestBody::AutoStartOff(detail) = &item.body else {
-        panic!("{:?}", item.body);
+    let end = |s: &mut AppState, id, status, retried| {
+        let queue = s.queues.ensure_queue_mut(&s.core, "web");
+        count_run_end(&s.core, &mut s.settings, queue, id, status, retried);
+        assert_eq!(queue.intakes, s.settings.project_settings["web"].intakes);
     };
-    assert_eq!(detail.failed_runs, [failed_web_run(1), failed_web_run(2)]);
-    assert!(off.notification.is_some());
+    let counts = |s: &AppState| {
+        let project = &s.settings.project_settings["web"];
+        assert!(project.auto_start_matching_work);
+        [a, b].map(|id| {
+            let row = project.intakes.get(id).unwrap();
+            (row.failure_streak, row.suspended)
+        })
+    };
 
-    // Nothing more starts by itself, whatever ends next.
-    let mut queue = queued_web_issues();
-    assert!(take_matching_work(&mut queue, web_settings(&s), &BTreeMap::new(), None).is_empty());
-    assert!(end_web_run(&mut s, 3, RunExecutionState::Failed).is_none());
-    assert!(end_web_run(&mut s, 4, RunExecutionState::Succeeded).is_none());
-    assert!(!web_settings(&s).auto_start_matching_work);
-    assert_eq!(auto_start_off_item(&s), Some(vec![1, 2]));
-}
-
-/// A run that succeeds between two that fail starts the count again (BRUK-153).
-#[test]
-fn a_run_that_succeeds_between_two_failures_starts_the_count_again() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-    auto_starting_project(&db_path);
-    let mut s = state_for(&db_path);
-
-    assert!(end_web_run(&mut s, 1, RunExecutionState::Failed).is_none());
-    assert!(end_web_run(&mut s, 2, RunExecutionState::Succeeded).is_none());
-    assert!(end_web_run(&mut s, 3, RunExecutionState::Failed).is_none());
-    assert!(web_settings(&s).auto_start_matching_work);
-    assert_eq!(web_settings(&s).failed_runs_in_a_row, [failed_web_run(3)]);
-    assert_eq!(auto_start_off_item(&s), None);
-    let mut queue = queued_web_issues();
-    assert_eq!(
-        take_matching_work(&mut queue, web_settings(&s), &BTreeMap::new(), None),
-        [1, 2].map(github_issue)
-    );
-}
-
-/// A run someone stopped, and one held, count for nothing either way: they neither add to the
-/// count nor start it again (BRUK-153).
-#[test]
-fn stopped_and_held_runs_dont_count_toward_turning_automatic_starting_off() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-    auto_starting_project(&db_path);
-    let mut s = state_for(&db_path);
-
-    assert!(end_web_run(&mut s, 1, RunExecutionState::Failed).is_none());
-    for (run_number, status) in [
-        (2, RunExecutionState::Stopped),
-        (3, RunExecutionState::Frozen),
-        (4, RunExecutionState::NeedsSignIn),
-        (5, RunExecutionState::TimedOut),
-        (6, RunExecutionState::Stopped),
-    ] {
-        assert!(
-            end_web_run(&mut s, run_number, status).is_none(),
-            "{status:?}"
-        );
-        assert!(web_settings(&s).auto_start_matching_work, "{status:?}");
-        assert_eq!(
-            web_settings(&s).failed_runs_in_a_row,
-            [failed_web_run(1)],
-            "{status:?}"
-        );
+    let mut s = state_for(&path);
+    end(&mut s, a, Failed, false);
+    end(&mut s, b, Failed, false);
+    assert_eq!(counts(&s), [(1, false), (1, false)]);
+    end(&mut s, b, Succeeded, false);
+    assert_eq!(counts(&s), [(1, false), (0, false)]);
+    for status in [Stopped, Frozen, NeedsSignIn, TimedOut] {
+        end(&mut s, a, status, false);
     }
+    end(&mut s, a, Failed, true);
+    end(&mut s, a, Succeeded, true);
+    assert_eq!(counts(&s), [(1, false), (0, false)]);
 
-    // The next failure is the second in a row.
-    assert!(end_web_run(&mut s, 7, RunExecutionState::Failed).is_some());
-    assert_eq!(auto_start_off_item(&s), Some(vec![1, 7]));
-}
-
-/// Turning automatic starting back on settles its Inbox item and starts the count again, so one
-/// more failure leaves it on (BRUK-153).
-#[test]
-fn turning_automatic_starting_back_on_starts_the_count_again() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-    auto_starting_project(&db_path);
-    let mut s = state_for(&db_path);
-    end_web_run(&mut s, 1, RunExecutionState::Failed);
-    end_web_run(&mut s, 2, RunExecutionState::Failed).expect("turned off");
-
-    let closed = turn_auto_start_on(&s.core, &mut s.settings, &mut s.inbox, "web");
-    assert_eq!(closed.as_deref(), Some("auto-start-off:web"));
-    assert!(web_settings(&s).auto_start_matching_work);
-    assert!(web_settings(&s).failed_runs_in_a_row.is_empty());
-    assert_eq!(auto_start_off_item(&s), None);
-    let answered = s.inbox.inbox.answered_by_id("auto-start-off:web").unwrap();
-    assert_eq!(answered.outcome, "Turned back on");
-
-    assert!(end_web_run(&mut s, 3, RunExecutionState::Failed).is_none());
-    assert!(web_settings(&s).auto_start_matching_work);
-    let mut queue = queued_web_issues();
-    assert_eq!(
-        take_matching_work(&mut queue, web_settings(&s), &BTreeMap::new(), None),
-        [1, 2].map(github_issue)
-    );
-    // Two more in a row turn it off again, with a new item.
-    assert!(end_web_run(&mut s, 4, RunExecutionState::Failed).is_some());
-    assert_eq!(auto_start_off_item(&s), Some(vec![3, 4]));
-}
-
-/// The count is kept with the project's settings, so it survives a restart, and so does
-/// automatic starting being off for the runs that turned it off: Bruk files their Inbox item again
-/// as it opens, until automatic starting is back on or the item is dismissed (BRUK-153).
-#[test]
-fn the_count_of_failed_runs_survives_a_restart() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-    auto_starting_project(&db_path);
-    {
-        let mut s = state_for(&db_path);
-        assert!(end_web_run(&mut s, 1, RunExecutionState::Failed).is_none());
-    }
-
-    // After a restart, the next failure is the second in a row.
-    {
-        let mut s = state_for(&db_path);
-        assert_eq!(web_settings(&s).failed_runs_in_a_row, [failed_web_run(1)]);
-        assert!(end_web_run(&mut s, 2, RunExecutionState::Failed).is_some());
-    }
-
-    // Off it stays, its item filed again as Bruk opens.
-    {
-        let mut s = state_for(&db_path);
-        assert!(!web_settings(&s).auto_start_matching_work);
-        assert_eq!(auto_start_off_item(&s), Some(vec![1, 2]));
-        turn_auto_start_on(&s.core, &mut s.settings, &mut s.inbox, "web");
-    }
-    {
-        let mut s = state_for(&db_path);
-        assert!(web_settings(&s).auto_start_matching_work);
-        assert!(web_settings(&s).failed_runs_in_a_row.is_empty());
-        assert_eq!(auto_start_off_item(&s), None);
-
-        // Turned off again, its item dismissed: it stays off, and the item isn't filed again.
-        end_web_run(&mut s, 3, RunExecutionState::Failed);
-        end_web_run(&mut s, 4, RunExecutionState::Failed).expect("turned off");
-        s.inbox
-            .inbox
-            .dismiss_setup_item("auto-start-off:web")
-            .unwrap();
-        s.settings.forget_failed_runs(&s.core, "web");
-    }
-    let s = state_for(&db_path);
-    assert!(!web_settings(&s).auto_start_matching_work);
-    assert_eq!(auto_start_off_item(&s), None);
+    let mut s = state_for(&path);
+    assert_eq!(counts(&s), [(1, false), (0, false)]);
+    end(&mut s, b, Failed, false);
+    end(&mut s, a, Failed, false);
+    assert_eq!(counts(&s), [(2, true), (1, false)]);
+    let mut s = state_for(&path);
+    end(&mut s, a, Succeeded, false);
+    assert_eq!(counts(&s), [(2, true), (1, false)]);
 }
 
 /// Runs put among those still going for a test, taken out again however it ends.
@@ -7337,9 +7119,9 @@ fn fresh_project_reloads_ordered_intakes_with_one_start_switch_limit_and_interva
         .run_number
         .unwrap();
     assert!(queue.finish_item_run(&github_issue(1), run, QueueRunOutcome::Succeeded));
-    settings.set_auto_start_matching_work(false);
+    settings.auto_start_matching_work = false;
     assert!(take_matching_work(queue, settings, &waiting, None).is_empty());
-    settings.set_auto_start_matching_work(true);
+    settings.auto_start_matching_work = true;
     assert_eq!(
         take_matching_work(queue, settings, &waiting, None),
         [github_issue(2)]

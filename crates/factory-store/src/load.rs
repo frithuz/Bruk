@@ -43,7 +43,6 @@ use crate::secrets::Secrets;
 use crate::shell::{ActiveView, Shell, landing_to_active_view};
 use crate::state::{AppState, Core, PathLookup};
 use crate::work_queue::Queues;
-use crate::work_queue::auto_start::file_auto_start_off_items;
 use crate::workflow_editor::WorkflowEditors;
 use crate::workflows_overview::Workflows;
 use crate::workspace::Workspace;
@@ -853,7 +852,6 @@ impl AppState {
         file_held_run_items(&mut app.inbox, &app.held);
         app.workspace
             .follow_selected_project(&app.core, &app.run_views, &app.held);
-        file_auto_start_off_items(&mut app.inbox, &app.settings);
         for (project_name, problem) in startup_secret_problems {
             let _ = app.inbox.file_secret_problem(
                 McpProblemContext {
