@@ -36,6 +36,9 @@ use factory_types::{
 use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
 
+mod journal;
+pub use journal::JournalStore;
+
 /// One event of a run's history (`run_events`, BRUK-165).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedRunEvent {
@@ -300,11 +303,14 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_each_runs_events,
     ProjectDatabase::keep_credentials_of_any_kind,
     ProjectDatabase::keep_workflow_run_work_keys,
+    ProjectDatabase::keep_workflow_journals,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("workflow recovery: {0}")]
+    Journal(String),
     #[error("project name cannot be empty")]
     EmptyProjectName,
     #[error("repository path cannot be empty")]
@@ -1633,19 +1639,35 @@ impl ProjectDatabase {
             return Ok(());
         }
         self.in_transaction(|| {
-            let mut stmt = self.conn.prepare(
-                "INSERT INTO run_events (run_id, seq, project_id, at_ms, event_json)
-                 VALUES (
-                     ?1,
-                     (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?1),
-                     ?2, ?3, ?4
-                 )",
-            )?;
-            for event in events {
-                stmt.execute(params![run_id, project_id as i64, at_ms, event])?;
+            // The chart runner already writes the whole ordered batch and
+            // the matching checkpoint together. Its UI subscription also
+            // receives these events, sometimes long after the commit.
+            if self.has_workflow_journal(run_id)? {
+                return Ok(());
             }
-            Ok(())
+            self.insert_run_events(run_id, project_id, at_ms, events)
         })
+    }
+
+    fn insert_run_events(
+        &self,
+        run_id: &str,
+        project_id: ProjectId,
+        at_ms: i64,
+        events: &[String],
+    ) -> Result<(), StorageError> {
+        let mut stmt = self.conn.prepare(
+            "INSERT INTO run_events (run_id, seq, project_id, at_ms, event_json)
+             VALUES (
+                 ?1,
+                 (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?1),
+                 ?2, ?3, ?4
+             )",
+        )?;
+        for event in events {
+            stmt.execute(params![run_id, project_id as i64, at_ms, event])?;
+        }
+        Ok(())
     }
 
     /// Run `run_id`'s history (BRUK-165): every event saved of it, oldest first.
@@ -1677,7 +1699,8 @@ impl ProjectDatabase {
         self.in_transaction(|| {
             let mut stmt = self.conn.prepare(
                 "DELETE FROM run_events
-                 WHERE run_id = ?1 AND NOT EXISTS (SELECT 1 FROM workflow_runs WHERE id = ?1)",
+                 WHERE run_id = ?1 AND NOT EXISTS (SELECT 1 FROM workflow_runs WHERE id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM workflow_journals WHERE run_id = ?1)",
             )?;
             let mut deleted = 0;
             for run_id in run_ids {

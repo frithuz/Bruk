@@ -76,13 +76,18 @@ fn comment_on_issue(
         Err(err) => Err(err),
         Ok(Some((source, item))) => {
             issue_source_host(env, step_index, node_path, source).and_then(|host| {
-                host.comment_on_issue(
-                    &source.id,
-                    &source.project,
-                    item,
-                    &body,
-                    env.control.agent_cancel(),
-                )
+                let cancel = env.control.agent_cancel();
+                match input.machine {
+                    Some((_, id)) => host.comment_for_operation(
+                        &source.id,
+                        &source.project,
+                        item,
+                        &body,
+                        *id,
+                        cancel,
+                    ),
+                    None => host.comment_on_issue(&source.id, &source.project, item, &body, cancel),
+                }
                 .map(|()| {
                     format!(
                         "Posted comment on {} in {}",

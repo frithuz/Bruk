@@ -1,0 +1,160 @@
+//! Commit the run's recovery point and the ordered events that explain it in
+//! one SQLite transaction. A revision check rejects late provider callbacks
+//! and simultaneous attempts to resume the same run.
+
+use super::{PersistedWorkflowRun, ProjectDatabase, ProjectId, StorageError};
+use factory_types::current_unix_millis;
+use factory_workflows::journal::{Journal, Store};
+use rusqlite::{OptionalExtension, params};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct JournalStore {
+    db: Arc<Mutex<ProjectDatabase>>,
+    project_id: ProjectId,
+    initial: Option<Arc<PersistedWorkflowRun>>,
+}
+
+impl JournalStore {
+    pub fn new(db: Arc<Mutex<ProjectDatabase>>, project_id: ProjectId) -> Self {
+        Self {
+            db,
+            project_id,
+            initial: None,
+        }
+    }
+
+    /// Save the launch identity and initial view atomically with the first
+    /// safe point, even if the worker process never reports another event.
+    pub fn with_initial(mut self, run: PersistedWorkflowRun) -> Self {
+        self.initial = Some(Arc::new(run));
+        self
+    }
+}
+
+impl Store for JournalStore {
+    fn commit(&self, journal: &Journal, events: &[String]) -> Result<(), String> {
+        // Compute the large JSON payload away from the database lock.
+        let data = serde_json::to_string(journal).map_err(|_| "Cannot encode workflow journal")?;
+        self.db
+            .lock()
+            .map_err(|_| "Workflow storage is unavailable")?
+            .write_journal(
+                self.project_id,
+                self.initial.as_deref(),
+                journal,
+                &data,
+                events,
+            )
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl ProjectDatabase {
+    pub(super) fn keep_workflow_journals(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS workflow_journals (
+                 run_id TEXT PRIMARY KEY NOT NULL,
+                 project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 revision INTEGER NOT NULL CHECK(revision >= 1),
+                 terminal INTEGER NOT NULL CHECK(terminal IN (0,1)),
+                 state_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS workflow_journals_by_project
+                 ON workflow_journals(project_id);",
+        )?;
+        Ok(())
+    }
+
+    fn write_journal(
+        &self,
+        project: ProjectId,
+        initial: Option<&PersistedWorkflowRun>,
+        journal: &Journal,
+        data: &str,
+        events: &[String],
+    ) -> Result<(), StorageError> {
+        let id = journal.run_id();
+        let revision = i64::try_from(journal.revision())
+            .map_err(|_| StorageError::Journal("Invalid journal revision".into()))?;
+        self.in_transaction(|| {
+            // A revision > 1 must never re-create a deleted run. Comparing the
+            // project as well as the revision prevents cross-project writes.
+            let sql = if journal.revision() == 1 {
+                "INSERT OR IGNORE INTO workflow_journals(run_id,project_id,revision,terminal,state_json)
+                 VALUES (?1,?2,?3,?4,?5)"
+            } else {
+                "UPDATE workflow_journals SET revision=?3,terminal=?4,state_json=?5
+                 WHERE run_id=?1 AND project_id=?2 AND revision=?3-1"
+            };
+            let arguments = params![id, project as i64, revision, journal.phase().is_terminal(), data];
+            if self.conn.execute(sql, arguments)? != 1 {
+                return Err(StorageError::Journal("The run has changed since it was opened".into()));
+            }
+            if revision == 1 && let Some(run) = initial {
+                if run.project_id != project
+                    || run.id != id
+                    || run.work_key != journal.checkpoint().host().work_key
+                    || self.get_workflow_run_by_id(id)?.is_some()
+                {
+                    return Err(StorageError::Journal("Invalid initial workflow record".into()));
+                }
+                self.save_workflow_run(run)?;
+            }
+            self.insert_run_events(id, project, current_unix_millis(), events)
+        })
+    }
+
+    pub fn has_workflow_journal(&self, id: &str) -> Result<bool, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_journals WHERE run_id=?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn workflow_journal(
+        &self,
+        project: ProjectId,
+        id: &str,
+    ) -> Result<Option<Journal>, StorageError> {
+        let stored = self.conn.query_row(
+            "SELECT revision,terminal,state_json FROM workflow_journals WHERE run_id=?1 AND project_id=?2",
+            params![id, project as i64],
+            |row| {
+                let revision = row.get::<_, i64>(0)? as u64;
+                Ok((revision, row.get::<_, bool>(1)?, row.get::<_, String>(2)?))
+            },
+        ).optional()?;
+        let Some((revision, terminal, data)) = stored else {
+            return Ok(None);
+        };
+        let journal: Journal = serde_json::from_str(&data)
+            .map_err(|_| StorageError::Journal("Unreadable workflow checkpoint".into()))?;
+        if journal.run_id() != id
+            || journal.revision() != revision
+            || terminal != journal.phase().is_terminal()
+        {
+            return Err(StorageError::Journal(
+                "Mismatched workflow checkpoint".into(),
+            ));
+        }
+        journal.verify().map_err(StorageError::Journal)?;
+        Ok(Some(journal))
+    }
+
+    /// Enumerate without decoding checkpoints. Damaged or incompatible
+    /// checkpoints still own their folders and must remain visible.
+    pub fn unfinished_workflow_runs(&self) -> Result<Vec<(ProjectId, String)>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT project_id,run_id FROM workflow_journals WHERE terminal=0 ORDER BY run_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)? as ProjectId, row.get(1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests;
