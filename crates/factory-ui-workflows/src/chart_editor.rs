@@ -282,12 +282,11 @@ fn notices(session: &model::Session) -> AnyElement {
 fn notices_for_source(editor: &Editor, message: Option<&str>) -> AnyElement {
     let mut list = view().gap(px(4.)).px(px(12.));
     if let Some(message) = message {
-        list = list.child(
-            text(message.to_owned())
-                .test_id("wfe-message")
-                .text_size(px(12.))
-                .text_color(palette::text_secondary()),
-        );
+        let mut notices = view().test_id("wfe-message").gap(px(4.));
+        for line in message.lines() {
+            notices = notices.child(label(line));
+        }
+        list = list.child(notices);
     }
     for (i, d) in editor.errors().iter().chain(editor.warnings()).enumerate() {
         let owner = editor.owner(&d.pointer).clone();

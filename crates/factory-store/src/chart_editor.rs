@@ -6,16 +6,21 @@ use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
 use factory_module_api::definitions::DefinitionKind;
 use factory_workflows::{
-    DefinitionOrigin, NodePath,
+    AgentModels, ClaudeBrukDenials, ClaudeRepositoryHooks, DefinitionOrigin, DiagnosticSeverity,
+    NodePath,
     chart::{Diagnostic, diagram::Diagram, editor::Editor},
+    claude_bruk_denial_warning, claude_hook_warning,
+    run_hold::visit_agent_steps,
 };
 use nsh_core::prelude::*;
 
 use crate::{
-    active_chart_catalog, close_workflow_editor_run_form,
+    active_chart_catalog,
+    chats::access::SignInNeeded,
+    close_workflow_editor_run_form,
     project_settings::project_settings,
     shell::{ActiveView, shell},
-    state::core,
+    state::{Core, core},
     workflow_editor::workflow_editors,
     workflows_overview::workflows,
 };
@@ -294,6 +299,108 @@ pub fn toggle_source() {
     });
 }
 
+/// The sandbox mode `project`'s steps run in when their agent definition names none.
+fn project_sandbox_mode(project: &str) -> factory_types::ProjectSandboxMode {
+    project_settings()
+        .with_untracked(|settings| {
+            settings
+                .project_settings
+                .get(project)
+                .map(|settings| settings.sandbox_mode)
+        })
+        .unwrap_or_default()
+}
+
+/// What Validate checks the models of a step's subagents against (BRUK-114): `project`'s default
+/// agent, for steps that name none, and the models each added agent listed at its last check, but
+/// for an agent that needs signing in, which may list fewer than it offers once signed in.
+fn agent_models(core: &Core, project: &str) -> AgentModels {
+    let default_provider = project_settings().with_untracked(|settings| {
+        settings
+            .project_settings
+            .get(project)
+            .map(|settings| settings.default_provider.clone())
+    });
+    let preferences = &core.preferences;
+    preferences
+        .agent_accounts()
+        .into_iter()
+        .filter(|account| {
+            preferences
+                .agent_modules
+                .last_check(account.provider.as_str())
+                .and_then(SignInNeeded::from_check)
+                .is_none()
+        })
+        .fold(AgentModels::new(default_provider), |models, account| {
+            models.with_offered(account.provider.clone(), &account.available_models)
+        })
+}
+
+/// The machine registry validates operation shapes. Provider checks need the
+/// current project's installed agents, settings and model inventory as well.
+fn project_notices(project: &str, editor: &Editor) -> (Vec<String>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let Some(origin) = editor.origin().cloned() else {
+        return (errors, warnings);
+    };
+    let workflow = factory_workflows::WorkflowDef::from_chart(editor.document(), origin);
+    core().with_untracked(|core| {
+        if core.demo_mode {
+            return;
+        }
+        let catalog = workflows().with_untracked(|w| w.active_catalog_clone(core));
+        let models = agent_models(core, project);
+        visit_agent_steps(&workflow, &catalog, &mut |step| {
+            for skill in &step.skills {
+                if catalog.resolve_skill(skill).is_none() {
+                    errors.push(format!("Step '{}': unknown skill '{skill}'.", step.name));
+                }
+            }
+            let Some(reference) = step.agent.as_deref() else {
+                return;
+            };
+            match catalog.resolve_agent(reference) {
+                Ok(agent) => {
+                    for notice in &agent.notices {
+                        warnings.push(format!("Step '{}': {notice}", step.name));
+                    }
+                    let provider = step
+                        .provider
+                        .as_ref()
+                        .or(agent.provider.as_ref())
+                        .or(models.default_provider.as_ref());
+                    for problem in catalog.subagent_problems(&agent, provider, &models) {
+                        let msg = format!("Step '{}': {problem}.", step.name);
+                        match problem.severity() {
+                            DiagnosticSeverity::Error => errors.push(msg),
+                            DiagnosticSeverity::Warning => warnings.push(msg),
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("Step '{}': {e}", step.name)),
+            }
+        });
+        if let Some(root) = core.project_root_by_name(project) {
+            warnings.extend(claude_hook_warning(
+                &workflow,
+                &catalog,
+                &models,
+                project_sandbox_mode(project),
+                &ClaudeRepositoryHooks::read(&root),
+            ));
+            warnings.extend(claude_bruk_denial_warning(
+                &workflow,
+                &catalog,
+                &models,
+                &ClaudeBrukDenials::read(&root),
+            ));
+        }
+    });
+    (errors, warnings)
+}
+
 pub fn validate() {
     let catalog = active_chart_catalog();
     let key = key();
@@ -307,11 +414,19 @@ pub fn validate() {
             s.message = Some(problem);
             return;
         }
-        s.message = Some(format!(
-            "{} errors · {} warnings",
-            s.editor.errors().len(),
-            s.editor.warnings().len()
-        ));
+        let (errors, warnings) = project_notices(&key.0, &s.editor);
+        let n_errors = s.editor.errors().len() + errors.len();
+        let n_warnings = s.editor.warnings().len() + warnings.len();
+        let mut lines = vec![format!(
+            "{} error{} · {} warning{}",
+            n_errors,
+            if n_errors == 1 { "" } else { "s" },
+            n_warnings,
+            if n_warnings == 1 { "" } else { "s" }
+        )];
+        lines.extend(errors.into_iter().map(|m| format!("• Error: {m}")));
+        lines.extend(warnings.into_iter().map(|m| format!("• Warning: {m}")));
+        s.message = Some(lines.join("\n"));
     });
 }
 
