@@ -164,3 +164,189 @@ fn source_locations_count_utf8_bytes_without_touching_crlf() {
     assert_eq!(&raw[accented.key.clone().unwrap()], "'é/~'");
     assert_eq!(doc.machine()["context"]["next"], "on");
 }
+
+const ANNOTATED: &str = r#"id: annotated
+description: "{{ inputs.private }}"
+meta:
+  description: {a: literal}
+  $description: "a metadata note"
+  bruk:
+    inputs:
+      description:
+        type: string
+        description: Input help
+context:
+  description: "context data"
+  $description: "{{ context.secret }}"
+  $$description: "literal dollar"
+initial: description
+states:
+  $description: "all states"
+  description:
+    description: Outer
+    initial: read
+    states:
+      read:
+        # Keep this comment too
+        description: Inner
+        invoke:
+          - id: ask
+            description: |-
+              line one
+              {{ event.unavailable }}
+            src: module/provider/ask
+            input:
+              description: "literal provider argument"
+              $description: "provider note"
+              body:
+                - description: 12
+                  $description: "list item note"
+            onDone:
+              - description: "first"
+                guard:
+                  type: passed
+                  description: "guard note"
+                actions:
+                  - type: "@xstate.assign"
+                    description: "action note"
+                    context: {result: accepted}
+                target: accept
+              - target: reject
+      accept: {type: final}
+      reject: {type: final}
+    onDone: {target: done}
+  done: {type: final}
+"#;
+
+#[test]
+fn annotations_follow_configuration_objects_while_open_maps_keep_literal_data() {
+    let doc = Document::parse(ANNOTATED).unwrap();
+    assert_eq!(doc.source(), ANNOTATED);
+    assert_eq!(doc.description("").unwrap().0, "{{ inputs.private }}");
+    assert_eq!(doc.description("/states").unwrap().0, "all states");
+    assert_eq!(doc.description("/states/description").unwrap().0, "Outer");
+    assert_eq!(
+        doc.metadata().inputs["description"].description,
+        "Input help"
+    );
+    let nested = "/states/description/states/read";
+    assert_eq!(doc.description(nested).unwrap().0, "Inner");
+    let invoke = format!("{nested}/invoke/0");
+    for (suffix, text) in [
+        ("", "line one\n{{ event.unavailable }}"),
+        ("/input", "provider note"),
+        ("/input/body/0", "list item note"),
+        ("/onDone/0", "first"),
+        ("/onDone/0/guard", "guard note"),
+        ("/onDone/0/actions/0", "action note"),
+    ] {
+        let (note, location) = doc.description(&format!("{invoke}{suffix}")).unwrap();
+        assert_eq!(note, text);
+        assert!(location.line > 10);
+    }
+    assert_eq!(
+        doc.machine()["context"],
+        json!({"description":"context data","$description":"literal dollar"})
+    );
+    assert_eq!(doc.machine()["meta"]["description"], json!({"a":"literal"}));
+    assert_eq!(
+        doc.machine().pointer(&invoke).unwrap()["input"],
+        json!({"description":"literal provider argument","body":[{"description":12}]})
+    );
+    assert!(
+        doc.machine()
+            .pointer(&invoke)
+            .unwrap()
+            .get("description")
+            .is_none()
+    );
+    assert_eq!(doc.authored()["context"]["$$description"], "literal dollar");
+    assert_eq!(Document::parse(doc.source()).unwrap(), doc);
+}
+
+#[test]
+fn notes_cannot_reach_expressions_work_or_the_execution_digest() {
+    let plain = r#"id: annotated
+meta:
+  description: {a: literal}
+  bruk: {inputs: {description: {type: string}}}
+context: {description: "context data", $$description: "literal dollar"}
+initial: description
+states:
+  description:
+    initial: read
+    states:
+      read:
+        invoke:
+          - id: ask
+            src: module/provider/ask
+            input:
+              description: "literal provider argument"
+              body: [{description: 12}]
+            onDone:
+              - guard: {type: passed}
+                actions: [{type: "@xstate.assign", context: {result: accepted}}]
+                target: accept
+              - target: reject
+      accept: {type: final}
+      reject: {type: final}
+    onDone: {target: done}
+  done: {type: final}
+"#;
+    let doc = Document::parse(ANNOTATED).unwrap();
+    let other = Document::parse(plain).unwrap();
+    assert_eq!(doc.machine(), other.machine());
+    assert_eq!(doc.digest(), other.digest());
+    assert_ne!(
+        doc.digest(),
+        Document::parse(&plain.replace("provider argument", "actual edit"))
+            .unwrap()
+            .digest()
+    );
+    for doc in [doc, other] {
+        let mut bindings = Bindings::default();
+        bindings.invoke("module/provider/ask").unwrap();
+        bindings.guard("passed", |ctx, event, _| {
+            Ok(ctx["description"] == "context data"
+                && event["output"]["$description"] == "unaltered")
+        });
+        let machine = Machine::compile(doc.machine(), &bindings).unwrap();
+        let mut run = machine.start("run", json!({}), 0).unwrap();
+        let work = &run.pending()[0];
+        assert_eq!(
+            work.input,
+            json!({"description":"literal provider argument","body":[{"description":12}]})
+        );
+        run.apply(Event::Completed(
+            work.id.clone(),
+            json!({"description":"actual output","$description":"unaltered"}),
+        ))
+        .unwrap();
+        assert_eq!(run.context()["result"], "accepted");
+        assert_eq!(run.value(), "done");
+    }
+}
+
+#[test]
+fn notes_are_strings_and_never_hide_invalid_siblings() {
+    let error =
+        Document::parse(&ANNOTATED.replace("description: Outer", "description: 2")).unwrap_err();
+    assert_eq!(error.pointer, "/states/description/description");
+    assert_eq!(error.line, 19);
+    let error = Document::parse(&ANNOTATED.replace(
+        "description: Outer",
+        "description: Outer\n    description: Second",
+    ))
+    .unwrap_err();
+    assert_eq!(error.pointer, "/states/description/description");
+    assert_eq!(error.line, 20);
+    assert!(
+        Document::parse(
+            &ANNOTATED.replace("src: module", "unknown: true\n            src: module")
+        )
+        .unwrap_err()
+        .message
+        .contains("unknown")
+    );
+    assert!(Document::parse("id: demo\ninitial: start\nstates: {$description: no-state}").is_err());
+}

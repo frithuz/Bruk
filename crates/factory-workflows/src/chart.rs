@@ -1,6 +1,7 @@
 //! A workflow or composite is a MachineJSON document, written as YAML.
 //! The editor keeps the authored bytes. The adapter reads the execution view.
 
+mod notes;
 #[cfg(test)]
 mod tests;
 mod yaml;
@@ -75,6 +76,7 @@ pub struct Metadata {
 pub struct Document {
     source: String,
     locations: BTreeMap<String, Location>,
+    notes: BTreeMap<String, String>,
     authored: Value,
     machine: Value,
     metadata: Metadata,
@@ -101,10 +103,12 @@ impl Document {
             source: source.into(),
             locations,
             machine: authored.clone(),
+            notes: BTreeMap::new(),
             authored,
             metadata: Metadata::default(),
             diagnostics: vec![],
         };
+        doc.project_notes();
         doc.check_structure();
         Ok(doc)
     }
@@ -116,7 +120,19 @@ impl Document {
         }
         if let Some(metadata) = self.machine.pointer("/meta/bruk") {
             match serde_json::from_value::<Metadata>(metadata.clone()) {
-                Ok(metadata) => self.metadata = metadata,
+                Ok(mut metadata) => {
+                    for (path, declarations) in [
+                        ("/meta/bruk/inputs", &mut metadata.inputs),
+                        ("/meta/bruk/outputs", &mut metadata.outputs),
+                    ] {
+                        for (name, parameter) in declarations {
+                            if let Some((text, _)) = self.description(&child(path, name)) {
+                                parameter.description = text.into();
+                            }
+                        }
+                    }
+                    self.metadata = metadata;
+                }
                 Err(error) => self
                     .diagnostics
                     .push(self.diagnostic("/meta/bruk", error.to_string())),

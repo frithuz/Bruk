@@ -1,0 +1,116 @@
+//! Descriptions belong to configuration objects. In open maps, including
+//! provider data and maps indexed by a user-chosen name, `description` is
+//! ordinary data. Write `$description` for a note and double the first $
+//! of a literal key ending in `description` made up of dollars and that word.
+//! This pass runs only over authored YAML, never over evaluated results.
+
+use super::{Document, child};
+use serde_json::Value;
+
+#[derive(Clone, Copy)]
+enum Role {
+    State,
+    States,
+    Invoke,
+    Transition,
+    Transitions,
+    Metadata,
+    Bruk,
+    Declarations,
+    Config,
+    Data,
+}
+
+impl Role {
+    fn open(self) -> bool {
+        matches!(
+            self,
+            Self::States | Self::Transitions | Self::Metadata | Self::Declarations | Self::Data
+        )
+    }
+
+    fn field(self, field: &str) -> Role {
+        use Role::*;
+        match (self, field) {
+            (State, "states") => States,
+            (States, _) => State,
+            (State, "invoke") => Invoke,
+            (State, "on" | "after") => Transitions,
+            (Transitions, _)
+            | (State, "route" | "always" | "choice" | "initial")
+            | (State | Invoke, "onDone" | "onError" | "onTimeout" | "onSnapshot" | "onRejection") => {
+                Transition
+            }
+            (State | Transition, "meta") => Metadata,
+            (Metadata, "bruk") => Bruk,
+            (Bruk, "inputs" | "outputs" | "delays")
+            | (State, "actions" | "guards" | "actors" | "delays") => Declarations,
+            (Declarations, _)
+            | (State, "entry" | "exit" | "options")
+            | (Transition, "guard" | "actions")
+            | (Config, "when") => Config,
+            _ => Data,
+        }
+    }
+}
+
+impl Document {
+    pub(super) fn project_notes(&mut self) {
+        let mut machine = std::mem::take(&mut self.machine);
+        self.project_object(&mut machine, "", Role::State);
+        self.machine = machine;
+    }
+
+    fn project_object(&mut self, node: &mut Value, pointer: &str, role: Role) {
+        if let Value::Array(items) = node {
+            for (index, item) in items.iter_mut().enumerate() {
+                self.project_object(item, &format!("{pointer}/{index}"), role);
+            }
+        }
+        let Value::Object(fields) = node else { return };
+        // Rebuild in source order, including escaped keys. Swap-removing a
+        // note here would silently change transition or region priority.
+        for (mut key, mut value) in std::mem::take(fields) {
+            let path = child(pointer, &key);
+            let note = if role.open() {
+                "$description"
+            } else {
+                "description"
+            };
+            if key == note {
+                if !value.is_string() {
+                    self.diagnostics
+                        .push(self.diagnostic(&path, "a description must be a string"));
+                }
+                self.notes.insert(pointer.into(), path);
+                continue;
+            }
+            if role.open() && key.starts_with("$$") && key.trim_start_matches('$') == "description"
+            {
+                key.remove(0);
+            }
+            self.project_object(&mut value, &path, role.field(&key));
+            fields.insert(key, value);
+        }
+        // The runtime otherwise interprets this as an atomic state and
+        // ignores its initial target when the child map is empty.
+        if matches!(role, Role::State)
+            && fields.contains_key("initial")
+            && fields
+                .get("states")
+                .and_then(Value::as_object)
+                .is_none_or(|states| states.is_empty())
+        {
+            self.diagnostics.push(self.diagnostic(
+                &child(pointer, "initial"),
+                "an initial target needs a child state",
+            ));
+        }
+    }
+
+    /// The author note and its location on the object at `pointer`.
+    pub fn description(&self, pointer: &str) -> Option<(&str, &super::Location)> {
+        let path = self.notes.get(pointer)?;
+        Some((self.authored.pointer(path)?.as_str()?, self.location(path)?))
+    }
+}
