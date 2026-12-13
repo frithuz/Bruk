@@ -1,6 +1,7 @@
 //! A project's setup, as `GET /projects/{projectKey}` gives it: its columns, labels, issue types and
 //! the people its issues can be assigned or delegated to, which listing its issues reads them by.
 
+use factory_module_api::issues::TrackerState;
 use serde_json::Value;
 
 use crate::{api::percent_encode, config::Server};
@@ -20,6 +21,16 @@ pub(crate) struct Column {
     /// `backlog`, `unstarted`, `started`, `completed` or `canceled`.
     pub(crate) state: String,
     pub(crate) position: i64,
+}
+
+impl Column {
+    pub(crate) fn tracker_state(&self) -> TrackerState {
+        TrackerState::new(
+            self.id.to_string(),
+            self.name.clone(),
+            matches!(self.state.as_str(), COMPLETED_STATE | "canceled"),
+        )
+    }
 }
 
 /// A label or issue type.

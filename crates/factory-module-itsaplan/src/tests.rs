@@ -11,7 +11,10 @@ use std::{
 
 use factory_module_api::{
     CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleSettingsHandler,
-    issues::{Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceProvider, WorkTarget},
+    issues::{
+        Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceProvider, TrackerState,
+        WorkKind, WorkTarget,
+    },
     secret::SecretString,
     services::{HttpError, HttpMethod, SettingsScope},
     settings::{
@@ -2595,6 +2598,87 @@ fn the_completed_window_comes_from_the_project_or_the_module_and_0_shows_none() 
 }
 
 #[test]
+fn tracker_states_distinguish_custom_columns_and_include_every_final_column() {
+    let f = Fixture::new();
+    let p = changing(&f);
+    f.respond(PROJECT, status_board());
+    let cancel = CancelToken::new();
+    let states = f
+        .source()
+        .tracker_states(&f.ctx(), &p, WorkKind::Issue, &cancel)
+        .unwrap();
+    assert_eq!(
+        states,
+        [
+            TrackerState::new("1", "Backlog", false),
+            TrackerState::new("2", "Todo", false),
+            TrackerState::new("3", "In Progress", false),
+            TrackerState::new("6", "In Review", false),
+            TrackerState::new("4", "Done", true),
+            TrackerState::new("7", "Released", true),
+            TrackerState::new("5", "Canceled", true),
+        ]
+    );
+    for (column, index) in [(6, 3), (7, 5), (5, 6)] {
+        f.respond(&details_url(12), found(12, column, json!([])));
+        let issue = f
+            .source()
+            .lookup_work(&f.ctx(), &p, WorkTarget::issue(12), &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(issue.tracker_state.as_ref(), Some(&states[index]));
+    }
+    assert!(f.lists_read(0).is_empty());
+}
+
+#[test]
+fn lookup_reads_full_issue_outside_the_completion_window() {
+    let f = Fixture::new();
+    let p = changing(&f);
+    let item = with(
+        listed(12, 4, &at(1)),
+        json!({
+            "description": "Shipped", "createdByUserId": "u-1",
+            "completedAt": at(2), "labelIds": [10], "assigneeUserId": "u-1"
+        }),
+    );
+    f.respond(&details_url(12), HttpFixture::json(&json!({"issue": item})));
+    let issue = f
+        .source()
+        .lookup_work(&f.ctx(), &p, WorkTarget::issue(12), &CancelToken::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(issue.body, "Shipped");
+    assert_eq!(issue.completed_at, Some(at(2)));
+    assert_eq!(issue.state, "completed");
+    assert_eq!(issue.labels, ["bug"]);
+    assert_eq!(issue.assignees, ["ada"]);
+    assert!(issue.author_trusted);
+    assert_eq!(f.urls(), [PROJECT.to_owned(), details_url(12)]);
+}
+
+#[test]
+fn lookup_errors_do_not_turn_uncertain_results_into_missing_issues() {
+    let f = Fixture::new();
+    let p = changing(&f);
+    for response in [
+        HttpFixture::status(403),
+        HttpFixture::status(404),
+        HttpFixture::status(500),
+        found(13, 1, json!([])),
+        found(12, 99, json!([])),
+        found_in(8, "OPS-12", 12, 1, json!([])),
+    ] {
+        f.respond(&details_url(12), response);
+        assert!(
+            f.source()
+                .lookup_work(&f.ctx(), &p, WorkTarget::issue(12), &CancelToken::new())
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn issues_read_as_bruk_shows_them() {
     let f = Fixture::new();
     let p = f.board();
@@ -2639,6 +2723,7 @@ fn issues_read_as_bruk_shows_them() {
         .with_key("MKT-7")
         .with_body("Steps: sign in, wait.")
         .with_state("unstarted")
+        .with_tracker_state(TrackerState::new("2", "Todo", false))
         .with_labels(["bug".to_owned(), "agent-ready".to_owned()])
         .with_assignee("ada")
         .with_author("ada")

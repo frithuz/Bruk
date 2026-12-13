@@ -10,8 +10,9 @@ use std::{
 use factory_module_api::{
     CancelToken, IssueSourceId, ModuleContext, ModuleError,
     issues::{
-        IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject, IssueSourceDescriptor,
-        IssueSourceProvider, WorkKind, WorkTarget, effective_clauses,
+        Issue, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
+        IssueSourceDescriptor, IssueSourceProvider, TrackerState, WorkKind, WorkTarget,
+        effective_clauses,
     },
     services::LogLevel,
     settings::{
@@ -29,6 +30,7 @@ use crate::{
     config::{self, Resolved, Unready, check_project_ref},
     filters,
     pane::API_KEY_HELP,
+    project::Column,
     projects::{self, Listed},
     settings,
     sync::{DetailsCache, Sync},
@@ -206,15 +208,15 @@ impl ItsAPlanIssues {
         })
     }
 
-    /// Lists the project `opened` read: its open issues and those completed in the window that
-    /// pass `filters`, reading only the details of issues new or changed since the last sync.
-    fn sync(
+    /// A list and a direct lookup use the same project and author trust rules.
+    fn with_sync<T>(
         &self,
         ctx: &ModuleContext,
         opened: &Opened,
         filters: &[IssueFilterClause],
         cancel: &CancelToken,
-    ) -> Result<IssueList, ModuleError> {
+        read: impl FnOnce(&Sync<'_>) -> Result<T, ModuleError>,
+    ) -> Result<T, ModuleError> {
         let resolved = &opened.resolved;
         let project = opened.access.project.as_str();
         let client = Client::new(ctx, &resolved.server, &resolved.key, self.pause.as_ref())
@@ -232,10 +234,7 @@ impl ItsAPlanIssues {
         let trusted =
             Trusted::read(opened.trust.clone(), &client, project, cancel).map_err(fail)?;
 
-        // Taken out while the sync runs, so syncs of other projects don't wait on it.
-        let key = (resolved.server.base().to_owned(), project.to_owned());
-        let mut cache = self.caches().remove(&key).unwrap_or_default();
-        let synced = Sync {
+        read(&Sync {
             client: &client,
             project,
             setup: &opened.access.setup,
@@ -245,13 +244,33 @@ impl ItsAPlanIssues {
             completed_days: resolved.completed_days,
             now: (self.clock)(),
             cancel,
-        }
-        .run(&mut cache);
-        self.caches().insert(key, cache);
-        let synced = synced.map_err(fail)?;
-        Ok(IssueList::new(project, synced.issues)
-            .with_server_filtered(true)
-            .with_complete(synced.complete))
+        })
+        .map_err(|err| explained(err, &opened.sources))
+    }
+
+    /// Lists the project `opened` read: its open issues and those completed in the window that
+    /// pass `filters`, reading only the details of issues new or changed since the last sync.
+    fn sync(
+        &self,
+        ctx: &ModuleContext,
+        opened: &Opened,
+        filters: &[IssueFilterClause],
+        cancel: &CancelToken,
+    ) -> Result<IssueList, ModuleError> {
+        self.with_sync(ctx, opened, filters, cancel, |sync| {
+            // Taken out while the sync runs, so syncs of other projects don't wait on it.
+            let key = (
+                opened.resolved.server.base().to_owned(),
+                sync.project.to_owned(),
+            );
+            let mut cache = self.caches().remove(&key).unwrap_or_default();
+            let synced = sync.run(&mut cache);
+            self.caches().insert(key, cache);
+            let synced = synced.map_err(ApiError::into_module_error)?;
+            Ok(IssueList::new(sync.project, synced.issues)
+                .with_server_filtered(true)
+                .with_complete(synced.complete))
+        })
     }
 
     /// Makes `change` to the project's issues, with the server and key it resolves to.
@@ -702,6 +721,42 @@ impl IssueSourceProvider for ItsAPlanIssues {
     ) -> Result<IssueList, ModuleError> {
         let opened = self.open(ctx, project, false, cancel)?;
         self.sync(ctx, &opened, filters, cancel)
+    }
+
+    fn tracker_states(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        kind: WorkKind,
+        cancel: &CancelToken,
+    ) -> Result<Vec<TrackerState>, ModuleError> {
+        if kind != WorkKind::Issue {
+            return Err(ModuleError::unsupported("listing pull request states"));
+        }
+        let opened = self.open(ctx, project, false, cancel)?;
+        Ok(opened
+            .access
+            .setup
+            .columns
+            .iter()
+            .map(Column::tracker_state)
+            .collect())
+    }
+
+    fn lookup_work(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        target: WorkTarget,
+        cancel: &CancelToken,
+    ) -> Result<Option<Issue>, ModuleError> {
+        if target.kind != WorkKind::Issue {
+            return Err(ModuleError::unsupported("looking up pull requests"));
+        }
+        let opened = self.open(ctx, project, false, cancel)?;
+        // A 404 can be ambiguous. Only a successful read establishes the current state.
+        self.with_sync(ctx, &opened, &[], cancel, |sync| sync.lookup(target.number))
+            .map(Some)
     }
 
     /// Posts `body` with every `@handle` in it broken, so it mentions no one, and cut to what It's a

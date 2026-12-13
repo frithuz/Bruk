@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use factory_module_api::{
-    CancelToken,
+    CancelToken, ModuleError,
     issues::{ISSUE_NUMBER_LIMIT, Issue, IssueFilterClause},
     services::LogLevel,
 };
@@ -79,7 +79,8 @@ struct Listed {
     /// What people know it as (`MKT-12`).
     identifier: Option<String>,
     title: String,
-    /// Its column's state type and name.
+    /// Its column's ID, state type and name.
+    column_id: Option<u64>,
     state: String,
     column: String,
     type_id: Option<u64>,
@@ -99,13 +100,18 @@ struct Listed {
 }
 
 impl Listed {
-    fn parse(item: &Value, setup: &ProjectSetup) -> Option<Self> {
+    fn parse(item: &Value, setup: &ProjectSetup, requested_column: Option<u64>) -> Option<Self> {
         let number = item["sequenceNumber"].as_u64()?;
-        let column = item["columnId"].as_u64().and_then(|id| setup.column(id));
+        let column_id = item["columnId"]
+            .as_u64()
+            .or_else(|| item["column"]["id"].as_u64())
+            .or(requested_column);
+        let column = column_id.and_then(|id| setup.column(id));
         Some(Self {
             number,
             identifier: text(&item["identifier"]),
             title: item["title"].as_str().unwrap_or_default().trim().to_owned(),
+            column_id,
             state: column
                 .map(|column| column.state.clone())
                 .or_else(|| {
@@ -202,6 +208,41 @@ impl Reading {
 }
 
 impl Sync<'_> {
+    /// Read the current issue directly, even if its column or age excludes it from intake.
+    pub(crate) fn lookup(&self, number: u32) -> Result<Issue, ModuleError> {
+        let route = Route::issue(self.project, &self.setup.key, u64::from(number));
+        let answer = self
+            .client
+            .call(&route, self.cancel)
+            .map_err(ApiError::into_module_error)?;
+        let item = answer.get("issue").unwrap_or(&answer);
+        let invalid = || {
+            ModuleError::other(format!(
+                "It's a Plan didn't return a matching issue and column for {}-{number} in {}.",
+                self.setup.key, self.project
+            ))
+        };
+        let mut listed = Listed::parse(item, self.setup, None).ok_or_else(invalid)?;
+        if listed.number != u64::from(number)
+            || listed.title.is_empty()
+            || item["projectId"]
+                .as_u64()
+                .zip(self.setup.id)
+                .is_some_and(|(actual, expected)| actual != expected)
+            || listed
+                .column_id
+                .and_then(|id| self.setup.column(id))
+                .is_none()
+        {
+            return Err(invalid());
+        }
+        if listed.state != COMPLETED_STATE {
+            listed.completed_at = None;
+        }
+        let details = Details::parse(&answer, listed.updated_at.clone()).ok_or_else(invalid)?;
+        Ok(self.issue(&listed, Some(&details)))
+    }
+
     /// Lists the issues, reading details into `cache` only for issues it hasn't got or that
     /// changed since. When It's a Plan limits the key's requests part-way through for longer than
     /// the module waits, what was read so far comes back as an incomplete list, and the details
@@ -385,7 +426,7 @@ impl Sync<'_> {
                     continue;
                 }
                 added += 1;
-                let Some(mut listed) = Listed::parse(item, self.setup) else {
+                let Some(mut listed) = Listed::parse(item, self.setup, Some(column)) else {
                     continue;
                 };
                 if listed.archived {
@@ -494,6 +535,9 @@ impl Sync<'_> {
             self.trusted
                 .covers(self.setup, details.created_by.as_deref(), details.synced)
         }));
+        if let Some(column) = listed.column_id.and_then(|id| self.setup.column(id)) {
+            issue = issue.with_tracker_state(column.tracker_state());
+        }
         if let Some(assignee) = &listed.assignee {
             issue = issue.with_assignee(
                 self.setup
