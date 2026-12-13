@@ -233,6 +233,30 @@ enum ClosedWork {
     Excluded,
 }
 
+/// A settings edit can make the winner unknowable from the saved snapshot.
+/// Persist that distinction from a verified non-match until this key returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum OpenIntake {
+    Verified(Option<IntakeId>),
+    AwaitingProvider,
+}
+
+impl OpenIntake {
+    fn from_snapshot(rows: &ProjectIntakes, source: &ProjectSourceId, issue: &Issue) -> Self {
+        // If accepting every unknown clause changes the winner, only a fresh
+        // listing can establish the baseline under the new settings.
+        let local = rows.route(source, issue);
+        if local != rows.route_with(source, issue, |_| true, |_, _| true) {
+            return Self::AwaitingProvider;
+        }
+        Self::Verified(local.map(|route| match route {
+            IntakeRoute::Assigned { intake_id, .. } | IntakeRoute::Unassigned { intake_id } => {
+                intake_id
+            }
+        }))
+    }
+}
+
 /// Complete work queue state for one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectWorkQueue {
@@ -253,7 +277,7 @@ pub struct ProjectWorkQueue {
     issue_snapshots: BTreeMap<WorkKey, Issue>,
     /// Winner at the latest open listing, including provider-only matches
     /// that cannot be reconstructed from the issue snapshot at run start.
-    open_intakes: BTreeMap<WorkKey, IntakeId>,
+    open_intakes: BTreeMap<WorkKey, OpenIntake>,
     /// Work closed or counted as done at its last successful read. Changing
     /// settings must not reclassify a snapshot until its next verification.
     closed_work: BTreeMap<WorkKey, ClosedWork>,
@@ -1425,16 +1449,20 @@ impl ProjectWorkQueue {
             let description = issue_description(issue);
             let failure = self.author_failure(&work_key, issue);
             let mut assignment = self.assignment(&work_key, issue, matches);
-            if let Some(id) = assignment.as_ref().and_then(|a| a.id) {
-                self.open_intakes.insert(work_key.clone(), id);
-            } else {
-                self.open_intakes.remove(&work_key);
-            }
+            let winner = assignment.as_ref().and_then(|a| a.id);
+            let previous = self
+                .open_intakes
+                .insert(work_key.clone(), OpenIntake::Verified(winner));
             let primary_badge = self.pick_primary_badge(issue, assignment.as_ref());
 
             // Check if this issue is already tracked in `self.items`.
             if let Some(existing_idx) = self.items.iter().position(|item| item.work_key == work_key)
             {
+                if previous == Some(OpenIntake::AwaitingProvider)
+                    && let Some(routing) = &mut self.items[existing_idx].run_routing
+                {
+                    routing.observed_intake_id = winner;
+                }
                 let stage = self.items[existing_idx].stage;
                 let is_manual = self.queued_by_hand(&self.items[existing_idx]);
 
@@ -1753,7 +1781,10 @@ impl ProjectWorkQueue {
         item.stage = WorkQueueStage::InProgress;
         item.run_routing = Some(RunRouting {
             intake_id: item.intake_id,
-            observed_intake_id: self.open_intakes.get(key).copied(),
+            observed_intake_id: match self.open_intakes.get(key) {
+                Some(OpenIntake::Verified(id)) => *id,
+                _ => None,
+            },
         });
         item.run_number = Some(run_number);
         item.agent_provider = Some("Claude".to_owned());
@@ -2191,12 +2222,30 @@ impl ProjectWorkQueue {
             self.clear_waiting_work(scope);
         }
 
+        // Include hand-queued and unmatched work so a run started before
+        // the next sync also observes the edited settings.
+        for (key, winner) in &mut self.open_intakes {
+            let pair = (&key.source_id, key.kind);
+            if before.get(&pair) != after.get(&pair) {
+                *winner =
+                    OpenIntake::from_snapshot(current, &key.source_id, &self.issue_snapshots[key]);
+            }
+        }
+
         let mut kept = Vec::with_capacity(self.items.len());
         for mut item in std::mem::take(&mut self.items) {
             let key = &item.work_key;
             let pair = (&key.source_id, key.kind);
-            if item.stage != WorkQueueStage::ReadyForAgents || before.get(&pair) == after.get(&pair)
+            if before.get(&pair) == after.get(&pair) {
+                kept.push(item);
+                continue;
+            }
+            if let Some(routing) = &mut item.run_routing
+                && let Some(OpenIntake::Verified(id)) = self.open_intakes.get(key)
             {
+                routing.observed_intake_id = *id;
+            }
+            if item.stage != WorkQueueStage::ReadyForAgents {
                 kept.push(item);
                 continue;
             }

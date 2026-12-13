@@ -82,7 +82,7 @@ fn removing_intakes_only_clears_the_last_enabled_source_and_kind_pair() {
     queue.hold_item_for_setup(&key(4), "Setup");
     queue.work_item_mut(&key(5)).unwrap().stage = WorkQueueStage::NeedsYou;
     queue.work_item_mut(&key(6)).unwrap().stage = WorkQueueStage::Done;
-    let protected: Vec<_> = queue
+    let mut protected: Vec<_> = queue
         .items
         .iter()
         .filter(|i| i.work_key != key(1))
@@ -98,6 +98,11 @@ fn removing_intakes_only_clears_the_last_enabled_source_and_kind_pair() {
     let previous = rows.clone();
     rows.edit(next.id, |row| row.enabled = false).unwrap();
     queue.reconcile_intakes(&previous, &rows);
+    // The linked run stays intact. Only its comparison baseline changes.
+    let running = protected.iter_mut().find(|i| i.work_key == key(3)).unwrap();
+    let routing = running.run_routing.as_mut().unwrap();
+    assert_eq!(routing.observed_intake_id, Some(primary.id));
+    routing.observed_intake_id = None;
     assert_eq!(queue.items, protected);
     assert_eq!(queue.unmatched_issues.len(), 2);
     assert!(!queue.unmatched_issues.iter().any(|i| i.work_key == key(2)));
@@ -220,12 +225,6 @@ fn run_keeps_its_intake_and_open_winner_through_sync_and_reload() {
         .unwrap();
         queue.apply_intake_listing(&source, kind, "Tracker", &listing);
     };
-    let reload = |queue: ProjectWorkQueue| {
-        let mut loaded: ProjectWorkQueue =
-            serde_json::from_str(&serde_json::to_string(&queue).unwrap()).unwrap();
-        loaded.intakes = queue.intakes;
-        loaded
-    };
 
     sync(&mut queue, &[1]);
     for n in [2, 3] {
@@ -251,4 +250,104 @@ fn run_keeps_its_intake_and_open_winner_through_sync_and_reload() {
             })
         );
     }
+}
+
+fn reload(queue: ProjectWorkQueue) -> ProjectWorkQueue {
+    let mut loaded: ProjectWorkQueue =
+        serde_json::from_str(&serde_json::to_string(&queue).unwrap()).unwrap();
+    loaded.intakes = queue.intakes;
+    loaded
+}
+
+#[test]
+fn settings_edits_rebase_open_work_without_replacing_the_run() {
+    use factory_github::{QueueRunOutcome, work_queue::RunRouting};
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind, intake::IntakeListing};
+
+    let source = ProjectSourceId::new("repo");
+    let kind = WorkKind::Issue;
+    let key = WorkKey::new(source.clone(), kind, 1);
+    let mut queue = ProjectWorkQueue::empty("web");
+    let mut first = ProjectIntake::new("First", source.clone(), kind);
+    first.workflow_name = Some("Fix".into());
+    let original = first.id;
+    queue.intakes.add(first).unwrap();
+    let sync = |queue: &mut ProjectWorkQueue, title: &str| {
+        let rows: Vec<_> = queue
+            .intakes
+            .iter()
+            .filter(|row| row.enabled)
+            .cloned()
+            .collect();
+        let listing = IntakeListing::read(&rows, |_| {
+            Ok(IssueList::new(
+                "repo",
+                vec![Issue::new(1, title, "").with_author_trusted(true)],
+            )
+            .with_server_filtered(true))
+        })
+        .unwrap();
+        queue
+            .apply_intake_listing(&source, kind, "Tracker", &listing)
+            .newly_queued
+    };
+    assert_eq!(sync(&mut queue, "Initial"), std::slice::from_ref(&key));
+    let run = queue.start_issue(&key).unwrap();
+    assert!(queue.finish_item_run(&key, run, QueueRunOutcome::Succeeded));
+    let check = |queue: &ProjectWorkQueue, expected| {
+        let item = queue.work_item(&key).unwrap();
+        assert_eq!(item.stage, WorkQueueStage::WorkedOn);
+        assert_eq!(item.run_number, Some(run));
+        assert_eq!(item.workflow_name, "Fix");
+        assert_eq!(
+            item.run_routing,
+            Some(RunRouting {
+                intake_id: Some(original),
+                observed_intake_id: expected
+            })
+        );
+    };
+    let mut rows = queue.intakes.clone();
+    let apply = |mut queue: ProjectWorkQueue, rows: &ProjectIntakes, expected, title| {
+        queue.reconcile_intakes(&queue.intakes.clone(), rows);
+        check(&queue, expected);
+        let mut queue = reload(queue);
+        assert!(sync(&mut queue, title).is_empty());
+        check(&queue, expected);
+        queue
+    };
+    rows.edit(original, |row| {
+        row.filters.push(IssueFilterClause::label("bug"))
+    })
+    .unwrap();
+    queue = apply(queue, &rows, None, "Title after edit");
+    let second = ProjectIntake::new("Second", source.clone(), kind);
+    let fallback = second.id;
+    rows.add(second).unwrap();
+    queue = apply(queue, &rows, Some(fallback), "Title after add");
+    rows.edit(fallback, |row| row.name = "Fallback".into())
+        .unwrap();
+    queue = apply(queue, &rows, Some(fallback), "Title after rename");
+    rows.edit(original, |row| row.filters.clear()).unwrap();
+    queue = apply(queue, &rows, Some(original), "Title after filter removal");
+    rows.move_to(fallback, 0).unwrap();
+    queue = apply(queue, &rows, Some(fallback), "Title after reorder");
+    rows.edit(fallback, |row| row.enabled = false).unwrap();
+    queue = apply(queue, &rows, Some(original), "Title after disable");
+
+    // Only the provider knows whether this higher-priority intake wins.
+    rows.edit(fallback, |row| {
+        row.enabled = true;
+        row.filters
+            .push(IssueFilterClause::raw("team", "eng", false));
+    })
+    .unwrap();
+    queue.reconcile_intakes(&queue.intakes.clone(), &rows);
+    queue = reload(queue);
+    assert!(sync(&mut queue, "Provider verified").is_empty());
+    check(&queue, Some(fallback));
+    queue = reload(queue);
+    assert!(sync(&mut queue, "Another title change").is_empty());
+    check(&queue, Some(fallback));
 }
