@@ -939,7 +939,14 @@ pub(crate) mod tests {
             overview_actions,
             "{workflow}"
         );
-        assert!(workflow.contains("Version History…"));
+        for action in [
+            "Switch Canvas and YAML",
+            "Validate",
+            "Undo Workflow Edit",
+            "Redo Workflow Edit",
+        ] {
+            assert!(workflow.contains(action), "{workflow}");
+        }
     }
 
     #[test]

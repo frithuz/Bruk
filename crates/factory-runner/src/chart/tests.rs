@@ -204,7 +204,12 @@ states:
                             note: Some("revise".into())
                         }
                     ));
-                    std::thread::sleep(Duration::from_millis(75));
+                    let deadline = Instant::now() + Duration::from_millis(75);
+                    while let Ok(next) =
+                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    {
+                        assert!(!matches!(next, RunnerEvent::StepStarted { .. }));
+                    }
                     let ran = dir.path().join("record").exists();
                     control.set_paused(false);
                     assert!(!ran);
