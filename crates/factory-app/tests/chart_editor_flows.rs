@@ -361,3 +361,326 @@ fn an_unresolved_output_blocks_run_in_the_inspector_and_source_view() {
         "Ready?"
     );
 }
+
+/// Two regions use the same local state name. The second pass must replace
+/// neither the first visits nor the diagram that was frozen at launch.
+#[test]
+fn edited_revision_chart_keeps_both_visits_and_independent_gate_choices_after_restart() {
+    let fixture = Fixture::new(
+        r#"id: ship
+meta: {bruk: {name: Release review}}
+context: {round: 0}
+initial: Build
+states:
+  Build:
+    entry: [{type: bruk.increment, params: {field: round}}]
+    invoke:
+      id: build
+      src: bruk.shell
+      input:
+        command: echo old
+        env: {LABEL: "revision-{{ context.round }}"}
+      onDone: {target: Review}
+  Review:
+    type: parallel
+    states:
+      code:
+        initial: ask
+        states:
+          ask:
+            meta: {bruk: {name: Code review}}
+            invoke:
+              id: code_review
+              src: bruk.gate
+              input:
+                prompt: Review the code
+                choices: [{id: tested, label: Tests pass}]
+              onDone: {target: done}
+          done: {type: final}
+      design:
+        initial: ask
+        states:
+          ask:
+            meta: {bruk: {name: Design review}}
+            invoke:
+              id: design_review
+              src: bruk.gate
+              input:
+                prompt: Review the design
+                choices: [{id: checked, label: Design checked}]
+              onDone: {target: done}
+          done: {type: final}
+    onDone: {target: Decision}
+  Decision:
+    always:
+      - guard: {type: bruk.when, params: {expr: context.round == 1}}
+        target: done
+      - target: Build
+  done: {type: final}
+"#,
+    );
+    let change = |app: &mut App, at: &str, value: &str| {
+        let field = format!("id:wfe-field{at}");
+        app.wait_for(&field).unwrap();
+        app.clear(&field).unwrap();
+        app.type_text(&field, value).unwrap();
+        app.press("id:wfe-apply").unwrap();
+    };
+    {
+        let mut app = fixture.start();
+        app.press("id:wfe-state-Build").unwrap();
+        change(
+            &mut app,
+            "/states/Build/invoke/input/command",
+            r#"echo "$LABEL""#,
+        );
+        app.press("id:wfe-state-Review/design/ask").unwrap();
+        change(
+            &mut app,
+            "/states/Review/states/design/states/ask/invoke/input/prompt",
+            "Check the latest mockup",
+        );
+        app.press("id:wfe-state-Decision").unwrap();
+        app.press("id:wfe-tab-transitions").unwrap();
+        change(
+            &mut app,
+            "/states/Decision/always/0/guard/params/expr",
+            "context.round == 2",
+        );
+        app.press("id:wfe-header-save").unwrap();
+        app.wait_until_idle().unwrap();
+        assert!(
+            fixture.read().source().contains("context.round == 2"),
+            "{:?}",
+            app.screen().texts()
+        );
+    }
+    let mut app = common::start_with_db(fixture.db.clone());
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-ship").unwrap();
+    app.press("id:wfo-row-ship").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-state-Decision-edge-1 >> text:↰  Build")
+        .unwrap();
+    app.press("id:wfe-header-run").unwrap();
+    app.wait_for("id:wfe-run-start").unwrap();
+    app.press("id:wfe-run-start").unwrap();
+
+    for visit in 1..=2 {
+        app.wait_for("id:wf-run-state-Review/code/ask-badge >> text:/Needs approval/")
+            .unwrap();
+        app.wait_for("id:wf-run-state-Review/design/ask-badge >> text:/Needs approval/")
+            .unwrap();
+        app.press("id:wf-run-state-Review/design/ask").unwrap();
+        app.wait_for("id:wf-gate-choice-checked").unwrap();
+        assert!(!app.screen().matches("id:wf-gate-choice-tested").unwrap());
+        app.press("id:wf-gate-choice-checked").unwrap();
+        app.press("id:sidebar-inbox-btn").unwrap();
+        app.wait_for("id:inbox-gate-choice-tested").unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:inbox-gate-choice-checked")
+                .unwrap()
+        );
+        app.press("id:inbox-gate-choice-tested").unwrap();
+        if visit == 1 {
+            app.press("id:sidebar-run-history-1").unwrap();
+            app.wait_for("id:runs-row-1").unwrap();
+            app.press("id:runs-row-1").unwrap();
+            app.wait_for("Build/build · Visit 2").unwrap();
+        }
+    }
+    common::wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
+    let db = factory_core::ProjectDatabase::open(&fixture.db).unwrap();
+    let run = db.list_all_workflow_runs().unwrap().pop().unwrap();
+    common::assert_view_rebuilds_from_history(&mut app, &fixture.db, &run);
+    let builds = run
+        .view
+        .steps
+        .iter()
+        .filter(|step| {
+            step.node_path.to_string() == "Build/build"
+                && step.status != factory_core::RunStepStatus::Skipped
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(builds.len(), 2);
+    for (index, build) in builds.iter().enumerate() {
+        assert!(format!("{:?}", build.transcript).contains(&format!("revision-{}", index + 1)));
+    }
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-ship").unwrap();
+    app.press("id:wfo-row-ship").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-state-Review/design/ask").unwrap();
+    app.press("id:wfe-state-Review/design/ask").unwrap();
+    change(
+        &mut app,
+        "/states/Review/states/design/states/ask/meta/bruk/name",
+        "New review title",
+    );
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(fixture.read().source().contains("New review title"));
+    drop(app);
+
+    let mut app = common::start_with_db(fixture.db.clone());
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-row-1").unwrap();
+    app.press("id:runs-row-1").unwrap();
+    app.wait_for("id:wf-run-state-Review/design/ask >> text:Design review")
+        .unwrap();
+    assert!(!app.screen().shows("New review title"));
+    assert!(!app.screen().shows("Build/build · Visit 3"));
+    app.press("id:wf-run-state-Review").unwrap();
+    app.wait_for("id:wf-run-selected >> id:wf-run-state-Review")
+        .unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("id:wf-run-selected >> id:wf-run-state-Build")
+        .unwrap();
+    app.wait_for(&format!("Step {}", builds[1].number)).unwrap();
+    for (index, build) in builds.iter().enumerate() {
+        app.press(&format!("id:wf-step-card-{}", build.number))
+            .unwrap();
+        let tool = build
+            .transcript
+            .iter()
+            .position(|event| matches!(event, factory_core::StepTranscriptEntry::ToolCall { .. }))
+            .unwrap();
+        app.press(&format!("id:wf-tool-card-{}-{tool}", build.number - 1))
+            .unwrap();
+        app.wait_for(&format!("revision-{}", index + 1)).unwrap();
+    }
+}
+
+#[test]
+fn annotated_operation_survives_visual_edits_and_dispatches_only_declared_inputs() {
+    use factory_module_api::{
+        CancelToken, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest, StepTypeId,
+        settings::SettingsMap,
+        steps::{
+            StepExecOutcome, StepExecRequest, StepLogSink, StepPort, StepTypeDescriptor,
+            WorkflowStepHandler,
+        },
+    };
+    use std::sync::{Arc, mpsc};
+    #[derive(Clone)]
+    struct Capture(mpsc::Sender<SettingsMap>);
+    impl Module for Capture {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::new(ModuleId::from_static("acme.capture"), "Capture", "0.1.0")
+                .with_step_type(StepTypeId::from_static("send"))
+        }
+        fn step_handlers(&self) -> Vec<Arc<dyn WorkflowStepHandler>> {
+            vec![Arc::new(self.clone())]
+        }
+    }
+    impl WorkflowStepHandler for Capture {
+        fn descriptor(&self) -> StepTypeDescriptor {
+            StepTypeDescriptor::new(StepTypeId::from_static("send"), "Send", "S")
+                .with_input(StepPort::text("description", "Description").with_required(true))
+                .with_input(StepPort::text("prompt", "Prompt").with_required(true))
+        }
+        fn execute(
+            &self,
+            _ctx: &ModuleContext,
+            request: StepExecRequest,
+            _log: &dyn StepLogSink,
+            _cancel: &CancelToken,
+        ) -> Result<StepExecOutcome, ModuleError> {
+            self.0.send(request.inputs).unwrap();
+            Ok(StepExecOutcome::succeeded("approved"))
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let _modules = common::use_modules(vec![Arc::new(Capture(tx))]);
+    let source = r#"# a hand-written chart
+id: ship
+meta: {bruk: {name: Ship}}
+initial: group
+states:
+  group:
+    initial: enter
+    states:
+      enter:
+        after:
+          '5ms': {target: ask} # brief pause
+      # move this review
+      ask:
+        description: A state note
+        invoke:
+          id: post
+          src: module/acme.capture/send
+          description: An invocation note
+          input:
+            description: Real input
+            prompt: |-
+              Review the changes.
+              Approve this build?
+          onDone:
+            - description: Other builds
+              guard: {type: bruk.when, params: {expr: "event.output.output == 'no'"}}
+              target: done
+            - description: Approved builds
+              guard: {type: bruk.when, params: {expr: "event.output.output == 'approved'"}}
+              target: done
+      done: {type: final}
+    onDone: {target: done}
+  done: {type: final}
+"#;
+    let fixture = Fixture::new(source);
+    let open = || {
+        let mut app = common::start_with_db(fixture.db.clone());
+        app.press("id:sidebar-workflows-1").unwrap();
+        app.wait_for("id:wfo-row-ship").unwrap();
+        app.press("id:wfo-row-ship").unwrap();
+        app.press("id:wfo-inspector-edit").unwrap();
+        app.wait_for("id:wfe-add-module/acme.capture/send").unwrap();
+        app
+    };
+    let mut app = open();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    assert_eq!(fixture.read().source(), source);
+    app.press("id:wfe-state-group/enter").unwrap();
+    app.press("id:wfe-tab-transitions").unwrap();
+    let delay = "id:wfe-trigger-key/states/group/states/enter/after/5ms";
+    app.clear(delay).unwrap();
+    app.type_text(delay, "12ms").unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    assert_eq!(fixture.read().source(), source.replace("'5ms'", "'12ms'"));
+    app.press("id:wfe-state-group/ask").unwrap();
+    app.press("id:wfe-order/states/group/states/ask/invoke/onDone/1/0")
+        .unwrap();
+    app.press("id:wfe-undo").unwrap();
+    app.press("id:wfe-redo").unwrap();
+    app.press("id:wfe-tab-scope").unwrap();
+    app.press("id:wfe-move-to").unwrap();
+    app.press("text:/").unwrap();
+    app.press("id:wfe-move").unwrap();
+    app.wait_for("id:wfe-state-ask").unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    let doc = fixture.read();
+    let ask = &doc.authored()["states"]["ask"];
+    assert_eq!(ask["description"], "A state note");
+    assert_eq!(ask["invoke"]["description"], "An invocation note");
+    assert_eq!(ask["invoke"]["onDone"][0]["description"], "Approved builds");
+    assert_eq!(ask["invoke"]["onDone"][1]["description"], "Other builds");
+    assert!(doc.source().contains("# move this review\n  ask:"));
+    assert!(doc.source().contains("# brief pause"));
+    drop(app);
+    let mut app = open();
+    app.press("id:wfe-state-ask").unwrap();
+    app.wait_for("id:wfe-module-step-post-description").unwrap();
+    app.press("id:wfe-header-run").unwrap();
+    app.wait_for("id:wfe-run-start").unwrap();
+    app.press("id:wfe-run-start").unwrap();
+    app.wait_for("Completed 'Ship' (1 step)").unwrap();
+    let args = rx.try_recv().unwrap();
+    assert_eq!(args.len(), 2);
+    assert_eq!(args["description"], "Real input");
+    assert_eq!(args["prompt"], "Review the changes.\nApprove this build?");
+    assert!(rx.try_recv().is_err());
+}
