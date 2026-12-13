@@ -1548,30 +1548,26 @@ pub fn execute_workflow_blocking(
     } else {
         prepare_checkout(&request, &runtime_root, &control).map_err(RunnerError::Worktree)
     };
-    let (working_dir, branch_name, is_isolated_worktree) = match &checkout {
+    let PreparedCheckout {
+        working_dir,
+        branch_name,
+        is_isolated_worktree,
+        diff_base,
+    } = match &checkout {
         Ok(prepared) => prepared.clone(),
-        Err(_) => (request.project_root.clone(), String::new(), false),
-    };
-    // What the run's diff is taken against, before any step can change the working directory:
-    // for a run that goes on, what it was when the run started.
-    let diff_base = match (&checkout, resume.as_ref()) {
-        (Ok(_), Some(resume)) => RunDiffBase {
-            commit: resume.diff_base_commit.clone(),
-            snapshot: resume.diff_base_snapshot.clone(),
-            scratch_index: runtime_root.join(RUN_DIFF_INDEX_FILE),
+        Err(_) => PreparedCheckout {
+            working_dir: request.project_root.clone(),
+            ..Default::default()
         },
-        (Ok(_), None) => {
-            let base = RunDiffBase::capture(&working_dir, runtime_root.join(RUN_DIFF_INDEX_FILE));
-            log::info!(
-                "workflow.run.diff_base run_id={} commit={} snapshot={}",
-                request.run_id,
-                base.commit.as_deref().unwrap_or("none"),
-                base.snapshot.as_deref().unwrap_or("none"),
-            );
-            base
-        }
-        (Err(_), _) => RunDiffBase::default(),
     };
+    if checkout.is_ok() && resume.is_none() {
+        log::info!(
+            "workflow.run.diff_base run_id={} commit={} snapshot={}",
+            request.run_id,
+            diff_base.commit.as_deref().unwrap_or("none"),
+            diff_base.snapshot.as_deref().unwrap_or("none"),
+        );
+    }
 
     match resume.as_ref() {
         Some(resume) => {
@@ -1712,6 +1708,11 @@ pub fn execute_workflow_blocking(
     // no conflict is left.
     let result = checkout
         .and_then(|_| preflight_workflow_secrets(&mut run.env))
+        .inspect(|()| {
+            if request.pull_request.is_some() {
+                steps::emit_live_diffs(&run.env);
+            }
+        })
         .and_then(|()| match resume.as_ref() {
             Some(resume) => {
                 let (conflicts, positions): (Vec<RunPosition>, Vec<RunPosition>) = resume
@@ -2082,18 +2083,26 @@ fn finish_held_before_start(
 
 /// The checkout a run that goes on from where it stopped works in: the one it had, which has to
 /// still be there.
-fn resumed_checkout(resume: &RunResume) -> Result<(PathBuf, String, bool), String> {
+fn resumed_checkout(
+    resume: &RunResume,
+    scratch_index: PathBuf,
+) -> Result<PreparedCheckout, String> {
     if !resume.working_dir.is_dir() {
         return Err(format!(
             "its working directory {} is gone",
             resume.working_dir.display()
         ));
     }
-    Ok((
-        resume.working_dir.clone(),
-        resume.branch_name.clone(),
-        resume.is_isolated_worktree,
-    ))
+    Ok(PreparedCheckout {
+        working_dir: resume.working_dir.clone(),
+        branch_name: resume.branch_name.clone(),
+        is_isolated_worktree: resume.is_isolated_worktree,
+        diff_base: RunDiffBase {
+            commit: resume.diff_base_commit.clone(),
+            snapshot: resume.diff_base_snapshot.clone(),
+            scratch_index,
+        },
+    })
 }
 
 /// The status of the run of `request` once it ended as `end` says: running until then, since it
@@ -4000,11 +4009,20 @@ fn preflight_workflow_secrets(env: &mut StepEnv<'_>) -> Result<(), RunnerError> 
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct PreparedCheckout {
+    working_dir: PathBuf,
+    branch_name: String,
+    is_isolated_worktree: bool,
+    diff_base: RunDiffBase,
+}
+
 fn prepare_checkout(
     request: &WorkflowRunRequest,
     runtime_root: &Path,
     control: &RunControlHandle,
-) -> Result<(PathBuf, String, bool), String> {
+) -> Result<PreparedCheckout, String> {
+    let scratch_index = runtime_root.join(RUN_DIFF_INDEX_FILE);
     let is_pr = request
         .work_key
         .as_ref()
@@ -4028,15 +4046,16 @@ fn prepare_checkout(
         {
             return Err("The pull request run's isolated worktree or branch has changed.".into());
         }
-        return resumed_checkout(resume);
+        return resumed_checkout(resume, scratch_index);
     }
     if !is_pr && (!request.use_isolated_worktrees || !is_git_repo_with_head(&request.project_root))
     {
-        return Ok((
-            request.project_root.clone(),
-            request.default_branch.clone(),
-            false,
-        ));
+        return Ok(PreparedCheckout {
+            working_dir: request.project_root.clone(),
+            branch_name: request.default_branch.clone(),
+            is_isolated_worktree: false,
+            diff_base: RunDiffBase::capture(&request.project_root, scratch_index),
+        });
     }
 
     let prefix = if request.branch_prefix.trim().is_empty() {
@@ -4049,21 +4068,25 @@ fn prepare_checkout(
         Some(number) => format!("{prefix}issue-{number}-run-{}", request.run_number),
         None => format!("{prefix}{}-run-{}", request.workflow.id, request.run_number),
     };
-    let start = match &request.pull_request {
-        Some(pr) => git::fetch_pull_request_head(
-            &request.project_root,
-            &pr.fetch_ref,
-            request.ssh_auth_sock.as_deref(),
-            control.agent_cancel(),
-        )?,
-        None => "HEAD".to_owned(),
-    };
+    let pull = request
+        .pull_request
+        .as_ref()
+        .map(|pr| {
+            git::fetch_pull_request(
+                &request.project_root,
+                pr,
+                request.ssh_auth_sock.as_deref(),
+                control.agent_cancel(),
+            )
+        })
+        .transpose()?;
+    let start = pull.as_ref().map_or("HEAD", |pr| pr.head.as_str());
     // The branch's name is picked and the worktree registered holding the repository's worktree
     // lock; it's checked out and the repository's `post-checkout` hook run without it (BRUK-190).
     match worktrees::add_branch_worktree(
         &request.project_root,
         &worktree_dir,
-        &start,
+        start,
         &wanted_branch,
     ) {
         Ok(branch_name) => {
@@ -4072,7 +4095,20 @@ fn prepare_checkout(
                 request.run_id,
                 worktree_dir.display()
             );
-            Ok((worktree_dir, branch_name, true))
+            let diff_base = match pull {
+                Some(pr) => RunDiffBase {
+                    commit: Some(pr.merge_base),
+                    snapshot: None,
+                    scratch_index,
+                },
+                None => RunDiffBase::capture(&worktree_dir, scratch_index),
+            };
+            Ok(PreparedCheckout {
+                working_dir: worktree_dir,
+                branch_name,
+                is_isolated_worktree: true,
+                diff_base,
+            })
         }
         Err(err) => {
             log::warn!(
@@ -7490,6 +7526,108 @@ mod tests {
     }
 
     #[test]
+    fn pull_request_run_shows_the_proposal_and_run_edits_since_the_target_merge_base() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        let reference = "refs/pull/7/head";
+        let mut req = pull_request_run(&repo, temp.path().join("rt"), reference);
+        req.pull_request.as_mut().unwrap().base = "release/v1".into();
+
+        // The release has changes absent from main, then advances independently.
+        fs::write(repo.join("release.txt"), "v1").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-qm", "release"]);
+        fs::write(repo.join("status.txt"), "proposed").unwrap();
+        git_ok(&repo, &["commit", "-qam", "proposal"]);
+        git_ok(&repo, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        git_ok(&repo, &["checkout", "-q", "HEAD~"]);
+        fs::write(repo.join("release.txt"), "v1.1").unwrap();
+        git_ok(&repo, &["commit", "-qam", "advance release"]);
+        git_ok(
+            &repo,
+            &["push", "-q", "origin", "HEAD:refs/heads/release/v1"],
+        );
+        git_ok(&repo, &["branch", "-dr", "origin/release/v1"]);
+
+        let events = run_to_end(req);
+        assert_eq!(run_status(&events), Some(RunExecutionState::Succeeded));
+        let updates: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                RunnerEvent::DiffUpdated { diffs } => Some(diff_paths(diffs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            [vec!["status.txt"], vec!["marker.txt", "status.txt"]]
+        );
+        assert!(git_ok(&repo, &["branch", "-r", "--list", "origin/release/v1"]).is_empty());
+        assert!(git_ok(&origin, &["branch", "--list", "fork-topic"]).is_empty());
+    }
+
+    #[test]
+    fn pull_request_run_leaves_an_explicit_push_to_the_shell_and_remote() {
+        for rejected in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let (origin, repo) = repo_with_origin(temp.path());
+            let reference = "refs/pull/7/head";
+            git_ok(&origin, &["update-ref", reference, "main"]);
+            git_ok(&origin, &["update-ref", "refs/heads/fork-topic", "main"]);
+            if rejected {
+                git_ok(
+                    &origin,
+                    &["config", "receive.hideRefs", "refs/heads/fork-topic"],
+                );
+            }
+            let mut req = pull_request_run(&repo, temp.path().join("rt"), reference);
+            req.inputs.insert(
+                "change.branch".into(),
+                req.pull_request.as_ref().unwrap().branch.clone(),
+            );
+            req.workflow.nodes.push(WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                id: "push".into(),
+                name: "Push".into(),
+                command: r#"git add marker.txt && git commit -qm review && git push -q origin "HEAD:refs/heads/$PR_BRANCH""#.into(),
+                env: BTreeMap::from([("PR_BRANCH".into(), "{{ inputs.change.branch }}".into())]),
+                on_failure: None,
+                writes: None,
+            }));
+            let events = run_to_end(req);
+            if rejected {
+                assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+                let rejection = events.iter().find_map(|event| match event {
+                    RunnerEvent::StepFinished {
+                        step_index: 1,
+                        status: RunStepStatus::Failed,
+                        output_preview,
+                        ..
+                    } => Some(output_preview),
+                    _ => None,
+                });
+                assert!(
+                    rejection.is_some_and(|message| message.contains("remote rejected")),
+                    "{events:?}"
+                );
+                assert_eq!(
+                    git_ok(&origin, &["rev-parse", "fork-topic"]),
+                    git_ok(&origin, &["rev-parse", "main"])
+                );
+            } else {
+                assert_eq!(
+                    run_status(&events),
+                    Some(RunExecutionState::Succeeded),
+                    "{events:?}"
+                );
+                assert_eq!(
+                    git_ok(&origin, &["show", "fork-topic:marker.txt"]),
+                    "touched"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pull_request_run_stops_before_steps_for_invalid_missing_or_non_commit_refs() {
         let temp = TempDir::new().unwrap();
         let (origin, repo) = repo_with_origin(temp.path());
@@ -7513,6 +7651,23 @@ mod tests {
             assert!(message.contains(reason), "{message}");
             assert!(!runtime.join(RUN_WORKTREE_DIR).exists());
             assert!(!repo.join("marker.txt").exists());
+        }
+    }
+
+    #[test]
+    fn pull_request_run_requires_a_valid_remote_target() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        let reference = "refs/pull/7/head";
+        git_ok(&origin, &["update-ref", reference, "main"]);
+        for (base, reason) in [("main:other", "Invalid"), ("missing", "Couldn't fetch")] {
+            let runtime = temp.path().join("rt");
+            let mut req = pull_request_run(&repo, runtime.clone(), reference);
+            req.pull_request.as_mut().unwrap().base = base.to_owned();
+            let events = run_to_end(req);
+            assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+            assert!(run_error(&events).unwrap().contains(reason));
+            assert!(!runtime.join(RUN_WORKTREE_DIR).exists());
         }
     }
 
@@ -8647,7 +8802,7 @@ mod tests {
     }
 
     /// The paths in `diffs`, sorted.
-    fn diff_paths(diffs: &[DiffFileChange]) -> Vec<&str> {
+    pub(crate) fn diff_paths(diffs: &[DiffFileChange]) -> Vec<&str> {
         let mut paths: Vec<&str> = diffs.iter().map(|d| d.path.as_str()).collect();
         paths.sort_unstable();
         paths
@@ -8661,7 +8816,7 @@ mod tests {
     }
 
     /// The diff the run last showed.
-    fn last_diffs(events: &[RunnerEvent]) -> Vec<DiffFileChange> {
+    pub(crate) fn last_diffs(events: &[RunnerEvent]) -> Vec<DiffFileChange> {
         events
             .iter()
             .rev()

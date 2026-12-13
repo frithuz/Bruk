@@ -354,8 +354,7 @@ pub struct RunResume {
     pub working_dir: PathBuf,
     pub branch_name: String,
     pub is_isolated_worktree: bool,
-    /// What the run's diff is taken against: the commit and working tree snapshot its working
-    /// directory had when it started.
+    /// The PR merge base or the checkout's initial commit and working tree snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_base_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

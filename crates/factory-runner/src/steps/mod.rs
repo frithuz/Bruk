@@ -361,7 +361,8 @@ pub(crate) fn emit_live_diffs(env: &StepEnv<'_>) {
     }
     let mut diffs = env.diff_base.collect(&env.working_dir);
     env.redactor.redact_diffs(&mut diffs);
-    if !diffs.is_empty() {
+    // A run can revert the entire PR, clearing the initial diff.
+    if !diffs.is_empty() || env.request.pull_request.is_some() {
         let _ = env.tx.send(RunnerEvent::DiffUpdated { diffs });
     }
 }

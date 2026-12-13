@@ -1,5 +1,5 @@
 //! Git for a run: the commands its setup and steps run without a terminal, and the run's diff,
-//! taken against where its working directory stood when it started, without ever writing the
+//! taken against the PR merge base or the initial working directory, without ever writing the
 //! repository's own index.
 
 use std::{
@@ -48,16 +48,26 @@ pub(crate) fn git_output(
     })
 }
 
-/// Fetch the provider's full ref from the project remote. The source branch may
-/// live on a fork, and the commit listed in the work queue may already be stale.
-pub(crate) fn fetch_pull_request_head(
+pub(crate) struct PullRequestCheckout {
+    pub head: String,
+    pub merge_base: String,
+}
+
+/// Fetch both tips in one request. Neither the provider's listed commit nor
+/// the local tracking branch is necessarily current when the run starts.
+pub(crate) fn fetch_pull_request(
     dir: &Path,
-    fetch_ref: &str,
+    pr: &factory_module_api::issues::PullRequest,
     ssh_auth_sock: Option<&str>,
     cancel: &factory_module_api::CancelToken,
-) -> Result<String, String> {
+) -> Result<PullRequestCheckout, String> {
+    let fetch_ref = &pr.fetch_ref;
     if !fetch_ref.starts_with("refs/") || run_git(dir, &["check-ref-format", fetch_ref]).is_err() {
         return Err("Invalid pull request fetch ref. Expected a full Git ref.".into());
+    }
+    let base_ref = format!("refs/heads/{}", pr.base);
+    if run_git(dir, &["check-ref-format", &base_ref]).is_err() {
+        return Err("Invalid pull request base branch.".into());
     }
     // Without a configured remote Git would also accept a local folder called origin.
     if run_git(dir, &["remote", "get-url", "origin"]).is_err() {
@@ -68,7 +78,8 @@ pub(crate) fn fetch_pull_request_head(
     static NEXT_FETCH: AtomicU64 = AtomicU64::new(0);
     let id = NEXT_FETCH.fetch_add(1, Ordering::Relaxed);
     let destination = format!("refs/bruk/fetch/{}-{id}", std::process::id());
-    let refspec = format!("+{fetch_ref}:{destination}");
+    let head = format!("{destination}/head");
+    let base = format!("{destination}/base");
     let args = [
         "fetch",
         "--quiet",
@@ -77,37 +88,41 @@ pub(crate) fn fetch_pull_request_head(
         "--no-write-fetch-head",
         "--refmap=",
         "origin",
-        &refspec,
+        &format!("+{fetch_ref}:{head}"),
+        &format!("+{base_ref}:{base}"),
     ];
     let mut fetch = git_command(dir, &args).timeout(Duration::from_secs(5 * 60));
     if let Some(sock) = ssh_auth_sock.filter(|s| !s.is_empty()) {
         fetch = fetch.env("SSH_AUTH_SOCK", sock);
     }
     // Remote diagnostics can contain credentials from the URL.
-    let head = git_output(fetch.run_with_cancel(cancel), &args)
-        .map_err(|_| format!("Couldn't fetch pull request ref {fetch_ref} from origin."))
+    let result = git_output(fetch.run_with_cancel(cancel), &args)
+        .map_err(|_| {
+            format!("Couldn't fetch pull request ref {fetch_ref} and base {base_ref} from origin.")
+        })
         .and_then(|_| {
-            run_git(
+            let head = run_git(
                 dir,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    &format!("{destination}^{{commit}}"),
-                ],
+                &["rev-parse", "--verify", &format!("{head}^{{commit}}")],
             )
-            .map_err(|_| format!("Pull request ref {fetch_ref} didn't resolve to a commit."))
+            .map_err(|_| format!("Pull request ref {fetch_ref} didn't resolve to a commit."))?;
+            let merge_base = run_git(dir, &["merge-base", &head, &base]).map_err(|_| {
+                format!("Couldn't find a common ancestor of {fetch_ref} and {base_ref}.")
+            })?;
+            Ok(PullRequestCheckout { head, merge_base })
         });
-    if let Err(err) = run_git(dir, &["update-ref", "--no-deref", "-d", &destination]) {
-        log::warn!("Couldn't remove {destination}: {err}");
+    for reference in [&head, &base] {
+        if let Err(err) = run_git(dir, &["update-ref", "--no-deref", "-d", reference]) {
+            log::warn!("Couldn't remove {reference}: {err}");
+        }
     }
-    head
+    result
 }
 
 /// What a run's diff is taken against, captured before its first step.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RunDiffBase {
-    /// The commit `HEAD` named when the run started: `None` outside a git repository, or
-    /// before its first commit.
+    /// The PR merge base or initial HEAD. Absent outside Git or before the first commit.
     pub(crate) commit: Option<String>,
     /// A git tree of the working directory as it was when the run started, untracked files
     /// included, for a run that started with changes there (a run in the project's checkout,
@@ -147,8 +162,7 @@ impl RunDiffBase {
         }
     }
 
-    /// What the run has changed in `working_dir` since it started: nothing outside a git
-    /// repository.
+    /// The PR and run changes in `working_dir`, or nothing outside Git.
     pub(crate) fn collect(&self, working_dir: &Path) -> Vec<DiffFileChange> {
         match self.snapshot.as_deref().or(self.commit.as_deref()) {
             Some(base) => collect_git_diffs(working_dir, base, &self.scratch_index),
@@ -157,7 +171,7 @@ impl RunDiffBase {
     }
 }
 
-/// Everything changed in `working_dir` since `base`, the commit or tree a run started from, as
+/// Everything changed in `working_dir` since `base`, the baseline commit or tree, as
 /// [`DiffFileChange`] cards for the Diff tab: commits made since, staged and unstaged changes,
 /// deleted files, and new files git doesn't ignore.
 ///

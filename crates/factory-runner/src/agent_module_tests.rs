@@ -3168,7 +3168,10 @@ fn pull_request_run_resumes_only_in_its_own_worktree_after_a_hold() {
     let temp = tempfile::tempdir().unwrap();
     let (origin, repo) = repo_with_origin(temp.path());
     let reference = "refs/pull/7/head";
-    git_ok(&origin, &["update-ref", reference, "main"]);
+    let base = git_ok(&origin, &["rev-parse", "main"]);
+    fs::write(repo.join("status.txt"), "proposed").unwrap();
+    git_ok(&repo, &["commit", "-qam", "proposal"]);
+    git_ok(&repo, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
     let runtime = temp.path().join("rt");
     let tree = runtime.join(crate::RUN_WORKTREE_DIR);
     let (host, _) = fake_host(temp.path(), caps(), ends_well());
@@ -3185,9 +3188,11 @@ fn pull_request_run_resumes_only_in_its_own_worktree_after_a_hold() {
     let resume = held(&events).resume.unwrap();
     assert_eq!(resume.working_dir, tree);
     assert!(resume.is_isolated_worktree);
+    assert_eq!(resume.diff_base_commit, Some(base));
     let branch = resume.branch_name.clone();
     req.resume = Some(resume);
     host.set_module_enabled("bruk.fake-claude", true).unwrap();
+    git_ok(&origin, &["update-ref", "refs/heads/main", reference]);
     git_ok(&origin, &["update-ref", "-d", reference]);
     fs::write(tree.join("marker.txt"), "held changes").unwrap();
 
@@ -3205,6 +3210,11 @@ fn pull_request_run_resumes_only_in_its_own_worktree_after_a_hold() {
         "held changes"
     );
     assert!(!repo.join("after.txt").exists());
+    let diffs = crate::tests::last_diffs(&resumed);
+    assert_eq!(
+        crate::tests::diff_paths(&diffs),
+        ["after.txt", "marker.txt", "status.txt"]
+    );
 }
 
 /// A step whose agent's module is turned off after the run looked before it, as its session is
