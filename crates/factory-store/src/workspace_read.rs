@@ -246,8 +246,17 @@ fn step_snapshot(index: usize, step: &RunStepDetail, run: &WorkflowRunViewData) 
         snapshot = snapshot.with_output(StepOutputName::new(output.name.clone(), output.pending));
     }
     // The lane of a parallel block it runs in (BRUK-175).
-    if let Some((block, lane)) = run.diagram.lane_of(&step.node_path) {
-        snapshot = snapshot.with_lane(StepLane::new(block.to_string(), lane));
+    if let Some(card) = run.chart.as_ref().and_then(|chart| {
+        chart
+            .cards
+            .iter()
+            .filter(|c| c.lane && step.node_path.is_within(&c.path))
+            .max_by_key(|c| c.path.ids().len())
+    }) {
+        let mut block = card.path.clone();
+        if let Some(lane) = block.pop() {
+            snapshot = snapshot.with_lane(StepLane::new(block.to_string(), lane));
+        }
     }
     snapshot
 }
@@ -642,48 +651,34 @@ mod tests {
     /// run at once.
     #[test]
     fn steps_in_lanes_say_their_lane_and_the_run_which_run_at_once() {
-        use factory_workflows::graph::{
-            BlockKind, DiagramBlock, DiagramItem, DiagramLane, DiagramStep, WorkflowDiagram,
+        use factory_workflows::{
+            chart::{Document, diagram::Diagram},
+            projection::Projection,
+            registry::Registry,
         };
-        let path = |text: &str| text.parse::<factory_workflows::NodePath>().unwrap();
         let mut run = run();
-        run.steps[0].node_path = path("plan");
+        run.steps[0].node_path = "plan".parse().unwrap();
         run.steps[0].status = RunStepStatus::Running;
-        run.steps[1].node_path = path("checks/lint/lint");
+        run.steps[1].node_path = "checks/lint/lint".parse().unwrap();
         run.steps[1].status = RunStepStatus::Running;
-        let step = |at: &str| {
-            DiagramItem::Step(DiagramStep {
-                path: path(at),
-                title: at.into(),
-                step_kind: "shell_command".into(),
-                actor_badge: "Shell".into(),
-                on_failure: None,
-            })
-        };
-        run.diagram = WorkflowDiagram {
-            items: vec![
-                step("plan"),
-                DiagramItem::Block(DiagramBlock {
-                    path: path("checks"),
-                    title: "Checks".into(),
-                    kind: BlockKind::Parallel {
-                        join: factory_workflows::JoinMode::All,
-                        on_lane_failure: None,
-                        lanes: vec![
-                            DiagramLane { id: "lint".into() },
-                            DiagramLane { id: "test".into() },
-                        ],
-                    },
-                    rows: vec![
-                        vec![step("checks/lint/lint")],
-                        vec![step("checks/test/test")],
-                    ],
-                    pick: Vec::new(),
-                    on_merge_conflict: Vec::new(),
-                    on_failure: None,
-                }),
-            ],
-        };
+        let doc = Document::parse(
+            r#"id: ci
+initial: checks
+states:
+  checks:
+    type: parallel
+    states:
+      lint:
+        invoke: {id: lint, src: bruk.shell, input: {command: lint}}
+      test:
+        invoke: {id: test, src: bruk.shell, input: {command: test}}
+"#,
+        )
+        .unwrap();
+        run.chart = Some(Diagram::build(
+            &doc,
+            &Projection::build(&doc, &Registry::default()),
+        ));
         let window = WindowSnapshot::default();
         window.set(Shown {
             project: None,

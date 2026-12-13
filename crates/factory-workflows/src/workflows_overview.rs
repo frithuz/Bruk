@@ -1,12 +1,12 @@
 //! Per-project Workflows overview domain model, run-outcome strip, step summaries,
 //! template constructors, and mocked fixtures matching `12 Workflows.png`.
 
-use factory_types::{ProviderLabel, WorkKind};
+use factory_types::WorkKind;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::definitions::{
-    BrukCatalog, DefinitionOrigin, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef, issue_problem,
+    BrukCatalog, DefinitionOrigin, WorkflowDef, WorkflowInputSpec, issue_problem,
 };
 
 /// Segmented filter tabs shown above the workflows table.
@@ -1578,105 +1578,36 @@ pub fn new_workflow_prompt_input() -> WorkflowInputSpec {
 }
 
 fn workflow_entry_from_def(wf: &WorkflowDef, catalog: &BrukCatalog) -> WorkflowOverviewEntry {
-    let mut step_num = 1u32;
-    let mut step_groups = Vec::new();
-    for node in &wf.nodes {
-        match node {
-            WorkflowNodeDef::Loop(lp) => {
-                let mut inner = Vec::new();
-                for child in &lp.steps {
-                    inner.push(WorkflowStepPreview {
-                        number: step_num,
-                        name: child.name().to_owned(),
-                        actor: actor_label_for_node(child, catalog),
-                    });
-                    step_num += 1;
-                }
-                step_groups.push(WorkflowStepGroup::Loop {
-                    title: format!("{} · max {}", lp.name, lp.max_attempts),
-                    condition_label: match lp.repeat {
-                        crate::workflow_editor::LoopRepeatMode::UntilCheckPasses => {
-                            "until pass".to_owned()
-                        }
-                        crate::workflow_editor::LoopRepeatMode::ForEachItem => {
-                            "for each".to_owned()
-                        }
-                        crate::workflow_editor::LoopRepeatMode::FixedCount => "fixed".to_owned(),
-                    },
-                    steps: inner,
-                });
-            }
-            WorkflowNodeDef::Branch(branch) => {
-                let mut preview = |steps: &[WorkflowNodeDef]| -> Vec<WorkflowStepPreview> {
-                    steps
-                        .iter()
-                        .map(|child| {
-                            let step = WorkflowStepPreview {
-                                number: step_num,
-                                name: child.name().to_owned(),
-                                actor: actor_label_for_node(child, catalog),
-                            };
-                            step_num += 1;
-                            step
-                        })
-                        .collect()
+    let step_groups = wf.document().ok().map_or_else(Vec::new, |doc| {
+        crate::registry::sites(doc.machine())
+            .into_iter()
+            .filter(|site| site.kind == crate::registry::Kind::Invoke)
+            .enumerate()
+            .map(|(index, site)| {
+                let src = site.value["src"].as_str().unwrap_or_default();
+                let input = &site.value["input"];
+                let actor = match src {
+                    "bruk.shell" => shell_step_actor(input["command"].as_str().unwrap_or_default()),
+                    "bruk.gate" => "You".to_owned(),
+                    "bruk.agent" => input["agent"]
+                        .as_str()
+                        .or_else(|| input["provider"].as_str())
+                        .map_or_else(|| "Agent".to_owned(), |a| format!("Agent · {a}")),
+                    _ => catalog
+                        .charts
+                        .registry
+                        .resolve(src)
+                        .map_or_else(|_| src.to_owned(), |d| d.title.clone()),
                 };
-                let mut cases: Vec<WorkflowCasePreview> = branch
-                    .cases
-                    .iter()
-                    .enumerate()
-                    .map(|(index, case)| WorkflowCasePreview {
-                        label: branch.case_id(index),
-                        steps: preview(&case.steps),
-                    })
-                    .collect();
-                if let Some(steps) = &branch.else_steps {
-                    cases.push(WorkflowCasePreview {
-                        label: crate::definitions::ELSE_CASE.to_owned(),
-                        steps: preview(steps),
-                    });
-                }
-                step_groups.push(WorkflowStepGroup::Branch {
-                    title: branch.name.clone(),
-                    cases,
-                });
-            }
-            WorkflowNodeDef::Parallel(block) => {
-                let lanes = block
-                    .lanes
-                    .iter()
-                    .map(|lane| WorkflowCasePreview {
-                        label: lane.id.clone(),
-                        steps: lane
-                            .steps
-                            .iter()
-                            .map(|child| {
-                                let step = WorkflowStepPreview {
-                                    number: step_num,
-                                    name: child.name().to_owned(),
-                                    actor: actor_label_for_node(child, catalog),
-                                };
-                                step_num += 1;
-                                step
-                            })
-                            .collect(),
-                    })
-                    .collect();
-                step_groups.push(WorkflowStepGroup::Parallel {
-                    title: block.name.clone(),
-                    lanes,
-                });
-            }
-            other => {
-                step_groups.push(WorkflowStepGroup::Single(WorkflowStepPreview {
-                    number: step_num,
-                    name: other.name().to_owned(),
-                    actor: actor_label_for_node(other, catalog),
-                }));
-                step_num += 1;
-            }
-        }
-    }
+                let name = site.value["id"].as_str().unwrap_or(src).to_owned();
+                WorkflowStepGroup::Single(WorkflowStepPreview {
+                    number: index as u32 + 1,
+                    name,
+                    actor,
+                })
+            })
+            .collect()
+    });
 
     let now_label = if wf.draft {
         "Draft".to_owned()
@@ -1705,36 +1636,6 @@ fn workflow_entry_from_def(wf: &WorkflowDef, catalog: &BrukCatalog) -> WorkflowO
         step_groups,
         recent_runs: Vec::new(),
         origin: Some(wf.origin.clone()),
-    }
-}
-
-fn actor_label_for_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> String {
-    match node {
-        WorkflowNodeDef::AgentTask(step) => {
-            if let Some(agent_ref) = step.agent.as_deref() {
-                if let Ok(resolved) = catalog.resolve_agent(agent_ref) {
-                    if let Some(provider) = step.provider.as_ref().or(resolved.provider.as_ref()) {
-                        return format!("{} · {}", provider.label(), resolved.id);
-                    }
-                    return format!("Agent · {}", resolved.id);
-                }
-                return format!("Agent · {agent_ref}");
-            }
-            step.provider
-                .as_ref()
-                .map_or_else(|| "Agent".to_owned(), ProviderLabel::label)
-        }
-        WorkflowNodeDef::ShellCommand(step) => shell_step_actor(&step.command),
-        WorkflowNodeDef::ApprovalGate(_) => "You".to_owned(),
-        WorkflowNodeDef::Composite(step) => format!("Composite · {}", step.uses),
-        WorkflowNodeDef::Loop(_) => "Loop".to_owned(),
-        WorkflowNodeDef::Branch(_) => "Branch".to_owned(),
-        WorkflowNodeDef::Parallel(_) => "Parallel".to_owned(),
-        WorkflowNodeDef::CommentOnIssue(_) | WorkflowNodeDef::SetIssueStatus(_) => {
-            "Issue source".to_owned()
-        }
-        WorkflowNodeDef::Fail(_) => "Fail".to_owned(),
-        WorkflowNodeDef::ModuleStep(step) => module_step_actor(&step.uses),
     }
 }
 
@@ -1770,61 +1671,30 @@ pub fn shell_step_actor(command: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A branch lists on the Workflows page as a group of its own, its steps under each case and
-    /// its `else:`, numbered on from the steps before (BRUK-173).
     #[test]
-    fn a_branch_lists_its_cases_steps_under_each_case() {
+    fn shared_destinations_appear_once_in_the_preview() {
         let workflow = WorkflowDef::parse_yaml(
             "wf",
-            "id: wf
-name: Wf
-steps:
-  - { kind: shell_command, id: size, name: Size, command: wc }
-  - kind: branch
-    id: route
-    name: Route
-    cases:
-      - id: big
-        steps:
-          - { kind: shell_command, id: split, name: Split, command: split }
-      - steps: []
-    else:
-      - { kind: approval_gate, id: ask, name: Ask }
-  - { kind: shell_command, id: after, name: After, command: echo }
-",
-            crate::definitions::DefinitionOrigin::BuiltIn,
+            r#"id: wf
+initial: a
+states:
+  a:
+    on:
+      left: {target: b}
+      right: {target: b}
+  b:
+    invoke: {src: bruk.gate, id: choose, input: {}}
+"#,
+            DefinitionOrigin::BuiltIn,
             "wf.yaml",
         )
         .unwrap();
         let entry = workflow_entry_from_def(&workflow, &BrukCatalog::builtin_only());
-        let WorkflowStepGroup::Branch { title, cases } = &entry.step_groups[1] else {
-            panic!("a branch group: {:?}", entry.step_groups);
+        let [WorkflowStepGroup::Single(item)] = entry.step_groups.as_slice() else {
+            panic!("expected a single invocation")
         };
-        assert_eq!(title, "Route");
-        let listed: Vec<(&str, Vec<(u32, &str)>)> = cases
-            .iter()
-            .map(|case| {
-                (
-                    case.label.as_str(),
-                    case.steps
-                        .iter()
-                        .map(|step| (step.number, step.name.as_str()))
-                        .collect(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            listed,
-            [
-                ("big", vec![(2, "Split")]),
-                ("case-2", vec![]),
-                ("else", vec![(3, "Ask")]),
-            ]
-        );
-        let WorkflowStepGroup::Single(after) = &entry.step_groups[2] else {
-            panic!("a step: {:?}", entry.step_groups);
-        };
-        assert_eq!(after.number, 4);
+        assert_eq!(item.name, "choose");
+        assert_eq!(item.actor, "You");
     }
 
     #[test]
@@ -2008,14 +1878,16 @@ steps:
         let workflow = WorkflowDef::parse_yaml(
             "wf",
             "id: wf
-name: Wf
-steps:
-  - kind: shell_command
-    id: check
-    name: Check
-    command: |
-      cargo fmt --all -- --check
-      cargo clippy --workspace --all-targets -- -D warnings
+initial: check
+states:
+  check:
+    invoke:
+      id: check
+      src: bruk.shell
+      input:
+        command: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
 ",
             crate::definitions::DefinitionOrigin::BuiltIn,
             "wf.yaml",

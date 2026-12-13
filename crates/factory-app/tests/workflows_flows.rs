@@ -1194,9 +1194,11 @@ fn save_release_run(
 /// long path, before an agent step it hasn't come to, and which changed a file deep in a monorepo.
 fn run_with_long_text() -> factory_core::WorkflowRunViewData {
     use factory_workflows::{
-        DiagramItem, DiagramStep, DiffFileChange, DiffLine, DiffLineKind, NodePath, RunStepDetail,
-        RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone,
-        WorkflowDiagram,
+        DiffFileChange, DiffLine, DiffLineKind, NodePath, RunStepDetail, RunStepStatus,
+        StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone,
+        chart::{Document, diagram::Diagram},
+        projection::Projection,
+        registry::Registry,
     };
     let line = |badge: Option<&str>, text: &str, suffix: Option<&str>| TerminalLine {
         badge: badge.map(str::to_owned),
@@ -1204,34 +1206,30 @@ fn run_with_long_text() -> factory_core::WorkflowRunViewData {
         text: text.to_owned(),
         muted_suffix: suffix.map(str::to_owned),
     };
-    let diagram_step = |id: &str, title: &str, actor_badge: String| {
-        DiagramItem::Step(DiagramStep {
-            path: NodePath::new().child(id),
-            title: title.to_owned(),
-            step_kind: String::new(),
-            actor_badge,
-            on_failure: None,
-        })
-    };
     let mut view = factory_core::WorkflowRunViewData::empty("payments", "Release");
     view.run_number = 1;
     view.execution_state = factory_core::RunExecutionState::Succeeded;
     view.worktree_name =
         "release-candidate-for-the-billing-service-and-everything-it-depends-on".to_owned();
-    view.diagram = WorkflowDiagram {
-        items: vec![
-            diagram_step(
-                "test",
-                "Test",
-                factory_workflows::shell_step_actor(LONG_COMMAND),
-            ),
-            diagram_step("review", "Review", LONG_AGENT_BADGE.to_owned()),
-        ],
-    };
+    let doc = Document::parse(
+        r#"id: release
+initial: test
+states:
+  test:
+    invoke: {id: test, src: bruk.shell, input: {command: test}, onDone: {target: review}}
+  review:
+    invoke: {id: review, src: bruk.agent, input: {prompt: Review}}
+"#,
+    )
+    .unwrap();
+    view.chart = Some(Diagram::build(
+        &doc,
+        &Projection::build(&doc, &Registry::default()),
+    ));
     view.steps = vec![RunStepDetail {
         number: 1,
         step_id: "test".to_owned(),
-        node_path: NodePath::new().child("test"),
+        node_path: NodePath::new().child("test").child("test"),
         title: "Test".to_owned(),
         status: RunStepStatus::Done,
         actor_badge: factory_workflows::shell_step_actor(LONG_COMMAND),
@@ -1260,6 +1258,15 @@ fn run_with_long_text() -> factory_core::WorkflowRunViewData {
         ],
         ..Default::default()
     }];
+    view.steps.push(RunStepDetail {
+        number: 2,
+        step_id: "review".into(),
+        node_path: NodePath::new().child("review").child("review"),
+        title: "Review".into(),
+        status: RunStepStatus::Queued,
+        actor_badge: LONG_AGENT_BADGE.into(),
+        ..Default::default()
+    });
     view.diffs = vec![DiffFileChange {
         path: LONG_DIFF_PATH.to_owned(),
         additions: 12,
@@ -1312,7 +1319,7 @@ fn long_pills_tool_titles_and_output_lines_stay_inside_the_run_view() {
     let shell_badge = factory_workflows::shell_step_actor(LONG_COMMAND);
     for (card, badge) in [
         ("id:wf-step-card-1", shell_badge.as_str()),
-        ("id:wf-diagram-step-review", LONG_AGENT_BADGE),
+        ("id:wf-step-card-2", LONG_AGENT_BADGE),
     ] {
         let pill = format!("{card} >> text:{badge}");
         layout.assert_inside(&pill, card);
@@ -9077,7 +9084,13 @@ steps:
         .list_all_workflow_runs()
         .unwrap();
     assert_eq!(runs.len(), 1);
-    assert!(!runs[0].view.diagram.is_empty());
+    assert!(
+        runs[0]
+            .view
+            .chart
+            .as_ref()
+            .is_some_and(|chart| !chart.cards.is_empty())
+    );
     // The app quit as it went, which wrote every event of the run's history.
     assert_saved_view_rebuilds_from_history(&db_path, &runs[0]);
 
