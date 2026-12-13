@@ -27,12 +27,12 @@ pub use definitions::{
     DiagnosticSeverity, ELSE_CASE, FailStepDef, FailureHandlerDef, GateChoices, ISSUE_INPUT_FIELDS,
     ISSUE_INPUT_TYPE, InputParamDef, JoinMode, LANES_CHOICES, LaneDef, LaneFailure,
     LoadedModuleInfo, LoopNodeDef, ModuleDecl, ModuleDefinitions, ModuleSource, ModuleStepDef,
-    OpenPullRequestStepDef, PROJECT_NAMESPACE, ParallelNodeDef, RUN_TITLE_INPUT, ResolvedAgent,
-    SetIssueStatusStepDef, ShellCommandStepDef, SkillDef, SubagentProblem, TRIGGERS_DO_NOTHING,
-    UndeclaredInput, UnloadedDefinition, UnloadedKind, WorkflowDef, WorkflowInputSpec,
-    WorkflowNodeDef, check_step_ids, intake_problem, invalid_branch_cases, invalid_gate_choices,
-    invalid_module_steps, invalid_parallel_blocks, invalid_step_ids, issue_problem,
-    sync_project_workflows_from_catalog, validate_identifier,
+    OpenPullRequestStepDef, PROJECT_NAMESPACE, PULL_REQUEST_INPUT_FIELDS, ParallelNodeDef,
+    RUN_TITLE_INPUT, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef, SkillDef,
+    SubagentProblem, TRIGGERS_DO_NOTHING, UndeclaredInput, UnloadedDefinition, UnloadedKind,
+    WorkflowDef, WorkflowInputSpec, WorkflowNodeDef, check_step_ids, intake_problem,
+    invalid_branch_cases, invalid_gate_choices, invalid_module_steps, invalid_parallel_blocks,
+    invalid_step_ids, issue_problem, sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{FactoryError, FactoryState};
 pub use graph::{

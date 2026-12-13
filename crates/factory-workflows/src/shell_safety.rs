@@ -5,7 +5,7 @@
 //! run is for an issue, and step outputs carry whatever agents and commands printed, so neither
 //! may appear in a command, not even after passing through a composite's `with:`. A step hands
 //! such text to its command through `env:` instead, and the command reads it as data from a
-//! quoted variable (`"$PROMPT"`). A workflow's inputs of type `issue` carry the issue's text
+//! quoted variable (`"$PROMPT"`). A workflow's work inputs carry external text
 //! too, so they count as the prompt does.
 
 use std::collections::BTreeMap;
@@ -64,14 +64,14 @@ pub fn shell_step_problems_with_catalog(
     walk.problems
 }
 
-/// The problems with the shell steps of `workflow`, whose inputs of type `issue` hold untrusted
+/// The problems with the shell steps of `workflow`, whose work inputs hold untrusted
 /// text as the prompt does: read on their own, or following the composites they use when
 /// `catalog` is given.
 pub fn workflow_shell_step_problems(
     workflow: &WorkflowDef,
     catalog: Option<&BrukCatalog>,
 ) -> Vec<ShellStepProblem> {
-    let mut walk = Walk::new(catalog, workflow.issue_inputs());
+    let mut walk = Walk::new(catalog, workflow.work_inputs());
     walk.nodes(&workflow.nodes, &BTreeMap::new());
     walk.problems
 }
@@ -91,9 +91,9 @@ type UntrustedInputs = BTreeMap<String, String>;
 
 struct Walk<'a> {
     catalog: Option<&'a BrukCatalog>,
-    /// The workflow's inputs of type `issue`, which its own steps read as untrusted text; a
+    /// The workflow's work inputs, which its own steps read as untrusted text; a
     /// composite's steps read only the composite's inputs.
-    issue_inputs: Vec<String>,
+    work_inputs: Vec<String>,
     /// Ids of the composite steps leading to the nodes being read.
     step_path: Vec<String>,
     /// Canonical ids of the composites being read, so a composite that uses itself ends the walk
@@ -103,10 +103,10 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(catalog: Option<&'a BrukCatalog>, issue_inputs: Vec<String>) -> Self {
+    fn new(catalog: Option<&'a BrukCatalog>, work_inputs: Vec<String>) -> Self {
         Self {
             catalog,
-            issue_inputs,
+            work_inputs,
             step_path: Vec::new(),
             composites: Vec::new(),
             problems: Vec::new(),
@@ -117,10 +117,10 @@ impl<'a> Walk<'a> {
         for node in nodes {
             match node {
                 WorkflowNodeDef::ShellCommand(step) => {
-                    let issue_inputs = self.issue_inputs_here();
+                    let work_inputs = self.work_inputs_here();
                     if let Some((expression, source)) = template_expressions(&step.command)
                         .find_map(|expr| {
-                            untrusted_source(expr, untrusted, issue_inputs).map(|src| (expr, src))
+                            untrusted_source(expr, untrusted, work_inputs).map(|src| (expr, src))
                         })
                     {
                         self.problems.push(ShellStepProblem::UntrustedCommandText {
@@ -160,13 +160,13 @@ impl<'a> Walk<'a> {
                     }
                     // The runner renders each `with:` value in the caller's context into the
                     // composite's input of that name.
-                    let issue_inputs = self.issue_inputs_here();
+                    let work_inputs = self.work_inputs_here();
                     let inputs: UntrustedInputs = step
                         .with
                         .iter()
                         .filter_map(|(key, value)| {
                             template_expressions(value).find_map(|expr| {
-                                let given = match untrusted_source(expr, untrusted, issue_inputs)? {
+                                let given = match untrusted_source(expr, untrusted, work_inputs)? {
                                     Untrusted::Itself => expr,
                                     Untrusted::Given(given) => given,
                                 };
@@ -197,10 +197,10 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// The issue inputs the nodes being read can read: the workflow's, outside composites.
-    fn issue_inputs_here(&self) -> &[String] {
+    /// Only nodes outside composites read the workflow's work inputs directly.
+    fn work_inputs_here(&self) -> &[String] {
         if self.composites.is_empty() {
-            &self.issue_inputs
+            &self.work_inputs
         } else {
             &[]
         }
@@ -224,15 +224,15 @@ enum Untrusted<'a> {
     Given(&'a str),
 }
 
-/// Whether the expression `expr` brings in untrusted text, and from where. `issue_inputs` are
-/// the inputs of type `issue` it can read.
+/// Whether the expression `expr` brings in untrusted text, and from where. `work_inputs` are
+/// the work inputs it can read.
 fn untrusted_source<'a>(
     expr: &str,
     untrusted: &'a UntrustedInputs,
-    issue_inputs: &[String],
+    work_inputs: &[String],
 ) -> Option<Untrusted<'a>> {
-    let reads_issue = |key: &str| {
-        issue_inputs.iter().any(|name| {
+    let reads_work = |key: &str| {
+        work_inputs.iter().any(|name| {
             key == name
                 || key
                     .strip_prefix(name.as_str())
@@ -241,7 +241,7 @@ fn untrusted_source<'a>(
     };
     match TemplateRef::parse(expr) {
         TemplateRef::StepOutput(_) | TemplateRef::LoopPrevious(_) => Some(Untrusted::Itself),
-        TemplateRef::Input(key) if is_untrusted_run_input(key) || reads_issue(key) => {
+        TemplateRef::Input(key) if is_untrusted_run_input(key) || reads_work(key) => {
             Some(Untrusted::Itself)
         }
         TemplateRef::Input(key) => untrusted.get(key).map(|given| Untrusted::Given(given)),

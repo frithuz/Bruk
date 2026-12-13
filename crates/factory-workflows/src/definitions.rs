@@ -695,9 +695,12 @@ pub const ISSUE_INPUT_TYPE: &str = "issue";
 /// `MKT-12`, or else `#<number>`), `.title` and `.body`.
 pub const ISSUE_INPUT_FIELDS: &[&str] = &["number", "key", "title", "body"];
 
-/// The run input every run gets whatever its workflow declares: the run's title, `Issue #N:
-/// <title>` (`Issue MKT-12: <title>` for an issue its source names by a key) for a run for an
-/// issue and the workflow's name otherwise.
+/// Fields available on a `pull_request` input.
+pub const PULL_REQUEST_INPUT_FIELDS: &[&str] =
+    &["number", "key", "title", "body", "url", "branch", "base"];
+
+/// The run title includes the work kind, reference and title, or just the workflow name
+/// when no work item was selected.
 pub const RUN_TITLE_INPUT: &str = "run.title";
 
 /// Typed input parameter declaration on a workflow or composite.
@@ -1929,11 +1932,11 @@ impl WorkflowDef {
             .collect()
     }
 
-    /// The names of its inputs of type `issue`, by name.
-    pub fn issue_inputs(&self) -> Vec<String> {
+    /// The inputs whose values come from a work source.
+    pub(crate) fn work_inputs(&self) -> Vec<String> {
         self.inputs
             .iter()
-            .filter(|(_, param)| param.is_issue())
+            .filter(|(_, param)| param.work_kind().is_some())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1961,8 +1964,8 @@ impl WorkflowDef {
     }
 
     /// The `{{ }}` expressions its steps render that read an input it doesn't declare, each
-    /// once per step. A step reads its workflow's inputs, `run.title`, an issue input's
-    /// `.number`, `.title` and `.body`, and, in an agent step's prompt, the step's own
+    /// once per step. A step reads its workflow's inputs, `run.title`, a work input's
+    /// fields, and, in an agent step's prompt, the step's own
     /// `inputs`. A composite's steps read the composite's inputs, so only what a composite step
     /// passes in its `with:` counts.
     pub fn undeclared_input_references(&self) -> Vec<UndeclaredInput> {
@@ -4267,7 +4270,7 @@ fn check_workflow_shell_steps(workflow: &WorkflowDef) -> Result<(), CatalogError
 }
 
 /// Whether `key`, an input a step of `workflow` reads (`inputs.<key>`), is one it has: one it
-/// declares, `run.title`, an issue input's `.number`, `.key`, `.title` or `.body`, or one of
+/// declares, `run.title`, a work input's fields, or one of
 /// `step_inputs`, an agent step's own.
 fn reads_declared_input(
     workflow: &WorkflowDef,
@@ -4281,11 +4284,11 @@ fn reads_declared_input(
         return true;
     }
     key.split_once('.').is_some_and(|(name, field)| {
-        workflow
-            .inputs
-            .get(name)
-            .is_some_and(InputParamDef::is_issue)
-            && ISSUE_INPUT_FIELDS.contains(&field)
+        match workflow.inputs.get(name).and_then(InputParamDef::work_kind) {
+            Some(WorkKind::Issue) => ISSUE_INPUT_FIELDS.contains(&field),
+            Some(WorkKind::PullRequest) => PULL_REQUEST_INPUT_FIELDS.contains(&field),
+            None => false,
+        }
     })
 }
 
@@ -7434,6 +7437,37 @@ steps:
             "wf.yaml",
         );
         assert!(through_env.is_ok(), "{through_env:?}");
+    }
+
+    #[test]
+    fn pull_request_fields_reach_shell_commands_only_through_env() {
+        let parse = |step: &str| {
+            WorkflowDef::parse_yaml(
+                "wf",
+                &format!(
+                    "id: wf\nname: Wf\ninputs:\n  patch: {{type: pull_request}}\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    {step}\n"
+                ),
+                DefinitionOrigin::BuiltIn,
+                "wf.yaml",
+            )
+        };
+        for field in [
+            "", ".number", ".key", ".title", ".body", ".url", ".branch", ".base",
+        ] {
+            let expr = format!("{{{{ inputs.patch{field} }}}}");
+            let error = parse(&format!("command: echo '{expr}'")).unwrap_err();
+            assert!(error.to_string().contains(&expr), "{error}");
+            let safe = parse(&format!(
+                "command: echo \"$DATA\"\n    env:\n      DATA: \"{expr}\""
+            ))
+            .unwrap();
+            assert!(safe.undeclared_input_references().is_empty(), "{expr}");
+        }
+        let unknown = parse(
+            "command: echo \"$DATA\"\n    env:\n      DATA: \"{{ inputs.patch.fetch_ref }}\"",
+        )
+        .unwrap();
+        assert_eq!(unknown.undeclared_input_references().len(), 1);
     }
 
     #[test]

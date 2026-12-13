@@ -116,11 +116,9 @@ pub(crate) enum RunValue {
 /// What a run of a workflow is started with: what its inputs are given.
 #[derive(Clone, Debug)]
 pub(crate) enum RunInputs {
-    /// Intake's: the work item `.0` for the workflow's input of type `issue`, and nothing
-    /// else, so only a workflow an issue can run takes it.
+    /// Intake supplies one work item to the matching input.
     Issue(WorkKey),
-    /// Run…'s: what was given for the workflow's inputs, by name. A text input gets the text, and
-    /// an input of type `issue` the selected work key.
+    /// Run… supplies text and selected work keys by input name.
     Given(BTreeMap<String, RunValue>),
     /// Restart Fresh's: the inputs an earlier run was started with, for the same issue.
     Again(RunStart),
@@ -129,11 +127,11 @@ pub(crate) enum RunInputs {
 /// A run's inputs, worked out from what they were given (see [`resolve_run_inputs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunStart {
-    /// The inputs but those the issues give, by name.
+    /// Values that need no further formatting.
     inputs: BTreeMap<String, String>,
-    /// The issue each of the workflow's inputs of type `issue` was given, by input name.
+    /// Selected issues and pull requests by input name, including private fetch metadata.
     issues: Vec<(String, Issue)>,
-    /// The run's issue: the one its workflow's issue input got.
+    /// The item the run is for. A pull request determines the checkout when both kinds are supplied.
     pub(crate) work_key: Option<WorkKey>,
     /// The key the run's issue's source names it by ([`Issue::key`], `MKT-12`), when it has one.
     pub(crate) issue_key: Option<String>,
@@ -142,6 +140,27 @@ pub(crate) struct RunStart {
 }
 
 impl RunStart {
+    /// Keep the selected tip and fetch ref out of the workflow's template inputs.
+    fn pull_request(&self) -> Option<&factory_module_api::issues::PullRequest> {
+        self.issues
+            .iter()
+            .find_map(|(_, item)| item.pull_request.as_ref())
+    }
+
+    // Until the runner can isolate a PR checkout, refuse launches including fresh restarts.
+    fn check_checkout(&self) -> Result<(), NotStarted> {
+        if self
+            .work_key
+            .as_ref()
+            .is_some_and(|key| key.kind == WorkKind::PullRequest)
+        {
+            return Err(NotStarted::Failed(
+                "Pull request runs need an isolated checkout.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The inputs an earlier run was started with, again.
     pub(crate) fn again(
         inputs: BTreeMap<String, String>,
@@ -158,9 +177,7 @@ impl RunStart {
         }
     }
 
-    /// The run's inputs, as its steps read them, its issues being from `source` (`GitHub
-    /// Issues`). Each issue input gives its issue as an agent reads it, quoting what whoever
-    /// opened the issue wrote, and its number, key, title and body ([`issue_input_values`]).
+    /// Format the external text once the source display name is known.
     pub(crate) fn inputs(&self, source: &str) -> BTreeMap<String, String> {
         let mut inputs = self.inputs.clone();
         for (name, issue) in &self.issues {
@@ -170,34 +187,15 @@ impl RunStart {
     }
 }
 
-/// The inputs a run of `workflow` gets from `given`, or why it can't start: what Run… was
-/// given, intake's issue, or an earlier run's inputs. `issue` finds one of the project's issues
-/// by work key. A required input without a default has to be given, an issue input an issue the
-/// project knows, and intake's issue only goes to a workflow an issue can run. Text given for an
-/// input the workflow doesn't declare goes nowhere. Every run gets `run.title`: `Issue #N:
-/// <title>` for its issue (`Issue MKT-12: <title>` for one its source names by a key), or else
-/// the workflow's name.
+/// Resolve intake or Run… selections against the project's known work by full key.
+/// Only declared inputs are bound. An earlier run already has its formatted inputs.
 pub(crate) fn resolve_run_inputs(
     workflow: &WorkflowDef,
     given: RunInputs,
     issue: impl Fn(&WorkKey) -> Option<Issue>,
 ) -> Result<RunStart, NotStarted> {
-    // PR runs must never fall through to the project's ordinary checkout.
-    let check_checkout = |key: &WorkKey| {
-        if key.kind == WorkKind::PullRequest {
-            return Err(NotStarted::Failed(
-                "Pull request runs need an isolated checkout.".into(),
-            ));
-        }
-        Ok(())
-    };
     let values = match given {
-        RunInputs::Again(start) => {
-            if let Some(key) = &start.work_key {
-                check_checkout(key)?;
-            }
-            return Ok(start);
-        }
+        RunInputs::Again(start) => return Ok(start),
         RunInputs::Issue(key) => {
             if let Some(reason) = workflow.intake_problem(key.kind) {
                 return Err(NotStarted::Incompatible {
@@ -236,17 +234,20 @@ pub(crate) fn resolve_run_inputs(
                 continue;
             }
         };
-        check_checkout(key)?;
-        let Some(found) = issue(key) else {
+        let Some(found) =
+            issue(key).filter(|item| item.work_kind() == key.kind && item.number == key.number)
+        else {
             return Err(NotStarted::Failed(format!(
-                "Couldn't start '{}': {} {} #{} isn't one of the project's issues",
+                "Couldn't start '{}': {} {} #{} isn't in the project's work queue",
                 workflow.name,
                 key.source_id.as_str(),
                 key.kind.as_str(),
                 key.number
             )));
         };
-        if workflow.issue_input() == Some(name.as_str()) {
+        if start.work_key.is_none()
+            || key.kind == WorkKind::PullRequest && start.pull_request().is_none()
+        {
             start.work_key = Some(key.clone());
             start.issue_key = found.key.clone();
             start.task = one_line(&found.title);
@@ -259,10 +260,13 @@ pub(crate) fn resolve_run_inputs(
             inputs: missing,
         });
     }
-    let run_title = match start.work_key.as_ref().map(|key| key.number) {
-        Some(number) => format!(
+    let run_title = match &start.work_key {
+        Some(key) if key.kind == WorkKind::PullRequest => {
+            format!("Pull request #{}: {}", key.number, start.task)
+        }
+        Some(key) => format!(
             "Issue {}: {}",
-            issue_reference(number, start.issue_key.as_deref()),
+            issue_reference(key.number, start.issue_key.as_deref()),
             start.task
         ),
         None => workflow.name.clone(),
@@ -404,6 +408,9 @@ pub(crate) fn spawn_real_workflow_run(
                         Ok(start) => start,
                         Err(not_started) => return Some(Err(not_started)),
                     };
+                    if let Err(reason) = start.check_checkout() {
+                        return Some(Err(reason));
+                    }
                     if let Some(hold) = core.workflow_hold(settings, &catalog, &workflow) {
                         return Some(Err(NotStarted::HeldBack(hold)));
                     }
@@ -685,8 +692,12 @@ pub(crate) fn held_run_start(record: &HeldRunRecord) -> RunStart {
 /// The key held run `record`'s issue was named by when the run started: what its workflow's
 /// issue input gave as `<name>.key`, unless that was `#<number>`.
 pub(crate) fn held_issue_key(record: &HeldRunRecord) -> Option<String> {
-    let number = record.work_key.as_ref()?.number;
-    let name = record.workflow.issue_input()?;
+    let work = record.work_key.as_ref()?;
+    let number = work.number;
+    let name = record.workflow.inputs.iter().find_map(|(name, param)| {
+        (param.work_kind() == Some(work.kind) && record.inputs.contains_key(&format!("{name}.key")))
+            .then_some(name)
+    })?;
     record
         .inputs
         .get(&format!("{name}.key"))
@@ -701,6 +712,8 @@ pub(crate) fn held_issue_key(record: &HeldRunRecord) -> Option<String> {
 /// the same way, running that step again (Retry Step, BRUK-250): its work queue item goes back to
 /// in progress, with the issue's working label.
 pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
+    let start = held_run_start(&held.record);
+    start.check_checkout().map_err(|reason| reason.message())?;
     let saved = held.saved.clone();
     let retried = held
         .record
@@ -717,7 +730,6 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                         .get(&project.name)
                         .cloned()
                         .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
-                    let start = held_run_start(&held.record);
                     let mut request = run_request(
                         core,
                         settings_state,
@@ -1565,6 +1577,62 @@ mod tests {
     use crate::tests::{state_for, workflow_from};
 
     #[test]
+    fn intake_and_run_bind_the_same_pull_request_without_launching_on_the_project() {
+        use factory_module_api::issues::PullRequest;
+        use factory_types::ProjectSourceId;
+
+        let workflow = workflow_from(
+            "id: wf\nname: Review\ninputs:\n  change: {type: pull_request, required: true}\nsteps: []",
+        );
+        let key = WorkKey::new(ProjectSourceId::new("github"), WorkKind::PullRequest, 48);
+        let pull = PullRequest::new(
+            "feature/$(id)",
+            "main",
+            "a".repeat(40),
+            false,
+            "refs/pull/48/head",
+        );
+        let url = "https://github.com/acme/web/pull/48";
+        let item = Issue::new(48, "Fix\n\"this\"", url)
+            .with_body("Stop\n\u{202e}$(id)")
+            .with_pull_request(pull.clone());
+        for given in [
+            RunInputs::Issue(key.clone()),
+            RunInputs::Given(BTreeMap::from([(
+                "change".into(),
+                RunValue::Issue(key.clone()),
+            )])),
+        ] {
+            let start = resolve_run_inputs(&workflow, given, |k| (k == &key).then(|| item.clone()))
+                .unwrap();
+            assert_eq!(start.work_key.as_ref(), Some(&key));
+            assert_eq!(start.pull_request(), Some(&pull));
+            assert!(start.check_checkout().is_err());
+            let values = start.inputs("GitHub");
+            assert_eq!(values["run.title"], r#"Pull request #48: Fix "this""#);
+            assert!(values["change"].starts_with("Work on pull request #48 from GitHub."));
+            assert!(values["change"].ends_with(
+                r#"Title: "Fix\u000a\"this\""
+Body: "Stop\u000a\u202e$(id)""#
+            ));
+            assert_eq!(values["change.number"], "48");
+            assert_eq!(values["change.key"], "#48");
+            assert_eq!(values["change.title"], r#"Fix "this""#);
+            assert_eq!(values["change.body"], r#""Stop\u000a\u202e$(id)""#);
+            assert_eq!(values["change.url"], url);
+            assert_eq!(values["change.branch"], pull.branch);
+            assert_eq!(values["change.base"], pull.base);
+            assert_eq!(values.len(), 9);
+        }
+        assert!(
+            resolve_run_inputs(&workflow, RunInputs::Issue(key), |_| Some(Issue::new(
+                48, "Issue", ""
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn simultaneous_runs_keep_their_work_keys_and_ad_hoc_runs_have_none() {
         use crate::runs::registry::RunnerRegistry;
         use factory_types::{ProjectSourceId, WorkKind};
@@ -1584,6 +1652,7 @@ mod tests {
 name: Review
 inputs:
   item: {type: issue}
+  change: {type: pull_request}
 steps:
   - {kind: approval_gate, id: review, name: Review}
 ",
@@ -1613,7 +1682,18 @@ steps:
         ] {
             let from_queue = matches!(given, RunInputs::Issue(_));
             let start = resolve_run_inputs(&workflow, given, |key| {
-                Some(Issue::new(key.number, *items.get(key)?, ""))
+                let item = Issue::new(key.number, *items.get(key)?, "");
+                Some(if key.kind == WorkKind::PullRequest {
+                    item.with_pull_request(factory_module_api::issues::PullRequest::new(
+                        "fix",
+                        "main",
+                        "a".repeat(40),
+                        false,
+                        "refs/pull/12/head",
+                    ))
+                } else {
+                    item
+                })
             })
             .unwrap();
             assert_eq!(start.task, title);
