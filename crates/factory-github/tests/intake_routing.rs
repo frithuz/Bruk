@@ -81,7 +81,7 @@ fn removing_intakes_only_clears_the_last_enabled_source_and_kind_pair() {
     queue.start_issue(&key(3)).unwrap();
     queue.hold_item_for_setup(&key(4), "Setup");
     queue.work_item_mut(&key(5)).unwrap().stage = WorkQueueStage::NeedsYou;
-    queue.work_item_mut(&key(6)).unwrap().stage = WorkQueueStage::DoneThisWeek;
+    queue.work_item_mut(&key(6)).unwrap().stage = WorkQueueStage::Done;
     let protected: Vec<_> = queue
         .items
         .iter()

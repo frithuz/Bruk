@@ -4,7 +4,7 @@
 //! As such a run fails, the runner says where the step started
 //! (`RunnerEvent::RunFailedAtStep`), and the run is saved failed with that record, as a held run is
 //! saved with its own ([`HeldRunRecord`](factory_workflows::HeldRunRecord)), so it is still there
-//! after Bruk restarts. The run stays failed: its work queue item is done, and its slot is free. Its
+//! after Bruk restarts. The run stays failed: open work moves to Worked on, and its slot is free. Its
 //! run view offers Retry Step while its checkout is there, and says why not once it's gone (Keep
 //! failed git worktrees was off, or its run folder was older than Log retention). Retry Step runs
 //! the step again in the run's checkout, as the same step of the run view and with what the steps
@@ -92,6 +92,30 @@ impl RunViews {
 pub fn active_failed_run_banner() -> Option<FailedRunBanner> {
     run_views().with(|views| {
         held_runs().with(|held| views.shown_failed_run(held).map(HeldRun::failed_banner))
+    })
+}
+
+/// The queue inspector offers Retry Step only for the failed run still linked to open work.
+pub fn queue_failed_run_banner(
+    queue: &factory_github::ProjectWorkQueue,
+    item: &factory_github::WorkQueueItem,
+) -> Option<FailedRunBanner> {
+    if item.run_outcome != Some(factory_github::QueueRunOutcome::Failed)
+        || !queue.can_requeue(&item.work_key)
+    {
+        return None;
+    }
+    held_runs().with(|held| {
+        held.failed
+            .values()
+            .find(|run| {
+                run.saved.project_name == queue.project_name
+                    && run.record.work_key.as_ref() == Some(&item.work_key)
+                    && Some(run.saved.run_number) == item.run_number
+                    && (run.saved.workflow_name == item.workflow_name
+                        || run.saved.workflow_id == item.workflow_name)
+            })
+            .map(HeldRun::failed_banner)
     })
 }
 

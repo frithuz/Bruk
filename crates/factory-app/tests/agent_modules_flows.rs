@@ -6143,13 +6143,15 @@ impl IssueSourceProvider for FakeIssueSource {
         let mut issues = vec![
             Issue::new(7, "Fix the login page", "https://example.com/acme/held/7")
                 .with_author("alice")
-                .with_author_trusted(true),
+                .with_author_trusted(true)
+                .with_tracker_state(TrackerState::new("review", "In Review", false)),
         ];
         if self.completed {
             issues.push(
                 Issue::new(8, "Update the changelog", "https://example.com/acme/held/8")
                     .with_author("alice")
                     .with_author_trusted(true)
+                    .with_tracker_state(TrackerState::new("done", "Closed", true))
                     .with_completed_at("2026-12-05T14:49:59Z"),
             );
         }
@@ -6281,6 +6283,46 @@ fn completion_states_require_a_live_choice_and_allow_in_review() {
             .completion_states(WorkKind::Issue),
         Some(&BTreeMap::from([("review".into(), "In Review".into())]))
     );
+}
+
+#[test]
+fn changing_completion_states_moves_work_only_on_sync() {
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(Fake::ready())),
+        Arc::new(FakeIssuesModule::new(true)),
+    ]);
+    let (temp, db, project) = completion_project();
+    let mut settings = db.load_project_settings(project).unwrap().unwrap();
+    settings.auto_start_matching_work = false;
+    db.save_project_settings(project, &settings).unwrap();
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    sync_intake(&mut app);
+    let ready = "id:wq-card-start-test-issues-issue-7";
+    let closed = "id:wq-card-test-issues-issue-8";
+    app.wait_for_within(ready, WAIT).unwrap();
+    app.wait_for_within(closed, WAIT).unwrap();
+
+    app.press_key("mod+shift+,").unwrap();
+    app.press("id:ps-done-test-issues-issue-edit").unwrap();
+    app.wait_for_within(SAVE_COMPLETION, WAIT).unwrap();
+    app.press("id:ps-done-test-issues-issue-state-done")
+        .unwrap();
+    app.press("id:ps-done-test-issues-issue-state-review")
+        .unwrap();
+    app.press(SAVE_COMPLETION).unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for_within(ready, WAIT).unwrap();
+    assert!(app.screen().matches(closed).unwrap());
+
+    app.press("id:wq-header-sync").unwrap();
+    app.wait_for_gone(closed, WAIT).unwrap();
+    app.wait_for_within(
+        "id:wq-issue-card-test-issues-issue-7 >> text:Completed in Fake Issues",
+        WAIT,
+    )
+    .unwrap();
+    assert!(!app.screen().matches(ready).unwrap());
+    assert!(!app.screen().matches("id:wq-inspector-requeue").unwrap());
 }
 
 #[test]

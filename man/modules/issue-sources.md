@@ -182,16 +182,22 @@ of the queue because the list lacks it.
 
 ## Completed issues
 
-Since API 0.4, a source may also return issues completed in the tracker, with `completed_at` set
-(`Issue::with_completed_at`, an ISO 8601 timestamp), so the Work Queue shows work finished there.
-Bruk shows such an issue in the project's Done column, as completed in the tracker and when, and
-does nothing else with it: it's never queued, held in Unmatched, routed by an intake rule or
-started, Run… doesn't offer it, and syncs don't count it as open. It still has to pass the intake
-filters, and one that doesn't is left out. An issue waiting in Ready for agents, Unmatched or Needs
-setup that comes back completed moves to Done; one in progress or waiting on someone keeps its run.
-How far back to go is up to the source. Bruk calls `lookup_work` for known items missing from
-discovery, even after a complete list. An error or `Ok(None)` leaves the previous record in
-place. Return an item with `completed_at` to confirm completion outside the list window.
+Include recently completed work in discovery. The source controls how far back to look.
+Use `Issue::with_completed_at` for a known ISO 8601 timestamp. Bruk treats a timestamp or
+a final tracker state as evidence that the item is closed.
+
+By default, closed items count as **Done**. A project can instead select specific state IDs
+for each source and kind of work in [What counts as done](../projects/issues.md#worked-on-and-done).
+On the next sync, Bruk matches the state ID on each verified item against that selection.
+A selected state counts even without a timestamp. Closed items outside the selection stay
+out of discovery results in the queue and cannot start runs. Include the state ID even
+when you supply a timestamp.
+
+A run ending on open work puts the item in **Worked on**. The run outcome is independent
+of tracker completion. Active runs continue, and manually stopped items stay in Worked on.
+Bruk calls `lookup_work` for known items missing from discovery, even after a complete list.
+Return the current state and any known completion time. An error or `Ok(None)` leaves the
+previous record in place.
 
 ## Filters
 

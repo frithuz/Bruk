@@ -375,8 +375,9 @@ steps in a branch on the failed step's `status`. See
 ### Retry Step on a failed run
 
 A run that failed at a shell command, Open pull request or Comment on issue step, such as an Open
-pull request whose `git commit` a pre-commit hook stopped, stays failed: its work queue item is
-done, and the slot it took is free. Its run view says which step it failed at and offers **Retry
+pull request whose `git commit` a pre-commit hook stopped, stays failed and frees its slot.
+Open work moves to [Worked on](../projects/issues.md#worked-on-and-done).
+The run view says which step failed and offers **Retry
 Step**, after Bruk restarts too. Once you've fixed what failed it, Retry Step runs that step again
 in the run's worktree (or the project's checkout, for a run that works there), as the same step of
 the run view and with what the steps before it gave, and its transcript keeps each attempt. The

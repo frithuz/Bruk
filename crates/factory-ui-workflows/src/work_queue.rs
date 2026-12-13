@@ -342,7 +342,7 @@ fn board_view(
                 ))
                 .child(lane_container(
                     queue,
-                    WorkQueueStage::DoneThisWeek,
+                    WorkQueueStage::Done,
                     selected_issue,
                     workflow_picker_open,
                 )),
@@ -389,6 +389,7 @@ fn lane_container(
                 )
                 .child(
                     view()
+                        .test_id(&format!("wq-count-{stage:?}"))
                         .min_w(px(20.0))
                         .px(px(6.5))
                         .py(px(1.5))
@@ -511,8 +512,7 @@ fn issue_card(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         );
-    // An issue the tracker completed ran no workflow here.
-    let select_body = if item.completed_in_tracker() {
+    let select_body = if item.completed_in_tracker() && item.run_outcome.is_none() {
         select_body
     } else {
         select_body.child(
@@ -684,7 +684,7 @@ fn status_indicator(stage: WorkQueueStage, status_text: &str) -> impl IntoElemen
             palette::text_secondary(),
             FontWeight::MEDIUM,
         ),
-        WorkQueueStage::DoneThisWeek => (
+        WorkQueueStage::Done => (
             icons::status_merged(palette::success_text()).into_element(),
             palette::success_text(),
             FontWeight::MEDIUM,
@@ -740,6 +740,7 @@ fn list_view(
                     )
                     .child(
                         view()
+                            .test_id(&format!("wq-count-{stage:?}"))
                             .min_w(px(20.0))
                             .px(px(6.5))
                             .py(px(1.0))
@@ -852,8 +853,7 @@ fn list_issue_row(
                 .child({
                     let column = list_column(LIST_WORKFLOW_WIDTH)
                         .test_id(&format!("{list_row_id}-workflow"));
-                    // An issue the tracker completed ran no workflow here.
-                    if item.completed_in_tracker() {
+                    if item.completed_in_tracker() && item.run_outcome.is_none() {
                         column
                     } else {
                         column
@@ -1159,12 +1159,10 @@ fn inspector_content(
     // Why it waits, when its workflow is switched off, can't take issues, or is held back from
     // new runs (BRUK-106).
     let mut held_banner: Option<AnyElement> = None;
-    // An issue the tracker completed ran no workflow here, matched no rule, and has nothing left
-    // for Bruk to do to it.
     let completed_in_tracker = item.completed_in_tracker();
     // Metadata key-value rows
     let mut meta = view().gap(px(7.5));
-    if !completed_in_tracker {
+    if !completed_in_tracker || item.run_outcome.is_some() {
         meta = meta.child(metadata_row(
             "Matched rule",
             item.matched_rule.clone(),
@@ -1263,25 +1261,27 @@ fn inspector_content(
                     palette::pill_warning_text(),
                 ));
         }
-        WorkQueueStage::DoneThisWeek => {
-            meta = meta.child(metadata_row(
-                "Outcome",
-                item.status_text.clone(),
-                palette::success_text(),
-            ));
-        }
-        WorkQueueStage::WorkedOn => {
-            let wf = match item.run_number {
-                Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
-                None => item.workflow_name.clone(),
-            };
-            meta = meta
-                .child(metadata_row("Workflow", wf, palette::text_primary()))
-                .child(metadata_row(
+        WorkQueueStage::Done | WorkQueueStage::WorkedOn => {
+            if let (Some(run), Some(outcome)) = (item.run_number, item.run_outcome) {
+                meta = meta
+                    .child(metadata_row(
+                        "Workflow",
+                        item.workflow_name.clone(),
+                        palette::text_primary(),
+                    ))
+                    .child(metadata_row(
+                        "Run outcome",
+                        outcome.status(run),
+                        palette::text_secondary(),
+                    ));
+            }
+            if completed_in_tracker {
+                meta = meta.child(metadata_row(
                     "Outcome",
                     item.status_text.clone(),
-                    palette::text_secondary(),
+                    palette::success_text(),
                 ));
+            }
         }
     }
 
@@ -1298,7 +1298,7 @@ fn inspector_content(
         workflow_picker_open,
     ));
 
-    if completed_in_tracker {
+    if completed_in_tracker || item.stage == WorkQueueStage::WorkedOn {
         return panel;
     }
 
@@ -1672,27 +1672,56 @@ fn inspector_actions(
                     ),
             ),
         // There's nothing left to do for an issue the tracker completed.
-        WorkQueueStage::DoneThisWeek => view(),
+        WorkQueueStage::Done => view(),
         WorkQueueStage::WorkedOn if !queue.can_requeue(&item.work_key) => view(),
-        WorkQueueStage::WorkedOn => view().flex_row().child(
-            button()
-                .test_id("wq-inspector-requeue")
-                .on_press(work_action(&item.work_key, store::requeue_work_queue_issue))
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::control_bg())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    text("Re-queue Issue")
+        WorkQueueStage::WorkedOn => {
+            let mut actions = view().gap(px(8.0));
+            if let Some(failed) = store::queue_failed_run_banner(queue, item) {
+                actions = actions.child(
+                    text(failed.message)
                         .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        ),
+                        .text_color(palette::text_secondary()),
+                );
+                if failed.can_retry {
+                    actions = actions.child(queue_action(
+                        "wq-inspector-retry",
+                        "Retry Step",
+                        move || store::retry_failed_run(&failed.run_id),
+                    ));
+                }
+            }
+            actions.child(queue_action(
+                "wq-inspector-requeue",
+                "Re-queue Issue",
+                work_action(&item.work_key, store::requeue_work_queue_issue),
+            ))
+        }
     }
+}
+
+fn queue_action(
+    id: &'static str,
+    label: &'static str,
+    action: impl Fn() + 'static,
+) -> impl IntoElement {
+    view().flex_row().child(
+        button()
+            .test_id(id)
+            .on_press(action)
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .child(
+                text(label)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_primary()),
+            ),
+    )
 }
 
 fn bullet_item(body: &str) -> impl IntoElement {

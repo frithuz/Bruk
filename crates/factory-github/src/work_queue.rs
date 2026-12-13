@@ -45,7 +45,7 @@ pub enum WorkQueueStage {
     /// A run ended while the work remains open.
     WorkedOn,
     /// The tracker reports a state counted as complete by this project.
-    DoneThisWeek,
+    Done,
 }
 
 impl WorkQueueStage {
@@ -55,7 +55,7 @@ impl WorkQueueStage {
         Self::NeedsYou,
         Self::NeedsSetup,
         Self::WorkedOn,
-        Self::DoneThisWeek,
+        Self::Done,
     ];
 
     pub fn label(self) -> &'static str {
@@ -65,7 +65,7 @@ impl WorkQueueStage {
             Self::NeedsYou => "Needs you",
             Self::NeedsSetup => "Needs setup",
             Self::WorkedOn => "Worked on",
-            Self::DoneThisWeek => "Done",
+            Self::Done => "Done",
         }
     }
 }
@@ -85,6 +85,17 @@ pub enum QueueRunOutcome {
     Succeeded,
     Failed,
     Stopped,
+}
+
+impl QueueRunOutcome {
+    pub fn status(self, run_number: u32) -> String {
+        let result = match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        };
+        format!("Run #{run_number} {result}")
+    }
 }
 
 /// When Bruk next checks a project's issue source for new issues by itself (BRUK-141).
@@ -140,7 +151,7 @@ pub fn is_ad_hoc_number(number: u32) -> bool {
 impl WorkQueueItem {
     /// A project can count a tracker state as complete even without a completion date.
     pub fn completed_in_tracker(&self) -> bool {
-        self.stage == WorkQueueStage::DoneThisWeek
+        self.stage == WorkQueueStage::Done
     }
 
     /// How the item is named on its card: its source's key (`MKT-12`), or else `#42`.
@@ -521,7 +532,7 @@ impl ProjectWorkQueue {
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
-                    stage: WorkQueueStage::DoneThisWeek,
+                    stage: WorkQueueStage::Done,
                     run_outcome: Some(QueueRunOutcome::Succeeded),
                     run_number: Some(38),
                     status_text: "PR merged · issue closed".to_owned(),
@@ -538,7 +549,7 @@ impl ProjectWorkQueue {
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
-                    stage: WorkQueueStage::DoneThisWeek,
+                    stage: WorkQueueStage::Done,
                     run_outcome: Some(QueueRunOutcome::Succeeded),
                     run_number: Some(35),
                     status_text: "PR merged · issue closed".to_owned(),
@@ -732,7 +743,7 @@ impl ProjectWorkQueue {
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
-                    stage: WorkQueueStage::DoneThisWeek,
+                    stage: WorkQueueStage::Done,
                     run_outcome: Some(QueueRunOutcome::Succeeded),
                     run_number: Some(19),
                     status_text: "PR merged · issue closed".to_owned(),
@@ -842,7 +853,7 @@ impl ProjectWorkQueue {
                     workflow_name: "Triage new issues".to_owned(),
                     intake_id: None,
                     matched_rule: "fallback → Triage new issues".to_owned(),
-                    stage: WorkQueueStage::DoneThisWeek,
+                    stage: WorkQueueStage::Done,
                     run_outcome: Some(QueueRunOutcome::Succeeded),
                     run_number: Some(11),
                     status_text: "PR merged · issue closed".to_owned(),
@@ -1508,7 +1519,7 @@ impl ProjectWorkQueue {
         item.title = issue.title.clone();
         item.description = issue_description(issue);
         item.issue_url = issue.url.clone();
-        item.stage = WorkQueueStage::DoneThisWeek;
+        item.stage = WorkQueueStage::Done;
         if item.run_outcome.is_none() {
             item.run_number = None;
             item.agent_provider = None;
@@ -1545,7 +1556,7 @@ impl ProjectWorkQueue {
             workflow_name: String::new(),
             intake_id: None,
             matched_rule: String::new(),
-            stage: WorkQueueStage::DoneThisWeek,
+            stage: WorkQueueStage::Done,
             run_outcome: None,
             run_number: None,
             status_text: completed_status_text(
@@ -1854,12 +1865,7 @@ impl ProjectWorkQueue {
         }
         item.stage = WorkQueueStage::WorkedOn;
         item.run_outcome = Some(outcome);
-        let result = match outcome {
-            QueueRunOutcome::Succeeded => "succeeded",
-            QueueRunOutcome::Failed => "failed",
-            QueueRunOutcome::Stopped => "stopped",
-        };
-        item.status_text = format!("Run #{run_number} {result}");
+        item.status_text = outcome.status(run_number);
         self.apply_closed_work(key);
         true
     }
@@ -2035,8 +2041,7 @@ impl ProjectWorkQueue {
             .map(|(key, issue)| (key.clone(), issue.clone()))
             .collect();
         for item in &self.items {
-            if item.stage != WorkQueueStage::DoneThisWeek && !self.tracker_completed(&item.work_key)
-            {
+            if item.stage != WorkQueueStage::Done && !self.tracker_completed(&item.work_key) {
                 issues
                     .entry(item.work_key.clone())
                     .or_insert_with(|| self.issue_from_item(item));
@@ -2502,7 +2507,7 @@ mod tests {
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 3);
         assert_eq!(queue.stage_count(WorkQueueStage::InProgress), 2);
         assert_eq!(queue.stage_count(WorkQueueStage::NeedsYou), 1);
-        assert_eq!(queue.stage_count(WorkQueueStage::DoneThisWeek), 2);
+        assert_eq!(queue.stage_count(WorkQueueStage::Done), 2);
         assert_eq!(queue.active_queue_count(), 5);
         assert_eq!(queue.unmatched_issues.len(), 9);
         assert_eq!(queue.agent_slots_summary(), "2 of 2 busy · 3 waiting");
@@ -2550,7 +2555,7 @@ mod tests {
         // Approval lets #318 continue without completing it.
         queue.approve_review(&sample_issue(318)).unwrap();
         assert_eq!(queue.stage_count(WorkQueueStage::NeedsYou), 0);
-        assert_eq!(queue.stage_count(WorkQueueStage::DoneThisWeek), 2);
+        assert_eq!(queue.stage_count(WorkQueueStage::Done), 2);
         assert_eq!(
             queue.work_item(&sample_issue(318)).unwrap().stage,
             WorkQueueStage::InProgress
@@ -2889,7 +2894,7 @@ mod tests {
         };
         let among_the_issues = WorkQueueItem {
             work_key: sample_issue(3),
-            stage: WorkQueueStage::DoneThisWeek,
+            stage: WorkQueueStage::Done,
             run_number: Some(9),
             issue_url: "https://github.com/acme/my-app/issues/3".to_owned(),
             ..numbered.clone()
@@ -2996,7 +3001,7 @@ mod tests {
         assert!(sample.known_issues().iter().all(|issue| {
             sample
                 .work_item(&sample_issue(issue.number))
-                .is_none_or(|item| item.stage != WorkQueueStage::DoneThisWeek)
+                .is_none_or(|item| item.stage != WorkQueueStage::Done)
         }));
     }
 
@@ -3508,7 +3513,7 @@ mod tests {
 
     fn done_numbers(queue: &ProjectWorkQueue) -> Vec<u32> {
         queue
-            .items_in_stage(WorkQueueStage::DoneThisWeek)
+            .items_in_stage(WorkQueueStage::Done)
             .iter()
             .map(|item| item.work_key.number)
             .collect()
@@ -3565,7 +3570,7 @@ mod tests {
         );
         assert_eq!(
             queue.work_item(&plan_issue(2)).unwrap().stage,
-            WorkQueueStage::DoneThisWeek
+            WorkQueueStage::Done
         );
         assert_eq!(queue.start_next_queued().unwrap().0, plan_issue(1));
         assert_eq!(

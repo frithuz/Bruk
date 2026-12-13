@@ -37,8 +37,8 @@ access to comment or change labels and status, including on pull requests from f
   **Start Now** is unavailable and the item's inspector says why.
 - **Start matching work automatically** starts queued work at each sync, and each time one of the
   project's runs ends (finished, failed or stopped), until as many as **Runs at once for this
-  project** says (1 to 16, 2 unless changed; also under Agents & limits) are in progress. A run that
-  was stopped leaves its own item, back in Ready for agents, to the next sync. Off, they wait in
+  project** says (1 to 16, 2 unless changed; also under Agents & limits) are in progress.
+  Stopping a run leaves its item in **Worked on**. With automatic starts off, queued items wait in
   Ready for agents until you press **Start Now**, which starts one whatever that limit says, its
   workflow getting the issue or pull request. Two of the project's runs failing in a row turn it off (see
   [Runs that fail in a row](#runs-that-fail-in-a-row)).
@@ -104,16 +104,26 @@ from the end of its own last sync or check, even one that failed. Background che
 Work Queue and each source's status and can start matching work. They leave the status line
 alone. Bruk skips archived projects and sources whose modules are off.
 
-## Done
+## Worked on and Done
 
-The Work Queue's **Done** column holds work Bruk's runs finished and work the tracker reports
-as complete. Each tracker decides how far back to look. Items completed in the tracker show
-their completion date and stay out of the open count, intake routing and **Run…**. They must
-pass the search filters and any trusted author check. **Re-queue Issue** is available for work
-a run finished while the item is still open in the tracker.
+The Work Queue counts these stages separately in both Board and List.
 
-When the tracker completes an item waiting in Ready for agents, Unmatched or Needs setup, it
-moves to Done. An item in progress or waiting on you keeps its run.
+- **Worked on** shows how a run ended while its issue or pull request was still open. A
+  successful run can leave a pull request waiting for review. A failed run may offer
+  [Retry Step](../workflows/README.md#retry-step-on-a-failed-run) in the inspector to continue
+  the same run. **Re-queue Issue** sends open work back to Ready for agents for a new run.
+  Work you stopped stays in Worked on even if the tracker later closes it.
+- **Done** shows work in a tracker state your project counts as complete. Select an item to
+  see its completion date when available and how its last linked run ended. Done items stay
+  out of the open count, intake routing and **Run…**. New items must pass the search filters
+  and any trusted author check. Work in progress or waiting on you keeps its run.
+
+Under **Project Settings › Issues & intake › What counts as done**, choose **Edit** beside
+the tracker and kind of work. All enabled intakes for that pair share the choice. By default
+Bruk uses the tracker's final states. Select at least one state and press **Save**. Bruk
+applies the choice as it verifies each item on the next sync. For example, choose only
+**Merged** for pull requests to leave closed, unmerged requests out of the queue. You can
+also count an open state such as **In Review** as Done.
 
 When a list omits work Bruk knows about, Bruk checks each missing item individually, even
 outside the source's date range. If a check fails or the source can't find the item, it stays
@@ -133,8 +143,8 @@ into the Work Queue. Each kind has its own intakes. Both use the same connection
   `api.github.com` without `gh`. Give the token read access to **Issues**, **Pull requests** or
   both, depending on what you sync. Give it write access for comments, labels and status changes.
 - **Days of completed work** controls how far back Bruk looks for closed issues and closed or
-  merged pull requests to show in [Done](#done). The default is 7 days and the maximum is 90.
-  Set it to 0 to skip discovery of completed work. Bruk still checks for closure of items it
+  merged pull requests to show in [Done](#worked-on-and-done). The default is 7 days and the
+  maximum is 90. Set it to 0 to skip discovery of completed work. Bruk still checks for closure of items it
   already knows about.
 
 Bruk lists open work oldest first, up to 1,000 results per kind. Recent closures have a separate
@@ -170,8 +180,9 @@ Project, then Show completed issues for.
   permissions, so its owner needs to read and edit the project's work items, and to create labels
   for `agent-working` in a project that hasn't got it. Bruk sends it to the server that's set and
   nowhere else.
-- **Show completed issues for**: how many days an issue completed in It's a Plan stays in
-  [Done](#done), 0 to 90, 7 unless changed, where 0 shows none.
+- **Show completed issues for** controls how far back Bruk looks for completed issues in
+  It's a Plan. The default is 7 days and the maximum is 90. Set it to 0 to skip discovery
+  of completed issues. Bruk still checks issues it knows about.
 
 **Test Connection** on the pane asks the server who the key acts as. A project's page also has:
 

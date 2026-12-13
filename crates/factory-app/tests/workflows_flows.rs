@@ -60,11 +60,17 @@ fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
     let mut app = start_with_db(db_path);
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("Worked on").unwrap();
+    app.wait_for("id:wq-count-WorkedOn >> text:2").unwrap();
+    app.wait_for("id:wq-count-Done >> text:0").unwrap();
     app.press("id:wq-card-itsaplan-issue-12").unwrap();
     app.wait_for("acme/app MKT-12").unwrap();
+    assert!(!app.screen().matches("id:wq-inspector-retry").unwrap());
+    assert!(!app.screen().shows("Bruk will update the issue"));
     app.press("id:wq-inspector-requeue").unwrap();
     app.wait_for("Re-queued issue MKT-12").unwrap();
     app.press("role:button[List]").unwrap();
+    app.wait_for("id:wq-count-WorkedOn >> text:1").unwrap();
+    app.wait_for("id:wq-count-Done >> text:0").unwrap();
     app.press("id:wq-list-row-github-issue-12").unwrap();
     app.wait_for("acme/app #12").unwrap();
     app.wait_for("id:wq-inspector-requeue").unwrap();
@@ -127,6 +133,17 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
         app.screen()
             .shows("9 open issues don't match the intake rules")
     );
+
+    // A tracker completion and a run outcome can coexist. Only open work can run again.
+    app.wait_for("id:wq-count-Done >> text:2").unwrap();
+    app.press("id:wq-card-github-issue-310").unwrap();
+    app.wait_for("id:wq-inspector-panel >> text:Run #38 succeeded")
+        .unwrap();
+    app.wait_for("id:wq-inspector-panel >> text:PR merged · issue closed")
+        .unwrap();
+    assert!(!app.screen().matches("id:wq-inspector-requeue").unwrap());
+    assert!(!app.screen().matches("id:wq-inspector-retry").unwrap());
+    app.press("id:wq-card-github-issue-331").unwrap();
 
     // Reassign workflow for #331 via the inspector picker.
     app.press("id:wq-inspector-use-another-workflow").unwrap();
@@ -6737,7 +6754,7 @@ fn retry_step_takes_a_failed_runs_work_queue_item_back_to_in_progress_until_the_
     app.wait_for("Connected · 1 open issues · synced just now")
         .unwrap();
 
-    // #301's run fails at its step, which leaves the item done and takes the working label off.
+    // #301's run fails at its step, which moves the item to Worked on and takes the working label off.
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("invoice-api · GitHub · acme/invoice-api")
         .unwrap();
@@ -6746,15 +6763,11 @@ fn retry_step_takes_a_failed_runs_work_queue_item_back_to_in_progress_until_the_
     wait_for_working_label(&mut app, "invoice-api", 301, true);
     wait_for_working_label(&mut app, "invoice-api", 301, false);
 
-    // Retry Step runs it again: the item is in progress, with the working label, until it ends.
-    app.press("id:sidebar-workflows-1").unwrap();
-    app.wait_for("id:wfo-row-fix-issue").unwrap();
-    app.press("id:wfo-row-fix-issue").unwrap();
-    app.wait_for("id:wfo-recent-run-1").unwrap();
-    app.press("id:wfo-recent-run-1").unwrap();
-    app.wait_for("id:wf-failed-retry-step").unwrap();
+    // Retry the failed step from Worked on. Re-queue would start a new run.
+    app.wait_for("id:wq-inspector-retry").unwrap();
+    app.wait_for("id:wq-inspector-requeue").unwrap();
     std::fs::write(&fixed, "").unwrap();
-    app.press("id:wf-failed-retry-step").unwrap();
+    app.press("id:wq-inspector-retry").unwrap();
     app.wait_for("Retrying step 'Work' of run #1").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("Run #1 · retrying a step").unwrap();

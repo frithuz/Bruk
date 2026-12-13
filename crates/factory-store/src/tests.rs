@@ -743,7 +743,7 @@ fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
         item(3, WorkQueueStage::InProgress),
         item(4, WorkQueueStage::NeedsYou),
         item(5, WorkQueueStage::NeedsSetup),
-        item(6, WorkQueueStage::DoneThisWeek),
+        item(6, WorkQueueStage::Done),
     ];
     settings.auto_start_matching_work = true;
     let summary = WorkspaceQueue::of(&queue, &settings);
@@ -3662,7 +3662,7 @@ fn an_ad_hoc_run_a_queue_saved_is_dropped_as_bruk_loads() {
         workflow_name: "Release prep".to_owned(),
         intake_id: None,
         matched_rule: "ad-hoc → Release prep".to_owned(),
-        stage: WorkQueueStage::DoneThisWeek,
+        stage: WorkQueueStage::Done,
         run_outcome: None,
         run_number: Some(2),
         status_text: "Run #2 succeeded".to_owned(),
@@ -7458,7 +7458,7 @@ fn intake_edits_persist_routing_and_leave_run_history_alone() {
     );
     queue.reconcile_intakes(&ProjectIntakes::default(), &rows);
     let done = queue.work_item_mut(&github_issue(3)).unwrap();
-    done.stage = WorkQueueStage::DoneThisWeek;
+    done.stage = WorkQueueStage::Done;
     done.run_number = Some(5);
     let done = done.clone();
     db.save_project_settings_and_queue(project.id, &settings, &queue)
@@ -7647,7 +7647,7 @@ fn source_removal_persists_only_its_own_pending_work_and_intake_changes() {
     }
     assert_eq!(queue.unmatched_issues.len(), 3);
     let done = queue.work_item_mut(&github_issue(1)).unwrap();
-    done.stage = WorkQueueStage::DoneThisWeek;
+    done.stage = WorkQueueStage::Done;
     done.run_number = Some(5);
     let done = done.clone();
     db.save_project_settings_and_queue(web.id, &settings, &queue)
