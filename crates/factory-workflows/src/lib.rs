@@ -9,6 +9,7 @@ pub mod engine;
 pub mod graph;
 pub mod machine;
 pub mod node_path;
+pub mod registry;
 pub mod repository_deny_rules;
 pub mod repository_hooks;
 pub mod run_diagram;
