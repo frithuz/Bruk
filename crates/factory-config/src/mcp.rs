@@ -117,7 +117,9 @@ pub struct McpServerDef {
 impl McpServerDef {
     /// Whether the session preflight can use a fallback for this variable.
     pub fn has_fallback(&self, var: &str) -> bool {
-        server_texts(self).iter().any(|text| reference_has_default(text, var))
+        server_texts(self)
+            .iter()
+            .any(|text| reference_has_default(text, var))
     }
 
     /// The `${VAR}` names this server needs from the agent's environment, in order.
@@ -1339,6 +1341,8 @@ mod tests {
             env.insert("TOKEN".into(), "${LINEAR_TOKEN}".into());
             env.insert("OPT".into(), "${OPTIONAL:-x}".into());
         }
+        assert!(env_server.has_fallback("OPTIONAL"));
+        assert!(!env_server.has_fallback("LINEAR_TOKEN"));
         let project = loaded(
             ProjectMcpFile::AgentsMcpConfig,
             vec![
