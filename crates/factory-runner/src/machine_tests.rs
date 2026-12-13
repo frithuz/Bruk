@@ -10,7 +10,7 @@ use factory_workflows::{
 };
 use serde_json::{Value, json};
 
-#[path="machine_tests/adapter.rs"]
+#[path = "machine_tests/adapter.rs"]
 mod adapter;
 #[path = "workflow_behavior.rs"]
 mod behavior;
@@ -52,3 +52,5 @@ fn job(run: &Session, id: &str) -> Work {
 fn finished(code: i32, output: &str) -> Value {
     json!({"status":"completed","exit_code":code,"output":output,"stdout":output,"stderr":if code==0{""}else{output}})
 }
+
+pub(crate) mod fixtures;

@@ -9,9 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
+use crate::machine_tests::fixtures::*;
 use factory_workflows::run_hold::{GateAnswer, RunResume};
 use factory_workflows::workflow_run::{RunExecutionState, RunStepStatus, WorkflowRunViewData};
+use serde_json::json;
 
 use super::*;
 use crate::tests::tool_only_request;
@@ -40,7 +41,7 @@ struct Project {
 }
 
 impl Project {
-    fn new(yaml: impl Fn(&Path) -> String) -> Self {
+    fn new(yaml: impl Fn(&Path) -> Vec<State>) -> Self {
         let temp = tempfile::TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -53,19 +54,8 @@ impl Project {
         git(&repo, &["commit", "--quiet", "-m", "init"]);
         let marks = temp.path().join("marks");
         fs::create_dir_all(&marks).unwrap();
-        let defs = temp.path().join("defs");
-        let workflows = defs.join(BRUK_CONFIG_DIR).join("workflows");
-        fs::create_dir_all(&workflows).unwrap();
-        fs::write(workflows.join("wf.yaml"), yaml(&marks)).unwrap();
-        let catalog = BrukCatalog::load_for_project(&defs);
-        let workflow = catalog
-            .resolve_workflow("wf")
-            .cloned()
-            .unwrap_or_else(|| panic!("the workflow loads: {:?}", catalog.load_diagnostics));
-        let runtime = temp.path().join("rt");
-        let mut request = tool_only_request(&repo, Vec::new(), runtime);
-        request.workflow = workflow;
-        request.catalog = catalog;
+        let source = machine("wf", yaml(&marks)).to_string();
+        let request = tool_only_request(&repo, &source, temp.path().join("rt"));
         Self {
             _temp: temp,
             repo,
@@ -146,11 +136,30 @@ fn printed(events: &[RunnerEvent], path: &str) -> String {
 
 /// A shell step that marks \`<marks>/<name>.started\`, then waits up to 10s for \`<marks>/<other>.started\`
 /// and fails if it never comes: it succeeds only while the step that marks it runs at once.
-fn meets(marks: &Path, name: &str, other: &str) -> String {
+fn meets(marks: &Path, name: &str, other: &str) -> State {
     let marks = marks.display();
-    format!(
-        "{{ kind: shell_command, id: {name}, name: {name}, writes: false, command: \"touch '{marks}/{name}.started'; i=0; while [ ! -f '{marks}/{other}.started' ]; do i=$((i+1)); [ $i -gt 200 ] && exit 9; sleep 0.05; done; echo {name} met {other}\" }}"
+    checked(read_only(
+        name,
+        "done",
+        &format!(
+            "touch '{marks}/{name}.started'; i=0; while [ ! -f '{marks}/{other}.started' ]; do i=$((i+1)); [ $i -gt 200 ] && exit 9; sleep 0.05; done; echo {name} met {other}"
+        ),
+    ))
+}
+
+/// A nonzero process exit is a result. These lanes explicitly report it
+/// as a failed region so the surrounding chart can decide what to do.
+fn checked(step: State) -> State {
+    guarded(
+        step,
+        json!([
+        {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 0"}},"target":"done"},
+        {"target":"failed"}
+        ]),
     )
+}
+fn ship(marks: &Path) -> State {
+    shell("ship", "done", &format!("touch '{}/ship'", marks.display()))
 }
 
 /// The lanes \`lint\` and \`test\` run at once: each waits for the other to start. Once both are
@@ -158,46 +167,41 @@ fn meets(marks: &Path, name: &str, other: &str) -> String {
 #[test]
 fn lanes_run_at_once_and_the_step_after_the_block_reads_what_it_gives() {
     let project = Project::new(|marks| {
-        format!(
-            "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-    lanes:
-      - id: lint
-        steps:
-          - {}
-      - id: test
-        steps:
-          - {}
-  - kind: shell_command
-    id: ship
-    name: Ship
-    command: printf '%s|%s' \"$STATUS\" \"$LANES\"
-    env:
-      STATUS: \"{{{{ steps.checks.lanes.lint.status }}}}\"
-      LANES: \"{{{{ steps.checks.lanes }}}}\"
-",
-            meets(marks, "lint", "unit"),
-            meets(marks, "unit", "lint"),
-        )
+        let mut send = shell(
+            "ship",
+            "done",
+            r#"printf '%s|%s|%s' "$STATUS" "$CHANGES" "$OUTPUT""#,
+        );
+        send.1["invoke"]["input"]["env"] = json!({
+         "STATUS":"{{ context.checks.lanes[0].status }}",
+         "CHANGES":"{{ context.checks.lanes[0].changes.summary }}",
+         "OUTPUT":"{{ context.checks.lanes[1].output }}"
+        });
+        vec![
+            parallel(
+                "checks",
+                "ship",
+                "all",
+                vec![
+                    ("lint", vec![meets(marks, "lint", "unit")]),
+                    ("test", vec![meets(marks, "unit", "lint")]),
+                ],
+            ),
+            send,
+        ]
     });
     let events = run_with(project.request.clone(), |_, _| {});
     assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
     assert_eq!(
-        ended(&events, "checks/lint/lint"),
+        ended(&events, "checks/workers/lint/lint/lint"),
         Some(RunStepStatus::Done)
     );
     assert_eq!(
-        ended(&events, "checks/test/unit"),
+        ended(&events, "checks/workers/test/unit/unit"),
         Some(RunStepStatus::Done)
     );
-    let shipped = printed(&events, "ship");
-    assert!(shipped.starts_with("ok|"), "{shipped}");
-    assert!(shipped.contains("lint: ok, no files changed"), "{shipped}");
-    assert!(shipped.contains("  unit met lint"), "{shipped}");
+    let shipped = printed(&events, "ship/ship");
+    assert_eq!(shipped, "ok|no files changed|unit met lint");
 }
 
 /// With \`max_parallel_steps\` at 1, the lanes' steps wait for the slot and start in lane order.
@@ -205,22 +209,29 @@ steps:
 fn with_one_step_at_once_the_lanes_steps_take_turns_in_lane_order() {
     let project = Project::new(|marks| {
         let marks = marks.display();
-        format!(
-            "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-    lanes:
-      - id: first
-        steps:
-          - {{ kind: shell_command, id: a, name: A, writes: false, command: \"sleep 0.3; [ ! -f '{marks}/b' ] && touch '{marks}/a'\" }}
-      - id: second
-        steps:
-          - {{ kind: shell_command, id: b, name: B, writes: false, command: \"[ -f '{marks}/a' ] && touch '{marks}/b'\" }}
-"
-        )
+        vec![parallel(
+            "checks",
+            "done",
+            "all",
+            vec![
+                (
+                    "first",
+                    vec![checked(read_only(
+                        "a",
+                        "done",
+                        &format!("sleep 0.3; [ ! -f '{marks}/b' ] && touch '{marks}/a'"),
+                    ))],
+                ),
+                (
+                    "second",
+                    vec![checked(read_only(
+                        "b",
+                        "done",
+                        &format!("[ -f '{marks}/a' ] && touch '{marks}/b'"),
+                    ))],
+                ),
+            ],
+        )]
     });
     let mut request = project.request.clone();
     request.parallel_steps = 1;
@@ -229,33 +240,39 @@ steps:
     assert!(project.marked("a") && project.marked("b"));
 }
 
-fn failing_block(settings: &str, marks: &Path) -> String {
-    let marks = marks.display();
-    format!(
-        "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-{settings}
-    lanes:
-      - id: lint
-        steps:
-          - {{ kind: shell_command, id: lint, name: Lint, writes: false, command: \"echo 2 problems; exit 3\" }}
-      - id: test
-        steps:
-          - {{ kind: shell_command, id: unit, name: Unit, writes: false, command: \"sleep 1.5; touch '{marks}/unit'\" }}
-  - {{ kind: shell_command, id: ship, name: Ship, command: \"touch '{marks}/ship'\" }}
-"
-    )
+fn failing_block(policy: &str, marks: &Path) -> Vec<State> {
+    let mut block = parallel(
+        "checks",
+        "ship",
+        policy,
+        vec![
+            (
+                "lint",
+                vec![checked(read_only(
+                    "lint",
+                    "done",
+                    "echo 2 problems; exit 3",
+                ))],
+            ),
+            (
+                "test",
+                vec![checked(read_only(
+                    "unit",
+                    "done",
+                    &format!("sleep 1.5; touch '{}/unit'", marks.display()),
+                ))],
+            ),
+        ],
+    );
+    block.1["states"]["failure"]["invoke"]["input"]["message"] =
+        json!("lane '{{ context.checks.lanes[0].id }}' of parallel block 'Checks' failed");
+    vec![block, ship(marks)]
 }
 
-/// Under \`join: all\`, a lane that fails stops the others at once and fails the run with its
-/// reason.
+/// A cancel-on-failure transition stops pending siblings and fails the run.
 #[test]
 fn a_failing_lane_stops_the_others_and_fails_the_run() {
-    let project = Project::new(|marks| failing_block("    join: all", marks));
+    let project = Project::new(|marks| failing_block("cancel", marks));
     let started = Instant::now();
     let events = run_with(project.request.clone(), |_, _| {});
     let (status, error) = finished(&events);
@@ -266,18 +283,17 @@ fn a_failing_lane_stops_the_others_and_fails_the_run() {
         "{error}"
     );
     assert_eq!(
-        ended(&events, "checks/test/unit"),
+        ended(&events, "checks/workers/test/unit/unit"),
         Some(RunStepStatus::Stopped)
     );
     assert!(started.elapsed() < Duration::from_millis(1400));
     assert!(!project.marked("unit") && !project.marked("ship"));
 }
 
-/// With \`on_lane_failure: wait\`, the other lanes finish before the block fails.
+/// A normal join waits for all regions, even when one has failed.
 #[test]
 fn with_wait_the_other_lanes_finish_before_the_block_fails() {
-    let project =
-        Project::new(|marks| failing_block("    join: all\n    on_lane_failure: wait", marks));
+    let project = Project::new(|marks| failing_block("all", marks));
     let events = run_with(project.request.clone(), |_, _| {});
     let (status, error) = finished(&events);
     assert_eq!(status, RunExecutionState::Failed);
@@ -287,7 +303,7 @@ fn with_wait_the_other_lanes_finish_before_the_block_fails() {
             .contains("lane 'lint' of parallel block 'Checks' failed")
     );
     assert_eq!(
-        ended(&events, "checks/test/unit"),
+        ended(&events, "checks/workers/test/unit/unit"),
         Some(RunStepStatus::Done)
     );
     assert!(project.marked("unit") && !project.marked("ship"));
@@ -297,39 +313,43 @@ fn with_wait_the_other_lanes_finish_before_the_block_fails() {
 #[test]
 fn under_first_the_first_lane_to_succeed_wins() {
     let project = Project::new(|marks| {
-        let marks = marks.display();
-        format!(
-            "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: mirrors
-    name: Mirrors
-    join: first
-    lanes:
-      - id: slow
-        steps:
-          - {{ kind: shell_command, id: slow, name: Slow, writes: false, command: \"sleep 5; touch '{marks}/slow'\" }}
-      - id: broken
-        steps:
-          - {{ kind: shell_command, id: broken, name: Broken, writes: false, command: \"exit 1\" }}
-      - id: fast
-        steps:
-          - {{ kind: shell_command, id: fast, name: Fast, writes: false, command: \"sleep 0.2; echo fast\" }}
-  - {{ kind: shell_command, id: ship, name: Ship, command: \"touch '{marks}/ship'\" }}
-"
-        )
+        vec![
+            parallel(
+                "mirrors",
+                "ship",
+                "first",
+                vec![
+                    (
+                        "slow",
+                        vec![checked(read_only(
+                            "slow",
+                            "done",
+                            &format!("sleep 5; touch '{}/slow'", marks.display()),
+                        ))],
+                    ),
+                    (
+                        "broken",
+                        vec![checked(read_only("broken", "done", "exit 1"))],
+                    ),
+                    (
+                        "fast",
+                        vec![checked(read_only("fast", "done", "sleep 0.2; echo fast"))],
+                    ),
+                ],
+            ),
+            ship(marks),
+        ]
     });
     let started = Instant::now();
     let events = run_with(project.request.clone(), |_, _| {});
     assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
     assert!(started.elapsed() < Duration::from_secs(4));
     assert_eq!(
-        ended(&events, "mirrors/slow/slow"),
+        ended(&events, "mirrors/workers/slow/slow/slow"),
         Some(RunStepStatus::Stopped)
     );
     assert_eq!(
-        ended(&events, "mirrors/fast/fast"),
+        ended(&events, "mirrors/workers/fast/fast/fast"),
         Some(RunStepStatus::Done)
     );
     assert!(project.marked("ship") && !project.marked("slow"));
@@ -339,24 +359,21 @@ steps:
 #[test]
 fn a_read_only_step_that_changes_a_file_fails_and_the_file_is_put_back() {
     let project = Project::new(|marks| {
-        let marks = marks.display();
-        format!(
-            "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-    lanes:
-      - id: lint
-        steps:
-          - {{ kind: shell_command, id: lint, name: Lint, writes: false, command: \"echo changed >> app.ts\" }}
-      - id: test
-        steps:
-          - {{ kind: shell_command, id: unit, name: Unit, writes: false, command: \"true\" }}
-  - {{ kind: shell_command, id: ship, name: Ship, command: \"touch '{marks}/ship'\" }}
-"
-        )
+        vec![
+            parallel(
+                "checks",
+                "ship",
+                "all",
+                vec![
+                    (
+                        "lint",
+                        vec![read_only("lint", "done", "echo changed >> app.ts")],
+                    ),
+                    ("test", vec![read_only("unit", "done", "true")]),
+                ],
+            ),
+            ship(marks),
+        ]
     });
     let mut request = project.request.clone();
     request.use_isolated_worktrees = false;
@@ -424,32 +441,44 @@ fn lane_diffs(events: &[RunnerEvent]) -> Vec<(String, Vec<String>)> {
 
 /// Two lanes that write, each in a copy of its own: what each changes comes into the run's
 /// directory at the join, in lane order.
-fn two_writing_lanes(marks: &Path) -> String {
+fn two_writing_lanes(marks: &Path) -> Vec<State> {
     let marks = marks.display();
-    format!(
-        "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-    lanes:
-      - id: docs
-        steps:
-          - {{ kind: shell_command, id: docs, name: Docs, command: \"pwd > '{marks}/docs.pwd'; printf 'hello\\\\n' > docs.md\" }}
-      - id: fmt
-        steps:
-          - {{ kind: shell_command, id: fmt, name: Fmt, command: \"pwd > '{marks}/fmt.pwd'; printf 'export {{ a }};\\\\n' > app.ts\" }}
-  - kind: shell_command
-    id: ship
-    name: Ship
-    command: printf '%s|%s|%s' \"$STATUS\" \"$CHANGES\" \"$LANES\"
-    env:
-      STATUS: \"{{{{ steps.checks.status }}}}\"
-      CHANGES: \"{{{{ steps.checks.lanes.docs.changes }}}}\"
-      LANES: \"{{{{ steps.checks.lanes }}}}\"
-"
-    )
+    let mut send = shell(
+        "ship",
+        "done",
+        r#"printf '%s|%s|%s' "$STATUS" "$CHANGES" "$LANES""#,
+    );
+    send.1["invoke"]["input"]["env"] = json!({
+    "STATUS":"{{ context.checks.status }}",
+    "CHANGES":"{{ context.checks.lanes[0].changes.summary }}",
+    "LANES":"{{ context.checks.lanes[1].id }}: {{ context.checks.lanes[1].status }}, {{ context.checks.lanes[1].changes.summary }}"
+    });
+    vec![
+        parallel(
+            "checks",
+            "ship",
+            "all",
+            vec![
+                (
+                    "docs",
+                    vec![shell(
+                        "docs",
+                        "done",
+                        &format!("pwd > '{marks}/docs.pwd'; printf 'hello\\n' > docs.md"),
+                    )],
+                ),
+                (
+                    "fmt",
+                    vec![shell(
+                        "fmt",
+                        "done",
+                        &format!("pwd > '{marks}/fmt.pwd'; printf 'export {{ a }};\\n' > app.ts"),
+                    )],
+                ),
+            ],
+        ),
+        send,
+    ]
 }
 
 /// Two writing lanes each work in a copy of their own, and what each changed comes into the
@@ -477,9 +506,15 @@ fn two_writing_lanes_merge_into_the_runs_worktree() {
     // Each lane ran in a copy of its own, not in the run's worktree.
     let docs_dir = fs::read_to_string(project.marks.join("docs.pwd")).unwrap();
     let fmt_dir = fs::read_to_string(project.marks.join("fmt.pwd")).unwrap();
-    assert!(docs_dir.trim().ends_with("lane-checks-docs"), "{docs_dir}");
-    assert!(fmt_dir.trim().ends_with("lane-checks-fmt"), "{fmt_dir}");
-    let shipped = printed(&events, "ship");
+    assert!(
+        docs_dir.trim().ends_with("lane-checks-workers-docs"),
+        "{docs_dir}"
+    );
+    assert!(
+        fmt_dir.trim().ends_with("lane-checks-workers-fmt"),
+        "{fmt_dir}"
+    );
+    let shipped = printed(&events, "ship/ship");
     assert!(
         shipped.starts_with("ok|1 file changed (+1 \u{2212}0): docs.md|"),
         "{shipped}"
@@ -528,30 +563,39 @@ fn writing_lanes_merge_into_the_projects_checkout() {
 }
 
 /// Two lanes that change the same line of the same file.
-fn conflicting_lanes(marks: &Path) -> String {
-    let marks = marks.display();
-    format!(
-        "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-    lanes:
-      - id: one
-        steps:
-          - {{ kind: shell_command, id: one, name: One, command: \"printf 'export const a = 1;\\\\n' > app.ts\" }}
-      - id: two
-        steps:
-          - {{ kind: shell_command, id: two, name: Two, command: \"printf 'export const a = 2;\\\\n' > app.ts\" }}
-  - kind: shell_command
-    id: ship
-    name: Ship
-    command: \"printf '%s' \\\"$STATUS\\\" > '{marks}/ship'\"
-    env:
-      STATUS: \"{{{{ steps.checks.status }}}}\"
-"
-    )
+fn conflicting_lanes(marks: &Path) -> Vec<State> {
+    let mut send = shell(
+        "ship",
+        "done",
+        &format!(r#"printf '%s' "$STATUS" > '{}/ship'"#, marks.display()),
+    );
+    send.1["invoke"]["input"]["env"] = json!({"STATUS":"{{ context.checks.status }}"});
+    vec![
+        parallel(
+            "checks",
+            "ship",
+            "all",
+            vec![
+                (
+                    "one",
+                    vec![shell(
+                        "one",
+                        "done",
+                        "printf 'export const a = 1;\\n' > app.ts",
+                    )],
+                ),
+                (
+                    "two",
+                    vec![shell(
+                        "two",
+                        "done",
+                        "printf 'export const a = 2;\\n' > app.ts",
+                    )],
+                ),
+            ],
+        ),
+        send,
+    ]
 }
 
 /// Runs the conflicting lanes to their hold: the report, and the run's worktree.
@@ -586,28 +630,31 @@ fn a_conflict_holds_the_run_until_its_resolved_and_resumed() {
     let (report, worktree) = held_at_a_conflict(&project);
     assert_eq!(report.state(), RunExecutionState::MergeConflict);
     let conflict = report.merge_conflict.clone().expect("the conflict");
-    assert_eq!(conflict.block, "Checks");
+    assert_eq!(conflict.block, "checks/workers");
     assert_eq!(conflict.lines(), "app.ts (one, two)");
     assert_eq!(
         report.hold.cause,
-        "the lanes of parallel block 'Checks' changed app.ts (one, two) in ways that conflict"
+        "the lanes of parallel block 'checks/workers' changed app.ts (one, two) in ways that conflict"
     );
     let app = fs::read_to_string(worktree.join("app.ts")).unwrap();
     assert!(app.contains("<<<<<<< one\n"), "{app}");
     assert!(app.contains(">>>>>>> two\n"), "{app}");
     assert!(!project.marked("ship"));
-    assert!(lane_copies(&project.request).is_empty());
+    let retained = lane_copies(&project.request);
+    assert_eq!(retained.len(), 2);
 
     // Resume with the markers still there holds it again.
     let events = resume_from(&project, &report);
     assert_eq!(finished(&events).0, RunExecutionState::MergeConflict);
     assert!(!project.marked("ship"));
     let report = held_report(&events);
+    assert_eq!(lane_copies(&project.request), retained);
 
     // Once a person resolves them, it goes on.
     fs::write(worktree.join("app.ts"), "export const a = 3;\n").unwrap();
     let events = resume_from(&project, &report);
     assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+    assert!(lane_copies(&project.request).is_empty());
     assert_eq!(
         fs::read_to_string(project.marks.join("ship")).unwrap(),
         "ok"
@@ -637,16 +684,11 @@ fn keeping_a_lanes_version_resolves_the_conflict() {
     assert!(project.marked("ship"));
 }
 
-/// [`conflicting_lanes`] with `handler` as the block's `on_merge_conflict:` steps (BRUK-177): YAML
-/// lines, indented under it.
-fn resolving_lanes(marks: &Path, handler: &str) -> String {
-    conflicting_lanes(marks).replacen(
-        "    lanes:\n",
-        &format!("    on_merge_conflict:\n{handler}    lanes:\n"),
-        1,
-    )
+fn resolving_lanes(marks: &Path, resolver: State) -> Vec<State> {
+    let mut states = conflicting_lanes(marks);
+    with_resolution(&mut states[0], resolver, None);
+    states
 }
-
 /// The run's worktree.
 fn worktree_of(project: &Project) -> PathBuf {
     project
@@ -667,8 +709,15 @@ fn a_person_resolves_the_conflict_at_a_gate_in_on_merge_conflict() {
         let project = Project::new(|marks| {
             resolving_lanes(
                 marks,
-                r#"      - { kind: approval_gate, id: resolve, name: Resolve, prompt: "Resolve {{ steps.checks.conflicts }}" }
-"#,
+                invoke(
+                    "resolve",
+                    "verify",
+                    "Resolve",
+                    "bruk.gate",
+                    json!({
+                     "prompt":"Resolve {{ steps.merge_checks.files[0] }} ({{ steps.merge_checks.conflicts[0].lanes[0] }}, {{ steps.merge_checks.conflicts[0].lanes[1] }})"
+                    }),
+                ),
             )
         });
         let worktree = worktree_of(&project);
@@ -681,7 +730,7 @@ fn a_person_resolves_the_conflict_at_a_gate_in_on_merge_conflict() {
                 ..
             } = event
             {
-                assert_eq!(node_path.to_string(), "checks/resolve");
+                assert_eq!(node_path.to_string(), "checks/resolve/resolve");
                 let app = fs::read_to_string(worktree.join("app.ts")).unwrap();
                 assert!(app.contains("<<<<<<< one\n"), "{app}");
                 if resolve {
@@ -710,7 +759,7 @@ fn a_person_resolves_the_conflict_at_a_gate_in_on_merge_conflict() {
         let report = held_report(&events);
         let conflict = report.merge_conflict.clone().expect("the conflict");
         assert_eq!(conflict.lines(), "app.ts (one, two)");
-        assert_eq!(report.before.path.to_string(), "checks");
+        assert_eq!(report.before.path.to_string(), "checks/verify/verify");
 
         fs::write(worktree.join("app.ts"), "export const a = 3;\n").unwrap();
         let events = resume_from(&project, &report);
@@ -735,32 +784,36 @@ fn a_person_resolves_the_conflict_at_a_gate_in_on_merge_conflict() {
 fn a_person_decides_at_a_gate_and_a_branch_resolves_the_conflict() {
     for choice in ["two", "myself"] {
         let project = Project::new(|marks| {
-            resolving_lanes(
+            let decide = invoke(
+                "decide",
+                "verify",
+                "Decide",
+                "bruk.gate",
+                json!({
+                "prompt":"Which version of {{ steps.merge_checks.files[0] }}?",
+                "choices":[{"id":"one","label":"Keep one"},{"id":"two","label":"Keep two"},{"id":"myself","label":"I'll resolve it"}]
+                }),
+            );
+            let mut states = resolving_lanes(
                 marks,
-                r#"      - kind: approval_gate
-        id: decide
-        name: Decide
-        prompt: "Which version of {{ steps.checks.conflicts.files }}?"
-        choices:
-          - { id: one, label: Keep one }
-          - { id: two, label: Keep two }
-          - { id: myself, label: I'll resolve it }
-      - kind: branch
-        id: pick
-        name: Pick
-        cases:
-          - id: one
-            when:
-              - { step: decide, field: choice, operator: equals, expected: one }
-            steps:
-              - { kind: shell_command, id: keep_one, name: Keep one, command: "printf 'export const a = 1;\\n' > app.ts" }
-          - id: two
-            when:
-              - { step: decide, field: choice, operator: equals, expected: two }
-            steps:
-              - { kind: shell_command, id: keep_two, name: Keep two, command: "printf 'export const a = 2;\\n' > app.ts" }
-"#,
-            )
+                guarded(
+                    decide,
+                    json!([
+                     {"guard":{"type":"bruk.when","params":{"expr":"event.output.choice == 'one'"}},"target":"keep_one"},
+                     {"guard":{"type":"bruk.when","params":{"expr":"event.output.choice == 'two'"}},"target":"keep_two"},
+                     {"target":"verify"}
+                    ]),
+                ),
+            );
+            for (id, n) in [("keep_one", 1), ("keep_two", 2)] {
+                states[0].1["states"][id] = shell(
+                    id,
+                    "verify",
+                    &format!("printf 'export const a = {n};\\n' > app.ts"),
+                )
+                .1;
+            }
+            states
         });
         let mut asked = None;
         let events = run_with(project.request.clone(), |control, event| {
@@ -790,7 +843,7 @@ fn a_person_decides_at_a_gate_and_a_branch_resolves_the_conflict() {
         }
         assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
         assert_eq!(
-            ended(&events, "checks/pick/keep_two"),
+            ended(&events, "checks/keep_two/keep_two"),
             Some(RunStepStatus::Done)
         );
         assert_eq!(
@@ -809,16 +862,13 @@ fn a_person_decides_at_a_gate_and_a_branch_resolves_the_conflict() {
 #[test]
 fn a_shell_step_resolves_the_files_in_conflicts_files() {
     let project = Project::new(|marks| {
-        resolving_lanes(
-            marks,
-            r#"      - kind: shell_command
-        id: resolve
-        name: Resolve
-        command: 'for f in $FILES; do printf "export const a = 3;\n" > "$f"; done'
-        env:
-          FILES: "{{ steps.checks.conflicts.files }}"
-"#,
-        )
+        let mut resolver = shell(
+            "resolve",
+            "verify",
+            r#"printf "export const a = 3;\n" > "$FILE""#,
+        );
+        resolver.1["invoke"]["input"]["env"] = json!({"FILE":"{{ steps.merge_checks.files[0] }}"});
+        resolving_lanes(marks, resolver)
     });
     let events = run_with(project.request.clone(), |_, _| {});
     assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
@@ -837,25 +887,30 @@ fn a_shell_step_resolves_the_files_in_conflicts_files() {
 #[test]
 fn a_failing_on_merge_conflict_step_fails_the_run() {
     let project = Project::new(|marks| {
-        resolving_lanes(
-            marks,
-            r#"      - { kind: shell_command, id: resolve, name: Resolve, command: "exit 4" }
-"#,
-        )
+        let resolver = guarded(
+            shell("resolve", "verify", "exit 4"),
+            json!([
+             {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 0"}},"target":"verify"},
+             {"target":"failure"}
+            ]),
+        );
+        let mut states = resolving_lanes(marks, resolver);
+        states[0].1["states"]["failure"]["invoke"]["input"]["message"] = json!(
+            "Resolving the conflict in checks exited with status {{ steps.resolve.exit_code ?? -1 }}"
+        );
+        states
     });
     let events = run_with(project.request.clone(), |_, _| {});
     let (status, error) = finished(&events);
     assert_eq!(status, RunExecutionState::Failed);
     let error = error.unwrap();
     assert!(
-        error.starts_with(
-            "parallel block 'Checks' had a merge conflict, and its on_merge_conflict step 'Resolve' failed:"
-        ),
+        error.contains("Resolving the conflict in checks exited with status 4"),
         "{error}"
     );
     assert_eq!(
-        ended(&events, "checks/resolve"),
-        Some(RunStepStatus::Failed)
+        ended(&events, "checks/resolve/resolve"),
+        Some(RunStepStatus::Done)
     );
     assert!(!project.marked("ship"));
 }
@@ -863,36 +918,52 @@ fn a_failing_on_merge_conflict_step_fails_the_run() {
 /// Two lanes that each change `app.ts` their own way and a third that fails, under `join: pick`
 /// (BRUK-178), with `pick` as the block's `pick:` steps (YAML lines, indented under it), and `ship`
 /// after it, which marks what the block gave and the files it finds.
-fn picking_lanes(marks: &Path, pick: &str) -> String {
-    let marks = marks.display();
-    format!(
-        "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: attempts
-    name: Attempts
-    join: pick
-    lanes:
-      - id: one
-        steps:
-          - {{ kind: shell_command, id: one, name: One, command: \"printf 'export const a = 1;\\\\n' > app.ts; echo one > one.txt\" }}
-      - id: two
-        steps:
-          - {{ kind: shell_command, id: two, name: Two, command: \"printf 'export const a = 2;\\\\n' > app.ts\" }}
-      - id: broken
-        steps:
-          - {{ kind: shell_command, id: broken, name: Broken, command: \"echo broken > broken.txt; exit 1\" }}
-    pick:
-{pick}  - kind: shell_command
-    id: ship
-    name: Ship
-    command: \"printf '%s|%s' \\\"$STATUS\\\" \\\"$PICKED\\\" > '{marks}/ship'\"
-    env:
-      STATUS: \"{{{{ steps.attempts.status }}}}\"
-      PICKED: \"{{{{ steps.attempts.picked }}}}\"
-"
-    )
+fn picking_lanes(marks: &Path, picker: State) -> Vec<State> {
+    let mut send = shell(
+        "ship",
+        "done",
+        &format!(
+            r#"printf '%s|%s' "$STATUS" "$PICKED" > '{}/ship'"#,
+            marks.display()
+        ),
+    );
+    send.1["invoke"]["input"]["env"] =
+        json!({"STATUS":"{{ context.attempts.status }}","PICKED":"{{ context.attempts.picked }}"});
+    let mut block = parallel(
+        "attempts",
+        "ship",
+        "pick",
+        vec![
+            (
+                "one",
+                vec![checked(shell(
+                    "one",
+                    "done",
+                    "printf 'export const a = 1;\\n' > app.ts; echo one > one.txt",
+                ))],
+            ),
+            (
+                "two",
+                vec![checked(shell(
+                    "two",
+                    "done",
+                    "printf 'export const a = 2;\\n' > app.ts",
+                ))],
+            ),
+            (
+                "broken",
+                vec![checked(shell(
+                    "broken",
+                    "done",
+                    "echo broken > broken.txt; exit 1",
+                ))],
+            ),
+        ],
+    );
+    block.1["states"]["failure"]["invoke"]["input"]["message"] =
+        json!("Could not select a successful lane in attempts");
+    with_pick(&mut block, picker);
+    vec![block, send]
 }
 
 /// A person picks between the lanes that succeeded at a gate written `choices: lanes` (BRUK-178),
@@ -904,7 +975,15 @@ fn a_person_picks_a_lane_and_only_its_changes_come_in() {
     let project = Project::new(|marks| {
         picking_lanes(
             marks,
-            "      - { kind: approval_gate, id: choose, name: Choose, prompt: \"Which? {{ steps.attempts.lanes }}\", choices: lanes }\n",
+            invoke(
+                "choose",
+                "merge",
+                "Choose",
+                "bruk.gate",
+                json!({
+                "prompt":"Which?","choices":"lanes","lanes":"{{ context.attempts.lanes }}"
+                }),
+            ),
         )
     });
     let worktree = worktree_of(&project);
@@ -919,7 +998,7 @@ fn a_person_picks_a_lane_and_only_its_changes_come_in() {
             ..
         } = event
         {
-            assert_eq!(node_path.to_string(), "attempts/choose");
+            assert_eq!(node_path.to_string(), "attempts/choose/choose");
             assert_eq!(
                 fs::read_to_string(worktree.join("app.ts")).unwrap(),
                 "export {};\n"
@@ -937,7 +1016,10 @@ fn a_person_picks_a_lane_and_only_its_changes_come_in() {
         }
     });
     assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
-    assert!(asked.contains("broken: failed"), "{asked}");
+    assert!(
+        asked.contains("Which?") && !asked.contains("broken"),
+        "{asked}"
+    );
     // Each choice as `<id> (<label>): <path> +<added> -<removed>, …`.
     let offered: Vec<String> = offered
         .iter()
@@ -985,9 +1067,7 @@ fn a_step_that_names_no_lane_that_succeeded_fails_the_run() {
         let project = Project::new(|marks| {
             picking_lanes(
                 marks,
-                &format!(
-                    "      - {{ kind: shell_command, id: judge, name: Judge, writes: false, command: \"echo ' {named} '\" }}\n"
-                ),
+                read_only("judge", "merge", &format!("echo ' {named} '")),
             )
         });
         let worktree = worktree_of(&project);
@@ -1009,9 +1089,7 @@ fn a_step_that_names_no_lane_that_succeeded_fails_the_run() {
         assert_eq!(status, RunExecutionState::Failed);
         let error = error.unwrap();
         assert!(
-            error.contains(
-                "parallel block 'Attempts' couldn't pick a lane: its pick steps named 'broken', which isn't 'one' or 'two'"
-            ),
+            error.contains("Could not select a successful lane in attempts"),
             "{error}"
         );
         assert_eq!(
@@ -1023,38 +1101,53 @@ fn a_step_that_names_no_lane_that_succeeded_fails_the_run() {
 }
 
 /// The slow lane publishes its changes and starts another step before the fast lane finishes.
-fn writing_mirrors(marks: &Path, join: &str, fast_command: &str) -> String {
+fn writing_mirrors(marks: &Path, policy: &str, fast_command: &str) -> Vec<State> {
     let marks = marks.display();
-    format!(
-        "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: mirrors
-    name: Mirrors
-    join: {join}
-    lanes:
-      - id: slow
-        steps:
-          - {{ kind: shell_command, id: slow, name: Slow, command: \"echo slow > slow.txt\" }}
-          - {{ kind: shell_command, id: wait, name: Wait, command: \"touch '{marks}/waiting'; exec sleep 60\" }}
-      - id: fast
-        steps:
-          - {{ kind: shell_command, id: fast, name: Fast, command: \"until [ -f '{marks}/waiting' ]; do sleep 0.05; done; {fast_command}\" }}
-  - kind: shell_command
-    id: ship
-    name: Ship
-    command: ls > '{marks}/ship' && printf '%s|%s' \"$CHANGES\" \"$DIFF\"
-    env:
-      CHANGES: \"{{{{ steps.mirrors.lanes.slow.changes }}}}\"
-      DIFF: \"{{{{ steps.mirrors.lanes.slow.diff }}}}\"
-"
-    )
+    let mut send = shell(
+        "ship",
+        "done",
+        &format!(r#"ls > '{marks}/ship' && printf '%s|%s' "$CHANGES" "$DIFF""#),
+    );
+    send.1["invoke"]["input"]["env"] = json!({
+    "CHANGES":"{{ context.mirrors.lanes[0].changes.summary ?? 'no files changed' }}",
+    "DIFF":"{{ context.mirrors.lanes[0].changes.diff ?? '' }}"
+    });
+    vec![
+        parallel(
+            "mirrors",
+            "ship",
+            policy,
+            vec![
+                (
+                    "slow",
+                    vec![
+                        shell("slow", "wait", "echo slow > slow.txt"),
+                        shell(
+                            "wait",
+                            "done",
+                            &format!("touch '{marks}/waiting'; exec sleep 60"),
+                        ),
+                    ],
+                ),
+                (
+                    "fast",
+                    vec![checked(shell(
+                        "fast",
+                        "done",
+                        &format!(
+                            "until [ -f '{marks}/waiting' ]; do sleep 0.05; done; {fast_command}"
+                        ),
+                    ))],
+                ),
+            ],
+        ),
+        send,
+    ]
 }
 
 fn assert_stopped_mirror_diff(events: &[RunnerEvent]) {
     assert_eq!(
-        ended(events, "mirrors/slow/wait"),
+        ended(events, "mirrors/workers/slow/wait/wait"),
         Some(RunStepStatus::Stopped)
     );
     assert_eq!(
@@ -1075,21 +1168,20 @@ fn under_first_only_the_winners_changes_come_in() {
     let listed = fs::read_to_string(project.marks.join("ship")).unwrap();
     assert!(listed.contains("fast.txt"), "{listed}");
     assert!(!listed.contains("slow.txt"), "{listed}");
-    assert_eq!(printed(&events, "ship"), "no files changed|");
+    assert_eq!(printed(&events, "ship/ship"), "no files changed|");
     assert_stopped_mirror_diff(&events);
     assert!(lane_copies(&project.request).is_empty());
 }
 
 #[test]
 fn a_writing_lane_stopped_by_a_failure_reports_no_changes() {
-    // Under join: all, on_lane_failure defaults to cancel.
     let project =
-        Project::new(|marks| writing_mirrors(marks, "all", "echo fast > fast.txt; exit 1"));
+        Project::new(|marks| writing_mirrors(marks, "cancel", "echo fast > fast.txt; exit 1"));
     let events = run_with(project.request.clone(), |_, _| {});
     assert_eq!(finished(&events).0, RunExecutionState::Failed);
     assert_eq!(
-        ended(&events, "mirrors/fast/fast"),
-        Some(RunStepStatus::Failed)
+        ended(&events, "mirrors/workers/fast/fast/fast"),
+        Some(RunStepStatus::Done)
     );
     assert_stopped_mirror_diff(&events);
 }
@@ -1099,22 +1191,28 @@ fn a_writing_lane_stopped_by_a_failure_reports_no_changes() {
 #[test]
 fn a_failed_block_brings_nothing_in_and_its_copies_stay_as_asked() {
     let yaml = |_: &Path| {
-        "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-    on_lane_failure: wait
-    lanes:
-      - id: good
-        steps:
-          - { kind: shell_command, id: good, name: Good, command: \"echo good > good.txt\" }
-      - id: bad
-        steps:
-          - { kind: shell_command, id: bad, name: Bad, command: \"sleep 0.2; echo bad > bad.txt; exit 1\" }
-"
-        .to_owned()
+        let mut block = parallel(
+            "checks",
+            "done",
+            "all",
+            vec![
+                (
+                    "good",
+                    vec![checked(shell("good", "done", "echo good > good.txt"))],
+                ),
+                (
+                    "bad",
+                    vec![checked(shell(
+                        "bad",
+                        "done",
+                        "sleep 0.2; echo bad > bad.txt; exit 1",
+                    ))],
+                ),
+            ],
+        );
+        block.1["states"]["failure"]["invoke"]["input"]["message"] =
+            json!("lane '{{ context.checks.lanes[1].id }}' of parallel block 'Checks' failed");
+        vec![block]
     };
     for keep in [false, true] {
         let project = Project::new(yaml);
@@ -1134,13 +1232,13 @@ steps:
         if keep {
             assert_eq!(
                 lane_copies(&request),
-                ["lane-checks-bad", "lane-checks-good"]
+                ["lane-checks-workers-bad", "lane-checks-workers-good"]
             );
             let kept = request
                 .runtime_root
                 .clone()
                 .unwrap()
-                .join("lane-checks-good");
+                .join("lane-checks-workers-good");
             assert_eq!(fs::read_to_string(kept.join("good.txt")).unwrap(), "good\n");
         } else {
             assert!(lane_copies(&request).is_empty(), "keep={keep}");
@@ -1154,20 +1252,18 @@ steps:
 fn without_git_a_block_with_writing_lanes_fails_before_it_starts() {
     let project = Project::new(|marks| {
         let marks = marks.display();
-        format!(
-            "id: wf
-name: Wf
-steps:
-  - {{ kind: shell_command, id: build, name: Build, command: \"touch '{marks}/build'\" }}
-  - kind: parallel
-    id: checks
-    name: Checks
-    lanes:
-      - id: lint
-        steps:
-          - {{ kind: shell_command, id: lint, name: Lint, command: \"touch '{marks}/lint'\" }}
-"
-        )
+        vec![
+            shell("build", "checks", &format!("touch '{marks}/build'")),
+            parallel(
+                "checks",
+                "done",
+                "all",
+                vec![(
+                    "lint",
+                    vec![shell("lint", "done", &format!("touch '{marks}/lint'"))],
+                )],
+            ),
+        ]
     });
     let plain = project.marks.parent().unwrap().join("plain");
     fs::create_dir_all(&plain).unwrap();
@@ -1179,7 +1275,7 @@ steps:
     assert_eq!(status, RunExecutionState::Failed);
     let error = error.unwrap();
     assert!(
-        error.contains("parallel block 'Checks' has lanes that change files"),
+        error.contains("Parallel state 'checks/workers' has lanes that change files"),
         "{error}"
     );
     assert!(error.contains("isn't in a git repository"), "{error}");
@@ -1191,24 +1287,25 @@ steps:
 #[test]
 fn a_gate_waiting_for_a_person_takes_no_slot() {
     let project = Project::new(|marks| {
-        let marks = marks.display();
-        format!(
-            "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-    lanes:
-      - id: review
-        steps:
-          - {{ kind: approval_gate, id: review, name: Review, prompt: Go on? }}
-      - id: lint
-        steps:
-          - {{ kind: shell_command, id: lint, name: Lint, writes: false, command: \"touch '{marks}/lint'\" }}
-  - {{ kind: shell_command, id: ship, name: Ship, command: \"touch '{marks}/ship'\" }}
-"
-        )
+        vec![
+            parallel(
+                "checks",
+                "ship",
+                "all",
+                vec![
+                    ("review", vec![gate("review", "done")]),
+                    (
+                        "lint",
+                        vec![read_only(
+                            "lint",
+                            "done",
+                            &format!("touch '{}/lint'", marks.display()),
+                        )],
+                    ),
+                ],
+            ),
+            ship(marks),
+        ]
     });
     let mut request = project.request.clone();
     request.parallel_steps = 1;
@@ -1219,7 +1316,7 @@ steps:
         match event {
             RunnerEvent::ApprovalRequested { gate_id, .. } => gate = Some(gate_id.clone()),
             RunnerEvent::StepFinished { node_path, .. }
-                if node_path.to_string() == "checks/lint/lint" =>
+                if node_path.to_string() == "checks/workers/lint/lint/lint" =>
             {
                 lint_done = true;
             }
@@ -1243,24 +1340,28 @@ steps:
 #[test]
 fn a_gate_held_beside_a_step_takes_the_answer_given_while_held_at_resume() {
     let project = Project::new(|marks| {
-        let marks = marks.display();
-        format!(
-            "id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-    lanes:
-      - id: review
-        steps:
-          - {{ kind: approval_gate, id: review, name: Review, prompt: Go on? }}
-      - id: lint
-        steps:
-          - {{ kind: shell_command, id: lint, name: Lint, writes: false, command: \"sleep 0.3; if [ ! -f '{marks}/moved' ]; then touch '{marks}/moved'; git checkout -q -b moved; fi\" }}
-  - {{ kind: shell_command, id: ship, name: Ship, command: \"touch '{marks}/ship'\" }}
-"
-        )
+        vec![
+            parallel(
+                "checks",
+                "ship",
+                "all",
+                vec![
+                    ("review", vec![gate("review", "done")]),
+                    (
+                        "lint",
+                        vec![read_only(
+                            "lint",
+                            "done",
+                            &format!(
+                                "sleep 0.3; if [ ! -f '{0}/moved' ]; then touch '{0}/moved'; git checkout -q -b moved; fi",
+                                marks.display()
+                            ),
+                        )],
+                    ),
+                ],
+            ),
+            ship(marks),
+        ]
     });
     let mut gate = None;
     let events = run_with(project.request.clone(), |_, event| {
@@ -1268,8 +1369,8 @@ steps:
             gate = Some(gate_id.clone());
         }
     });
-    let (status, _) = finished(&events);
-    assert_eq!(status, RunExecutionState::Frozen);
+    let (status, error) = finished(&events);
+    assert_eq!(status, RunExecutionState::Frozen, "{error:?}");
     let gate = gate.expect("the gate asked");
     let mut resume: RunResume = events
         .iter()
@@ -1279,12 +1380,10 @@ steps:
         })
         .expect("the held run can go on");
     assert!(
-        resume
-            .positions
+        saved(&project.request)
+            .pending()
             .iter()
-            .any(|p| p.node.to_string() == "checks/review/review"),
-        "{:?}",
-        resume.positions
+            .any(|w| w.gate_id().as_ref() == Some(&gate))
     );
     assert!(!project.marked("ship"));
 
@@ -1308,33 +1407,39 @@ steps:
 fn a_failure_during_a_hold_cancels_the_held_lane_and_gate_on_resume() {
     let project = Project::new(|marks| {
         let marks = marks.display();
-        format!(
-            r#"id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-    join: all
-    on_lane_failure: cancel
-    lanes:
-      - id: review
-        steps:
-          - {{ kind: approval_gate, id: gate, name: Review, prompt: Approve? }}
-      - id: broken
-        steps:
-          - {{ kind: shell_command, id: fail, name: Fail, command: "while [ ! -f '{marks}/release' ]; do sleep 0.02; done; exit 1" }}
-      - id: held
-        steps:
-          - {{ kind: shell_command, id: move, name: Move, writes: false, command: "git checkout -q -b moved" }}
-          - {{ kind: shell_command, id: write, name: Write, command: "touch never" }}
-    on_failure:
-      then: continue
-      steps:
-        - {{ kind: shell_command, id: handle, name: Handle, command: "echo handled >> '{marks}/handled'" }}
-  - {{ kind: shell_command, id: after, name: After, command: "echo after >> '{marks}/after'" }}
-"#
+        let mut block = parallel(
+            "checks",
+            "after",
+            "cancel",
+            vec![
+                ("review", vec![gate("gate", "done")]),
+                (
+                    "broken",
+                    vec![checked(shell(
+                        "fail",
+                        "done",
+                        &format!("while [ ! -f '{marks}/release' ]; do sleep 0.02; done; exit 1"),
+                    ))],
+                ),
+                (
+                    "held",
+                    vec![
+                        read_only("move", "write", "git checkout -q -b moved"),
+                        shell("write", "done", "touch never"),
+                    ],
+                ),
+            ],
+        );
+        block.1["states"]["failure"] = shell(
+            "handle",
+            "finished",
+            &format!("echo handled >> '{marks}/handled'"),
         )
+        .1;
+        vec![
+            block,
+            shell("after", "done", &format!("echo after >> '{marks}/after'")),
+        ]
     });
     let release = project.marks.join("release");
     let mut view = WorkflowRunViewData::starting("repo", "Wf", 1);
@@ -1345,24 +1450,26 @@ steps:
     assert_eq!(finished(&events), (RunExecutionState::Frozen, None));
     assert!(!project.marked("handled"));
     let mut resume = held_report(&events).resume.unwrap();
-    let moved = resume
-        .positions
-        .iter()
-        .find(|p| p.node.to_string() == "checks/held/move")
-        .unwrap();
+    let chart = saved(&project.request);
+    assert!(chart.pending().iter().any(|w| w.invoke_id == "move"));
     assert!(
         resume
             .lane_copies
-            .contains(&moved.copies.last().unwrap().dir)
+            .iter()
+            .any(|dir| dir.ends_with("lane-checks-workers-held"))
     );
-    let gate = resume
-        .positions
+    let gate = chart
+        .pending()
         .iter()
-        .find(|p| p.node.to_string() == "checks/review/gate")
+        .find(|w| w.invoke_id == "gate")
         .unwrap();
-    let gate_index = gate.step_index.unwrap();
+    let gate_index = view
+        .steps
+        .iter()
+        .position(|step| step.node_path == gate.id.path)
+        .unwrap();
     assert_eq!(view.steps[gate_index].status, RunStepStatus::NeedsApproval);
-    let gate_id = approval_gate_id(&project.request.run_id, gate_index);
+    let gate_id = gate.gate_id().unwrap();
     resume
         .gate_answers
         .insert(gate_id.clone(), GateAnswer::Approve { note: None });
@@ -1376,7 +1483,7 @@ steps:
     });
     assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
     assert_eq!(
-        ended(&events, "checks/held/move"),
+        ended(&events, "checks/workers/held/move/move"),
         Some(RunStepStatus::Stopped)
     );
     assert_eq!(view.steps[gate_index].status, RunStepStatus::Stopped);
@@ -1392,56 +1499,83 @@ steps:
 }
 
 #[test]
-fn a_siblings_next_loop_attempt_discards_changes_without_waiting_during_a_hold() {
+fn a_siblings_result_is_buffered_until_resume_before_a_reset_and_retry() {
     let project = Project::new(|marks| {
         let marks = marks.display();
-        format!(
-            r#"id: wf
-name: Wf
-steps:
-  - kind: parallel
-    id: checks
-    name: Checks
-    lanes:
-      - id: poll
-        steps:
-          - kind: loop
-            id: poll
-            name: Poll
-            max_attempts: 2
-            wait_between: one_minute
-            discard_file_changes: true
-            steps:
-              - kind: shell_command
-                id: check
-                name: Check
-                command: "if [ -f '{marks}/retried' ]; then exit 0; fi; while [ ! -f '{marks}/release' ]; do sleep 0.02; done; touch '{marks}/retried'; echo dirty > app.ts; exit 1"
-      - id: held
-        steps:
-          - {{ kind: shell_command, id: move, name: Move, writes: false, command: "if [ ! -f '{marks}/moved' ]; then touch '{marks}/moved'; git checkout -q -b moved; fi" }}
-"#
-        )
+        let check = counted(guarded(
+            shell(
+                "check",
+                "done",
+                &format!(
+                    "if [ -f '{marks}/retried' ]; then grep -q export app.ts; exit $?; fi; while [ ! -f '{marks}/release' ]; do sleep 0.02; done; touch '{marks}/retried'; echo dirty > app.ts; exit 1"
+                ),
+            ),
+            json!([
+             {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 0"}},"target":"done"},
+             {"guard":{"type":"bruk.attempts_left","params":{"field":"attempt","limit":2}},"target":"reset"},
+             {"target":"failed"}
+            ]),
+        ));
+        vec![parallel(
+            "checks",
+            "done",
+            "all",
+            vec![
+                (
+                    "poll",
+                    vec![
+                        check,
+                        invoke("reset", "sleep", "Discard edits", "bruk.reset", json!({})),
+                        ("sleep".into(), json!({"after":{"20ms":{"target":"check"}}})),
+                    ],
+                ),
+                (
+                    "held",
+                    vec![read_only(
+                        "move",
+                        "done",
+                        &format!(
+                            "if [ ! -f '{marks}/moved' ]; then touch '{marks}/moved'; git checkout -q -b moved; fi"
+                        ),
+                    )],
+                ),
+            ],
+        )]
     });
     let release = project.marks.join("release");
     let mut request = project.request.clone();
-    let waits = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&waits);
-    request.test_hooks.loop_wait = Some(Arc::new(move |wait| recorded.lock().unwrap().push(wait)));
+
     let events = run_with(request.clone(), |control, event| {
         crate::tests::release_during_hold(control, event, "check", &release);
     });
     assert_eq!(finished(&events), (RunExecutionState::Frozen, None));
     let resume = held_report(&events).resume.unwrap();
-    let check = resume
-        .positions
+    let journal = crate::chart::standalone_journal(&request).unwrap();
+    let buffered = &journal.checkpoint().host().buffered;
+    assert_eq!(buffered.len(), 1);
+    assert_eq!(buffered[0].1.as_ref().unwrap()["exit_code"], 1);
+    let chart = saved(&request);
+    assert_eq!(chart.context()["context"]["attempt"], 1);
+    assert_eq!(chart.next_deadline(), None);
+    let file = resume
+        .lane_copies
         .iter()
-        .find(|p| p.node.to_string() == "checks/poll/poll/check")
-        .unwrap();
-    assert_eq!(check.loops.last().unwrap().attempt, 2);
-    let file = check.copies.last().unwrap().dir.join("app.ts");
-    assert_eq!(fs::read_to_string(file).unwrap(), "export {};\n");
+        .find(|dir| dir.ends_with("lane-checks-workers-poll"))
+        .unwrap()
+        .join("app.ts");
+    assert_eq!(fs::read_to_string(file).unwrap(), "dirty\n");
     request.resume = Some(resume);
     let events = run_with(request, |_, _| {});
     assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
-    assert!(waits.lock().unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(worktree_of(&project).join("app.ts")).unwrap(),
+        "export {};\n"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e,RunnerEvent::StepStarted{step_id,..} if step_id=="check"))
+            .count(),
+        1
+    );
 }

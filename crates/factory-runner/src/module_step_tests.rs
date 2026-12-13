@@ -23,12 +23,9 @@ use factory_module_api::{
 use factory_modules::{
     MemorySettings, ModuleHost, ModuleHostConfig, ModuleHostSlot, SettingsBackend,
 };
-use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween, ProjectSandboxMode};
+use factory_types::ProjectSandboxMode;
 use factory_workflows::{
-    definitions::{
-        BrukCatalog, CaseWhen, ConditionDef, DefinitionOrigin, FailureHandlerDef, HandlerThen,
-        LoopNodeDef, ModuleStepDef, ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
-    },
+    definitions::{BrukCatalog, DefinitionOrigin, WorkflowDef},
     workflow_run::{
         RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone, WorkflowRunViewData,
     },
@@ -186,40 +183,51 @@ fn init_repo(dir: &Path) {
     git(dir, &["commit", "--quiet", "-m", "init"]);
 }
 
-fn post_step(id: &str, with: serde_json::Value) -> WorkflowNodeDef {
-    module_step(id, "acme.chat/post", with)
+type State = (String, serde_json::Value);
+
+fn post_step(id: &str, next: &str, input: serde_json::Value) -> State {
+    (
+        id.into(),
+        json!({"meta":{"bruk":{"name":"Notify"}},"invoke":{
+            "id":id,"src":"module/acme.chat/post","input":input,"onDone":{"target":next}
+        }}),
+    )
 }
 
-fn module_step(id: &str, uses: &str, with: serde_json::Value) -> WorkflowNodeDef {
-    WorkflowNodeDef::ModuleStep(ModuleStepDef {
-        id: id.to_owned(),
-        name: "Notify".to_owned(),
-        uses: uses.to_owned(),
-        with: serde_json::from_value(with).unwrap(),
-        on_failure: None,
-    })
-}
-
-fn shell_with_env(id: &str, command: &str, env: &[(&str, &str)]) -> WorkflowNodeDef {
-    WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-        id: id.to_owned(),
-        name: id.to_owned(),
-        command: command.to_owned(),
-        env: env
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect(),
-        on_failure: None,
-        writes: None,
-    })
+fn shell_with_env(id: &str, next: &str, command: &str, env: &[(&str, &str)]) -> State {
+    let env: BTreeMap<_, _> = env.iter().copied().collect();
+    (
+        id.into(),
+        json!({"invoke":{"id":id,"src":"bruk.shell","input":{"command":command,"env":env},"onDone":{"target":next}}}),
+    )
 }
 
 fn request(
     repo: &Path,
-    nodes: Vec<WorkflowNodeDef>,
+    states: Vec<State>,
     runtime_root: PathBuf,
     host: &Arc<ModuleHost>,
 ) -> WorkflowRunRequest {
+    let mut catalog = BrukCatalog::builtin_only();
+    for step in host.step_types() {
+        catalog
+            .charts
+            .registry
+            .module(
+                step.module_id,
+                &step.descriptor,
+                &[Capability::AgentEnvironment],
+            )
+            .unwrap();
+    }
+    let initial = states.first().map_or("done", |s| s.0.as_str()).to_owned();
+    let mut states = serde_json::Value::Object(states.into_iter().collect());
+    states["done"] = json!({"type":"final"});
+    let source=json!({"id":"notify","meta":{"bruk":{"name":"Notify","inputs":{"prompt":{"type":"string"}}}},
+        "initial":initial,"states":states,"context":{"round":0}}).to_string();
+    let workflow =
+        WorkflowDef::parse_yaml("notify", &source, DefinitionOrigin::BuiltIn, "notify.yaml")
+            .unwrap();
     WorkflowRunRequest {
         run_id: "run-steps".to_owned(),
         run_number: 1,
@@ -227,19 +235,8 @@ fn request(
         project_name: "repo".to_owned(),
         project_root: repo.to_path_buf(),
         default_branch: "main".to_owned(),
-        workflow: WorkflowDef {
-            id: "notify".to_owned(),
-            name: "Notify".to_owned(),
-            description: String::new(),
-            draft: false,
-            inputs: BTreeMap::new(),
-            nodes,
-            max_concurrent_subagents: None,
-            origin: DefinitionOrigin::BuiltIn,
-            has_triggers: false,
-            max_parallel_steps: None,
-        },
-        catalog: BrukCatalog::builtin_only(),
+        workflow,
+        catalog,
         inputs: BTreeMap::new(),
         pull_request: None,
         checkout_retry: Default::default(),
@@ -370,10 +367,12 @@ fn a_module_step_runs_through_its_module_and_its_outputs_reach_the_steps_after_i
         vec![
             post_step(
                 "notify",
+                "echo",
                 json!({ "channel": "#builds", "message": "Working on {{ inputs.prompt }}" }),
             ),
             shell_with_env(
                 "echo",
+                "done",
                 "printf '%s|%s|%s' \"$ID\" \"$OUT\" \"$CODE\"",
                 &[
                     ("ID", "{{ steps.notify.message_id }}"),
@@ -403,17 +402,9 @@ fn a_module_step_runs_through_its_module_and_its_outputs_reach_the_steps_after_i
         Some("Working on the login page")
     );
 
-    let planned = events
-        .iter()
-        .find_map(|event| match event {
-            RunnerEvent::RunStarted { steps, .. } => Some(steps.clone()),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(planned[0].actor_badge, "Module · acme.chat/post");
-    // The step's id and kind go with it, for the step inspector's module panels.
-    assert_eq!(planned[0].step_id, "notify");
-    assert_eq!(planned[0].step_kind, "acme.chat/post");
+    // Rows are announced on actual entry, including repeat visits.
+    assert!(events.iter().any(|event|matches!(event,RunnerEvent::StepStarted{
+        step_id,actor_badge,node_path,..} if step_id=="notify" && actor_badge=="Module · acme.chat/post" && node_path.to_string()=="notify/notify")));
     // Announced again once the host said what the step type is.
     let announced: Vec<(String, String)> = events
         .iter()
@@ -462,9 +453,10 @@ fn the_runs_secrets_never_leave_a_module_step() {
     let mut req = request(
         &repo,
         vec![
-            post_step("leak", json!({ "channel": "#builds" })),
+            post_step("leak", "echo", json!({ "channel": "#builds" })),
             shell_with_env(
                 "echo",
+                "done",
                 "printf '%s' \"$ID\"",
                 &[("ID", "{{ steps.leak.message_id }}")],
             ),
@@ -491,7 +483,7 @@ fn the_runs_secrets_never_leave_a_module_step() {
 }
 
 #[test]
-fn a_failed_module_step_fails_the_run_unless_a_loop_around_it_decides() {
+fn the_same_failed_module_result_can_fail_or_repeat_by_guard() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
@@ -499,7 +491,16 @@ fn a_failed_module_step_fails_the_run_unless_a_loop_around_it_decides() {
     let events = run_with(
         request(
             &repo,
-            vec![post_step("notify", json!({ "channel": "#builds" }))],
+            vec![
+                crate::machine_tests::fixtures::guarded(
+                    post_step("notify", "done", json!({"channel":"#builds"})),
+                    json!([{"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 0"}},"target":"done"},{"target":"failed"}]),
+                ),
+                crate::machine_tests::fixtures::failure(
+                    "failed",
+                    "step 'Notify' failed: {{ steps.notify.output }}",
+                ),
+            ],
             temp.path().join("rt"),
             &host,
         ),
@@ -514,41 +515,30 @@ fn a_failed_module_step_fails_the_run_unless_a_loop_around_it_decides() {
     );
     assert_eq!(
         step_finished(&events, 0),
-        (RunStepStatus::Failed, "Channel archived".to_owned())
+        (RunStepStatus::Done, "Channel archived".to_owned())
     );
     assert_eq!(tool_calls(&events, 0)[0].1, "failed");
 
-    // In a loop, the exit conditions judge it, with the step's exit code, and out of attempts the
-    // run goes on, as the loop's `on_failure:` says.
-    let repeat = WorkflowNodeDef::Loop(LoopNodeDef {
-        id: "again".to_owned(),
-        name: "Again".to_owned(),
-        repeat: LoopRepeatMode::UntilCheckPasses,
-        max_attempts: 2,
-        wait_between: LoopWaitBetween::None,
-        pass_previous_outputs: false,
-        discard_file_changes: false,
-        stop_conditions: CaseWhen::default(),
-        exit_conditions: vec![ConditionDef {
-            step: "notify".to_owned(),
-            field: ExitField::ExitCode,
-            operator: ExitOperator::Equals,
-            expected: "0".to_owned(),
-        }],
-        steps: vec![post_step("notify", json!({ "channel": "#builds" }))],
-        on_failure: Some(FailureHandlerDef {
-            steps: Vec::new(),
-            then: Some(HandlerThen::Continue),
-        }),
-    });
+    let repeat = (
+        "again".into(),
+        json!({
+        "entry":[{"type":"bruk.increment","params":{"field":"round"}}],
+        "invoke":{"id":"notify","src":"module/acme.chat/post","input":{"channel":"#builds"},
+            "onDone":[
+                {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 0"}},"target":"done"},
+                {"guard":{"type":"bruk.attempts_left","params":{"field":"round","limit":2}},"target":"again","reenter":true},
+                {"target":"done"}]}}),
+    );
     lock(&post.requests).clear();
     let events = run_with(
         request(&repo, vec![repeat], temp.path().join("rt2"), &host),
         |_, _| {},
     );
     assert_eq!(finished(&events).0, RunExecutionState::Succeeded);
-    let attempts: Vec<Option<u32>> = lock(&post.requests).iter().map(|r| r.attempt).collect();
-    assert_eq!(attempts, [Some(1), Some(2)]);
+    let requests = lock(&post.requests);
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].operation_id.is_some());
+    assert_ne!(requests[0].operation_id, requests[1].operation_id);
 }
 
 #[test]
@@ -559,28 +549,21 @@ fn a_module_step_that_cannot_run_fails_saying_why() {
     let settings = Arc::new(MemorySettings::new());
     let (host, post) = chat_host_with(temp.path(), Behaviour::Post, settings.clone());
 
-    let error = |nodes: Vec<WorkflowNodeDef>, rt: &str| {
-        let events = run_with(
-            request(&repo, nodes, temp.path().join(rt), &host),
-            |_, _| {},
-        );
-        let (status, error) = finished(&events);
-        assert_eq!(status, RunExecutionState::Failed);
-        assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
-        error.unwrap()
+    // Invalid bindings are rejected at load, before any provider can run.
+    let error = |state: State| {
+        let req = request(&repo, vec![state], temp.path().join("invalid"), &host);
+        req.catalog
+            .charts
+            .registry
+            .compile(&req.workflow.document().unwrap())
+            .err()
+            .unwrap()
+            .to_string()
     };
-
-    assert_eq!(
-        error(vec![post_step("notify", json!({ "message": "hi" }))], "rt1"),
-        "step 'Notify' failed: the inputs of this Post update step don't fit it: channel is required"
-    );
-    assert_eq!(
-        error(
-            vec![module_step("notify", "acme.nope/post", json!({}))],
-            "rt2"
-        ),
-        "step 'Notify' failed: No module provides the step type `acme.nope/post`. Install or turn on the module it comes from, or remove the step."
-    );
+    assert!(error(post_step("notify", "done", json!({"message":"hi"}))).contains("channel"));
+    let mut missing = post_step("notify", "done", json!({}));
+    missing.1["invoke"]["src"] = json!("module/acme.nope/post");
+    assert!(error(missing).contains("acme.nope/post"));
     host.set_module_enabled("acme.chat", false).unwrap();
     assert!(
         settings
@@ -588,10 +571,7 @@ fn a_module_step_that_cannot_run_fails_saying_why() {
             .unwrap()
             .contains(&ModuleId::from_static("acme.chat"))
     );
-    assert_eq!(
-        error(vec![post_step("notify", json!({ "channel": "#a" }))], "rt3"),
-        "step 'Notify' failed: This step runs through the Chat module, which is turned off. Turn it on in Settings \u{203a} Modules."
-    );
+    assert!(error(post_step("notify", "done", json!({"channel":"#a"}))).contains("acme.chat/post"));
     assert!(lock(&post.requests).is_empty());
 }
 
@@ -604,7 +584,7 @@ fn stopping_a_run_stops_its_module_step() {
     let events = run_with(
         request(
             &repo,
-            vec![post_step("notify", json!({ "channel": "#builds" }))],
+            vec![post_step("notify", "done", json!({ "channel": "#builds" }))],
             temp.path().join("rt"),
             &host,
         ),
@@ -678,9 +658,9 @@ fn what_a_module_step_reported_costing_counts_toward_the_run() {
     let req = request(
         &repo,
         vec![
-            post_step("one", json!({ "channel": "#a" })),
-            post_step("two", json!({ "channel": "#a" })),
-            post_step("three", json!({ "channel": "#a" })),
+            post_step("one", "two", json!({ "channel": "#a" })),
+            post_step("two", "three", json!({ "channel": "#a" })),
+            post_step("three", "done", json!({ "channel": "#a" })),
         ],
         temp.path().join("rt"),
         &host,
@@ -716,7 +696,7 @@ fn a_module_step_reported_only_in_tokens_counts_them_and_no_cost() {
     let (host, _post) = chat_host(temp.path(), Behaviour::TokensOnly);
     let req = request(
         &repo,
-        vec![post_step("ask", json!({ "channel": "#a" }))],
+        vec![post_step("ask", "done", json!({ "channel": "#a" }))],
         temp.path().join("rt"),
         &host,
     );

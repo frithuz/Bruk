@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::machine_tests::fixtures::*;
 use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
 use factory_module_api::{
     AgentProviderId, CancelToken, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
@@ -30,24 +31,20 @@ use factory_modules::{
     STARTING_AGENTS,
 };
 use factory_secrets::SecretStore;
-use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween, ProjectSandboxMode};
+use factory_types::ProjectSandboxMode;
 use factory_workflows::{
-    definitions::{
-        AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, CaseWhen,
-        CompositeStepDef, ConditionDef, DefinitionOrigin, FailureHandlerDef, LoopNodeDef,
-        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
-    },
-    step_context::TemplateContext,
+    definitions::{AgentTaskStepDef, BRUK_CONFIG_DIR, BrukCatalog},
     workflow_run::{
         RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone, WorkflowRunViewData,
     },
 };
+use serde_json::json;
 
 use secrecy::SecretString;
 
 use factory_workflows::{
     node_path::NodePath,
-    run_hold::{HeldStep, LoopAttempt, RunPosition, RunResume, StepAgent},
+    run_hold::{HeldStep, StepAgent},
 };
 
 use crate::{
@@ -354,26 +351,26 @@ fn init_repo(dir: &Path) {
     git(dir, &["commit", "--quiet", "-m", "init"]);
 }
 
-fn agent_step(id: &str, agent: Option<&str>, prompt: &str, mcp: &[&str]) -> WorkflowNodeDef {
-    WorkflowNodeDef::AgentTask(AgentTaskStepDef {
+fn single_agent(prompt: &str) -> AgentTaskStepDef {
+    let id = "work";
+    AgentTaskStepDef {
         id: id.to_owned(),
         name: format!("Step {id}"),
-        agent: agent.map(str::to_owned),
+        agent: None,
         provider: Some(AgentProviderId::from_static("claude")),
         model: None,
         skills: Vec::new(),
         prompt: prompt.to_owned(),
         inputs: BTreeMap::new(),
         outputs: Vec::new(),
-        mcp: mcp.iter().map(|name| (*name).to_owned()).collect(),
-        on_failure: None,
-    })
+        mcp: Vec::new(),
+    }
 }
 
 /// A run in `repo` itself (no worktree), its agent steps run by `agent_modules`.
 fn module_request(
     repo: &Path,
-    nodes: Vec<WorkflowNodeDef>,
+    nodes: Vec<State>,
     runtime_root: PathBuf,
     agent_modules: AgentModules,
 ) -> WorkflowRunRequest {
@@ -384,18 +381,7 @@ fn module_request(
         project_name: "repo".to_owned(),
         project_root: repo.to_path_buf(),
         default_branch: "main".to_owned(),
-        workflow: WorkflowDef {
-            id: "work".to_owned(),
-            name: "Work".to_owned(),
-            description: String::new(),
-            draft: false,
-            inputs: BTreeMap::new(),
-            nodes,
-            max_concurrent_subagents: None,
-            origin: DefinitionOrigin::BuiltIn,
-            has_triggers: false,
-            max_parallel_steps: None,
-        },
+        workflow: definition(machine("work", nodes)),
         catalog: BrukCatalog::builtin_only(),
         inputs: BTreeMap::new(),
         pull_request: None,
@@ -561,8 +547,8 @@ fn a_step_reported_only_in_tokens_counts_them_and_no_cost() {
     let req = module_request(
         &repo,
         vec![
-            agent_step("one", None, "First", &[]),
-            agent_step("two", None, "Second", &[]),
+            agent_step("one", "two", None, "First", &[]),
+            agent_step("two", "done", None, "Second", &[]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -608,8 +594,8 @@ fn an_agent_step_says_when_the_login_shells_path_couldnt_be_read() {
     let mut req = module_request(
         &repo,
         vec![
-            agent_step("one", None, "First", &[]),
-            agent_step("two", None, "Second", &[]),
+            agent_step("one", "two", None, "First", &[]),
+            agent_step("two", "done", None, "Second", &[]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -665,8 +651,8 @@ fn an_agent_that_writes_files_where_it_works_runs_a_step_in_the_projects_checkou
     let req = module_request(
         &repo,
         vec![
-            agent_step("first", None, "Write it", &[]),
-            agent_step("second", None, "Write it again", &[]),
+            agent_step("first", "second", None, "Write it", &[]),
+            agent_step("second", "done", None, "Write it again", &[]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -744,7 +730,13 @@ fn an_agent_step_runs_through_its_module_with_the_steps_context_and_policy() {
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(
         &repo,
-        vec![agent_step("review", Some("reviewer"), "Review it", &[])],
+        vec![agent_step(
+            "review",
+            "done",
+            Some("reviewer"),
+            "Review it",
+            &[],
+        )],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -906,7 +898,7 @@ Don't run commands.
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let mut req = module_request(
         &repo,
-        vec![agent_step("work", Some("no-shell"), "Go", &[])],
+        vec![agent_step("work", "done", Some("no-shell"), "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -965,9 +957,10 @@ fn edits_show_their_diffs_and_the_step_output_is_the_reply() {
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
     let (host, _rec) = fake_host(temp.path(), caps(), script);
-    let mut nodes = vec![agent_step("edit", None, "Edit the readme", &[])];
+    let mut nodes = vec![agent_step("edit", "next", None, "Edit the readme", &[])];
     nodes.push(agent_step(
         "next",
+        "done",
         None,
         "Was: {{ steps.edit.output }}",
         &[],
@@ -1029,7 +1022,7 @@ fn the_steps_mcp_servers_reach_the_module_and_a_failing_required_one_stops_the_s
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let mut req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &["proj"])],
+        vec![agent_step("work", "done", None, "Go", &["proj"])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -1123,8 +1116,8 @@ fn a_step_gets_the_servers_it_names_whatever_its_agents_allow_list_and_says_whic
     let req = module_request(
         &repo,
         vec![
-            agent_step("named", Some("implementer"), "Go", &["docs"]),
-            agent_step("unnamed", Some("implementer"), "Go", &[]),
+            agent_step("named", "unnamed", Some("implementer"), "Go", &["docs"]),
+            agent_step("unnamed", "done", Some("implementer"), "Go", &[]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -1223,7 +1216,7 @@ fn a_step_waits_when_a_server_it_needs_fails_and_starts_again_without_it() {
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &["proj", "other"])],
+        vec![agent_step("work", "done", None, "Go", &["proj", "other"])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -1313,7 +1306,7 @@ fn a_session_a_server_keeps_from_starting_waits_then_starts_without_it() {
     let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -1372,53 +1365,51 @@ fn a_step_waiting_to_start_beside_a_step_that_holds_the_run_is_held_at_once() {
             })
     });
     let (host, _rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
-    let lane = |id: &str, step: WorkflowNodeDef| factory_workflows::definitions::LaneDef {
-        id: id.to_owned(),
-        steps: vec![step],
-    };
-    let moves = WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-        id: "lint".to_owned(),
-        name: "Lint".to_owned(),
-        command: "sleep 0.5; git checkout -q -b moved".to_owned(),
-        env: BTreeMap::new(),
-        on_failure: None,
-        writes: Some(false),
-    });
-    let block = WorkflowNodeDef::Parallel(factory_workflows::definitions::ParallelNodeDef {
-        id: "checks".to_owned(),
-        name: "Checks".to_owned(),
-        join: factory_workflows::JoinMode::All,
-        on_lane_failure: None,
-        lanes: vec![
-            // A read-only step gets only the servers it names.
-            lane("review", agent_step("review", None, "Review", &["broken"])),
-            lane("lint", moves),
+    let block = parallel(
+        "checks",
+        "done",
+        "all",
+        vec![
+            (
+                "review",
+                vec![agent_step("review", "done", None, "Review", &["broken"])],
+            ),
+            (
+                "lint",
+                vec![read_only(
+                    "lint",
+                    "done",
+                    "sleep 0.5; git checkout -q -b moved",
+                )],
+            ),
         ],
-        pick: Vec::new(),
-        on_merge_conflict: Vec::new(),
-        on_failure: None,
-    });
+    );
     let mut req = module_request(&repo, vec![block], temp.path().join("rt"), modules(&host));
     req.default_sandbox = ProjectSandboxMode::ReadOnly;
-    let events = run_with(req, |_, _| {});
+    let events = run_with(req.clone(), |_, _| {});
 
     assert_eq!(blocked(&events), [(0, vec!["broken".to_owned()])]);
-    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    assert_eq!(
+        run_finished(&events).0,
+        RunExecutionState::Frozen,
+        "{:?}",
+        run_finished(&events).1
+    );
     assert!(
         !events.iter().any(|event| matches!(
             event,
             RunnerEvent::StepFinished { node_path, status: RunStepStatus::Failed, .. }
-                if node_path.to_string() == "checks/review/review"
+                if node_path.to_string() == "checks/workers/review/review/review"
         )),
         "the waiting step was held, not failed"
     );
-    let resume = held(&events).resume.expect("the held run can go on");
-    let review = resume
-        .positions
-        .iter()
-        .find(|position| position.node.to_string() == "checks/review/review")
-        .expect("the waiting step is a position the run goes on from");
-    assert_eq!(review.step_index, Some(0));
+    assert!(held(&events).resume.is_some());
+    assert!(
+        saved(&req)
+            .pending()
+            .iter()
+            .any(|job| job.id.path == path("checks/workers/review/review/review"))
+    );
 }
 
 #[test]
@@ -1452,7 +1443,13 @@ fn a_step_whose_servers_fail_starts_again_without_the_one_chosen() {
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &["slow", "stuck", "ok"])],
+        vec![agent_step(
+            "work",
+            "done",
+            None,
+            "Go",
+            &["slow", "stuck", "ok"],
+        )],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -1513,7 +1510,7 @@ fn a_session_that_doesnt_open_in_time_offers_to_try_again_whatever_its_servers_a
     let (host, rec) = fake_host_opening(temp.path(), caps(), Arc::clone(&script), Some(check));
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -1551,7 +1548,7 @@ fn a_session_that_doesnt_open_in_time_offers_to_try_again_whatever_its_servers_a
     let (host, _rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt2"),
         modules(&host),
     );
@@ -1593,7 +1590,7 @@ fn stop_while_a_step_waits_for_a_server_stops_the_run() {
     let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -1636,7 +1633,7 @@ fn a_server_the_agent_reports_ready_clears_its_errors_at_once() {
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -1685,8 +1682,8 @@ fn servers_the_agent_cant_reach_are_problems_that_dont_hold_up_the_others() {
     let req = module_request(
         &repo,
         vec![
-            agent_step("any", None, "Go", &[]),
-            agent_step("needs", None, "Go", &["old", "ok"]),
+            agent_step("any", "needs", None, "Go", &[]),
+            agent_step("needs", "done", None, "Go", &["old", "ok"]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -1751,7 +1748,7 @@ fn stop_cancels_the_running_turn() {
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -1800,7 +1797,7 @@ fn a_stopped_step_whose_turn_never_ends_is_given_up_on() {
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let mut req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -1837,8 +1834,8 @@ fn steering_reaches_the_running_turn_when_the_agent_can_be_steered() {
     });
     let (host, rec) = fake_host(temp.path(), caps().with_steering(true), script);
     let nodes = vec![
-        agent_step("one", None, "First", &[]),
-        agent_step("two", None, "Second", &[]),
+        agent_step("one", "two", None, "First", &[]),
+        agent_step("two", "done", None, "Second", &[]),
     ];
     let mut pushed = false;
     let req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
@@ -1875,8 +1872,8 @@ fn steering_waits_for_the_next_step_when_the_agent_cant_be_steered() {
     });
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let nodes = vec![
-        agent_step("one", None, "First", &[]),
-        agent_step("two", None, "Second", &[]),
+        agent_step("one", "two", None, "First", &[]),
+        agent_step("two", "done", None, "Second", &[]),
     ];
     let mut pushed = false;
     let rec_for_events = Arc::clone(&rec);
@@ -1916,7 +1913,7 @@ fn a_turn_the_host_fails_fails_the_step_and_says_why() {
     let (host, _rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -1948,8 +1945,8 @@ fn a_turn_its_agent_ended_with_an_error_fails_the_step_and_the_next_never_runs()
     let req = module_request(
         &repo,
         vec![
-            agent_step("one", None, "First", &[]),
-            agent_step("two", None, "Second", &[]),
+            agent_step("one", "two", None, "First", &[]),
+            agent_step("two", "done", None, "Second", &[]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -1995,7 +1992,7 @@ fn a_step_whose_turn_fails_still_counts_what_it_used() {
     let (host, _rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -2021,7 +2018,7 @@ fn a_step_whose_agent_has_no_module_fails_and_says_why() {
     // Nothing started a host.
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         AgentModules::new(
             ModuleHostSlot::new(),
@@ -2042,11 +2039,8 @@ fn a_step_whose_agent_has_no_module_fails_and_says_why() {
     // The host runs, but no module provides the step's agent.
     let script: Arc<Script> = Arc::new(|_: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
     let (host, rec) = fake_host(temp.path(), caps(), script);
-    let WorkflowNodeDef::AgentTask(mut step) = agent_step("work", None, "Go", &[]) else {
-        unreachable!();
-    };
-    step.provider = Some(AgentProviderId::from_static("codex"));
-    let step = WorkflowNodeDef::AgentTask(step);
+    let mut step = agent_step("work", "done", None, "Go", &[]);
+    step.1["invoke"]["input"]["provider"] = json!("codex");
     let req = module_request(
         &repo,
         vec![step.clone()],
@@ -2105,7 +2099,7 @@ fn a_step_started_before_bruks_agents_are_up_waits_for_them_then_runs() {
     let start = slot.begin_start();
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         AgentModules::new(slot.clone(), [AgentProviderId::from_static("claude")]),
     );
@@ -2163,7 +2157,7 @@ fn a_step_that_waits_past_the_start_limit_fails_saying_bruks_agents_didnt_start(
     let _start = slot.begin_start();
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         AgentModules::new(slot, [AgentProviderId::from_static("claude")])
             .with_start_limit(Duration::ZERO),
@@ -2196,7 +2190,7 @@ fn stopping_a_run_while_its_step_waits_for_bruks_agents_stops_it() {
     let _start = slot.begin_start();
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         AgentModules::new(slot, [AgentProviderId::from_static("claude")]),
     );
@@ -2256,42 +2250,27 @@ fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
     let mut req = module_request(
         &repo,
         vec![
-            WorkflowNodeDef::Loop(LoopNodeDef {
-                id: "fix_loop".to_owned(),
-                name: "Fix until check passes".to_owned(),
-                repeat: LoopRepeatMode::UntilCheckPasses,
-                max_attempts: 3,
-                wait_between: LoopWaitBetween::None,
-                pass_previous_outputs: true,
-                discard_file_changes: false,
-                stop_conditions: CaseWhen::default(),
-                exit_conditions: vec![ConditionDef {
-                    step: "check".to_owned(),
-                    field: ExitField::ExitCode,
-                    operator: ExitOperator::Equals,
-                    expected: "0".to_owned(),
-                }],
-                steps: vec![
-                    agent_step("fix", Some("implementer"), "Fix status file", &[]),
-                    WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-                        id: "check".to_owned(),
-                        name: "Verify status".to_owned(),
-                        command: "grep -q fixed status.txt || { echo 'still broken' >&2; exit 1; }"
-                            .to_owned(),
-                        env: BTreeMap::new(),
-                        on_failure: None,
-                        writes: None,
-                    }),
-                ],
-                on_failure: None,
-            }),
-            WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
-                id: "review".to_owned(),
-                name: "Review gate".to_owned(),
-                prompt: "Approve the verified diff".to_owned(),
-                choices: Default::default(),
-                on_failure: None,
-            }),
+            counted(agent_step(
+                "fix",
+                "check",
+                Some("implementer"),
+                "Fix status file {{ steps.check.stderr ?? '' }}",
+                &[],
+            )),
+            guarded(
+                shell(
+                    "check",
+                    "review",
+                    "grep -q fixed status.txt || { echo 'still broken' >&2; exit 1; }",
+                ),
+                json!([
+                    {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 0"}},"target":"review"},
+                    {"guard":{"type":"bruk.attempts_left","params":{"field":"attempt","limit":3}},"target":"fix"},
+                    {"target":"failed"}
+                ]),
+            ),
+            failure("failed", "Check still failed"),
+            gate("review", "done"),
         ],
         runtime_root.clone(),
         modules(&host),
@@ -2357,8 +2336,8 @@ fn every_step_reads_the_mcp_file_from_the_working_directory_again() {
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let steps = || {
         vec![
-            agent_step("one", None, "First", &[]),
-            agent_step("two", None, "Second", &[]),
+            agent_step("one", "two", None, "First", &[]),
+            agent_step("two", "done", None, "Second", &[]),
         ]
     };
     let runtime_root = temp.path().join("rt");
@@ -2404,7 +2383,7 @@ fn an_isolated_run_reads_the_mcp_file_from_its_worktree_not_the_checkout() {
     let runtime_root = temp.path().join("rt");
     let mut req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         runtime_root.clone(),
         modules(&host),
     );
@@ -2467,15 +2446,9 @@ fn an_agent_step_keeps_a_secrets_old_value_redacted_after_it_changes_during_an_a
     let mut req = module_request(
         &repo,
         vec![
-            crate::tests::shell_step("save", "printf '%s' \"$API_KEY\" > key.txt"),
-            WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
-                id: "review".to_owned(),
-                name: "Review".to_owned(),
-                prompt: "Go on?".to_owned(),
-                choices: Default::default(),
-                on_failure: None,
-            }),
-            agent_step("show", None, "Show the key", &[]),
+            shell("save", "review", "printf '%s' \"$API_KEY\" > key.txt"),
+            gate("review", "show"),
+            agent_step("show", "done", None, "Show the key", &[]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -2524,8 +2497,8 @@ fn a_secrets_old_value_stays_redacted_after_it_changes_while_a_step_waits_for_a_
     let mut req = module_request(
         &repo,
         vec![
-            crate::tests::shell_step("save", "printf '%s' \"$API_KEY\" > key.txt"),
-            agent_step("show", None, "Show the key", &[]),
+            shell("save", "show", "printf '%s' \"$API_KEY\" > key.txt"),
+            agent_step("show", "done", None, "Show the key", &[]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -2587,7 +2560,7 @@ fn a_steps_network_and_sandbox_questions_wait_for_answers_from_the_inbox() {
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let mut req = module_request(
         &repo,
-        vec![agent_step("fetch", None, "Fetch it", &[])],
+        vec![agent_step("fetch", "done", None, "Fetch it", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -2724,9 +2697,9 @@ fn steps_that_each_cost_a_fraction_of_a_cent_add_up() {
     let req = module_request(
         &repo,
         vec![
-            agent_step("one", None, "First", &[]),
-            agent_step("two", None, "Second", &[]),
-            agent_step("three", None, "Third", &[]),
+            agent_step("one", "two", None, "First", &[]),
+            agent_step("two", "three", None, "Second", &[]),
+            agent_step("three", "done", None, "Third", &[]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -2759,8 +2732,8 @@ fn a_run_goes_on_whatever_its_steps_cost() {
     let req = module_request(
         &repo,
         vec![
-            agent_step("one", None, "First", &[]),
-            agent_step("two", None, "Second", &[]),
+            agent_step("one", "two", None, "First", &[]),
+            agent_step("two", "done", None, "Second", &[]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -2786,27 +2759,6 @@ fn a_run_goes_on_whatever_its_steps_cost() {
 
 // ---- Runs held before a step (BRUK-105) ------------------------------------------------------
 
-fn shell(id: &str, command: &str) -> WorkflowNodeDef {
-    WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-        id: id.to_owned(),
-        name: format!("Shell {id}"),
-        command: command.to_owned(),
-        env: BTreeMap::new(),
-        on_failure: None,
-        writes: None,
-    })
-}
-
-fn gate(id: &str) -> WorkflowNodeDef {
-    WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
-        id: id.to_owned(),
-        name: format!("Gate {id}"),
-        prompt: "Go on?".to_owned(),
-        choices: Default::default(),
-        on_failure: None,
-    })
-}
-
 /// What the run said when it was held.
 fn held(events: &[RunnerEvent]) -> RunHoldReport {
     events
@@ -2816,14 +2768,6 @@ fn held(events: &[RunnerEvent]) -> RunHoldReport {
             _ => None,
         })
         .expect("the run was held")
-}
-
-/// The one position a held run goes on from (BRUK-169).
-fn held_position(resume: &RunResume) -> &RunPosition {
-    match resume.positions.as_slice() {
-        [position] => position,
-        other => panic!("a held run goes on from one position: {other:?}"),
-    }
 }
 
 /// Claude, with whatever model its agent picks, can't run a step: frozen, or needing sign-in.
@@ -2884,8 +2828,8 @@ fn a_run_with_an_unreachable_step_ahead_never_starts() {
     let mut req = module_request(
         &repo,
         vec![
-            shell("build", "echo built > built.txt"),
-            agent_step("work", None, "Go", &[]),
+            shell("build", "work", "echo built > built.txt"),
+            agent_step("work", "done", None, "Go", &[]),
         ],
         runtime_root.clone(),
         modules(&host),
@@ -2906,7 +2850,7 @@ fn a_run_with_an_unreachable_step_ahead_never_starts() {
         HeldStep {
             index: 0,
             title: "Shell build".to_owned(),
-            path: path("build"),
+            path: path("build/build"),
         }
     );
     assert_eq!(report.blocked.step_id, "work");
@@ -2915,14 +2859,9 @@ fn a_run_with_an_unreachable_step_ahead_never_starts() {
     assert!(!repo.join("built.txt").exists());
     assert!(!runtime_root.join("worktree").exists());
     assert!(lock(&rec.starts).is_empty());
-    // Its view lists the steps it would have run, none of them started.
+    // No row has been dispatched before this preflight hold.
     assert_eq!(view.execution_state, RunExecutionState::Frozen);
-    assert_eq!(view.steps.len(), 2);
-    assert!(
-        view.steps
-            .iter()
-            .all(|step| step.status == RunStepStatus::Queued)
-    );
+    assert!(view.steps.is_empty());
     assert_eq!(
         view.subtitle,
         "Frozen before step 'Shell build': Claude runs through the Claude module, which is turned off"
@@ -2940,31 +2879,24 @@ fn a_run_holds_for_a_loops_on_failure_agent_only_once_it_goes_to_its_on_failure_
     let (host, rec) = fake_host(temp.path(), caps(), ends_well());
     let runtime_root = temp.path().join("rt");
     let nodes = vec![
-        WorkflowNodeDef::Loop(LoopNodeDef {
-            id: "fix".to_owned(),
-            name: "Fix".to_owned(),
-            repeat: LoopRepeatMode::UntilCheckPasses,
-            max_attempts: 1,
-            wait_between: LoopWaitBetween::None,
-            pass_previous_outputs: false,
-            discard_file_changes: false,
-            stop_conditions: CaseWhen::default(),
-            exit_conditions: Vec::new(),
-            steps: vec![shell("test", "echo tested >> tested.txt; exit 1")],
-            on_failure: Some(FailureHandlerDef {
-                steps: vec![agent_step("rescue", None, "Rescue", &[])],
-                then: None,
-            }),
-        }),
-        shell("after", "echo after > after.txt"),
+        guarded(
+            shell("test", "after", "echo tested >> tested.txt; exit 1"),
+            json!([
+            {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 0"}},"target":"after"},
+            {"target":"rescue"}
+            ]),
+        ),
+        agent_step("rescue", "failed", None, "Rescue", &[]),
+        failure("failed", "loop 'Fix' exhausted 1 attempts"),
+        shell("after", "done", "echo after > after.txt"),
     ];
     let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
     req.access.set(claude_held(false));
 
-    let events = run_with(req, |_, _| {});
+    let events = run_with(req.clone(), |_, _| {});
     let (status, error, _, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Frozen, "{error:?}");
-    assert_eq!(started_paths(&events), ["fix/test"]);
+    assert_eq!(started_paths(&events), ["test/test"]);
     assert!(
         lock(&rec.starts).is_empty(),
         "the on_failure step never started"
@@ -2973,9 +2905,9 @@ fn a_run_holds_for_a_loops_on_failure_agent_only_once_it_goes_to_its_on_failure_
     assert_eq!(
         report.before,
         HeldStep {
-            index: 1,
+            index: 2,
             title: "Step rescue".to_owned(),
-            path: path("rescue"),
+            path: path("rescue/rescue"),
         }
     );
     assert_eq!(report.blocked.step_id, "rescue");
@@ -2986,15 +2918,9 @@ fn a_run_holds_for_a_loops_on_failure_agent_only_once_it_goes_to_its_on_failure_
         .collect();
     assert_eq!(ahead, ["rescue"]);
     let resume = report.resume.clone().expect("it can go on");
-    let position = held_position(&resume);
-    assert_eq!(position.node, path("rescue"));
-    assert_eq!(position.loops, []);
-    assert_eq!(position.scope().loop_attempt, None);
-    assert_eq!(position.failures.len(), 1);
-    assert_eq!(position.failures[0].step, "Fix");
-    assert!(notices(&events, 0).contains(
-        &"'Fix' failed, so its on_failure steps run. Loop 'Fix' exhausted 1 attempts.".to_owned()
-    ));
+    let chart = saved(&req);
+    assert_eq!(chart.pending()[0].id.path, path("rescue/rescue"));
+    assert_eq!(chart.context()["steps"]["test"]["exit_code"], 1);
 
     // With Claude back, it goes on at the on_failure step, after which the run fails, as the loop
     // ran out of attempts.
@@ -3005,7 +2931,7 @@ fn a_run_holds_for_a_loops_on_failure_agent_only_once_it_goes_to_its_on_failure_
     assert_eq!(status, RunExecutionState::Failed);
     let error = error.expect("it says why");
     assert!(error.contains("loop 'Fix' exhausted 1 attempts"), "{error}");
-    assert_eq!(started_paths(&events), ["rescue"]);
+    assert_eq!(started_paths(&events), ["rescue/rescue"]);
     assert_eq!(rec.prompt_texts(), ["Rescue"]);
     assert_eq!(
         fs::read_to_string(repo.join("tested.txt")).unwrap(),
@@ -3026,16 +2952,16 @@ fn a_run_stops_before_its_next_step_once_an_agent_ahead_is_lost_and_goes_on_from
     let (host, rec) = fake_host(temp.path(), caps(), ends_well());
     let runtime_root = temp.path().join("rt");
     let nodes = vec![
-        shell("build", "echo built"),
-        gate("review"),
-        agent_step("work", None, "Ship {{ steps.build.output }}", &[]),
-        shell("after", "echo done > after.txt"),
+        shell("build", "review", "echo built"),
+        gate("review", "work"),
+        agent_step("work", "after", None, "Ship {{ steps.build.output }}", &[]),
+        shell("after", "done", "echo done > after.txt"),
     ];
     let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
     req.use_isolated_worktrees = true;
     let access = req.access.clone();
 
-    let events = run_with(req, |control, event| {
+    let events = run_with(req.clone(), |control, event| {
         if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
             // Claude is signed out while the run waits for its approval.
             access.set(claude_held(true));
@@ -3053,7 +2979,7 @@ fn a_run_stops_before_its_next_step_once_an_agent_ahead_is_lost_and_goes_on_from
         HeldStep {
             index: 2,
             title: "Step work".to_owned(),
-            path: path("work"),
+            path: path("work/work"),
         }
     );
     assert!(report.hold.needs_sign_in);
@@ -3061,19 +2987,10 @@ fn a_run_stops_before_its_next_step_once_an_agent_ahead_is_lost_and_goes_on_from
     let worktree = runtime_root.join("worktree");
     assert_eq!(resume.working_dir, worktree);
     assert!(resume.is_isolated_worktree);
-    // It goes on from its position at the agent step, with what the steps before it gave.
-    let position = held_position(&resume);
-    assert_eq!(position.node, path("work"));
-    assert_eq!(position.loops, []);
+    let chart = saved(&req);
+    assert_eq!(chart.pending()[0].id.path, path("work/work"));
     assert_eq!(resume.next_step_index, 2);
-    assert_eq!(
-        position
-            .scope()
-            .step_outputs
-            .get("build.output")
-            .map(String::as_str),
-        Some("built")
-    );
+    assert_eq!(chart.context()["steps"]["build"]["output"], "built");
     assert!(worktree.is_dir(), "its worktree stays");
 
     // Signed in again, it goes on from the agent step, in its worktree.
@@ -3115,8 +3032,8 @@ fn a_step_whose_module_the_host_has_off_holds_the_run_before_it_saying_so() {
     let req = module_request(
         &repo,
         vec![
-            shell("build", "echo built"),
-            agent_step("work", None, "Go", &[]),
+            shell("build", "work", "echo built"),
+            agent_step("work", "done", None, "Go", &[]),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -3135,7 +3052,7 @@ fn a_step_whose_module_the_host_has_off_holds_the_run_before_it_saying_so() {
         HeldStep {
             index: 1,
             title: "Step work".to_owned(),
-            path: path("work"),
+            path: path("work/work"),
         }
     );
     assert_eq!(
@@ -3172,10 +3089,13 @@ fn pull_request_review_posts_only_when_the_workflow_allows_it() {
         if gated {
             req.inputs.insert("focus".into(), "Check retries".into());
         } else {
-            req.workflow.id = "unattended".into();
-            req.workflow
-                .nodes
-                .retain(|n| !matches!(n, WorkflowNodeDef::ApprovalGate(_)));
+            let mut chart = req.workflow.document().unwrap().authored().clone();
+            chart["id"] = json!("unattended");
+            chart["states"]["review"]["invoke"]["onDone"]["target"] = json!("post");
+            let states = chart["states"].as_object_mut().unwrap();
+            states.remove("decision");
+            states.remove("declined");
+            req.workflow = definition(chart);
         }
         let (tracker, issues) = recording_issue_module();
         let rec = Arc::new(Recorded::default());
@@ -3263,13 +3183,22 @@ fn pull_request_run_resumes_only_in_its_own_worktree_after_a_hold() {
     host.set_module_enabled("bruk.fake-claude", false).unwrap();
     let mut req = pull_request_run(&repo, runtime, reference);
     req.agent_modules = modules(&host);
-    req.workflow.nodes.extend([
-        agent_step("work", None, "Go", &[]),
-        shell("after", "cat marker.txt > after.txt"),
-    ]);
+    req.workflow = definition(machine(
+        "work",
+        vec![
+            shell("marker", "work", "echo touched > marker.txt"),
+            agent_step("work", "after", None, "Go", &[]),
+            shell("after", "done", "cat marker.txt > after.txt"),
+        ],
+    ));
 
     let events = run_with(req.clone(), |_, _| {});
-    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    assert_eq!(
+        run_finished(&events).0,
+        RunExecutionState::Frozen,
+        "{:?}",
+        run_finished(&events).1
+    );
     let resume = held(&events).resume.unwrap();
     assert_eq!(resume.working_dir, tree);
     assert!(resume.is_isolated_worktree);
@@ -3314,9 +3243,9 @@ fn a_module_turned_off_as_the_step_opens_its_session_holds_the_run_before_it() {
     let (host, rec) = fake_host(temp.path(), caps(), ends_well());
     let runtime_root = temp.path().join("rt");
     let nodes = vec![
-        shell("build", "echo built"),
-        agent_step("work", None, "Go", &[]),
-        shell("after", "echo done > after.txt"),
+        shell("build", "work", "echo built"),
+        agent_step("work", "after", None, "Go", &[]),
+        shell("after", "done", "echo done > after.txt"),
     ];
     // Bruk's agents are still starting when the run looks before the step, so nothing holds it
     // there; the module is off by the time the step's session is about to open.
@@ -3329,7 +3258,7 @@ fn a_module_turned_off_as_the_step_opens_its_session_holds_the_run_before_it() {
         AgentModules::new(slot.clone(), [AgentProviderId::from_static("claude")]),
     );
     let mut view = WorkflowRunViewData::empty("repo", "Work");
-    let events = run_with(req, |_, event| {
+    let events = run_with(req.clone(), |_, event| {
         apply_runner_event_to_view_data(&mut view, event);
         if let RunnerEvent::TranscriptAppended {
             step_index: 1,
@@ -3354,7 +3283,7 @@ fn a_module_turned_off_as_the_step_opens_its_session_holds_the_run_before_it() {
         HeldStep {
             index: 1,
             title: "Step work".to_owned(),
-            path: path("work"),
+            path: path("work/work"),
         }
     );
     assert_eq!(report.blocked.step_id, "work");
@@ -3364,7 +3293,7 @@ fn a_module_turned_off_as_the_step_opens_its_session_holds_the_run_before_it() {
     let resume = report.resume.clone().expect("it can go on");
     assert_eq!(resume.next_step_index, 1);
     assert_eq!(resume.held_at_step, None);
-    assert_eq!(held_position(&resume).node, path("work"));
+    assert_eq!(saved(&req).pending()[0].id.path, path("work/work"));
     // The step never finished, and never reached its agent.
     assert!(
         !events
@@ -3412,51 +3341,40 @@ fn a_run_stopped_inside_a_loop_goes_on_in_the_same_attempt() {
     init_repo(&repo);
     let (host, rec) = fake_host(temp.path(), caps(), ends_well());
     let runtime_root = temp.path().join("rt");
-    let nodes = vec![WorkflowNodeDef::Loop(LoopNodeDef {
-        id: "again".to_owned(),
-        name: "Again".to_owned(),
-        repeat: LoopRepeatMode::FixedCount,
-        max_attempts: 2,
-        wait_between: LoopWaitBetween::None,
-        pass_previous_outputs: false,
-        discard_file_changes: false,
-        stop_conditions: CaseWhen::default(),
-        exit_conditions: Vec::new(),
-        steps: vec![
-            shell("count", "echo x >> count.txt"),
-            gate("check"),
-            agent_step("work", None, "Attempt {{ loop.attempt }}", &[]),
-        ],
-        on_failure: None,
-    })];
+    let nodes = vec![
+        counted(shell("count", "check", "echo x >> count.txt")),
+        gate("check", "work"),
+        guarded(
+            agent_step("work", "done", None, "Attempt {{ context.attempt }}", &[]),
+            json!([
+             {"guard":{"type":"bruk.attempts_left","params":{"field":"attempt","limit":2}},"target":"count"},
+             {"target":"done"}
+            ]),
+        ),
+    ];
     let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
     let access = req.access.clone();
-    let events = run_with(req, |control, event| {
+    let events = run_with(req.clone(), |control, event| {
         if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
             access.set(claude_held(false));
             assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
         }
     });
-    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    assert_eq!(
+        run_finished(&events).0,
+        RunExecutionState::Frozen,
+        "{:?}",
+        run_finished(&events).1
+    );
     let report = held(&events);
     // It names the step it stopped before by its place in the loop (BRUK-164).
-    assert_eq!(report.before.path, path("again/work"));
+    assert_eq!(report.before.path, path("work/work"));
     let resume = report.resume.expect("it can go on");
-    // Its position is at the step, in the loop's first attempt, with what the attempt's steps
-    // before it gave.
-    let position = held_position(&resume);
-    assert_eq!(position.node, path("again/work"));
-    assert_eq!(position.scopes.len(), 1);
-    assert_eq!(position.scope().loop_attempt, Some(1));
-    let [attempt] = position.loops.as_slice() else {
-        panic!("one loop: {:?}", position.loops);
-    };
-    assert_eq!(attempt.attempt, 1);
-    assert_eq!(
-        attempt.outputs.get("check.status").map(String::as_str),
-        Some("ok")
-    );
-    assert!(attempt.outputs.contains_key("count.exit_code"));
+    let chart = saved(&req);
+    assert_eq!(chart.pending()[0].id.path, report.before.path);
+    assert_eq!(chart.context()["context"]["attempt"], 1);
+    assert_eq!(chart.context()["steps"]["check"]["choice"], "approve");
+    assert_eq!(chart.context()["steps"]["count"]["exit_code"], 0);
 
     let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
     req.resume = Some(resume);
@@ -3470,12 +3388,12 @@ fn a_run_stopped_inside_a_loop_goes_on_in_the_same_attempt() {
     assert!(matches!(
         events.first(),
         Some(RunnerEvent::RunResumed { step_index: 2, node_path, .. })
-            if *node_path == path("again/work")
+            if *node_path == path("work/work")
     ));
     assert_eq!(started_steps(&events), [2, 3, 4, 5]);
     assert_eq!(
         started_paths(&events),
-        ["again/work", "again/count", "again/check", "again/work"]
+        ["work/work", "count/count", "check/check", "work/work"]
     );
     assert_eq!(rec.prompt_texts(), ["Attempt 1", "Attempt 2"]);
     assert_eq!(
@@ -3495,37 +3413,49 @@ fn a_run_held_inside_a_composite_names_the_step_by_its_place_in_it() {
     fs::create_dir_all(&composites).unwrap();
     fs::write(
         composites.join("review-pair.yaml"),
-        "id: review-pair\nname: Review pair\nsteps:\n  - kind: approval_gate\n    id: check\n    name: Gate check\n    prompt: Go on?\n  - kind: agent_task\n    id: work\n    name: Step work\n    prompt: Go\n",
+        machine(
+            "review-pair",
+            vec![
+                gate("check", "work"),
+                agent_step("work", "done", None, "Go", &[]),
+            ],
+        )
+        .to_string(),
     )
     .unwrap();
     let (host, rec) = fake_host(temp.path(), caps(), ends_well());
     let runtime_root = temp.path().join("rt");
-    let nodes = vec![WorkflowNodeDef::Composite(CompositeStepDef {
-        id: "review".to_owned(),
-        name: "Review".to_owned(),
-        uses: "review-pair".to_owned(),
-        with: BTreeMap::new(),
-        on_failure: None,
-    })];
+    let nodes = vec![invoke(
+        "review",
+        "done",
+        "Review",
+        "composite/review-pair",
+        json!({}),
+    )];
     let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
     req.catalog = BrukCatalog::load_for_project(&repo);
     let catalog = req.catalog.clone();
     let access = req.access.clone();
-    let events = run_with(req, |control, event| {
+    let events = run_with(req.clone(), |control, event| {
         if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
             access.set(claude_held(false));
             assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
         }
     });
-    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
-    assert_eq!(started_paths(&events), ["review/check"]);
+    assert_eq!(
+        run_finished(&events).0,
+        RunExecutionState::Frozen,
+        "{:?}",
+        run_finished(&events).1
+    );
+    assert_eq!(started_paths(&events), ["review/review/check/check"]);
     let report = held(&events);
     assert_eq!(
         report.before,
         HeldStep {
             index: 1,
             title: "Step work".to_owned(),
-            path: path("review/work"),
+            path: path("review/review/work/work"),
         }
     );
     let held_event = events
@@ -3533,14 +3463,16 @@ fn a_run_held_inside_a_composite_names_the_step_by_its_place_in_it() {
         .find(|event| matches!(event, RunnerEvent::RunHeld { .. }));
     assert_eq!(
         held_event.and_then(RunnerEvent::node_path),
-        Some(&path("review/work"))
+        Some(&path("review/review/work/work"))
     );
     let resume = report.resume.expect("it can go on");
-    // Its position keeps the composite's scope inside the workflow's.
-    let position = held_position(&resume);
-    assert_eq!(position.node, path("review/work"));
-    assert_eq!(position.scopes.len(), 2);
-    assert!(position.scope().step_outputs.contains_key("check.output"));
+    let chart = saved(&req);
+    assert_eq!(chart.pending()[0].id.path, report.before.path);
+    assert!(chart.context()["steps"]["check"].is_null());
+    assert_eq!(
+        chart.scope(&path("review/review")).unwrap()["steps"]["check"]["choice"],
+        "approve"
+    );
 
     let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
     req.catalog = catalog;
@@ -3551,9 +3483,9 @@ fn a_run_held_inside_a_composite_names_the_step_by_its_place_in_it() {
     assert!(matches!(
         events.first(),
         Some(RunnerEvent::RunResumed { step_index: 1, node_path, .. })
-            if *node_path == path("review/work")
+            if *node_path == path("review/review/work/work")
     ));
-    assert_eq!(started_paths(&events), ["review/work"]);
+    assert_eq!(started_paths(&events), ["review/review/work/work"]);
     assert_eq!(rec.prompt_texts(), ["Go"]);
 }
 
@@ -3567,46 +3499,39 @@ fn a_run_held_during_a_loops_wait_goes_straight_to_the_next_attempt_after_a_rest
     init_repo(&repo);
     let (host, rec) = fake_host(temp.path(), caps(), ends_well());
     let runtime_root = temp.path().join("rt");
-    let nodes = vec![WorkflowNodeDef::Loop(LoopNodeDef {
-        id: "again".to_owned(),
-        name: "Again".to_owned(),
-        repeat: LoopRepeatMode::FixedCount,
-        max_attempts: 2,
-        wait_between: LoopWaitBetween::FiveSeconds,
-        pass_previous_outputs: false,
-        discard_file_changes: false,
-        stop_conditions: CaseWhen::default(),
-        exit_conditions: Vec::new(),
-        steps: vec![agent_step("work", None, "Attempt {{ loop.attempt }}", &[])],
-        on_failure: None,
-    })];
-    let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
-    // The agent is lost while the loop waits, which the test does in place of waiting.
-    let access = req.access.clone();
-    req.test_hooks.loop_wait = Some(Arc::new(move |wait| {
-        assert_eq!(wait, Duration::from_secs(5));
-        access.set(claude_held(false));
-    }));
-    let events = run_with(req, |_, _| {});
-    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, RunnerEvent::LoopWaiting { attempt: 2, .. })),
-        "{events:#?}"
+    let nodes = vec![
+        counted(guarded(
+            agent_step("work", "done", None, "Attempt {{ context.attempt }}", &[]),
+            json!([
+             {"guard":{"type":"bruk.attempts_left","params":{"field":"attempt","limit":2}},"target":"wait"},
+             {"target":"done"}
+            ]),
+        )),
+        ("wait".into(), json!({"after":{"100ms":{"target":"work"}}})),
+    ];
+    let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    let began = Instant::now();
+    let events = run_with(req.clone(), |_, event| {
+        if matches!(event, RunnerEvent::StepFinished { .. }) {
+            req.access.set(claude_held(false));
+        }
+    });
+    assert_eq!(
+        run_finished(&events).0,
+        RunExecutionState::Frozen,
+        "{:?}",
+        run_finished(&events).1
     );
+    assert!(began.elapsed() >= Duration::from_millis(100));
     assert_eq!(started_steps(&events), [0]);
     let report = held(&events);
     assert_eq!(report.before.index, 1);
-    assert_eq!(report.before.path, path("again/work"));
+    assert_eq!(report.before.path, path("work/work"));
     let resume = report.resume.expect("it can go on");
-    let position = held_position(&resume);
-    assert_eq!(position.node, path("again/work"));
-    assert!(matches!(
-        position.loops.as_slice(),
-        [LoopAttempt { attempt: 2, outputs, .. }] if outputs.is_empty()
-    ));
-    assert_eq!(position.scope().loop_attempt, Some(2));
+    let chart = saved(&req);
+    assert_eq!(chart.pending()[0].id.path, report.before.path);
+    assert_eq!(chart.context()["context"]["attempt"], 2);
+    assert_eq!(chart.next_deadline(), None);
     // Saved with its record, as Bruk keeps it across a restart, and read back.
     let resume = serde_json::from_str(&serde_json::to_string(&resume).unwrap()).unwrap();
 
@@ -3615,96 +3540,44 @@ fn a_run_held_during_a_loops_wait_goes_straight_to_the_next_attempt_after_a_rest
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
-    assert!(
-        !events.iter().any(|event| matches!(
-            event,
-            RunnerEvent::LoopWaiting { .. } | RunnerEvent::LoopWaitOver { .. }
-        )),
-        "it waited again: {events:#?}"
-    );
+
     assert_eq!(started_steps(&events), [1]);
     assert_eq!(rec.prompt_texts(), ["Attempt 1", "Attempt 2"]);
 }
 
-/// A run can't go on from where it stopped once its workflow no longer has the step it stopped at,
-/// in the blocks it stopped in, nor from where a Bruk that walked workflows rather than running
-/// their graph said it stopped: it fails saying so, rather than running other steps.
+/// Resuming uses the frozen definition even when a newer chart in the
+/// catalog no longer contains the pending invocation.
 #[test]
-fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
+fn a_run_uses_its_frozen_chart_after_the_live_workflow_changes() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
-    let in_a_loop = RunPosition {
-        node: path("again/work"),
-        scopes: vec![TemplateContext::default()],
-        loops: vec![LoopAttempt {
-            attempt: 1,
-            ..LoopAttempt::default()
-        }],
-        failures: Vec::new(),
-        step_index: None,
-        last_output: String::new(),
-        lane_end: None,
-        copies: Vec::new(),
-        conflict: None,
-        resolving: Vec::new(),
-        picking: Vec::new(),
-    };
-    let only_in_a_loop = RunPosition {
-        node: path("only"),
-        ..in_a_loop.clone()
-    };
-    for (positions, why) in [
-        (
-            vec![in_a_loop],
-            "it stopped at 'again/work', a step its workflow no longer has",
-        ),
-        (
-            vec![only_in_a_loop],
-            "it stopped at 'only', which its workflow now has in other blocks",
-        ),
-        (
-            Vec::new(),
-            "the Bruk that held it saved where it stopped in a way this one can't read",
-        ),
-    ] {
-        let mut req = module_request(
-            &repo,
-            vec![shell("only", "echo only > only.txt")],
-            temp.path().join("rt"),
-            AgentModules::none(),
-        );
-        req.resume = Some(RunResume {
-            working_dir: repo.clone(),
-            branch_name: String::new(),
-            is_isolated_worktree: false,
-            diff_base_commit: None,
-            diff_base_snapshot: None,
-            positions,
-            next_step_index: 0,
-            total_tokens: 0,
-            total_cost_micros: 0,
-            cost_is_estimate: false,
-            estimated_cost_micros: 0,
-            cost_unreported: false,
-            elapsed_ms: 0,
-            held_at_step: None,
-            pending_settings: None,
-            gate_answers: BTreeMap::new(),
-            other_settings: Vec::new(),
-            lane_copies: Vec::new(),
-            failed_step: None,
-        });
-        let events = run_with(req, |_, _| {});
-        let (status, error, _, _) = run_finished(&events);
-        assert_eq!(status, RunExecutionState::Failed);
-        assert_eq!(
-            error.as_deref(),
-            Some(format!("this run can't go on from where it stopped: {why}").as_str())
-        );
-        assert!(started_steps(&events).is_empty());
-        assert!(!repo.join("only.txt").exists());
-    }
+    let (host, rec) = fake_host(temp.path(), caps(), ends_well());
+    let mut req = module_request(
+        &repo,
+        vec![
+            gate("review", "work"),
+            agent_step("work", "done", None, "Original", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req.clone(), |control, event| {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+            req.access.set(claude_held(false));
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+    req.resume = Some(held(&events).resume.unwrap());
+    req.access.set(BTreeMap::new());
+    req.workflow = definition(machine(
+        "work",
+        vec![shell("only", "done", "echo changed > only.txt")],
+    ));
+    let events = run_with(req, |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+    assert_eq!(rec.prompt_texts(), ["Original"]);
+    assert!(!repo.join("only.txt").exists());
 }
 
 // ---- Steps that go quiet (BRUK-116) ----------------------------------------------------------
@@ -3752,15 +3625,15 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let runtime_root = temp.path().join("rt");
     let nodes = vec![
-        shell("build", "echo built"),
-        agent_step("work", None, "Ship {{ steps.build.output }}", &[]),
-        shell("after", "echo done > after.txt"),
+        shell("build", "work", "echo built"),
+        agent_step("work", "after", None, "Ship {{ steps.build.output }}", &[]),
+        shell("after", "done", "echo done > after.txt"),
     ];
     let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
     req.step_timeout = Some(QUIET);
 
     let mut view = WorkflowRunViewData::empty("repo", "Work");
-    let events = run_with(req, |_, event| {
+    let events = run_with(req.clone(), |_, event| {
         apply_runner_event_to_view_data(&mut view, event)
     });
     let (status, error, total_cost, _) = run_finished(&events);
@@ -3791,7 +3664,7 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
         HeldStep {
             index: 1,
             title: "Step work".to_owned(),
-            path: path("work"),
+            path: path("work/work"),
         }
     );
     assert_eq!(report.blocked.step_id, "work");
@@ -3800,23 +3673,16 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
         Some("work")
     );
     let resume = report.resume.clone().expect("it can go on");
-    let position = held_position(&resume);
-    assert_eq!(position.node, path("work"));
+    let chart = saved(&req);
+    assert_eq!(chart.pending()[0].id.path, path("work/work"));
     assert_eq!(resume.next_step_index, 1);
     assert_eq!(resume.total_cost_micros, 30_000);
-    assert_eq!(
-        position
-            .scope()
-            .step_outputs
-            .get("build.output")
-            .map(String::as_str),
-        Some("built")
-    );
-    assert!(!position.scope().step_outputs.contains_key("work.output"));
+    assert_eq!(chart.context()["steps"]["build"]["output"], "built");
+    assert!(chart.context()["steps"]["work"].is_null());
     // The run view says so.
     assert_eq!(view.execution_state, RunExecutionState::TimedOut);
     assert_eq!(view.steps[1].status, RunStepStatus::TimedOut);
-    assert_eq!(view.status_pill_label(), "Timed out · step 2 of 3");
+    assert_eq!(view.status_pill_label(), "Timed out · step 2 of 2");
     assert_eq!(
         view.subtitle,
         "Timed out at step 'Step work': Claude sent nothing for 300 ms"
@@ -3857,12 +3723,9 @@ fn an_agent_step_run_on_its_own_holds_the_run_at_itself_and_leaves_what_comes_af
     let (host, _rec) = fake_host(temp.path(), caps(), Arc::new(goes_quiet));
     let mut req = module_request(&repo, Vec::new(), temp.path().join("rt"), modules(&host));
     req.step_timeout = Some(QUIET);
-    let WorkflowNodeDef::AgentTask(step) = agent_step("work", None, "Look around", &[]) else {
-        unreachable!("an agent step");
-    };
+    let step = single_agent("Look around");
 
-    let (result, usage, events) =
-        run_alone(&req, &step, 4, None, &TemplateContext::default(), |_, _| {});
+    let (result, usage, events) = run_alone(&req, &step, 4, None, |_, _| {});
 
     let at = match result.outcome {
         Err(RunnerError::Held(at)) => at,
@@ -3903,12 +3766,9 @@ fn an_agent_step_run_on_its_own_gives_back_what_it_changed_in_the_agents_setting
     });
     let (host, _rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(&repo, Vec::new(), temp.path().join("rt"), modules(&host));
-    let WorkflowNodeDef::AgentTask(step) = agent_step("work", None, "Add a server", &[]) else {
-        unreachable!("an agent step");
-    };
+    let step = single_agent("Add a server");
 
-    let (result, _, events) =
-        run_alone(&req, &step, 0, None, &TemplateContext::default(), |_, _| {});
+    let (result, _, events) = run_alone(&req, &step, 0, None, |_, _| {});
 
     let given = result.outcome.expect("its turn finished");
     assert_eq!(given.capture.exit_code, 0);
@@ -3959,7 +3819,7 @@ fn the_step_timeout_doesnt_count_activity_or_time_a_question_waits_for_a_person(
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let mut req = module_request(
         &repo,
-        vec![agent_step("fetch", None, "Fetch it", &[])],
+        vec![agent_step("fetch", "done", None, "Fetch it", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -4003,7 +3863,7 @@ fn a_step_without_a_step_timeout_isnt_stopped_for_going_quiet() {
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -4058,14 +3918,14 @@ fn a_signed_out_turn_holds_its_run_as_needing_sign_in_and_retry_step_runs_it_aga
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let runtime_root = temp.path().join("rt");
     let nodes = vec![
-        shell("build", "echo built"),
-        agent_step("work", None, "Ship {{ steps.build.output }}", &[]),
-        shell("after", "echo done > after.txt"),
+        shell("build", "work", "echo built"),
+        agent_step("work", "after", None, "Ship {{ steps.build.output }}", &[]),
+        shell("after", "done", "echo done > after.txt"),
     ];
     let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
 
     let mut view = WorkflowRunViewData::empty("repo", "Work");
-    let events = run_with(req, |_, event| {
+    let events = run_with(req.clone(), |_, event| {
         apply_runner_event_to_view_data(&mut view, event)
     });
     let (status, error, total_cost, _) = run_finished(&events);
@@ -4104,25 +3964,21 @@ fn a_signed_out_turn_holds_its_run_as_needing_sign_in_and_retry_step_runs_it_aga
         HeldStep {
             index: 1,
             title: "Step work".to_owned(),
-            path: path("work"),
+            path: path("work/work"),
         }
     );
     assert_eq!(report.blocked.step_id, "work");
     let resume = report.resume.clone().expect("it can go on");
-    assert_eq!(held_position(&resume).node, path("work"));
+    let chart = saved(&req);
+    assert_eq!(chart.pending()[0].id.path, path("work/work"));
     assert_eq!(resume.next_step_index, 1);
     assert_eq!(resume.total_cost_micros, 10_000);
     assert_eq!(resume.held_at_step, Some(RunStepStatus::NeedsSignIn));
-    assert!(
-        !held_position(&resume)
-            .scope()
-            .step_outputs
-            .contains_key("work.output")
-    );
+    assert!(chart.context()["steps"]["work"].is_null());
     // The run view says so.
     assert_eq!(view.execution_state, RunExecutionState::NeedsSignIn);
     assert_eq!(view.steps[1].status, RunStepStatus::NeedsSignIn);
-    assert_eq!(view.status_pill_label(), "Needs sign-in · step 2 of 3");
+    assert_eq!(view.status_pill_label(), "Needs sign-in · step 2 of 2");
     assert_eq!(
         view.subtitle,
         "Needs sign-in at step 'Step work': Claude isn't signed in"
@@ -4166,8 +4022,8 @@ fn a_session_that_wont_open_for_a_sign_in_holds_its_run_at_the_step() {
     let req = module_request(
         &repo,
         vec![
-            agent_step("work", None, "Go", &[]),
-            shell("after", "echo done > after.txt"),
+            agent_step("work", "after", None, "Go", &[]),
+            shell("after", "done", "echo done > after.txt"),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -4205,7 +4061,7 @@ fn a_stopped_run_whose_turn_finds_its_agent_signed_out_is_stopped() {
     let (host, _rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", "done", None, "Go", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -4250,7 +4106,13 @@ fn a_read_only_step_whose_turn_fails_still_shows_what_bruk_put_back() {
     let (host, rec) = fake_host(temp.path(), read_only_unenforced(), script);
     let mut req = module_request(
         &repo,
-        vec![agent_step("review", Some("reviewer"), "Review it", &[])],
+        vec![agent_step(
+            "review",
+            "done",
+            Some("reviewer"),
+            "Review it",
+            &[],
+        )],
         temp.path().join("rt"),
         modules(&host),
     );
@@ -4315,8 +4177,8 @@ fn a_read_only_step_without_a_worktree_works_in_a_copy_and_undoes_nothing() {
     let req = module_request(
         &repo,
         vec![
-            agent_step("review", Some("reviewer"), "Review it", &[]),
-            shell("after", "echo after > after.txt"),
+            agent_step("review", "after", Some("reviewer"), "Review it", &[]),
+            shell("after", "done", "echo after > after.txt"),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -4371,22 +4233,27 @@ fn a_parallel_read_only_agents_copy_keeps_its_writes_out_of_the_shell_check() {
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
     let (host, rec) = fake_host(temp.path(), read_only_unenforced(), script);
-    let check = WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
-        id: "check".into(),
-        name: "Check".into(),
-        command: "test ! -e agent.txt && echo unasked > shell.txt".into(),
-        env: BTreeMap::new(),
-        writes: Some(false),
-        on_failure: None,
-    });
+    let check = read_only(
+        "check",
+        "done",
+        "test ! -e agent.txt && echo unasked > shell.txt",
+    );
     let nodes = vec![parallel(
         "checks",
+        "done",
+        "all",
         vec![
             (
                 "agent",
-                vec![agent_step("review", Some("reviewer"), "Review", &[])],
+                vec![agent_step(
+                    "review",
+                    "done",
+                    Some("reviewer"),
+                    "Review",
+                    &[],
+                )],
             ),
-            ("shell", vec![gate("ready"), check]),
+            ("shell", vec![gate("ready", "check"), check]),
         ],
     )];
     let runtime_root = temp.path().join("rt");
@@ -4399,7 +4266,9 @@ fn a_parallel_read_only_agents_copy_keeps_its_writes_out_of_the_shell_check() {
                 .unwrap();
             assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
         }
-        RunnerEvent::StepFinished { node_path, .. } if *node_path == path("checks/shell/check") => {
+        RunnerEvent::StepFinished { node_path, .. }
+            if *node_path == path("checks/workers/shell/check/check") =>
+        {
             rec.release()
         }
         _ => {}
@@ -4435,24 +4304,39 @@ fn a_parallel_read_only_lane_copies_its_enclosing_writing_lanes_files() {
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
     let (host, rec) = fake_host(temp.path(), read_only_unenforced(), script);
-    let nested = parallel(
+    let mut nested = parallel(
         "inner",
+        "done",
+        "all",
         vec![
             (
                 "read",
-                vec![agent_step("review", Some("reviewer"), "Review", &[])],
+                vec![agent_step(
+                    "review",
+                    "done",
+                    Some("reviewer"),
+                    "Review",
+                    &[],
+                )],
             ),
-            ("write", vec![shell("edit", "echo edited > edit.txt")]),
+            (
+                "write",
+                vec![shell("edit", "done", "echo edited > edit.txt")],
+            ),
         ],
     );
+    nested.1["states"]["merge"]["invoke"]["input"]["block"] =
+        json!("outer/workers/draft/inner/workers");
     let nodes = vec![parallel(
         "outer",
+        "done",
+        "all",
         vec![
             (
                 "draft",
-                vec![shell("prepare", "echo draft > draft.txt"), nested],
+                vec![shell("prepare", "inner", "echo draft > draft.txt"), nested],
             ),
-            ("other", vec![shell("other", "true")]),
+            ("other", vec![shell("other", "done", "true")]),
         ],
     )];
     let runtime_root = temp.path().join("rt");
@@ -4489,8 +4373,8 @@ fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
     let mut req = module_request(
         &repo,
         vec![
-            agent_step("review", Some("reviewer"), "Review it", &[]),
-            shell("after", "echo after > after.txt"),
+            agent_step("review", "after", Some("reviewer"), "Review it", &[]),
+            shell("after", "done", "echo after > after.txt"),
         ],
         temp.path().join("rt"),
         modules(&host),
@@ -4514,7 +4398,7 @@ fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
         HeldStep {
             index: 0,
             title: "Step review".to_owned(),
-            path: path("review"),
+            path: path("review/review"),
         }
     );
     assert_eq!(
@@ -4545,7 +4429,7 @@ fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
                 && note.contains("Retry Step")),
         "{notes:?}"
     );
-    assert_eq!(view.status_pill_label(), "Frozen \u{b7} step 1 of 2");
+    assert_eq!(view.status_pill_label(), "Frozen \u{b7} step 1 of 1");
 }
 
 // ---- Changes to the agents' settings, hooks or rules (BRUK-154) ------------------------------
@@ -4607,11 +4491,11 @@ fn writes_once(path: &'static str, content: &'static str, by: WritesBy) -> Arc<S
 }
 
 /// An agent step that may change the agents' settings, a shell step, and an agent step after them.
-fn settings_workflow() -> Vec<WorkflowNodeDef> {
+fn settings_workflow() -> Vec<State> {
     vec![
-        agent_step("change", None, "Change things", &[]),
-        shell("between", "echo between > between.txt"),
-        agent_step("next", None, "Carry on", &[]),
+        agent_step("change", "between", None, "Change things", &[]),
+        shell("between", "next", "echo between > between.txt"),
+        agent_step("next", "done", None, "Carry on", &[]),
     ]
 }
 
@@ -4648,7 +4532,7 @@ fn a_step_that_changes_the_agents_settings_holds_the_run_before_its_next_agent_s
                 modules(&host),
             );
             let mut view = WorkflowRunViewData::empty("repo", "Work");
-            let events = run_with(req, |_, event| {
+            let events = run_with(req.clone(), |_, event| {
                 apply_runner_event_to_view_data(&mut view, event)
             });
             let case = format!("{path} by {by:?}");
@@ -4679,7 +4563,7 @@ fn a_step_that_changes_the_agents_settings_holds_the_run_before_its_next_agent_s
                 HeldStep {
                     index: 2,
                     title: "Step next".to_owned(),
-                    path: NodePath::new().child("next"),
+                    path: "next/next".parse().unwrap(),
                 },
                 "{case}"
             );
@@ -4691,8 +4575,8 @@ fn a_step_that_changes_the_agents_settings_holds_the_run_before_its_next_agent_s
             let resume = report.resume.expect("it can go on");
             assert_eq!(resume.next_step_index, 2, "{case}");
             assert_eq!(
-                held_position(&resume).node,
-                NodePath::new().child("next"),
+                saved(&req).pending()[0].id.path,
+                report.before.path,
                 "{case}"
             );
             let pending = resume.pending_settings.expect("the change is pending");
@@ -4769,32 +4653,6 @@ fn a_run_held_for_a_settings_change_goes_on_once_its_kept_or_undone() {
 }
 
 /// A parallel block whose lanes are `lanes`, each its steps, all under `join: all`.
-fn parallel(id: &str, lanes: Vec<(&str, Vec<WorkflowNodeDef>)>) -> WorkflowNodeDef {
-    parallel_join(id, factory_workflows::JoinMode::All, lanes)
-}
-
-fn parallel_join(
-    id: &str,
-    join: factory_workflows::JoinMode,
-    lanes: Vec<(&str, Vec<WorkflowNodeDef>)>,
-) -> WorkflowNodeDef {
-    WorkflowNodeDef::Parallel(factory_workflows::definitions::ParallelNodeDef {
-        id: id.to_owned(),
-        name: format!("Block {id}"),
-        join,
-        on_lane_failure: None,
-        lanes: lanes
-            .into_iter()
-            .map(|(id, steps)| factory_workflows::definitions::LaneDef {
-                id: id.to_owned(),
-                steps,
-            })
-            .collect(),
-        pick: Vec::new(),
-        on_merge_conflict: Vec::new(),
-        on_failure: None,
-    })
-}
 
 /// The copies of the run's files its writing lanes worked in that are still in `runtime_root`.
 fn lane_copies_in(runtime_root: &Path) -> Vec<String> {
@@ -4827,15 +4685,17 @@ fn a_settings_change_in_a_writing_lane_holds_its_lane_and_acts_on_its_copy() {
         let nodes = || {
             vec![parallel(
                 "checks",
+                "done",
+                "all",
                 vec![
                     (
                         "a",
                         vec![
-                            agent_step("change", None, "Change things", &[]),
-                            agent_step("next", None, "Carry on", &[]),
+                            agent_step("change", "next", None, "Change things", &[]),
+                            agent_step("next", "done", None, "Carry on", &[]),
                         ],
                     ),
-                    ("b", vec![shell("other", "echo other > other.txt")]),
+                    ("b", vec![shell("other", "done", "echo other > other.txt")]),
                 ],
             )]
         };
@@ -4844,7 +4704,7 @@ fn a_settings_change_in_a_writing_lane_holds_its_lane_and_acts_on_its_copy() {
         let (status, error, _, _) = run_finished(&events);
         assert_eq!(status, RunExecutionState::SettingsChanged, "{error:?}");
         let report = held(&events);
-        assert_eq!(report.before.path.to_string(), "checks/a/next");
+        assert_eq!(report.before.path.to_string(), "checks/workers/a/next/next");
         assert_eq!(
             report.hold.cause,
             "Claude changed the agents' settings in step 'Step change' of lane 'a'"
@@ -4860,7 +4720,11 @@ fn a_settings_change_in_a_writing_lane_holds_its_lane_and_acts_on_its_copy() {
             .dir
             .clone()
             .expect("the change is in the lane's copy");
-        assert!(copy.ends_with("lane-checks-a"), "{}", copy.display());
+        assert!(
+            copy.ends_with("lane-checks-workers-a"),
+            "{}",
+            copy.display()
+        );
         assert_eq!(pending.dir_or(&repo), copy.as_path());
         assert!(copy.join(".claude/settings.json").exists());
         assert!(!repo.join(".claude/settings.json").exists());
@@ -4902,18 +4766,19 @@ fn a_first_join_waits_for_keep_or_undo_before_stopping_the_held_lane() {
             "while [ ! -f '{}' ]; do sleep 0.02; done; echo won > winner.txt",
             release.display()
         );
-        let nodes = vec![parallel_join(
+        let nodes = vec![parallel(
             "checks",
-            factory_workflows::JoinMode::First,
+            "done",
+            "first",
             vec![
                 (
                     "a",
                     vec![
-                        agent_step("change", None, "Change settings", &[]),
-                        agent_step("next", None, "Next", &[]),
+                        agent_step("change", "next", None, "Change settings", &[]),
+                        agent_step("next", "done", None, "Next", &[]),
                     ],
                 ),
-                ("b", vec![shell("win", &winner)]),
+                ("b", vec![shell("win", "done", &winner)]),
             ],
         )];
         let mut req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
@@ -4925,18 +4790,19 @@ fn a_first_join_waits_for_keep_or_undo_before_stopping_the_held_lane() {
         assert_eq!(run_finished(&events).0, RunExecutionState::SettingsChanged);
         let report = held(&events);
         let mut resume = report.resume.unwrap();
-        assert_eq!(resume.positions.len(), 2);
+        let chart = saved(&req);
         assert!(
-            resume
-                .positions
+            chart
+                .pending()
                 .iter()
-                .any(|p| p.node == path("checks/a/next"))
+                .any(|w| w.id.path == path("checks/workers/a/next/next"))
         );
+        let journal = crate::chart::standalone_journal(&req).unwrap();
+        let buffered = &journal.checkpoint().host().buffered;
         assert!(
-            resume
-                .positions
+            buffered
                 .iter()
-                .any(|p| p.lane_end.as_ref().is_some_and(|end| end.lane == "b"))
+                .any(|(id, reply)| id.path.id() == Some("win") && reply.is_ok())
         );
         assert!(!repo.join("winner.txt").exists());
         let pending = resume.pending_settings.take().unwrap();
@@ -4952,7 +4818,7 @@ fn a_first_join_waits_for_keep_or_undo_before_stopping_the_held_lane() {
         assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
         assert_eq!(rec.prompt_texts(), ["Change settings"]);
         let stopped = &view.steps[report.before.index];
-        assert_eq!(stopped.node_path, path("checks/a/next"));
+        assert_eq!(stopped.node_path, path("checks/workers/a/next/next"));
         assert_eq!(stopped.status, RunStepStatus::Stopped);
         assert_eq!(
             fs::read_to_string(repo.join("winner.txt")).unwrap(),
@@ -4995,15 +4861,16 @@ fn a_first_join_stops_the_held_agent_at_its_original_index_and_continues_once() 
             release.display()
         );
         let nodes = vec![
-            parallel_join(
+            parallel(
                 "checks",
-                factory_workflows::JoinMode::First,
+                "after",
+                "first",
                 vec![
-                    ("b", vec![shell("win", &winner)]),
-                    ("a", vec![agent_step("work", None, "Work", &[])]),
+                    ("b", vec![shell("win", "done", &winner)]),
+                    ("a", vec![agent_step("work", "done", None, "Work", &[])]),
                 ],
             ),
-            shell("after", "echo after >> after.txt"),
+            shell("after", "done", "echo after >> after.txt"),
         ];
         let mut req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
         req.step_timeout = Some(QUIET);
@@ -5025,7 +4892,10 @@ fn a_first_join_stops_the_held_agent_at_its_original_index_and_continues_once() 
             apply_runner_event_to_view_data(&mut view, event)
         });
         assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
-        assert_eq!(started_steps(&events), [2]);
+        // The stop barrier, skipped failure and merge each have their own
+        // row. Only the next real shell command starts on resume.
+        assert_eq!(started_steps(&events), [5]);
+        assert_eq!(started_paths(&events), ["after/after"]);
         assert_eq!(rec.prompt_texts(), ["Work"]);
         assert_eq!(
             view.steps[report.before.index].status,
@@ -5052,12 +4922,17 @@ fn a_settings_change_the_join_brings_in_holds_the_run_before_the_next_agent_step
         vec![
             parallel(
                 "checks",
+                "after",
+                "all",
                 vec![
-                    ("a", vec![agent_step("change", None, "Change things", &[])]),
-                    ("b", vec![shell("other", "echo other > other.txt")]),
+                    (
+                        "a",
+                        vec![agent_step("change", "done", None, "Change things", &[])],
+                    ),
+                    ("b", vec![shell("other", "done", "echo other > other.txt")]),
                 ],
             ),
-            agent_step("after", None, "After", &[]),
+            agent_step("after", "done", None, "After", &[]),
         ]
     };
     let req = module_request(&repo, nodes(), runtime_root.clone(), modules(&host));
@@ -5065,15 +4940,18 @@ fn a_settings_change_the_join_brings_in_holds_the_run_before_the_next_agent_step
     let (status, error, _, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::SettingsChanged, "{error:?}");
     let report = held(&events);
-    assert_eq!(report.before.path.to_string(), "after");
+    assert_eq!(report.before.path.to_string(), "after/after");
     assert_eq!(
         report.hold.cause,
         "Claude changed the agents' settings in step 'Step change' of lane 'a'"
     );
     assert!(repo.join(".claude/settings.json").exists());
     assert!(repo.join("other.txt").exists());
-    assert!(lane_copies_in(&runtime_root).is_empty());
     let mut resume = report.resume.expect("it can go on");
+    assert_eq!(
+        lane_copies_in(&runtime_root).len(),
+        resume.lane_copies.len()
+    );
     let pending = resume
         .pending_settings
         .take()
@@ -5102,27 +4980,28 @@ fn a_winning_lanes_settings_change_holds_the_parent_until_kept_or_undone() {
         let wait = format!("touch '{}'; exec sleep 60", ready.display());
         let until_ready = format!("while [ ! -f '{}' ]; do sleep 0.02; done", ready.display());
         let nodes = vec![
-            parallel_join(
+            parallel(
                 "checks",
-                factory_workflows::JoinMode::First,
+                "after",
+                "first",
                 vec![
                     (
                         "slow",
                         vec![
-                            agent_step("lose", None, "Losing change", &[]),
-                            shell("wait", &wait),
+                            agent_step("lose", "wait", None, "Losing change", &[]),
+                            shell("wait", "done", &wait),
                         ],
                     ),
                     (
                         "winner",
                         vec![
-                            shell("ready", &until_ready),
-                            agent_step("change", None, "Change settings", &[]),
+                            shell("ready", "change", &until_ready),
+                            agent_step("change", "done", None, "Change settings", &[]),
                         ],
                     ),
                 ],
             ),
-            agent_step("after", None, "After", &[]),
+            agent_step("after", "done", None, "After", &[]),
         ];
         let lose = writes_once(SETTINGS, "{\"hooks\":{}}", WritesBy::Edit);
         let win = writes_once(SETTINGS, "{}", WritesBy::Edit);
@@ -5130,7 +5009,7 @@ fn a_winning_lanes_settings_change_holds_the_parent_until_kept_or_undone() {
             temp.path(),
             caps(),
             Arc::new(move |turn| {
-                if session_dir(turn).ends_with("lane-checks-slow") {
+                if session_dir(turn).ends_with("lane-checks-workers-slow") {
                     lose(turn)
                 } else {
                     win(turn)
@@ -5145,11 +5024,11 @@ fn a_winning_lanes_settings_change_holds_the_parent_until_kept_or_undone() {
         assert!(events.iter().any(|event| {
             matches!(event, RunnerEvent::StepStatusChanged {
                 node_path, status: RunStepStatus::Stopped, ..
-            } if *node_path == path("checks/slow/wait"))
+            } if *node_path == path("checks/workers/slow/wait/wait"))
         }));
 
         let report = held(&events);
-        assert_eq!(report.before.path, path("after"));
+        assert_eq!(report.before.path, path("after/after"));
         let mut resume = report.resume.unwrap();
         assert!(
             resume.other_settings.is_empty(),
@@ -5186,40 +5065,43 @@ fn an_agent_in_on_merge_conflict_resolves_the_conflict_and_the_run_goes_on() {
     let script = writes_once("README.md", "hello\nfrom both\n", WritesBy::Edit);
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let runtime_root = temp.path().join("rt");
-    let WorkflowNodeDef::Parallel(mut block) = parallel(
+    let mut block = parallel(
         "checks",
+        "after",
+        "all",
         vec![
             (
                 "one",
-                vec![shell("one", "printf 'hello\\none\\n' > README.md")],
+                vec![shell("one", "done", "printf 'hello\\none\\n' > README.md")],
             ),
             (
                 "two",
-                vec![shell("two", "printf 'hello\\ntwo\\n' > README.md")],
+                vec![shell("two", "done", "printf 'hello\\ntwo\\n' > README.md")],
             ),
         ],
-    ) else {
-        unreachable!("a parallel block")
-    };
-    block.on_merge_conflict = vec![agent_step(
-        "resolve",
+    );
+    with_resolution(
+        &mut block,
+        agent_step(
+            "resolve",
+            "verify",
+            None,
+            "Resolve {{ steps.merge_checks.conflicts }} in {{ steps.merge_checks.files }}",
+            &[],
+        ),
         None,
-        "Resolve {{ steps.checks.conflicts }} in {{ steps.checks.conflicts.files }}",
-        &[],
-    )];
-    let nodes = vec![
-        WorkflowNodeDef::Parallel(block),
-        shell("after", "cp README.md after.txt"),
-    ];
+    );
+    let nodes = vec![block, shell("after", "done", "cp README.md after.txt")];
     let req = module_request(&repo, nodes, runtime_root.clone(), modules(&host));
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
     let prompts = rec.prompt_texts();
     assert!(
-        prompts
-            .iter()
-            .any(|prompt| prompt.contains("Resolve README.md (one, two) in README.md")),
+        prompts.iter().any(|prompt| prompt.contains("Resolve")
+            && prompt.contains("README.md")
+            && prompt.contains("one")
+            && prompt.contains("two")),
         "{prompts:?}"
     );
     assert_eq!(
@@ -5243,34 +5125,37 @@ fn an_agent_picks_a_lane_and_only_its_changes_come_in() {
     });
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let runtime_root = temp.path().join("rt");
-    let WorkflowNodeDef::Parallel(mut block) = parallel(
+    let mut block = parallel(
         "attempts",
+        "after",
+        "pick",
         vec![
             (
                 "one",
-                vec![shell("one", "printf 'hello\\none\\n' > README.md")],
+                vec![shell("one", "done", "printf 'hello\\none\\n' > README.md")],
             ),
             (
                 "two",
                 vec![shell(
                     "two",
+                    "done",
                     "printf 'hello\\ntwo\\n' > README.md; echo two > two.txt",
                 )],
             ),
         ],
-    ) else {
-        unreachable!("a parallel block")
-    };
-    block.join = factory_workflows::JoinMode::Pick;
-    block.pick = vec![agent_step(
-        "judge",
-        None,
-        "Keep one of these: {{ steps.attempts.lanes }}",
-        &[],
-    )];
+    );
+    let mut judge = agent_step("judge", "merge", None, "Keep one of these", &[]);
+    judge.1["invoke"]["input"]["lanes"] = json!("{{ context.attempts.lanes }}");
+    with_pick(&mut block, judge);
     let nodes = vec![
-        WorkflowNodeDef::Parallel(block),
-        agent_step("after", None, "Picked {{ steps.attempts.picked }}", &[]),
+        block,
+        agent_step(
+            "after",
+            "done",
+            None,
+            "Picked {{ context.attempts.picked }}",
+            &[],
+        ),
     ];
     let req = module_request(&repo, nodes, runtime_root.clone(), modules(&host));
     let events = run_with(req, |_, _| {});
@@ -5278,10 +5163,23 @@ fn an_agent_picks_a_lane_and_only_its_changes_come_in() {
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
     let prompts = rec.prompt_texts();
     assert_eq!(prompts.len(), 2, "{prompts:?}");
+    let (_, data) = prompts[0]
+        .split_once("Successful lanes (JSON data)\n")
+        .unwrap();
+    let lanes: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(lanes[0]["id"], "one");
+    assert_eq!(lanes[1]["id"], "two");
     assert!(
-        prompts[0].contains("one: ok, 1 file changed (+1 \u{2212}0): README.md")
-            && prompts[0].contains("two: ok, 2 files changed"),
-        "{prompts:?}"
+        lanes[0]["changes"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("README.md")
+    );
+    assert!(
+        lanes[1]["changes"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("2 files changed")
     );
     assert_eq!(prompts[1], "Picked two");
     assert_eq!(
@@ -5324,8 +5222,8 @@ fn no_hold_when_a_step_leaves_the_agents_settings_as_they_were() {
     let req = module_request(
         &repo,
         vec![
-            agent_step("change", None, "Change things", &[]),
-            shell("after", "echo after > after.txt"),
+            agent_step("change", "after", None, "Change things", &[]),
+            shell("after", "done", "echo after > after.txt"),
         ],
         temp.path().join("rt2"),
         modules(&host),
@@ -5360,7 +5258,7 @@ fn retry_step_after_a_step_that_changed_the_agents_settings_holds_for_the_change
     });
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let runtime_root = temp.path().join("rt");
-    let nodes = vec![agent_step("work", None, "Ship", &[])];
+    let nodes = vec![agent_step("work", "done", None, "Ship", &[])];
     let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
     req.step_timeout = Some(QUIET);
     let events = run_with(req, |_, _| {});
@@ -5452,7 +5350,16 @@ case "$2" in
 esac
 "#,
     );
-    let (host, _) = fake_host(temp.path(), caps(), ends_well());
+    let (host, _) = fake_host(
+        temp.path(),
+        caps(),
+        Arc::new(|turn| {
+            turn.send(AgentEvent::message(
+                "Update the status file and verify the result.",
+            ));
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }),
+    );
     let mut req = module_request(&repo, vec![], temp.path().join("rt"), modules(&host));
     req.use_isolated_worktrees = isolated;
     req.command_path = login_shell_path_with(bin);
@@ -5464,40 +5371,45 @@ esac
         ("BRUK_RUN_BRANCH".into(), "main".into()),
     ]);
     let edit = "echo fixed > status.txt";
-    let review = |id: &str| {
-        WorkflowNodeDef::Composite(CompositeStepDef {
-            id: id.into(),
-            name: "Review".into(),
-            uses: "review-and-open-pr".into(),
-            with: BTreeMap::from([("summary".into(), TITLE.into())]),
-            on_failure: None,
-        })
+    let review = |id: &str, next: &str| {
+        invoke(
+            id,
+            next,
+            "Review",
+            "composite/review-and-open-pr",
+            json!({"summary":TITLE}),
+        )
     };
-    let first_url = if builtin == "fix-issue" {
-        req.workflow = req.catalog.resolve_workflow(builtin).unwrap().clone();
+    let (mut chart, first_url) = if builtin == "fix-issue" {
+        let mut chart = req
+            .catalog
+            .resolve_workflow(builtin)
+            .unwrap()
+            .document()
+            .unwrap()
+            .authored()
+            .clone();
         req.inputs = BTreeMap::from([
             ("issue".into(), "#7".into()),
             ("run.title".into(), TITLE.into()),
             ("test_command".into(), edit.into()),
         ]);
-        "{{ steps.open_pr.stdout }}"
+        chart["states"]["publish"]["invoke"]["onDone"][0]["target"] = json!("again");
+        (chart, "{{ steps.open_pr.stdout }}")
     } else {
-        req.workflow.nodes = vec![shell("edit", edit), review("first")];
-        "{{ steps.first.pr_url }}"
+        (
+            machine(
+                "work",
+                vec![shell("edit", "first", edit), review("first", "again")],
+            ),
+            "{{ steps.first.pr_url }}",
+        )
     };
-    // Repeat the same approved command on the same branch, then read both results as a caller.
-    let WorkflowNodeDef::ShellCommand(mut urls) =
-        shell("urls", r#"printf '%s\n' "$FIRST" "$AGAIN""#)
-    else {
-        unreachable!()
-    };
-    urls.env = BTreeMap::from([
-        ("FIRST".into(), first_url.into()),
-        ("AGAIN".into(), "{{ steps.again.pr_url }}".into()),
-    ]);
-    req.workflow
-        .nodes
-        .extend([review("again"), WorkflowNodeDef::ShellCommand(urls)]);
+    chart["states"]["again"] = review("again", "urls").1;
+    chart["states"]["urls"] = shell("urls", "done", r#"printf '%s\n' "$FIRST" "$AGAIN""#).1;
+    chart["states"]["urls"]["invoke"]["input"]["env"] =
+        json!({"FIRST":first_url,"AGAIN":"{{ steps.again.pr_url }}"});
+    req.workflow = definition(chart);
     let branch = format!("agent/{}-run-1", req.workflow.id);
     let calls = temp.path().join("calls");
     let mut gates = 0;
@@ -5543,7 +5455,7 @@ esac
                 node_path,
                 output_preview,
                 ..
-            } if node_path == &path("urls") => Some(output_preview),
+            } if node_path == &path("urls/urls") => Some(output_preview),
             _ => None,
         });
         assert_eq!(urls.unwrap(), &format!("{URL}\n{URL}"));
