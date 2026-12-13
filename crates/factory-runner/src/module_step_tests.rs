@@ -755,7 +755,14 @@ states:
       id: notify
       src: module/acme.chat/post
       input: {channel: builds}
-      onDone: {target: receipt}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "steps.notify.message_id == 'wrong'"}}
+          target: invalid
+        - guard: {type: bruk.when, params: {expr: "steps.notify.message_id == 'm-1'"}}
+          target: receipt
+        - target: invalid
+  invalid:
+    invoke: {id: reject, src: bruk.fail, input: {message: Unexpected receipt}}
   receipt:
     invoke:
       id: record

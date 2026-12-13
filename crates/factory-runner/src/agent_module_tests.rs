@@ -4652,8 +4652,6 @@ fn a_run_held_for_a_settings_change_goes_on_once_its_kept_or_undone() {
     }
 }
 
-/// A parallel block whose lanes are `lanes`, each its steps, all under `join: all`.
-
 /// The copies of the run's files its writing lanes worked in that are still in `runtime_root`.
 fn lane_copies_in(runtime_root: &Path) -> Vec<String> {
     let mut copies: Vec<String> = fs::read_dir(runtime_root)

@@ -1,5 +1,6 @@
 //! Scheduler-independent conformance cases. Each fixture declares all
 //! destinations. Only raw replies, clock ticks and recovery drive a session.
+//! See machine_tests/coverage.md for the baseline behavior inventory.
 use factory_module_api::definitions::DefinitionBundle;
 use factory_workflows::{
     catalog::{Catalog, builtins},
@@ -54,3 +55,5 @@ fn finished(code: i32, output: &str) -> Value {
 }
 
 pub(crate) mod fixtures;
+
+mod outcomes;
