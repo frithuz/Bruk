@@ -17,10 +17,28 @@ pub(super) fn instrument(view: &Projection, chart: &mut Value) {
             next.extend(view.children(&s.path).map(|child| &child.path));
         }
         if s.kind == StateKind::Final {
+            // Completing a compound state can take its onDone edge. It
+            // does not enter the parent again or revisit its initial child.
             let mut parent = s.path.clone();
-            parent.pop();
-            if let Some(p) = view.state(&parent) {
-                next.push(&p.path);
+            while parent.pop().is_some() && !parent.is_empty() {
+                next.extend(
+                    view.transitions
+                        .iter()
+                        .filter(|edge| {
+                            edge.from == parent
+                                && edge.trigger == "onDone"
+                                && edge.invoke_id.is_none()
+                        })
+                        .flat_map(|edge| edge.to.iter()),
+                );
+                let mut outer = parent.clone();
+                outer.pop();
+                if view
+                    .state(&outer)
+                    .is_none_or(|s| s.kind != StateKind::Parallel)
+                {
+                    break;
+                }
             }
         }
     }
@@ -199,5 +217,51 @@ states:
         run.apply(Event::External(json!({"type":"resume"})))
             .unwrap();
         assert_eq!(run.pending()[0].invoke_id, "shared");
+    }
+
+    #[test]
+    fn reaching_a_final_state_does_not_skip_earlier_work() {
+        let doc = Document::parse(
+            r#"
+id: retry
+initial: once
+states:
+  once:
+    invoke: {id: start, src: bruk.gate, onDone: {target: check}}
+  check:
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: test}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          actions: [{type: bruk.assign, params: {field: valid, value: true}}]
+          target: done
+        - target: failed
+  failed:
+    invoke: {id: fail, src: bruk.fail, input: {message: failure}}
+  done: {type: final}
+"#,
+        )
+        .unwrap();
+        let machine = Registry::default().compile(&doc).unwrap();
+        for (code, expected) in [(1, vec![]), (0, vec!["failed/fail"])] {
+            let mut run = machine.start("r", json!({}), 0).unwrap();
+            run.apply(Event::Completed(run.pending()[0].id.clone(), json!({})))
+                .unwrap();
+            let events = run
+                .apply(Event::Completed(
+                    run.pending()[0].id.clone(),
+                    json!({"exit_code":code}),
+                ))
+                .unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter_map(|e| e["path"].as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 }
