@@ -1018,6 +1018,65 @@ fn missing_intake_source_does_not_resolve_a_module_with_the_same_id() {
 }
 
 #[test]
+fn intake_dialog_rejects_duplicate_names_discards_drafts_and_preserves_identity() {
+    use factory_module_api::issues::IssueFilterClause;
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let source = ProjectSourceId::new("github");
+    let mut review = ProjectIntake::new("Review", source.clone(), WorkKind::PullRequest);
+    review.filters.push(IssueFilterClause::label("review"));
+    review.enabled = false;
+    review.checkout_retries = 5;
+    let bugs = ProjectIntake::new("Défauts", source, WorkKind::Issue);
+    let mut app =
+        project_settings_at_1100(&temp, "drafts", "ps-tab-issues-intake", |_, _, settings| {
+            settings.intakes.add(review.clone()).unwrap();
+            settings.intakes.add(bugs.clone()).unwrap();
+        });
+    let saved = || {
+        let db = factory_core::ProjectDatabase::open(temp.path().join("factory.db")).unwrap();
+        let project = db.list_projects().unwrap()[0].id;
+        db.load_project_settings(project).unwrap().unwrap().intakes
+    };
+    let edit = format!("id:ps-intake-edit-{}", review.id);
+    let name = "id:ps-intake-name";
+    for open in ["id:ps-add-rule-btn", &edit] {
+        app.press(open).unwrap();
+        app.wait_for(name).unwrap();
+        app.clear(name).unwrap();
+        app.wait_for("Enter an intake name.").unwrap();
+        app.type_text(name, " DÉFAUTS ").unwrap();
+        app.wait_for("This project already has an intake with that name.")
+            .unwrap();
+        app.press("id:ps-rule-save").unwrap();
+        assert!(
+            app.screen()
+                .matches("id:ps-intake-dialog >> id:ps-intake-name-error")
+                .unwrap()
+        );
+        app.type_text("id:ps-new-rule-label", "discard").unwrap();
+        app.press("id:ps-new-rule-add-clause").unwrap();
+        app.type_text("id:ps-new-rule-workflow", "Discard me")
+            .unwrap();
+        app.press("id:ps-rule-cancel").unwrap();
+        assert!(!app.screen().matches("id:ps-intake-dialog").unwrap());
+        assert_eq!(saved().iter().collect::<Vec<_>>(), [&review, &bugs]);
+    }
+    app.press(&edit).unwrap();
+    app.wait_for("Edit Intake").unwrap();
+    assert_eq!(app.screen().input_text(name).unwrap(), Some("Review"));
+    app.clear(name).unwrap();
+    app.type_text(name, " REVIEW ").unwrap();
+    assert!(!app.screen().matches("id:ps-intake-name-error").unwrap());
+    app.press("id:ps-rule-save").unwrap();
+    app.wait_for(&format!("id:ps-intake-{} >> text:REVIEW", review.id))
+        .unwrap();
+    review.name = "REVIEW".into();
+    assert_eq!(saved().iter().collect::<Vec<_>>(), [&review, &bugs]);
+}
+
+#[test]
 fn intake_order_by_drag_and_keyboard_survives_restart_and_changes_the_first_match() {
     use factory_github::ProjectWorkQueue;
     use factory_module_api::issues::{Issue, IssueList};

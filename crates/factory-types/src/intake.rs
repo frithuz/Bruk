@@ -320,11 +320,25 @@ impl ProjectIntakes {
             .ok_or(IntakeError::UnknownId(id))
     }
 
-    fn validate(&self, row: &mut ProjectIntake) -> Result<(), IntakeError> {
-        row.name = row.name.trim().to_owned();
-        if row.name.is_empty() {
+    /// Check a draft name against the same rules as a saved intake.
+    pub fn validate_name(&self, id: IntakeId, name: &str) -> Result<(), IntakeError> {
+        let name = name.trim();
+        if name.is_empty() {
             return Err(IntakeError::BlankName);
         }
+        let folded = name.to_lowercase();
+        if self
+            .iter()
+            .any(|other| other.id != id && other.name.to_lowercase() == folded)
+        {
+            return Err(IntakeError::DuplicateName(name.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn validate(&self, row: &mut ProjectIntake) -> Result<(), IntakeError> {
+        self.validate_name(row.id, &row.name)?;
+        row.name = row.name.trim().to_owned();
         if row.source_id.as_str().trim().is_empty() {
             return Err(IntakeError::BlankSource);
         }
@@ -333,13 +347,6 @@ impl ProjectIntakes {
         }
         if !(10..=60).contains(&row.checkout_retry_delay_seconds) {
             return Err(IntakeError::InvalidRetryDelay);
-        }
-        let name = row.name.to_lowercase();
-        if self
-            .iter()
-            .any(|other| other.id != row.id && other.name.to_lowercase() == name)
-        {
-            return Err(IntakeError::DuplicateName(row.name.clone()));
         }
         Ok(())
     }

@@ -16,6 +16,10 @@ in the order Bruk checks for a match. Set up connections under **Sources**. Each
 one source and one kind of work. Intakes for the same source and kind share the states you
 choose under **What counts as done**.
 
+Choose **Add Intake** or **Edit** beside an existing intake. Each name must be unique
+within the project. For example, if you already have **Bugs**, Bruk flags **bugs** beside
+the name field. **Save** keeps an edited intake in its place. **Cancel** discards your changes.
+
 Use the switch beside an intake to turn matching on or off. Turning off or removing the
 last enabled intake for a source and kind stops discovery and clears its waiting and
 unmatched work. For example, turning off the last GitHub issues intake leaves GitHub

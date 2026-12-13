@@ -1,17 +1,16 @@
 //! Project Settings view inside the main panel with section sidebar and detail panes.
 
 mod completion;
+mod intake_dialog;
 
 use factory_config::{PreferencesTab, ProjectIntake, ProjectSettingsTab, SandboxRequestAnswer};
-use factory_module_api::issues::{
-    DEFAULT_TRUSTED_AUTHORS, IssueFilterClause, IssueFilterQualifier, find_qualifier, standard,
-};
+use factory_module_api::issues::DEFAULT_TRUSTED_AUTHORS;
 use factory_types::{AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode};
 use factory_ui_common::{
     secrets::{SecretUpdateDrafts, update_secret_button, update_secret_form},
     settings_form::{SettingsForm, SettingsFormState},
 };
-use nsh_base::{SelectItem, SelectValue, button, input, select};
+use nsh_base::{button, input};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -202,32 +201,6 @@ fn issues_and_intake_tab() -> impl IntoElement {
             .child(project_controls())
             .child(settings_messages_strip()),
     )
-}
-
-/// The qualifiers the active project's issue source offers, for the intake editors. A source
-/// that offers none, or that no module that is on contributes, gets the standard label filter,
-/// so rules can still be written.
-fn active_qualifiers() -> Vec<IssueFilterQualifier> {
-    let qualifiers = store::active_project_settings()
-        .issue_source()
-        .map(|source| store::issue_source_qualifiers(&source, factory_types::WorkKind::Issue))
-        .unwrap_or_default();
-    if qualifiers.is_empty() {
-        vec![
-            IssueFilterQualifier::new(standard::LABEL, "Has label", "Issue label")
-                .with_placeholder("e.g. security"),
-        ]
-    } else {
-        qualifiers
-    }
-}
-
-/// A clause for the qualifier `id` of the active project's source, tidied as the source says.
-fn clause_for(id: &str, value: String, negated: bool) -> IssueFilterClause {
-    match find_qualifier(&active_qualifiers(), id) {
-        Some(qualifier) => IssueFilterClause::new(qualifier, value, negated),
-        None => IssueFilterClause::standard(id, value, negated),
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -860,22 +833,7 @@ fn source_name(module: &str) -> String {
 }
 
 fn intakes_section() -> impl IntoElement {
-    let add_rule_open = signal(false);
-    let draft_rule_label = signal(String::new());
-    let draft_rule_workflow = signal("Fix issue".to_owned());
-    let draft_rule_qualifier = signal(active_qualifiers()[0].id.clone());
-    let draft_rule_negated = signal(false);
-    let draft_rule_clauses = signal(Vec::<IssueFilterClause>::new());
-
-    let toggle_editor = move || {
-        store::clear_project_settings_messages();
-        draft_rule_qualifier.set(active_qualifiers()[0].id.clone());
-        draft_rule_negated.set(false);
-        draft_rule_clauses.set(Vec::new());
-        draft_rule_label.set(String::new());
-        draft_rule_workflow.set("Fix issue".to_owned());
-        add_rule_open.update(|open| *open = !*open);
-    };
+    let editor = intake_dialog::Editor::new();
 
     view()
         .gap(px(12.0))
@@ -891,7 +849,7 @@ fn intakes_section() -> impl IntoElement {
                 )))
                 .child(when(
                     || store::active_project_settings().sources.first().is_some(),
-                    move || secondary_button("ps-add-rule-btn", "Add Intake", toggle_editor),
+                    move || secondary_button("ps-add-rule-btn", "Add Intake", move || editor.add()),
                 )),
         )
         .child(dynamic(move || {
@@ -916,7 +874,7 @@ fn intakes_section() -> impl IntoElement {
                 if idx > 0 {
                     table = table.child(card_divider());
                 }
-                table = table.child(intake_rule_row(order, idx, rule, settings.sources.get(&rule.source_id)));
+                table = table.child(intake_rule_row(editor, order, idx, rule, settings.sources.get(&rule.source_id)));
             }
             view().gap(px(8.0)).child(table).child(
                 text("Turning off or removing the last enabled intake for a source and kind stops discovery and clears its waiting and unmatched work. Active runs and run history stay intact.")
@@ -924,347 +882,7 @@ fn intakes_section() -> impl IntoElement {
                     .text_color(palette::text_muted()),
             )
         }))
-        .child(when(
-            move || add_rule_open.get(),
-            move || {
-                let stage_current_clause = move || {
-                    let q = draft_rule_qualifier.get_untracked();
-                    let neg = draft_rule_negated.get_untracked();
-                    let val = draft_rule_label.get_untracked();
-                    let clause = clause_for(&q, val, neg);
-                    if !clause.is_empty() {
-                        draft_rule_clauses.update(|list| {
-                            let key = clause.dedupe_key();
-                            if !list.iter().any(|c| c.dedupe_key() == key) {
-                                list.push(clause);
-                            }
-                        });
-                        draft_rule_label.set(String::new());
-                        draft_rule_negated.set(false);
-                    }
-                };
-
-                let save_rule = move || {
-                    let mut clauses = draft_rule_clauses.get_untracked();
-                    let q = draft_rule_qualifier.get_untracked();
-                    let neg = draft_rule_negated.get_untracked();
-                    let val = draft_rule_label.get_untracked();
-                    let current = clause_for(&q, val, neg);
-                    if !current.is_empty() {
-                        let key = current.dedupe_key();
-                        if !clauses.iter().any(|c| c.dedupe_key() == key) {
-                            clauses.push(current);
-                        }
-                    }
-                    let workflow = draft_rule_workflow.get_untracked();
-                    let mut settings = store::active_project_settings();
-                    let Some(source) = settings.sources.first() else {
-                        return;
-                    };
-                    let mut index = 1;
-                    let name = loop {
-                        let candidate = format!("Intake {index}");
-                        if !settings.intakes.iter().any(|row| row.name.eq_ignore_ascii_case(&candidate)) {
-                            break candidate;
-                        }
-                        index += 1;
-                    };
-                    let mut row = ProjectIntake::new(
-                        name, source.id.clone(), factory_types::WorkKind::Issue,
-                    );
-                    row.filters = clauses;
-                    row.workflow_name = (!workflow.trim().is_empty()).then(|| workflow.trim().to_owned());
-                    if settings.intakes.add(row).is_ok() && store::save_project_intakes(settings.intakes) {
-                        draft_rule_label.set(String::new());
-                        draft_rule_clauses.set(Vec::new());
-                        draft_rule_negated.set(false);
-                        add_rule_open.set(false);
-                    }
-                };
-
-                view()
-                    .p(px(14.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(palette::border_color())
-                    .bg(palette::card_bg())
-                    .gap(px(10.0))
-                    .child(
-                        text("Add Intake")
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_secondary()),
-                    )
-                    .child(dynamic(move || {
-                        let staged = draft_rule_clauses.get();
-                        if staged.is_empty() {
-                            return view().into_element();
-                        }
-                        let mut chips = view().flex_row().flex_wrap().items_center().gap(px(6.0));
-                        for (idx, clause) in staged.iter().enumerate() {
-                            let label = clause.summary_in(&active_qualifiers());
-                            chips = chips.child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .px(px(8.5))
-                                    .py(px(3.5))
-                                    .rounded(px(6.5))
-                                    .border_1()
-                                    .border_color(palette::border_color())
-                                    .bg(palette::card_inset_bg())
-                                    .child(
-                                        text(label)
-                                            .text_size(px(11.5))
-                                            .text_color(palette::text_primary()),
-                                    )
-                                    .child(
-                                        button()
-                                            .on_press(move || {
-                                                draft_rule_clauses.update(|list| {
-                                                    if idx < list.len() {
-                                                        list.remove(idx);
-                                                    }
-                                                });
-                                            })
-                                            .px(px(3.0))
-                                            .rounded(px(4.0))
-                                            .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                            .child(
-                                                text("×")
-                                                    .text_size(px(12.0))
-                                                    .text_color(palette::text_muted()),
-                                            ),
-                                    ),
-                            );
-                        }
-                        chips.into_element()
-                    }))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_end()
-                            .gap(px(10.0))
-                            .child(
-                                view()
-                                    .gap(px(4.0))
-                                    .child(
-                                        text("Filter by")
-                                            .text_size(px(11.5))
-                                            .text_color(palette::text_muted()),
-                                    )
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(qualifier_select(
-                                                "ps-new-rule-qualifier",
-                                                "Rule filter qualifier",
-                                                draft_rule_qualifier,
-                                                draft_rule_negated,
-                                            ))
-                                            .child(negate_toggle_button(
-                                                "ps-new-rule-negate",
-                                                draft_rule_qualifier,
-                                                draft_rule_negated,
-                                            )),
-                                    ),
-                            )
-                            .child(dynamic(move || {
-                                let q = draft_rule_qualifier.get();
-                                let def = find_qualifier(&active_qualifiers(), &q).cloned();
-                                let field_label = def
-                                    .as_ref()
-                                    .map_or_else(|| q.clone(), |def| def.field_label.clone());
-                                let placeholder = def
-                                    .and_then(|def| def.placeholder)
-                                    .unwrap_or_default();
-                                view()
-                                    .flex_1()
-                                    .gap(px(4.0))
-                                    .child(
-                                        text(field_label)
-                                            .text_size(px(11.5))
-                                            .text_color(palette::text_muted()),
-                                    )
-                                    .child(
-                                        input()
-                                            .test_id("ps-new-rule-label")
-                                            .value(move || draft_rule_label.get())
-                                            .on_change(move |v: &str| {
-                                                draft_rule_label.set(v.to_owned());
-                                            })
-                                            .placeholder(placeholder)
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .rounded(px(7.0))
-                                            .border_1()
-                                            .border_color(palette::border_color())
-                                            .bg(palette::card_inset_bg())
-                                            .text_size(px(12.5))
-                                            .text_color(palette::text_primary()),
-                                    )
-                            }))
-                            .child(secondary_button(
-                                "ps-new-rule-add-clause",
-                                "+ And",
-                                stage_current_clause,
-                            ))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .gap(px(4.0))
-                                    .child(
-                                        text("Run workflow")
-                                            .text_size(px(11.5))
-                                            .text_color(palette::text_muted()),
-                                    )
-                                    .child(
-                                        input()
-                                            .test_id("ps-new-rule-workflow")
-                                            .value(move || draft_rule_workflow.get())
-                                            .on_change(move |v: &str| {
-                                                draft_rule_workflow.set(v.to_owned());
-                                            })
-                                            .placeholder("e.g. Fix issue")
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .rounded(px(7.0))
-                                            .border_1()
-                                            .border_color(palette::border_color())
-                                            .bg(palette::card_inset_bg())
-                                            .text_size(px(12.5))
-                                            .text_color(palette::text_primary()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(secondary_button("ps-rule-cancel", "Cancel", move || {
-                                store::clear_project_settings_messages();
-                                draft_rule_clauses.set(Vec::new());
-                                add_rule_open.set(false);
-                            }))
-                            .child(primary_button("ps-rule-save", "Save Intake", save_rule)),
-                    )
-            },
-        ))
-}
-
-fn qualifier_select(
-    test_id: &'static str,
-    accessibility_label: &'static str,
-    qualifier: Signal<String>,
-    negated: Signal<bool>,
-) -> impl IntoElement {
-    let trigger = view()
-        .h(px(30.0))
-        .px(px(10.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::control_bg())
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(6.0))
-        .hover(|s| s.bg(palette::subtle_surface_bg()))
-        .child(
-            text(move || {
-                let id = qualifier.get();
-                find_qualifier(&active_qualifiers(), &id).map_or(id, |def| def.label.clone())
-            })
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette::text_primary()),
-        )
-        .child(icons::chevron_down(palette::text_muted()));
-
-    select()
-        .test_id(test_id)
-        .accessibility_label(accessibility_label)
-        .items(|| {
-            active_qualifiers()
-                .into_iter()
-                .map(|q| SelectItem::new(q.id, q.label))
-                .collect::<Vec<_>>()
-        })
-        .value(move || SelectValue::from(qualifier.get()))
-        .on_change(move |value: &Option<SharedString>| {
-            if let Some(raw) = value.as_deref() {
-                let negatable = find_qualifier(&active_qualifiers(), raw)
-                    .is_some_and(IssueFilterQualifier::negatable);
-                qualifier.set(raw.to_owned());
-                if !negatable {
-                    negated.set(false);
-                }
-            }
-        })
-        .cover(false)
-        .placement(Placement::Bottom)
-        .align(Align::Start)
-        .offset(px(4.0))
-        .popup_class("rounded-lg border border-border bg-popover p-1 shadow-md")
-        .item_class(
-            "px-2.5 py-1.5 rounded-md text-xs text-popover-foreground focus:bg-accent selected:font-medium",
-        )
-        .trigger(trigger)
-}
-
-fn negate_toggle_button(
-    test_id: &'static str,
-    qualifier: Signal<String>,
-    negated: Signal<bool>,
-) -> impl IntoElement {
-    dynamic(move || {
-        let q = qualifier.get();
-        if !find_qualifier(&active_qualifiers(), &q).is_some_and(IssueFilterQualifier::negatable) {
-            return view().into_element();
-        }
-        let is_negated = negated.get();
-        button()
-            .test_id(test_id)
-            .accessibility_label(if is_negated {
-                "Exclude matching issues"
-            } else {
-                "Include matching issues"
-            })
-            .on_press(move || negated.update(|n| *n = !*n))
-            .h(px(30.0))
-            .px(px(9.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(if is_negated {
-                palette::destructive_text()
-            } else {
-                palette::border_color()
-            })
-            .bg(if is_negated {
-                palette::card_selected_bg()
-            } else {
-                palette::control_bg()
-            })
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(palette::subtle_surface_bg()))
-            .child(
-                text(if is_negated { "Not" } else { "Is" })
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_negated {
-                        palette::destructive_text()
-                    } else {
-                        palette::text_secondary()
-                    }),
-            )
-            .into_element()
-    })
+        .child(editor.dialog())
 }
 
 #[derive(Clone, Copy)]
@@ -1360,6 +978,7 @@ impl IntakeOrder {
 }
 
 fn intake_rule_row(
+    editor: intake_dialog::Editor,
     order: IntakeOrder,
     index: usize,
     rule: &ProjectIntake,
@@ -1482,6 +1101,22 @@ fn intake_rule_row(
                     rule.enabled,
                     move || store::toggle_project_intake(rule_id),
                 ))
+                .child(
+                    button()
+                        .test_id(&format!("ps-intake-edit-{rule_id}"))
+                        .accessibility_label(format!("Edit intake {}", rule.name))
+                        .on_press(move || editor.edit(rule_id))
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(palette::subtle_surface_bg()))
+                        .child(
+                            text("Edit")
+                                .text_size(px(12.0))
+                                .text_color(palette::link_blue()),
+                        ),
+                )
                 .child({
                     let remove_id = format!("ps-remove-rule-{rule_id}");
                     button()
