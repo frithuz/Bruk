@@ -3,6 +3,7 @@
 //! the registry of projects, run view models and a run's path over its diagram, and per-step
 //! context compilation.
 
+pub mod chart;
 pub mod definitions;
 pub mod engine;
 pub mod graph;
