@@ -30,7 +30,6 @@ mod approval_gate;
 mod fail;
 mod issue;
 mod module_step;
-mod pull_request;
 mod shell;
 
 #[cfg(test)]
@@ -71,11 +70,9 @@ pub(crate) struct StepEnv<'a> {
     /// only ever gains values, so whatever any step could show stays covered to the end of the
     /// run, its final error included.
     pub(crate) redactor: SecretRedactor,
-    /// Every secret value resolved during this run, under the label its placeholder shows: the
-    /// steps' secrets and Bruk's internal credentials (the GitHub token). None is dropped, not
-    /// when a later step resolves without it and not when its secret changes while the run
-    /// waits at an approval gate. Like the redactor's patterns, they outlast that wait; only
-    /// `secrets_cache` is zeroized there.
+    /// Every secret resolved during the run, under the label its placeholder shows.
+    /// Values stay redacted even if a later step resolves different secrets or a secret
+    /// changes during an approval gate. Only `secrets_cache` is zeroized at the gate.
     pub(crate) run_secrets: Vec<(String, SecretString)>,
     /// What the run's steps have used so far.
     pub(crate) usage: RunUsageTotals,
@@ -125,11 +122,6 @@ impl<'a> StepEnv<'a> {
     /// Adds the secrets a step resolved to the run's redactor.
     pub(crate) fn redact_resolved(&mut self, resolved: &ResolvedSecrets) {
         self.redact_secrets(resolved.secret_values());
-    }
-
-    /// Adds one of Bruk's internal credentials to the run's redactor.
-    pub(crate) fn redact_internal(&mut self, secret: &SecretString) {
-        self.redact_secrets([("internal", secret)]);
     }
 
     /// Adds the values the run hasn't seen yet and rebuilds the redactor when there are any. A

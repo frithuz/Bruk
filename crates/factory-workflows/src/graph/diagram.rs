@@ -273,7 +273,6 @@ pub fn step_actor_badge(step: &WorkflowNodeDef) -> String {
         WorkflowNodeDef::CommentOnIssue(_) | WorkflowNodeDef::SetIssueStatus(_) => {
             "Issue source".to_owned()
         }
-        WorkflowNodeDef::OpenPullRequest(_) => "GitHub PR".to_owned(),
         WorkflowNodeDef::Fail(_) => "Fail".to_owned(),
         WorkflowNodeDef::ModuleStep(s) => module_step_actor(&s.uses),
         WorkflowNodeDef::Loop(_) => "Loop".to_owned(),

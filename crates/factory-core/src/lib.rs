@@ -62,9 +62,9 @@ pub use definitions::{
     BrukManifest, CaseWhen, CatalogDiagnostic, CatalogError, CommentOnIssueStepDef, CompositeDef,
     CompositeStepDef, ConditionDef, DefinitionOrigin, DefinitionRef, DiagnosticSeverity,
     FailStepDef, FailureHandlerDef, InputParamDef, LoadedModuleInfo, LoopNodeDef, ModuleDecl,
-    ModuleDefinitions, ModuleSource, OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent,
-    SetIssueStatusStepDef, ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowInputSpec,
-    WorkflowNodeDef, sync_project_workflows_from_catalog, validate_identifier,
+    ModuleDefinitions, ModuleSource, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
+    ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
+    sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{FactoryError, FactoryState};
 pub use github::{

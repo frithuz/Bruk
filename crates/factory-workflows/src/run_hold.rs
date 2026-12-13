@@ -218,7 +218,6 @@ fn visit_node(
         | WorkflowNodeDef::ApprovalGate(_)
         | WorkflowNodeDef::CommentOnIssue(_)
         | WorkflowNodeDef::SetIssueStatus(_)
-        | WorkflowNodeDef::OpenPullRequest(_)
         | WorkflowNodeDef::Fail(_)
         | WorkflowNodeDef::ModuleStep(_) => {}
     }
@@ -695,7 +694,6 @@ impl RetryableStep {
     pub fn of(step: &WorkflowNodeDef) -> Option<Self> {
         match step {
             WorkflowNodeDef::ShellCommand(_) => Some(Self::ShellCommand),
-            WorkflowNodeDef::OpenPullRequest(_) => None,
             WorkflowNodeDef::CommentOnIssue(_) => Some(Self::CommentOnIssue),
             WorkflowNodeDef::AgentTask(_)
             | WorkflowNodeDef::ApprovalGate(_)

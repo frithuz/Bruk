@@ -184,9 +184,6 @@ impl<'c> Compiler<'c> {
         *shape.on_failure_mut() = None;
         let id = self.add_node(self.path.child(step.id()), NodeKind::Step(Box::new(shape)));
         self.add_giver(step.id(), Giver::Node(id));
-        if let Some(block) = self.lane_block() {
-            self.check_lane_step(step, block);
-        }
         self.check_lane_choices(step);
         if self.scope.is_none() {
             self.graph.readers.push(Reader::Step(id));
@@ -647,28 +644,6 @@ impl<'c> Compiler<'c> {
             first,
             exits,
             failures,
-        }
-    }
-
-    /// The innermost parallel block the steps being compiled are in a lane of (BRUK-175).
-    fn lane_block(&self) -> Option<RegionId> {
-        self.graph
-            .lanes_of_region(self.region)
-            .last()
-            .map(|(block, _)| *block)
-    }
-
-    /// Checks `step`, in a lane of the parallel block of `block` (BRUK-175): it can't open a pull
-    /// request there, where the lanes' work isn't together yet.
-    fn check_lane_step(&mut self, step: &WorkflowNodeDef, block: RegionId) {
-        if let WorkflowNodeDef::OpenPullRequest(_) = step {
-            let block = self.graph.handled_name(Handles::Region(block)).to_owned();
-            let problem = GraphProblem::PullRequestInLane {
-                step: self.own_step(step.id()),
-                name: step.name().to_owned(),
-                block,
-            };
-            self.problem(problem);
         }
     }
 

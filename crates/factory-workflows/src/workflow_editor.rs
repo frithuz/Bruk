@@ -3519,7 +3519,6 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             module_step: None,
             read_only: false,
         },
-        WorkflowNodeDef::OpenPullRequest(_) => unreachable!("removed step cannot be loaded"),
         WorkflowNodeDef::Fail(step) => EditorStep {
             id: step.id.clone(),
             name: step.name.clone(),
@@ -3730,7 +3729,6 @@ fn rename_workflow_node(node: &mut WorkflowNodeDef, name: &str) {
         WorkflowNodeDef::Loop(s) => &mut s.name,
         WorkflowNodeDef::CommentOnIssue(s) => &mut s.name,
         WorkflowNodeDef::SetIssueStatus(s) => &mut s.name,
-        WorkflowNodeDef::OpenPullRequest(s) => &mut s.name,
         WorkflowNodeDef::Fail(s) => &mut s.name,
         WorkflowNodeDef::ModuleStep(s) => &mut s.name,
         WorkflowNodeDef::Branch(s) => &mut s.name,

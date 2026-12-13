@@ -294,8 +294,7 @@ impl GiverDef<'_> {
             Self::Step(
                 WorkflowNodeDef::AgentTask(_)
                 | WorkflowNodeDef::ShellCommand(_)
-                | WorkflowNodeDef::CommentOnIssue(_)
-                | WorkflowNodeDef::OpenPullRequest(_),
+                | WorkflowNodeDef::CommentOnIssue(_),
             ) => Some(step_outputs().collect()),
             Self::Step(WorkflowNodeDef::ApprovalGate(_)) => Some(
                 step_outputs()

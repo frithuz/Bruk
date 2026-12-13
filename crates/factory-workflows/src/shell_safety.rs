@@ -185,7 +185,6 @@ impl<'a> Walk<'a> {
                 | WorkflowNodeDef::ApprovalGate(_)
                 | WorkflowNodeDef::CommentOnIssue(_)
                 | WorkflowNodeDef::SetIssueStatus(_)
-                | WorkflowNodeDef::OpenPullRequest(_)
                 | WorkflowNodeDef::Fail(_)
                 | WorkflowNodeDef::ModuleStep(_) => {}
             }

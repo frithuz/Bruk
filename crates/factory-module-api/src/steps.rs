@@ -93,7 +93,7 @@ pub fn split_step_type_uses(uses: &str) -> Option<(ModuleId, StepTypeId)> {
 ///
 /// It is written as text ([`StepKind::parse`]): `"agent_task"`, `"shell_command"`,
 /// `"approval_gate"`, `"composite"`, `"loop"`, `"comment_on_issue"`, `"set_issue_status"`,
-/// `"open_pull_request"`, `"fail"`, `"branch"`, or `"<module id>/<step type id>"`
+/// `"fail"`, `"branch"`, `"parallel"`, or `"<module id>/<step type id>"`
 /// (`"acme.chat/post"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -113,7 +113,6 @@ pub enum StepKind {
     CommentOnIssue,
     /// Labels the run's issue, or moves it to a state.
     SetIssueStatus,
-    OpenPullRequest,
     /// Fails on purpose, with its message.
     Fail,
     /// Runs the steps of the first of its cases that holds, or of its `else:`.
@@ -129,7 +128,7 @@ pub enum StepKind {
 
 impl StepKind {
     /// The kinds of step Bruk runs itself, in the order its docs list them.
-    pub const BUILTIN: [StepKind; 11] = [
+    pub const BUILTIN: [StepKind; 10] = [
         StepKind::AgentTask,
         StepKind::ShellCommand,
         StepKind::ApprovalGate,
@@ -137,7 +136,6 @@ impl StepKind {
         StepKind::Loop,
         StepKind::CommentOnIssue,
         StepKind::SetIssueStatus,
-        StepKind::OpenPullRequest,
         StepKind::Fail,
         StepKind::Branch,
         StepKind::Parallel,
@@ -190,7 +188,6 @@ impl StepKind {
             Self::Loop => "loop",
             Self::CommentOnIssue => "comment_on_issue",
             Self::SetIssueStatus => "set_issue_status",
-            Self::OpenPullRequest => "open_pull_request",
             Self::Fail => "fail",
             Self::Branch => "branch",
             Self::Parallel => "parallel",
@@ -986,9 +983,10 @@ mod tests {
         }
         assert_eq!(StepKind::AgentTask.to_string(), "agent_task");
         assert_eq!(
-            StepKind::parse(" open_pull_request ").unwrap(),
-            StepKind::OpenPullRequest
+            StepKind::parse(" shell_command ").unwrap(),
+            StepKind::ShellCommand
         );
+        assert!(StepKind::parse("open_pull_request").is_err());
         let post = StepKind::parse("acme.chat/post").unwrap();
         assert_eq!(
             post,

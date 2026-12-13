@@ -1473,23 +1473,6 @@ pub struct SetIssueStatusStepDef {
     pub on_failure: Option<FailureHandlerDef>,
 }
 
-/// Opens a pull request via `gh pr create`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenPullRequestStepDef {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub body: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub draft: Option<bool>,
-    /// What runs once it fails, and how the run goes on after that (BRUK-170).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on_failure: Option<FailureHandlerDef>,
-}
-
 /// A step of a type a Bruk module contributes (`step.type`), run by that module.
 ///
 /// `uses` names the type as `<module id>/<step type id>` (`acme.chat/post`), and `with` sets its
@@ -1540,8 +1523,6 @@ pub enum WorkflowNodeDef {
     Loop(LoopNodeDef),
     CommentOnIssue(CommentOnIssueStepDef),
     SetIssueStatus(SetIssueStatusStepDef),
-    #[serde(skip_deserializing)]
-    OpenPullRequest(OpenPullRequestStepDef),
     /// Fails on purpose (BRUK-170).
     Fail(FailStepDef),
     /// A step of a type a module contributes (`step.type`).
@@ -1562,7 +1543,6 @@ impl WorkflowNodeDef {
             Self::Loop(l) => &l.id,
             Self::CommentOnIssue(s) => &s.id,
             Self::SetIssueStatus(s) => &s.id,
-            Self::OpenPullRequest(s) => &s.id,
             Self::Fail(s) => &s.id,
             Self::ModuleStep(s) => &s.id,
             Self::Branch(b) => &b.id,
@@ -1579,7 +1559,6 @@ impl WorkflowNodeDef {
             Self::Loop(l) => &l.name,
             Self::CommentOnIssue(s) => &s.name,
             Self::SetIssueStatus(s) => &s.name,
-            Self::OpenPullRequest(s) => &s.name,
             Self::Fail(s) => &s.name,
             Self::ModuleStep(s) => &s.name,
             Self::Branch(b) => &b.name,
@@ -1599,7 +1578,6 @@ impl WorkflowNodeDef {
             Self::Loop(_) => StepKind::Loop,
             Self::CommentOnIssue(_) => StepKind::CommentOnIssue,
             Self::SetIssueStatus(_) => StepKind::SetIssueStatus,
-            Self::OpenPullRequest(_) => StepKind::OpenPullRequest,
             Self::Fail(_) => StepKind::Fail,
             Self::Branch(_) => StepKind::Branch,
             Self::Parallel(_) => StepKind::Parallel,
@@ -1625,7 +1603,6 @@ impl WorkflowNodeDef {
             Self::Loop(l) => &mut l.on_failure,
             Self::CommentOnIssue(s) => &mut s.on_failure,
             Self::SetIssueStatus(s) => &mut s.on_failure,
-            Self::OpenPullRequest(s) => &mut s.on_failure,
             Self::Fail(s) => &mut s.on_failure,
             Self::ModuleStep(s) => &mut s.on_failure,
             Self::Branch(b) => &mut b.on_failure,
@@ -1642,7 +1619,6 @@ impl WorkflowNodeDef {
             Self::Loop(l) => &l.on_failure,
             Self::CommentOnIssue(s) => &s.on_failure,
             Self::SetIssueStatus(s) => &s.on_failure,
-            Self::OpenPullRequest(s) => &s.on_failure,
             Self::Fail(s) => &s.on_failure,
             Self::ModuleStep(s) => &s.on_failure,
             Self::Branch(b) => &b.on_failure,
@@ -3556,7 +3532,6 @@ impl BrukCatalog {
                 | WorkflowNodeDef::ApprovalGate(_)
                 | WorkflowNodeDef::CommentOnIssue(_)
                 | WorkflowNodeDef::SetIssueStatus(_)
-                | WorkflowNodeDef::OpenPullRequest(_)
                 | WorkflowNodeDef::Fail(_)
                 | WorkflowNodeDef::ModuleStep(_) => {}
             }
@@ -3901,7 +3876,6 @@ impl BrukCatalog {
                 WorkflowNodeDef::ApprovalGate(_)
                 | WorkflowNodeDef::CommentOnIssue(_)
                 | WorkflowNodeDef::SetIssueStatus(_)
-                | WorkflowNodeDef::OpenPullRequest(_)
                 | WorkflowNodeDef::Fail(_)
                 | WorkflowNodeDef::ModuleStep(_) => {}
             }
@@ -4375,7 +4349,6 @@ pub(crate) fn node_templates(node: &WorkflowNodeDef) -> Vec<&str> {
             texts.extend(step.with.values().map(String::as_str));
         }
         WorkflowNodeDef::CommentOnIssue(step) => texts.push(&step.body),
-        WorkflowNodeDef::OpenPullRequest(_) => {}
         WorkflowNodeDef::Fail(step) => texts.push(&step.message),
         WorkflowNodeDef::ModuleStep(step) => {
             step.with
@@ -4911,6 +4884,23 @@ mod tests {
 
     use super::*;
     use crate::{shell_safety::ShellStepProblem, step_context::TemplateContext};
+
+    #[test]
+    fn workflows_reject_the_retired_pull_request_step() {
+        let error = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf\nname: Wf\nsteps:\n  - kind: open_pull_request\n    id: pr\n    name: Open PR\n",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown variant `open_pull_request`"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn builtin_catalog_loads_and_validates_cleanly() {

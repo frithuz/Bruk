@@ -64,19 +64,6 @@ pub enum GraphProblem {
     /// A step output read where it gives nothing, or may give nothing.
     #[error(transparent)]
     Output(StepOutputProblem),
-    /// An `open_pull_request` step in a parallel block's lane (BRUK-175), where the lanes' work
-    /// isn't together yet.
-    #[error(
-        "step '{name}' opens a pull request inside parallel block '{block}': open it after the block, once its lanes are done"
-    )]
-    PullRequestInLane {
-        /// The step of the workflow's own it is, or is in.
-        step: String,
-        /// Its name.
-        name: String,
-        /// The name of the parallel block.
-        block: String,
-    },
     /// A parallel block under `join: all` with more than one lane that changes the run's files
     /// (BRUK-176), whose changes can conflict as its join applies them, and nothing to resolve a
     /// conflict but a person: the run is held for them.
@@ -200,7 +187,6 @@ impl GraphProblem {
             Self::CompositeCycle { .. }
             | Self::InvalidStepId { .. }
             | Self::DuplicateStepId { .. }
-            | Self::PullRequestInLane { .. }
             | Self::PickWithoutSteps { .. }
             | Self::PickNamesNoLane { .. }
             | Self::LaneChoicesOutsidePick { .. } => DiagnosticSeverity::Error,
@@ -227,7 +213,6 @@ impl GraphProblem {
             | Self::DuplicateStepId { step, .. }
             | Self::Unreachable { step, .. }
             | Self::ThenInLoop { step, .. }
-            | Self::PullRequestInLane { step, .. }
             | Self::MayConflict { step, .. }
             | Self::UnusedConflictHandler { step, .. }
             | Self::PickWithoutSteps { step, .. }

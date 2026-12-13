@@ -744,7 +744,6 @@ fn step_kind_label(kind: &factory_module_api::steps::StepKind) -> String {
         StepKind::Loop => "loops".to_owned(),
         StepKind::CommentOnIssue => "issue comments".to_owned(),
         StepKind::SetIssueStatus => "issue status changes".to_owned(),
-        StepKind::OpenPullRequest => "pull requests".to_owned(),
         StepKind::Fail => "fail steps".to_owned(),
         other => {
             let uses = other.to_string();
