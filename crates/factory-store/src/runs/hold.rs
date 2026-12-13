@@ -632,7 +632,7 @@ pub struct HeldRunBanner {
 #[derive(Clone, Default)]
 pub(crate) struct HeldRuns {
     pub(crate) runs: BTreeMap<String, HeldRun>,
-    /// The runs that failed at a shell command, Open pull request or Comment on issue step, by run
+    /// The runs that failed at a shell command or Comment on issue step, by run
     /// id, with where that step started.
     pub(crate) failed: BTreeMap<String, HeldRun>,
 }

@@ -161,7 +161,6 @@ pub struct ProjectSettings {
     #[serde(default = "default_issue_check_minutes")]
     pub issue_check_minutes: u32,
     pub comment_with_run_summary: bool,
-    pub link_pr_closes_issue: bool,
 
     // Providers
     /// A provider Bruk no longer offers (such as the removed OpenRouter) loads as Claude.
@@ -172,7 +171,6 @@ pub struct ProjectSettings {
     // Workflows
     pub workflows_dir: String,
     pub workflows: Vec<ProjectWorkflowSetting>,
-    pub require_review_before_pr: bool,
     pub auto_reload_workflows: bool,
 
     // Environment
@@ -309,14 +307,12 @@ impl ProjectSettings {
             auto_start_matching_work: false,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
             comment_with_run_summary: true,
-            link_pr_closes_issue: true,
 
             default_provider: default_provider(),
             model_override: String::new(),
 
             workflows_dir: ".agents/bruk".to_owned(),
             workflows: Vec::new(),
-            require_review_before_pr: true,
             auto_reload_workflows: true,
 
             env_vars: Vec::new(),
@@ -394,7 +390,6 @@ impl ProjectSettings {
             auto_start_matching_work: true,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
             comment_with_run_summary: true,
-            link_pr_closes_issue: true,
 
             default_provider: default_provider(),
             model_override: String::new(),
@@ -432,7 +427,6 @@ impl ProjectSettings {
                     enabled: true,
                 },
             ],
-            require_review_before_pr: true,
             auto_reload_workflows: true,
 
             env_vars: vec![
@@ -691,6 +685,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_chat_draft_preference_survives_saving_pull_request_settings() {
+        let mut json =
+            serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
+        json["open_prs_as_draft"] = true.into();
+        json["link_pr_closes_issue"] = true.into();
+        json["require_review_before_pr"] = true.into();
+
+        let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
+        assert!(loaded.open_prs_as_draft);
+        let saved = serde_json::to_value(loaded).unwrap();
+        assert_eq!(saved["open_prs_as_draft"], true);
+        assert!(saved.get("link_pr_closes_issue").is_none());
+        assert!(saved.get("require_review_before_pr").is_none());
+    }
+
+    #[test]
     fn settings_saved_with_openrouter_load_with_claude_as_default_provider() {
         // Before OpenRouter was removed, a project could pick it as its default provider and an
         // OpenRouter key; settings saved then must still load.
@@ -903,7 +913,6 @@ mod tests {
         assert!(settings.auto_start_matching_work);
         assert!(settings.sources.first().unwrap().settings.add_working_label);
         assert!(settings.comment_with_run_summary);
-        assert!(settings.link_pr_closes_issue);
     }
 
     #[test]

@@ -19,7 +19,7 @@
 //! failure goes on outwards (`then: fail`); a handler step that fails goes on outwards too, and
 //! the run's error names both failures.
 //!
-//! A step that can run again ([`StepEnd::Retryable`]: a shell command, Open pull request or
+//! A step that can run again ([`StepEnd::Retryable`]: a shell command or
 //! Comment on issue step) fails with where the run was as it started, its run-view row included
 //! (BRUK-250). That place goes with its failure through the `on_failure:` handlers it goes to, and
 //! a run that fails with it ends [`Ending::FailedAt`] there, for Retry Step to run the step again.

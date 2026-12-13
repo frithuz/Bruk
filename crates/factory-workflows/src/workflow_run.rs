@@ -949,7 +949,7 @@ impl WorkflowRunViewData {
                 number: 5,
                 step_id: "open-pr".to_owned(),
                 node_path: NodePath::new().child("open-pr"),
-                step_kind: "open_pull_request".to_owned(),
+                step_kind: "agent_task".to_owned(),
                 title: "Open pull request".to_owned(),
                 status: RunStepStatus::Queued,
                 duration: None,
@@ -1736,7 +1736,7 @@ mod tests {
                 Some(StepKind::AgentTask),
                 Some(StepKind::AgentTask),
                 Some(StepKind::ApprovalGate),
-                Some(StepKind::OpenPullRequest),
+                Some(StepKind::AgentTask),
             ]
         );
         assert_eq!(run.steps[3].step_id, "review-gate");

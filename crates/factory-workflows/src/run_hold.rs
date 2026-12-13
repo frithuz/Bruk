@@ -676,8 +676,8 @@ pub struct HandledFailure {
     pub retry: Option<Box<RunPosition>>,
 }
 
-/// A step that Retry Step can run again once its run failed at it (BRUK-250): a shell command, an
-/// Open pull request or a Comment on issue step. It runs again in the run's checkout, as the same
+/// A step that Retry Step can run again once its run failed at it (BRUK-250): a shell command
+/// or a Comment on issue step. It runs again in the run's checkout, as the same
 /// step of the run view and with what the steps before it gave, and the run goes on from there.
 /// Agent steps, gates, `fail` steps, module steps and the steps that change an issue's labels or
 /// status aren't.
@@ -685,7 +685,6 @@ pub struct HandledFailure {
 #[serde(rename_all = "snake_case")]
 pub enum RetryableStep {
     ShellCommand,
-    OpenPullRequest,
     /// Running it again posts its comment again, if the issue source took it before the step
     /// failed.
     CommentOnIssue,
@@ -696,7 +695,7 @@ impl RetryableStep {
     pub fn of(step: &WorkflowNodeDef) -> Option<Self> {
         match step {
             WorkflowNodeDef::ShellCommand(_) => Some(Self::ShellCommand),
-            WorkflowNodeDef::OpenPullRequest(_) => Some(Self::OpenPullRequest),
+            WorkflowNodeDef::OpenPullRequest(_) => None,
             WorkflowNodeDef::CommentOnIssue(_) => Some(Self::CommentOnIssue),
             WorkflowNodeDef::AgentTask(_)
             | WorkflowNodeDef::ApprovalGate(_)
@@ -1105,7 +1104,7 @@ steps:
                 gate_answers: BTreeMap::new(),
                 other_settings: Vec::new(),
                 lane_copies: vec![PathBuf::from("/tmp/run/lane-checks-codex")],
-                failed_step: Some(RetryableStep::OpenPullRequest),
+                failed_step: Some(RetryableStep::ShellCommand),
             }),
             quiet_secs: Some(1_800),
             quiet_subagents: vec!["Reviewer (reviewer-1)".to_owned()],
@@ -1224,7 +1223,7 @@ steps:
         // And one saved before BRUK-250 as one that didn't fail at a step Retry Step runs again,
         // whose handled failures have nowhere to run again from.
         let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
-        assert_eq!(older["resume"]["failed_step"], "open_pull_request");
+        assert_eq!(older["resume"]["failed_step"], "shell_command");
         let resume = older["resume"].as_object_mut().unwrap();
         resume.remove("failed_step");
         resume["positions"][0]["failures"][0]
@@ -1243,10 +1242,10 @@ steps:
         assert_eq!(read, expected);
     }
 
-    /// Retry Step runs again a shell command, Open pull request or Comment on issue step a run
+    /// Retry Step runs again a shell command or Comment on issue step a run
     /// failed at, and no other step (BRUK-250).
     #[test]
-    fn only_shell_pull_request_and_comment_steps_can_run_again() {
+    fn only_shell_and_comment_steps_can_run_again() {
         let step = |value: serde_json::Value| {
             RetryableStep::of(&serde_json::from_value::<WorkflowNodeDef>(value).unwrap())
         };
@@ -1255,12 +1254,6 @@ steps:
                 serde_json::json!({ "kind": "shell_command", "id": "t", "name": "T", "command": "make" })
             ),
             Some(RetryableStep::ShellCommand)
-        );
-        assert_eq!(
-            step(
-                serde_json::json!({ "kind": "open_pull_request", "id": "pr", "name": "PR", "title": "Fix" })
-            ),
-            Some(RetryableStep::OpenPullRequest)
         );
         assert_eq!(
             step(

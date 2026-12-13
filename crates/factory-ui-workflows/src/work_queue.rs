@@ -1637,13 +1637,10 @@ fn inspector_content(
     let Some(source) = settings.sources.get(&item.work_key.source_id) else {
         return panel;
     };
-    let link = settings.link_pr_closes_issue
-        && item.work_key.kind == WorkKind::Issue
-        && source.module_source_id == factory_types::GITHUB_ISSUE_SOURCE;
-    if !source.settings.add_working_label && !link {
+    if !source.settings.add_working_label {
         return panel;
     }
-    let mut updates = view().pt(px(6.0)).gap(px(6.0)).child(
+    let updates = view().pt(px(6.0)).gap(px(6.0)).child(
         text(match item.work_key.kind {
             WorkKind::Issue => "Bruk will update the issue",
             WorkKind::PullRequest => "Bruk will update the pull request",
@@ -1652,16 +1649,7 @@ fn inspector_content(
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette::text_secondary()),
     );
-    if source.settings.add_working_label {
-        updates = updates.child(bullet_item("Add label agent-working when the run starts"));
-    }
-    if link {
-        updates = updates.child(bullet_item(&format!(
-            "Link the pull request so {tracker_short} closes the issue on merge"
-        )));
-    }
-
-    panel.child(updates)
+    panel.child(updates.child(bullet_item("Add label agent-working when the run starts")))
 }
 
 /// The issue's description as Markdown (BRUK-202), as its issue source shows it, with its line

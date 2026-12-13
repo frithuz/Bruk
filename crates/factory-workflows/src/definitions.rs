@@ -1540,6 +1540,7 @@ pub enum WorkflowNodeDef {
     Loop(LoopNodeDef),
     CommentOnIssue(CommentOnIssueStepDef),
     SetIssueStatus(SetIssueStatusStepDef),
+    #[serde(skip_deserializing)]
     OpenPullRequest(OpenPullRequestStepDef),
     /// Fails on purpose (BRUK-170).
     Fail(FailStepDef),
@@ -4374,10 +4375,7 @@ pub(crate) fn node_templates(node: &WorkflowNodeDef) -> Vec<&str> {
             texts.extend(step.with.values().map(String::as_str));
         }
         WorkflowNodeDef::CommentOnIssue(step) => texts.push(&step.body),
-        WorkflowNodeDef::OpenPullRequest(step) => {
-            texts.push(&step.title);
-            texts.push(&step.body);
-        }
+        WorkflowNodeDef::OpenPullRequest(_) => {}
         WorkflowNodeDef::Fail(step) => texts.push(&step.message),
         WorkflowNodeDef::ModuleStep(step) => {
             step.with
@@ -6822,8 +6820,8 @@ steps:
         let composites = [
             ("output", "id: comp\nname: Comp\noutput:\n  result: done\n"),
             (
-                "titel",
-                "id: comp\nname: Comp\nsteps:\n  - kind: open_pull_request\n    id: pr\n    name: Open PR\n    titel: Fix\n",
+                "commmand",
+                "id: comp\nname: Comp\nsteps:\n  - kind: shell_command\n    id: test\n    name: Test\n    commmand: make\n",
             ),
         ];
         for (key, raw) in composites {

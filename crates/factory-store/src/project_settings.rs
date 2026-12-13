@@ -803,16 +803,6 @@ pub fn toggle_project_comment_summary() {
     });
 }
 
-pub fn toggle_project_link_pr_closes_issue() {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            settings.link_pr_closes_issue = !settings.link_pr_closes_issue;
-            settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
 pub fn set_project_default_branch(branch: &str) {
     let branch = branch.to_owned();
     core().with_untracked(|core| {
@@ -917,16 +907,6 @@ pub fn toggle_project_workflow(name: &str) {
                 .ensure_project_settings_mut(core)
                 .toggle_workflow(&name);
             settings.persist_active_project_settings(core);
-        })
-    });
-}
-
-pub fn toggle_project_require_review_before_pr() {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            settings.require_review_before_pr = !settings.require_review_before_pr;
-            settings_state.persist_active_project_settings(core);
         })
     });
 }

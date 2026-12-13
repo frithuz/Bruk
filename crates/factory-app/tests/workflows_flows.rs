@@ -2613,7 +2613,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
             .shows("Add the label agent-working while a run is active")
     );
     assert!(
-        app.screen()
+        !app.screen()
             .shows("Link the pull request so merging closes the issue")
     );
 
@@ -2624,18 +2624,12 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     app.press("id:ps-rule-save").unwrap();
     app.wait_for("has label security").unwrap();
 
-    // Switch issue source to It's a Plan, whose issues no pull request closes, so linking one
-    // isn't offered, and back to the already verified GitHub connection.
+    // Switch to It's a Plan and back to the verified GitHub connection.
     app.press("id:ps-source-add-itsaplan").unwrap();
-    app.wait_for_gone("id:ps-update-link-pr", std::time::Duration::from_secs(10))
-        .unwrap();
-    assert!(app.screen().shows("Ready to verify · press Test & Sync"));
+    app.wait_for("Ready to verify · press Test & Sync").unwrap();
     app.press("id:ps-source-edit-github").unwrap();
-    app.wait_for("id:ps-update-link-pr").unwrap();
-    assert!(
-        app.screen()
-            .shows("Connected · 14 open issues · synced 1 min ago")
-    );
+    app.wait_for("Connected · 14 open issues · synced 1 min ago")
+        .unwrap();
 
     // Both sources share a single set of project controls.
     for control in [
@@ -2649,7 +2643,6 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     app.press("id:ps-trusted-authors-checkbox").unwrap();
     app.press("id:ps-auto-start-checkbox").unwrap();
     app.press("id:ps-update-working-label").unwrap();
-    app.press("id:ps-update-link-pr").unwrap();
 
     // Navigate through all remaining sidebar tabs and verify placeholder content.
     app.press("id:ps-tab-general").unwrap();
@@ -4542,7 +4535,7 @@ mod its_a_plan {
         app.wait_for_within("id:ps-source-add-itsaplan", WAIT)
             .unwrap();
         app.press("id:ps-source-edit-github").unwrap();
-        assert!(app.screen().matches("id:ps-update-link-pr").unwrap());
+        assert!(!app.screen().matches("id:ps-update-link-pr").unwrap());
         // GitHub's page reads itself first, and the press waits for it to be drawn again.
         app.wait_for_within("id:ps-source-setting-repository", WAIT)
             .unwrap();
@@ -4762,12 +4755,12 @@ mod its_a_plan {
         assert!(!sent.is_empty());
         assert!(sent.iter().all(|(_, key)| key == PROJECT_KEY), "{sent:?}");
 
-        // Back on GitHub, linking pull requests is offered again, and it syncs from GitHub.
+        // Back on GitHub, sync from GitHub.
         app.press("id:ps-source-edit-github").unwrap();
         app.wait_for_within("id:ps-source-setting-repository", WAIT)
             .unwrap();
         app.wait_until_idle().unwrap();
-        assert!(app.screen().matches("id:ps-update-link-pr").unwrap());
+        assert!(!app.screen().matches("id:ps-update-link-pr").unwrap());
         app.type_text("id:ps-source-setting-repository", "acme/web")
             .unwrap();
         app.press("id:ps-source-setting-repository-save").unwrap();
@@ -4804,18 +4797,17 @@ mod its_a_plan {
         // GitHub is the second connection. Editing it must leave both Plan switches on.
         app.press("id:ps-trusted-authors-checkbox").unwrap();
         app.press("id:ps-update-working-label").unwrap();
-        app.press("id:ps-update-link-pr").unwrap();
-        wait_until(
-            &mut app,
-            "the project to stop linking pull requests",
-            || {
-                ProjectDatabase::open(&db_path)
-                    .unwrap()
-                    .load_project_settings(project_id)
-                    .unwrap()
-                    .is_some_and(|settings| !settings.link_pr_closes_issue)
-            },
-        );
+        wait_until(&mut app, "the project to save the GitHub switches", || {
+            ProjectDatabase::open(&db_path)
+                .unwrap()
+                .load_project_settings(project_id)
+                .unwrap()
+                .is_some_and(|settings| {
+                    settings.sources.by_module("github").is_some_and(|source| {
+                        !source.settings.trusted_authors_only && !source.settings.add_working_label
+                    })
+                })
+        });
 
         drop(app);
         let mut reopened =

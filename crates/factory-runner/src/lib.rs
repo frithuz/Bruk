@@ -403,8 +403,6 @@ pub struct WorkflowRunRequest {
     pub model_override: Option<String>,
     pub use_isolated_worktrees: bool,
     pub branch_prefix: String,
-    pub open_prs_as_draft: bool,
-    pub link_pr_closes_issue: bool,
     pub project_env: BTreeMap<String, String>,
     /// Where the `PATH` of the run's shell steps, agents and module steps comes from (BRUK-225),
     /// and the one its pull request steps look for `gh` on (BRUK-229): the login shell's when the
@@ -1378,7 +1376,7 @@ pub enum RunnerEvent {
     RunHeld {
         report: Box<RunHoldReport>,
     },
-    /// The run failed at a step that can run again (BRUK-250): a shell command, Open pull request
+    /// The run failed at a step that can run again (BRUK-250): a shell command
     /// or Comment on issue step whose failure no `on_failure:` took, or whose handler went on with
     /// `then: fail`. Its [`RunnerEvent::RunFinished`] follows, failed. Retry Step runs the step
     /// again from the report's `resume`.
@@ -2843,7 +2841,7 @@ impl<'a> GraphRun<'a> {
                 self.held.push(position);
             }
             Err(RunnerError::Stopped) => self.end_as(RunEnding::Stopped),
-            // A shell command, Open pull request or Comment on issue step can run again, in the
+            // A shell command or Comment on issue step can run again, in the
             // same row, should the run fail with its failure (BRUK-250).
             Err(error) => {
                 let retryable = self
@@ -4018,11 +4016,7 @@ fn preflight_workflow_secrets(env: &mut StepEnv<'_>) -> Result<(), RunnerError> 
     let Some(resolver) = env.request.secret_resolver.as_ref() else {
         return Ok(());
     };
-    let req = collect_workflow_secret_requirements(
-        &env.request.workflow,
-        &env.request.catalog,
-        env.request.github_auth_mode,
-    );
+    let req = collect_workflow_secret_requirements(&env.request.workflow, &env.request.catalog);
     let resolved = if req.needs_agent_and_steps {
         resolver.resolve_for_execution(
             env.request.project_id,
@@ -4053,29 +4047,6 @@ fn preflight_workflow_secrets(env: &mut StepEnv<'_>) -> Result<(), RunnerError> 
     }
     env.redact_resolved(&resolved);
 
-    // Preflight GitHub PAT if any GitHub step exists under PersonalToken auth mode.
-    if req.needs_github_pat
-        && env.request.github_auth.is_none()
-        && let Some(pat_id) = env.request.github_pat_secret_id.as_ref()
-    {
-        match resolver.resolve_internal(pat_id, env.control.cancellation_token()) {
-            Ok(secret) => env.redact_internal(&secret),
-            Err(failure) => {
-                let problem = failure.to_problem(Some(env.request.project_id));
-                let msg = problem.title();
-                let _ = env.tx.send(RunnerEvent::SecretProblem {
-                    step_index: None,
-                    node_path: None,
-                    step_title: env.request.workflow.name.clone(),
-                    problem,
-                });
-                return Err(RunnerError::Secret(format!(
-                    "workflow '{}' cannot start: {msg}",
-                    env.request.workflow.name
-                )));
-            }
-        }
-    }
     Ok(())
 }
 
@@ -4248,8 +4219,6 @@ fn is_git_repo_with_head(dir: &Path) -> bool {
 pub struct WorkflowSecretRequirements {
     /// True if the workflow contains any agent or shell step (so active `AgentAndSteps` secrets apply).
     pub needs_agent_and_steps: bool,
-    /// True if any step opens a pull request with the project's GitHub token (`OpenPullRequest`).
-    pub needs_github_pat: bool,
 }
 
 /// Walks the full workflow AST (recursing into composites, loops, agent `extends` chains, and
@@ -4258,24 +4227,16 @@ pub struct WorkflowSecretRequirements {
 pub fn collect_workflow_secret_requirements(
     workflow: &WorkflowDef,
     catalog: &BrukCatalog,
-    github_auth_mode: IssueSourceAuthMode,
 ) -> WorkflowSecretRequirements {
     let mut req = WorkflowSecretRequirements::default();
     let mut visited_composites = std::collections::BTreeSet::new();
-    walk_workflow_secret_nodes(
-        &workflow.nodes,
-        catalog,
-        github_auth_mode,
-        &mut visited_composites,
-        &mut req,
-    );
+    walk_workflow_secret_nodes(&workflow.nodes, catalog, &mut visited_composites, &mut req);
     req
 }
 
 fn walk_workflow_secret_nodes(
     nodes: &[WorkflowNodeDef],
     catalog: &BrukCatalog,
-    github_auth_mode: IssueSourceAuthMode,
     visited_composites: &mut std::collections::BTreeSet<String>,
     req: &mut WorkflowSecretRequirements,
 ) {
@@ -4287,25 +4248,14 @@ fn walk_workflow_secret_nodes(
             | WorkflowNodeDef::ModuleStep(_) => {
                 req.needs_agent_and_steps = true;
             }
-            // Issue steps go through the project's issue source, whose module reads any token
-            // it needs itself; only pull requests use the project's GitHub sign-in.
-            WorkflowNodeDef::CommentOnIssue(_) | WorkflowNodeDef::SetIssueStatus(_) => {}
-            WorkflowNodeDef::OpenPullRequest(_) => {
-                if github_auth_mode == IssueSourceAuthMode::PersonalToken {
-                    req.needs_github_pat = true;
-                }
-            }
+            WorkflowNodeDef::CommentOnIssue(_)
+            | WorkflowNodeDef::SetIssueStatus(_)
+            | WorkflowNodeDef::OpenPullRequest(_) => {}
             WorkflowNodeDef::Composite(step) => {
                 if let Some(comp) = catalog.resolve_composite(&step.uses) {
                     let key = comp.canonical_id();
                     if visited_composites.insert(key.clone()) {
-                        walk_workflow_secret_nodes(
-                            &comp.nodes,
-                            catalog,
-                            github_auth_mode,
-                            visited_composites,
-                            req,
-                        );
+                        walk_workflow_secret_nodes(&comp.nodes, catalog, visited_composites, req);
                         visited_composites.remove(&key);
                     }
                 }
@@ -4314,19 +4264,13 @@ fn walk_workflow_secret_nodes(
             | WorkflowNodeDef::Branch(_)
             | WorkflowNodeDef::Parallel(_) => {
                 for list in node.inner_step_lists() {
-                    walk_workflow_secret_nodes(
-                        list,
-                        catalog,
-                        github_auth_mode,
-                        visited_composites,
-                        req,
-                    );
+                    walk_workflow_secret_nodes(list, catalog, visited_composites, req);
                 }
             }
             WorkflowNodeDef::ApprovalGate(_) | WorkflowNodeDef::Fail(_) => {}
         }
         for list in node.handler_step_lists() {
-            walk_workflow_secret_nodes(list, catalog, github_auth_mode, visited_composites, req);
+            walk_workflow_secret_nodes(list, catalog, visited_composites, req);
         }
     }
 }
@@ -6295,8 +6239,6 @@ mod tests {
             model_override: None,
             use_isolated_worktrees: true,
             branch_prefix: "agent/".to_owned(),
-            open_prs_as_draft: false,
-            link_pr_closes_issue: false,
             project_env: BTreeMap::new(),
             command_path: factory_types::CommandPath::Bruk,
             ssh_auth_sock: None,
@@ -6809,121 +6751,6 @@ mod tests {
     /// the run failed reads it back.
     fn saved_and_read(report: &RunRetryReport) -> RunResume {
         serde_json::from_str(&serde_json::to_string(&report.resume).unwrap()).unwrap()
-    }
-
-    /// An Open pull request step whose commit a `pre-commit` hook refused fails the run with
-    /// somewhere to run it again from (BRUK-250). Once the hook is fixed, Retry Step commits,
-    /// pushes and opens the pull request in the run's worktree, as the same step of the run view,
-    /// and the run succeeds without running the steps before it again.
-    #[test]
-    fn retry_step_runs_a_pull_request_step_that_failed_at_its_commit_again_and_the_run_succeeds() {
-        let temp = TempDir::new().unwrap();
-        let (origin, repo) = repo_with_origin(temp.path());
-        let hooks = repo.join(".git/hooks");
-        write_fake_cli(
-            &hooks,
-            "pre-commit",
-            "#!/bin/sh\necho 'lint: status.txt is broken' >&2\nexit 1\n",
-        );
-        let bin = temp.path().join("bin");
-        let gh_log = temp.path().join("gh.log");
-        write_fake_cli(
-            &bin,
-            "gh",
-            &format!(
-                "#!/bin/sh\necho called >> '{}'\necho https://github.com/acme/repo/pull/9\n",
-                gh_log.display()
-            ),
-        );
-        let fixes = temp.path().join("fixes.log");
-        let fix = format!("echo fixed > status.txt; echo ran >> '{}'", fixes.display());
-        let mut req = tool_only_request(
-            &repo,
-            vec![shell_step("fix", &fix), pr_step()],
-            temp.path().join("rt"),
-        );
-        req.command_path = login_shell_path_with(bin);
-
-        let failed = run_to_end(req.clone());
-        assert_eq!(
-            run_status(&failed),
-            Some(RunExecutionState::Failed),
-            "{failed:#?}"
-        );
-        let error = run_error(&failed).unwrap_or_default();
-        assert!(error.contains("git commit"), "{error}");
-        assert!(!gh_log.exists(), "gh was called after the commit failed");
-        let report = retry_report(&failed).expect("Retry Step is offered");
-        assert_eq!(report.step.index, 1);
-        assert_eq!(report.step.title, "Open PR");
-        assert_eq!(report.step.path.to_string(), "pr");
-        assert_eq!(
-            report.resume.failed_step,
-            Some(RetryableStep::OpenPullRequest)
-        );
-        assert_eq!(report.resume.held_at_step, Some(RunStepStatus::Failed));
-        assert_eq!(report.resume.positions.len(), 1);
-        assert_eq!(report.resume.positions[0].step_index, Some(1));
-        assert!(report.resume.working_dir.is_dir());
-
-        // Fixed, the hook lets the commit through.
-        write_fake_cli(&hooks, "pre-commit", "#!/bin/sh\nexit 0\n");
-        req.resume = Some(saved_and_read(&report));
-        let retried = run_to_end(req);
-        assert_eq!(
-            run_status(&retried),
-            Some(RunExecutionState::Succeeded),
-            "{:?}",
-            run_error(&retried)
-        );
-        assert!(retried.iter().any(|e| matches!(
-            e,
-            RunnerEvent::RunResumed {
-                step_index: 1,
-                retried: true,
-                ..
-            }
-        )));
-        let started: Vec<usize> = retried
-            .iter()
-            .filter_map(|e| match e {
-                RunnerEvent::StepStarted { step_index, .. } => Some(*step_index),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(started, [1]);
-        assert_eq!(fs::read_to_string(&fixes).unwrap(), "ran\n");
-        assert_eq!(
-            step_finished(&retried, 1),
-            Some((
-                RunStepStatus::Done,
-                "https://github.com/acme/repo/pull/9".to_owned()
-            ))
-        );
-        assert_eq!(
-            git_ok(&origin, &["log", "-1", "--format=%s", "agent/fix-run-1"]),
-            "Fix status"
-        );
-        assert!(retry_report(&retried).is_none());
-
-        // Its view goes from failed back to running, and ends succeeded, with one Open PR step
-        // whose transcript says where the second attempt began.
-        let mut view = WorkflowRunViewData::empty("repo", "Fix");
-        for event in &failed {
-            apply_runner_event_to_view_data(&mut view, event);
-        }
-        assert_eq!(view.execution_state, RunExecutionState::Failed);
-        assert_eq!(view.active_step_index, 1);
-        for event in &retried {
-            apply_runner_event_to_view_data(&mut view, event);
-        }
-        assert_eq!(view.execution_state, RunExecutionState::Succeeded);
-        assert_eq!(view.steps.len(), 2);
-        assert_eq!(view.steps[1].status, RunStepStatus::Done);
-        assert!(view.steps[1].transcript.iter().any(|entry| matches!(
-            entry,
-            StepTranscriptEntry::Notice { message } if message == RETRY_STEP_NOTICE
-        )));
     }
 
     /// A shell step the run failed at runs again with Retry Step once what it checks is fixed, in

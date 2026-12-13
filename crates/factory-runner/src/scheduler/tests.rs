@@ -814,11 +814,10 @@ fn a_step_that_can_run_again_ends_a_failed_run_where_it_started() {
 name: Wf
 steps:
   - { kind: shell_command, id: build, name: Build, command: make }
-  - kind: open_pull_request
+  - kind: shell_command
     id: pr
     name: Open PR
-    title: Fix
-    body: Body
+    command: gh pr create
     on_failure:
       steps:
         - { kind: comment_on_issue, id: tell, name: Tell, body: Opening the PR failed }

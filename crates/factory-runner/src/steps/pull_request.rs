@@ -64,13 +64,7 @@ fn open_pull_request(
     } else {
         rendered_title.trim().to_owned()
     };
-    let mut body = env.redactor.redact(&ctx.render(&step.body));
-    if env.request.link_pr_closes_issue
-        && let Some(issue_no) = env.request.work_key.as_ref().map(|key| key.number)
-        && !body.contains(&format!("#{issue_no}"))
-    {
-        body.push_str(&format!("\n\nCloses #{issue_no}"));
-    }
+    let body = env.redactor.redact(&ctx.render(&step.body));
 
     let _ = env.tx.send(RunnerEvent::StepStarted {
         step_index,
@@ -218,7 +212,7 @@ fn create_pull_request(
     if !base.is_empty() {
         args.extend(["--base", base]);
     }
-    if step.draft.unwrap_or(env.request.open_prs_as_draft) {
+    if step.draft.unwrap_or_default() {
         args.push("--draft");
     }
     // The transcript leaves out the body, which can run to many lines.

@@ -1,4 +1,4 @@
-//! Retry Step for a run that failed at a shell command, Open pull request or Comment on issue step
+//! Retry Step for a run that failed at a shell command or Comment on issue step
 //! (BRUK-250).
 //!
 //! As such a run fails, the runner says where the step started

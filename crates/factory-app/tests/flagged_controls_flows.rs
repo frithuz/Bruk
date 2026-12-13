@@ -94,11 +94,11 @@ fn project_settings_and_preferences_offer_the_pending_settings() {
     );
     app.press("id:ps-update-comment-summary").unwrap();
 
-    // Workflows: the review gate and reload toggles.
+    // Workflows: only the reload toggle.
     app.press("id:ps-tab-workflows").unwrap();
     app.wait_for("Discovered workflows").unwrap();
     assert!(
-        app.screen()
+        !app.screen()
             .shows("Require review gate before opening pull request")
     );
     assert!(app.screen().shows("Reload workflow files automatically"));

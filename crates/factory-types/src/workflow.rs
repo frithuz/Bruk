@@ -44,13 +44,6 @@ impl IssueSourceKind {
     pub fn is_source(&self, id: &str) -> bool {
         self.module_source() == id
     }
-
-    /// Whether a pull request a run opens can close the run's issue when it's merged ("Closes
-    /// #N"), which names an issue of the pull request's repository: only GitHub Issues' issues are
-    /// that.
-    pub fn pull_requests_close_issues(&self) -> bool {
-        self.is_source(GITHUB_ISSUE_SOURCE)
-    }
 }
 
 impl Serialize for IssueSourceKind {

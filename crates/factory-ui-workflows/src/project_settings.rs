@@ -1286,15 +1286,6 @@ fn update_issue_fieldset(
             store::toggle_project_comment_summary,
         ));
     }
-    // Only a GitHub Issues source's issues can be closed by a pull request.
-    if IssueSourceKind::Module(source.module_source_id.clone()).pull_requests_close_issues() {
-        fields = fields.child(checkbox_line(
-            "ps-update-link-pr",
-            "Link the pull request so merging closes the issue",
-            settings.link_pr_closes_issue,
-            store::toggle_project_link_pr_closes_issue,
-        ));
-    }
     view().relative().pt(px(9.0)).child(fields).child(
         view()
             .absolute()
@@ -1411,7 +1402,7 @@ fn general_tab() -> impl IntoElement {
                             .child(card_divider())
                             .child(toggle_row(
                                 "Open pull requests as drafts by default",
-                                "Mark new agent pull requests as draft until you review them.",
+                                "Start with Draft selected when opening a pull request from chat.",
                                 settings.open_prs_as_draft,
                                 store::toggle_project_draft_prs,
                             ))
@@ -1658,16 +1649,9 @@ fn workflows_tab() -> impl IntoElement {
                         settings.workflows_dir.clone(),
                         true,
                     ));
-                // Saved, but runs don't stop for review and nothing watches the folder yet.
+                // Saved, but nothing watches the folder yet.
                 if factory_flags::pending_settings() {
                     defaults_card = defaults_card
-                        .child(card_divider())
-                        .child(toggle_row(
-                            "Require review gate before opening pull request",
-                            "Pause runs for human sign-off before pushing branches or opening PRs.",
-                            settings.require_review_before_pr,
-                            store::toggle_project_require_review_before_pr,
-                        ))
                         .child(card_divider())
                         .child(toggle_row(
                             "Reload workflow files automatically",

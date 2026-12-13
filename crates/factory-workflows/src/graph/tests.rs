@@ -1898,13 +1898,13 @@ steps:
     ));
 }
 
-/// A lane may change the run's files (BRUK-176): it works in a copy of them. A step that opens a
-/// pull request still can't be in a lane. The lanes that write are those with a shell command that
+/// A lane may change the run's files (BRUK-176). It works in a copy of them.
+/// The lanes that write are those with a shell command that
 /// doesn't say `writes: false`, or an agent step whose agent's sandbox writes, once its host says
 /// the project's does; under `join: all`, more than one of them can conflict, which Validate
 /// notes.
 #[test]
-fn lanes_may_write_but_not_open_a_pull_request() {
+fn lanes_may_write_in_their_own_copies() {
     let graph = compile(
         "id: wf
 name: Wf
@@ -1918,20 +1918,14 @@ steps:
           - { kind: shell_command, id: build, name: Build, command: make }
       - id: ship
         steps:
-          - { kind: open_pull_request, id: pr, name: Open PR, title: Ship }
+          - { kind: shell_command, id: check, name: Check, command: git status, writes: false }
       - id: think
         steps:
           - { kind: agent_task, id: think, name: Think }
 ",
         &[],
     );
-    assert_eq!(
-        messages(&graph),
-        [
-            "step 'Open PR' opens a pull request inside parallel block 'Work': open it after the block, once its lanes are done",
-        ]
-    );
-    assert!(graph.refusal().is_some());
+    assert!(graph.refusal().is_none());
     let catalog = BrukCatalog::builtin_only();
     let block = graph
         .regions()

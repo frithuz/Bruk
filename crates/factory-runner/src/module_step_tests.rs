@@ -263,8 +263,6 @@ fn request(
         model_override: None,
         use_isolated_worktrees: false,
         branch_prefix: "agent/".to_owned(),
-        open_prs_as_draft: false,
-        link_pr_closes_issue: false,
         project_env: BTreeMap::new(),
         command_path: factory_types::CommandPath::Bruk,
         ssh_auth_sock: None,

@@ -582,14 +582,6 @@ fn run_request(
         .work_key
         .as_ref()
         .and_then(|key| crate::issue_sources::run_issue_source(core, &settings, key));
-    let link_pr_closes_issue = settings.link_pr_closes_issue
-        && start
-            .work_key
-            .as_ref()
-            .is_some_and(|key| key.kind == factory_types::WorkKind::Issue)
-        && issue_source
-            .as_ref()
-            .is_some_and(|source| source.id == factory_types::GITHUB_ISSUE_SOURCE);
     let source_name = issue_source.as_ref().map_or_else(
         || "the project's issue tracker".to_owned(),
         |s| s.name.clone(),
@@ -626,8 +618,6 @@ fn run_request(
         },
         use_isolated_worktrees: settings.use_isolated_worktrees,
         branch_prefix: settings.branch_prefix.clone(),
-        open_prs_as_draft: settings.open_prs_as_draft,
-        link_pr_closes_issue,
         project_env,
         // The login shell's PATH, unless the project turned that off (BRUK-225).
         command_path: core.path_lookup.command_path(settings.inherit_host_path),
@@ -1758,7 +1748,6 @@ steps:
                     .map(|source| source.id.as_str()),
                 matches!(number, 1 | 3).then_some("github")
             );
-            assert_eq!(request.link_pr_closes_issue, number == 1);
             assert_eq!(request.pull_request, start.pull_request);
             assert_eq!(request.pull_request.is_some(), number == 3);
             let launch = RunLaunch {

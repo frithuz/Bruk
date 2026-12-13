@@ -14,10 +14,10 @@ use crate::{
         AgentDef, AgentModels, AgentTaskStepDef, ApprovalGateStepDef, BranchCaseDef, BranchNodeDef,
         BrukCatalog, CaseWhen, CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef,
         ConditionDef, DefinitionOrigin, DiagnosticSeverity, ELSE_CASE, FailStepDef, GateChoices,
-        JoinMode, LaneDef, LaneFailure, LoopNodeDef, ModuleStepDef, OpenPullRequestStepDef,
-        ParallelNodeDef, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef,
-        SubagentProblem, TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
-        invalid_branch_cases, invalid_module_steps, invalid_parallel_blocks, invalid_step_ids,
+        JoinMode, LaneDef, LaneFailure, LoopNodeDef, ModuleStepDef, ParallelNodeDef, ResolvedAgent,
+        SetIssueStatusStepDef, ShellCommandStepDef, SubagentProblem, TRIGGERS_DO_NOTHING,
+        WorkflowDef, WorkflowInputSpec, WorkflowNodeDef, invalid_branch_cases,
+        invalid_module_steps, invalid_parallel_blocks, invalid_step_ids,
     },
     graph::{BlockKind, DiagramHandler, DiagramItem, GraphProblem, WorkflowDiagram, WorkflowGraph},
     shell_safety::{ShellStepProblem, workflow_shell_step_problems},
@@ -3519,20 +3519,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             module_step: None,
             read_only: false,
         },
-        WorkflowNodeDef::OpenPullRequest(step) => EditorStep {
-            id: step.id.clone(),
-            name: step.name.clone(),
-            kind: StepTypeKind::CompositeReviewAndOpenPr,
-            actor_badge: "GitHub PR".to_owned(),
-            subtitle: None,
-            detail: step.title.clone(),
-            agent_ref: None,
-            composite_ref: None,
-            skills: Vec::new(),
-            mcp: Vec::new(),
-            module_step: None,
-            read_only: false,
-        },
+        WorkflowNodeDef::OpenPullRequest(_) => unreachable!("removed step cannot be loaded"),
         WorkflowNodeDef::Fail(step) => EditorStep {
             id: step.id.clone(),
             name: step.name.clone(),
@@ -3861,10 +3848,6 @@ fn merge_editor_step(step: &EditorStep, loaded: &LoadedWorkflow) -> WorkflowNode
             new.remove_labels = old.remove_labels.clone();
             new.status = old.status.clone();
         }
-        (WorkflowNodeDef::OpenPullRequest(new), WorkflowNodeDef::OpenPullRequest(old)) => {
-            new.body = old.body.clone();
-            new.draft = old.draft;
-        }
         (WorkflowNodeDef::ApprovalGate(new), WorkflowNodeDef::ApprovalGate(old)) => {
             new.choices = old.choices.clone();
         }
@@ -4052,26 +4035,13 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             with: BTreeMap::new(),
             on_failure: None,
         }),
-        StepTypeKind::CompositeReviewAndOpenPr => {
-            if step.actor_badge == "GitHub PR" {
-                WorkflowNodeDef::OpenPullRequest(OpenPullRequestStepDef {
-                    id: step.id.clone(),
-                    name: step.name.clone(),
-                    title: step.detail.clone(),
-                    body: String::new(),
-                    draft: None,
-                    on_failure: None,
-                })
-            } else {
-                WorkflowNodeDef::Composite(CompositeStepDef {
-                    id: step.id.clone(),
-                    name: step.name.clone(),
-                    uses: "review-and-open-pr".to_owned(),
-                    with: BTreeMap::new(),
-                    on_failure: None,
-                })
-            }
-        }
+        StepTypeKind::CompositeReviewAndOpenPr => WorkflowNodeDef::Composite(CompositeStepDef {
+            id: step.id.clone(),
+            name: step.name.clone(),
+            uses: "review-and-open-pr".to_owned(),
+            with: BTreeMap::new(),
+            on_failure: None,
+        }),
         StepTypeKind::Loop => WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
             id: step.id.clone(),
             name: step.name.clone(),
@@ -4908,6 +4878,33 @@ steps:
     }
 
     #[test]
+    fn templates_and_palette_never_save_the_removed_pull_request_step() {
+        use crate::workflows_overview::WorkflowTemplateKind;
+
+        let mut overview = ProjectWorkflowsOverview::sample_api_gateway();
+        for template in [
+            WorkflowTemplateKind::Blank,
+            WorkflowTemplateKind::FixAnIssue,
+            WorkflowTemplateKind::ReviewPullRequest,
+        ] {
+            let id = overview.create_from_template(template);
+            let doc =
+                WorkflowEditorDocument::from_overview_entry("app", overview.workflow(&id).unwrap());
+            let saved = serde_json::to_string(&doc.to_workflow_def()).unwrap();
+            assert!(!saved.contains("open_pull_request"), "{template:?}");
+        }
+
+        for &kind in StepTypeKind::ALL {
+            let mut step = palette_step("test".into(), kind);
+            for badge in [kind.default_actor_badge(), "GitHub PR"] {
+                step.actor_badge = badge.to_owned();
+                let saved = serde_json::to_value(editor_step_to_workflow_node(&step)).unwrap();
+                assert_ne!(saved["kind"], "open_pull_request", "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
     fn editor_steps_know_what_kind_of_step_they_save_as() {
         use factory_module_api::steps::StepKind;
 
@@ -4920,8 +4917,6 @@ steps:
 
         let mut step = doc.find_step("step-open-pr").unwrap().clone();
         step.kind = StepTypeKind::CompositeReviewAndOpenPr;
-        step.actor_badge = "GitHub PR".to_owned();
-        assert_eq!(step.step_kind(), Some(StepKind::OpenPullRequest));
         step.actor_badge = "Composite · review-and-open-pr".to_owned();
         assert_eq!(step.step_kind(), Some(StepKind::Composite));
         step.kind = StepTypeKind::Loop;
@@ -5966,7 +5961,7 @@ steps:
             name: Review
             prompt: Ship it?
             choices: [{ id: ship, label: Ship }, { id: hold, label: Hold }]
-          - { kind: open_pull_request, id: pr, name: Open PR, title: Fix }
+          - { kind: shell_command, id: pr, name: Open PR, command: gh pr create }
     else:
       - { kind: comment_on_issue, id: report, name: Report, body: It broke. }
   - { kind: shell_command, id: done, name: Done, command: echo done, env: { MODE: ci } }
