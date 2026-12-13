@@ -116,7 +116,7 @@ fn execute(
         .resume
         .as_ref()
         .is_some_and(RunResume::retries_failed_step);
-    let (session, mut host, journal) = if let Some(mut journal) = journal {
+    let (session, mut host, mut journal) = if let Some(journal) = journal {
         journal.verify()?;
         let saved = journal.checkpoint();
         if !(matches!(journal.phase(), Phase::Held | Phase::Running) && !retried
@@ -155,7 +155,7 @@ fn execute(
             return Err("A saved lane workspace is missing or has changed".into());
         }
         request.resume = (!host.working_dir.as_os_str().is_empty()).then(|| resume_info(&host));
-        journal.commit(&session, &host, Phase::Running, &*store, &[])?;
+
         (session, host, journal)
     } else {
         if request.resume.is_some() {
@@ -214,6 +214,7 @@ fn execute(
                 )));
                 PreparedCheckout::default()
             }
+            Err(e) if request.resume.is_some() => return Err(e.to_string()),
             Err(e) => {
                 failure = Some(e.to_string());
                 PreparedCheckout::default()
@@ -228,6 +229,9 @@ fn execute(
     host.is_isolated_worktree = checkout.is_isolated_worktree;
     host.diff_base_commit = checkout.diff_base.commit.clone();
     host.diff_base_snapshot = checkout.diff_base.snapshot.clone();
+    if resumed {
+        journal.commit(&session, &host, Phase::Running, &*store, &[])?;
+    }
     for (id, answer) in &host.gate_answers {
         control.keep_gate_decision(id, GateDecision::from(answer));
     }
@@ -349,7 +353,7 @@ impl Driver<'_> {
             (
                 Phase::Stopped,
                 RunStatusEvent::Stopped,
-                "Stopped by operator".into(),
+                format!("Stopped '{}' by operator", self.env.request.workflow.name),
             )
         } else if let Some(h) = self.held.take() {
             let summary = held_summary(&h);
@@ -383,11 +387,15 @@ impl Driver<'_> {
             });
             (Phase::Held, RunStatusEvent::Held(held_as), summary)
         } else if self.session.execution.status() == Status::Done && error.is_none() {
-            (
-                Phase::Completed,
-                RunStatusEvent::Succeeded,
-                "Workflow completed".into(),
-            )
+            (Phase::Completed, RunStatusEvent::Succeeded, {
+                let count = self.host.next_step_index;
+                format!(
+                    "Completed '{}' ({} step{})",
+                    self.env.request.workflow.name,
+                    count,
+                    if count == 1 { "" } else { "s" }
+                )
+            })
         } else {
             self.offer_retry()?;
             let msg = error.get_or_insert_with(|| {
@@ -398,7 +406,11 @@ impl Driver<'_> {
                     .unwrap_or_else(|| "Workflow failed".into())
             });
             *msg = self.env.redactor.redact(msg);
-            (Phase::Failed, RunStatusEvent::Failed, msg.clone())
+            (
+                Phase::Failed,
+                RunStatusEvent::Failed,
+                format!("Failed '{}': {msg}", self.env.request.workflow.name),
+            )
         };
         self.flush_events()?;
         let usage = &self.host.usage;

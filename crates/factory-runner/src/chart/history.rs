@@ -9,14 +9,16 @@ pub(super) fn diagram(session: &Session, live: &Registry) -> Result<Diagram, Str
 }
 
 impl Driver<'_> {
-    pub(super) fn plan(&self, work: &Work, desc: &Descriptor) -> PlannedStepSummary {
-        let title = self
-            .diagram
+    pub(super) fn title(&self, work: &Work) -> String {
+        self.diagram
             .cards
             .iter()
             .find(|card| card.path.child(&work.invoke_id) == work.id.path)
             .map(|card| card.title.clone())
-            .unwrap_or_else(|| work.invoke_id.clone());
+            .unwrap_or_else(|| work.invoke_id.clone())
+    }
+    pub(super) fn plan(&self, work: &Work, desc: &Descriptor) -> PlannedStepSummary {
+        let title = self.title(work);
         let kind = match &desc.operation {
             Operation::Shell => "shell_command",
             Operation::Agent => "agent_task",
