@@ -1818,7 +1818,6 @@ pub(crate) fn compile_chat_context(
         inputs: BTreeMap::new(),
         outputs: Vec::new(),
         mcp: Vec::new(),
-        on_failure: None,
     };
     let mut bundle = compile_step_context(
         &request.catalog,

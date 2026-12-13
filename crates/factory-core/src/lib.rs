@@ -55,13 +55,12 @@ pub use dashboard::{
 pub use definitions::{
     AgentDef, AgentTaskStepDef, AgentToolsPolicy, ApprovalGateStepDef, BRUK_AGENTS_SUBDIR,
     BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BRUK_MANIFEST_FILE, BRUK_SKILLS_SUBDIR,
-    BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BranchCaseDef, BranchNodeDef, BrukCatalog,
-    BrukManifest, CaseWhen, CatalogDiagnostic, CatalogError, CommentOnIssueStepDef, CompositeDef,
-    CompositeStepDef, ConditionDef, DefinitionOrigin, DefinitionRef, DiagnosticSeverity,
-    FailStepDef, FailureHandlerDef, InputParamDef, LoadedModuleInfo, LoopNodeDef, ModuleDecl,
-    ModuleDefinitions, ModuleSource, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
-    ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
-    sync_project_workflows_from_catalog, validate_identifier,
+    BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BrukCatalog, BrukManifest, CatalogDiagnostic,
+    CatalogError, CommentOnIssueStepDef, CompositeDef, DefinitionOrigin, DefinitionRef,
+    DiagnosticSeverity, InputParamDef, LoadedModuleInfo, ModuleDecl, ModuleDefinitions,
+    ModuleSource, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef,
+    SkillDef, WorkflowDef, WorkflowInputSpec, sync_project_workflows_from_catalog,
+    validate_identifier,
 };
 pub use engine::{FactoryError, FactoryState};
 pub use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
@@ -95,9 +94,9 @@ pub use project_settings::{
     ProjectSettingsError, ProjectSettingsTab, ProjectWorkflowSetting,
 };
 pub use runner::{
-    GateDecision, PlannedStepSummary, RunControlHandle, RunOutcomeSummary, RunnerError,
-    RunnerEvent, WorkflowRunRequest, apply_runner_event_to_view_data, collect_git_diffs,
-    execute_workflow_blocking, parse_unified_diff, spawn_workflow_run,
+    GateDecision, PlannedStepSummary, RunControlHandle, RunnerError, RunnerEvent,
+    WorkflowRunRequest, apply_runner_event_to_view_data, collect_git_diffs, parse_unified_diff,
+    spawn_workflow_run,
 };
 pub use secrets::{
     BRUK_KEYCHAIN_SERVICE, BUILT_IN_COMMAND_MANAGER_PRESETS, CancellationToken, ChatSecretsCache,
