@@ -303,3 +303,70 @@ impl Saved {
         })
     }
 }
+
+#[derive(Deserialize)]
+struct Source {
+    id: String,
+    module_source_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct Intake {
+    pub name: String,
+    source_id: String,
+    pub kind: factory_types::WorkKind,
+    pub enabled: bool,
+    #[serde(default)]
+    pub suspended: bool,
+    pub workflow_name: Option<String>,
+    filters: Vec<serde::de::IgnoredAny>,
+}
+
+impl Intake {
+    pub fn filter_count(&self) -> usize {
+        self.filters.len()
+    }
+    pub fn assignment(&self) -> Option<&str> {
+        self.workflow_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct Routing {
+    pub auto_start_matching_work: bool,
+    pub archived: bool,
+    pub intakes: Vec<Intake>,
+    sources: Vec<Source>,
+}
+
+impl Routing {
+    pub fn source(&self, intake: &Intake) -> &'static str {
+        match self
+            .sources
+            .iter()
+            .find(|s| s.id == intake.source_id)
+            .map(|s| s.module_source_id.as_str())
+        {
+            Some("github") => "GitHub",
+            Some("itsaplan") => "It's a Plan",
+            Some(_) => "Other source",
+            None => "Missing source",
+        }
+    }
+}
+
+impl Saved {
+    pub fn routing(&self, id: i64) -> Result<Routing, Unavailable> {
+        self.read(|conn| {
+            lookup(conn, id)?;
+            let routes = settings::<Routing>(conn, id)?.unwrap_or_default();
+            if routes.intakes.len() > 256 {
+                return Err(Unavailable);
+            }
+            Ok(routes)
+        })
+    }
+}

@@ -8,6 +8,12 @@ const UNAVAILABLE: &str =
     "Saved data unavailable or unknown project. Check the installed version and project ID.";
 
 pub fn register(help: &mut Help, saved: Saved) {
+    let routing = saved.clone();
+    help.add(
+        "describe_intakes",
+        "Explain saved intake evaluation order, assignments and automatic start.",
+        move |a: ProjectId| intakes(&routing, a),
+    );
     let settings = saved.clone();
     help.add(
         "describe_project",
@@ -78,4 +84,32 @@ fn describe(saved: &Saved, a: ProjectId) -> Result<Value, &'static str> {
     "modules":modules,"locations":["Project Settings › General","Project Settings › Providers","Project Settings › Agents & limits","Settings › Modules"],
     "scope":"Unset overrides inherit Settings › General. Null effective values and module states are unavailable. Workflow limits can override project limits."
     }))
+}
+
+fn label(text: &str) -> &str {
+    if text.len() > 128
+        || text.starts_with('/')
+        || text.contains("://")
+        || text.contains("../")
+        || text.chars().any(char::is_control)
+    {
+        "[withheld]"
+    } else {
+        text
+    }
+}
+
+fn intakes(saved: &Saved, a: ProjectId) -> Result<Value, &'static str> {
+    let routing = saved.routing(a.project_id).map_err(|_| UNAVAILABLE)?;
+    let automatic = routing.auto_start_matching_work && !routing.archived;
+    let rules=routing.intakes.iter().enumerate().map(|(i,r)|json!({
+ "order":i+1,"name":label(&r.name),"source":routing.source(r),"kind":r.kind,"enabled":r.enabled,
+ "filters":r.filter_count(),"workflow":r.assignment().map(label),"suspended":r.suspended,
+ "automatic_start_enabled":automatic&&r.enabled&&!r.suspended&&r.assignment().is_some()
+ })).collect::<Vec<_>>();
+    Ok(
+        json!({"intakes":rules,"automatic_start":automatic,"archived":routing.archived,
+ "location":"Project Settings › Issues & intake",
+ "routing":"First eligible enabled match wins for each source and kind. All filters must match. An unassigned match stops routing without a workflow. Suspension and the project switch affect automatic starts. No tracker was queried."}),
+    )
 }

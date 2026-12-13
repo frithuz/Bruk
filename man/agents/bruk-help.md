@@ -151,3 +151,8 @@ With `--checkout`, call `list_workflows` with `{}`. Check `effective` for the de
 selected by a short name. Qualified IDs identify alternatives. The project wins over
 local packs, which win over built-ins. Installed module definitions may be unavailable.
 Use `next_offset` as `offset` to continue.
+
+Use `describe_intakes` with `{"project_id":1}` and `--app-data` to review Project Settings ›
+Issues & intake in evaluation order. The first eligible enabled match wins even if it has
+no assigned workflow. The server shows filter counts and automatic-start settings without
+sending filter values or checking a tracker.

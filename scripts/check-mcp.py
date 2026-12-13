@@ -472,6 +472,29 @@ class Protocol(unittest.TestCase):
         self.assertEqual([w["origin"] for w in rows if w["effective"] and w["id"] == "fix-issue"], ["project"])
         client.rejects("list_workflows", offset=9999)
 
+    def test_describe_intakes(self):
+        root, db = self.installation()
+        db.execute("INSERT INTO projects VALUES(1,'A','/PRIVATE')")
+        db.commit()
+        c = self.connect(root, "--app-data")
+        def read():
+            return c.call("describe_intakes", project_id=1)["intakes"]
+        self.assertFalse(read())
+        rules = [dict(name=name, enabled=name != "off", source_id="gh", workflow_name=workflow,
+                      kind=kind, filters=[{"value": "PRIVATE"}]) for name, workflow, kind in
+                 [("off", None, "issue"), ("first", "fix-issue", "issue"),
+                  ("other", None, "issue"), ("reviews", "review-pr", "pull_request")]]
+        value = dict(sources=[dict(id="gh", module_source_id="github")], intakes=rules,
+                     auto_start_matching_work=True, archived=False)
+        db.execute("INSERT INTO project_settings VALUES(1,?)", [json.dumps(value)])
+        db.commit()
+        result = read()
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertEqual([i["name"] for i in result], ["off", "first", "other", "reviews"])
+        self.assertEqual([i["automatic_start_enabled"] for i in result], [False, True, False, True])
+        self.assertEqual(result[3]["source"], "GitHub")
+        c.rejects("describe_intakes", project_id=99)
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())
