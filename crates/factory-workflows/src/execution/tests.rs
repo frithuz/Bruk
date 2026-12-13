@@ -380,3 +380,30 @@ states:
     run.apply(Event::Time(55)).unwrap();
     assert_eq!(run.status(), Status::Done);
 }
+
+#[test]
+fn deadline_budget_is_per_event_and_counts_no_idle_time() {
+    let yaml = r#"
+id: build
+initial: tick
+states:
+  tick:
+    after: {1ms: {target: tick, reenter: true}}
+"#;
+    let live = Registry::default();
+    let mut repeated = Execution::start(freeze(yaml), &live, "r", json!({}), 0).unwrap();
+    repeated.apply(Event::Time(600)).unwrap();
+    repeated.apply(Event::Time(1_200)).unwrap();
+    let error = repeated.apply(Event::Time(10_000)).unwrap_err();
+    assert!(
+        error.contains("budget") && error.contains("build.tick"),
+        "{error}"
+    );
+
+    let frozen = freeze(&yaml.replace("1ms", "86400000ms"));
+    let run = Execution::start(frozen.clone(), &live, "long", json!({}), 0).unwrap();
+    let mut run = Execution::resume(frozen, &live, &run.snapshot()).unwrap();
+    run.apply(Event::Time(86_400_001)).unwrap();
+    assert_eq!(run.now(), 86_400_001);
+    assert_eq!(run.next_deadline(), Some(172_800_000));
+}

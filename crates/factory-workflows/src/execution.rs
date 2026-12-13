@@ -196,8 +196,25 @@ impl Execution {
     /// Advance parents before children at the same deadline. Exiting a
     /// composite on timeout withdraws its children before their timers run.
     fn advance(&mut self, target: u64) -> Result<(), String> {
+        // The adapter bounds each delivery. A single large clock jump can
+        // itself cause many deliveries by re-entering a short timed wait.
+        // Count due deadlines in this turn, independent of elapsed time.
+        let mut remaining = 1_000usize;
         loop {
-            let now = self.next_deadline().map_or(target, |d| d.min(target));
+            let deadline = self.next_deadline().filter(|d| *d <= target);
+            if deadline.is_some() {
+                remaining = remaining.checked_sub(1).ok_or_else(|| {
+                    let mut states = self.active_states();
+                    for child in self.children.values() {
+                        states.extend(child.run.active_states());
+                    }
+                    format!(
+                        "Timer transition budget exhausted in one turn. Active states [{}]",
+                        states.join(", ")
+                    )
+                })?;
+            }
+            let now = deadline.unwrap_or(target);
             let paths: Vec<_> = self.children.keys().cloned().collect();
             self.deliver(&NodePath::new(), Event::Time(now))?;
             self.sync()?;
