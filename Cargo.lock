@@ -1921,6 +1921,7 @@ dependencies = [
  "factory-module-api",
  "factory-secrets",
  "factory-types",
+ "granit-parser",
  "log",
  "secrecy",
  "serde",
