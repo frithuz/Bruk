@@ -888,9 +888,10 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             .ensure_queue_mut(core, &proj_name)
                             .record_latest_run_number(run_number);
                         let resuming = resumed_view.is_some();
-                        let initial_view = resumed_view.unwrap_or_else(|| {
+                        let mut initial_view = resumed_view.unwrap_or_else(|| {
                             WorkflowRunViewData::starting(&proj_name, &wf_name, run_number)
                         });
+                        initial_view.work_key = work_key.clone();
                         let selected_step = initial_view.active_step_index;
                         run_views.give_started_run_its_view(
                             shell,
@@ -986,7 +987,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             notification = s.file_mcp_problem(
                                 McpProblemContext {
                                     project_name: &proj_name,
-                                    context_label: wf_name.clone(),
+                                    context_label: super::run_context(&wf_name, work_key.as_ref()),
                                     where_label: format!("Step '{step_title}'"),
                                     run_number,
                                     provider: default_provider(),
@@ -1035,7 +1036,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             notification = s.file_secret_problem(
                                 McpProblemContext {
                                     project_name: &proj_name,
-                                    context_label: wf_name.clone(),
+                                    context_label: super::run_context(&wf_name, work_key.as_ref()),
                                     where_label: format!("Step '{step_title}'"),
                                     run_number,
                                     provider: default_provider(),
@@ -1110,6 +1111,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 &PermissionContext {
                                     project_name: &proj_name,
                                     workflow_name: &wf_name,
+                                    work: work_key.as_ref(),
                                     run_number,
                                     step_title,
                                     provider: provider.clone(),
@@ -1154,7 +1156,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             },
                         );
                     }
-                    let req = gate.attention_request(&proj_name, &wf_name, run_number);
+                    let req = gate.attention_request(&proj_name, &wf_name, run_number, work_key.as_ref());
                     inbox().update(|s| {
                         // A gate that waits again as its held run goes on (BRUK-175) has kept
                         // its item.
@@ -1333,7 +1335,10 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 let reason = prob.title();
                                 let queue = s.queues.ensure_queue_mut(s.core, &proj_name);
                                 queue.hold_item_for_setup(key, &reason);
-                                let issue = queue.work_reference(key);
+                                let where_label = match key.kind {
+                                    WorkKind::Issue => format!("Issue {}", queue.work_reference(key)),
+                                    WorkKind::PullRequest => key.label(),
+                                };
                                 s.queues.persist_work_queue_by_name(s.core, &proj_name);
                                 let resume_problem = SecretProblem {
                                     project_id: Some(project_id),
@@ -1349,8 +1354,8 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 let _ = s.inbox.file_secret_problem(
                                     McpProblemContext {
                                         project_name: &proj_name,
-                                        context_label: wf_name.clone(),
-                                        where_label: format!("Issue {issue}"),
+                                        context_label: super::run_context(&wf_name, work_key.as_ref()),
+                                        where_label,
                                         run_number,
                                         provider: default_provider(),
                                     },
@@ -1842,7 +1847,7 @@ steps:
         let item = loop {
             let event = next();
             if let Some(gate) = ReviewGate::from_event(&event) {
-                break gate.attention_request("Reviews", "Reviews", 1);
+                break gate.attention_request("Reviews", "Reviews", 1, None);
             }
             assert!(
                 !matches!(event, RunnerEvent::RunFinished { .. }),
@@ -1945,7 +1950,7 @@ steps:
             let item = loop {
                 let event = next(&events);
                 if let Some(gate) = ReviewGate::from_event(&event) {
-                    break gate.attention_request("Reviews", "Reviews", run_number);
+                    break gate.attention_request("Reviews", "Reviews", run_number, None);
                 }
                 assert!(
                     !matches!(event, RunnerEvent::RunFinished { .. }),

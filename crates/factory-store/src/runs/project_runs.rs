@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use factory_config::{AttentionRequestBody, InboxState};
 use factory_runner::approval_gate_id;
 use factory_storage::{WorkflowRunSummary, format_tokens};
-use factory_types::{ProjectId, WorkKey, WorkKind};
+use factory_types::{ProjectId, WorkKey};
 use factory_workflows::{RunExecutionState, RunStepStatus, RunUsage, WorkflowRunViewData};
 
 use crate::runs::hold::{HeldRunBanner, HeldRuns};
@@ -105,15 +105,12 @@ impl ProjectRun {
         }
     }
 
-    /// Its issue and branch, when it has either: `Issue #12 · Branch agent/issue-12`.
+    /// Its work and branch, when it has either: `Issue #12 · Branch agent/issue-12`.
     pub fn source_label(&self) -> Option<String> {
         let parts: Vec<String> = self
             .work_key
             .as_ref()
-            .map(|key| match key.kind {
-                WorkKind::Issue => format!("Issue #{}", key.number),
-                WorkKind::PullRequest => format!("Pull request #{}", key.number),
-            })
+            .map(WorkKey::label)
             .into_iter()
             .chain((!self.branch_name.is_empty()).then(|| format!("Branch {}", self.branch_name)))
             .collect();

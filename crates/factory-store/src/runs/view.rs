@@ -373,9 +373,11 @@ pub fn open_workflow_run_by_id(run_id: &str) {
                                 project_id,
                                 project_name,
                                 workflow_name,
-                                view,
+                                work_key,
+                                mut view,
                                 ..
                             } = *saved;
+                            view.work_key = work_key;
                             let key = (project_name, workflow_name);
                             views.show_run(&key, run_id, view);
                             (project_id, key)

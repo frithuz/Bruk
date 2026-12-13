@@ -276,7 +276,10 @@ fn run_header(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
             run_number: run.run_number,
             execution_state: run.execution_state,
             pill: run.status_pill_label(),
-            subtitle: run.subtitle.clone(),
+            subtitle: match &run.work_key {
+                Some(key) => format!("{} · {}", key.label(), run.subtitle),
+                None => run.subtitle.clone(),
+            },
         })
     });
     dynamic(move || shown.with(run_header_view))

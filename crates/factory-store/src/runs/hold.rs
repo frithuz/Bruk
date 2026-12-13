@@ -375,7 +375,7 @@ impl HeldRun {
                 .map_or_else(default_provider, |step| step.agent.provider.clone()),
             project_name: run.project_name.clone(),
             workflow_name: run.workflow_name.clone(),
-            context_label: run.workflow_name.clone(),
+            context_label: super::run_context(&run.workflow_name, self.record.work_key.as_ref()),
             run_number: run.run_number,
             machine_name: "This Mac".to_owned(),
             inbox_title: title.clone(),
@@ -616,7 +616,10 @@ impl HeldRuns {
         let db = db.and_then(|db| db.lock().ok());
         let by_id = |runs: Vec<(PersistedWorkflowRun, HeldRunRecord)>| {
             runs.into_iter()
-                .map(|(saved, record)| (saved.id.clone(), HeldRun { saved, record }))
+                .map(|(mut saved, record)| {
+                    saved.view.work_key = saved.work_key.clone();
+                    (saved.id.clone(), HeldRun { saved, record })
+                })
                 .collect()
         };
         Self {

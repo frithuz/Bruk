@@ -617,7 +617,11 @@ impl AppState {
                 if active_key.0.is_empty() {
                     active_key = key.clone();
                 }
-                runs_detail.entry(key).or_insert_with(|| run.view.clone());
+                runs_detail.entry(key).or_insert_with(|| {
+                    let mut view = run.view.clone();
+                    view.work_key = run.work_key.clone();
+                    view
+                });
                 if let Some(overview) = workflows_overviews.get_mut(&run.project_name)
                     && let Some(entry) = overview.workflow_mut(&run.workflow_id)
                 {

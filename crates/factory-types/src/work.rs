@@ -29,6 +29,14 @@ pub struct WorkKey {
 }
 
 impl WorkKey {
+    /// The work a run belongs to, even after its source stops listing it.
+    pub fn label(&self) -> String {
+        match self.kind {
+            WorkKind::Issue => format!("Issue #{}", self.number),
+            WorkKind::PullRequest => format!("Pull request #{}", self.number),
+        }
+    }
+
     /// The provider-local address after resolving this key's source.
     pub fn target(&self) -> WorkTarget {
         WorkTarget {

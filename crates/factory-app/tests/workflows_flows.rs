@@ -212,6 +212,171 @@ fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
 }
 
 #[test]
+fn run_picker_and_inbox_distinguish_equal_numbers_across_sources_and_kinds() {
+    use factory_module_api::issues::{Issue, IssueList, PullRequest};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("app");
+    let workflows = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    for (id, kind) in [("triage", "issue"), ("review", "pull_request")] {
+        std::fs::write(workflows.join(format!("{id}.yaml")), format!(
+            "id: {id}\nname: {id}\ninputs:\n  item: {{type: {kind}, required: true}}\nsteps:\n  - kind: approval_gate\n    id: gate\n    name: Check work\n    prompt: Confirm selection\n"
+        )).unwrap();
+    }
+    // A local origin with a real pull ref lets the selected PR reach its gate.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "init",
+    ]);
+    git(&["update-ref", "refs/pull/12/head", "HEAD"]);
+    git(&["remote", "add", "origin", "."]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("app", &repo, "main", "").unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty("app", &repo.to_string_lossy(), "main");
+    let github = ProjectSourceId::new("github");
+    let board = ProjectSourceId::new("board");
+    settings
+        .sources
+        .add(factory_config::ProjectSource::new(
+            board.clone(),
+            "itsaplan",
+        ))
+        .unwrap();
+    let mut queue = factory_github::ProjectWorkQueue::empty("app");
+    for (source, issue) in [
+        (&github, Issue::new(12, "Bug", "")),
+        (&board, Issue::new(12, "Bug", "").with_key("MKT-12")),
+        (
+            &github,
+            Issue::new(12, "Bug", "").with_pull_request(PullRequest::new(
+                "fix/cache",
+                "main",
+                &head,
+                true,
+                "refs/pull/12/head",
+            )),
+        ),
+    ] {
+        queue
+            .intakes
+            .add(factory_types::ProjectIntake::new(
+                format!("{} {}", source.as_str(), issue.work_kind().as_str()),
+                source.clone(),
+                issue.work_kind(),
+            ))
+            .unwrap();
+        queue.apply_issue_list(
+            source,
+            issue.work_kind(),
+            "Tracker",
+            &IssueList::new("app", vec![issue.with_author_trusted(true)]),
+        );
+    }
+    settings.intakes = queue.intakes.clone();
+    db.save_project_settings(project.id, &settings).unwrap();
+    db.save_project_work_queue(project.id, &queue).unwrap();
+
+    let mut app = start_with_db(db_path.clone());
+    for (number, workflow, key, label) in [
+        (
+            1,
+            "triage",
+            WorkKey::new(board, WorkKind::Issue, 12),
+            "It's a Plan · Issue MKT-12",
+        ),
+        (
+            2,
+            "review",
+            WorkKey::new(github, WorkKind::PullRequest, 12),
+            "GitHub · Pull request #12",
+        ),
+    ] {
+        app.press("id:sidebar-workflows-1").unwrap();
+        app.wait_for(&format!("id:wfo-row-{workflow}")).unwrap();
+        app.press(&format!("id:wfo-row-{workflow}")).unwrap();
+        app.press("id:wfo-inspector-run").unwrap();
+        let pick = format!(
+            "id:wfo-run-issue-item-{}-{}-12",
+            key.source_id.as_str(),
+            key.kind.as_str()
+        );
+        app.wait_for(&format!("{pick} >> text:{label}")).unwrap();
+        assert_eq!(
+            app.screen()
+                .matches("id:wfo-run-issue-item-github-issue-12")
+                .unwrap(),
+            key.kind == WorkKind::Issue
+        );
+        assert_eq!(
+            app.screen()
+                .matches("id:wfo-run-issue-item-github-pull_request-12")
+                .unwrap(),
+            key.kind == WorkKind::PullRequest
+        );
+        app.press(&pick).unwrap();
+        app.press("id:wfo-run-start").unwrap();
+        app.wait_for("Review required").unwrap();
+        let branch = match key.kind {
+            WorkKind::Issue => "agent/issue-12-run-1",
+            WorkKind::PullRequest => "agent/pr-12-run-2",
+        };
+        app.wait_for(&format!("{} · Running on {branch}", key.label()))
+            .unwrap();
+        app.press("id:sidebar-inbox-btn").unwrap();
+        app.wait_for(&format!(
+            "app › {workflow} · {} › run #{number} · This Mac",
+            key.label()
+        ))
+        .unwrap();
+        app.press("id:inbox-approve-review").unwrap();
+        let saved = runs_once_saved(&mut app, &db_path, |n, state| {
+            n == number && state == factory_core::RunExecutionState::Succeeded
+        });
+        assert_eq!(
+            saved
+                .iter()
+                .find(|run| run.run_number == number)
+                .unwrap()
+                .work_key,
+            Some(key)
+        );
+    }
+    drop(app);
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-row-1 >> text:triage · Issue #12 · Branch agent/issue-12-run-1")
+        .unwrap();
+    app.wait_for("id:runs-row-2 >> text:review · Pull request #12 · Branch agent/pr-12-run-2")
+        .unwrap();
+    app.press("id:runs-row-2").unwrap();
+    app.wait_for("Pull request #12 · Completed 'review' (1 step)")
+        .unwrap();
+}
+
+#[test]
 fn work_queue_keeps_a_single_issue_only_source_compact() {
     use factory_module_api::issues::{Issue, IssueList};
     use factory_types::{ProjectIntake, ProjectSourceId, WorkKind};

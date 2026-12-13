@@ -206,14 +206,19 @@ fn issue_input(
                     )
                     .into_element();
             }
+            let settings = store::active_project_settings();
+            let sources = store::issue_sources();
             let mut list = view().gap(px(3.0));
             for (key, issue) in issues {
+                let source = settings.sources.get(&key.source_id).map_or_else(
+                    || key.source_id.as_str().to_owned(),
+                    |source| store::issue_source_name(&sources, &source.module_source_id),
+                );
                 let reference = format!(
-                    "{} {} {}",
-                    key.source_id.as_str(),
+                    "{source} · {} {}",
                     match key.kind {
-                        factory_types::WorkKind::Issue => "issue",
-                        factory_types::WorkKind::PullRequest => "PR",
+                        factory_types::WorkKind::Issue => "Issue",
+                        factory_types::WorkKind::PullRequest => "Pull request",
                     },
                     issue.reference()
                 );

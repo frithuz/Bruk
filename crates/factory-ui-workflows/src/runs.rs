@@ -113,7 +113,9 @@ fn filters_bar(page: Memo<store::RunsPage>) -> impl IntoElement {
                         .test_id("runs-search")
                         .value(store::runs_search)
                         .on_change(|next: &str| store::set_runs_search(next))
-                        .placeholder("Search by run or issue number, summary, workflow or branch")
+                        .placeholder(
+                            "Search by run, issue or PR number, summary, workflow or branch",
+                        )
                         .flex_1()
                         .min_w(px(0.0))
                         .bg(AdaptiveColor::TRANSPARENT)

@@ -13,6 +13,7 @@ use crate::inbox::Inbox;
 pub(crate) struct PermissionContext<'a> {
     pub(crate) project_name: &'a str,
     pub(crate) workflow_name: &'a str,
+    pub(crate) work: Option<&'a factory_types::WorkKey>,
     pub(crate) run_number: u32,
     pub(crate) step_title: &'a str,
     pub(crate) provider: AgentProviderId,
@@ -73,7 +74,7 @@ pub(crate) fn permission_attention_request(
         agent: ctx.provider.clone(),
         project_name: ctx.project_name.to_owned(),
         workflow_name: ctx.workflow_name.to_owned(),
-        context_label: ctx.workflow_name.to_owned(),
+        context_label: crate::runs::run_context(ctx.workflow_name, ctx.work),
         run_number: ctx.run_number,
         machine_name: "This Mac".to_owned(),
         inbox_title: question.clone(),

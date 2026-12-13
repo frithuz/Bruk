@@ -318,6 +318,7 @@ impl ReviewGate {
         project_name: &str,
         workflow_name: &str,
         run_number: u32,
+        work: Option<&WorkKey>,
     ) -> AttentionRequest {
         AttentionRequest {
             id: self.gate_id,
@@ -325,7 +326,7 @@ impl ReviewGate {
             agent: default_provider(),
             project_name: project_name.to_owned(),
             workflow_name: workflow_name.to_owned(),
-            context_label: workflow_name.to_owned(),
+            context_label: super::run_context(workflow_name, work),
             run_number,
             machine_name: "This Mac".to_owned(),
             inbox_title: self.title.clone(),

@@ -23,6 +23,15 @@ use crate::runs::registry::runner_registry;
 use crate::secrets::secrets;
 use crate::state::core;
 
+/// The breadcrumb for questions raised by a run. Keep the workflow name itself
+/// unchanged so actions still find the workflow.
+pub(crate) fn run_context(workflow: &str, work: Option<&factory_types::WorkKey>) -> String {
+    match work {
+        Some(key) => format!("{workflow} · {}", key.label()),
+        None => workflow.to_owned(),
+    }
+}
+
 /// Saves `run`'s record in `db`, as the status its view was left in, and says so to this Bruk's
 /// subscribers ([`AppEvent::RunSaved`]). On the UI thread, where a run's record is saved: as its end
 /// lands, as Stop Run ends it while it's held, and as Bruk quits during it.

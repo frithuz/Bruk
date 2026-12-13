@@ -115,6 +115,7 @@ fn question(network_host: Option<&str>, command: Option<&str>, escapes: bool) ->
 
 fn context() -> PermissionContext<'static> {
     PermissionContext {
+        work: None,
         project_name: "api",
         workflow_name: "Fix issue",
         run_number: 4,
@@ -1243,7 +1244,7 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
         choices: Vec::new(),
     })
     .unwrap()
-    .attention_request("api", "Fix issue", 4);
+    .attention_request("api", "Fix issue", 4, None);
     assert_eq!(gate.id, "gate-run-1-3", "decided through its own gate id");
     assert_eq!(gate.kind, AttentionRequestKind::Review);
     assert_eq!(
@@ -1288,7 +1289,7 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
         choices: choices.clone(),
     })
     .unwrap()
-    .attention_request("api", "Fix issue", 4);
+    .attention_request("api", "Fix issue", 4, None);
     let AttentionRequestBody::Review(detail) = &gate.body else {
         panic!("{:?}", gate.body);
     };
@@ -1326,7 +1327,7 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
         choices: lanes.clone(),
     })
     .unwrap()
-    .attention_request("api", "Fix issue", 5);
+    .attention_request("api", "Fix issue", 5, None);
     let AttentionRequestBody::Review(detail) = &gate.body else {
         panic!("{:?}", gate.body);
     };
@@ -2844,6 +2845,8 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
         .find(|req| req.id == "run-held:run-held")
         .expect("its Inbox item is filed again");
     assert_eq!(item.inbox_title, "Run #3 is frozen");
+    assert_eq!(item.context_label, "Fix issue · Issue #7");
+    assert_eq!(run.saved.view.work_key, Some(github_issue(7)));
     assert_eq!(item.status_pill, "Frozen");
     assert!(matches!(item.body, AttentionRequestBody::RunHeld(_)));
     let queued = s.queues.work_queues["web"]
@@ -5302,7 +5305,7 @@ fn the_workspace_inspects_the_run_selected_and_stops_it_by_id() {
         choices: Vec::new(),
     })
     .unwrap()
-    .attention_request("web", "Fix", 3);
+    .attention_request("web", "Fix", 3, None);
     state.inbox.inbox.pending.insert(0, gate);
     state.shell.active_view = ActiveView::Workspace;
     let going = [
@@ -7350,6 +7353,18 @@ fn source_removal_reports_active_and_held_runs_until_they_end() {
     let runtime = Runtime::default();
     let _entered = runtime.enter();
     let state = state_for(&path);
+    assert_eq!(
+        state.held.runs["source-held"].saved.view.work_key,
+        record.work_key
+    );
+    let question = state
+        .inbox
+        .inbox
+        .pending
+        .iter()
+        .find(|item| item.id == "run-held:source-held")
+        .unwrap();
+    assert_eq!(question.context_label, "Fix · Pull request #1");
     let mut manual = going_fix_run(state.core.db.clone(), &web, 2, 20);
     manual.record.work_key = Some(github_issue(2));
     let mut queued = going_fix_run(state.core.db.clone(), &web, 3, 30);

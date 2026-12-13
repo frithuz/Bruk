@@ -524,6 +524,9 @@ pub struct WorkflowRunViewData {
     pub run_number: u32,
     pub execution_state: RunExecutionState,
     pub active_step_index: usize,
+    /// Supplied by the run record, including for views saved before work was shown.
+    #[serde(skip)]
+    pub work_key: Option<factory_types::WorkKey>,
     pub subtitle: String,
     pub worktree_name: String,
     pub branch_name: String,
@@ -567,6 +570,7 @@ impl WorkflowRunViewData {
             run_number: 0,
             execution_state: RunExecutionState::Stopped,
             active_step_index: 0,
+            work_key: None,
             subtitle: "No runs recorded for this workflow yet".to_owned(),
             worktree_name: String::new(),
             branch_name: String::new(),
@@ -1113,6 +1117,7 @@ impl WorkflowRunViewData {
             run_number: 42,
             execution_state: RunExecutionState::Running,
             active_step_index: 2,
+            work_key: None,
             subtitle: "Started 4 min ago by you on This Mac · No issue attached · Inputs: version 2.8.0, branch release/2.8".to_owned(),
             worktree_name: "run-42".to_owned(),
             branch_name: "release/2.8".to_owned(),
