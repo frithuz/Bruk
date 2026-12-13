@@ -111,7 +111,7 @@ pub use secrets::{
     sanitize_env_segment, validate_env_name, validate_secret_value,
 };
 pub use step_context::{
-    StepContextBundle, StepContextError, SubagentContextSpec, TemplateContext,
+    StepContextBundle, StepContextError, SubagentContextSpec,
     compile_step_context, default_step_runtime_dir,
 };
 pub use storage::{

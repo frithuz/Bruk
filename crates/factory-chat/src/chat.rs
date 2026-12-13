@@ -50,9 +50,7 @@ use factory_types::{
 };
 use factory_workflows::{
     definitions::{AgentTaskStepDef, BrukCatalog},
-    step_context::{
-        StepContextBundle, StepContextError, StepMcpScope, TemplateContext, compile_step_context,
-    },
+    step_context::{StepContextBundle, StepContextError, StepMcpScope, compile_step_context},
 };
 
 use crate::chat_attachment::{ChatAttachment, ChatAttachmentUpload, stage_chat_attachments};
@@ -1822,7 +1820,6 @@ pub(crate) fn compile_chat_context(
     let mut bundle = compile_step_context(
         &request.catalog,
         &step,
-        &TemplateContext::default(),
         request.provider.clone(),
         request.sandbox,
         request.project_model_override.as_deref(),

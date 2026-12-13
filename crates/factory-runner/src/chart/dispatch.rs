@@ -21,17 +21,12 @@ pub(super) fn dispatch(
     title: &str,
     id: &OperationId,
 ) -> StepResult {
-    let ctx = TemplateContext {
-        bound: true,
-        ..Default::default()
-    };
     let input = StepInput {
         machine: Some((work, id)),
         index,
         path: work.id.path.clone(),
         attempt: None,
         max_attempts: None,
-        template: &ctx,
     };
     let mut result = || -> Result<StepResult, RunnerError> {
         Ok(match &desc.operation {

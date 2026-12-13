@@ -1555,8 +1555,6 @@ fn run_agent_step(
     input: &StepInput<'_>,
     settings_change: &mut Option<StepSettingsChange>,
 ) -> Result<StepOutput, RunnerError> {
-    let attempt = input.attempt;
-    let ctx = input.template;
     let started = Instant::now();
 
     let mut effective_step = step.clone();
@@ -1569,21 +1567,6 @@ fn run_agent_step(
             effective_step.prompt.push('\n');
         }
     }
-    if let Some(att) = attempt
-        && att > 1
-        && !ctx.loop_previous.is_empty()
-    {
-        effective_step
-            .prompt
-            .push_str("\n\nPrevious loop attempt outputs:\n");
-        for (k, v) in &ctx.loop_previous {
-            let snippet = truncate_for_prompt(v, 2000);
-            effective_step
-                .prompt
-                .push_str(&format!("- {k}: {snippet}\n"));
-        }
-    }
-
     // The project's MCP file, read from the run's working directory for every step, so the
     // branch's servers apply (including edits an earlier step made to the file).
     let project_mcp = load_project_mcp(&env.working_dir);
@@ -1605,7 +1588,6 @@ fn run_agent_step(
     let mut bundle = compile_step_context(
         &env.request.catalog,
         &effective_step,
-        ctx,
         env.request.default_provider.clone(),
         env.request.default_sandbox,
         env.request.model_override.as_deref(),
@@ -2323,7 +2305,7 @@ fn run_through_module(
     if stopped {
         return Err(RunnerError::Stopped);
     }
-    if exit_code != 0 && attempt.is_none() {
+    if exit_code != 0 {
         return Err(RunnerError::AgentModule(format!(
             "step '{}' failed: {}",
             step.name,

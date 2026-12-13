@@ -17,7 +17,6 @@ use factory_types::ResolvedCommandPath;
 use factory_workflows::{
     node_path::NodePath,
     run_hold::StepSettingsChange,
-    step_context::TemplateContext,
     workflow_run::{
         StepGitInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone,
     },
@@ -166,7 +165,7 @@ pub(crate) struct LaneScope {
 }
 
 /// What a step runs as besides its definition, as the runner gives it from where the run is in its
-/// workflow's graph.
+/// statechart.
 pub(crate) struct StepInput<'a> {
     pub(crate) machine: Option<(
         &'a factory_workflows::machine::Work,
@@ -176,15 +175,10 @@ pub(crate) struct StepInput<'a> {
     pub(crate) index: usize,
     /// Its place in the workflow (BRUK-164), which its events carry beside its number.
     pub(crate) path: NodePath,
-    /// The attempt of the loop it is directly in. Outside a loop (`None`), a step that fails ends
-    /// with its error, which goes to the nearest `on_failure:` handler or fails the run; directly
-    /// in one, an agent, shell or module step that fails ends with its non-zero exit code, and its
-    /// handler runs, or the attempt goes on, for the loop's exit conditions to judge.
+    /// Optional progress metadata. The chart decides when work repeats.
     pub(crate) attempt: Option<u32>,
     /// How many attempts the loop it is in makes.
     pub(crate) max_attempts: Option<u32>,
-    /// What its templates render with.
-    pub(crate) template: &'a TemplateContext,
 }
 
 /// How a step ended.

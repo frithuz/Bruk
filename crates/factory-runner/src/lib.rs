@@ -41,7 +41,7 @@ use factory_workflows::{
         StepAgentDefaults,
     },
     run_status::{RunHold, RunStatusEvent},
-    step_context::{TemplateContext, default_step_runtime_dir},
+    step_context::default_step_runtime_dir,
     workflow_run::{
         RunExecutionState, RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo,
         StepOutputChip, StepProgressInfo, StepTranscriptEntry, WorkflowRunViewData,

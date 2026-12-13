@@ -57,7 +57,7 @@ fn comment_on_issue(
     let step_index = input.index;
     let node_path = &input.path;
     let started = Instant::now();
-    let body = env.redactor.redact(&input.template.render(&step.body));
+    let body = env.redactor.redact(&step.body);
     let target = issue_target(env.request);
 
     let _ = env.tx.send(RunnerEvent::StepStarted {

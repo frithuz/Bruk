@@ -21,7 +21,6 @@ use factory_workflows::{
         ShellCommandStepDef,
     },
     node_path::NodePath,
-    step_context::TemplateContext,
     workflow_run::{RunStepStatus, StepTranscriptEntry},
 };
 use tempfile::TempDir;
@@ -39,8 +38,7 @@ pub(crate) fn alone_at() -> NodePath {
 }
 
 /// Runs `step` on its own in the project checkout of `request`, as the run's step `index` at
-/// [`alone_at`], in the attempt `attempt` of a loop of 3 when it has one, rendering its templates
-/// with `template`. `on_event` sees each event as it comes, with the run's control. Returns how
+/// [`alone_at`], including optional progress metadata. `on_event` sees each event as it comes, with the run's control. Returns how
 /// the step ended, what the run had used once it had, and the step's events, every one of which
 /// that is about the step names the place it was given, whatever kind of step it is (BRUK-164).
 pub(crate) fn run_alone(
@@ -48,7 +46,6 @@ pub(crate) fn run_alone(
     step: &(impl Step + Sync),
     index: usize,
     attempt: Option<u32>,
-    template: &TemplateContext,
     mut on_event: impl FnMut(&RunControlHandle, &RunnerEvent),
 ) -> (StepResult, RunUsageTotals, Vec<RunnerEvent>) {
     let control = RunControlHandle::new();
@@ -79,7 +76,6 @@ pub(crate) fn run_alone(
                 path: alone_at(),
                 attempt,
                 max_attempts: attempt.map(|_| 3),
-                template,
             };
             let result = step.run(&mut env, &input);
             (result, env.usage)
@@ -111,17 +107,6 @@ pub(crate) fn run_alone(
         }
         (result, usage, events)
     })
-}
-
-/// What the steps render with: the run's inputs and nothing else.
-pub(crate) fn inputs(inputs: &[(&str, &str)]) -> TemplateContext {
-    TemplateContext {
-        inputs: inputs
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect(),
-        ..TemplateContext::default()
-    }
 }
 
 /// Each step that started, by its number, with the loop attempt it ran in.
@@ -158,7 +143,7 @@ fn output<'o>(outputs: &'o BTreeMap<String, String>, key: &str) -> Option<&'o st
 
 /// A run with no module host, an issue source or secrets, in `dir`.
 fn request(dir: &TempDir) -> WorkflowRunRequest {
-    tool_only_request(dir.path(), Vec::new(), dir.path().join("rt"))
+    tool_only_request(dir.path(), crate::tests::NO_WORK, dir.path().join("rt"))
 }
 
 fn shell_step(id: &str, name: &str, command: &str) -> ShellCommandStepDef {
@@ -167,28 +152,18 @@ fn shell_step(id: &str, name: &str, command: &str) -> ShellCommandStepDef {
         name: name.to_owned(),
         command: command.to_owned(),
         env: BTreeMap::new(),
-        on_failure: None,
         writes: None,
     }
 }
 
-/// A shell step runs on its own as the step it's given to be, with its templates rendered from
-/// the scope it's given, and gives back what the steps after it read.
+/// A shell step runs on its own as the step it's given to be, with bound arguments, and gives back what the steps after it read.
 #[test]
 fn a_shell_step_runs_on_its_own_and_gives_back_what_the_steps_after_it_read() {
     let dir = TempDir::new().unwrap();
     let mut step = shell_step("greet", "Greet", "printf 'hi %s' \"$NAME\"");
-    step.env
-        .insert("NAME".to_owned(), "{{ inputs.name }}".to_owned());
+    step.env.insert("NAME".to_owned(), "Bruk".to_owned());
 
-    let (result, usage, events) = run_alone(
-        &request(&dir),
-        &step,
-        3,
-        None,
-        &inputs(&[("name", "Bruk")]),
-        |_, _| {},
-    );
+    let (result, usage, events) = run_alone(&request(&dir), &step, 3, None, |_, _| {});
 
     let given = result.outcome.expect("it ran");
     assert_eq!(given.capture.exit_code, 0);
@@ -218,15 +193,8 @@ fn a_shell_steps_actor_is_one_short_line_of_its_rendered_command() {
             .expect("the step started")
     };
 
-    let script = shell_step("check", "Check", "echo {{ inputs.name }}\necho done\n");
-    let (_, _, events) = run_alone(
-        &request,
-        &script,
-        0,
-        None,
-        &inputs(&[("name", "Bruk")]),
-        |_, _| {},
-    );
+    let script = shell_step("check", "Check", "echo Bruk\necho done\n");
+    let (_, _, events) = run_alone(&request, &script, 0, None, |_, _| {});
     assert_eq!(actor(&events), "Shell · echo Bruk…");
 
     let long = shell_step(
@@ -234,36 +202,31 @@ fn a_shell_steps_actor_is_one_short_line_of_its_rendered_command() {
         "Long",
         "true --one --two --three --four --five --six",
     );
-    let (_, _, events) = run_alone(&request, &long, 0, None, &inputs(&[]), |_, _| {});
+    let (_, _, events) = run_alone(&request, &long, 0, None, |_, _| {});
     assert_eq!(
         actor(&events),
         "Shell · true --one --two --three --four --five --s…"
     );
 }
 
-/// A shell step that fails fails the run outside a loop, and inside one gives back how it went for
-/// the loop to judge.
+/// Process exit is data in every state, including a retry.
 #[test]
-fn a_failing_shell_step_fails_on_its_own_unless_a_loop_judges_it() {
+fn a_nonzero_exit_is_a_completed_command() {
     let dir = TempDir::new().unwrap();
     let request = request(&dir);
     let step = shell_step("check", "Check", "echo broken >&2; exit 3");
 
-    let (result, _, events) = run_alone(&request, &step, 0, None, &inputs(&[]), |_, _| {});
-    let err = result.outcome.unwrap_err();
-    assert!(
-        matches!(&err, RunnerError::Process(reason) if reason == "shell step 'Check' exited with status 3"),
-        "{err:?}"
-    );
-    assert_eq!(finished(&events), [(0, RunStepStatus::Failed)]);
+    let (result, _, events) = run_alone(&request, &step, 0, None, |_, _| {});
+    assert_eq!(result.outcome.unwrap().capture.exit_code, 3);
+    assert_eq!(finished(&events), [(0, RunStepStatus::Done)]);
 
-    let (result, _, events) = run_alone(&request, &step, 4, Some(2), &inputs(&[]), |_, _| {});
-    let given = result.outcome.expect("the loop judges it");
+    let (result, _, events) = run_alone(&request, &step, 4, Some(2), |_, _| {});
+    let given = result.outcome.expect("the machine receives the result");
     assert_eq!(given.capture.exit_code, 3);
     assert_eq!(given.capture.stderr, "broken");
     assert_eq!(output(&given.outputs, "check.exit_code"), Some("3"));
     assert_eq!(started(&events), [(4, Some(2))]);
-    assert_eq!(finished(&events), [(4, RunStepStatus::Failed)]);
+    assert_eq!(finished(&events), [(4, RunStepStatus::Done)]);
 }
 
 /// A login shell's `PATH` as the run read it when it started: a folder with a fake `pnpm`, which
@@ -315,7 +278,7 @@ fn path_of_shell_step(
     if let Some(path) = step_path {
         step.env.insert("PATH".to_owned(), path.to_owned());
     }
-    let (result, _, events) = run_alone(request, &step, 0, None, &inputs(&[]), |_, _| {});
+    let (result, _, events) = run_alone(request, &step, 0, None, |_, _| {});
     let path = result.outcome.expect("it ran").capture.output;
     (path, shell_card(&events).1, notices(&events))
 }
@@ -336,7 +299,7 @@ fn shell_steps_use_the_configured_socket_unless_the_project_or_step_sets_one() {
     request.ssh_auth_sock = Some("/configured.sock".to_owned());
     let mut step = shell_step("socket", "Socket", r#"echo "$SSH_AUTH_SOCK""#);
     let socket = |step: &ShellCommandStepDef| {
-        let (result, _, _) = run_alone(&request, step, 0, None, &inputs(&[]), |_, _| {});
+        let (result, _, _) = run_alone(&request, step, 0, None, |_, _| {});
         result.outcome.unwrap().capture.stdout
     };
     assert_eq!(socket(&step), "/configured.sock");
@@ -374,13 +337,13 @@ fn shell_steps_only_receive_the_projects_gh_token() {
     let absent = shell_step("absent", "Absent", r#"test -z "${GH_TOKEN+x}""#);
     for resolver in [None, Some(api_key_resolver("fake-api-key-123456789").1)] {
         request.secret_resolver = resolver;
-        let (result, _, _) = run_alone(&request, &absent, 0, None, &inputs(&[]), |_, _| {});
+        let (result, _, _) = run_alone(&request, &absent, 0, None, |_, _| {});
         result.outcome.expect("no inherited token");
     }
 
     request.secret_resolver = Some(crate::tests::project_secret_resolver("GH_TOKEN", PROJECT).1);
     let show = shell_step("show", "Show", r#"echo "$GH_TOKEN"; echo "$GH_TOKEN" >&2"#);
-    let (result, _, events) = run_alone(&request, &show, 0, None, &inputs(&[]), |_, _| {});
+    let (result, _, events) = run_alone(&request, &show, 0, None, |_, _| {});
     let capture = result.outcome.unwrap().capture;
     assert_eq!(capture.stdout, "[secret:GH_TOKEN]");
     assert_eq!(capture.stderr, "[secret:GH_TOKEN]");
@@ -401,7 +364,7 @@ fn a_shell_step_gets_the_login_shells_path_unless_the_project_or_the_step_sets_o
     request.command_path = login;
 
     let test = shell_step("test", "Test", "pnpm test");
-    let (result, _, events) = run_alone(&request, &test, 0, None, &inputs(&[]), |_, _| {});
+    let (result, _, events) = run_alone(&request, &test, 0, None, |_, _| {});
     assert_eq!(
         result.outcome.expect("pnpm was found").capture.output,
         "pnpm test"
@@ -496,11 +459,11 @@ fn a_command_the_shell_cant_find_says_which_path_it_looked_on() {
     request.command_path = login;
     let step = shell_step("test", "Test", "bruk-missing-tool run");
 
-    let (result, _, events) = run_alone(&request, &step, 2, Some(1), &inputs(&[]), |_, _| {});
+    let (result, _, events) = run_alone(&request, &step, 2, Some(1), |_, _| {});
     assert_eq!(
         result
             .outcome
-            .expect("the loop judges it")
+            .expect("the machine receives the result")
             .capture
             .exit_code,
         127
@@ -513,12 +476,8 @@ fn a_command_the_shell_cant_find_says_which_path_it_looked_on() {
     );
 
     request.command_path = CommandPath::Bruk;
-    let (result, _, events) = run_alone(&request, &step, 0, None, &inputs(&[]), |_, _| {});
-    let err = result.outcome.unwrap_err();
-    assert!(
-        matches!(&err, RunnerError::Process(reason) if reason == "shell step 'Test' exited with status 127"),
-        "{err:?}"
-    );
+    let (result, _, events) = run_alone(&request, &step, 0, None, |_, _| {});
+    assert_eq!(result.outcome.unwrap().capture.exit_code, 127);
     assert_eq!(
         notices(&events),
         [format!(
@@ -530,7 +489,7 @@ fn a_command_the_shell_cant_find_says_which_path_it_looked_on() {
     let mut step = step;
     step.env
         .insert("PATH".to_owned(), "/step/bin:/usr/bin:/bin".to_owned());
-    let (_, _, events) = run_alone(&request, &step, 0, Some(1), &inputs(&[]), |_, _| {});
+    let (_, _, events) = run_alone(&request, &step, 0, Some(1), |_, _| {});
     assert_eq!(
         notices(&events),
         [
@@ -572,36 +531,28 @@ fn an_approval_gate_runs_on_its_own_and_gives_back_the_note_it_was_approved_with
     let gate = ApprovalGateStepDef {
         id: "review".to_owned(),
         name: "Review".to_owned(),
-        prompt: "Ship {{ inputs.name }}?".to_owned(),
+        prompt: "Ship Bruk?".to_owned(),
         choices: Default::default(),
-        on_failure: None,
     };
     let mut asked = Vec::new();
 
-    let (result, _, events) = run_alone(
-        &request(&dir),
-        &gate,
-        5,
-        None,
-        &inputs(&[("name", "Bruk")]),
-        |control, event| {
-            if let RunnerEvent::ApprovalRequested {
+    let (result, _, events) = run_alone(&request(&dir), &gate, 5, None, |control, event| {
+        if let RunnerEvent::ApprovalRequested {
+            gate_id,
+            step_index,
+            prompt,
+            ..
+        } = event
+        {
+            asked.push((gate_id.clone(), *step_index, prompt.clone()));
+            assert!(control.resolve_gate(
                 gate_id,
-                step_index,
-                prompt,
-                ..
-            } = event
-            {
-                asked.push((gate_id.clone(), *step_index, prompt.clone()));
-                assert!(control.resolve_gate(
-                    gate_id,
-                    GateDecision::Approve {
-                        note: Some("ship it".to_owned()),
-                    }
-                ));
-            }
-        },
-    );
+                GateDecision::Approve {
+                    note: Some("ship it".to_owned()),
+                }
+            ));
+        }
+    });
 
     assert_eq!(
         asked,
@@ -645,45 +596,37 @@ fn an_approval_gate_with_choices_takes_only_its_own_and_gives_back_the_one_picke
         name: "Decide".to_owned(),
         prompt: "What now?".to_owned(),
         choices: choices.clone().into(),
-        on_failure: None,
     };
     let mut offered = Vec::new();
 
-    let (result, _, events) = run_alone(
-        &request(&dir),
-        &gate,
-        2,
-        None,
-        &inputs(&[]),
-        |control, event| {
-            if let RunnerEvent::ApprovalRequested {
-                gate_id, choices, ..
-            } = event
-            {
-                offered.clone_from(choices);
-                for refused in [
-                    GateDecision::Approve { note: None },
-                    GateDecision::RequestChanges { note: None },
-                    GateDecision::Choice {
-                        id: "nobody".to_owned(),
-                        note: None,
-                    },
-                ] {
-                    assert!(
-                        !control.resolve_gate(gate_id, refused.clone()),
-                        "{refused:?}"
-                    );
-                }
-                assert!(control.resolve_gate(
-                    gate_id,
-                    GateDecision::Choice {
-                        id: "myself".to_owned(),
-                        note: Some(" On it. ".to_owned()),
-                    }
-                ));
+    let (result, _, events) = run_alone(&request(&dir), &gate, 2, None, |control, event| {
+        if let RunnerEvent::ApprovalRequested {
+            gate_id, choices, ..
+        } = event
+        {
+            offered.clone_from(choices);
+            for refused in [
+                GateDecision::Approve { note: None },
+                GateDecision::RequestChanges { note: None },
+                GateDecision::Choice {
+                    id: "nobody".to_owned(),
+                    note: None,
+                },
+            ] {
+                assert!(
+                    !control.resolve_gate(gate_id, refused.clone()),
+                    "{refused:?}"
+                );
             }
-        },
-    );
+            assert!(control.resolve_gate(
+                gate_id,
+                GateDecision::Choice {
+                    id: "myself".to_owned(),
+                    note: Some(" On it. ".to_owned()),
+                }
+            ));
+        }
+    });
 
     assert_eq!(offered, choices);
     let given = result.outcome.expect("a choice was picked");
@@ -700,18 +643,15 @@ fn an_approval_gate_with_choices_takes_only_its_own_and_gives_back_the_one_picke
     )));
 }
 
-/// Request Changes fails a gate (BRUK-171): outside a loop with the note as its error; directly
-/// in one with exit code 1, `request_changes` as its `choice` and the note as its `output`, for the
-/// loop's exit conditions to judge, in the attempt its card says (BRUK-172).
+/// Request Changes is a completed answer, including the reviewer's note.
 #[test]
-fn request_changes_fails_a_gate_with_its_note_and_in_a_loop_gives_its_choice() {
+fn request_changes_returns_its_choice_and_note() {
     let dir = TempDir::new().unwrap();
     let gate = ApprovalGateStepDef {
         id: "review".to_owned(),
         name: "Review".to_owned(),
         prompt: "Ship it?".to_owned(),
         choices: Default::default(),
-        on_failure: None,
     };
     let request_changes = |control: &RunControlHandle, event: &RunnerEvent| {
         if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
@@ -724,32 +664,14 @@ fn request_changes_fails_a_gate_with_its_note_and_in_a_loop_gives_its_choice() {
         }
     };
 
-    let (result, _, events) = run_alone(
-        &request(&dir),
-        &gate,
-        0,
-        None,
-        &inputs(&[]),
-        request_changes,
-    );
-    let err = result.outcome.unwrap_err();
-    assert!(
-        matches!(&err, RunnerError::Process(reason) if reason == "Fix the typo"),
-        "{err:?}"
-    );
-    assert_eq!(finished(&events), [(0, RunStepStatus::Failed)]);
+    let (result, _, events) = run_alone(&request(&dir), &gate, 0, None, request_changes);
+    assert_eq!(result.outcome.unwrap().capture.output, "Fix the typo");
+    assert_eq!(finished(&events), [(0, RunStepStatus::Done)]);
     assert_eq!(started(&events), [(0, None)]);
 
-    let (result, _, events) = run_alone(
-        &request(&dir),
-        &gate,
-        3,
-        Some(1),
-        &inputs(&[]),
-        request_changes,
-    );
-    let given = result.outcome.expect("the loop judges it");
-    assert_eq!(given.capture.exit_code, 1);
+    let (result, _, events) = run_alone(&request(&dir), &gate, 3, Some(1), request_changes);
+    let given = result.outcome.expect("the machine receives the result");
+    assert_eq!(given.capture.exit_code, 0);
     assert_eq!(
         output(&given.outputs, "review.choice"),
         Some("request_changes")
@@ -758,8 +680,8 @@ fn request_changes_fails_a_gate_with_its_note_and_in_a_loop_gives_its_choice() {
         output(&given.outputs, "review.output"),
         Some("Fix the typo")
     );
-    assert_eq!(output(&given.outputs, "review.exit_code"), Some("1"));
-    assert_eq!(finished(&events), [(3, RunStepStatus::Failed)]);
+    assert_eq!(output(&given.outputs, "review.exit_code"), Some("0"));
+    assert_eq!(finished(&events), [(3, RunStepStatus::Done)]);
     // In a review loop, its card says which round it waits in (BRUK-172).
     assert_eq!(started(&events), [(3, Some(1))]);
     assert!(events.iter().any(|event| matches!(
@@ -780,8 +702,7 @@ fn issue_steps_run_on_their_own_and_change_nothing_without_a_linked_issue() {
     let comment = CommentOnIssueStepDef {
         id: "note".to_owned(),
         name: "Note".to_owned(),
-        body: "{{ inputs.name }} is done".to_owned(),
-        on_failure: None,
+        body: "Bruk is done".to_owned(),
     };
     let status = SetIssueStatusStepDef {
         id: "label".to_owned(),
@@ -789,17 +710,9 @@ fn issue_steps_run_on_their_own_and_change_nothing_without_a_linked_issue() {
         add_labels: vec!["done".to_owned()],
         remove_labels: Vec::new(),
         status: None,
-        on_failure: None,
     };
 
-    let (result, _, events) = run_alone(
-        &request,
-        &comment,
-        1,
-        None,
-        &inputs(&[("name", "Bruk")]),
-        |_, _| {},
-    );
+    let (result, _, events) = run_alone(&request, &comment, 1, None, |_, _| {});
     let given = result.outcome.expect("it ran");
     assert_eq!(
         output(&given.outputs, "note.output"),
@@ -807,7 +720,7 @@ fn issue_steps_run_on_their_own_and_change_nothing_without_a_linked_issue() {
     );
     assert_eq!(finished(&events), [(1, RunStepStatus::Done)]);
 
-    let (result, _, events) = run_alone(&request, &status, 2, None, &inputs(&[]), |_, _| {});
+    let (result, _, events) = run_alone(&request, &status, 2, None, |_, _| {});
     let given = result.outcome.expect("it ran");
     assert!(given.outputs.is_empty(), "{:?}", given.outputs);
     assert_eq!(finished(&events), [(2, RunStepStatus::Done)]);
@@ -822,10 +735,9 @@ fn a_module_step_runs_on_its_own_and_fails_without_a_module_to_run_it() {
         name: "Notify".to_owned(),
         uses: "acme.chat/post".to_owned(),
         with: BTreeMap::new(),
-        on_failure: None,
     };
 
-    let (result, _, events) = run_alone(&request(&dir), &step, 2, None, &inputs(&[]), |_, _| {});
+    let (result, _, events) = run_alone(&request(&dir), &step, 2, None, |_, _| {});
 
     let err = result.outcome.unwrap_err();
     assert!(

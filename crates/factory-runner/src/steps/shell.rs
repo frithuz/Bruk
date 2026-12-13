@@ -38,16 +38,15 @@ fn run_shell_step(
         path: ref node_path,
         attempt,
         max_attempts,
-        template: ctx,
         ..
     } = *input;
     let started = Instant::now();
-    let rendered_cmd = ctx.render(&step.command);
+    let rendered_cmd = step.command.clone();
     // Untrusted text reaches the command only as data, through variables it reads.
     let step_env: BTreeMap<&str, String> = step
         .env
         .iter()
-        .map(|(name, value)| (name.as_str(), ctx.render(value)))
+        .map(|(name, value)| (name.as_str(), value.clone()))
         .collect();
     let path_source = PathSource::of(
         step_env.contains_key("PATH"),
@@ -241,12 +240,9 @@ fn run_shell_step(
 
     let step_status = if env.control.is_stopped() {
         RunStepStatus::Stopped
-    } else if exit_code == 0 || input.machine.is_some() {
-        RunStepStatus::Done
     } else {
-        RunStepStatus::Failed
+        RunStepStatus::Done
     };
-
     let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
         node_path: node_path.clone(),
@@ -268,14 +264,6 @@ fn run_shell_step(
     if env.control.is_stopped() {
         return Err(RunnerError::Stopped);
     }
-    // Inside a loop (`attempt.is_some()`), non-zero exit codes are evaluated by loop exit conditions!
-    if exit_code != 0 && attempt.is_none() && input.machine.is_none() {
-        return Err(RunnerError::Process(format!(
-            "shell step '{}' exited with status {exit_code}",
-            step.name
-        )));
-    }
-
     Ok(StepOutput {
         capture: StepOutputCapture {
             exit_code,

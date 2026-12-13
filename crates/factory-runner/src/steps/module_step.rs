@@ -1,20 +1,15 @@
 //! Module steps: a step of a type a module contributes (`step.type`), run through the module host.
 
 use std::{
-    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Instant,
 };
 
-use factory_module_api::{
-    settings::SettingsMap,
-    steps::{StepLogEntry, StepLogLevel},
-};
+use factory_module_api::steps::{StepLogEntry, StepLogLevel};
 use factory_modules::{SessionEnvironment, StepRunRequest};
 use factory_secrets::SecretRedactor;
 use factory_workflows::{
     definitions::ModuleStepDef,
-    step_context::TemplateContext,
     workflow_run::{
         RunStepStatus, StepAgentInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
         ToolStatusTone,
@@ -28,31 +23,6 @@ use super::{
     truncate_for_prompt,
 };
 use crate::{RunnerError, RunnerEvent};
-
-/// A module step's `with:` with every text in it rendered, however deep. The module gets it as
-/// data, never as code, so it may take untrusted text such as the issue's title.
-fn render_module_step_inputs(
-    with: &BTreeMap<String, serde_json::Value>,
-    ctx: &TemplateContext,
-) -> SettingsMap {
-    fn render(value: &serde_json::Value, ctx: &TemplateContext) -> serde_json::Value {
-        match value {
-            serde_json::Value::String(text) => serde_json::Value::String(ctx.render(text)),
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(|item| render(item, ctx)).collect())
-            }
-            serde_json::Value::Object(map) => serde_json::Value::Object(
-                map.iter()
-                    .map(|(key, item)| (key.clone(), render(item, ctx)))
-                    .collect(),
-            ),
-            other => other.clone(),
-        }
-    }
-    with.iter()
-        .map(|(key, value)| (key.clone(), render(value, ctx)))
-        .collect()
-}
 
 /// What the step inspector shows about a module step: its type and the module it comes from,
 /// once the host has said.
@@ -109,12 +79,11 @@ fn run_module_step(
         path: ref node_path,
         attempt,
         max_attempts,
-        template: ctx,
         ..
     } = *input;
     let started = Instant::now();
     let uses = step.uses.trim().to_owned();
-    let with = render_module_step_inputs(&step.with, ctx);
+    let with = step.with.clone();
     let announce = |env: &StepEnv<'_>, info: StepAgentInfo| {
         let _ = env.tx.send(RunnerEvent::StepStarted {
             step_index,
@@ -319,10 +288,8 @@ fn run_module_step(
 
     let status = if env.control.is_stopped() {
         RunStepStatus::Stopped
-    } else if succeeded || input.machine.is_some() {
-        RunStepStatus::Done
     } else {
-        RunStepStatus::Failed
+        RunStepStatus::Done
     };
     let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
@@ -347,13 +314,6 @@ fn run_module_step(
     );
     if env.control.is_stopped() {
         return Err(RunnerError::Stopped);
-    }
-    // Inside a loop, a failed step is for the loop's exit conditions to judge.
-    if !succeeded && attempt.is_none() && input.machine.is_none() {
-        return Err(RunnerError::ModuleStep(format!(
-            "step '{}' failed: {summary}",
-            step.name
-        )));
     }
     Ok(StepOutput {
         capture: StepOutputCapture {

@@ -48,7 +48,7 @@ fn run_approval_gate(
     let step_id = step.id.as_str();
     let step_name = step.name.as_str();
     let started = Instant::now();
-    let rendered_prompt = input.template.render(&step.prompt);
+    let rendered_prompt = step.prompt.clone();
 
     let _ = env.tx.send(RunnerEvent::StepStarted {
         step_index,
@@ -193,17 +193,8 @@ fn run_approval_gate(
                 Some(n) => format!("Requested changes: {n}"),
                 None => "Requested changes.".to_owned(),
             });
-            if input.machine.is_some() {
-                finish(RunStepStatus::Done, &reason);
-                return Ok(gate_output(step_id, REQUEST_CHANGES, 0, note, ""));
-            }
-            finish(RunStepStatus::Failed, &reason);
-            // Inside a loop (`attempt.is_some()`), the loop's exit conditions judge it, as they do
-            // any step that fails there.
-            if input.attempt.is_none() {
-                return Err(RunnerError::Process(reason));
-            }
-            Ok(gate_output(step_id, REQUEST_CHANGES, 1, note, &reason))
+            finish(RunStepStatus::Done, &reason);
+            Ok(gate_output(step_id, REQUEST_CHANGES, 0, note, ""))
         }
         // Starting without MCP servers answers a step waiting for them, not an approval.
         GateDecision::Stop | GateDecision::StartWithout { .. } => {
