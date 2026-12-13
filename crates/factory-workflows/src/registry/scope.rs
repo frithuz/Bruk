@@ -88,10 +88,9 @@ impl Scope {
 }
 
 fn slots(raw: &Value) -> impl Iterator<Item = (&String, &Value)> {
-    raw.as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(key, _)| key.starts_with("field/") || key.starts_with("step/"))
+    raw.as_object().into_iter().flatten().filter(|(key, _)| {
+        key.starts_with("field/") || key.starts_with("step/") || key.starts_with("lane/")
+    })
 }
 fn revision(raw: &Value) -> u64 {
     slots(raw)

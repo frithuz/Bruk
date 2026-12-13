@@ -1,0 +1,129 @@
+//! Native parallel regions determine entry, exit and completion. Named
+//! actions record a terminal result and publish a snapshot at the join.
+//! Lane records stay out of the expression scope until explicitly joined.
+
+use super::{Kind, Site, compile::code, helpers::parameters, scope::Scope};
+use crate::{NodePath, expressions::Template, machine::Bindings};
+use serde_json::{Value, json};
+
+#[cfg(test)]
+mod tests;
+
+pub(super) fn bind(
+    site: &Site<'_>,
+    sites: &[Site<'_>],
+    chart: &mut Value,
+    bindings: &mut Bindings,
+) -> Result<bool, String> {
+    if site.kind != Kind::Action {
+        return Ok(false);
+    }
+    let scope = Scope::at(&site.state, sites);
+    let ptr = &site.pointer;
+    let value = site.value;
+    match value["type"].as_str() {
+        Some("bruk.lane") => {
+            let nearest = sites
+                .iter()
+                .rev()
+                .find(|s| {
+                    s.kind == Kind::State
+                        && s.value["type"] == "parallel"
+                        && site.state.is_within(&s.state)
+                })
+                .ok_or("bruk.lane needs a parallel region")?;
+            let index = nearest.state.ids().len();
+            let id = site.state.ids()[index].clone();
+            let state = sites
+                .iter()
+                .find(|s| s.kind == Kind::State && s.state == site.state)
+                .ok_or("Invalid lane state")?;
+            if state.value["type"] != "final"
+                || !ptr.starts_with(&format!("{}/entry", state.pointer))
+                || site.state.ids().len() > index + 2
+            {
+                return Err("bruk.lane belongs in the entry of a region final state".into());
+            }
+            if value.as_object().is_none_or(|m| m.len() != 2)
+                || value["params"]
+                    .as_object()
+                    .is_none_or(|m| m.keys().any(|k| !matches!(k.as_str(), "status" | "value")))
+            {
+                return Err("expected only params.status and params.value".into());
+            }
+            let status = match value["params"]["status"].as_str() {
+                Some("ok") => "ok",
+                Some("failed") => "failed",
+                _ => return Err("/params/status: expected ok or failed".into()),
+            };
+            let template = Template::parse(&value["params"]["value"])?;
+            let key = format!("lane/{}", nearest.state.child(&id));
+            bindings.expr(ptr, move |raw, event, _| {
+                let value = template.evaluate(&scope.read(raw, event))?;
+                let output = value.get("output").unwrap_or(&value);
+                let record =
+                    json!({"id":id,"status":status,"output":output,"changes":value["changes"]});
+                Ok(scope.write(raw, key.clone(), &record))
+            });
+        }
+        Some("bruk.join") => {
+            let (_, field) = parameters(value, "bruk.join", &[])?;
+            let block = Group::owner(&site.state, sites)?;
+            bindings.expr(ptr, move |raw, _, _| {
+                let joined = block.join(raw);
+                Ok(scope.write(raw, format!("field/{field}"), &joined))
+            });
+        }
+        _ => return Ok(false),
+    }
+    *chart.pointer_mut(ptr).ok_or("Missing parallel action")? = code(ptr);
+    Ok(true)
+}
+
+struct Group {
+    path: NodePath,
+    members: Vec<String>,
+}
+
+impl Group {
+    fn owner(path: &NodePath, sites: &[Site<'_>]) -> Result<Self, String> {
+        let owner = sites
+            .iter()
+            .find(|s| s.kind == Kind::State && s.state == *path && s.value["type"] == "parallel")
+            .ok_or("Expected an action on the owning parallel state")?;
+        let members = owner.value["states"]
+            .as_object()
+            .ok_or("Missing parallel regions")?
+            .iter()
+            .filter(|(_, s)| s["type"] != "history")
+            .map(|(key, _)| key.clone())
+            .collect();
+        Ok(Self {
+            path: path.clone(),
+            members,
+        })
+    }
+
+    fn join(&self, raw: &Value) -> Value {
+        let mut lanes = Vec::new();
+        let mut successful = vec![];
+        // A previous visit can leave a terminal record. Only newer values
+        // belong to this visit. A lane with no output still participates.
+        let start = raw[format!("begin/{}", self.path)]["revision"].as_u64();
+        for id in &self.members {
+            let slot = &raw[format!("lane/{}", self.path.child(id))];
+            let lane = if slot[0].as_u64() > start {
+                slot[2].clone()
+            } else {
+                json!({"id":id,"status":"ok","output":null,"changes":null})
+            };
+            if lane["status"] == "ok" {
+                successful.push(id);
+            }
+            lanes.push(lane);
+        }
+        let ok = successful.len() == lanes.len();
+        let kept = if ok { successful.clone() } else { vec![] };
+        json!({"status":if ok{"ok"}else{"failed"},"lanes":lanes,"successful":successful,"kept":kept})
+    }
+}

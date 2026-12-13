@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value};
 
-fn parameters<'a>(
+pub(super) fn parameters<'a>(
     spec: &'a Value,
     name: &str,
     extra: &[&str],

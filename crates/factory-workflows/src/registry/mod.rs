@@ -5,6 +5,7 @@
 mod compile;
 mod gates;
 pub mod helpers;
+mod parallel;
 mod scope;
 mod sites;
 mod trace;
@@ -392,7 +393,10 @@ impl Default for Registry {
             "Merge lanes",
             Merge,
             true,
-            &[("lanes", Json, true, Expression)],
+            &[
+                ("block", Text, false, Literal),
+                ("lanes", Json, true, Expression),
+            ],
             &[("conflicts", Json), ("changes", Json)],
         );
         add(

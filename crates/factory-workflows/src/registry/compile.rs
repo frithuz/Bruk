@@ -96,6 +96,11 @@ impl Registry {
         }
         let declarations = sites(doc.machine());
         for site in &declarations {
+            if super::parallel::bind(site, &declarations, &mut chart, &mut bindings)
+                .map_err(|message| doc.diagnostic(&site.pointer, message))?
+            {
+                continue;
+            }
             let scope = super::scope::Scope::at(&site.state, &declarations);
             self.bind_site(site, scope, &trusted, &mut chart, &mut bindings)
                 .map_err(|message| {
