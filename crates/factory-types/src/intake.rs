@@ -31,6 +31,8 @@ pub struct ProjectIntake {
     pub enabled: bool,
     pub accept_done: bool,
     pub include_already_completed: bool,
+    /// Start of the current period with both this intake and completed work enabled.
+    pub accept_done_since_ms: Option<i64>,
     pub checkout_retries: u8,
     pub checkout_retry_delay_seconds: u8,
     pub failure_streak: u32,
@@ -49,11 +51,33 @@ impl ProjectIntake {
             enabled: true,
             accept_done: false,
             include_already_completed: false,
+            accept_done_since_ms: None,
             checkout_retries: 3,
             checkout_retry_delay_seconds: 10,
             failure_streak: 0,
             suspended: false,
         }
+    }
+
+    fn update_completion_cutoff(&mut self, previous: Option<&Self>) {
+        if !self.enabled || !self.accept_done {
+            self.accept_done_since_ms = None;
+            return;
+        }
+        if let Some(previous) = previous {
+            self.accept_done_since_ms = previous.accept_done_since_ms;
+        }
+        self.accept_done_since_ms
+            .get_or_insert_with(crate::current_unix_millis);
+    }
+
+    pub fn accepts_completion(&self, completed_ms: Option<i64>) -> bool {
+        self.enabled
+            && self.accept_done
+            && (self.include_already_completed
+                || completed_ms
+                    .zip(self.accept_done_since_ms)
+                    .is_some_and(|(at, since)| at >= since))
     }
 
     pub fn assigned_workflow(&self) -> Option<&str> {
@@ -325,6 +349,7 @@ impl ProjectIntakes {
             return Err(IntakeError::DuplicateId(row.id));
         }
         self.validate(&mut row)?;
+        row.update_completion_cutoff(None);
         self.0.push(row);
         Ok(())
     }
@@ -340,6 +365,7 @@ impl ProjectIntakes {
         edit(&mut row);
         row.id = id;
         self.validate(&mut row)?;
+        row.update_completion_cutoff(Some(&self.0[index]));
         self.0[index] = row;
         Ok(())
     }
@@ -433,6 +459,32 @@ mod tests {
             rows.route(&source, &issue),
             Some(IntakeRoute::Unassigned { intake_id: bugs.id })
         );
+    }
+
+    #[test]
+    fn completion_cutoff_survives_edits_and_reload_until_disabled() {
+        let mut row = intake("Post-merge");
+        let id = row.id;
+        row.accept_done = true;
+        row.accept_done_since_ms = Some(100);
+        let mut rows = ProjectIntakes::try_from(vec![row]).unwrap();
+        rows.edit(id, |row| row.name = "Review".into()).unwrap();
+        let row = rows.get(id).unwrap();
+        assert!(!row.accepts_completion(None));
+        assert!(!row.accepts_completion(Some(99)));
+        assert!(row.accepts_completion(Some(100)));
+        rows.edit(id, |row| row.include_already_completed = true)
+            .unwrap();
+        let mut saved: ProjectIntakes =
+            serde_json::from_str(&serde_json::to_string(&rows).unwrap()).unwrap();
+        assert_eq!(rows, saved);
+        assert!(saved.get(id).unwrap().accepts_completion(None));
+        saved.edit(id, |row| row.enabled = false).unwrap();
+        assert_eq!(saved.get(id).unwrap().accept_done_since_ms, None);
+        saved.edit(id, |row| row.enabled = true).unwrap();
+        assert!(saved.get(id).unwrap().accept_done_since_ms.unwrap() > 100);
+        saved.edit(id, |row| row.accept_done = false).unwrap();
+        assert!(!saved.get(id).unwrap().accepts_completion(Some(100)));
     }
 
     #[test]

@@ -1518,6 +1518,7 @@ dependencies = [
 name = "factory-github"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "factory-module-api",
  "factory-secrets",
  "factory-types",

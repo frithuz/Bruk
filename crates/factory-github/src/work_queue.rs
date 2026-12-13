@@ -167,6 +167,17 @@ impl WorkQueueItem {
         self.agent_provider = None;
     }
 
+    fn mark_done(&mut self, tracker: &str) {
+        self.stage = WorkQueueStage::Done;
+        if self.run_outcome.is_none() {
+            self.run_number = None;
+            self.run_routing = None;
+            self.agent_provider = None;
+        }
+        self.status_text =
+            completed_status_text(tracker, self.completed_at.as_deref().unwrap_or_default());
+    }
+
     /// A project can count a tracker state as complete even without a completion date.
     pub fn completed_in_tracker(&self) -> bool {
         self.stage == WorkQueueStage::Done
@@ -237,7 +248,12 @@ pub struct IntakeDiff {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ClosedWork {
-    Done { tracker: String },
+    Done {
+        tracker: String,
+        /// The tracker date, or the first observed open-to-done transition.
+        completed_ms: Option<i64>,
+        repeat: Option<IntakeId>,
+    },
     Excluded,
 }
 
@@ -1209,7 +1225,13 @@ impl ProjectWorkQueue {
         let route = self.intakes.route_with(
             &key.source_id,
             issue,
-            |_| true,
+            |row| match self.closed_work.get(key) {
+                Some(ClosedWork::Done { completed_ms, .. }) => {
+                    row.accepts_completion(*completed_ms)
+                }
+                Some(ClosedWork::Excluded) => false,
+                None => true,
+            },
             |id, _| matches.contains(id, issue.number),
         )?;
         let id = match route {
@@ -1297,6 +1319,30 @@ impl ProjectWorkQueue {
         self.tracked_keys(source)
     }
 
+    /// A completed item may start only through its verified winning intake.
+    fn can_start_item(&self, item: &WorkQueueItem) -> bool {
+        let key = &item.work_key;
+        match self.closed_work.get(key) {
+            None => !item.completed_in_tracker(),
+            Some(ClosedWork::Done {
+                repeat: Some(id),
+                completed_ms,
+                ..
+            }) => {
+                item.intake_id == Some(*id)
+                    && self.verified_work.contains(key)
+                    && self
+                        .intakes
+                        .get(*id)
+                        .is_some_and(|row| row.accepts_completion(*completed_ms))
+                    && self
+                        .snapshot(key)
+                        .is_some_and(|issue| self.author_failure(key, issue).is_none())
+            }
+            _ => false,
+        }
+    }
+
     /// Manual queueing can bypass the trust check and preserve an old
     /// assignment. Check the current snapshot and intake before an automatic start.
     pub fn automatic_start_allowed(&self, item: &WorkQueueItem) -> bool {
@@ -1314,7 +1360,7 @@ impl ProjectWorkQueue {
                         && row.kind == key.kind
                 })
             && self.snapshot(key).is_some_and(|issue| {
-                !self.closed_work.contains_key(key) && self.author_failure(key, issue).is_none()
+                self.can_start_item(item) && self.author_failure(key, issue).is_none()
             })
     }
 
@@ -1344,6 +1390,7 @@ impl ProjectWorkQueue {
             tracker_name,
             list,
             &ProviderMatches::default(),
+            &BTreeSet::new(),
         )
     }
 
@@ -1354,12 +1401,32 @@ impl ProjectWorkQueue {
         tracker_name: &str,
         listing: &IntakeListing,
     ) -> IntakeDiff {
+        self.apply_intake_listing_with_runs(
+            source_id,
+            kind,
+            tracker_name,
+            listing,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// Manual runs have no queue reservation. Include their live and held
+    /// work keys when deciding which completions can repeat on this sync.
+    pub fn apply_intake_listing_with_runs(
+        &mut self,
+        source_id: &ProjectSourceId,
+        kind: WorkKind,
+        tracker_name: &str,
+        listing: &IntakeListing,
+        busy: &BTreeSet<WorkKey>,
+    ) -> IntakeDiff {
         self.apply_listing(
             source_id,
             kind,
             tracker_name,
             &listing.list,
             &listing.matches,
+            busy,
         )
     }
 
@@ -1370,6 +1437,7 @@ impl ProjectWorkQueue {
         tracker_name: &str,
         list: &IssueList,
         matches: &ProviderMatches,
+        busy: &BTreeSet<WorkKey>,
     ) -> IntakeDiff {
         if !self.intakes.discovers(source_id, kind) {
             return IntakeDiff {
@@ -1388,6 +1456,7 @@ impl ProjectWorkQueue {
             &list.source_label,
             &list.issues,
             matches,
+            busy,
         )
     }
 
@@ -1405,6 +1474,7 @@ impl ProjectWorkQueue {
             source_label,
             issues,
             &ProviderMatches::default(),
+            &BTreeSet::new(),
         )
     }
 
@@ -1414,6 +1484,7 @@ impl ProjectWorkQueue {
         source_label: &str,
         issues: &[Issue],
         matches: &ProviderMatches,
+        busy: &BTreeSet<WorkKey>,
     ) -> IntakeDiff {
         self.verified_work.retain(|key| !scope.contains(key));
         self.verified_work
@@ -1430,6 +1501,7 @@ impl ProjectWorkQueue {
             "" => "the tracker",
             name => name,
         };
+        let observed_ms = factory_types::current_unix_millis();
         let mut closed_keys = Vec::new();
         let mut open = Vec::new();
         for issue in issues {
@@ -1453,8 +1525,22 @@ impl ProjectWorkQueue {
                 continue;
             }
             let disposition = if done {
+                // First sight of an undated final state is historical. Polling
+                // the same state again must never advance its completion date.
+                let completed_ms = match issue.completed_at.as_deref() {
+                    Some(date) => chrono::DateTime::parse_from_rfc3339(date)
+                        .ok()
+                        .map(|at| at.timestamp_millis()),
+                    None => match self.closed_work.get(&key) {
+                        Some(ClosedWork::Done { completed_ms, .. }) => *completed_ms,
+                        _ if self.open_intakes.contains_key(&key) => Some(observed_ms),
+                        _ => None,
+                    },
+                };
                 ClosedWork::Done {
                     tracker: tracker.to_owned(),
+                    completed_ms,
+                    repeat: None,
                 }
             } else {
                 ClosedWork::Excluded
@@ -1467,9 +1553,38 @@ impl ProjectWorkQueue {
             closed_keys.push(key);
         }
         let filters = self.intakes.common_filters(scope.source_id, scope.kind);
+        let mut newly_queued = Vec::new();
         for key in closed_keys {
+            let issue = &self.issue_snapshots[&key];
+            let assignment = if busy.contains(&key) || self.author_failure(&key, issue).is_some() {
+                None
+            } else {
+                self.assignment(&key, issue, matches)
+            };
+            if let Some(ClosedWork::Done { repeat, .. }) = self.closed_work.get_mut(&key) {
+                *repeat = assignment.as_ref().and_then(|a| a.id);
+            }
             if !self.apply_closed_work(&key) {
-                self.add_completed_issue(key, &filters, matches);
+                self.add_completed_issue(key.clone(), &filters, matches);
+            }
+            // Only a successful listing can trigger a repeat. Finishing a run
+            // simply returns the card to Done until the next listing.
+            if let Some(assignment) = assignment
+                && let Some(item) = self.work_item_mut(&key)
+            {
+                match item.stage {
+                    WorkQueueStage::Done => {
+                        assignment.apply(item);
+                        item.return_to_ready();
+                        newly_queued.push(key);
+                    }
+                    WorkQueueStage::ReadyForAgents
+                        if !item.matched_rule.starts_with("manual override") =>
+                    {
+                        assignment.apply(item)
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1478,7 +1593,6 @@ impl ProjectWorkQueue {
         next_unmatched.retain(|item| {
             !scope.contains(&item.work_key) || !returned.contains(&item.work_key.number)
         });
-        let mut newly_queued = Vec::new();
 
         for issue in open {
             let work_key = scope.key(issue.number);
@@ -1510,6 +1624,7 @@ impl ProjectWorkQueue {
                 let stage = self.items[existing_idx].stage;
                 let is_manual = self.queued_by_hand(&self.items[existing_idx]);
 
+                self.items[existing_idx].completed_at = None;
                 self.items[existing_idx].key = issue.key.clone();
                 self.items[existing_idx].title = issue.title.clone();
                 if !is_manual || !issue.body.trim().is_empty() {
@@ -1628,7 +1743,10 @@ impl ProjectWorkQueue {
         {
             return true;
         }
-        let ClosedWork::Done { tracker } = disposition else {
+        let ClosedWork::Done {
+            tracker, repeat, ..
+        } = disposition
+        else {
             self.items.remove(index);
             return true;
         };
@@ -1637,15 +1755,16 @@ impl ProjectWorkQueue {
         item.title = issue.title.clone();
         item.description = issue_description(issue);
         item.issue_url = issue.url.clone();
-        item.stage = WorkQueueStage::Done;
-        if item.run_outcome.is_none() {
-            item.run_number = None;
-            item.run_routing = None;
-            item.agent_provider = None;
-        }
-        item.status_text =
-            completed_status_text(tracker, issue.completed_at.as_deref().unwrap_or_default());
         item.completed_at = issue.completed_at.clone();
+        if repeat.is_some()
+            && matches!(
+                item.stage,
+                WorkQueueStage::ReadyForAgents | WorkQueueStage::NeedsSetup
+            )
+        {
+            return true;
+        }
+        item.mark_done(tracker);
         true
     }
 
@@ -1655,7 +1774,7 @@ impl ProjectWorkQueue {
         filters: &[IssueFilterClause],
         matches: &ProviderMatches,
     ) {
-        let ClosedWork::Done { tracker } = &self.closed_work[&work_key] else {
+        let ClosedWork::Done { tracker, .. } = &self.closed_work[&work_key] else {
             return;
         };
         let issue = &self.issue_snapshots[&work_key];
@@ -1818,7 +1937,7 @@ impl ProjectWorkQueue {
                 self.items[idx].reference(),
             ));
         }
-        if self.tracker_completed(&self.items[idx].work_key) {
+        if !self.can_start_item(&self.items[idx]) {
             return Err(WorkQueueError::IssueCompleted(self.items[idx].reference()));
         }
 
@@ -1831,7 +1950,10 @@ impl ProjectWorkQueue {
             intake_id: item.intake_id,
             observed_intake_id: match self.open_intakes.get(key) {
                 Some(OpenIntake::Verified(id)) => *id,
-                _ => None,
+                _ => match self.closed_work.get(key) {
+                    Some(ClosedWork::Done { repeat, .. }) => *repeat,
+                    _ => None,
+                },
             },
         });
         item.run_number = Some(run_number);
@@ -1856,7 +1978,7 @@ impl ProjectWorkQueue {
         let next_issue = self
             .items_in_stage(WorkQueueStage::ReadyForAgents)
             .into_iter()
-            .find(|item| !self.tracker_completed(&item.work_key) && startable(item))
+            .find(|item| self.can_start_item(item) && startable(item))
             .map(|item| item.work_key.clone())
             .ok_or(WorkQueueError::NoQueuedIssues)?;
         let run_number = self.start_issue(&next_issue)?;
@@ -2263,7 +2385,6 @@ impl ProjectWorkQueue {
         if before == after {
             return;
         }
-        let original_count = self.items.len();
         for &(source_id, kind) in before.keys().filter(|pair| !after.contains_key(*pair)) {
             let scope = ListingScope { source_id, kind };
             self.clear_waiting_work(scope);
@@ -2293,6 +2414,17 @@ impl ProjectWorkQueue {
                 routing.observed_intake_id = *id;
             }
             if item.stage != WorkQueueStage::ReadyForAgents {
+                kept.push(item);
+                continue;
+            }
+            if let Some(ClosedWork::Done {
+                repeat, tracker, ..
+            }) = self.closed_work.get_mut(key)
+            {
+                // Recheck provider-only matches on the next listing. A settings
+                // edit alone must never schedule a completed item.
+                *repeat = None;
+                item.mark_done(tracker);
                 kept.push(item);
                 continue;
             }
@@ -2336,9 +2468,7 @@ impl ProjectWorkQueue {
             kept.push(item);
         }
         self.items = kept;
-        if self.items.len() != original_count {
-            self.refresh_ready_labels();
-        }
+        self.refresh_ready_labels();
     }
 
     /// Whether people queued `item` themselves, from Unmatched or by choosing its workflow. Syncs
@@ -3888,6 +4018,87 @@ mod tests {
         );
         let diff = sync(&mut queue, vec![pull(1, "open"), pull(2, "open")]);
         assert_eq!(diff.newly_queued, [key(1), key(2)]);
+    }
+
+    #[test]
+    fn completed_items_repeat_only_on_sync_without_overlapping_queued_or_held_runs() {
+        let mut queue = ProjectWorkQueue::empty("app");
+        let mut recent = intake("Recent", &[]);
+        recent.accept_done = true;
+        recent.accept_done_since_ms = Some(
+            chrono::DateTime::parse_from_rfc3339("2026-12-06T00:00:00Z")
+                .unwrap()
+                .timestamp_millis(),
+        );
+        let mut history = intake("History", &[]);
+        history.accept_done = true;
+        history.include_already_completed = true;
+        configure(&mut queue, vec![intake("Open", &[]), recent, history]);
+        let sync = |queue: &mut ProjectWorkQueue| {
+            queue.apply_issues(
+                "web",
+                &[
+                    completed(bug(1)),
+                    bug(2).with_completed_at("2026-12-05T23:30:00-01:00"),
+                ],
+            )
+        };
+        let key = sample_issue(1);
+        assert_eq!(
+            sync(&mut queue).newly_queued,
+            [key.clone(), sample_issue(2)]
+        );
+        assert_eq!(queue.items[0].workflow_name, "History");
+        assert_eq!(queue.items[1].workflow_name, "Recent");
+        assert!(sync(&mut queue).newly_queued.is_empty());
+        assert_eq!(queue.waiting_count(), 2);
+        let (started, number) = queue.start_next_queued().unwrap();
+        assert_eq!(started, key);
+        assert!(sync(&mut queue).newly_queued.is_empty());
+        assert!(queue.mark_item_run_held(&key, number, "Frozen"));
+        assert!(sync(&mut queue).newly_queued.is_empty());
+        assert_eq!(queue.items[0].run_number, Some(number));
+        assert!(queue.finish_item_run(&key, number, QueueRunOutcome::Succeeded));
+        assert_eq!(queue.items[0].stage, WorkQueueStage::Done);
+        assert!(!queue.automatic_start_allowed(&queue.items[0]));
+        assert_eq!(sync(&mut queue).newly_queued, [key.clone()]);
+        assert!(queue.automatic_start_allowed(&queue.items[0]));
+        let next = queue.start_issue(&key).unwrap();
+        assert_ne!(next, number);
+        queue.hold_unstarted_item_for_setup(&key, "Sign in");
+        assert!(sync(&mut queue).newly_queued.is_empty());
+        assert_eq!(queue.items[0].stage, WorkQueueStage::NeedsSetup);
+    }
+
+    #[test]
+    fn undated_custom_completion_repeats_after_an_observed_transition_only() {
+        use factory_module_api::issues::TrackerState;
+        let mut queue = ProjectWorkQueue::empty("app");
+        let mut recent = intake("Recent", &[]);
+        recent.accept_done = true;
+        configure(&mut queue, vec![intake("Open", &["open"]), recent]);
+        let key = sample_issue(1);
+        queue
+            .source_rules
+            .entry(key.source_id.clone())
+            .or_default()
+            .completion_states
+            .insert(key.kind, BTreeSet::from(["review".into()]));
+        let review = |n| bug(n).with_tracker_state(TrackerState::new("review", "Review", false));
+        queue.apply_issues("web", &[bug(1).with_label("open"), review(2)]);
+        let run = queue.start_issue(&key).unwrap();
+        queue.finish_item_run(&key, run, QueueRunOutcome::Failed);
+        let sync = |q: &mut ProjectWorkQueue| q.apply_issues("web", &[review(1), review(2)]);
+        assert_eq!(sync(&mut queue).newly_queued, [key.clone()]);
+        assert_eq!(queue.work_item(&key).unwrap().workflow_name, "Recent");
+        let run = queue.start_issue(&key).unwrap();
+        queue.finish_item_run(&key, run, QueueRunOutcome::Succeeded);
+        let mut saved: ProjectWorkQueue =
+            serde_json::from_str(&serde_json::to_string(&queue).unwrap()).unwrap();
+        saved.intakes = queue.intakes;
+        saved.source_rules = queue.source_rules;
+        assert_eq!(sync(&mut saved).newly_queued, [key]);
+        assert_eq!(done_numbers(&saved), [2]);
     }
 
     #[test]

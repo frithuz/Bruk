@@ -543,6 +543,7 @@ fn apply_listings<'a>(
     settings: &mut factory_config::ProjectSettings,
     source_id: &ProjectSourceId,
     source_name: &str,
+    busy: &BTreeSet<WorkKey>,
     queue: impl FnOnce() -> &'a mut factory_github::ProjectWorkQueue,
 ) -> Option<SyncOutcome> {
     let current = Listing::for_source(&settings.intakes, source_id);
@@ -579,7 +580,13 @@ fn apply_listings<'a>(
                 let queue = queue();
                 apply_project_settings_to_queue(settings, queue);
                 for (kind, list) in lists {
-                    let diff = queue.apply_intake_listing(source_id, kind, source_name, &list);
+                    let diff = queue.apply_intake_listing_with_runs(
+                        source_id,
+                        kind,
+                        source_name,
+                        &list,
+                        busy,
+                    );
                     settings
                         .sources
                         .settings_mut(source_id)?
@@ -714,11 +721,29 @@ fn launch_sync(job: SyncJob) {
                                 if !settings.sources.get(&source_id).is_some_and(|s| s.module_source_id == source) {
                                     return;
                                 }
+                                // A run started from the workflow form can own work
+                                // without ever having reserved a queue card.
+                                let mut busy = BTreeSet::new();
+                                if let Some(id) = core.project_id_by_name(&project_name) {
+                                    let runs = crate::runs::view::run_views().with_untracked(|views| {
+                                        crate::runs::hold::held_runs().with_untracked(|held| {
+                                            crate::runs::project_runs::try_live_and_held_runs(core, views, held, id)
+                                        })
+                                    });
+                                    match runs {
+                                        Ok(runs) => busy.extend(runs.into_iter().filter_map(|run| run.work_key)),
+                                        Err(message) => {
+                                            shell.status_message = Some(message);
+                                            return;
+                                        }
+                                    }
+                                }
                                 let Some(SyncOutcome { updated, result }) = apply_listings(
                                     result,
                                     settings,
                                     &source_id,
                                     &source_name,
+                                    &busy,
                                     || queues.ensure_queue_mut(core, &project_name),
                                 ) else {
                                     return;
@@ -838,6 +863,73 @@ mod tests {
     }
 
     #[test]
+    fn completed_repeats_respect_manual_runs_trust_suspension_and_project_slots() {
+        use crate::work_queue::take_matching_work;
+        use factory_github::{ProjectWorkQueue, QueueRunOutcome};
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
+        settings.auto_start_matching_work = true;
+        settings.max_concurrent_runs = 1;
+        let repo = settings.sources.first().unwrap().id.clone();
+        for name in ["Paused", "All"] {
+            let mut row = ProjectIntake::new(name, repo.clone(), WorkKind::Issue);
+            row.workflow_name = Some("Review".into());
+            row.accept_done = true;
+            row.include_already_completed = true;
+            if name == "Paused" {
+                row.suspended = true;
+                row.filters.push(IssueFilterClause::label("paused"));
+            }
+            settings.intakes.add(row).unwrap();
+        }
+        let mut queue = ProjectWorkQueue::empty("web");
+        let key = |n| WorkKey::new(repo.clone(), WorkKind::Issue, n);
+        let listing = Listing::for_source(&settings.intakes, &repo).pop().unwrap();
+        let result = listing.read(
+            &BTreeSet::new(),
+            |_| {
+                let issue = |n| {
+                    Issue::new(n, "Done", "")
+                        .with_author_trusted(n != 2)
+                        .with_completed_at("2024-01-01T00:00:00Z")
+                };
+                Ok(IssueList::new(
+                    "web",
+                    vec![
+                        issue(1).with_label("paused"),
+                        issue(2),
+                        issue(3),
+                        issue(4),
+                        issue(5),
+                    ],
+                ))
+            },
+            |_| unreachable!(),
+        );
+        apply_listings(
+            Ok(vec![(listing, result)]),
+            &mut settings,
+            &repo,
+            "Tracker",
+            &BTreeSet::from([key(3)]),
+            || &mut queue,
+        )
+        .unwrap();
+        assert!(queue.work_item(&key(2)).is_none());
+        assert!(queue.work_item(&key(3)).unwrap().completed_in_tracker());
+        let take = |queue: &mut ProjectWorkQueue| {
+            take_matching_work(queue, &settings, &Default::default(), None)
+        };
+        assert_eq!(take(&mut queue), [key(4)]);
+        assert!(take(&mut queue).is_empty());
+        let number = queue.work_item(&key(4)).unwrap().run_number.unwrap();
+        queue.finish_item_run(&key(4), number, QueueRunOutcome::Succeeded);
+        assert_eq!(take(&mut queue), [key(5)]);
+        assert_eq!(queue.waiting_count(), 1);
+    }
+
+    #[test]
     fn concurrent_syncs_share_slots_and_skip_suspended_and_untrusted_work() {
         use crate::work_queue::take_matching_work;
         use factory_github::{ProjectWorkQueue, QueueRunOutcome};
@@ -893,7 +985,15 @@ mod tests {
         for (first, second) in [(&repo, &board), (&board, &repo)] {
             let mut queue = ProjectWorkQueue::empty("web");
             let seed = read(&repo, &settings, &mut queue);
-            apply_listings(Ok(vec![seed]), &mut settings, &repo, "Repo", || &mut queue).unwrap();
+            apply_listings(
+                Ok(vec![seed]),
+                &mut settings,
+                &repo,
+                "Repo",
+                &BTreeSet::new(),
+                || &mut queue,
+            )
+            .unwrap();
             queue.queue_unmatched_issue(&key(&repo, 2)).unwrap();
             let a = read(first, &settings, &mut queue);
             let b = read(second, &settings, &mut queue);
@@ -902,9 +1002,25 @@ mod tests {
                 take_matching_work(queue, settings, &Default::default(), None)
             };
             assert!(take(&mut queue, &settings).is_empty());
-            apply_listings(Ok(vec![a]), &mut settings, first, "Tracker", || &mut queue).unwrap();
+            apply_listings(
+                Ok(vec![a]),
+                &mut settings,
+                first,
+                "Tracker",
+                &BTreeSet::new(),
+                || &mut queue,
+            )
+            .unwrap();
             assert_eq!(take(&mut queue, &settings), [key(first, 7)]);
-            apply_listings(Ok(vec![b]), &mut settings, second, "Tracker", || &mut queue).unwrap();
+            apply_listings(
+                Ok(vec![b]),
+                &mut settings,
+                second,
+                "Tracker",
+                &BTreeSet::new(),
+                || &mut queue,
+            )
+            .unwrap();
             assert!(take(&mut queue, &settings).is_empty());
             assert_eq!(queue.busy_slots(), 1);
             let active = key(first, 7);
@@ -945,6 +1061,7 @@ mod tests {
             &mut settings,
             &repo,
             "Tracker",
+            &BTreeSet::new(),
             || &mut queue,
         )
         .unwrap();
@@ -977,6 +1094,7 @@ mod tests {
                 &mut settings,
                 &repo,
                 "Tracker",
+                &BTreeSet::new(),
                 || queue,
             )
             .unwrap()
@@ -1061,6 +1179,7 @@ mod tests {
                 &mut settings,
                 &repo,
                 "Tracker",
+                &BTreeSet::new(),
                 || &mut queue,
             );
             assert!(matches!(
@@ -1124,8 +1243,15 @@ mod tests {
             })
             .collect();
         let mut queue = factory_github::ProjectWorkQueue::empty("web");
-        let outcome =
-            apply_listings(Ok(results), &mut settings, &repo, "Tracker", || &mut queue).unwrap();
+        let outcome = apply_listings(
+            Ok(results),
+            &mut settings,
+            &repo,
+            "Tracker",
+            &BTreeSet::new(),
+            || &mut queue,
+        )
+        .unwrap();
         assert!(outcome.updated && outcome.result.is_ok());
         assert_eq!(queue.known_work().len(), 1);
         assert_eq!(
@@ -1177,9 +1303,14 @@ mod tests {
         assert_eq!(test.source, "itsaplan");
         assert!(test.listings.is_empty());
         assert!(matches!(
-            apply_listings(Ok(Vec::new()), &mut settings, &board, "Board", || panic!(
-                "verification must not touch the queue"
-            )),
+            apply_listings(
+                Ok(Vec::new()),
+                &mut settings,
+                &board,
+                "Board",
+                &BTreeSet::new(),
+                || panic!("verification must not touch the queue")
+            ),
             Some(SyncOutcome {
                 updated: false,
                 result: Ok(_),

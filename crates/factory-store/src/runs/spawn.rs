@@ -384,10 +384,14 @@ pub(crate) fn spawn_real_workflow_run(
                     let from_queue = matches!(inputs, RunInputs::Issue(_));
                     let start = match resolve_run_inputs(&workflow, inputs, |key| {
                         queues().with_untracked(|queues| {
-                            queues
-                                .work_queues
-                                .get(project_name)
-                                .and_then(|queue| queue.known_issue(key))
+                            queues.work_queues.get(project_name).and_then(|queue| {
+                                // The picker lists open work. Intake may also
+                                // have reserved a verified completed item.
+                                if from_queue && let Some(issue) = queue.snapshot(key) {
+                                    return Some(issue.clone());
+                                }
+                                queue.known_issue(key)
+                            })
                         })
                     }) {
                         Ok(start) => start,
