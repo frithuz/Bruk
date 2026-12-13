@@ -6212,6 +6212,28 @@ fn workflow_failures_suspend_only_the_original_intake_across_restarts() {
     let mut s = state_for(&path);
     end(&mut s, a, Succeeded, false);
     assert_eq!(counts(&s), [(2, true), (1, false)]);
+
+    // Saving a draft opened before either failure must preserve both live counts.
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    update_app_state(|state| state.set(s));
+    let mut draft = settings.intakes;
+    draft.edit(a, |row| row.name = "Defects".into()).unwrap();
+    assert!(crate::save_project_intakes(draft));
+    assert_eq!(counts(&state_for(&path)), [(2, true), (1, false)]);
+    let paused = crate::active_project_settings().intakes;
+    crate::toggle_project_intake(a);
+    crate::toggle_project_intake(a);
+    assert_eq!(counts(&state_for(&path)), [(2, true), (1, false)]);
+
+    crate::resume_project_intake(a);
+    assert!(crate::save_project_intakes(paused));
+    let mut s = state_for(&path);
+    assert_eq!(counts(&s), [(0, false), (1, false)]);
+    end(&mut s, a, Failed, false);
+    assert_eq!(counts(&s), [(1, false), (1, false)]);
+    end(&mut s, a, Failed, false);
+    assert_eq!(counts(&s), [(2, true), (1, false)]);
 }
 
 /// Runs put among those still going for a test, taken out again however it ends.

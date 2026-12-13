@@ -329,6 +329,15 @@ impl ProjectIntakes {
             .ok_or(IntakeError::UnknownId(id))
     }
 
+    /// An editor snapshot can predate a run ending or an explicit resume.
+    pub fn preserve_failure_state(&mut self, saved: &Self) {
+        for row in &mut self.0 {
+            let current = saved.get(row.id);
+            row.failure_streak = current.map_or(0, |row| row.failure_streak);
+            row.suspended = current.is_some_and(|row| row.suspended);
+        }
+    }
+
     /// Check a draft name against the same rules as a saved intake.
     pub fn validate_name(&self, id: IntakeId, name: &str) -> Result<(), IntakeError> {
         let name = name.trim();

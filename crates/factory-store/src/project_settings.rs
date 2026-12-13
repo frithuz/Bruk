@@ -342,6 +342,24 @@ pub fn toggle_project_intake(id: factory_types::IntakeId) {
     });
 }
 
+/// Clear only this suspension. The next normal scheduling pass still checks the
+/// project switch and available slots.
+pub fn resume_project_intake(id: factory_types::IntakeId) {
+    edit_project_routing("resume automatic starting", |_, settings, queue| {
+        settings
+            .intakes
+            .edit(id, |row| {
+                if row.suspended {
+                    row.suspended = false;
+                    row.failure_streak = 0;
+                }
+            })
+            .map_err(|err| err.to_string())?;
+        queue.intakes = settings.intakes.clone();
+        Ok(())
+    });
+}
+
 /// Reordering changes priority only, so existing workflow assignments need no validation.
 pub fn move_project_intake(id: factory_types::IntakeId, position: usize) {
     edit_project_routing("move intake", |_, settings, queue| {
@@ -372,8 +390,9 @@ pub fn delete_project_intake(
 }
 
 /// Save the entire ordered list only if all assigned workflows accept their intake's work.
-pub fn save_project_intakes(intakes: factory_types::ProjectIntakes) -> bool {
+pub fn save_project_intakes(mut intakes: factory_types::ProjectIntakes) -> bool {
     edit_project_routing("save intakes", |core, settings, queue| {
+        intakes.preserve_failure_state(&settings.intakes);
         apply_intakes(core, settings, queue, intakes, None)
     })
 }

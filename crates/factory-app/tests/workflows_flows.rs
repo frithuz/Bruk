@@ -5857,13 +5857,13 @@ fn two_failed_runs_suspend_only_their_intake() {
     std::fs::create_dir_all(&marks).unwrap();
     let repo_dir = github_repo_dir(temp.path(), "flaky-api");
 
-    // Fix issue's one step says it has started its issue, then fails.
+    // Fix issue's one step says it has started its issue, then fails except for the manual run.
     let workflows = repo_dir.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&workflows).unwrap();
     std::fs::write(
         workflows.join("fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      exit 3\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
+            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      test \"$ISSUE_NUMBER\" = 313 || exit 3\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
             dir = marks.display()
         ),
     )
@@ -5908,6 +5908,64 @@ fn two_failed_runs_suspend_only_their_intake() {
     assert!(saved.auto_start_matching_work);
     assert_eq!(saved.intakes.iter().next().unwrap().failure_streak, 2);
     assert!(!started(313));
+    let intake = saved.intakes.iter().next().unwrap().id;
+    drop(app);
+
+    // A launch sync still queues new work. A successful manual run can't resume it.
+    std::fs::write(&search, issue_list_json("flaky-api", &[311, 312, 313, 314])).unwrap();
+    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-github-issue-314").unwrap();
+    app.press("id:wq-card-github-issue-313").unwrap();
+    app.wait_for("When you press Start Now").unwrap();
+    assert!(!started(313));
+    app.press("id:wq-inspector-start-now").unwrap();
+    app.wait_for_within("Run #3 succeeded", std::time::Duration::from_secs(30))
+        .unwrap();
+    assert!(started(313));
+    assert!(!started(314));
+
+    app.press_key("mod+shift+,").unwrap();
+    let warning = format!("id:ps-intake-suspended-{intake}");
+    app.wait_for(&warning).unwrap();
+    for enabled in [false, true, false] {
+        app.press("id:ps-auto-start-checkbox").unwrap();
+        let settings = saved_settings();
+        assert_eq!(settings.auto_start_matching_work, enabled);
+        assert!(settings.intakes.get(intake).unwrap().suspended);
+        assert_eq!(settings.intakes.get(intake).unwrap().failure_streak, 2);
+    }
+    app.press(&format!("id:ps-intake-resume-{intake}")).unwrap();
+    let resumed = saved_settings();
+    assert!(!resumed.auto_start_matching_work);
+    assert!(!resumed.intakes.get(intake).unwrap().suspended);
+    assert_eq!(resumed.intakes.get(intake).unwrap().failure_streak, 0);
+    assert!(!app.screen().matches(&warning).unwrap());
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press("id:wq-card-github-issue-314").unwrap();
+    app.wait_for("When you press Start Now").unwrap();
+    assert!(!started(314));
+
+    // A sync after resume still respects the project switch.
+    std::fs::write(
+        &search,
+        issue_list_json("flaky-api", &[311, 312, 313, 314, 315, 316]),
+    )
+    .unwrap();
+    app.press("id:wq-header-sync").unwrap();
+    app.wait_for("id:wq-card-github-issue-316").unwrap();
+    assert!(!started(314));
+
+    // Once the master switch is on, two new failures are needed.
+    app.press_key("mod+shift+,").unwrap();
+    app.press("id:ps-auto-start-checkbox").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press("id:wq-header-sync").unwrap();
+    wait_until(&mut app, "two fresh failures to suspend the intake", || {
+        saved_settings().intakes.get(intake).unwrap().suspended
+    });
+    assert!(started(314) && started(315));
+    assert!(!started(316));
 }
 
 #[cfg(unix)]

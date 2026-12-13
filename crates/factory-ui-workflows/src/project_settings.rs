@@ -1125,6 +1125,20 @@ fn intake_rule_row(
         })
         .child(row)
         .child(order.grip(index, rule_id));
+    if rule.suspended {
+        block = block.child(
+            view().px(px(16.0)).pb(px(10.0)).gap(px(6.0)).items_start()
+                .child(text("Automatic starting paused after two failed runs in a row. You can still use Start Now.")
+                    .test_id(&format!("ps-intake-suspended-{rule_id}"))
+                    .text_size(px(12.0))
+                    .text_color(palette::warning_text()))
+                .child(secondary_button(
+                    &format!("ps-intake-resume-{rule_id}"),
+                    "Resume automatic starting",
+                    move || store::resume_project_intake(rule_id),
+                )),
+        );
+    }
     if let Some(reason) = unavailable {
         block = block.child(
             view().px(px(16.0)).pb(px(10.0)).child(

@@ -1219,7 +1219,7 @@ fn inspector_content(
             // An issue that waits for its workflow says why above instead (BRUK-141). The label
             // reads the time on its own, so only it is drawn again as the next check nears.
             if wait.is_none() {
-                meta = meta.child(starts_row());
+                meta = meta.child(starts_row(item.intake_id));
             }
         }
         WorkQueueStage::InProgress => {
@@ -1407,10 +1407,10 @@ fn metadata_row(
 
 /// When the selected queued issue starts: when Start Now is pressed, when a run finishes, or at
 /// the next check of the project's issue source (`wq-inspector-starts`).
-fn starts_row() -> impl IntoElement {
+fn starts_row(intake: Option<factory_types::IntakeId>) -> impl IntoElement {
     label_value_row(
         "Starts",
-        text(store::work_queue_starts_label).test_id("wq-inspector-starts"),
+        text(move || store::work_queue_starts_label(intake)).test_id("wq-inspector-starts"),
     )
 }
 

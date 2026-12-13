@@ -238,16 +238,18 @@ pub fn project_issue_source_syncing(id: &factory_types::ProjectSourceId) -> bool
 /// When the selected project's queued issue starts, as its inspector says it (BRUK-141): when you
 /// press Start Now while the project doesn't start matching work by itself, else when a run
 /// finishes while every slot is busy, else at the next check of its issue source.
-pub fn work_queue_starts_label() -> String {
+pub fn work_queue_starts_label(intake: Option<factory_types::IntakeId>) -> String {
     let next_check = checks::selected_project_next_check();
     core().with(|core| {
         project_settings().with(|settings| {
             queues().with(|queues| {
                 let project = core.selected_project_name();
-                let auto_start = settings
-                    .project_settings
-                    .get(&project)
-                    .is_some_and(|ps| ps.auto_start_matching_work && !ps.archived);
+                let auto_start = settings.project_settings.get(&project).is_some_and(|ps| {
+                    ps.starts_matching_work_automatically()
+                        && intake
+                            .and_then(|id| ps.intakes.get(id))
+                            .is_some_and(|row| row.enabled && !row.suspended)
+                });
                 queues
                     .queue_for_name(core, &project)
                     .starts_label(auto_start, next_check)

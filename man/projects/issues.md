@@ -91,8 +91,8 @@ access to comment or change labels and status, including on pull requests from f
   [Stopping a run](#stopping-and-resuming-work) leaves its item in **Worked on**.
   With automatic starts off, queued items wait in
   Ready for agents until you press **Start Now**, which starts one whatever that limit says, its
-  workflow getting the issue or pull request. Two of the project's runs failing in a row turn it off (see
-  [Runs that fail in a row](#runs-that-fail-in-a-row)).
+  workflow getting the issue or pull request. Two failures in a row
+  [pause automatic starts for that intake](#runs-that-fail-in-a-row).
 - **Check for new work every** (1 to 60, 5 unless changed) is how often Bruk syncs the
   project by itself (see [Syncing](#syncing)).
 - **Update the issue as work moves**: **Add the label agent-working while a run is active**, and,
@@ -102,8 +102,8 @@ access to comment or change labels and status, including on pull requests from f
 
 A queued issue's inspector says when it starts: **When a run finishes** while every one of the
 project's runs at once is taken, **At the next check (in 3 min)** while one is free, and **When you
-press Start Now** while the project doesn't start matching work automatically, or Bruk doesn't
-check it by itself. An issue that waits for its workflow says why instead.
+press Start Now** while the intake is paused, automatic starts are off for the
+project or Bruk doesn't check it by itself. An issue that waits for its workflow says why instead.
 
 An issue's inspector shows its description formatted as Markdown: headings, bold and italic text,
 lists, code and links, with its line breaks kept as GitHub keeps them. Its text can be selected.
@@ -112,22 +112,21 @@ a link in it opens in the browser only when you click it.
 
 ### Runs that fail in a row
 
-So that a failure that repeats (an agent's usage limit, an MCP server a workflow needs that doesn't
-start, a problem in the repository every run trips over) can't turn the whole queue into failed
-runs while nobody watches, two of a project's runs failing in a row turn its **Start matching work
-automatically** off. Every run of the project counts, wherever it was started from: one that fails
-adds to the count, one that succeeds starts it again, and one you stopped or that's held (see
-[Held runs](../workflows/held-runs.md)) counts for nothing either way. Runs that end while automatic
-starting is off, or the project archived, don't count. The count is kept in `bruk.db`, so it
-carries on after Bruk restarts, and the number is fixed at two.
+When two workflow runs for the same intake fail in a row, Bruk pauses automatic starts for
+that intake. It keeps matching and queuing work. You can still choose **Start Now** in the
+Work Queue. Runs already in progress continue. Other intakes can use available slots at sync
+and when a run ends, even if they use the same workflow.
 
-Bruk then starts nothing more by itself: runs already going finish, and queued issues wait in Ready
-for agents, their inspector saying **When you press Start Now**. An Inbox › Setup item, with a macOS
-notification, says so (**Automatic starting turned off**), naming the two runs and each one's
-error. **Turn Back On** there, or the setting itself, turns it back on and starts the count again;
-queued issues then start at the project's next check or when one of its runs ends, as before. Until
-then the item stays, after Bruk restarts too. **Dismiss** takes it away and leaves automatic starting
-off.
+Before a pause, a successful run for that intake resets its count. Runs for other intakes,
+manual stops, checkout retries and holds leave it unchanged. Bruk remembers the count and
+the pause across restarts.
+
+After fixing the problem, open **Issues & intake** in Project Settings and choose
+**Resume automatic starting** beside the warning on that intake. Only this action clears
+the pause and resets the count. A successful manual run or switching automatic starts off
+and on leaves the pause in place. Resuming leaves the project switch unchanged. If
+**Start matching work automatically** is on, Bruk can start waiting work at the next sync
+or when a slot opens.
 
 Filters and rules use the source's qualifiers. Bruk checks the standard ones (labels, assignees,
 author, milestone, mentions, missing fields, text, comments, dates and search expressions of those)
