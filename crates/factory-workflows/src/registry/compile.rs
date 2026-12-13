@@ -14,11 +14,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-fn scope(context: &Value, event: &Value) -> Value {
-    json!({"inputs":context["inputs"],"steps":context["steps"],"context":context["context"],"event":event})
-}
-
-fn code(pointer: &str) -> Value {
+pub(super) fn code(pointer: &str) -> Value {
     json!({"@code":pointer,"@lang":"rust"})
 }
 
@@ -94,10 +90,14 @@ impl Registry {
             let delay = Backoff::parse(spec)
                 .map_err(|msg| doc.diagnostic(&child("/meta/bruk/delays", name), msg))?;
             let sample = sample.clone();
-            bindings.delay(name, move |ctx, _| delay.millis(&ctx["context"], sample()));
+            bindings.delay(name, move |ctx, _| {
+                delay.millis(&super::scope::project(ctx)["context"], sample())
+            });
         }
-        for site in sites(doc.machine()) {
-            self.bind_site(&site, &trusted, &mut chart, &mut bindings)
+        let declarations = sites(doc.machine());
+        for site in &declarations {
+            let scope = super::scope::Scope::at(&site.state, &declarations);
+            self.bind_site(site, scope, &trusted, &mut chart, &mut bindings)
                 .map_err(|message| {
                     let (suffix, detail) = message
                         .split_once(": ")
@@ -107,12 +107,14 @@ impl Registry {
                 })?;
         }
         crate::projection::Projection::inspect(doc, self).validate()?;
+        super::scope::instrument(&declarations, &mut chart, &mut bindings);
         Machine::compile(&chart, &bindings).map_err(|e| doc.diagnostic("", e))
     }
 
     fn bind_site(
         &self,
         site: &Site<'_>,
+        scope: super::scope::Scope,
         trusted: &BTreeSet<String>,
         chart: &mut Value,
         bindings: &mut Bindings,
@@ -154,7 +156,7 @@ impl Registry {
                 node["input"] = code(&at);
                 bindings.expr(at.clone(), move |ctx, event, _| {
                     template
-                        .evaluate(&scope(ctx, event))
+                        .evaluate(&scope.read(ctx, event))
                         .and_then(|v| descriptor.bind(v))
                         .map_err(|e| format!("{at}: {e}"))
                 });
@@ -164,7 +166,7 @@ impl Registry {
                 *node = code(&ptr);
                 bindings.expr(ptr.clone(), move |ctx, event, _| {
                     template
-                        .evaluate(&scope(ctx, event))
+                        .evaluate(&scope.read(ctx, event))
                         .map_err(|e| format!("{ptr}: {e}"))
                 });
             }
@@ -173,9 +175,9 @@ impl Registry {
                 match value["type"].as_str() {
                     Some("bruk.attempts_left") => {
                         let guard = AttemptsLeft::parse(value)?;
-                        bindings.guard(ptr.clone(), move |ctx, _, _| {
+                        bindings.guard(ptr.clone(), move |ctx, event, _| {
                             guard
-                                .evaluate(&ctx["context"])
+                                .evaluate(&scope.read(ctx, event)["context"])
                                 .map_err(|e| format!("{ptr}: {e}"))
                         });
                     }
@@ -192,7 +194,7 @@ impl Registry {
                             Expression::parse(source).map_err(|e| format!("/params/expr: {e}"))?;
                         bindings.guard(ptr.clone(), move |ctx, event, _| {
                             guard
-                                .evaluate(&scope(ctx, event))
+                                .evaluate(&scope.read(ctx, event))
                                 .and_then(|v| {
                                     v.as_bool()
                                         .ok_or_else(|| "guard must return a boolean".into())
@@ -224,19 +226,23 @@ impl Registry {
                 };
                 *node = code(&ptr);
                 bindings.expr(ptr.clone(), move |ctx, event, _| {
-                    let mut context = ctx["context"].clone();
+                    let mut context = scope.read(ctx, event)["context"].take();
                     let mut action = action.clone();
                     if let (Some(template), Action::Assign { value, .. }) =
                         (&assignment, &mut action)
                     {
                         *value = template
-                            .evaluate(&scope(ctx, event))
+                            .evaluate(&scope.read(ctx, event))
                             .map_err(|e| format!("{ptr}/params/value: {e}"))?;
                     }
                     action
                         .apply(&mut context)
                         .map_err(|e| format!("{ptr}: {e}"))?;
-                    Ok(json!({"context":{"context":context}}))
+                    let value = action
+                        .field()
+                        .split('.')
+                        .fold(&context, |value, key| &value[key]);
+                    Ok(scope.write(ctx, format!("field/{}", action.field()), value))
                 });
             }
         }

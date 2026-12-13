@@ -21,6 +21,7 @@ pub struct Bindings {
     delays: BTreeMap<String, Delay>,
     expressions: BTreeMap<String, Expr>,
     contexts: BTreeMap<String, Context>,
+    pub(crate) project: Option<fn(&Value) -> Value>,
     pub(super) paths: BTreeMap<String, NodePath>,
 }
 

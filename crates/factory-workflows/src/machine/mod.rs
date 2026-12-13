@@ -85,6 +85,7 @@ fn check_durations(state: &Value, path: &str) -> Result<(), String> {
 #[derive(Clone)]
 pub struct Machine {
     definition: Arc<Runtime<Value, Value>>,
+    project: Option<fn(&Value) -> Value>,
     paths: Arc<BTreeMap<String, NodePath>>,
 }
 
@@ -119,8 +120,28 @@ impl Machine {
             Runtime::from_json(&chart, &bindings.registry()?).map_err(|e| e.to_string())?;
         Ok(Self {
             definition: Arc::new(runtime),
+            project: bindings.project,
             paths: Arc::new(paths),
         })
+    }
+
+    /// Reuse the compiled definition at a nested invocation path.
+    pub fn under(&self, parent: &NodePath) -> Self {
+        let paths = self
+            .paths
+            .iter()
+            .map(|(id, local)| {
+                let mut path = parent.clone();
+                for part in local.ids() {
+                    path.push(part);
+                }
+                (id.clone(), path)
+            })
+            .collect();
+        Self {
+            paths: Arc::new(paths),
+            ..self.clone()
+        }
     }
 
     pub fn start(
@@ -212,6 +233,8 @@ pub enum Event {
 pub struct Run {
     run_id: String,
     actor: Actor<Value, Value>,
+    project: Option<fn(&Value) -> Value>,
+    visible: Option<Value>,
     paths: Arc<BTreeMap<String, NodePath>>,
     pending: Vec<Work>,
 }
@@ -227,6 +250,8 @@ impl Run {
             run_id,
             actor,
             paths: machine.paths.clone(),
+            project: machine.project,
+            visible: None,
             pending: Vec::new(),
         };
         run.refresh(run.actor.work(), restored)?;
@@ -243,6 +268,10 @@ impl Run {
         jobs: Vec<work::Work>,
         restored: Option<&[WorkId]>,
     ) -> Result<(), String> {
+        self.visible = self
+            .project
+            .zip(self.actor.context())
+            .map(|(project, ctx)| project(ctx));
         let previous = std::mem::take(&mut self.pending);
         if self.status() != Status::Active {
             return Ok(());
@@ -388,7 +417,10 @@ impl Run {
     }
 
     pub fn context(&self) -> &Value {
-        self.actor.context().unwrap_or(&Value::Null)
+        self.visible
+            .as_ref()
+            .or_else(|| self.actor.context())
+            .unwrap_or(&Value::Null)
     }
 
     pub fn value(&self) -> Value {

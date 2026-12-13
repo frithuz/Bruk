@@ -3,7 +3,9 @@
 //! and cannot load a provider, run a command, or sample a delay.
 
 mod compile;
+mod gates;
 pub mod helpers;
+mod scope;
 mod sites;
 pub mod verification;
 pub use sites::{Kind, Site, sites};
