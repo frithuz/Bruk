@@ -14,13 +14,14 @@ use nsh_base::{
 use nsh_core::{LineHeight, prelude::*};
 
 use factory_store as store;
-use factory_types::WorkKey;
+use factory_types::{ProjectSourceId, WorkKey, WorkKind};
 use factory_ui_common::markdown::untrusted_markdown;
 use factory_ui_kit::{
     icons,
     long_text::{TextInRow, label_value_row},
     palette,
 };
+use std::collections::BTreeMap;
 
 use crate::held_back::{held_back_banner, notice_banner};
 
@@ -97,7 +98,9 @@ pub fn work_queue_view() -> impl IntoElement {
                 .gap(px(14.0))
                 .child(intake_banner(&queue));
 
-            if let Some(err) = store::active_project_settings()
+            let settings = store::active_project_settings();
+            let labels = QueueLabels::new(&settings);
+            if let Some(err) = settings
                 .sources.iter().find_map(|s| s.settings.last_error.clone())
                 .filter(|e| !e.trim().is_empty())
             {
@@ -113,16 +116,16 @@ pub fn work_queue_view() -> impl IntoElement {
             } else {
                 body = match view_mode {
                     WorkQueueViewMode::Board => {
-                        body.child(board_view(&queue, selected_issue.as_ref(), workflow_picker_open))
+                        body.child(board_view(&queue, &labels, selected_issue.as_ref(), workflow_picker_open))
                     }
                     WorkQueueViewMode::List => {
-                        body.child(list_view(&queue, selected_issue.as_ref(), workflow_picker_open))
+                        body.child(list_view(&queue, &labels, selected_issue.as_ref(), workflow_picker_open))
                     }
                 };
             }
 
             if !queue.unmatched_issues.is_empty() {
-                body = body.child(unmatched_issues_footer(&queue, unmatched_expanded));
+                body = body.child(unmatched_issues_footer(&queue, &labels, unmatched_expanded));
             }
             body.into_element()
         })))
@@ -293,6 +296,73 @@ fn work_queue_empty_card() -> impl IntoElement {
         )
 }
 
+/// Resolve module names and capabilities once per render, including kinds
+/// that have no work in the current listing.
+struct QueueLabels {
+    names: BTreeMap<ProjectSourceId, String>,
+    compact: bool,
+}
+
+impl QueueLabels {
+    fn new(settings: &factory_config::ProjectSettings) -> Self {
+        let sources = store::issue_sources();
+        let names: BTreeMap<_, _> = settings
+            .sources
+            .iter()
+            .map(|source| {
+                (
+                    source.id.clone(),
+                    store::issue_source_name(&sources, &source.module_source_id),
+                )
+            })
+            .collect();
+        let compact = names.len() == 1
+            && settings.sources.first().is_some_and(|source| {
+                sources.iter().any(|info| {
+                    info.descriptor.id.as_str() == source.module_source_id
+                        && info.descriptor.work_kinds.len() == 1
+                })
+            });
+        Self { names, compact }
+    }
+
+    fn name<'a>(&'a self, key: &'a WorkKey) -> &'a str {
+        self.names
+            .get(&key.source_id)
+            .map_or(key.source_id.as_str(), String::as_str)
+    }
+
+    fn label(&self, key: &WorkKey) -> Option<String> {
+        if self.compact && self.names.contains_key(&key.source_id) {
+            return None;
+        }
+        let kind = match key.kind {
+            WorkKind::Issue => "Issue",
+            WorkKind::PullRequest => "Pull request",
+        };
+        Some(format!("{} · {kind}", self.name(key)))
+    }
+}
+
+fn work_title(label: Option<String>, title: impl IntoElement) -> View {
+    let mut block = view().gap(px(2.0));
+    if let Some(label) = label {
+        block = block.child(
+            text(label)
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        );
+    }
+    block.child(title)
+}
+
+fn accessible_reference(label: Option<&str>, reference: String) -> String {
+    match label {
+        Some(label) => format!("{label} {reference}"),
+        None => reference,
+    }
+}
+
 fn work_id(key: &WorkKey) -> String {
     format!(
         "{}-{}-{}",
@@ -316,6 +386,7 @@ fn select_item(key: &WorkKey, picker: Signal<bool>) -> impl Fn() + use<> {
 
 fn board_view(
     queue: &ProjectWorkQueue,
+    labels: &QueueLabels,
     selected_issue: Option<&WorkKey>,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
@@ -330,18 +401,21 @@ fn board_view(
                 .gap(px(14.0))
                 .child(lane_container(
                     queue,
+                    labels,
                     WorkQueueStage::ReadyForAgents,
                     selected_issue,
                     workflow_picker_open,
                 ))
                 .child(lane_container(
                     queue,
+                    labels,
                     WorkQueueStage::WorkedOn,
                     selected_issue,
                     workflow_picker_open,
                 ))
                 .child(lane_container(
                     queue,
+                    labels,
                     WorkQueueStage::Done,
                     selected_issue,
                     workflow_picker_open,
@@ -349,12 +423,14 @@ fn board_view(
         )
         .child(view().flex_1().min_w(px(0.0)).child(lane_container(
             queue,
+            labels,
             WorkQueueStage::InProgress,
             selected_issue,
             workflow_picker_open,
         )))
         .child(view().flex_1().min_w(px(0.0)).child(lane_container(
             queue,
+            labels,
             WorkQueueStage::NeedsYou,
             selected_issue,
             workflow_picker_open,
@@ -363,6 +439,7 @@ fn board_view(
 
 fn lane_container(
     queue: &ProjectWorkQueue,
+    labels: &QueueLabels,
     stage: WorkQueueStage,
     selected_issue: Option<&WorkKey>,
     workflow_picker_open: Signal<bool>,
@@ -425,7 +502,12 @@ fn lane_container(
     } else {
         for item in items {
             let is_selected = selected_issue == Some(&item.work_key);
-            lane = lane.child(issue_card(item, is_selected, workflow_picker_open));
+            lane = lane.child(issue_card(
+                item,
+                labels.label(&item.work_key),
+                is_selected,
+                workflow_picker_open,
+            ));
         }
     }
 
@@ -434,6 +516,7 @@ fn lane_container(
 
 fn issue_card(
     item: &WorkQueueItem,
+    label: Option<String>,
     is_selected: bool,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
@@ -479,7 +562,11 @@ fn issue_card(
     let card_test_id = format!("wq-card-{work_id}");
     let select_body = button()
         .test_id(&card_test_id)
-        .accessibility_label(format!("{} {}", item.reference(), item.title))
+        .accessibility_label(format!(
+            "{} {}",
+            accessible_reference(label.as_deref(), item.reference()),
+            item.title
+        ))
         .on_press(select_item(&item.work_key, workflow_picker_open))
         .gap(px(6.0))
         // A label too long for the room beside the reference shrinks its pill, which cuts it with
@@ -506,12 +593,13 @@ fn issue_card(
                 )
                 .child(label_pill(&item.label)),
         )
-        .child(
+        .child(work_title(
+            label,
             text(item.title.clone())
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
-        );
+        ));
     let select_body = if item.completed_in_tracker() && item.run_outcome.is_none() {
         select_body
     } else {
@@ -709,6 +797,7 @@ fn status_indicator(stage: WorkQueueStage, status_text: &str) -> impl IntoElemen
 
 fn list_view(
     queue: &ProjectWorkQueue,
+    labels: &QueueLabels,
     selected_issue: Option<&WorkKey>,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
@@ -773,6 +862,7 @@ fn list_view(
                 let is_last = idx + 1 == total;
                 group = group.child(list_issue_row(
                     item,
+                    labels.label(&item.work_key),
                     is_selected,
                     is_last,
                     workflow_picker_open,
@@ -788,6 +878,7 @@ fn list_view(
 
 fn list_issue_row(
     item: &WorkQueueItem,
+    label: Option<String>,
     is_selected: bool,
     is_last: bool,
     workflow_picker_open: Signal<bool>,
@@ -823,7 +914,11 @@ fn list_issue_row(
         .child(
             button()
                 .test_id(&list_row_id)
-                .accessibility_label(format!("{} {}", item.reference(), item.title))
+                .accessibility_label(format!(
+                    "{} {}",
+                    accessible_reference(label.as_deref(), item.reference()),
+                    item.title
+                ))
                 .on_press(select_item(&item.work_key, workflow_picker_open))
                 .flex_1()
                 .min_w(px(0.0))
@@ -839,12 +934,15 @@ fn list_issue_row(
                         .text_color(palette::text_muted()),
                 )
                 .child(
-                    text(item.title.clone())
-                        .flex_1()
-                        .min_w(px(ROW_TITLE_MIN_WIDTH))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
+                    work_title(
+                        label,
+                        text(item.title.clone())
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_primary()),
+                    )
+                    .flex_1()
+                    .min_w(px(ROW_TITLE_MIN_WIDTH)),
                 )
                 .child(label_pill(&item.label))
                 // The Workflow and Status columns cut what's too long for them with an ellipsis.
@@ -926,7 +1024,11 @@ fn list_column(width: f32) -> View {
 
 // --- Unmatched Issues Footer Disclosure -------------------------------------------------
 
-fn unmatched_issues_footer(queue: &ProjectWorkQueue, expanded: bool) -> impl IntoElement {
+fn unmatched_issues_footer(
+    queue: &ProjectWorkQueue,
+    labels: &QueueLabels,
+    expanded: bool,
+) -> impl IntoElement {
     let count = queue.unmatched_issues.len();
     let disclosure_label = if count == 1 {
         "1 open issue doesn't match the intake rules".to_owned()
@@ -966,7 +1068,11 @@ fn unmatched_issues_footer(queue: &ProjectWorkQueue, expanded: bool) -> impl Int
 
         let total = queue.unmatched_issues.len();
         for (idx, issue) in queue.unmatched_issues.iter().enumerate() {
-            card = card.child(unmatched_issue_row(issue, idx + 1 == total));
+            card = card.child(unmatched_issue_row(
+                issue,
+                labels.label(&issue.work_key),
+                idx + 1 == total,
+            ));
         }
         section = section.child(card);
     }
@@ -974,9 +1080,17 @@ fn unmatched_issues_footer(queue: &ProjectWorkQueue, expanded: bool) -> impl Int
     section
 }
 
-fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElement {
+fn unmatched_issue_row(
+    issue: &UnmatchedIssue,
+    label: Option<String>,
+    is_last: bool,
+) -> impl IntoElement {
     let work_id = work_id(&issue.work_key);
     let reference = issue.reference();
+    let queue_label = format!(
+        "Queue {}",
+        accessible_reference(label.as_deref(), reference.clone())
+    );
     let mut row = view()
         .flex_row()
         .items_center()
@@ -1020,11 +1134,14 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
                     .text_color(palette::text_muted()),
             )
             .child(
-                text(issue.title.clone())
-                    .flex_1()
-                    .min_w(px(ROW_TITLE_MIN_WIDTH))
-                    .text_size(px(12.5))
-                    .text_color(palette::text_primary()),
+                work_title(
+                    label,
+                    text(issue.title.clone())
+                        .text_size(px(12.5))
+                        .text_color(palette::text_primary()),
+                )
+                .flex_1()
+                .min_w(px(ROW_TITLE_MIN_WIDTH)),
             )
             .child(labels_row)
             .child(
@@ -1039,7 +1156,7 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
         let queue_btn_id = format!("wq-queue-unmatched-{work_id}");
         button()
             .test_id(&queue_btn_id)
-            .accessibility_label(format!("Queue {reference}"))
+            .accessibility_label(queue_label)
             .on_press(move || store::queue_unmatched_work_issue(&work_key))
             .px(px(9.0))
             .py(px(3.5))
@@ -1103,14 +1220,16 @@ fn inspector_content(
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
     let issue_url = item.issue_url.clone();
-    // Named after the project's issue source (`GitHub` for GitHub Issues).
-    let tracker_short = match queue.tracker_short_label() {
-        label if label.is_empty() => "the tracker".to_owned(),
-        label => label,
-    };
+    let settings = store::active_project_settings();
+    let labels = QueueLabels::new(&settings);
+    let tracker_short = labels.name(&item.work_key);
     let tracker_open_label = format!("Open on {tracker_short}");
-
-    let heading = format!("{} {}", queue.repo_slug, item.reference());
+    // repo_slug belongs to the most recent listing, which may be another source.
+    let heading = if labels.names.len() > 1 {
+        accessible_reference(labels.label(&item.work_key).as_deref(), item.reference())
+    } else {
+        format!("{} {}", queue.repo_slug, item.reference())
+    };
     let mut heading_block = view()
         .gap(px(5.0))
         .child(
@@ -1164,10 +1283,29 @@ fn inspector_content(
     let mut meta = view().gap(px(7.5));
     if !completed_in_tracker || item.run_outcome.is_some() {
         meta = meta.child(metadata_row(
-            "Matched rule",
-            item.matched_rule.clone(),
+            "Intake",
+            item.intake_id
+                .and_then(|id| queue.intakes.get(id))
+                .map_or_else(|| item.matched_rule.clone(), |intake| intake.name.clone()),
             palette::text_primary(),
         ));
+    }
+
+    if let Some(pr) = queue
+        .snapshot(&item.work_key)
+        .and_then(|issue| issue.pull_request.as_ref())
+    {
+        for (label, value) in [
+            ("Branch", pr.branch.as_str()),
+            ("Base", pr.base.as_str()),
+            ("Draft", if pr.draft { "Yes" } else { "No" }),
+        ] {
+            meta = meta.child(metadata_row(
+                label,
+                value.to_owned(),
+                palette::text_primary(),
+            ));
+        }
     }
 
     match item.stage {
@@ -1307,19 +1445,24 @@ fn inspector_content(
         .pt(px(6.0))
         .gap(px(6.0))
         .child(
-            text("Bruk will update the issue")
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_secondary()),
+            text(match item.work_key.kind {
+                WorkKind::Issue => "Bruk will update the issue",
+                WorkKind::PullRequest => "Bruk will update the pull request",
+            })
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::text_secondary()),
         )
         .child(bullet_item("Add label agent-working when the run starts"))
         .child(bullet_item(
             "Comment with a link to the run and the final summary",
         ));
     // Only a GitHub Issues source's issues can be closed by a pull request.
-    if store::active_project_settings()
-        .issue_source()
-        .is_some_and(|s| s.pull_requests_close_issues())
+    if item.work_key.kind == WorkKind::Issue
+        && settings
+            .sources
+            .get(&item.work_key.source_id)
+            .is_some_and(|s| s.module_source_id == factory_types::GITHUB_ISSUE_SOURCE)
     {
         updates = updates.child(bullet_item(&format!(
             "Link the pull request; {tracker_short} closes the issue on merge"

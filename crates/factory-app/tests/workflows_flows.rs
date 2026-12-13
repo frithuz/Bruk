@@ -9,9 +9,9 @@ use tempfile::TempDir;
 use common::*;
 
 #[test]
-fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
+fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
     use factory_github::{ProjectWorkQueue, QueueRunOutcome, WorkQueueStage};
-    use factory_module_api::issues::{Issue, IssueList};
+    use factory_module_api::issues::{Issue, IssueList, PullRequest};
     use factory_types::{ProjectSourceId, WorkKey, WorkKind};
 
     let temp = TempDir::new().unwrap();
@@ -24,7 +24,20 @@ fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
 
     let github = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 12);
     let plan = WorkKey::new(ProjectSourceId::new("itsaplan"), WorkKind::Issue, 12);
+    let pr = WorkKey::new(github.source_id.clone(), WorkKind::PullRequest, 12);
     for (key, issue) in [
+        (
+            &pr,
+            Issue::new(12, "Bug", "")
+                .with_author_trusted(true)
+                .with_pull_request(PullRequest::new(
+                    "fix/cache",
+                    "main",
+                    "abc",
+                    true,
+                    "refs/pull/12/head",
+                )),
+        ),
         (&github, Issue::new(12, "Bug", "").with_author_trusted(true)),
         (
             &plan,
@@ -34,19 +47,44 @@ fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
         ),
     ] {
         let mut row = factory_types::ProjectIntake::new(
-            key.source_id.as_str(),
+            if key.kind == WorkKind::PullRequest {
+                "Review fixes"
+            } else {
+                key.source_id.as_str()
+            },
             key.source_id.clone(),
             key.kind,
         );
         row.workflow_name = Some("Fix issue".into());
         queue.intakes.add(row).unwrap();
+        let mut outside = Issue::new(13, "Outside", "").with_author_trusted(false);
+        if key.kind == WorkKind::PullRequest {
+            outside = outside.with_pull_request(PullRequest::new(
+                "new",
+                "main",
+                "def",
+                false,
+                "refs/pull/13/head",
+            ));
+        }
         queue.apply_issue_list(
             &key.source_id,
             key.kind,
             "Tracker",
-            &IssueList::new("acme/app", vec![issue]),
+            &IssueList::new("acme/app", vec![issue, outside]),
         );
     }
+    let mut settings =
+        factory_config::ProjectSettings::empty("app", &project.root_path.to_string_lossy(), "main");
+    settings
+        .sources
+        .add(factory_config::ProjectSource::new(
+            plan.source_id.clone(),
+            "itsaplan",
+        ))
+        .unwrap();
+    settings.intakes = queue.intakes.clone();
+    db.save_project_settings(project.id, &settings).unwrap();
     let first = queue.start_issue(&github).unwrap();
     let second = queue.start_issue(&plan).unwrap();
     assert!(queue.finish_item_run(&plan, second, QueueRunOutcome::Succeeded));
@@ -62,8 +100,36 @@ fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
     app.wait_for("Worked on").unwrap();
     app.wait_for("id:wq-count-WorkedOn >> text:2").unwrap();
     app.wait_for("id:wq-count-Done >> text:0").unwrap();
+    app.press("id:wq-unmatched-toggle").unwrap();
+    for (key, label) in [
+        ("github-issue", "GitHub · Issue"),
+        ("github-pull_request", "GitHub · Pull request"),
+        ("itsaplan-issue", "It's a Plan · Issue"),
+    ] {
+        app.wait_for(&format!("id:wq-card-{key}-12 >> text:{label}"))
+            .unwrap();
+        app.wait_for(&format!("id:wq-unmatched-{key}-13 >> text:{label}"))
+            .unwrap();
+    }
+    app.press("id:wq-card-github-pull_request-12").unwrap();
+    for value in [
+        "GitHub · Pull request #12",
+        "Intake",
+        "Review fixes",
+        "Branch",
+        "fix/cache",
+        "Base",
+        "main",
+        "Draft",
+        "Yes",
+    ] {
+        app.wait_for(&format!("id:wq-inspector-panel >> text:{value}"))
+            .unwrap();
+    }
+    assert!(!app.screen().shows("Matched rule"));
     app.press("id:wq-card-itsaplan-issue-12").unwrap();
-    app.wait_for("acme/app MKT-12").unwrap();
+    app.wait_for("It's a Plan · Issue MKT-12").unwrap();
+    assert!(!app.screen().shows("fix/cache"));
     assert!(!app.screen().matches("id:wq-inspector-retry").unwrap());
     assert!(!app.screen().shows("Bruk will update the issue"));
     app.press("id:wq-inspector-requeue").unwrap();
@@ -72,7 +138,10 @@ fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
     app.wait_for("id:wq-count-WorkedOn >> text:1").unwrap();
     app.wait_for("id:wq-count-Done >> text:0").unwrap();
     app.press("id:wq-list-row-github-issue-12").unwrap();
-    app.wait_for("acme/app #12").unwrap();
+    app.wait_for("GitHub · Issue #12").unwrap();
+    app.wait_for("id:wq-list-row-github-pull_request-12 >> text:GitHub · Pull request")
+        .unwrap();
+    assert!(!app.screen().shows("fix/cache"));
     app.wait_for("id:wq-inspector-requeue").unwrap();
     let saved = db.load_project_work_queue(project.id).unwrap().unwrap();
     assert_eq!(
@@ -83,6 +152,55 @@ fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
         saved.work_item(&plan).unwrap().stage,
         WorkQueueStage::ReadyForAgents
     );
+}
+
+#[test]
+fn work_queue_keeps_a_single_issue_only_source_compact() {
+    use factory_module_api::issues::{Issue, IssueList};
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("app", temp.path(), "main", "").unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty("app", &temp.path().to_string_lossy(), "main");
+    settings.sources = Default::default();
+    let id = ProjectSourceId::new("board");
+    settings
+        .sources
+        .add(factory_config::ProjectSource::new(id.clone(), "itsaplan"))
+        .unwrap();
+    settings
+        .intakes
+        .add(ProjectIntake::new("Requests", id.clone(), WorkKind::Issue))
+        .unwrap();
+    db.save_project_settings(project.id, &settings).unwrap();
+    let mut queue = factory_github::ProjectWorkQueue::empty("app");
+    queue.intakes = settings.intakes;
+    queue.apply_issue_list(
+        &id,
+        WorkKind::Issue,
+        "It's a Plan",
+        &IssueList::new(
+            "acme.MKT",
+            vec![
+                Issue::new(12, "Request", "")
+                    .with_author_trusted(true)
+                    .with_key("MKT-12"),
+                Issue::new(13, "Suggestion", "").with_author_trusted(false),
+            ],
+        ),
+    );
+    db.save_project_work_queue(project.id, &queue).unwrap();
+
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-board-issue-12 >> text:MKT-12")
+        .unwrap();
+    app.press("id:wq-unmatched-toggle").unwrap();
+    app.wait_for("id:wq-unmatched-board-issue-13").unwrap();
+    assert!(!app.screen().shows("It's a Plan · Issue"));
 }
 
 #[test]
@@ -126,8 +244,8 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     assert!(app.screen().shows("Open on GitHub"));
     assert!(app.screen().shows("label bug → Fix issue"));
     assert!(app.screen().shows("1 of 3"));
-    // Both of api-gateway's slots are busy, and it starts matching work by itself.
-    assert!(app.screen().shows("When a run finishes"));
+    // This legacy card has no assigned intake, so it requires a manual start.
+    assert!(app.screen().shows("When you press Start Now"));
     assert!(app.screen().shows("Bruk will update the issue"));
     assert!(
         app.screen()
@@ -2870,7 +2988,7 @@ exit 0
             .unwrap();
         assert!(app.screen().shows("Retry webhook timeouts"));
         assert!(app.screen().shows("Audit billing metrics"));
-        assert!(app.screen().shows("bug → Fix issue"));
+        app.wait_for("id:wq-inspector-panel >> text:bug").unwrap();
         assert!(
             app.screen()
                 .shows("1 open issue doesn't match the intake rules")
@@ -3903,6 +4021,11 @@ mod its_a_plan {
                 .matches("id:wq-card-itsaplan-issue-14")
                 .unwrap()
         );
+        assert!(
+            app.screen()
+                .matches("id:wq-card-itsaplan-issue-12 >> text:It's a Plan · Issue")
+                .unwrap()
+        );
         assert!(app.screen().shows("Issue 12"));
         assert!(app.screen().shows("Issue 14"));
         assert!(
@@ -3926,7 +4049,7 @@ mod its_a_plan {
         app.press("id:wq-card-itsaplan-issue-12").unwrap();
         app.wait_for_within("Bruk will update the issue", WAIT)
             .unwrap();
-        assert!(app.screen().shows("acme.MKT MKT-12"));
+        assert!(app.screen().shows("It's a Plan · Issue MKT-12"));
         assert!(app.screen().shows("Open on It's a Plan"));
         assert!(!shows_starting(&mut app, "Link the pull request"));
 
@@ -5655,6 +5778,14 @@ esac
     app.wait_for("id:wq-card-github-pull_request-42").unwrap();
     app.press("id:wq-card-github-pull_request-42").unwrap();
     app.wait_for("Improve pagination").unwrap();
+    app.wait_for("id:wq-card-github-issue-41 >> text:GitHub · Issue")
+        .unwrap();
+    app.wait_for("id:wq-card-github-pull_request-42 >> text:GitHub · Pull request")
+        .unwrap();
+    for value in ["Reviews", "pagination", "main", "No"] {
+        app.wait_for(&format!("id:wq-inspector-panel >> text:{value}"))
+            .unwrap();
+    }
     assert!(app.screen().shows("Unassigned"));
 }
 
