@@ -296,6 +296,10 @@ impl Run {
         Ok(())
     }
 
+    pub fn take_emitted(&mut self) -> Vec<Value> {
+        self.actor.take_root_emitted()
+    }
+
     pub fn pending(&self) -> &[Work] {
         &self.pending
     }

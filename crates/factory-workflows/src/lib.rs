@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod chart;
 pub mod definitions;
 pub mod engine;
+pub mod execution;
 pub mod expressions;
 pub mod frozen;
 pub mod graph;
