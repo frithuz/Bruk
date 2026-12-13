@@ -110,6 +110,15 @@ pub enum NextIssueCheck {
     In(std::time::Duration),
 }
 
+/// Routing for the linked run. A hand-queued run can have no intake even
+/// when the work matched an intake by the time it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRouting {
+    pub intake_id: Option<IntakeId>,
+    /// Open work winner to compare against after the run, including no match.
+    pub observed_intake_id: Option<IntakeId>,
+}
+
 /// One issue card in a project's work queue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkQueueItem {
@@ -124,6 +133,7 @@ pub struct WorkQueueItem {
     pub workflow_name: String,
     /// Winning intake at assignment time, retained when a run starts.
     pub intake_id: Option<IntakeId>,
+    pub run_routing: Option<RunRouting>,
     pub matched_rule: String,
     pub stage: WorkQueueStage,
     /// Outcome of the linked run, independent of the tracker completion date and stage.
@@ -241,6 +251,9 @@ pub struct ProjectWorkQueue {
     #[serde(default)]
     issue_labels: BTreeMap<WorkKey, Vec<String>>,
     issue_snapshots: BTreeMap<WorkKey, Issue>,
+    /// Winner at the latest open listing, including provider-only matches
+    /// that cannot be reconstructed from the issue snapshot at run start.
+    open_intakes: BTreeMap<WorkKey, IntakeId>,
     /// Work closed or counted as done at its last successful read. Changing
     /// settings must not reclassify a snapshot until its next verification.
     closed_work: BTreeMap<WorkKey, ClosedWork>,
@@ -366,6 +379,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            open_intakes: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
@@ -429,6 +443,7 @@ impl ProjectWorkQueue {
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_outcome: None,
@@ -446,6 +461,7 @@ impl ProjectWorkQueue {
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_outcome: None,
@@ -463,6 +479,7 @@ impl ProjectWorkQueue {
                     label: "docs".to_owned(),
                     workflow_name: "Docs refresh".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label docs → Docs refresh".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_outcome: None,
@@ -480,6 +497,7 @@ impl ProjectWorkQueue {
                     label: "chore".to_owned(),
                     workflow_name: "Dependency upgrade".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "manual override → Dependency upgrade".to_owned(),
                     stage: WorkQueueStage::InProgress,
                     run_outcome: None,
@@ -497,6 +515,7 @@ impl ProjectWorkQueue {
                     label: "feature".to_owned(),
                     workflow_name: "Triage new issues".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "fallback → Triage new issues".to_owned(),
                     stage: WorkQueueStage::InProgress,
                     run_outcome: None,
@@ -514,6 +533,7 @@ impl ProjectWorkQueue {
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::NeedsYou,
                     run_outcome: None,
@@ -531,6 +551,7 @@ impl ProjectWorkQueue {
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::Done,
                     run_outcome: Some(QueueRunOutcome::Succeeded),
@@ -548,6 +569,7 @@ impl ProjectWorkQueue {
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::Done,
                     run_outcome: Some(QueueRunOutcome::Succeeded),
@@ -627,6 +649,7 @@ impl ProjectWorkQueue {
             next_run_number: 45,
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            open_intakes: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
@@ -642,6 +665,7 @@ impl ProjectWorkQueue {
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_outcome: None,
@@ -659,6 +683,7 @@ impl ProjectWorkQueue {
                     label: "docs".to_owned(),
                     workflow_name: "Docs refresh".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label docs → Docs refresh".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_outcome: None,
@@ -708,6 +733,7 @@ impl ProjectWorkQueue {
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_outcome: None,
@@ -725,6 +751,7 @@ impl ProjectWorkQueue {
                     label: "docs".to_owned(),
                     workflow_name: "Docs refresh".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label docs → Docs refresh".to_owned(),
                     stage: WorkQueueStage::InProgress,
                     run_outcome: None,
@@ -742,6 +769,7 @@ impl ProjectWorkQueue {
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::Done,
                     run_outcome: Some(QueueRunOutcome::Succeeded),
@@ -773,6 +801,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            open_intakes: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
@@ -818,6 +847,7 @@ impl ProjectWorkQueue {
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_outcome: None,
@@ -835,6 +865,7 @@ impl ProjectWorkQueue {
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::NeedsYou,
                     run_outcome: None,
@@ -852,6 +883,7 @@ impl ProjectWorkQueue {
                     label: "feature".to_owned(),
                     workflow_name: "Triage new issues".to_owned(),
                     intake_id: None,
+                    run_routing: None,
                     matched_rule: "fallback → Triage new issues".to_owned(),
                     stage: WorkQueueStage::Done,
                     run_outcome: Some(QueueRunOutcome::Succeeded),
@@ -874,6 +906,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            open_intakes: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
@@ -918,6 +951,7 @@ impl ProjectWorkQueue {
                 label: "feature".to_owned(),
                 workflow_name: "Triage new issues".to_owned(),
                 intake_id: None,
+                run_routing: None,
                 matched_rule: "fallback → Triage new issues".to_owned(),
                 stage: WorkQueueStage::ReadyForAgents,
                 run_outcome: None,
@@ -939,6 +973,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            open_intakes: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
@@ -1356,6 +1391,7 @@ impl ProjectWorkQueue {
             } else {
                 ClosedWork::Excluded
             };
+            self.open_intakes.remove(&key);
             self.closed_work.insert(key.clone(), disposition);
             self.unmatched_details.remove(&key);
             self.manually_queued_work.remove(&key);
@@ -1389,6 +1425,11 @@ impl ProjectWorkQueue {
             let description = issue_description(issue);
             let failure = self.author_failure(&work_key, issue);
             let mut assignment = self.assignment(&work_key, issue, matches);
+            if let Some(id) = assignment.as_ref().and_then(|a| a.id) {
+                self.open_intakes.insert(work_key.clone(), id);
+            } else {
+                self.open_intakes.remove(&work_key);
+            }
             let primary_badge = self.pick_primary_badge(issue, assignment.as_ref());
 
             // Check if this issue is already tracked in `self.items`.
@@ -1456,6 +1497,7 @@ impl ProjectWorkQueue {
                 label: primary_badge,
                 workflow_name: assignment.workflow,
                 intake_id: assignment.id,
+                run_routing: None,
                 matched_rule: assignment.description,
                 stage: WorkQueueStage::ReadyForAgents,
                 run_outcome: None,
@@ -1522,6 +1564,7 @@ impl ProjectWorkQueue {
         item.stage = WorkQueueStage::Done;
         if item.run_outcome.is_none() {
             item.run_number = None;
+            item.run_routing = None;
             item.agent_provider = None;
         }
         item.status_text =
@@ -1555,6 +1598,7 @@ impl ProjectWorkQueue {
             label: self.pick_primary_badge(issue, None),
             workflow_name: String::new(),
             intake_id: None,
+            run_routing: None,
             matched_rule: String::new(),
             stage: WorkQueueStage::Done,
             run_outcome: None,
@@ -1587,6 +1631,8 @@ impl ProjectWorkQueue {
         self.issue_labels
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.closed_work
+            .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
+        self.open_intakes
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.issue_snapshots
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
@@ -1636,6 +1682,7 @@ impl ProjectWorkQueue {
         let Some(item) = self.items.iter_mut().find(|item| item.work_key == *key) else {
             return false;
         };
+        item.run_routing = None;
         if let Some(run_number) = item.run_number.take()
             && self.next_run_number == run_number.saturating_add(1)
         {
@@ -1656,6 +1703,7 @@ impl ProjectWorkQueue {
         let Some(item) = self.items.iter_mut().find(|item| item.work_key == *key) else {
             return false;
         };
+        item.run_routing = None;
         if let Some(run_number) = item.run_number.take()
             && self.next_run_number == run_number.saturating_add(1)
         {
@@ -1703,6 +1751,10 @@ impl ProjectWorkQueue {
 
         let item = &mut self.items[idx];
         item.stage = WorkQueueStage::InProgress;
+        item.run_routing = Some(RunRouting {
+            intake_id: item.intake_id,
+            observed_intake_id: self.open_intakes.get(key).copied(),
+        });
         item.run_number = Some(run_number);
         item.agent_provider = Some("Claude".to_owned());
         item.status_text = "Claude · step 1 of 4".to_owned();
@@ -1902,6 +1954,7 @@ impl ProjectWorkQueue {
                 item.stage = WorkQueueStage::ReadyForAgents;
                 item.status_text = "Queued".to_owned();
                 item.run_number = None;
+                item.run_routing = None;
                 item.agent_provider = None;
                 requeued.push(item.work_key.clone());
             }
@@ -1927,6 +1980,7 @@ impl ProjectWorkQueue {
         }
         item.stage = WorkQueueStage::ReadyForAgents;
         item.run_number = None;
+        item.run_routing = None;
         item.run_outcome = None;
         item.agent_provider = None;
         self.refresh_ready_labels();
@@ -1999,6 +2053,7 @@ impl ProjectWorkQueue {
             label: primary_label,
             workflow_name: assignment.workflow,
             intake_id: assignment.id,
+            run_routing: None,
             matched_rule: assignment.description,
             stage: WorkQueueStage::ReadyForAgents,
             run_outcome: None,
@@ -2883,6 +2938,7 @@ mod tests {
             label: "ad-hoc".to_owned(),
             workflow_name: "Release prep".to_owned(),
             intake_id: None,
+            run_routing: None,
             matched_rule: "ad-hoc → Release prep".to_owned(),
             stage: WorkQueueStage::ReadyForAgents,
             run_outcome: None,
@@ -2904,6 +2960,7 @@ mod tests {
             title: "Issue 5".to_owned(),
             description: "Something to fix.".to_owned(),
             intake_id: None,
+            run_routing: None,
             matched_rule: "fallback → Fix issue".to_owned(),
             issue_url: "https://github.com/acme/my-app/issues/5".to_owned(),
             ..numbered.clone()

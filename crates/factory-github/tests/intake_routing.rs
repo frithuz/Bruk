@@ -184,3 +184,71 @@ fn partial_base_queries_standard_filters_and_merges_hits_once() {
     let diff = queue.apply_intake_listing(&source, WorkKind::Issue, "Tracker", &listing);
     assert_eq!((diff.total_open, diff.ready_count), (2, 2));
 }
+
+#[test]
+fn run_keeps_its_intake_and_open_winner_through_sync_and_reload() {
+    use factory_github::{QueueRunOutcome, work_queue::RunRouting};
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind, intake::IntakeListing};
+
+    let source = ProjectSourceId::new("project");
+    let kind = WorkKind::Issue;
+    let key = |n| WorkKey::new(source.clone(), kind, n);
+    let mut remote = ProjectIntake::new("Team", source.clone(), kind);
+    remote
+        .filters
+        .push(IssueFilterClause::raw("team", "eng", false));
+    remote.workflow_name = Some("Fix".into());
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.intakes.add(remote.clone()).unwrap();
+    let sync = |queue: &mut ProjectWorkQueue, hits: &[u32]| {
+        let listing = IntakeListing::read(std::slice::from_ref(&remote), |filters| {
+            let numbers = if filters.is_empty() {
+                &[1, 2, 3][..]
+            } else {
+                hits
+            };
+            Ok(IssueList::new(
+                "project",
+                numbers
+                    .iter()
+                    .map(|&n| Issue::new(n, "Work", "").with_author_trusted(true))
+                    .collect(),
+            )
+            .with_server_filtered(true))
+        })
+        .unwrap();
+        queue.apply_intake_listing(&source, kind, "Tracker", &listing);
+    };
+    let reload = |queue: ProjectWorkQueue| {
+        let mut loaded: ProjectWorkQueue =
+            serde_json::from_str(&serde_json::to_string(&queue).unwrap()).unwrap();
+        loaded.intakes = queue.intakes;
+        loaded
+    };
+
+    sync(&mut queue, &[1]);
+    for n in [2, 3] {
+        queue.queue_unmatched_issue(&key(n)).unwrap();
+        queue.reassign_workflow(&key(n), "Manual").unwrap();
+    }
+    // A remote match appears while #2 is waiting. Its manual assignment stands.
+    sync(&mut queue, &[1, 2]);
+    queue = reload(queue);
+    let runs = [1, 2, 3].map(|n| queue.start_issue(&key(n)).unwrap());
+    sync(&mut queue, &[3]);
+    queue = reload(queue);
+    for (n, run) in (1..=3).zip(runs) {
+        assert!(queue.finish_item_run(&key(n), run, QueueRunOutcome::Succeeded));
+    }
+    queue = reload(queue);
+    for n in 1..=3 {
+        assert_eq!(
+            queue.work_item(&key(n)).unwrap().run_routing,
+            Some(RunRouting {
+                intake_id: (n == 1).then_some(remote.id),
+                observed_intake_id: (n != 3).then_some(remote.id),
+            })
+        );
+    }
+}
