@@ -473,7 +473,8 @@ EOF
     return 1
   fi
 }
-@test "manual edits reach the catalog and help server on Linux and the desktop on macOS" {
+
+@test "manual and help client edits reach the relevant Linux and macOS tests" {
   sed 's|    "crates/factory-types",|    "crates/factory-types", "crates/factory-manual", "crates/factory-mcp",|' "$REPO/Cargo.toml" >"$REPO/tmp"
   mv "$REPO/tmp" "$REPO/Cargo.toml"
   write_crate factory-manual lib <<'EOF'
@@ -490,5 +491,9 @@ EOF
   commit manual
   plan_change man/README.md "# Manual"
   expect domain_test_args "-p factory-manual -p factory-mcp"
+  expect macos_test_args "-p factory-app"
+
+  plan_change scripts/check-mcp.py "# Protocol test"
+  expect domain_test_args "-p factory-mcp"
   expect macos_test_args "-p factory-app"
 }
