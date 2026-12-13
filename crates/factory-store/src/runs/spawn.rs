@@ -1103,6 +1103,7 @@ fn start(
                         reg.gates_by_id.insert(
                             gate.gate_id.clone(),
                             PendingGate {
+                                step_index: gate.step_index,
                                 control: control_for_gates.clone(),
                                 run_id: run_id.clone(),
                                 kind: GateKind::StepStart,
@@ -1154,10 +1155,11 @@ fn start(
                         close_notifications(closed);
                     }
                     RunnerEvent::StepStatusChanged { step_index, status: RunStepStatus::Stopped, .. } => {
-                        let gate_id = approval_gate_id(&run_id, *step_index);
-                        if let Ok(mut reg) = runner_registry().lock() {
-                            reg.gates_by_id.remove(&gate_id);
-                        }
+                        let gate_id = runner_registry().lock().ok().and_then(|mut reg| {
+                            let id = reg.review_gate_for(&run_id, *step_index)?;
+                            reg.gates_by_id.remove(&id);
+                            Some(id)
+                        }).unwrap_or_else(|| approval_gate_id(&run_id, *step_index));
                         let mut closed = None;
                         inbox().update(|s| closed = s.settle_stopped_gate(&gate_id));
                         close_notifications(closed.into_iter().collect());
@@ -1169,6 +1171,7 @@ fn start(
                         reg.gates_by_id.insert(
                             gate.gate_id.clone(),
                             PendingGate {
+                                step_index: gate.step_index,
                                 control: control_for_gates.clone(),
                                 run_id: run_id.clone(),
                                 kind: GateKind::Review,
@@ -1909,6 +1912,7 @@ steps:
         runner_registry().lock().unwrap().gates_by_id.insert(
             gate_id.clone(),
             PendingGate {
+                step_index: 0,
                 run_id: run_id.to_owned(),
                 control,
                 kind: GateKind::Review,
@@ -2011,6 +2015,7 @@ steps:
             runner_registry().lock().unwrap().gates_by_id.insert(
                 gate_id.clone(),
                 PendingGate {
+                    step_index: 0,
                     run_id,
                     control,
                     kind: GateKind::Review,

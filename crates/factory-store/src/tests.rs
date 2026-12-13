@@ -1361,7 +1361,8 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
 
 #[test]
 fn the_run_header_approves_only_its_runs_review_gate() {
-    let gate = |run_id: &str, kind| PendingGate {
+    let gate = |run_id: &str, kind, step_index| PendingGate {
+        step_index,
         control: RunControlHandle::new(),
         run_id: run_id.to_owned(),
         kind,
@@ -1369,21 +1370,25 @@ fn the_run_header_approves_only_its_runs_review_gate() {
     let mut reg = RunnerRegistry::default();
     reg.gates_by_id.insert(
         "mcp-run-1-0-0".to_owned(),
-        gate("run-1", GateKind::StepStart),
+        gate("run-1", GateKind::StepStart, 0),
     );
     assert_eq!(
         reg.review_gate_for("run-1", 0),
         None,
         "a step's start gate isn't a review"
     );
-    reg.gates_by_id
-        .insert("gate-run-2-1".to_owned(), gate("run-2", GateKind::Review));
-    reg.gates_by_id
-        .insert("gate-run-1-3".to_owned(), gate("run-1", GateKind::Review));
+    reg.gates_by_id.insert(
+        "gate-run-2-1".to_owned(),
+        gate("run-2", GateKind::Review, 1),
+    );
+    reg.gates_by_id.insert(
+        "run-1:gate:ad1c-42".to_owned(),
+        gate("run-1", GateKind::Review, 3),
+    );
     for i in [2, 10] {
         reg.gates_by_id.insert(
             factory_runner::approval_gate_id("run-1", i),
-            gate("run-1", GateKind::Review),
+            gate("run-1", GateKind::Review, i),
         );
     }
     assert_eq!(
@@ -1393,6 +1398,10 @@ fn the_run_header_approves_only_its_runs_review_gate() {
     assert_eq!(
         reg.review_gate_for("run-1", 10).as_deref(),
         Some("gate-run-1-10")
+    );
+    assert_eq!(
+        reg.review_gate_for("run-1", 3).as_deref(),
+        Some("run-1:gate:ad1c-42")
     );
     assert_eq!(reg.review_gate_for("run-1", 1), None);
     assert_eq!(reg.review_gate_for("run-3", 3), None);
@@ -5365,6 +5374,7 @@ fn the_workspace_inspects_the_run_selected_and_stops_it_by_id() {
         reg.gates_by_id.insert(
             gate_id.clone(),
             PendingGate {
+                step_index: 1,
                 control: going[0].1.control.clone(),
                 run_id: "run-insp-3".to_owned(),
                 kind: GateKind::Review,

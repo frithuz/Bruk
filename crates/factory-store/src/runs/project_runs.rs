@@ -5,7 +5,6 @@
 use std::collections::BTreeSet;
 
 use factory_config::{AttentionRequestBody, InboxState};
-use factory_runner::approval_gate_id;
 use factory_storage::{WorkflowRunSummary, format_tokens};
 use factory_types::{ProjectId, WorkKey};
 use factory_workflows::{RunExecutionState, RunStepStatus, RunUsage, WorkflowRunViewData};
@@ -507,9 +506,7 @@ pub(crate) fn inspect_run(
                         waiting(&steps)
                             .into_iter()
                             .filter(|index| {
-                                !resume
-                                    .gate_answers
-                                    .contains_key(&approval_gate_id(&run.id, *index))
+                                !resume.gate_answers.contains_key(&held_run.gate_id(*index))
                             })
                             .collect()
                     })

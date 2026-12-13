@@ -677,11 +677,7 @@ pub fn workflow_run_waiting_review_steps() -> Vec<usize> {
                     return Vec::new();
                 };
                 waiting
-                    .filter(|index| {
-                        !resume
-                            .gate_answers
-                            .contains_key(&approval_gate_id(&run.saved.id, *index))
-                    })
+                    .filter(|index| !resume.gate_answers.contains_key(&run.gate_id(*index)))
                     .collect()
             });
         }
@@ -777,7 +773,15 @@ fn decide_workflow_run_review_gate(step_index: usize, choice: Option<&str>) {
 /// `choice`, or Approve: through its runner, or kept for a held run to take as it goes on
 /// (BRUK-175). The gate's Inbox item is answered with it. False when the runner turned it down.
 fn answer_review_gate(run_id: &str, step_index: usize, choice: Option<&str>) -> bool {
-    let gate_id = approval_gate_id(run_id, step_index);
+    let gate_id = runner_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| reg.review_gate_for(run_id, step_index))
+        .or_else(|| {
+            held_runs()
+                .with_untracked(|held| held.runs.get(run_id).map(|run| run.gate_id(step_index)))
+        })
+        .unwrap_or_else(|| approval_gate_id(run_id, step_index));
     let decision = match choice {
         Some(id) => GateDecision::Choice {
             id: id.to_owned(),

@@ -203,11 +203,12 @@ impl RunnerRegistry {
 
     /// The live review gate for this step of the run, if it is waiting.
     pub(crate) fn review_gate_for(&self, run_id: &str, step_index: usize) -> Option<String> {
-        let id = factory_runner::approval_gate_id(run_id, step_index);
-        self.gates_by_id
-            .get(&id)
-            .filter(|gate| gate.kind == GateKind::Review)
-            .map(|_| id)
+        self.gates_by_id.iter().find_map(|(id, gate)| {
+            (gate.run_id == run_id
+                && gate.step_index == step_index
+                && gate.kind == GateKind::Review)
+                .then(|| id.clone())
+        })
     }
 }
 
@@ -257,6 +258,7 @@ impl QueueItem {
 
 /// A gate a run waits at until the user decides it.
 pub(crate) struct PendingGate {
+    pub(crate) step_index: usize,
     pub(crate) control: RunControlHandle,
     pub(crate) run_id: String,
     pub(crate) kind: GateKind,
@@ -275,6 +277,7 @@ pub(crate) enum GateKind {
 /// the run's view, lets the run carry on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewGate {
+    pub(crate) step_index: usize,
     pub(crate) gate_id: String,
     title: String,
     prompt: String,
@@ -291,6 +294,7 @@ impl ReviewGate {
     pub(crate) fn from_event(event: &RunnerEvent) -> Option<Self> {
         match event {
             RunnerEvent::ApprovalRequested {
+                step_index,
                 gate_id,
                 step_title,
                 prompt,
@@ -301,6 +305,7 @@ impl ReviewGate {
                 ..
             } => Some(Self {
                 gate_id: gate_id.clone(),
+                step_index: *step_index,
                 title: step_title.clone(),
                 prompt: prompt.clone(),
                 branch_name: branch_name.clone(),

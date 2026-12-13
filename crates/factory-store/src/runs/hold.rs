@@ -907,8 +907,25 @@ pub(crate) fn hold_run(s: &mut AppStateMut<'_>, run: HeldRun) {
     s.held.runs.insert(saved.id.clone(), run);
 }
 
-/// Whether `gate_id` names an approval gate of run `run_id`: `gate-<run id>-<step index>`.
+impl HeldRun {
+    pub(crate) fn gate_id(&self, row: usize) -> String {
+        self.saved
+            .view
+            .steps
+            .get(row)
+            .and_then(|step| step.gate_id.clone())
+            .unwrap_or_else(|| factory_runner::approval_gate_id(&self.saved.id, row))
+    }
+}
+
+/// Match an occurrence ID or an approval from a numbered step.
 pub(crate) fn is_gate_of(gate_id: &str, run_id: &str) -> bool {
+    if let Some(attempt) = gate_id
+        .strip_prefix(run_id)
+        .and_then(|id| id.strip_prefix(":gate:"))
+    {
+        return !attempt.is_empty() && attempt.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    }
     gate_id
         .strip_prefix("gate-")
         .and_then(|rest| rest.strip_prefix(run_id))
@@ -1578,6 +1595,9 @@ mod tests {
     #[test]
     fn a_gate_id_names_its_run() {
         assert!(is_gate_of("gate-run-7-3", "run-7"));
+        assert!(is_gate_of("run-7:gate:ad1c-42", "run-7"));
+        assert!(!is_gate_of("run-70:gate:ad1c-42", "run-7"));
+        assert!(!is_gate_of("run-7:gate:", "run-7"));
         assert!(!is_gate_of("gate-run-7-3", "run-"));
         assert!(!is_gate_of("gate-run-70-3", "run-7"));
         assert!(!is_gate_of("gate-run-7-", "run-7"));
