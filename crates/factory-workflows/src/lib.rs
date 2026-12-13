@@ -12,6 +12,7 @@ pub mod execution;
 pub mod expressions;
 pub mod frozen;
 pub mod graph;
+pub mod journal;
 pub mod machine;
 pub mod node_path;
 pub mod projection;

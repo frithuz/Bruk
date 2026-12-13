@@ -41,6 +41,8 @@ pub struct HostState {
     pub diff_base_commit: Option<String>,
     pub diff_base_snapshot: Option<String>,
     pub lane_copies: Vec<LaneCopy>,
+    /// Runner-owned lane coordination state, without process handles.
+    pub lane_state: Option<serde_json::Value>,
     pub next_step_index: usize,
     pub rows: BTreeMap<usize, WorkId>,
     pub elapsed_ms: u64,
