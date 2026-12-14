@@ -444,6 +444,7 @@ impl AgentProvider for AntigravityAgent {
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         require_shared(ctx)?;
         let launch = self.installer.launch(ctx)?;
+        callbacks.on_antigravity_launch(&launch.version);
         let home = GeminiHome::prepare(ctx, cancel)?;
         // A login it can't refresh makes it start a Google sign-in by itself: it gets no browser to
         // open, and is stopped once it says so.

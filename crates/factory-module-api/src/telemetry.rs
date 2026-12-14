@@ -136,6 +136,11 @@ pub struct Event {
     pub outcome: Outcome,
     pub source: Source,
     pub tokens: Option<u64>,
+    /// Non-additive response detail. Output includes reasoning when the
+    /// provider cannot separate the two at response scope.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

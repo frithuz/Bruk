@@ -224,6 +224,9 @@ impl BinarySpan {
                     outcome: result,
                     source: Source::Native,
                     tokens: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
                 });
             }
         }

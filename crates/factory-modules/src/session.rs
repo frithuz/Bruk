@@ -59,6 +59,7 @@ use crate::{
 
 mod observation;
 mod tools;
+mod transcript;
 use crate::telemetry::{Context, Operation, Outcome, Span};
 use observation::SessionTrace;
 
@@ -704,6 +705,7 @@ struct CallbackState {
 /// What the module's session reports to: redacts events before they reach the sink, and answers
 /// permission requests from the session's mode.
 pub(crate) struct HostCallbacks {
+    transcript: Option<transcript::Reader>,
     native: Option<crate::telemetry::native::Launch>,
     sink: Arc<dyn SessionEventSink>,
     policy: PolicyContext,
@@ -910,6 +912,18 @@ impl AgentSessionCallbacks for HostCallbacks {
         sdk: Option<&str>,
     ) -> Option<factory_module_api::agent::NativeTrace> {
         self.native.as_ref()?.start(adapter, runtime, sdk)
+    }
+
+    fn on_antigravity_launch(&self, version: &str) {
+        if let Some(reader) = &self.transcript {
+            reader.launch(version);
+        }
+    }
+
+    fn on_acp_message_id(&self, id: &str) {
+        if self.transcript.is_some() {
+            lock(&self.state).acp.messages.note(id);
+        }
     }
 
     fn on_acp_stop(&self, reason: StopReason) {
@@ -1852,6 +1866,20 @@ impl HostSession {
                     .as_ref()
                     .is_ok_and(|turn| turn.stop_reason == StopReason::Cancelled);
             let (text, refusals, reported_usage, wire) = inner.callbacks.finish_turn(cancelled);
+            if let Some(reader) = &inner.callbacks.transcript
+                && let Some(usage) = reported_usage.as_ref()
+            {
+                reader.submit(
+                    attempt.context(),
+                    self.session_id(),
+                    &wire.messages,
+                    usage,
+                    wire.snapshot_only
+                        || wire.stop != Some(StopReason::EndTurn)
+                        || result.is_err()
+                        || text.contains("⚠ agent executor error:"),
+                );
+            }
             wire.apply(operation, &mut attempt);
             if attempt.context().captures(|c| c.replies) {
                 attempt.fields().content.reply = Some(text.clone());
@@ -2417,6 +2445,13 @@ impl ModuleHost {
         // clones of it are.
         request.activity.adopt(&self.clock);
         let callbacks = Arc::new(HostCallbacks {
+            transcript: transcript::Reader::new(
+                turn.context(),
+                &self.shared.modules_dir,
+                agent.module_id.as_str(),
+                descriptor.id.as_str(),
+                request.resume_session_id.as_deref(),
+            ),
             native: turn.native_launch(agent.module_id.as_str(), descriptor.id.as_str()),
             sink,
             policy: PolicyContext::new(request.sandbox_mode, &request.working_dir)

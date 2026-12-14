@@ -434,6 +434,13 @@ pub trait AgentSessionCallbacks: Send + Sync {
 
     fn on_event(&self, event: AgentEvent);
 
+    /// Identify a managed Antigravity launch before session startup. Only
+    /// a host with separate local transcript consent may read that source.
+    fn on_antigravity_launch(&self, _version: &str) {}
+
+    /// The wire message ID, used locally to reject mismatched usage detail.
+    fn on_acp_message_id(&self, _id: &str) {}
+
     /// ACP's stop before an adapter interprets provider-specific failure evidence.
     fn on_acp_stop(&self, _reason: super::StopReason) {}
 

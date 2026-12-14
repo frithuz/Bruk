@@ -8,6 +8,7 @@ use factory_module_api::agent::PromptContent;
 /// the transport result into an error. It never owns a second charge.
 #[derive(Default)]
 pub(super) struct AcpEvidence {
+    pub messages: transcript::Messages,
     pub stop: Option<StopReason>,
     pub configured: Option<String>,
     pub reported: Option<String>,

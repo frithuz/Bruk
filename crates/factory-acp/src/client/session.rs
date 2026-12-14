@@ -314,6 +314,12 @@ impl SessionCore {
                 return;
             }
         };
+        if state.turn.is_some()
+            && matches!(&update, acp::SessionUpdate::AgentMessageChunk(_))
+            && let Some(id) = raw.get("messageId").and_then(Value::as_str)
+        {
+            self.callbacks.on_acp_message_id(id);
+        }
         let drop_history = state.phase == (Phase::Opening { drop_history: true });
         let mut events = match &update {
             acp::SessionUpdate::UsageUpdate(usage) => {

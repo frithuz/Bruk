@@ -22,6 +22,11 @@ impl Subscription {
         use Aggregation::*;
         use Operation::*;
         let f = &span.fields;
+        // Supplemental transcript events are neither additional turns
+        // nor missing usage reports.
+        if f.source == Some(Source::Transcript) {
+            return;
+        }
         let op = span.operation;
         // The provider emits a second view of ACP tools and interactions.
         // Only its model requests have no corresponding host operation.
