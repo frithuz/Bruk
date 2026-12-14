@@ -1,7 +1,9 @@
 //! Explicit operation context. No process-wide subscriber, ambient parent,
 //! provider dependencies or exporter calls on the producing thread.
-use crate::{clock::SharedClock, lock};
+mod privacy;
+use crate::{clock::SharedClock, lock, log::ActiveRedactors};
 pub use factory_module_api::telemetry::*;
+pub use privacy::{Capture, Grant};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -20,12 +22,19 @@ struct Runtime {
     profile: [u8; 32],
     resource: Resource,
     routes: Mutex<Routes>,
+    redactors: Arc<ActiveRedactors>,
 }
 #[derive(Default)]
 struct Routes {
     closed: bool,
     generation: u64,
-    sinks: BTreeMap<String, (u64, Recording)>,
+    capture: Capture,
+    sinks: BTreeMap<String, Subscription>,
+}
+struct Subscription {
+    generation: u64,
+    grant: Grant,
+    sink: Recording,
 }
 #[derive(Default, Clone)]
 pub struct Recording(Arc<Mutex<Vec<Record>>>);
@@ -54,19 +63,32 @@ impl Default for Telemetry {
 }
 impl Telemetry {
     pub(crate) fn new(version: &str, folder: &Path, clock: SharedClock) -> Self {
+        Self::with_redactors(version, folder, clock, ActiveRedactors::new())
+    }
+    pub(crate) fn with_redactors(
+        version: &str,
+        folder: &Path,
+        clock: SharedClock,
+        redactors: Arc<ActiveRedactors>,
+    ) -> Self {
         let epoch = factory_types::system_time_now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
         let profile = Sha256::digest(folder.as_os_str().as_encoded_bytes()).into();
         Self(Arc::new(Runtime {
+            redactors,
             origin: clock.now(),
             clock,
             epoch,
             profile,
             resource: Resource {
                 service_name: "Bruk".into(),
-                service_version: version.chars().take(64).collect(),
+                service_version: version
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .take(32)
+                    .collect(),
                 environment: None,
             },
             routes: Mutex::default(),
@@ -94,12 +116,29 @@ impl Telemetry {
         format!("{bytes:x}")[..32].to_owned()
     }
     pub fn record(&self, name: &str) -> Recording {
+        self.record_with(
+            name,
+            Grant {
+                traces: true,
+                metrics: true,
+                ..Grant::default()
+            },
+        )
+    }
+    pub fn record_with(&self, name: &str, grant: Grant) -> Recording {
         let sink = Recording::default();
         let mut routes = lock(&self.0.routes);
         if !routes.closed {
             routes.generation += 1;
             let generation = routes.generation;
-            routes.sinks.insert(name.into(), (generation, sink.clone()));
+            routes.sinks.insert(
+                name.into(),
+                Subscription {
+                    generation,
+                    grant,
+                    sink: sink.clone(),
+                },
+            );
         }
         sink
     }
@@ -199,9 +238,14 @@ impl Context {
     }
     fn emit(&self, record: Record) {
         let routes = lock(&self.telemetry.0.routes);
-        for (generation, sink) in routes.sinks.values() {
-            if *generation <= self.generation {
-                lock(&sink.0).push(record.clone())
+        for subscription in routes.sinks.values() {
+            if subscription.generation > self.generation {
+                continue;
+            }
+            let mut grant = subscription.grant;
+            grant.capture = grant.capture.intersect(routes.capture);
+            if let Some(approved) = self.telemetry.approved(self.area, &record, grant) {
+                lock(&subscription.sink.0).push(approved)
             }
         }
     }

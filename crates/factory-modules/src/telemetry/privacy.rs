@@ -1,0 +1,231 @@
+//! Host restrictions intersect each route's grant before any queue or callback.
+use super::*;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Capture {
+    pub workflows: bool,
+    pub chats: bool,
+    pub tools: bool,
+    pub native: bool,
+    pub transcript: bool,
+    pub prompts: bool,
+    pub replies: bool,
+    pub tool_inputs: bool,
+    pub tool_outputs: bool,
+}
+impl Default for Capture {
+    fn default() -> Self {
+        Self {
+            workflows: true,
+            chats: true,
+            tools: true,
+            native: false,
+            transcript: false,
+            prompts: false,
+            replies: false,
+            tool_inputs: false,
+            tool_outputs: false,
+        }
+    }
+}
+impl Capture {
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            workflows: self.workflows && other.workflows,
+            chats: self.chats && other.chats,
+            tools: self.tools && other.tools,
+            native: self.native && other.native,
+            transcript: self.transcript && other.transcript,
+            prompts: self.prompts && other.prompts,
+            replies: self.replies && other.replies,
+            tool_inputs: self.tool_inputs && other.tool_inputs,
+            tool_outputs: self.tool_outputs && other.tool_outputs,
+        }
+    }
+    pub(super) fn permits(self, area: Area, op: Operation) -> bool {
+        (match area {
+            Area::Workflow => self.workflows,
+            Area::Chat => self.chats,
+            Area::Agent => self.chats && self.workflows,
+        }) && (self.tools || !matches!(op, Operation::Tool | Operation::Permission))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Grant {
+    pub traces: bool,
+    pub metrics: bool,
+    pub capture: Capture,
+}
+
+impl Context {
+    /// Check before opening any input or allocating buffers. Check again on dispatch.
+    pub fn captures(&self, consent: impl Fn(Capture) -> bool) -> bool {
+        let r = lock(&self.telemetry.0.routes);
+        r.sinks.values().any(|s| {
+            let c = s.grant.capture.intersect(r.capture);
+            s.generation <= self.generation
+                && s.grant.traces
+                && c.permits(self.area, Operation::Turn)
+                && consent(c)
+        })
+    }
+}
+
+impl Telemetry {
+    pub fn set_capture(&self, capture: Capture) {
+        let mut r = lock(&self.0.routes);
+        if r.capture != capture {
+            r.capture = capture;
+            r.generation += 1;
+            let generation = r.generation;
+            for sink in r.sinks.values_mut() {
+                sink.generation = generation;
+            }
+        }
+    }
+    pub fn capture(&self) -> Capture {
+        lock(&self.0.routes).capture
+    }
+    fn label(&self, label: &mut Option<String>, kind: &str) {
+        if let Some(value) = label {
+            let known = matches!(
+                value.as_str(),
+                "claude"
+                    | "codex"
+                    | "antigravity"
+                    | "openrouter"
+                    | "bruk.claude"
+                    | "bruk.codex"
+                    | "bruk.antigravity"
+                    | "bruk.openrouter"
+            );
+            // Model aliases and third-party IDs may include project names, URLs
+            // and even API keys. Keep equality within a profile, never the text.
+            if !known {
+                *value = self.opaque(kind, value);
+            }
+        }
+    }
+    fn text(&self, value: &mut Option<String>, allowed: bool) {
+        if !allowed {
+            *value = None;
+            return;
+        }
+        if let Some(v) = value {
+            // Input is a whole prompt or a fully stream-redacted event. Run
+            // the live secret set before truncation, never on split prefixes.
+            let safe = self.0.redactors.redact(v);
+            let lower = safe.to_ascii_lowercase();
+            if [
+                "authorization",
+                "api_key",
+                "api-key",
+                "password",
+                "bearer ",
+                "private key",
+                "access_token",
+                "secret=",
+                "sk-",
+                "https://",
+                "http://",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+            {
+                *value = None;
+            } else {
+                *v = safe[..safe.floor_char_boundary(4096)].into()
+            }
+        }
+    }
+    pub(super) fn approved(&self, area: Area, record: &Record, grant: Grant) -> Option<Record> {
+        let c = grant.capture;
+        match record {
+            Record::Trace(span) if grant.traces && c.permits(area, span.operation) => {
+                if !span.context.valid()
+                    || span.parent_id.as_ref().is_some_and(|s| !valid_id(s, 16))
+                {
+                    return None;
+                }
+                let mut s = span.clone();
+                let f = &mut s.fields;
+                if matches!(f.source, Some(Source::Native)) && !c.native
+                    || matches!(f.source, Some(Source::Transcript)) && !c.transcript
+                {
+                    return None;
+                }
+                s.events.retain(|event| {
+                    c.permits(area, event.operation)
+                        && match event.source {
+                            Source::Native => c.native,
+                            Source::Transcript => c.transcript,
+                            _ => true,
+                        }
+                });
+                for id in [
+                    &mut f.run_id,
+                    &mut f.workflow_id,
+                    &mut f.step_id,
+                    &mut f.session_id,
+                    &mut f.turn_id,
+                    &mut f.child_id,
+                    &mut f.tool_id,
+                    &mut f.agent_id,
+                ] {
+                    if let Some(v) = id
+                        && !valid_id(v, 32)
+                        && !valid_id(v, 16)
+                    {
+                        *v = self.opaque("id", v);
+                    }
+                }
+                for provider in [&mut f.provider, &mut f.reported_provider] {
+                    self.label(provider, "provider")
+                }
+                for model in [
+                    &mut f.configured_model,
+                    &mut f.requested_model,
+                    &mut f.reported_model,
+                ] {
+                    self.label(model, "model")
+                }
+                if let Some(usage) = &mut f.usage {
+                    usage.model = None;
+                    usage.context_used_tokens = None;
+                    usage.context_window_tokens = None;
+                }
+                let host_content = !matches!(f.source, Some(Source::Native | Source::Transcript));
+                self.text(&mut f.content.prompt, host_content && c.prompts);
+                self.text(&mut f.content.reply, host_content && c.replies);
+                self.text(
+                    &mut f.content.tool_input,
+                    host_content && c.tools && c.tool_inputs,
+                );
+                self.text(
+                    &mut f.content.tool_output,
+                    host_content && c.tools && c.tool_outputs,
+                );
+                Some(Record::Trace(s))
+            }
+            Record::Metric(m) if grant.metrics && c.permits(area, m.operation) => {
+                if !c.native
+                    && matches!(
+                        m.operation,
+                        Operation::Interaction | Operation::HttpAttempt | Operation::Title
+                    )
+                {
+                    return None;
+                }
+                let mut m = m.clone();
+                self.label(&mut m.provider, "provider");
+                self.label(&mut m.model, "model");
+                Some(Record::Metric(m))
+            }
+            _ => None,
+        }
+    }
+}

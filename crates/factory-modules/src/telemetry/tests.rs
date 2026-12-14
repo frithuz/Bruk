@@ -53,3 +53,95 @@ fn no_redirect_on_replacement_or_shutdown() {
     assert!(!t.enabled());
     assert!(other.records().is_empty());
 }
+
+#[test]
+fn split_secret_private_models_and_native_content_never_reach_consumers() {
+    use factory_secrets::{SecretRedactor, StreamingRedactor};
+    let secret = "CANARY_ISSUE_549";
+    let redact = Arc::new(SecretRedactor::from_raw_pairs([(
+        "KEY".to_string(),
+        secret.to_string(),
+    )]));
+    let mut stream = StreamingRedactor::new(redact.clone());
+    let reply = stream.push("allowed CANARY_") + &stream.push("ISSUE_549") + &stream.flush();
+    let t = Telemetry::default();
+    let _lease = t.0.redactors.register(redact);
+    let capture = Capture {
+        replies: true,
+        native: true,
+        ..Capture::default()
+    };
+    t.set_capture(capture);
+    let meta = t.record("meta");
+    let full = t.record_with(
+        "rich",
+        Grant {
+            traces: true,
+            metrics: false,
+            capture,
+        },
+    );
+    let mut chat = t.start(Operation::Chat);
+    let f = chat.fields();
+    f.content.prompt = Some("private".into());
+    f.content.reply = Some(reply);
+    f.reported_model = Some(format!("https://example.org/{secret}"));
+    f.usage = Some(factory_module_api::agent::UsageReport::default().with_model(secret));
+    let mut native = chat.child(Operation::Interaction);
+    native.fields().source = Some(Source::Native);
+    native.fields().content.reply = Some("private".into());
+    native.finish(Outcome::Failure);
+    chat.finish(Outcome::Success);
+    assert_eq!(meta.spans().len(), 1);
+    assert_eq!(full.spans().len(), 2);
+    for sink in [&meta, &full] {
+        let data = serde_json::to_string(&sink.records()).unwrap();
+        assert!(
+            !data.contains("private") && !data.contains(secret) && !data.contains("example.org")
+        );
+    }
+    assert!(
+        !serde_json::to_string(&meta.records())
+            .unwrap()
+            .contains("allowed")
+    );
+    assert!(
+        serde_json::to_string(&full.records())
+            .unwrap()
+            .contains("allowed")
+    );
+    let next = t.start(Operation::Chat);
+    t.set_capture(Capture::default());
+    drop(next);
+    assert_eq!(full.spans().len(), 2);
+    assert!(
+        !t.start(Operation::Chat)
+            .context()
+            .captures(|c| c.transcript)
+    );
+}
+
+#[test]
+fn host_headers_and_baggage_are_not_inherited_by_sessions() {
+    use crate::{SessionEnvironment, process::child_environment};
+    use factory_module_api::services::ProcessSpec;
+    let host = |name: &str| {
+        matches!(
+            name,
+            "OTEL_EXPORTER_OTLP_HEADERS"
+                | "OTEL_EXPORTER_OTLP_ENDPOINT"
+                | "TRACEPARENT"
+                | "BAGGAGE"
+                | "LANGFUSE_SECRET_KEY"
+        )
+        .then(|| "canary".into())
+    };
+    for program in ["agy", "claude", "codex-acp", "sh", "bruk-mcp-relay"] {
+        let env = child_environment(
+            &ProcessSpec::new(program),
+            Some(&SessionEnvironment::default()),
+            &host,
+        );
+        assert!(!env.values().any(|v| v == "canary"));
+    }
+}

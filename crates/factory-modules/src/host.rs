@@ -563,10 +563,11 @@ impl ModuleHost {
         let redactors = ActiveRedactors::new();
         redactors.set_app(config.app_redactor);
         redactors.set_handled(config.handled_secrets);
-        let telemetry = crate::telemetry::Telemetry::new(
+        let telemetry = crate::telemetry::Telemetry::with_redactors(
             &config.app_version,
             &config.modules_dir,
             config.clock.clone(),
+            redactors.clone(),
         );
         let shared = Arc::new(Shared {
             host_info: HostInfo::new(config.app_version)
