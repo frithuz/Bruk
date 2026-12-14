@@ -3,6 +3,7 @@
 
 mod agents;
 mod issues;
+mod sessions;
 mod steps;
 
 use std::{
@@ -28,6 +29,7 @@ use serde_json::{Value, json};
 use crate::Reply;
 
 pub(crate) struct Handlers {
+    sessions: sessions::Sessions,
     agents: BTreeMap<AgentProviderId, Arc<dyn AgentProvider>>,
     sources: BTreeMap<IssueSourceId, Arc<dyn IssueSourceProvider>>,
     steps: Vec<(StepTypeDescriptor, Arc<dyn WorkflowStepHandler>)>,
@@ -46,6 +48,7 @@ impl Handlers {
         let sources = module.issue_sources();
         let issue_sources: Vec<_> = sources.iter().map(|s| s.descriptor()).collect();
         let handlers = Self {
+            sessions: sessions::Sessions::default(),
             agents: agent_providers
                 .iter()
                 .map(|a| a.id.clone())
@@ -125,6 +128,15 @@ impl Handlers {
             }
             _ if method.starts_with("agent.") && !self.agents.is_empty() => {
                 self.dispatch_agent(ctx, peer, method, &params, cancel)
+            }
+            "session.prompt"
+            | "session.config_options"
+            | "session.steer"
+            | "session.cancel"
+            | "session.close"
+                if !self.agents.is_empty() =>
+            {
+                self.sessions.dispatch(method, &params, cancel)
             }
             _ if method.starts_with("issues.") => {
                 self.dispatch_issues(ctx, method, &params, cancel)

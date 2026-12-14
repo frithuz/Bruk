@@ -26,7 +26,10 @@ fn both_peers_compute_the_published_init_selection() {
 #[test]
 fn published_payloads_decode_as_the_corresponding_api_types() {
     use factory_module_api::{
-        agent::{AgentEvent, PermissionRequest},
+        agent::{
+            AgentEvent, InstallRequest, PermissionRequest, PromptRequest, SessionStartRequest,
+            SignInRequest,
+        },
         commands::CommandRequest,
         issues::{IssueFilterClause, IssueProject, WorkTarget},
         services::{HttpRequest, SettingsScope},
@@ -59,6 +62,18 @@ fn published_payloads_decode_as_the_corresponding_api_types() {
             }
             "host.http.get" => {
                 serde_json::from_value::<HttpRequest>(params["request"].clone()).unwrap();
+            }
+            "agent.install_or_update" => {
+                serde_json::from_value::<InstallRequest>(params["request"].clone()).unwrap();
+            }
+            "agent.sign_in" => {
+                serde_json::from_value::<SignInRequest>(params["request"].clone()).unwrap();
+            }
+            "agent.open_session" => {
+                serde_json::from_value::<SessionStartRequest>(params["request"].clone()).unwrap();
+            }
+            "session.prompt" => {
+                serde_json::from_value::<PromptRequest>(params["request"].clone()).unwrap();
             }
             "session.on_event" => {
                 serde_json::from_value::<AgentEvent>(params["event"].clone()).unwrap();

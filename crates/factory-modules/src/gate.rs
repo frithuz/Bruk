@@ -43,6 +43,10 @@ impl Gate {
         self.external.is_some()
     }
 
+    pub(crate) fn disconnected(&self) -> Option<&CancelToken> {
+        self.external.as_ref().map(|access| &access.disconnected)
+    }
+
     // The manifest describes this connection, even if a replacement is on
     // disk. Check the profile on every call and retire the old context at
     // disconnect. A later approval must never revive a retired connection.

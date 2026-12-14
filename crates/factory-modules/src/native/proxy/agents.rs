@@ -266,14 +266,21 @@ impl AgentProvider for Provider {
 
     fn open_session(
         &self,
-        _ctx: &ModuleContext,
-        _request: SessionStartRequest,
-        _callbacks: Arc<dyn AgentSessionCallbacks>,
-        _cancel: &CancelToken,
+        ctx: &ModuleContext,
+        request: SessionStartRequest,
+        callbacks: Arc<dyn AgentSessionCallbacks>,
+        cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
-        Err(AgentError::Unsupported {
-            operation: "opening a native agent session".into(),
-        })
+        self.native.context.check_active()?;
+        self.check_login(None)?;
+        super::super::sessions::open(
+            &self.native,
+            &self.descriptor,
+            ctx,
+            request,
+            callbacks,
+            cancel,
+        )
     }
 }
 

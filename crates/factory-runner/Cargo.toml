@@ -44,3 +44,11 @@ factory-acp.workspace = true
 # Bruk's own agent modules with the fake ACP agent in place of their agents, for the steps that run
 # through them (`tests/agent_modules.rs`).
 factory-modules = { workspace = true, features = ["testing"] }
+factory-chat.workspace = true
+factory-module-sdk = { path = "../factory-module-sdk" }
+
+# The same executable also runs as an installed module over stdio.
+[[test]]
+name = "native_sessions"
+path = "tests/native_sessions/main.rs"
+harness = false

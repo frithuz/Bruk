@@ -9,14 +9,14 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use factory_module_api::{
-    CancelToken, ModuleContext,
-    services::{PipedProcess, ProcessError, ProcessSpec},
+    CancelRegistration, CancelToken, ModuleContext,
+    services::{PipedProcess, ProcessEnvMode, ProcessError, ProcessSpec},
 };
 use factory_module_protocol::{MAX_CHUNK, MAX_FRAME, MAX_ID, MAX_PENDING, Peer, RpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::lock;
+use crate::{environment::SessionEnvRegistry, lock};
 
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 type Child = Arc<dyn PipedProcess>;
@@ -39,6 +39,7 @@ struct Registry {
     // reservation and cannot be used by a request racing the spawn.
     children: HashMap<u64, Option<Child>>,
     pipes: HashMap<u64, Arc<Pipe>>,
+    sessions: HashMap<u64, CancelRegistration>,
 }
 
 impl Registry {
@@ -56,6 +57,7 @@ impl Registry {
     }
 
     fn release(&mut self, id: u64) -> (Option<Child>, [Option<Arc<Pipe>>; 3]) {
+        self.sessions.remove(&id);
         let child = self.children.remove(&id).flatten();
         let pipes = [id + 1, id + 2, id + 3].map(|key| self.pipes.remove(&key));
         (child, pipes)
@@ -133,6 +135,7 @@ impl Processes {
         let (children, pipes) = {
             let mut registry = lock(&self.0);
             registry.closed = true;
+            registry.sessions.clear();
             (
                 std::mem::take(&mut registry.children),
                 std::mem::take(&mut registry.pipes),
@@ -147,6 +150,7 @@ impl Processes {
     fn spawn(
         &self,
         ctx: &ModuleContext,
+        environments: &SessionEnvRegistry,
         peer: &Peer,
         Spawn { spec, exit }: Spawn,
         cancel: &CancelToken,
@@ -155,6 +159,10 @@ impl Processes {
             return Err(RpcError::invalid());
         }
         let id = lock(&self.0).reserve()?;
+        let session = match &spec.env_mode {
+            ProcessEnvMode::Session(token) => Some(environments.retired(ctx.module_id(), token)),
+            _ => None,
+        };
         let launched = if let Some(handle) = exit {
             let peer = peer.clone();
             let stop = cancel.clone();
@@ -178,18 +186,27 @@ impl Processes {
             lock(&self.0).children.remove(&id);
             return result;
         }
-        // A spawn cancelled while its reply is being encoded leaves the
-        // caller without handles. The process service observes this same
-        // token to stop the child. Also retire all four unpublished handles.
-        let registry = Arc::downgrade(&self.0);
-        cancel
-            .on_cancel(move || {
+        // The process service stops the child on cancellation or session
+        // retirement. Also retire every handle, even when the provider
+        // retains the pipes or never receives the spawn reply.
+        let retire = |token: &CancelToken| {
+            let registry = Arc::downgrade(&self.0);
+            token.on_cancel(move || {
                 if let Some(registry) = registry.upgrade() {
                     let released = lock(&registry).release(id);
                     drop(released);
                 }
             })
-            .keep();
+        };
+        retire(cancel).keep();
+        if let Some(session) = session {
+            let watch = retire(&session);
+            let mut registry = lock(&self.0);
+            if !registry.children.contains_key(&id) {
+                return Err(RpcError::cancelled());
+            }
+            registry.sessions.insert(id, watch);
+        }
         result
     }
 
@@ -272,6 +289,7 @@ impl Processes {
     pub(super) fn dispatch(
         &self,
         ctx: &ModuleContext,
+        environments: &SessionEnvRegistry,
         peer: &Peer,
         method: &str,
         params: Value,
@@ -298,7 +316,9 @@ impl Processes {
                 }
                 reply(Ok(output))
             }
-            "host.process.spawn_piped" => self.spawn(ctx, peer, args(params)?, cancel),
+            "host.process.spawn_piped" => {
+                self.spawn(ctx, environments, peer, args(params)?, cancel)
+            }
             "host.process.login_shell_path" => {
                 if params != json!({}) {
                     return Err(RpcError::invalid());
@@ -403,8 +423,14 @@ mod tests {
         }
 
         fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-            self.processes
-                .dispatch(&self.ctx, &self.peer, method, params, &CancelToken::new())
+            self.processes.dispatch(
+                &self.ctx,
+                &SessionEnvRegistry::default(),
+                &self.peer,
+                method,
+                params,
+                &CancelToken::new(),
+            )
         }
 
         fn spawn(&self) -> Value {
@@ -516,6 +542,7 @@ mod tests {
             .processes
             .dispatch(
                 &f.ctx,
+                &SessionEnvRegistry::default(),
                 &f.peer,
                 "host.process.spawn_piped",
                 json!({"spec":{"program":"agent"}}),
@@ -634,8 +661,14 @@ mod tests {
             let cancel = CancelToken::new();
             thread::scope(|threads| {
                 let caller = threads.spawn(|| {
-                    f.processes
-                        .dispatch(&f.ctx, &f.peer, method, params, &cancel)
+                    f.processes.dispatch(
+                        &f.ctx,
+                        &SessionEnvRegistry::default(),
+                        &f.peer,
+                        method,
+                        params,
+                        &cancel,
+                    )
                 });
                 ready.recv_timeout(LIMIT).unwrap();
                 cancel.cancel();

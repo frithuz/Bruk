@@ -21,3 +21,8 @@
 {"jsonrpc":"2.0","id":23,"method":"agent.install_or_update","params":{"id":"scribe","progress":9,"request":{"request":"install_version","version":"1.1"}}}
 {"jsonrpc":"2.0","id":24,"method":"agent.sign_in","params":{"id":"scribe","events":10,"request":{"method_id":"browser","timeout_secs":60}}}
 {"jsonrpc":"2.0","id":25,"method":"agent.pin_version","params":{"id":"scribe","version":null}}
+{"jsonrpc":"2.0","id":26,"method":"agent.open_session","params":{"id":"scribe","session":6,"session_key":17,"pick_context":7,"request":{"working_dir":"/work","sandbox_mode":"read_only","env_token":"opaque-1","resume_session_id":"chat-117","replay_history":false}}}
+{"jsonrpc":"2.0","id":27,"method":"session.prompt","params":{"session":6,"request":{"content":[{"type":"text","text":"Describe this."},{"type":"image","path":"/work/photo.png","mime_type":"image/png"}]}}}
+{"jsonrpc":"2.0","id":28,"method":"session.steer","params":{"session":6,"note":"Include the date."}}
+{"jsonrpc":"2.0","id":29,"method":"session.cancel","params":{"session":6}}
+{"jsonrpc":"2.0","id":30,"method":"session.close","params":{"session":6}}

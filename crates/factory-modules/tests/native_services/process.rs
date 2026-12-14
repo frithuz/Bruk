@@ -43,7 +43,7 @@ pub(super) fn fake_child() {
     }
 }
 
-fn fake(mode: &str) -> ProcessSpec {
+pub(super) fn fake(mode: &str) -> ProcessSpec {
     ProcessSpec::new(env::current_exe().unwrap())
         .with_args(["--fake-child", mode])
         .with_timeout_secs(15)
@@ -250,17 +250,6 @@ pub(super) fn cleanup() {
 #[cfg(unix)]
 fn check_cleanup(action: &str) {
     use factory_module_protocol::RpcError;
-    use std::{process::Command, time::Instant};
-
-    let alive = |pid: u32| {
-        Command::new("/bin/kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .output()
-            .unwrap()
-            .status
-            .success()
-    };
     // Keep the old peer and host alive until reaping. Dropping them earlier
     // could mask a leak when the module crashes.
     let (_root, host, module) = start();
@@ -294,6 +283,25 @@ fn check_cleanup(action: &str) {
         }
         assert!(module.peer().disconnected().wait_timeout(WAIT));
     }
+    assert_reaped(pid, action);
+    assert_eq!(module.peer().is_closed(), action != "drop");
+}
+
+#[cfg(unix)]
+pub(super) fn alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+#[cfg(unix)]
+pub(super) fn assert_reaped(pid: u32, action: &str) {
+    use std::time::Instant;
+
     // Process groups retain their PIDs through the supervisor's kill grace.
     let deadline = Instant::now() + WAIT;
     while alive(pid) {
@@ -307,5 +315,4 @@ fn check_cleanup(action: &str) {
         )]
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(module.peer().is_closed(), action != "drop");
 }

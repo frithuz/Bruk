@@ -1,5 +1,6 @@
 mod agents;
 mod issues;
+mod sessions;
 mod steps;
 
 use std::{io, sync::mpsc, thread, time::Duration};
@@ -189,6 +190,8 @@ fn unregistered_methods_are_unknown_even_if_the_arguments_are_missing() {
         "view.render_view",
         "view.on_view_action",
         "agent.status",
+        "agent.open_session",
+        "session.prompt",
         "issues.list_issues",
         "step.settings_schema",
         "step.execute",

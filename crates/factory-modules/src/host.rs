@@ -295,6 +295,10 @@ impl std::ops::Deref for HostContext {
 }
 
 impl HostContext {
+    pub(crate) fn disconnected(&self) -> Option<&CancelToken> {
+        self.gate.disconnected()
+    }
+
     pub(crate) fn check_active(&self) -> Result<(), ModuleError> {
         self.gate.active().map_err(ModuleError::denied)
     }

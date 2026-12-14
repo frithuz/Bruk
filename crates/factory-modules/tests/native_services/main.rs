@@ -3,6 +3,7 @@ mod agents;
 mod definitions;
 mod issues;
 mod process;
+mod sessions;
 mod steps;
 mod views;
 mod window;
@@ -59,6 +60,7 @@ fn main() {
         "definitions-peer" => return factory_module_sdk::run(definitions::Kit).unwrap(),
         "issues-peer" => return factory_module_sdk::run(issues::Kit).unwrap(),
         "process-peer" => return factory_module_sdk::run(process::Probe).unwrap(),
+        "sessions-peer" => return factory_module_sdk::run(sessions::Kit).unwrap(),
         "steps-peer" => return factory_module_sdk::run(steps::Kit).unwrap(),
         "views-peer" => return factory_module_sdk::run(views::Probe).unwrap(),
         "window-peer" => return factory_module_sdk::run(window::Probe).unwrap(),
@@ -71,6 +73,7 @@ fn main() {
         ("native_agent_parity", agents::parity),
         ("native_definition_parity", definitions::parity),
         ("native_issue_parity", issues::parity),
+        ("native_session_parity", sessions::parity),
         ("native_step_parity", steps::parity),
         ("native_view_parity", views::parity),
         ("native_window_parity", window::parity),

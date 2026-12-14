@@ -7,6 +7,7 @@ mod process;
 mod proxy;
 mod registry;
 mod services;
+mod sessions;
 pub use proxy::RemoteModuleProxy;
 pub use registry::PackageStatus;
 pub(crate) use registry::Registry;
@@ -206,7 +207,14 @@ impl ModuleHost {
                     processes.shutdown();
                     return Err(RpcError::typed(&e));
                 }
-                return processes.dispatch(context, peer, method, params, cancel);
+                return processes.dispatch(
+                    context,
+                    &context.environments,
+                    peer,
+                    method,
+                    params,
+                    cancel,
+                );
             }
             dispatch(context, peer, method, params, cancel)
         })?;
@@ -304,6 +312,9 @@ fn dispatch(
         return peer
             .callbacks()
             .dispatch(PICKED, json!({"handle":handle,"value":params}));
+    }
+    if method.starts_with("session.") {
+        return sessions::dispatch(peer, method, params);
     }
     if method.starts_with("callback.") {
         return peer.callbacks().dispatch(method, params);
@@ -447,11 +458,12 @@ fn session_environment_access_is_scoped_to_a_connection_module_and_lease() {
             assert!(secrets.is_err());
         }
         let children = process::Processes::default();
-        let run = |ctx: &ModuleContext, handle: &SessionEnvToken| {
+        let run = |ctx: &crate::host::HostContext, handle: &SessionEnvToken| {
             let mut spec=ProcessSpec::new("/bin/sh").with_args(["-c",r#"test "$REGION/$APP_KEY/$GH_TOKEN/$OP_TOKEN/$EXCLUDED" = "eu/fake///" && printf ok"#]);
             spec.env_mode = ProcessEnvMode::Session(handle.clone());
             children.dispatch(
                 ctx,
+                &ctx.environments,
                 &peer,
                 "host.process.run",
                 json!({"spec":spec}),
@@ -459,7 +471,7 @@ fn session_environment_access_is_scoped_to_a_connection_module_and_lease() {
             )
         };
         assert_eq!(run(&ctx, &token).unwrap()["stdout"], "ok");
-        let reject = |ctx: &ModuleContext, handle: &SessionEnvToken| {
+        let reject = |ctx: &crate::host::HostContext, handle: &SessionEnvToken| {
             for error in [
                 read(ctx, plain, handle).unwrap_err(),
                 run(ctx, handle).unwrap_err(),

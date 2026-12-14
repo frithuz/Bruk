@@ -75,6 +75,33 @@ Bruk refuses every `ToolKind::SwitchMode` request, in every mode, full access in
 agent can't switch itself into another one. Claude's "Approve Plan" is one, since it offers
 `bypassPermissions`. Report them as `SwitchMode` all the same, so Bruk can tell.
 
+## Sessions in a local module
+
+The Rust SDK keeps the `AgentSession` returned by your provider and routes calls to it until
+close. A workflow step opens a fresh session. A chat can ask to resume an earlier one. Respect
+`replay_history` so someone reopening a chat doesn't see the same messages twice.
+
+For a direct implementation, `agent.open_session` supplies a numeric `session` handle
+and a start `request`. Reply with an object containing your agent's string `session_id`.
+Keep the two separate. Bruk can pass the latter back in `resume_session_id` on another
+connection. The handle is valid only for this open session on this connection.
+
+- Use that handle for `session.prompt` (a turn `request`), `session.steer` (a `note`),
+  `session.config_options`, `session.cancel` and `session.close`. Return the prompt outcome
+  after sending all events for that turn, including usage if the turn failed.
+- Send `session.on_event` with the handle and one `event`. Wait for the null reply before
+  sending the next event on that session. Keep message and thought boundaries separate.
+- Send `session.request_permission` with the handle and the structured `request`. Wait for
+  a decision off the reader thread. Keep accepting Stop, steering and work for other
+  sessions. Refuse a tool call if the answer arrives after cancellation or the connection
+  closes.
+- On close, stop the agent and release its processes and handles. Discard its environment
+  token and any pending answers. Open a fresh session after reconnecting.
+
+Bruk waits up to five minutes for a local module to open a session and up to 24 hours for
+a prompt to finish. A configured quiet timeout or a user pressing Stop can end the turn
+earlier. Acknowledge Stop promptly and finish sending usage before the turn returns.
+
 ## Tool lists
 
 A Bruk agent's definition can restrict its tools (`tools.allow` and `tools.deny`), written with

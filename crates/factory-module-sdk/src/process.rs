@@ -238,8 +238,10 @@ impl Remote {
         if thread::Builder::new()
             .name("module process stop".into())
             .spawn(move || {
+                // The host may already have revoked this session's children.
                 if !self.closed.load(Ordering::Acquire)
-                    && self.control("host.process.terminate", self.child).is_err()
+                    && let Err(error) = self.control("host.process.terminate", self.child)
+                    && error.code != RpcError::invalid().code
                     && !self.closed.load(Ordering::Acquire)
                 {
                     self.peer.close();

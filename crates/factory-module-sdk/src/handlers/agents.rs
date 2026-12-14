@@ -17,6 +17,10 @@ impl Handlers {
         let text = |key: &str| params[key].as_str().ok_or_else(RpcError::invalid);
         let agent = || self.agents.get(text("id")?).ok_or_else(RpcError::invalid);
         match method {
+            "agent.open_session" => {
+                self.sessions
+                    .open(ctx, peer, agent()?.as_ref(), params, cancel)
+            }
             "agent.settings_schema" => reply(agent()?.settings_schema(ctx)),
             "agent.invoke_setting_action" => reply(agent()?.invoke_setting_action(
                 ctx,

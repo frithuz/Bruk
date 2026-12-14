@@ -464,14 +464,68 @@
               "type": "object", "required": ["session", "request"],
               "properties": {
                 "session": {"$ref": "#/$defs/id"},
-                "request": {"type": "object", "required": ["working_dir", "sandbox_mode", "env_token"]}
+                "session_key": {"type": ["integer", "null"], "minimum": 0},
+                "request": {
+                  "type": "object", "required": ["working_dir", "sandbox_mode", "env_token"],
+                  "properties": {
+                    "working_dir": {"type": "string"},
+                    "sandbox_mode": {"enum": ["read_only", "workspace_write", "full_access"]},
+                    "env_token": {"type": "string", "minLength": 1},
+                    "resume_session_id": {"type": ["string", "null"]},
+                    "replay_history": {"type": "boolean"},
+                    "mcp_servers": {"type": "array", "items": {"type": "object"}},
+                    "tool_policy": {"type": "object"}
+                  }
+                }
               }
             }
           }
         },
         {
           "properties": {
-            "method": {"enum": ["session.prompt", "session.steer", "session.config_options", "session.cancel", "session.close"]},
+            "method": {"const": "session.prompt"},
+            "params": {
+              "$ref": "#/$defs/session", "type": "object", "required": ["request"],
+              "properties": {
+                "request": {
+                  "type": "object",
+                  "properties": {
+                    "steering": {"type": "array", "items": {"type": "string"}},
+                    "content": {
+                      "type": "array",
+                      "items": {
+                        "type": "object", "required": ["type"],
+                        "properties": {
+                          "type": {"enum": ["text", "image", "audio", "file", "embedded_resource"]},
+                          "text": {"type": "string"}, "path": {"type": "string"},
+                          "mime_type": {"type": ["string", "null"]}, "uri": {"type": "string"}
+                        },
+                        "oneOf": [
+                          {"properties": {"type": {"const": "text"}}, "required": ["text"]},
+                          {"properties": {"type": {"const": "file"}}, "required": ["path"]},
+                          {"properties": {"type": {"enum": ["image", "audio"]}, "mime_type": {"type": "string"}}, "required": ["path", "mime_type"]},
+                          {"properties": {"type": {"const": "embedded_resource"}}, "required": ["uri", "text"]}
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "session.steer"},
+            "params": {
+              "$ref": "#/$defs/session", "type": "object", "required": ["note"],
+              "properties": {"note": {"type": "string"}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["session.config_options", "session.cancel", "session.close"]},
             "params": {"$ref": "#/$defs/session"}
           }
         }

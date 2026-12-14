@@ -1764,9 +1764,11 @@ name = "factory-runner"
 version = "0.0.0"
 dependencies = [
  "factory-acp",
+ "factory-chat",
  "factory-config",
  "factory-logging",
  "factory-module-api",
+ "factory-module-sdk",
  "factory-modules",
  "factory-runner-api",
  "factory-secrets",

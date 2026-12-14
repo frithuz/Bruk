@@ -19,7 +19,7 @@ use factory_config::{
     mcp::{McpRuntimeFailure, ResolvedMcpSet, acp_session_servers},
 };
 use factory_module_api::{
-    AgentProviderId, CancelToken,
+    AgentProviderId, CancelRegistration, CancelToken,
     agent::{
         AgentDescriptor, AgentError, AgentEvent, AgentSession, AgentSessionCallbacks,
         BRUK_MCP_SERVER, BRUK_MCP_TOKEN_ENV, McpServerConfig, McpServerState, PermissionDecision,
@@ -1158,6 +1158,13 @@ impl HostCallbacks {
         self.closing.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst)
     }
 
+    /// A remote caller can abandon a request while its permission worker is
+    /// still waiting. Withdraw its questions immediately on cancellation.
+    fn watch_cancel(self: &Arc<Self>, cancel: &CancelToken) -> CancelRegistration {
+        let callbacks = self.clone();
+        cancel.on_cancel(move || callbacks.stop_questions())
+    }
+
     /// Withdraws the session's questions, and keeps new ones from being asked until the next
     /// turn: Stop.
     fn stop_questions(&self) {
@@ -1236,6 +1243,7 @@ pub(crate) struct SessionInner {
     stops: Mutex<Vec<thread::JoinHandle<()>>>,
     closed: AtomicBool,
     leases: Mutex<Option<(SessionEnvLease, RedactorLease, crate::host::HostContext)>>,
+    disconnect: Mutex<Option<CancelRegistration>>,
     /// Bruk's own MCP server's socket, closed with the session.
     bruk_mcp: Option<BrukMcpEndpoint>,
     /// [`SessionRequest::quiet_timeout`].
@@ -1273,7 +1281,11 @@ impl SessionInner {
         self.callbacks.stop_questions();
         if !self.agent.descriptor.capabilities.supports_cancel {
             self.processes.terminate_session(&self.token);
-            return Ok(());
+            // Also interrupt the transport wait. A native module need not
+            // have started any process through the host.
+            if self.agent.ctx.disconnected().is_none() {
+                return Ok(());
+            }
         }
         guard("cancelling a turn", || self.session.cancel())
             .map_err(AgentError::from)
@@ -1326,6 +1338,7 @@ impl SessionInner {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        drop(lock(&self.disconnect).take());
         // The forced stops waiting on the turn have nothing left to stop: closing stops it all.
         self.turn.close();
         // A question still waiting has nobody to answer to now.
@@ -1688,9 +1701,18 @@ impl HostSession {
         let mut outcome = TurnOutcome::new(StopReason::EndTurn);
         loop {
             inner.callbacks.begin_turn();
+            let watch = inner
+                .agent
+                .ctx
+                .disconnected()
+                .map(|_| inner.callbacks.watch_cancel(cancel));
             let result = guard("running a prompt", || inner.session.prompt(request, cancel))
                 .map_err(AgentError::from)
                 .and_then(|result| result);
+            if watch.is_some() {
+                drop(watch);
+                inner.callbacks.stop_questions();
+            }
             let (text, refusals, reported_usage) = inner.callbacks.finish_turn();
             outcome.message_text.push_str(&text);
             outcome.refusals.extend(refusals.iter().cloned());
@@ -2287,6 +2309,9 @@ impl ModuleHost {
         let model = start.model.clone();
         let effort = start.reasoning_effort.clone();
         let session_ctx = agent.ctx.for_project(request.project_id);
+        let watch = session_ctx
+            .disconnected()
+            .map(|_| callbacks.watch_cancel(cancel));
         let opened = guard("starting a session", || {
             agent.provider.open_session(
                 &session_ctx,
@@ -2297,6 +2322,10 @@ impl ModuleHost {
         })
         .map_err(AgentError::from)
         .and_then(|result| result);
+        if watch.is_some() {
+            drop(watch);
+            callbacks.stop_questions();
+        }
         let session = match opened {
             Ok(session) => session,
             Err(err) => {
@@ -2334,6 +2363,7 @@ impl ModuleHost {
             stops: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             leases: Mutex::new(Some((env_lease, redactor_lease, session_ctx))),
+            disconnect: Mutex::default(),
             bruk_mcp,
             quiet_timeout: request.quiet_timeout,
             quiet_stop_grace: request.quiet_stop_grace,
@@ -2343,6 +2373,21 @@ impl ModuleHost {
             copied: copy.as_ref().map(|copy| copy.copied().clone()),
             copy: Mutex::new(copy),
         });
+        // Tie cleanup to this exact peer, including a disconnect between
+        // its open reply and publication. Callers may keep an idle chat
+        // alive after the module dies, even across a module restart.
+        if let Some(disconnected) = inner.agent.ctx.disconnected() {
+            let weak = Arc::downgrade(&inner);
+            let registration = disconnected.on_cancel(move || {
+                if let Some(session) = weak.upgrade() {
+                    session.close();
+                }
+            });
+            *lock(&inner.disconnect) = Some(registration);
+            if disconnected.is_cancelled() {
+                return Err(HostError::SessionClosed);
+            }
+        }
         let mut sessions = lock(&self.sessions);
         sessions.retain(|session| session.strong_count() > 0);
         sessions.push(Arc::downgrade(&inner));

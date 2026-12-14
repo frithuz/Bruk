@@ -26,3 +26,8 @@
 {"jsonrpc":"2.0","id":23,"method":"agent.install_or_update","params":{"id":"scribe","progress":9,"request":{"request":"install_version"}}}
 {"jsonrpc":"2.0","id":24,"method":"agent.sign_in","params":{"id":"scribe","events":0,"request":{"method_id":"browser"}}}
 {"jsonrpc":"2.0","id":25,"method":"agent.pin_version","params":{"id":"scribe"}}
+{"jsonrpc":"2.0","id":26,"method":"agent.open_session","params":{"id":"scribe","session":1,"request":{"working_dir":"/work","sandbox_mode":"unrestricted","env_token":"test"}}}
+{"jsonrpc":"2.0","id":27,"method":"session.prompt","params":{"session":6,"request":{"content":[{"type":"image","path":"/work/shot.png"}]}}}
+{"jsonrpc":"2.0","id":28,"method":"session.steer","params":{"session":6}}
+{"jsonrpc":"2.0","id":29,"method":"session.cancel","params":{"session":0}}
+{"jsonrpc":"2.0","id":30,"method":"session.close","params":{"session":"chat-117"}}
