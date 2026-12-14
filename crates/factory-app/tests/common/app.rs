@@ -199,6 +199,37 @@ macro_rules! steps {
 }
 
 impl App {
+    /// Reach a control by its NSH focus outline. A headless tap invokes a
+    /// button without giving it keyboard focus. Screen only exposes a view's
+    /// background and opacity, so read the outline in the mount batches.
+    #[track_caller]
+    pub fn tab_to(&mut self, selector: &str) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        self.wait_for(selector).unwrap();
+        let target = self.screen().id(selector).unwrap();
+        let focused = Arc::new(AtomicBool::new(false));
+        let observed = focused.clone();
+        self.observe(move |_, batch| {
+            for item in &batch.items {
+                if let nsh_core::MountItem::ViewStyle { id, style } = item
+                    && *id == target
+                {
+                    observed.store(style.outline.is_visible(), Ordering::Relaxed);
+                }
+            }
+        });
+        for _ in 0..100 {
+            self.press_key("tab").unwrap();
+            if focused.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        panic!("Tab never reached the focus ring of {selector}");
+    }
+
     /// The app `app` runs, which runs no Bruk: its steps wait only for it to draw what changed.
     pub fn new(app: Headless) -> Self {
         Self {

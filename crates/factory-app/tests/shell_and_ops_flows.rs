@@ -283,11 +283,17 @@ fn dashboard_landing_page_renders_reference_metrics_and_interactive_controls() {
             .shows("All projects · Mon Nov 2 – Sun Nov 8, 2026")
     );
 
-    assert!(app.screen().selected("role:button[Week]").unwrap());
+    let pressed = |app: &App, label: &str| {
+        app.screen()
+            .accessibility_state(&format!("role:button[{label}]"))
+            .unwrap()
+            .pressed
+    };
+    assert_eq!(pressed(&app, "Week"), Some(nsh_core::Checked::True));
     app.press("role:button[Month]").unwrap();
     app.wait_for("November 2026").unwrap();
-    assert!(app.screen().selected("role:button[Month]").unwrap());
-    assert!(!app.screen().selected("role:button[Week]").unwrap());
+    assert_eq!(pressed(&app, "Month"), Some(nsh_core::Checked::True));
+    assert_eq!(pressed(&app, "Week"), Some(nsh_core::Checked::False));
     assert!(
         app.screen()
             .shows("All projects · Sun Nov 1 – Mon Nov 30, 2026")
@@ -484,7 +490,7 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
         // Switch across other Preferences tabs and verify their controls.
         app.press("id:prefs-tab-appearance").unwrap();
         app.wait_for("Log & code font size").unwrap();
-        app.press("role:button[Dark]").unwrap();
+        app.press("role:radio[Dark]").unwrap();
 
         app.press("id:prefs-tab-general").unwrap();
         app.wait_for("Default landing view").unwrap();
@@ -516,7 +522,7 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
 
         real_app.press("id:prefs-tab-appearance").unwrap();
         real_app.wait_for("Log & code font size").unwrap();
-        real_app.press("role:button[Dark]").unwrap();
+        real_app.press("role:radio[Dark]").unwrap();
         real_app.press_window_close("preferences").unwrap();
     }
 
@@ -650,8 +656,8 @@ fn licenses_window_shows_what_bruk_ships_and_its_licenses() {
 
     // Bruk › Licenses…, which the command palette offers too, as it does the menus' commands.
     app.press_key("mod+k").unwrap();
-    app.wait_for("id:command-palette-input").unwrap();
-    app.type_text("id:command-palette-input", "acknowledgements")
+    app.wait_for("label:Search commands").unwrap();
+    app.type_text("label:Search commands", "acknowledgements")
         .unwrap();
     app.wait_for("Licenses…").unwrap();
     app.press("id:palette-licenses").unwrap();
@@ -739,9 +745,8 @@ fn licenses_window_shows_what_bruk_ships_and_its_licenses() {
     app.press_key("mod+w").unwrap();
     assert!(app.window_state("licenses").unwrap().is_none());
     app.press_key("mod+k").unwrap();
-    app.wait_for("id:command-palette-input").unwrap();
-    app.type_text("id:command-palette-input", "licenses")
-        .unwrap();
+    app.wait_for("label:Search commands").unwrap();
+    app.type_text("label:Search commands", "licenses").unwrap();
     app.wait_for("id:palette-licenses").unwrap();
     app.press("id:palette-licenses").unwrap();
     app.wait_for("Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono")
@@ -784,9 +789,8 @@ fn licenses_window_shows_the_font_licenses_rows_of_dashes_whole_at_its_minimum_w
     let temp = TempDir::new().unwrap();
     let mut app = start_with_db(temp.path().join("factory.db"));
     app.press_key("mod+k").unwrap();
-    app.wait_for("id:command-palette-input").unwrap();
-    app.type_text("id:command-palette-input", "licenses")
-        .unwrap();
+    app.wait_for("label:Search commands").unwrap();
+    app.type_text("label:Search commands", "licenses").unwrap();
     app.wait_for("id:palette-licenses").unwrap();
     app.press("id:palette-licenses").unwrap();
     app.wait_for("Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono")
@@ -1046,8 +1050,8 @@ fn projects_open_on_their_workspace_and_run_history_from_every_entry_point() {
         app.wait_for("id:runs-row-1").unwrap();
         leave_the_run_history(&mut app);
         app.press_key("mod+k").unwrap();
-        app.wait_for("id:command-palette-input").unwrap();
-        app.type_text("id:command-palette-input", "run history")
+        app.wait_for("label:Search commands").unwrap();
+        app.type_text("label:Search commands", "run history")
             .unwrap();
         app.wait_for("Go to Run History").unwrap();
         app.press("Go to Run History").unwrap();
@@ -1062,7 +1066,7 @@ fn projects_open_on_their_workspace_and_run_history_from_every_entry_point() {
         app.wait_for("id:prefs-tab-general").unwrap();
         app.press("id:prefs-tab-general").unwrap();
         app.wait_for("Default landing view").unwrap();
-        app.press("role:button[Workspace]").unwrap();
+        app.press("role:radio[Workspace]").unwrap();
     }
 
     // Bruk then opens on the project's Workspace page, listing the run SQLite saved.
@@ -1966,4 +1970,49 @@ fn a_long_project_name_and_bruk_folder_stay_inside_tracked_projects() {
     let row = "id:register-tracked-project-2";
     layout.assert_one_line(&format!("{row}-name"));
     layout.assert_inside(row, card);
+}
+
+#[test]
+fn registration_tabs_have_one_stop_and_select_with_arrows() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    app.press("role:button[Register Project]").unwrap();
+    app.wait_for("role:tablist[Registration method]").unwrap();
+    let clone = "role:tab[Clone repository]";
+    app.tab_to(clone);
+    app.press_key("right").unwrap();
+    app.wait_for("id:register-create-name").unwrap();
+    assert!(app.screen().selected("id:register-mode-create").unwrap());
+    app.press_key("tab").unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.press_key("right").unwrap();
+    assert!(app.screen().selected("id:register-mode-link").unwrap());
+    app.press_key("home").unwrap();
+    assert!(app.screen().selected(clone).unwrap());
+}
+
+#[test]
+fn inbox_arrows_browse_filters_and_select_a_draft_without_sending() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press_key("mod+i").unwrap();
+    app.tab_to("id:inbox-filter-all");
+    let questions = "id:inbox-filter-questions";
+    let pressed = |app: &App| app.screen().accessibility_state(questions).unwrap().pressed;
+    app.press_key("right").unwrap();
+    app.press_key("right").unwrap();
+    assert_eq!(pressed(&app), Some(nsh_core::Checked::False));
+    app.press_key("space").unwrap();
+    assert_eq!(pressed(&app), Some(nsh_core::Checked::True));
+    let first = "role:radio[Link to /pricing]";
+    app.tab_to(first);
+    app.press_key("down").unwrap();
+    assert!(
+        app.screen()
+            .selected("id:inbox-question-opt-enterprise")
+            .unwrap()
+    );
+    app.press_key("up").unwrap();
+    assert!(app.screen().selected(first).unwrap());
+    assert!(app.screen().matches("id:inbox-send-answer").unwrap());
 }

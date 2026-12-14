@@ -1,10 +1,10 @@
 //! The root index lists Managing modules among everyday tasks. Promote
 //! just that page out of the API guide, keeping the index's link order.
 use factory_manual::{Link, Page, page};
-use factory_ui_common::controls::{button, select};
+use factory_ui_common::controls::{focus_ring, select};
 use factory_ui_kit::long_text::TextInRow;
-use nsh_base::{SelectItem, SelectValue};
-use nsh_core::{RevealOptions, ScrollAlignment, prelude::*};
+use nsh_base::{SelectItem, SelectValue, Tree, TreeApi, TreeEntry, TreeItem, tree};
+use nsh_core::prelude::*;
 
 use super::{Documentation, Location, navigate, palette, state};
 use crate::ui::icons;
@@ -39,25 +39,157 @@ impl Documentation {
     }
 }
 
+fn topic(p: &'static Page) -> TreeItem {
+    TreeItem::new(p.id, p.title)
+        .children(p.children().filter(|child| child.id != MANAGING).map(topic))
+}
+
+fn open_topic(id: &str) {
+    let Some(p) = page(id) else { return };
+    let location = Location {
+        page: p.id,
+        section: None,
+    };
+    if state().with_untracked(|s| s.current.location != location) {
+        navigate(location);
+    }
+}
+
 pub(super) fn contents() -> impl IntoElement {
     let index = page("index").unwrap();
-    let mut list = view()
-        .p(px(10.))
-        .gap(px(2.))
-        .child(topic(index, 0))
-        .child(label("Using Bruk"));
-    for p in topics(index) {
-        if p.id == "modules" {
-            list = list.child(label("Building on Bruk"));
+    let topics = topics(index);
+    let first = topics.first().map(|p| p.id);
+    let mut items = vec![TreeItem::new(index.id, index.title)];
+    items.extend(topics.into_iter().map(topic));
+
+    let handle = component_ref::<Tree>();
+    let selected = computed(|| state().with(|s| s.current.location.page));
+    // A link, history entry or search can select a page before its row
+    // exists. Reveal it through the virtualized tree once mounted.
+    let mounted = signal(false);
+    effect(move || {
+        if mounted.get()
+            && let Some(api) = handle.api::<TreeApi>()
+        {
+            api.reveal_item(selected.get().to_owned());
         }
-        list = list.child(topic(p, 0));
-    }
-    scroll()
+    });
+    view()
         .test_id("docs-contents")
-        .label("Contents")
+        .on_layout(move |_: &Bounds<Points>| mounted.set(true))
         .flex_1()
         .min_h(px(0.))
-        .child(list)
+        .child(
+            tree()
+                .component_ref(&handle)
+                .accessibility_label("Contents")
+                .flex_1()
+                .min_h(px(0.))
+                .items(items)
+                .selected(move || Some(SharedString::from(selected.get())))
+                // Every folder also has its own overview. Moving the tree
+                // selection shows it. Return and the arrows still disclose it.
+                .on_selected_change(|id: &SharedString| open_topic(id))
+                .on_action(|id: &SharedString| open_topic(id))
+                .expanded(|| {
+                    Some(state().with(|s| {
+                        s.expanded
+                            .iter()
+                            .copied()
+                            .map(SharedString::from)
+                            .collect::<Vec<_>>()
+                    }))
+                })
+                .on_expanded_change(|ids: &Vec<SharedString>| {
+                    state().update(|s| {
+                        s.expanded = ids.iter().filter_map(|id| page(id).map(|p| p.id)).collect()
+                    });
+                })
+                .item_class("group")
+                .render_item(move |entry: &TreeEntry| {
+                    let p = page(&entry.id).unwrap();
+                    let active = computed(move || selected.get() == p.id);
+                    let mut row = view().mx(px(10.)).my(px(2.));
+                    if Some(p.id) == first {
+                        row = row.child(label("Using Bruk"));
+                    } else if p.id == "modules" {
+                        row = row.child(label("Building on Bruk"));
+                    }
+                    let mut line = view()
+                        .flex_row()
+                        .items_center()
+                        .rounded(px(7.))
+                        .group_focus_visible(focus_ring)
+                        .ml(px(14. * entry.depth as f32));
+                    if entry.folder {
+                        line = line.child(
+                            view()
+                                .test_id(&format!("docs-toggle-{}", p.id))
+                                .size(px(24.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.))
+                                .hover(|s| s.bg(palette::sidebar_hover_bg()))
+                                .child(dynamic(move || {
+                                    if state().with(|s| s.expanded.contains(p.id)) {
+                                        icons::chevron_down(palette::text_muted()).into_element()
+                                    } else {
+                                        icons::chevron_right(palette::text_muted()).into_element()
+                                    }
+                                })),
+                        );
+                    } else {
+                        line = line.child(view().w(px(24.)));
+                    }
+                    // Like Projects, the label itself opens an overview without
+                    // toggling it. The rest of the row is the tree's disclosure.
+                    row.child(
+                        line.child(
+                            view()
+                                .test_id(&format!("docs-topic-{}", p.id))
+                                .focusable(false)
+                                .accessible(false)
+                                .on_press(move || {
+                                    if let Some(api) = handle.api::<TreeApi>() {
+                                        api.focus();
+                                    }
+                                    open_topic(p.id);
+                                })
+                                .flex_1()
+                                .min_w(px(0.))
+                                .py(px(6.))
+                                .px(px(8.))
+                                .rounded(px(7.))
+                                .bg(move || {
+                                    if active.get() {
+                                        palette::nav_active_bg()
+                                    } else {
+                                        AdaptiveColor::TRANSPARENT
+                                    }
+                                })
+                                .hover(move |s| {
+                                    if active.get() {
+                                        s
+                                    } else {
+                                        s.bg(palette::sidebar_hover_bg())
+                                    }
+                                })
+                                .child(
+                                    text(p.title)
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || {
+                                            if active.get() {
+                                                palette::nav_active_fg()
+                                            } else {
+                                                palette::text_primary()
+                                            }
+                                        }),
+                                ),
+                        ),
+                    )
+                }),
+        )
 }
 
 fn label(title: &'static str) -> impl IntoElement {
@@ -68,127 +200,6 @@ fn label(title: &'static str) -> impl IntoElement {
         .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette::text_muted())
-}
-
-/// Selection can precede the row mounting, as when a reference opens a
-/// collapsed branch or the reader returns from search.
-pub(super) fn tracked_row(selected: Memo<bool>) -> View {
-    let row = element_ref();
-    let laid_out = signal(false);
-    effect(move || {
-        if laid_out.get() && selected.get() {
-            row.reveal(
-                RevealOptions::default()
-                    .vertical(ScrollAlignment::Nearest)
-                    .animated(false),
-            );
-        }
-    });
-    view()
-        .element_ref(&row)
-        .on_layout(move |_: &Bounds<Points>| laid_out.set(true))
-}
-
-fn topic(p: &'static Page, depth: usize) -> AnyElement {
-    let selected = computed(move || state().with(|s| s.current.location.page == p.id));
-    let expanded = computed(move || state().with(|s| s.expanded.contains(p.id)));
-    let children = move || {
-        p.children()
-            .filter(|child| p.parent.is_some() && child.id != MANAGING)
-    };
-    let mut line = tracked_row(selected)
-        .flex_row()
-        .items_center()
-        .pl(px(14. * depth as f32));
-    if children().next().is_some() {
-        line = line.child(
-            button()
-                .test_id(&format!("docs-toggle-{}", p.id))
-                .accessibility_label(format!("Subtopics of {}", p.title))
-                .expanded(move || Some(expanded.get()))
-                .on_press(move || {
-                    state().update(|s| {
-                        if !s.expanded.remove(p.id) {
-                            s.expanded.insert(p.id);
-                        }
-                    })
-                })
-                .size(px(24.))
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .border_1()
-                .border_color(AdaptiveColor::TRANSPARENT)
-                .focus_visible(|s| s.border_color(palette::link_blue()))
-                .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                .child(dynamic(move || {
-                    if expanded.get() {
-                        icons::chevron_down(palette::text_muted()).into_element()
-                    } else {
-                        icons::chevron_right(palette::text_muted()).into_element()
-                    }
-                })),
-        );
-    } else {
-        line = line.child(view().w(px(24.)));
-    }
-    line = line.child(
-        button()
-            .test_id(&format!("docs-topic-{}", p.id))
-            .accessibility_label(p.title)
-            .selected(move || selected.get())
-            .on_press(move || {
-                navigate(Location {
-                    page: p.id,
-                    section: None,
-                })
-            })
-            .flex_1()
-            .min_w(px(0.))
-            .py(px(6.))
-            .px(px(8.))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(AdaptiveColor::TRANSPARENT)
-            .focus_visible(|s| s.border_color(palette::link_blue()))
-            .bg(move || {
-                if selected.get() {
-                    palette::nav_active_bg()
-                } else {
-                    AdaptiveColor::TRANSPARENT
-                }
-            })
-            .hover(move |s| {
-                if selected.get() {
-                    s
-                } else {
-                    s.bg(palette::sidebar_hover_bg())
-                }
-            })
-            .child(
-                text(p.title)
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
-                        if selected.get() {
-                            palette::nav_active_fg()
-                        } else {
-                            palette::text_primary()
-                        }
-                    }),
-            ),
-    );
-    view()
-        .child(line)
-        .child(when(
-            move || expanded.get(),
-            move || {
-                view()
-                    .gap(px(2.))
-                    .children(children().map(|child| topic(child, depth + 1)))
-            },
-        ))
-        .into_element()
 }
 
 pub(super) fn outline(target: Memo<Location>) -> impl IntoElement {

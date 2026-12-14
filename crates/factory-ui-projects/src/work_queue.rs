@@ -35,6 +35,7 @@ const ROW_TITLE_MIN_WIDTH: f32 = 120.0;
 pub fn work_queue_view() -> impl IntoElement {
     let workflow_picker_open = signal(false);
     let filters = signal(QueueFilter::default());
+    let project = computed(store::selected_project_id);
 
     view()
         .flex_1()
@@ -43,7 +44,7 @@ pub fn work_queue_view() -> impl IntoElement {
         .flex_row()
         .bg(palette::canvas_bg())
         .child(scroll().flex_1().min_w(px(0.0)).child(dynamic(move || {
-            if store::selected_project().is_none() {
+            if project.get().is_none() {
                 return view()
                     .test_id("wq-no-project-empty")
                     .flex_1()
@@ -83,67 +84,83 @@ pub fn work_queue_view() -> impl IntoElement {
                     .into_element();
             }
 
-            let mut queue = store::active_work_queue();
-            let settings = store::active_project_settings();
-            let labels = QueueLabels::new(&settings, &queue);
-            let filter = filters.get().for_project(&settings);
-            let is_unconfigured_empty = queue.items.is_empty()
-                && queue.unmatched_issues.is_empty()
-                && queue.repo_slug.is_empty()
-                && labels.names.len() <= 1;
+            let labels = computed(|| QueueLabels::new(
+                &store::active_project_settings(),
+                &store::active_work_queue(),
+            ));
+            let filter = computed(move || filters.get().for_project(&store::active_project_settings()));
 
-            // Only narrow the view's copy. Starts, slots and queue positions stay project-wide.
-            queue.items.retain(|item| filter.matches(&item.work_key));
-            queue.unmatched_issues.retain(|item| filter.matches(&item.work_key));
-            let view_mode = store::work_queue_view_mode();
-            let selected_issue = filter.selection(&queue);
-            let unmatched_expanded = store::work_queue_unmatched_expanded();
-
-            let mut body = view()
-                .flex_1()
-                .p(px(18.0))
-                .gap(px(14.0))
-                .child(intake_banner(&queue));
-            if !is_unconfigured_empty && (labels.names.len() > 1 || labels.kinds.len() > 1 || filter.kind.is_some()) {
-                body = body.child(filter.controls(&labels, filters, workflow_picker_open));
-            }
-            let errors = settings
-                .sources
-                .iter()
-                .filter(|s| filter.source.as_ref().is_none_or(|id| id == &s.id))
-                .filter_map(|s| {
-                    let error = s.settings.last_error.as_deref()?.trim();
-                    if error.is_empty() {
-                        return None;
-                    }
-                    Some(if labels.names.len() > 1 {
-                        format!("{} · {error}", labels.names[&s.id])
+            let has_filters = computed(move || {
+                labels.with(|labels| labels.names.len() > 1 || labels.kinds.len() > 1)
+                    || filter.with(|filter| filter.kind.is_some())
+            });
+            // Keep the filter groups in place when a choice updates the results.
+            view().flex_1().p(px(18.0)).gap(px(14.0))
+                .child(intake_banner())
+                .child(dynamic(move || {
+                    let labels = labels.get();
+                    if has_filters.get() {
+                        Some(QueueFilter::controls(&labels, filters, filter, workflow_picker_open))
                     } else {
-                        error.to_owned()
-                    })
-                })
-                .collect::<Vec<_>>();
-            if !errors.is_empty() {
-                body = body.child(sync_error_banner(errors.join("\n")));
-            }
-
-            if is_unconfigured_empty {
-                body = body.child(work_queue_empty_card());
-            } else {
-                body = match view_mode {
-                    WorkQueueViewMode::Board => {
-                        body.child(board_view(&queue, &labels, selected_issue.as_ref(), workflow_picker_open))
+                        None
                     }
-                    WorkQueueViewMode::List => {
-                        body.child(list_view(&queue, &labels, selected_issue.as_ref(), workflow_picker_open))
-                    }
-                };
-            }
+                }))
+                .child(dynamic(move || {
+                    let labels = labels.get();
+                    let settings = store::active_project_settings();
+                    let mut queue = store::active_work_queue();
+                    let filter = filter.get();
+                    let is_unconfigured_empty = queue.items.is_empty()
+                        && queue.unmatched_issues.is_empty()
+                        && queue.repo_slug.is_empty()
+                        && labels.names.len() <= 1;
 
-            if !queue.unmatched_issues.is_empty() {
-                body = body.child(unmatched_issues_footer(&queue, &labels, unmatched_expanded));
-            }
-            body.into_element()
+                    // Only narrow the view's copy. Starts, slots and queue positions stay project-wide.
+                    queue.items.retain(|item| filter.matches(&item.work_key));
+                    queue.unmatched_issues.retain(|item| filter.matches(&item.work_key));
+                    let view_mode = store::work_queue_view_mode();
+                    let selected_issue = filter.selection(&queue);
+                    let unmatched_expanded = store::work_queue_unmatched_expanded();
+                    let mut body = view().flex_1().gap(px(14.0));
+                    let errors = settings
+                        .sources
+                        .iter()
+                        .filter(|s| filter.source.as_ref().is_none_or(|id| id == &s.id))
+                        .filter_map(|s| {
+                            let error = s.settings.last_error.as_deref()?.trim();
+                            if error.is_empty() {
+                                return None;
+                            }
+                            Some(if labels.names.len() > 1 {
+                                format!("{} · {error}", labels.names[&s.id])
+                            } else {
+                                error.to_owned()
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    if !errors.is_empty() {
+                        body = body.child(sync_error_banner(errors.join("\n")));
+                    }
+
+                    if is_unconfigured_empty {
+                        body = body.child(work_queue_empty_card());
+                    } else {
+                        body = match view_mode {
+                            WorkQueueViewMode::Board => {
+                                body.child(board_view(&queue, &labels, selected_issue.as_ref(), workflow_picker_open))
+                            }
+                            WorkQueueViewMode::List => {
+                                body.child(list_view(&queue, &labels, selected_issue.as_ref(), workflow_picker_open))
+                            }
+                        };
+                    }
+
+                    if !queue.unmatched_issues.is_empty() {
+                        body = body.child(unmatched_issues_footer(&queue, &labels, unmatched_expanded));
+                    }
+                    body
+                }))
+                .into_element()
         })))
         .child(when(store::work_queue_inspector_visible, move || {
             inspector_panel(workflow_picker_open, filters)
@@ -152,8 +169,8 @@ pub fn work_queue_view() -> impl IntoElement {
 
 // --- Intake Banner ----------------------------------------------------------------------
 
-fn intake_banner(queue: &ProjectWorkQueue) -> impl IntoElement {
-    let summary_text = queue.intake_summary_sentence();
+fn intake_banner() -> impl IntoElement {
+    let summary_text = || store::active_work_queue().intake_summary_sentence();
 
     view()
         .flex_row()
@@ -355,33 +372,18 @@ impl QueueFilter {
             })
     }
 
-    fn controls(&self, labels: &QueueLabels, filters: Signal<Self>, picker: Signal<bool>) -> View {
-        let choice = |id: &str, label: &str, active: bool, next: Self| {
-            button()
-                .test_id(&format!("wq-filter-{id}"))
-                .accessibility_label(label.to_owned())
-                .on_press(move || {
-                    picker.set(false);
-                    filters.set(next.clone());
-                })
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .bg(if active {
-                    palette::nav_active_bg()
-                } else {
-                    palette::control_bg()
-                })
-                .hover(|s| s.opacity(0.8))
-                .child(
-                    text(label.to_owned())
-                        .text_size(px(12.0))
-                        .text_color(if active {
-                            palette::nav_active_fg()
-                        } else {
-                            palette::text_primary()
-                        }),
-                )
+    fn controls(
+        labels: &QueueLabels,
+        filters: Signal<Self>,
+        filter: Memo<Self>,
+        picker: Signal<bool>,
+    ) -> View {
+        let group = || {
+            nsh_base::toggle_group()
+                .axis(nsh_core::geometry::Axis::Horizontal)
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
         };
         let mut row = view()
             .test_id("wq-filters")
@@ -389,62 +391,118 @@ impl QueueFilter {
             .flex_wrap()
             .gap(px(6.0));
         if labels.names.len() > 1 {
-            row = row.child(choice(
-                "sources",
-                "All sources",
-                self.source.is_none(),
-                Self {
-                    source: None,
-                    ..self.clone()
-                },
-            ));
-            for (id, name) in &labels.names {
-                row = row.child(choice(
-                    &format!("source-{}", id.as_str()),
-                    name,
-                    self.source.as_ref() == Some(id),
-                    Self {
-                        source: Some(id.clone()),
-                        ..self.clone()
+            let mut sources = group();
+            for (id, label) in std::iter::once((None, "All sources")).chain(
+                labels
+                    .names
+                    .iter()
+                    .map(|(id, name)| (Some(id.clone()), name.as_str())),
+            ) {
+                let test_id = id.as_ref().map_or_else(
+                    || "sources".to_owned(),
+                    |id| format!("source-{}", id.as_str()),
+                );
+                let current = id.clone();
+                sources = sources.child(filter_choice(
+                    &test_id,
+                    label,
+                    move || filter.with(|f| f.source == current),
+                    move || {
+                        picker.set(false);
+                        filters.set(Self {
+                            source: id.clone(),
+                            ..filter.get_untracked()
+                        });
                     },
                 ));
             }
+            row = row.child(sources);
         }
         if labels.kinds.len() > 1 {
-            row = row.child(choice(
-                "kinds",
-                "All kinds",
-                self.kind.is_none(),
-                Self {
-                    kind: None,
-                    ..self.clone()
-                },
-            ));
-            for kind in &labels.kinds {
-                let name = match kind {
-                    WorkKind::Issue => "Issues",
-                    WorkKind::PullRequest => "Pull requests",
+            let mut kinds = group();
+            for kind in std::iter::once(None).chain(labels.kinds.iter().copied().map(Some)) {
+                let (id, name) = match kind {
+                    None => ("kinds", "All kinds"),
+                    Some(WorkKind::Issue) => ("issue", "Issues"),
+                    Some(WorkKind::PullRequest) => ("pull_request", "Pull requests"),
                 };
-                row = row.child(choice(
-                    kind.as_str(),
+                kinds = kinds.child(filter_choice(
+                    id,
                     name,
-                    self.kind == Some(*kind),
-                    Self {
-                        kind: Some(*kind),
-                        ..self.clone()
+                    move || filter.with(|f| f.kind == kind),
+                    move || {
+                        picker.set(false);
+                        filters.set(Self {
+                            kind,
+                            ..filter.get_untracked()
+                        });
                     },
                 ));
             }
+            row = row.child(kinds);
         }
-        if self.source.is_some() || self.kind.is_some() {
-            row = row.child(choice("clear", "Clear filters", false, Self::default()));
-        }
-        row
+        row.child(when(
+            move || filter.with(|f| f.source.is_some() || f.kind.is_some()),
+            move || {
+                button()
+                    .test_id("wq-filter-clear")
+                    .accessibility_label("Clear filters")
+                    .on_press(move || {
+                        picker.set(false);
+                        filters.set(Self::default());
+                    })
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(palette::control_bg())
+                    .hover(|s| s.opacity(0.8))
+                    .child(
+                        text("Clear filters")
+                            .text_size(px(12.0))
+                            .text_color(palette::text_primary()),
+                    )
+            },
+        ))
     }
+}
+
+fn filter_choice(
+    id: &str,
+    label: &str,
+    active: impl Fn() -> bool + Clone + 'static,
+    on_pick: impl Fn() + 'static,
+) -> nsh_base::ToggleElement {
+    nsh_base::toggle()
+        .test_id(&format!("wq-filter-{id}"))
+        .focus_visible(factory_ui_common::controls::focus_ring)
+        .accessibility_label(label.to_owned())
+        .max_w(relative(1.0))
+        .pressed(active.clone())
+        .on_change(move |_: &bool| on_pick())
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(7.0))
+        .bg(palette::control_bg())
+        .pressed_style(|s| s.bg(palette::nav_active_bg()))
+        .hover(|s| s.opacity(0.8))
+        .child(
+            text(label.to_owned())
+                .shrink_and_truncate_middle()
+                .text_size(px(12.0))
+                .style_when(active.clone(), |s| s.font_weight(FontWeight::SEMIBOLD))
+                .text_color(move || {
+                    if active() {
+                        palette::nav_active_fg()
+                    } else {
+                        palette::text_primary()
+                    }
+                }),
+        )
 }
 
 /// Resolve module names and capabilities once per render, including kinds
 /// that have no work in the current listing.
+#[derive(Clone, PartialEq)]
 struct QueueLabels {
     names: BTreeMap<ProjectSourceId, String>,
     kinds: BTreeSet<WorkKind>,

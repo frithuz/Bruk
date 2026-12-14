@@ -871,7 +871,6 @@ impl AppState {
                 workflows_import_drawer_open: false,
                 workflows_editing_selected: false,
                 workflows_run_open: false,
-                workflows_more_menu_open: false,
             },
             editors: WorkflowEditors {
                 active_workflow_editor_key,

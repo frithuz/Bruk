@@ -153,8 +153,8 @@ fn surface() -> impl IntoElement {
                         .flex_1()
                         .min_w(px(0.))
                         .child(
-                            view()
-                                .flex_row()
+                            nsh_base::toolbar()
+                                .accessibility_label("Documentation navigation")
                                 .h(px(46.))
                                 .items_center()
                                 .px(px(16.))

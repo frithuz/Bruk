@@ -25,11 +25,11 @@ use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 /// Right-hand toolbar controls rendered in the main window header while viewing Inbox.
 pub fn inbox_header_controls() -> impl IntoElement {
-    view()
+    nsh_base::toolbar_group()
+        .accessibility_label("Inbox")
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .window_drag(false)
         .child(inbox_filter_segmented_control())
         .child(when(factory_flags::run_pause, pause_all_agents_button))
 }
@@ -82,7 +82,7 @@ fn bind_inbox_shortcuts() {
 // --- Toolbar Controls -------------------------------------------------------------------
 
 fn inbox_filter_segmented_control() -> impl IntoElement {
-    let mut track = view()
+    let mut track = nsh_base::toggle_group()
         .flex_row()
         .items_center()
         .h(px(30.0))
@@ -117,7 +117,7 @@ fn inbox_filter_segment(filter: InboxFilter) -> impl IntoElement {
     )
     .test_id(test_id)
     .accessibility_label(filter.label())
-    .on_press(move || store::set_inbox_filter(filter))
+    .on_change(move |_: &bool| store::set_inbox_filter(filter))
 }
 
 fn pause_all_agents_button() -> impl IntoElement {
@@ -520,15 +520,20 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
 // --- Right Detail Pane ------------------------------------------------------------------
 
 fn inbox_detail_pane() -> impl IntoElement {
+    // Draft changes share the Inbox signal. Keep the question's radio group
+    // mounted while its selection changes so the next arrow stays in it.
+    let pending = computed(store::inbox_selected_pending);
+    let feedback = computed(store::inbox_feedback);
+    let waiting = computed(store::inbox_waiting_rules_open);
     view()
         .test_id("inbox-detail-pane")
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
         .bg(palette::card_bg())
-        .child(dynamic(|| {
-            if let Some(req) = store::inbox_selected_pending() {
-                pending_detail_surface(&req).into_element()
+        .child(dynamic(move || {
+            if let Some(req) = pending.get() {
+                pending_detail_surface(&req, feedback.get(), waiting.get()).into_element()
             } else if let Some(ans) = store::inbox_selected_answered() {
                 answered_detail_surface(&ans).into_element()
             } else {
@@ -660,10 +665,11 @@ fn answered_detail_surface(item: &AnsweredInboxItem) -> impl IntoElement {
     )
 }
 
-fn pending_detail_surface(req: &AttentionRequest) -> impl IntoElement {
-    let feedback = store::inbox_feedback();
-    let waiting_rules_open = store::inbox_waiting_rules_open();
-
+fn pending_detail_surface(
+    req: &AttentionRequest,
+    feedback: Option<String>,
+    waiting_rules_open: bool,
+) -> impl IntoElement {
     let mut body = view().p(px(26.0)).gap(px(16.0)).child(detail_header(req));
 
     if let Some(msg) = feedback {
@@ -891,7 +897,6 @@ fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) 
     let edited_command = store::inbox_edited_command();
     let always_allow_open = store::inbox_always_allow_open();
     let always_allow_pattern = store::inbox_always_allow_pattern();
-    let note_draft = store::inbox_note_draft();
 
     let mut risk_row = view().flex_row().flex_wrap().items_center().gap(px(7.0));
     for tag in &detail.risk_tags {
@@ -1206,7 +1211,6 @@ fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) 
         .child(note_to_agent_section(
             "(sent with Deny, optional)",
             &req.note_placeholder,
-            note_draft,
         ))
         .into_element()
 }
@@ -1396,33 +1400,33 @@ fn always_allow_scope_button(scope: AlwaysAllowScope) -> impl IntoElement {
 // --- Question Detail --------------------------------------------------------------------
 
 fn question_detail_section(req: &AttentionRequest, detail: &QuestionDetail) -> impl IntoElement {
-    let chosen = store::inbox_question_choice();
-    let note_draft = store::inbox_note_draft();
+    let chosen = computed(store::inbox_question_choice);
 
-    let mut options_col = view().gap(px(8.0));
+    let mut options_col = nsh_base::radio_group()
+        .accessibility_label(detail.prompt.clone())
+        .gap(px(8.0));
     for opt in &detail.options {
-        let is_selected = chosen.as_deref() == Some(opt.label.as_str());
+        let option = opt.label.clone();
+        let is_selected = move || chosen.get().as_ref() == Some(&option);
         let label = opt.label.clone();
         let test_id = format!("inbox-question-opt-{}", opt.id);
 
         options_col = options_col.child(
-            button()
+            nsh_base::radio()
+                .checked(is_selected)
+                .focus_visible(factory_ui_common::controls::focus_ring)
                 .test_id(&test_id)
                 .accessibility_label(opt.label.clone())
-                .on_press(move || store::set_inbox_question_choice(label.clone()))
+                .on_change(move |_: &bool| store::set_inbox_question_choice(label.clone()))
                 .w_full()
                 .p(px(12.0))
                 .rounded(px(9.0))
                 .border_1()
-                .border_color(if is_selected {
-                    palette::card_selected_border()
-                } else {
-                    palette::border_color()
-                })
-                .bg(if is_selected {
-                    palette::card_selected_bg()
-                } else {
-                    palette::control_bg()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .checked_style(|s| {
+                    s.border_color(palette::card_selected_border())
+                        .bg(palette::card_selected_bg())
                 })
                 .items_start()
                 .gap(px(3.0))
@@ -1541,15 +1545,12 @@ fn question_detail_section(req: &AttentionRequest, detail: &QuestionDetail) -> i
         .child(note_to_agent_section(
             "(custom answer, optional)",
             &req.note_placeholder,
-            note_draft,
         ))
 }
 
 // --- Review Gate Detail -----------------------------------------------------------------
 
 fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl IntoElement {
-    let note_draft = store::inbox_note_draft();
-
     let mut files_list = view().gap(px(6.0));
     for file in &detail.files {
         files_list = files_list.child(review_file_row(
@@ -1726,11 +1727,7 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
         .child(summary_card)
         .child(lane_choices)
         .child(actions)
-        .child(note_to_agent_section(
-            note_label,
-            &req.note_placeholder,
-            note_draft,
-        ))
+        .child(note_to_agent_section(note_label, &req.note_placeholder))
 }
 
 /// A file a review shows: its path, and how many lines it gained and lost. A path too long for
@@ -2166,8 +2163,6 @@ fn loop_exhausted_detail_section(
     req: &AttentionRequest,
     detail: &LoopExhaustedDetail,
 ) -> impl IntoElement {
-    let note_draft = store::inbox_note_draft();
-
     let mut attempts_col = view().gap(px(6.0));
     for attempt in &detail.attempts {
         attempts_col = attempts_col.child(
@@ -2288,13 +2283,12 @@ fn loop_exhausted_detail_section(
         .child(note_to_agent_section(
             "(guidance for next attempt, optional)",
             &req.note_placeholder,
-            note_draft,
         ))
 }
 
 // --- Shared Note Input, Waiting Rules, Footer Bars --------------------------------------
 
-fn note_to_agent_section(hint: &str, placeholder: &str, value: String) -> impl IntoElement {
+fn note_to_agent_section(hint: &str, placeholder: &str) -> impl IntoElement {
     view()
         .gap(px(6.0))
         .child(
@@ -2318,7 +2312,7 @@ fn note_to_agent_section(hint: &str, placeholder: &str, value: String) -> impl I
             input("Note to the agent")
                 .test_id("inbox-note-input")
                 .placeholder(placeholder.to_owned())
-                .value(value)
+                .value(store::inbox_note_draft)
                 .on_change(|next: &str| store::set_inbox_note_draft(next.to_owned()))
                 .h(px(36.0))
                 .px(px(12.0))

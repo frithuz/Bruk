@@ -350,12 +350,11 @@ pub use workflows_overview::{
     open_workflows_for_project, open_workflows_run_form, reload_active_project_catalog,
     reset_workflows_filters, select_workflow_overview, selected_workflow_overview_id,
     set_workflows_editing_selected, set_workflows_filter, set_workflows_import_drawer_open,
-    set_workflows_more_menu_open, set_workflows_new_drawer_open, set_workflows_search,
-    set_workflows_sort, toggle_overview_workflow_draft, toggle_workflows_inspector,
-    update_selected_overview_workflow, workflows_editing_selected, workflows_filter,
-    workflows_import_drawer_open, workflows_inspector_visible, workflows_more_menu_open,
-    workflows_new_drawer_open, workflows_overview_for_project, workflows_run_open,
-    workflows_search, workflows_sort,
+    set_workflows_new_drawer_open, set_workflows_search, set_workflows_sort,
+    toggle_overview_workflow_draft, toggle_workflows_inspector, update_selected_overview_workflow,
+    workflows_editing_selected, workflows_filter, workflows_import_drawer_open,
+    workflows_inspector_visible, workflows_new_drawer_open, workflows_overview_for_project,
+    workflows_run_open, workflows_search, workflows_sort,
 };
 pub use workspace::{
     WorkspaceHealth, WorkspaceInboxItem, WorkspaceIntake, WorkspaceQueue, WorkspaceRunCounts,

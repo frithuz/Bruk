@@ -2,7 +2,7 @@
 //! strip, starter template cards, inline create/import drawers, and right-hand workflow inspector
 //! matching `12 Workflows.png`.
 
-use factory_ui_common::controls::{button, input, segment, select};
+use factory_ui_common::controls::{button, focus_ring, input, segment, select};
 use factory_workflows::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, UnloadedDefinition, WorkflowNowTone,
     WorkflowOverviewEntry, WorkflowRecentRun, WorkflowStepGroup, WorkflowStepPreview,
@@ -48,11 +48,11 @@ const STEP_NAME_MIN_WIDTH: f32 = 120.0;
 
 /// Header bar controls shown on the right when `ActiveView::Workflows` is active.
 pub fn workflows_header_controls() -> impl IntoElement {
-    view()
+    nsh_base::toolbar_group()
+        .accessibility_label("Workflow actions")
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .window_drag(false)
         .child(
             view()
                 .h(px(30.0))
@@ -179,47 +179,56 @@ pub fn workflows_view() -> impl IntoElement {
         .min_w(px(0.0))
         .flex_row()
         .bg(palette::canvas_bg())
-        .child(scroll().flex_1().min_w(px(0.0)).child(dynamic(move || {
-            let overview = store::active_workflows_overview();
-            let filter = store::workflows_filter();
-            let sort = store::workflows_sort();
-            let search = store::workflows_search();
-            let rows = overview.filtered_and_sorted(filter, sort, &search);
-            let selected_id = store::selected_workflow_overview_id()
-                .filter(|id| overview.workflow(id).is_some())
-                .or_else(|| rows.first().map(|w| w.id.clone()))
-                .or_else(|| overview.default_selected_id());
-            let new_open = store::workflows_new_drawer_open();
-            let import_open = store::workflows_import_drawer_open();
-            let unloaded = store::active_project_unloaded_definitions();
+        .child(
+            scroll().flex_1().min_w(px(0.0)).child(
+                // Keep the controls mounted when filtering redraws the table.
+                view()
+                    .flex_1()
+                    .p(px(18.0))
+                    .gap(px(14.0))
+                    .child(dynamic(|| {
+                        let unloaded = store::active_project_unloaded_definitions();
+                        (!unloaded.is_empty()).then(|| unloaded_banner(&unloaded))
+                    }))
+                    .child(filter_and_sort_bar())
+                    .child(dynamic(move || {
+                        let overview = store::active_workflows_overview();
+                        let filter = store::workflows_filter();
+                        let sort = store::workflows_sort();
+                        let search = store::workflows_search();
+                        let rows = overview.filtered_and_sorted(filter, sort, &search);
+                        let selected_id = store::selected_workflow_overview_id()
+                            .filter(|id| overview.workflow(id).is_some())
+                            .or_else(|| rows.first().map(|w| w.id.clone()))
+                            .or_else(|| overview.default_selected_id());
+                        let new_open = store::workflows_new_drawer_open();
+                        let import_open = store::workflows_import_drawer_open();
+                        let mut body = view().gap(px(14.0));
 
-            let mut body = view().flex_1().p(px(18.0)).gap(px(14.0));
-            if !unloaded.is_empty() {
-                body = body.child(unloaded_banner(&unloaded));
-            }
-            body = body.child(filter_and_sort_bar());
+                        if new_open {
+                            body =
+                                body.child(new_workflow_drawer(new_name, new_desc, new_is_draft));
+                        }
 
-            if new_open {
-                body = body.child(new_workflow_drawer(new_name, new_desc, new_is_draft));
-            }
+                        if import_open && factory_flags::workflow_overview_actions() {
+                            body = body.child(import_workflow_drawer(import_path));
+                        }
 
-            if import_open && factory_flags::workflow_overview_actions() {
-                body = body.child(import_workflow_drawer(import_path));
-            }
+                        let total_workflows = overview.workflows.len();
+                        body = body.child(workflows_table_card(
+                            &rows,
+                            total_workflows,
+                            selected_id.as_deref(),
+                        ));
+                        if total_workflows > 0 {
+                            body = body.child(run_outcome_legend());
+                        }
+                        body = body.child(templates_section());
 
-            let total_workflows = overview.workflows.len();
-            body = body.child(workflows_table_card(
-                &rows,
-                total_workflows,
-                selected_id.as_deref(),
-            ));
-            if total_workflows > 0 {
-                body = body.child(run_outcome_legend());
-            }
-            body = body.child(templates_section());
-
-            body
-        })))
+                        body
+                    })),
+            ),
+        )
         .child(when(store::workflows_inspector_visible, move || {
             inspector_panel(edit_name, edit_desc, edit_is_draft)
         }))
@@ -292,7 +301,8 @@ fn filter_and_sort_bar() -> impl IntoElement {
 }
 
 fn filter_segmented_control() -> impl IntoElement {
-    let mut track = view()
+    let mut track = nsh_base::toggle_group()
+        .axis(nsh_core::geometry::Axis::Horizontal)
         .flex_row()
         .items_center()
         .h(px(30.0))
@@ -313,7 +323,7 @@ fn filter_segment(filter: WorkflowsFilter) -> impl IntoElement {
     segment(filter.label(), is_active)
         .test_id(filter.test_id())
         .accessibility_label(filter.label())
-        .on_press(move || store::set_workflows_filter(filter))
+        .on_change(move |_: &bool| store::set_workflows_filter(filter))
 }
 
 fn sort_dropdown() -> impl IntoElement {
@@ -1133,7 +1143,6 @@ fn inspector_panel(
             let selected = resolve_selected_workflow(&overview);
             let editing = store::workflows_editing_selected();
             let run_open = store::workflows_run_open();
-            let more_open = store::workflows_more_menu_open();
 
             let Some(workflow) = selected else {
                 return view().p(px(18.0)).child(
@@ -1143,15 +1152,10 @@ fn inspector_panel(
                 );
             };
 
-            let mut panel = view().p(px(16.0)).gap(px(14.0)).child(inspector_header(
-                &workflow,
-                editing,
-                run_open,
-                more_open,
-                edit_name,
-                edit_desc,
-                edit_is_draft,
-            ));
+            let mut panel = view()
+                .p(px(16.0))
+                .gap(px(14.0))
+                .child(inspector_header(&workflow, run_open));
 
             if editing && factory_flags::workflow_overview_actions() {
                 panel = panel.child(inspector_edit_card(
@@ -1174,10 +1178,6 @@ fn inspector_panel(
                 ));
             }
 
-            if more_open {
-                panel = panel.child(inspector_more_menu(&workflow));
-            }
-
             panel = panel
                 .child(inspector_steps_section(&workflow))
                 .child(inspector_metadata_section(&workflow))
@@ -1193,15 +1193,7 @@ fn resolve_selected_workflow(overview: &ProjectWorkflowsOverview) -> Option<Work
         .or_else(|| overview.workflows.first().cloned())
 }
 
-fn inspector_header(
-    workflow: &WorkflowOverviewEntry,
-    _editing: bool,
-    run_open: bool,
-    more_open: bool,
-    _edit_name: Signal<String>,
-    _edit_desc: Signal<String>,
-    _edit_is_draft: Signal<bool>,
-) -> impl IntoElement {
+fn inspector_header(workflow: &WorkflowOverviewEntry, run_open: bool) -> impl IntoElement {
     let wf_id_for_editor = workflow.id.clone();
     let wf_id_for_run = workflow.id.clone();
     // A workflow switched off, or held back from new runs (BRUK-106), says why, and Run… waits
@@ -1254,7 +1246,8 @@ fn inspector_header(
                 .text_color(palette::text_muted()),
         )
         .child(
-            view()
+            nsh_base::toolbar()
+                .accessibility_label("Selected workflow actions")
                 .mt(px(8.0))
                 .flex_row()
                 .items_center()
@@ -1312,23 +1305,7 @@ fn inspector_header(
                                 .text_color(palette::text_primary()),
                         ),
                 )
-                .child(
-                    button()
-                        .test_id("wfo-inspector-more")
-                        .accessibility_label("More workflow actions")
-                        .on_press(move || store::set_workflows_more_menu_open(!more_open))
-                        .w(px(29.0))
-                        .h(px(29.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.8))
-                        .child(icons::more_horizontal(palette::text_secondary())),
-                ),
+                .child(inspector_more_menu(workflow)),
         )
         .child(off.map_or_else(
             || view().into_element(),
@@ -1483,77 +1460,101 @@ fn inspector_edit_card(
         )
 }
 
-fn inspector_more_menu(workflow: &WorkflowOverviewEntry) -> impl IntoElement {
-    let wf_id_delete = workflow.id.clone();
-
-    let mut menu = view()
-        .p(px(6.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_inset_bg())
-        .gap(px(2.0));
-    // These only change the overview kept in memory so far; Delete removes the workflow's file.
-    if factory_flags::workflow_overview_actions() {
-        let wf_id_dup = workflow.id.clone();
-        let wf_id_draft = workflow.id.clone();
-        let wf_id_export = workflow.id.clone();
-        let draft_action_label = if workflow.is_draft {
-            "Publish workflow"
-        } else {
-            "Move to draft"
-        };
-        menu = menu
-            .child(menu_action_row(
-                "wfo-action-duplicate",
-                "Duplicate workflow",
-                false,
-                move || store::duplicate_overview_workflow(&wf_id_dup),
-            ))
-            .child(menu_action_row(
-                "wfo-action-toggle-draft",
-                draft_action_label,
-                false,
-                move || store::toggle_overview_workflow_draft(&wf_id_draft),
-            ))
-            .child(menu_action_row(
-                "wfo-action-export",
-                "Export .bruk-workflow",
-                false,
-                move || store::export_overview_workflow(&wf_id_export),
-            ));
-    }
-    menu.child(menu_action_row(
-        "wfo-action-delete",
-        "Delete workflow",
-        true,
-        move || store::delete_overview_workflow(&wf_id_delete),
-    ))
-}
-
-fn menu_action_row(
-    test_id: &'static str,
-    label: &'static str,
-    destructive: bool,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    button()
-        .test_id(test_id)
-        .accessibility_label(label)
-        .on_press(on_press)
-        .px(px(9.0))
-        .py(px(6.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(palette::subtle_surface_bg()))
-        .active(|s| s.opacity(0.8))
+fn inspector_more_menu(workflow: &WorkflowOverviewEntry) -> impl IntoElement + use<> {
+    let id = workflow.id.clone();
+    let draft_action = if workflow.is_draft {
+        "Publish workflow"
+    } else {
+        "Move to draft"
+    };
+    type Action = (&'static str, &'static str, fn(&str));
+    let actions: [Action; 4] = [
+        (
+            "wfo-action-duplicate",
+            "Duplicate workflow",
+            store::duplicate_overview_workflow,
+        ),
+        (
+            "wfo-action-toggle-draft",
+            draft_action,
+            store::toggle_overview_workflow_draft,
+        ),
+        (
+            "wfo-action-export",
+            "Export .bruk-workflow",
+            store::export_overview_workflow,
+        ),
+        (
+            "wfo-action-delete",
+            "Delete workflow",
+            store::delete_overview_workflow,
+        ),
+    ];
+    let first = if factory_flags::workflow_overview_actions() {
+        0
+    } else {
+        actions.len() - 1
+    };
+    let count = (actions.len() - first) as u32;
+    nsh_base::menu()
+        .align(Align::End)
+        .offset(px(4.0))
+        .popup_class("rounded-lg border border-border bg-popover p-1 shadow-md")
+        .trigger(
+            view()
+                .role(AccessibilityRole::Button)
+                .focus_visible(focus_ring)
+                .test_id("wfo-inspector-more")
+                .label("More workflow actions")
+                .w(px(29.0))
+                .h(px(29.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .active(|s| s.opacity(0.8))
+                .child(icons::more_horizontal(palette::text_secondary())),
+        )
         .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if destructive {
-                    palette::destructive_text()
-                } else {
-                    palette::text_primary()
+            nsh_base::menu_list()
+                .count(count)
+                .w(px(186.0))
+                .h(px(30.0 * count as f32))
+                .render_item(move |entry: &nsh_base::MenuListEntry| {
+                    let (test_id, label, action) = actions[first + entry.index as usize];
+                    let id = id.clone();
+                    let destructive = test_id == "wfo-action-delete";
+                    nsh_base::menu_item()
+                        .test_id(test_id)
+                        .accessibility_label(label)
+                        .destructive(destructive)
+                        .on_select(move || {
+                            // Browsing or dismissing the menu leaves a draft form untouched.
+                            store::set_workflows_editing_selected(false);
+                            store::close_workflows_run_form();
+                            action(&id);
+                        })
+                        .h(px(30.0))
+                        .focus(|s| s.bg(palette::card_selected_bg()))
+                        .focus_visible(focus_ring)
+                        .px(px(9.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(palette::subtle_surface_bg()))
+                        .active(|s| s.opacity(0.8))
+                        .child(
+                            text(label)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if destructive {
+                                    palette::destructive_text()
+                                } else {
+                                    palette::text_primary()
+                                }),
+                        )
                 }),
         )
 }

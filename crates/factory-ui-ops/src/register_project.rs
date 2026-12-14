@@ -81,7 +81,8 @@ pub fn register_project_view() -> impl IntoElement {
                     )),
             )
             .child(
-                view()
+                nsh_base::tabs()
+                    .accessibility_label("Registration method")
                     .flex_row()
                     .gap(px(2.0))
                     .p(px(2.0))
@@ -123,7 +124,8 @@ fn mode_button(
     id: &'static str,
     label: &'static str,
 ) -> impl IntoElement {
-    button()
+    nsh_base::tab()
+        .focus_visible(factory_ui_common::controls::focus_ring)
         .test_id(id)
         .accessibility_label(label)
         .selected(move || mode.get() == value)

@@ -63,9 +63,37 @@ impl Help {
 
 fn palette(app: &mut App, query: &str, command: &str) {
     app.press_key("mod+k").unwrap();
-    app.wait_for("id:command-palette-input").unwrap();
-    app.type_text("id:command-palette-input", query).unwrap();
+    app.wait_for("label:Search commands").unwrap();
+    app.type_text("label:Search commands", query).unwrap();
     app.press(&format!("id:palette-{command}")).unwrap();
+}
+
+#[test]
+fn command_search_keeps_focus_and_only_return_activates_the_highlight() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = start_with_db(tmp.path().join("empty.db"));
+    app.press_key("tab").unwrap(); // Toggle Sidebar
+    app.press_key("mod+k").unwrap();
+    app.wait_for("role:dialog[Command Palette]").unwrap();
+    app.wait_for("role:listbox[Commands]").unwrap();
+    let field = "label:Search commands";
+    app.press_key("down").unwrap();
+    assert_eq!(
+        app.screen().active_descendant(field).unwrap(),
+        Some(app.screen().id("role:option[Go to Inbox]").unwrap())
+    );
+    assert!(app.screen().selected("id:sidebar-dashboard-btn").unwrap());
+    app.type_text(field, "no such command").unwrap();
+    app.wait_for("text:/No commands match/").unwrap();
+    assert_eq!(app.screen().active_descendant(field).unwrap(), None);
+    app.press_key("enter").unwrap();
+    assert!(app.screen().matches("id:command-palette").unwrap());
+    app.press_key("escape").unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
+    app.press_key("escape").unwrap();
+    assert!(!app.screen().matches("id:command-palette").unwrap());
+    app.press_key("space").unwrap();
+    assert!(!app.screen().matches("id:sidebar").unwrap());
 }
 
 #[test]
@@ -121,11 +149,63 @@ fn palette_refocuses_the_reader_and_close_tracks_the_front_window() {
     assert!(!app.quit());
 }
 
+fn selected_topic(app: &App, id: &str) -> bool {
+    let title = factory_manual::page(id).unwrap().title;
+    let tree = app
+        .screen()
+        .accessibility(Some("role:tree[Contents]"))
+        .unwrap()
+        .unwrap();
+    tree.children
+        .iter()
+        .any(|row| row.selected && row.name == title)
+}
+
 fn reader(tmp: &TempDir) -> App {
     let mut app = start_with_db(tmp.path().join("manual.db"));
     palette(&mut app, "docs", "documentation");
     app.wait_for("id:docs-heading-using-bruk").unwrap();
     app
+}
+
+#[test]
+fn contents_are_one_tab_stop_and_arrows_select_and_disclose_nested_pages() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    app.wait_for("role:tree[Contents]").unwrap();
+    app.wait_for("role:toolbar[Documentation navigation]")
+        .unwrap();
+    app.press_key("mod+f").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("down").unwrap();
+    assert!(selected_topic(&app, "projects"));
+    let projects = "role:treeitem[Projects and the Bruk folder]";
+    assert_eq!(
+        app.screen().accessibility_state(projects).unwrap().expanded,
+        Some(false)
+    );
+    app.press_key("right").unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(projects).unwrap().expanded,
+        Some(true)
+    );
+    app.press_key("right").unwrap();
+    let first = factory_manual::page("projects")
+        .unwrap()
+        .children()
+        .next()
+        .unwrap();
+    assert!(selected_topic(&app, first.id));
+    app.press_key("left").unwrap();
+    app.press_key("left").unwrap();
+    assert!(selected_topic(&app, "projects"));
+    assert_eq!(
+        app.screen().accessibility_state(projects).unwrap().expanded,
+        Some(false)
+    );
+    app.press_key("shift+tab").unwrap();
+    app.press_key("p").unwrap();
+    assert_eq!(app.screen().input_text(SEARCH).unwrap(), Some("p"));
 }
 
 #[test]
@@ -158,11 +238,7 @@ fn contents_reach_every_page_once_and_indexes_open_separately() {
     app.press("id:docs-topic-modules/agent-providers/sessions")
         .unwrap();
     app.wait_for("id:docs-heading-agent-sessions").unwrap();
-    assert!(
-        app.screen()
-            .selected("id:docs-topic-modules/agent-providers/sessions")
-            .unwrap()
-    );
+    assert!(selected_topic(&app, "modules/agent-providers/sessions"));
     if let Some(page) = factory_manual::PAGES.iter().find(|p| p.headings.len() == 1) {
         app.press(&format!("id:docs-topic-{}", page.id)).unwrap();
         assert!(!app.screen().matches("id:docs-outline").unwrap());
@@ -211,11 +287,7 @@ fn links_and_history_restore_the_reading_position() {
         .unwrap();
     app.wait_for("id:docs-heading-failure-and-bounded-retries")
         .unwrap();
-    assert!(
-        app.screen()
-            .selected("id:docs-topic-workflows/statecharts")
-            .unwrap()
-    );
+    assert!(selected_topic(&app, "workflows/statecharts"));
     app.press("id:docs-outline").unwrap();
     app.press("role:option[Failure and bounded retries]")
         .unwrap();
@@ -249,7 +321,7 @@ fn outside_links_stay_here_and_nested_links_resolve_from_their_page() {
         .unwrap();
     app.press("id:docs-dismiss").unwrap();
     app.press("id:docs-back").unwrap();
-    assert!(app.screen().selected("id:docs-topic-index").unwrap());
+    assert!(selected_topic(&app, "index"));
     app.press("id:docs-toggle-modules").unwrap();
     app.press("id:docs-toggle-modules/agent-providers").unwrap();
     app.press("id:docs-topic-modules/agent-providers/settings")
@@ -258,11 +330,7 @@ fn outside_links_stay_here_and_nested_links_resolve_from_their_page() {
         .unwrap();
     app.wait_for("id:docs-heading-picking-one-of-bruks-secrets")
         .unwrap();
-    assert!(
-        app.screen()
-            .selected("id:docs-topic-modules/settings-panes")
-            .unwrap()
-    );
+    assert!(selected_topic(&app, "modules/settings-panes"));
 }
 
 #[test]
@@ -289,39 +357,52 @@ fn same_page_visits_restore_offsets_without_recording_scrolls() {
     assert_eq!(heading_top(&app, "parallel-blocks"), second);
 }
 
-const SEARCH: &str = "id:docs-search";
+const SEARCH: &str = "label:Search the manual";
 fn query(app: &mut App, q: &str) {
     app.clear(SEARCH).unwrap();
     app.type_text(SEARCH, q).unwrap();
 }
 
-fn check_results(app: &App, q: &str, limit: usize) {
-    let expected = factory_manual::search(q, limit);
-    let ids = app
-        .screen()
-        .layout_nodes()
+fn check_results(app: &mut App, q: &str, limit: usize) {
+    let expected = factory_manual::search(q, limit + 1);
+    let mut selectors = expected
         .iter()
-        .filter_map(|node| {
-            node.test_id
-                .as_deref()?
-                .strip_prefix("docs-hit-")
-                .map(String::from)
-        })
+        .take(limit)
+        .map(|hit| format!("id:docs-hit-{}#{}", hit.page.id, hit.heading.id))
         .collect::<Vec<_>>();
-    assert_eq!(
-        ids,
-        expected
-            .iter()
-            .map(|h| format!("{}#{}", h.page.id, h.heading.id))
-            .collect::<Vec<_>>()
-    );
-    for hit in expected {
-        assert!(
-            app.screen().texts().contains(&hit.excerpt.as_str()),
-            "{}",
-            hit.excerpt
-        );
+    if expected.len() > limit {
+        selectors.push("id:docs-more".to_owned());
     }
+    // A command list virtualizes its cells. Walk the results in keyboard
+    // order from the current highlight and check the excerpt of each.
+    app.press_key("mod+f").unwrap();
+    let current = app.screen().active_descendant(SEARCH).unwrap().unwrap();
+    let start = selectors
+        .iter()
+        .position(|s| app.screen().press_target(s).unwrap() == Some(current))
+        .unwrap();
+    for step in 0..selectors.len() {
+        let i = (start + step) % selectors.len();
+        let target = app.screen().press_target(&selectors[i]).unwrap().unwrap();
+        assert_eq!(
+            app.screen().active_descendant(SEARCH).unwrap(),
+            Some(target),
+            "{}",
+            selectors[i]
+        );
+        if i < limit {
+            assert!(
+                app.screen().texts().contains(&expected[i].excerpt.as_str()),
+                "{}",
+                expected[i].excerpt
+            );
+        }
+        app.press_key("down").unwrap();
+    }
+    assert_eq!(
+        app.screen().active_descendant(SEARCH).unwrap(),
+        app.screen().press_target(&selectors[start]).unwrap()
+    );
 }
 
 #[test]
@@ -338,7 +419,7 @@ fn search_keeps_the_shared_order_and_query_across_visits() {
         "How do I retry a failed check?",
     ] {
         query(&mut app, q);
-        check_results(&app, q, 8);
+        check_results(&mut app, q, 8);
     }
     let q = "How do I retry a failed check?";
     let hits = factory_manual::search(q, 8);
@@ -356,13 +437,9 @@ fn search_keeps_the_shared_order_and_query_across_visits() {
     app.press("id:docs-hit-workflows/statecharts#failure-and-bounded-retries")
         .unwrap();
     assert!((80.0..740.0).contains(&heading_top(&app, "failure-and-bounded-retries")));
-    check_results(&app, q, 8);
+    check_results(&mut app, q, 8);
     app.press_key("escape").unwrap();
-    assert!(
-        app.screen()
-            .selected("id:docs-topic-workflows/statecharts")
-            .unwrap()
-    );
+    assert!(selected_topic(&app, "workflows/statecharts"));
 }
 
 #[test]
@@ -373,22 +450,28 @@ fn misses_and_more_results_leave_the_article_alone() {
     for _ in 1..8 {
         app.press_key("down").unwrap();
     }
-    let last = factory_manual::search("workflow", 8).pop().unwrap();
-    let last = format!("id:docs-hit-{}#{}", last.page.id, last.heading.id);
-    assert!(app.screen().selected(&last).unwrap());
+    let hit = factory_manual::search("workflow", 8).pop().unwrap();
+    let last = format!("id:docs-hit-{}#{}", hit.page.id, hit.heading.id);
+    let selected = format!("role:option[{} — {}]", hit.page.title, hit.heading.text);
+    assert_eq!(
+        app.screen().active_descendant(SEARCH).unwrap(),
+        Some(app.screen().id(&selected).unwrap())
+    );
     Layout::of(app.screen()).assert_inside(&last, "id:docs-results");
     app.press("id:docs-more").unwrap();
-    check_results(&app, "workflow", 16);
     let next = factory_manual::search("workflow", 9).pop().unwrap();
-    Layout::of(app.screen()).assert_inside(
-        &format!("id:docs-hit-{}#{}", next.page.id, next.heading.id),
-        "id:docs-results",
+    let next = format!("id:docs-hit-{}#{}", next.page.id, next.heading.id);
+    assert_eq!(
+        app.screen().active_descendant(SEARCH).unwrap(),
+        app.screen().press_target(&next).unwrap()
     );
+    Layout::of(app.screen()).assert_inside(&next, "id:docs-results");
+    check_results(&mut app, "workflow", 16);
     query(&mut app, "nohitsforthisterm");
     app.wait_for("text:/No matches/").unwrap();
     assert!(!app.screen().enabled("id:docs-back").unwrap());
     app.press("id:docs-clear").unwrap();
-    assert!(app.screen().selected("id:docs-topic-index").unwrap());
+    assert!(selected_topic(&app, "index"));
 }
 
 fn paste_reference(app: &mut App, uri: &str) {
@@ -404,11 +487,7 @@ fn check_reference(app: &mut App, uri: &str) {
     let Some(factory_manual::Link::Manual(page, heading)) = factory_manual::citation(uri) else {
         panic!("invalid reference {uri}");
     };
-    assert!(
-        app.screen()
-            .selected(&format!("id:docs-topic-{}", page.id))
-            .unwrap()
-    );
+    assert!(selected_topic(app, page.id));
     Layout::of(app.screen())
         .assert_inside(&format!("id:docs-topic-{}", page.id), "id:docs-contents");
     if let Some(h) = heading {
@@ -505,7 +584,7 @@ fn help_shortcuts_reuse_the_reader_and_preserve_search_and_history() {
         query(&mut app, "intake settings");
         help.choose(&mut app, title);
         assert!(app.window_state("documentation").unwrap().unwrap().focused);
-        check_results(&app, "intake settings", 8);
+        check_results(&mut app, "intake settings", 8);
         app.press("id:docs-clear").unwrap();
         check_reference(&mut app, reference);
         app.press("id:docs-back").unwrap();
@@ -526,11 +605,7 @@ fn installed_manual_opens_each_public_page_and_every_repeated_heading() {
             p.markdown
         );
         paste_reference(&mut app, p.uri);
-        assert!(
-            app.screen()
-                .selected(&format!("id:docs-topic-{}", p.id))
-                .unwrap()
-        );
+        assert!(selected_topic(&app, p.id));
         let nodes = app.screen().layout_nodes();
         let groups = nodes
             .iter()

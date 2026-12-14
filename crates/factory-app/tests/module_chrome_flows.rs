@@ -185,8 +185,7 @@ fn module_commands_run_from_the_palette_shortcuts_toolbar_and_status_bar() {
     assert!(app.screen().shows("Steal the Palette Key"));
     assert!(ran.all().iter().all(|request| request.command != "steal"));
 
-    app.type_text("id:command-palette-input", "refresh")
-        .unwrap();
+    app.type_text("label:Search commands", "refresh").unwrap();
     app.wait_for_within("Sync Deploy Status", std::time::Duration::from_secs(2))
         .unwrap();
     assert!(!app.screen().shows("Go to Dashboard"));
@@ -272,8 +271,10 @@ fn module_chrome_follows_what_the_window_shows() {
     );
 
     app.press("id:wf-header-search").unwrap();
+    app.wait_for("Switch to Diff tab").unwrap();
+    // The command list only mounts the rows near its viewport.
+    app.type_text("label:Search commands", "report").unwrap();
     app.wait_for("Open Run Report").unwrap();
-    assert!(app.screen().shows("Switch to Diff tab"));
     app.press("id:palette-module-acme-deploy-acme-deploy-report")
         .unwrap();
     app.wait_for("Opened the run report.").unwrap();
@@ -285,7 +286,7 @@ fn module_chrome_follows_what_the_window_shows() {
     // Return runs the highlighted command, the first match until Down moves the highlight.
     app.press_key("mod+k").unwrap();
     app.wait_for("id:command-palette").unwrap();
-    app.type_text("id:command-palette-input", "deploy").unwrap();
+    app.type_text("label:Search commands", "deploy").unwrap();
     app.wait_for_within("Roll Back Deploy", std::time::Duration::from_secs(2))
         .unwrap();
     app.press_key("down").unwrap();

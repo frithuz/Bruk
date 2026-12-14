@@ -9,7 +9,7 @@ use factory_types::{
     AgentProviderId, AppearanceMode, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY,
     FontPreference,
 };
-use factory_ui_common::controls::{button, input};
+use factory_ui_common::controls::{button, focus_ring, input, radio_option, radio_row};
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
     element::desktop::{current_window, window},
@@ -128,13 +128,14 @@ fn preferences_surface() -> impl IntoElement {
 // --- Header & Toolbar Tabs --------------------------------------------------------------
 
 fn preferences_header() -> impl IntoElement {
-    let mut tab_strip = view()
+    let mut tab_strip = nsh_base::tabs()
+        .accessibility_label("Preferences")
+        .orientation(nsh_core::geometry::Axis::Horizontal)
         .flex_row()
         .items_center()
         .justify_center()
         .gap(px(4.0))
-        .pb(px(10.0))
-        .window_drag(false);
+        .pb(px(10.0));
 
     for tab in PreferencesTab::available() {
         tab_strip = tab_strip.child(toolbar_tab_button(tab));
@@ -154,7 +155,7 @@ fn preferences_header() -> impl IntoElement {
                     .text_color(palette::text_primary()),
             ),
         )
-        .child(tab_strip)
+        .child(view().window_drag(false).child(tab_strip))
 }
 
 fn toolbar_tab_button(tab: PreferencesTab) -> impl IntoElement {
@@ -177,7 +178,8 @@ fn toolbar_tab_button(tab: PreferencesTab) -> impl IntoElement {
         PreferencesTab::Advanced => "prefs-tab-advanced",
     };
 
-    button()
+    nsh_base::tab()
+        .focus_visible(focus_ring)
         .test_id(test_id)
         .accessibility_label(tab.label())
         .selected(is_active)
@@ -229,7 +231,6 @@ fn tab_icon(tab: PreferencesTab, color: impl IntoReactive<AdaptiveColor> + 'stat
 
 fn providers_tab() -> impl IntoElement {
     let active_editor: Signal<Option<ProviderEditor>> = signal(None);
-    let add_menu_open = signal(false);
     let module_ui = AgentModulePageUi::new();
 
     scroll().flex_1().bg(palette::canvas_bg()).child(
@@ -242,7 +243,7 @@ fn providers_tab() -> impl IntoElement {
                     .flex_row()
                     .items_start()
                     .gap(px(18.0))
-                    .child(providers_left_rail(active_editor, add_menu_open))
+                    .child(providers_left_rail(active_editor))
                     .child(providers_detail_column(active_editor, module_ui)),
             )
             .child(
@@ -253,10 +254,7 @@ fn providers_tab() -> impl IntoElement {
     )
 }
 
-fn providers_left_rail(
-    active_editor: Signal<Option<ProviderEditor>>,
-    add_menu_open: Signal<bool>,
-) -> impl IntoElement {
+fn providers_left_rail(active_editor: Signal<Option<ProviderEditor>>) -> impl IntoElement {
     let rows = computed(agent_rows);
     let listed = computed(move || rows.with(|rows| !rows.is_empty()));
     view()
@@ -303,86 +301,94 @@ fn providers_left_rail(
                 move |row, _| {
                     [
                         provider_group_header(&row.get_untracked().provider).into_element(),
-                        provider_list_row(row, active_editor, add_menu_open).into_element(),
+                        provider_list_row(row, active_editor).into_element(),
                     ]
                 },
             ))
         }))
+        .child(view().items_start().child(add_account_menu(active_editor)))
+}
+
+fn add_account_menu(active_editor: Signal<Option<ProviderEditor>>) -> impl IntoElement {
+    let trigger = view()
+        .accessible(true)
+        .role(AccessibilityRole::Button)
+        .label("Add Account")
+        .focus_visible(focus_ring)
+        .px(px(11.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::control_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.8))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
         .child(
-            view()
-                .items_start()
-                .gap(px(6.0))
-                .child(
-                    button()
-                        .accessibility_label("Add Account")
-                        .on_press(move || add_menu_open.update(|open| *open = !*open))
-                        .px(px(11.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.8))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(
-                                    text("Add Account")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette::text_primary()),
-                                )
-                                .child(icons::caret_down(palette::text_secondary())),
-                        ),
-                )
-                .child(when(
-                    move || add_menu_open.get(),
-                    move || {
-                        dynamic(move || {
-                            let prefs = store::preferences();
-                            let mut menu = view()
-                                .w_full()
-                                .rounded(px(9.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::card_bg())
-                                .p(px(4.0))
-                                .gap(px(2.0));
-                            let offered = store::offered_agents();
-                            if offered.is_empty() {
-                                menu = menu.child(
-                                    text(NO_AGENT_MODULE_ON)
-                                        .px(px(9.0))
-                                        .py(px(6.0))
-                                        .text_size(px(12.0))
-                                        .text_color(palette::text_muted()),
-                                );
-                            }
-                            for provider in offered {
-                                let added = prefs.agent_account_for(&provider).is_some();
-                                let label = if added {
-                                    format!("Show {}", store::agent_label(&provider))
-                                } else {
-                                    format!("Add {}", store::agent_label(&provider))
-                                };
-                                menu = menu.child(menu_option_button(label, move || {
-                                    add_menu_open.set(false);
-                                    active_editor.set(None);
-                                    if added {
-                                        store::select_provider(provider.as_str().to_owned());
-                                    } else {
-                                        store::add_agent_account(&provider);
-                                    }
-                                }));
-                            }
-                            menu
-                        })
-                    },
-                )),
+            text("Add Account")
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_primary()),
         )
+        .child(icons::caret_down(palette::text_secondary()));
+
+    nsh_base::menu()
+        .trigger(trigger)
+        .offset(px(6.0))
+        .popup_style(|s| {
+            s.rounded(px(9.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::card_bg())
+                .p(px(4.0))
+        })
+        .child(dynamic(move || {
+            let offered = store::offered_agents();
+            if offered.is_empty() {
+                return text(NO_AGENT_MODULE_ON)
+                    .w(px(220.0))
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted())
+                    .into_element();
+            }
+            nsh_base::menu_list()
+                .w(px(226.0))
+                .h(px(30.0 * offered.len().min(8) as f32))
+                .count(offered.len() as u32)
+                .render_item(move |entry: &nsh_base::MenuListEntry| {
+                    let provider = offered[entry.index as usize].clone();
+                    let added = store::preferences().agent_account_for(&provider).is_some();
+                    let action = if added { "Show" } else { "Add" };
+                    let label = format!("{action} {}", store::agent_label(&provider));
+                    nsh_base::menu_item()
+                        .accessibility_label(label.clone())
+                        .on_select(move || {
+                            active_editor.set(None);
+                            if added {
+                                store::select_provider(provider.as_str().to_owned());
+                            } else {
+                                store::add_agent_account(&provider);
+                            }
+                        })
+                        .h(px(30.0))
+                        .justify_center()
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .focus(|s| s.bg(palette::sidebar_hover_bg()))
+                        .child(
+                            text(label)
+                                .shrink_and_truncate_middle()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::text_primary()),
+                        )
+                })
+                .into_element()
+        }))
 }
 
 /// What Settings › Providers says when every agent module is turned off, leaving no agent to add.
@@ -503,7 +509,6 @@ fn provider_group_header(kind: &AgentProviderId) -> impl IntoElement {
 fn provider_list_row(
     row: ReadSignal<AgentRow>,
     active_editor: Signal<Option<ProviderEditor>>,
-    add_menu_open: Signal<bool>,
 ) -> impl IntoElement {
     let AgentRow {
         id,
@@ -525,7 +530,6 @@ fn provider_list_row(
         .accessibility_label(title)
         .selected(selected)
         .on_press(move || {
-            add_menu_open.set(false);
             active_editor.set(None);
             store::select_provider(id.clone());
         })
@@ -601,24 +605,6 @@ fn provider_list_row(
                                 }),
                         ),
                 ),
-        )
-}
-
-fn menu_option_button(label: String, on_press: impl Fn() + 'static) -> impl IntoElement {
-    button()
-        .on_press(on_press)
-        .w_full()
-        .px(px(9.0))
-        .py(px(6.0))
-        .rounded(px(6.0))
-        .items_start()
-        .hover(|s| s.bg(palette::sidebar_hover_bg()))
-        .active(|s| s.opacity(0.8))
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_primary()),
         )
 }
 
@@ -1006,72 +992,63 @@ fn general_tab() -> impl IntoElement {
         projects_dir_draft.set(store::default_projects_dir_display());
     };
 
+    let mut landing_picker = radio_row("Default landing view");
+    for option in DefaultLandingView::available() {
+        landing_picker = landing_picker.child(radio_option(
+            option.label(),
+            move || store::preferences().general.default_landing_view == option,
+            move || store::set_default_landing_view(option),
+        ));
+    }
+
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view()
             .flex_1()
             .p(px(22.0))
             .gap(px(16.0))
+            .child(
+                grouped_card("Startup & Workspace")
+                    .child(card_divider())
+                    .child(setting_row(
+                        "Default landing view",
+                        "Screen shown when Bruk opens.",
+                        landing_picker,
+                    ))
+                    .child(card_divider())
+                    .child(setting_row(
+                        "Default projects directory",
+                        "Where Bruk clones or creates new projects. Clear it to use projects/ in your Bruk folder.",
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                input("Default projects folder")
+                                    .test_id("prefs-default-projects-dir")
+                                    .value(move || projects_dir_draft.get())
+                                    .on_change(move |v: &str| {
+                                        projects_dir_draft.set(v.to_owned())
+                                    })
+                                    .on_submit(move |v: &str| apply_projects_dir(v))
+                                    .placeholder("~/Bruk/projects")
+                                    .w(px(240.0))
+                                    .app_class("font-mono")
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .border_1()
+                                    .border_color(palette::border_color())
+                                    .bg(palette::card_inset_bg())
+                                    .rounded(px(7.0))
+                                    .text_color(palette::text_primary()),
+                            )
+                            .child(secondary_button("Apply", move || {
+                                apply_projects_dir(&projects_dir_draft.get_untracked());
+                            })),
+                    )),
+            )
             .child(dynamic(move || {
                 let prefs = store::preferences().general;
-                let mut landing_picker = view()
-                    .flex_row()
-                    .items_center()
-                    .p(px(2.5))
-                    .rounded(px(8.0))
-                    .bg(palette::segmented_track_bg())
-                    .gap(px(2.0));
-                for option in DefaultLandingView::available() {
-                    let active = prefs.default_landing_view == option;
-                    let target = option;
-                    landing_picker = landing_picker.child(segment_button(
-                        option.label(),
-                        active,
-                        move || store::set_default_landing_view(target),
-                    ));
-                }
-
-                view()
-                    .gap(px(16.0))
-                    .child(
-                        grouped_card("Startup & Workspace")
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Default landing view",
-                                "Screen shown when Bruk opens.",
-                                landing_picker,
-                            ))
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Default projects directory",
-                                "Where Bruk clones or creates new projects. Clear it to use projects/ in your Bruk folder.",
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        input("Default projects folder")
-                                            .test_id("prefs-default-projects-dir")
-                                            .value(move || projects_dir_draft.get())
-                                            .on_change(move |v: &str| {
-                                                projects_dir_draft.set(v.to_owned())
-                                            })
-                                            .on_submit(move |v: &str| apply_projects_dir(v))
-                                            .placeholder("~/Bruk/projects")
-                                            .w(px(240.0))
-                                            .app_class("font-mono")
-                                            .px(px(9.0))
-                                            .py(px(6.0))
-                                            .border_1()
-                                            .border_color(palette::border_color())
-                                            .bg(palette::card_inset_bg())
-                                            .rounded(px(7.0))
-                                            .text_color(palette::text_primary()),
-                                    )
-                                    .child(secondary_button("Apply", move || {
-                                        apply_projects_dir(&projects_dir_draft.get_untracked());
-                                    })),
-                            )),
-                    )
+                view().gap(px(16.0))
                     .child(
                         grouped_card("Notifications & Safety")
                             .child(card_divider())
@@ -1320,42 +1297,29 @@ fn appearance_tab() -> impl IntoElement {
             .flex_1()
             .p(px(22.0))
             .gap(px(16.0))
-            .child(dynamic(move || {
-                let prefs = store::preferences().appearance;
-
-                let mut mode_picker = view()
-                    .flex_row()
-                    .items_center()
-                    .p(px(2.5))
-                    .rounded(px(8.0))
-                    .bg(palette::segmented_track_bg())
-                    .gap(px(2.0));
+            .child({
+                let mut mode_picker = radio_row("Appearance");
                 for mode in AppearanceMode::ALL {
-                    let active = prefs.mode == *mode;
+                    let active = move || store::preferences().appearance.mode == *mode;
                     let target = *mode;
                     mode_picker =
-                        mode_picker.child(segment_button(mode.label(), active, move || {
+                        mode_picker.child(radio_option(mode.label(), active, move || {
                             store::set_appearance_mode(target)
                         }));
                 }
 
-                let mut size_picker = view()
-                    .flex_row()
-                    .items_center()
-                    .p(px(2.5))
-                    .rounded(px(8.0))
-                    .bg(palette::segmented_track_bg())
-                    .gap(px(2.0));
+                let mut size_picker = radio_row("Log & code font size");
                 for pt in [11u8, 12, 13, 14] {
-                    let active = prefs.monospace_font_size == pt;
+                    let active = move || store::preferences().appearance.monospace_font_size == pt;
                     size_picker =
-                        size_picker.child(segment_button(format!("{pt} pt"), active, move || {
+                        size_picker.child(radio_option(format!("{pt} pt"), active, move || {
                             store::set_monospace_font_size(pt)
                         }));
                 }
 
                 let ui_font_picker = font_preference_picker(
-                    &prefs.ui_font,
+                    "UI font",
+                    || store::preferences().appearance.ui_font,
                     (
                         "prefs-ui-font-default",
                         "prefs-ui-font-system",
@@ -1367,7 +1331,8 @@ fn appearance_tab() -> impl IntoElement {
                     store::open_ui_font_picker,
                 );
                 let mono_font_picker = font_preference_picker(
-                    &prefs.mono_font,
+                    "Code & monospace font",
+                    || store::preferences().appearance.mono_font,
                     (
                         "prefs-mono-font-default",
                         "prefs-mono-font-system",
@@ -1388,16 +1353,16 @@ fn appearance_tab() -> impl IntoElement {
                         ),
                         ui_font_picker,
                     ));
-                if matches!(prefs.ui_font, FontPreference::Custom(_)) {
-                    typography_card = typography_card.child(custom_font_row(
+                typography_card = typography_card.child(when(
+                    || matches!(store::preferences().appearance.ui_font, FontPreference::Custom(_)),
+                    move || custom_font_row(
                         "prefs-ui-font-input",
                         "prefs-ui-font-apply",
                         "e.g. Inter, Helvetica Neue",
                         false,
                         ui_font_draft,
                         store::set_ui_font,
-                    ));
-                }
+                    )));
                 typography_card = typography_card.child(card_divider()).child(setting_row(
                     "Code & monospace font",
                     format!(
@@ -1405,16 +1370,16 @@ fn appearance_tab() -> impl IntoElement {
                     ),
                     mono_font_picker,
                 ));
-                if matches!(prefs.mono_font, FontPreference::Custom(_)) {
-                    typography_card = typography_card.child(custom_font_row(
+                typography_card = typography_card.child(when(
+                    || matches!(store::preferences().appearance.mono_font, FontPreference::Custom(_)),
+                    move || custom_font_row(
                         "prefs-mono-font-input",
                         "prefs-mono-font-apply",
                         "e.g. JetBrains Mono, Menlo",
                         true,
                         mono_font_draft,
                         store::set_mono_font,
-                    ));
-                }
+                    )));
                 typography_card = typography_card.child(card_divider()).child(setting_row(
                     "Log & code font size",
                     "Monospace size used for step logs, commands, and API keys.",
@@ -1436,19 +1401,20 @@ fn appearance_tab() -> impl IntoElement {
                     .child(
                         grouped_card("Layout")
                             .child(card_divider())
-                            .child(toggle_row(
+                            .child(dynamic(|| toggle_row(
                                 "Compact navigation sidebar",
                                 "Reduce row spacing in the left navigation rail.",
-                                prefs.compact_sidebar,
+                                store::preferences().appearance.compact_sidebar,
                                 store::toggle_compact_sidebar,
-                            )),
+                            ))),
                     )
-            })),
+            }),
     )
 }
 
 fn font_preference_picker(
-    current: &FontPreference,
+    label: &'static str,
+    current: fn() -> FontPreference,
     (default_id, system_id, custom_id, choose_id): (
         &'static str,
         &'static str,
@@ -1459,36 +1425,30 @@ fn font_preference_picker(
     on_select: fn(FontPreference),
     on_open_font_panel: fn(),
 ) -> impl IntoElement {
-    let is_default = matches!(current, FontPreference::Default);
-    let is_system = matches!(current, FontPreference::System);
-    let is_custom = matches!(current, FontPreference::Custom(_));
+    let is_default = move || matches!(current(), FontPreference::Default);
+    let is_system = move || matches!(current(), FontPreference::System);
+    let is_custom = move || matches!(current(), FontPreference::Custom(_));
 
     view()
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .p(px(2.5))
-                .rounded(px(8.0))
-                .bg(palette::segmented_track_bg())
-                .gap(px(2.0))
+            radio_row(label)
                 .child(
-                    segment_button("Atkinson", is_default, move || {
+                    radio_option("Atkinson", is_default, move || {
                         on_select(FontPreference::Default)
                     })
                     .test_id(default_id),
                 )
                 .child(
-                    segment_button("System", is_system, move || {
+                    radio_option("System", is_system, move || {
                         on_select(FontPreference::System)
                     })
                     .test_id(system_id),
                 )
                 .child(
-                    segment_button("Custom", is_custom, move || {
+                    radio_option("Custom", is_custom, move || {
                         on_select(FontPreference::Custom(draft.get_untracked()))
                     })
                     .test_id(custom_id),
@@ -1715,6 +1675,7 @@ fn machines_detail_column(
     draft_add_user: Signal<String>,
     draft_add_platform: Signal<MachinePlatform>,
 ) -> impl IntoElement {
+    let selected_id = computed(store::selected_prefs_machine_id);
     view()
         .test_id("prefs-machine-detail")
         .flex_1()
@@ -1734,10 +1695,23 @@ fn machines_detail_column(
                 .into_element();
             }
 
-            let fleet = store::machines_fleet();
-            if let Some(machine) = store::selected_prefs_machine() {
-                machine_prefs_detail_pane(machine, fleet.bruk_schema, active_editor, draft_text)
-                    .into_element()
+            // The policy reports changes immediately. Keep its radios mounted while
+            // editing, and refresh the rest of the detail on close or selection change.
+            let detail = || {
+                (
+                    store::selected_prefs_machine(),
+                    store::machines_fleet().bruk_schema,
+                )
+            };
+            let (machine, schema) =
+                if matches!(editor, Some(MachinePrefsEditor::ChangeCoreUpdates(_))) {
+                    selected_id.get();
+                    untracked(detail)
+                } else {
+                    detail()
+                };
+            if let Some(machine) = machine {
+                machine_prefs_detail_pane(machine, schema, active_editor, draft_text).into_element()
             } else {
                 grouped_card("Machines")
                     .child(card_divider())
@@ -1763,7 +1737,6 @@ fn add_machine_prefs_card(
     draft_user: Signal<String>,
     draft_platform: Signal<MachinePlatform>,
 ) -> impl IntoElement {
-    let platform = draft_platform.get();
     let submit = move || {
         let name = draft_name.get_untracked();
         let ipv4 = draft_ipv4.get_untracked();
@@ -1867,23 +1840,22 @@ fn add_machine_prefs_card(
                     )
                     .child(form_field(
                         "Platform",
-                        view()
+                        nsh_base::radio_group()
+                            .axis(nsh_core::geometry::Axis::Horizontal)
+                            .accessibility_label("Platform")
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
                             .child(machine_platform_option(
                                 MachinePlatform::Linux,
-                                platform,
                                 draft_platform,
                             ))
                             .child(machine_platform_option(
                                 MachinePlatform::Mac,
-                                platform,
                                 draft_platform,
                             ))
                             .child(machine_platform_option(
                                 MachinePlatform::Windows,
-                                platform,
                                 draft_platform,
                             )),
                     ))
@@ -1928,38 +1900,46 @@ fn add_machine_prefs_card(
 
 fn machine_platform_option(
     platform: MachinePlatform,
-    active: MachinePlatform,
     draft_platform: Signal<MachinePlatform>,
 ) -> impl IntoElement {
-    let selected = platform == active;
-    button()
+    let selected = move || draft_platform.get() == platform;
+    nsh_base::radio()
+        .focus_visible(focus_ring)
+        .accessibility_label(platform.display_name())
+        .checked(selected)
         .test_id(&format!(
             "prefs-new-machine-platform-{}",
             platform.short_badge()
         ))
-        .on_press(move || draft_platform.set(platform))
+        .on_change(move |_: &bool| draft_platform.set(platform))
         .px(px(10.0))
         .py(px(5.0))
         .rounded(px(6.5))
         .border_1()
-        .border_color(if selected {
-            palette::card_selected_border()
-        } else {
-            palette::border_color()
+        .border_color(move || {
+            if selected() {
+                palette::card_selected_border()
+            } else {
+                palette::border_color()
+            }
         })
-        .bg(if selected {
-            palette::card_selected_bg()
-        } else {
-            palette::control_bg()
+        .bg(move || {
+            if selected() {
+                palette::card_selected_bg()
+            } else {
+                palette::control_bg()
+            }
         })
         .child(
             text(platform.display_name())
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if selected {
-                    palette::link_blue()
-                } else {
-                    palette::text_secondary()
+                .text_color(move || {
+                    if selected() {
+                        palette::link_blue()
+                    } else {
+                        palette::text_secondary()
+                    }
                 }),
         )
 }
@@ -2025,7 +2005,6 @@ fn machine_prefs_detail_pane(
     let host_key_type = machine.host_key_type.clone();
     let host_key_fp = machine.host_key_fingerprint.clone();
     let host_key_trusted = machine.host_key_trusted_on.clone();
-    let current_policy = machine.core_update_policy;
     let allowed_projects = machine.allowed_projects.clone();
     let claude_signed_in = machine.claude_signed_in;
     let codex_signed_in = machine.codex_signed_in;
@@ -2396,11 +2375,14 @@ fn machine_prefs_detail_pane(
                         .gap(px(12.0))
                         .child(row_label("Core updates"))
                         .child(
-                            text(machine.core_update_policy.label())
-                                .test_id("prefs-machine-core-updates")
-                                .shrink_and_wrap()
-                                .text_size(px(12.5))
-                                .text_color(palette::text_primary()),
+                            text(|| {
+                                store::selected_prefs_machine()
+                                    .map_or("", |m| m.core_update_policy.label())
+                            })
+                            .test_id("prefs-machine-core-updates")
+                            .shrink_and_wrap()
+                            .text_size(px(12.5))
+                            .text_color(palette::text_primary()),
                         ),
                 )
                 .child(secondary_button_id(
@@ -2420,7 +2402,7 @@ fn machine_prefs_detail_pane(
         )
         .child(when(
             move || is_changing_core_updates,
-            move || core_update_policy_picker(id, current_policy, active_editor),
+            move || core_update_policy_picker(id),
         ));
 
     let bruk_core_card = grouped_card("Bruk core")
@@ -2896,41 +2878,47 @@ fn ssh_key_picker_editor(
         ))
 }
 
-fn core_update_policy_picker(
-    machine_id: u64,
-    current_policy: CoreUpdatePolicy,
-    active_editor: Signal<Option<MachinePrefsEditor>>,
-) -> impl IntoElement {
-    let mut options = view().pt(px(4.0)).gap(px(6.0));
-    for policy in CoreUpdatePolicy::ALL {
-        let policy_val = *policy;
-        let selected = policy_val == current_policy;
+fn core_update_policy_picker(machine_id: u64) -> impl IntoElement {
+    let mut options = nsh_base::radio_group()
+        .axis(nsh_core::geometry::Axis::Vertical)
+        .accessibility_label("Core updates")
+        .pt(px(4.0))
+        .gap(px(6.0));
+    let policy = computed(|| store::selected_prefs_machine().map(|m| m.core_update_policy));
+    for &policy_val in CoreUpdatePolicy::ALL {
+        let selected = move || policy.get() == Some(policy_val);
         let test_id = match policy_val {
             CoreUpdatePolicy::SuggestAskFirst => "prefs-machine-core-policy-suggest",
             CoreUpdatePolicy::AutoWhenBehind => "prefs-machine-core-policy-auto",
             CoreUpdatePolicy::ManualOnly => "prefs-machine-core-policy-manual",
         };
         options = options.child(
-            button()
+            nsh_base::radio()
+                .focus_visible(focus_ring)
+                .accessibility_label(policy_val.label())
+                .checked(selected)
                 .test_id(test_id)
-                .on_press(move || {
+                .on_change(move |_: &bool| {
                     store::set_prefs_machine_core_update_policy(machine_id, policy_val);
-                    active_editor.set(None);
                 })
                 .w_full()
                 .px(px(10.0))
                 .py(px(7.0))
                 .rounded(px(7.0))
                 .border_1()
-                .border_color(if selected {
-                    palette::card_selected_border()
-                } else {
-                    palette::border_color()
+                .border_color(move || {
+                    if selected() {
+                        palette::card_selected_border()
+                    } else {
+                        palette::border_color()
+                    }
                 })
-                .bg(if selected {
-                    palette::card_selected_bg()
-                } else {
-                    palette::card_inset_bg()
+                .bg(move || {
+                    if selected() {
+                        palette::card_selected_bg()
+                    } else {
+                        palette::card_inset_bg()
+                    }
                 })
                 .flex_row()
                 .items_center()
@@ -2938,21 +2926,16 @@ fn core_update_policy_picker(
                 .child(
                     text(policy_val.label())
                         .text_size(px(12.0))
-                        .font_weight(if selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if selected {
-                            palette::link_blue()
-                        } else {
-                            palette::text_primary()
+                        .style_when(selected, |s| s.font_weight(FontWeight::SEMIBOLD))
+                        .text_color(move || {
+                            if selected() {
+                                palette::link_blue()
+                            } else {
+                                palette::text_primary()
+                            }
                         }),
                 )
-                .child(when(
-                    move || selected,
-                    || icons::check(palette::link_blue()),
-                )),
+                .child(when(selected, || icons::check(palette::link_blue()))),
         );
     }
     options
@@ -3792,39 +3775,6 @@ fn toggle_row(
         subtitle,
         factory_ui_common::controls::switch(a11y_label, checked, on_toggle),
     )
-}
-
-fn segment_button(
-    label: impl Into<String>,
-    active: bool,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::ButtonElement {
-    button()
-        .selected(active)
-        .on_press(on_press)
-        .px(px(11.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .bg(if active {
-            palette::control_bg()
-        } else {
-            AdaptiveColor::TRANSPARENT
-        })
-        .active(|s| s.opacity(0.8))
-        .child(
-            text(label.into())
-                .text_size(px(12.0))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    palette::accent_text()
-                } else {
-                    palette::text_muted()
-                }),
-        )
 }
 
 fn stepper_control(

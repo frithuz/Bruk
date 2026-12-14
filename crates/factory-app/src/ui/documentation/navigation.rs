@@ -67,8 +67,8 @@ pub(super) fn follow(source: &'static Page, url: &str) {
 }
 
 pub(super) fn controls() -> impl IntoElement {
-    view()
-        .flex_row()
+    nsh_base::toolbar_group()
+        .accessibility_label("History")
         .gap(px(2.))
         .child(history_button(true))
         .child(history_button(false))

@@ -35,7 +35,6 @@ pub(crate) struct Workflows {
     pub(crate) workflows_import_drawer_open: bool,
     pub(crate) workflows_editing_selected: bool,
     pub(crate) workflows_run_open: bool,
-    pub(crate) workflows_more_menu_open: bool,
 }
 
 /// The signal that holds [`Workflows`]: what reads it draws again when it changes, and only then.
@@ -164,7 +163,6 @@ pub fn open_workflows_for_project(id: ProjectId) {
                         workflows.workflows_import_drawer_open = false;
                         workflows.workflows_editing_selected = false;
                         workflows.workflows_run_open = false;
-                        workflows.workflows_more_menu_open = false;
                     }
                     workflows.sync_selected_workflow_overview_for_active_project(core);
                     shell.status_message = None;
@@ -305,7 +303,6 @@ pub fn select_workflow_overview(id: &str) {
         s.workflows_inspector_visible = true;
         s.workflows_editing_selected = false;
         s.workflows_run_open = false;
-        s.workflows_more_menu_open = false;
     });
 }
 
@@ -360,7 +357,6 @@ pub fn set_workflows_editing_selected(editing: bool) {
         s.workflows_editing_selected = editing;
         if editing {
             s.workflows_run_open = false;
-            s.workflows_more_menu_open = false;
         }
     });
 }
@@ -392,7 +388,6 @@ pub fn open_workflows_run_form(workflow_id: &str) {
             s.workflows_inspector_visible = true;
             s.workflows_run_open = true;
             s.workflows_editing_selected = false;
-            s.workflows_more_menu_open = false;
         });
     });
 }
@@ -431,20 +426,6 @@ pub fn open_run_form() {
     if let Some(id) = selected {
         open_workflows_run_form(&id);
     }
-}
-
-pub fn workflows_more_menu_open() -> bool {
-    workflows().with(|s| s.workflows_more_menu_open)
-}
-
-pub fn set_workflows_more_menu_open(open: bool) {
-    workflows().update(|s| {
-        s.workflows_more_menu_open = open;
-        if open {
-            s.workflows_editing_selected = false;
-            s.workflows_run_open = false;
-        }
-    });
 }
 
 pub fn reload_active_project_catalog() {
@@ -738,7 +719,6 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                                     workflows.workflows_search.clear();
                                     workflows.workflows_editing_selected = false;
                                     workflows.workflows_run_open = false;
-                                    workflows.workflows_more_menu_open = false;
                                     shell.status_message = Some(format!(
                                         "Created '{}' in .agents/bruk/workflows/{}.yaml",
                                         wf.name, wf.id
@@ -762,7 +742,6 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                         workflows.workflows_search.clear();
                         workflows.workflows_editing_selected = false;
                         workflows.workflows_run_open = false;
-                        workflows.workflows_more_menu_open = false;
                         shell.status_message = Some(format!(
                             "Created draft workflow '{display_name}' from template"
                         ));
@@ -863,7 +842,6 @@ pub fn duplicate_overview_workflow(id: &str) {
                                 .map(|w| w.name.clone())
                                 .unwrap_or_else(|| copy_id.clone());
                             workflows.workflows_selected_id = Some(copy_id);
-                            workflows.workflows_more_menu_open = false;
                             shell.status_message =
                                 Some(format!("Duplicated workflow as '{copy_name}'"));
                         }
@@ -913,7 +891,6 @@ pub fn toggle_overview_workflow_draft(id: &str) {
                         .unwrap_or_else(|| id_owned.clone());
                     match overview.toggle_draft(&id_owned) {
                         Ok(is_draft) => {
-                            workflows.workflows_more_menu_open = false;
                             let action = if is_draft {
                                 "Moved to draft"
                             } else {
@@ -949,7 +926,6 @@ pub fn export_overview_workflow(id: &str) {
                         .workflow(&id_owned)
                         .map(|w| w.name.clone())
                         .unwrap_or_else(|| id_owned.clone());
-                    workflows.workflows_more_menu_open = false;
                     shell.status_message = Some(format!("Exported '{wf_name}' to {filename}"));
                 })
             })
@@ -995,7 +971,6 @@ pub fn delete_overview_workflow(id: &str) {
                                         wf.name,
                                         wf.origin.badge_label()
                                     ));
-                                    workflows.workflows_more_menu_open = false;
                                     return;
                                 }
                                 // The file the workflow was loaded from, whatever it's named.
@@ -1007,7 +982,6 @@ pub fn delete_overview_workflow(id: &str) {
                                     Ok(true) => {
                                         crate::chart_editor::forget(&project,&id_owned);
                                         workflows.reload_catalog_for_project(core, settings, &project);
-                                        workflows.workflows_more_menu_open = false;
                                         let remaining = workflows
                                             .active_catalog_clone(core)
                                             .resolve_workflow(&id_owned)
@@ -1044,7 +1018,6 @@ pub fn delete_overview_workflow(id: &str) {
                                 Ok(removed_name) => {
                                     let next_id = overview.default_selected_id();
                                     workflows.workflows_selected_id = next_id;
-                                    workflows.workflows_more_menu_open = false;
                                     shell.status_message = Some(format!("Deleted workflow '{removed_name}'"));
                                 }
                                 Err(err) => {

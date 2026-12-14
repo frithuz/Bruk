@@ -96,7 +96,7 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
         app.wait_for("Available accounts").unwrap();
         assert_eq!(project_settings_accounts(&app), 0);
         assert!(app.screen().shows("None added yet · Add one in Settings"));
-        assert!(!app.screen().matches("role:button[Codex]").unwrap());
+        assert!(!app.screen().matches("role:radio[Codex]").unwrap());
 
         // Settings › Providers lists no agents, Claude included. (The main window goes back to
         // the Dashboard first: Project Settings' default provider picker shows Claude, the
@@ -124,12 +124,12 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
 
         // Add Account offers every agent.
         app.press("role:button[Add Account]").unwrap();
-        app.wait_for("role:button[Add Claude]").unwrap();
+        app.wait_for("role:menuitem[Add Claude]").unwrap();
         assert!(app.screen().shows("Add Codex"));
         assert!(app.screen().shows("Add Antigravity"));
 
         // Adding Claude lists it, selects it, and shows its module's page with Remove.
-        app.press("role:button[Add Claude]").unwrap();
+        app.press("role:menuitem[Add Claude]").unwrap();
         app.wait_for("Added Claude.").unwrap();
         assert!(app.screen().matches("role:button[Claude]").unwrap());
         assert!(!app.screen().shows("No agents yet"));
@@ -148,14 +148,14 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
         // Then Codex and Antigravity; the menu shows Claude rather than adding it again.
         app.press("role:button[Add Account]").unwrap();
         app.wait_for("Show Claude").unwrap();
-        app.press("role:button[Add Codex]").unwrap();
+        app.press("role:menuitem[Add Codex]").unwrap();
         app.wait_for("Added Codex.").unwrap();
         assert!(app.screen().matches("role:button[Codex]").unwrap());
         assert!(app.screen().matches("id:prefs-codex-module-check").unwrap());
         assert!(app.screen().matches("id:prefs-codex-remove").unwrap());
         app.press("role:button[Add Account]").unwrap();
         app.wait_for("Show Codex").unwrap();
-        app.press("role:button[Add Antigravity]").unwrap();
+        app.press("role:menuitem[Add Antigravity]").unwrap();
         app.wait_for("Added Antigravity.").unwrap();
         assert!(app.screen().matches("role:button[Antigravity]").unwrap());
         assert!(
@@ -935,6 +935,17 @@ fn a_manager_secret_takes_a_new_reference_in_place() {
     app.wait_for("id:prefs-tab-secrets").unwrap();
     app.press("id:prefs-tab-secrets").unwrap();
     app.wait_for("old-reference-0001").unwrap();
+    app.press("id:prefs-secrets-add-app-btn").unwrap();
+    let draft = "id:prefs-secrets-app-value-input";
+    app.type_text(draft, "private draft").unwrap();
+    app.press("id:prefs-secrets-src-bws").unwrap();
+    assert_eq!(app.screen().input_text(draft).unwrap(), Some(""));
+    app.type_text(draft, "reference").unwrap();
+    app.press("id:prefs-secrets-src-keychain").unwrap();
+    assert!(!app.screen().shows("private draft"));
+    app.press("id:prefs-secrets-src-bws").unwrap();
+    assert_eq!(app.screen().input_text(draft).unwrap(), Some("reference"));
+    app.press("id:prefs-secrets-app-cancel").unwrap();
     app.press("id:prefs-secret-update-DEPLOY_KEY").unwrap();
     app.wait_for("id:prefs-secret-update-input").unwrap();
     assert_eq!(
@@ -1333,4 +1344,63 @@ fn a_long_keychain_error_wraps_inside_the_secret_storage_card() {
             "the description has {described:?} beside {pilled:?} at {width} points"
         );
     });
+}
+
+#[test]
+fn settings_tabs_radios_and_add_account_keep_keyboard_focus() {
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("settings.db");
+    let mut app = start_with_db(db.clone());
+    app.press_key("mod+,").unwrap();
+    app.wait_for("role:tablist[Preferences]").unwrap();
+    app.tab_to("id:prefs-tab-providers");
+    app.press_key("left").unwrap();
+    assert!(app.screen().selected("id:prefs-tab-appearance").unwrap());
+
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    assert!(app.screen().selected("role:radio[Light]").unwrap());
+    app.press_key("right").unwrap();
+    assert!(app.screen().selected("role:radio[Dark]").unwrap());
+    app.press_key("shift+tab").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("No agents yet").unwrap();
+
+    app.press_key("tab").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("role:menuitem[Add Claude]").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:menuitem[Add Claude]", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("No agents yet"));
+    app.press_key("down").unwrap();
+    app.wait_for("role:menuitem[Add Claude]").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Added Codex.").unwrap();
+    assert!(saved_preferences(&db).agent_account("claude").is_none());
+}
+
+#[test]
+fn project_settings_uses_vertical_tabs_and_independent_answer_choices() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("settings.db"));
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("role:tablist[Project Settings]").unwrap();
+    app.tab_to("id:ps-tab-issues-intake");
+    app.press_key("down").unwrap();
+    assert!(app.screen().selected("id:ps-tab-providers").unwrap());
+    app.press_key("end").unwrap();
+    app.wait_for("id:ps-network-requests-deny").unwrap();
+    app.press("id:ps-network-requests-deny").unwrap();
+    app.tab_to("id:ps-network-requests-deny");
+    app.press_key("right").unwrap();
+    assert!(app.screen().selected("id:ps-network-requests-ask").unwrap());
+    app.press_key("left").unwrap();
+    assert!(
+        app.screen()
+            .selected("id:ps-network-requests-deny")
+            .unwrap()
+    );
 }

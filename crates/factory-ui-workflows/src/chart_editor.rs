@@ -28,6 +28,28 @@ mod regions;
 mod transitions;
 
 pub fn workflow_editor_header() -> impl IntoElement {
+    // Leave toolbar items mounted as the selection changes and undo/redo become available.
+    #[derive(Clone, Copy, PartialEq)]
+    struct Actions {
+        yaml: bool,
+        undo: bool,
+        redo: bool,
+        run: bool,
+    }
+    let actions = computed(|| {
+        let session = model::active()?;
+        let editor = &session.editor;
+        let pending = model::pending();
+        Some(Actions {
+            yaml: session.yaml,
+            undo: pending || editor.can_undo(),
+            redo: !pending && editor.can_redo(),
+            run: !pending
+                && editor.can_run()
+                && store::active_workflow_editor_hold().is_none()
+                && !store::workflow_switched_off(editor.document().id()),
+        })
+    });
     view()
         .test_id("wfe-header")
         .h(px(54.))
@@ -41,104 +63,127 @@ pub fn workflow_editor_header() -> impl IntoElement {
         .bg(palette::header_bg())
         .border_b_1()
         .border_color(palette::border_color())
-        .child(action(
-            "wfe-header-back",
-            "‹ Workflows",
-            store::close_workflow_editor,
-        ))
-        .child(dynamic(|| {
-            let Some(session) = model::active() else {
-                return view().into_element();
-            };
-            let editor = &session.editor;
-            let doc = editor.document();
-            let pending = model::pending();
-            let mut row = view()
-                .flex_row()
-                .window_drag(false)
+        .child(
+            nsh_base::toolbar()
                 .flex_1()
-                .items_center()
-                .gap(px(6.))
                 .min_w(px(0.))
-                .child(
-                    view()
-                        .test_id("wfe-breadcrumb-project")
-                        .max_w(px(200.))
+                .items_center()
+                .gap(px(8.))
+                .accessibility_label("Workflow editor")
+                .child(action(
+                    "wfe-header-back",
+                    "‹ Workflows",
+                    store::close_workflow_editor,
+                ))
+                .child(dynamic(|| {
+                    let Some(session) = model::active() else {
+                        return view().into_element();
+                    };
+                    let editor = &session.editor;
+                    let doc = editor.document();
+                    let pending = model::pending();
+                    let mut row = view()
                         .flex_row()
+                        .window_drag(false)
+                        .flex_1()
+                        .items_center()
+                        .gap(px(6.))
                         .min_w(px(0.))
                         .child(
-                            text(
-                                store::selected_project()
-                                    .map(|p| p.name)
-                                    .unwrap_or_default(),
-                            )
-                            .shrink_and_truncate()
-                            .text_size(px(12.))
-                            .text_color(palette::text_muted()),
-                        ),
-                )
-                .child(
-                    text(doc.metadata().name.clone())
-                        .test_id("wfe-breadcrumb-workflow")
-                        .shrink_and_truncate()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                );
-            if let Some(origin) = editor.origin() {
-                row = row.child(
-                    view()
-                        .test_id("wfe-origin-badge")
-                        .flex_shrink_0()
-                        .child(label(origin.badge_label())),
-                );
-            }
-            if doc.metadata().draft {
-                row = row.child(label("Draft"));
-            }
-            if editor.origin().is_some_and(|origin| origin.is_read_only()) {
-                row = row.child(label("Save as project override"));
-            }
-            if pending || editor.dirty() {
-                row = row.child(
-                    text("Unsaved changes")
-                        .test_id("wfe-unsaved-badge")
-                        .text_size(px(11.))
-                        .text_color(palette::editor_unsaved_text()),
-                );
-            }
-            let blocked = pending
-                || !editor.can_run()
-                || store::active_workflow_editor_hold().is_some()
-                || store::workflow_switched_off(doc.id());
-            row.child(view().flex_1())
-                .child(action(
-                    "wfe-toggle-source",
-                    if session.yaml { "Canvas" } else { "YAML" },
-                    model::toggle_source,
-                ))
-                .child(
-                    action("wfe-undo", "Undo", model::undo)
-                        .disabled(!pending && !editor.can_undo()),
-                )
-                .child(
-                    action("wfe-redo", "Redo", model::redo).disabled(pending || !editor.can_redo()),
-                )
-                .child(action("wfe-header-validate", "Validate", model::validate))
-                .child(action("wfe-header-save", "Save", model::save))
-                .child(
-                    action("wfe-header-run", "Run…", || {
-                        if store::workflow_editor_run_open() {
-                            store::close_workflow_editor_run_form();
-                        } else {
-                            store::open_workflow_editor_run_form();
-                        }
-                    })
-                    .disabled(blocked)
-                    .bg(palette::card_selected_bg()),
-                )
-                .into_element()
-        }))
+                            view()
+                                .test_id("wfe-breadcrumb-project")
+                                .max_w(px(200.))
+                                .flex_row()
+                                .min_w(px(0.))
+                                .child(
+                                    text(
+                                        store::selected_project()
+                                            .map(|p| p.name)
+                                            .unwrap_or_default(),
+                                    )
+                                    .shrink_and_truncate()
+                                    .text_size(px(12.))
+                                    .text_color(palette::text_muted()),
+                                ),
+                        )
+                        .child(
+                            text(doc.metadata().name.clone())
+                                .test_id("wfe-breadcrumb-workflow")
+                                .shrink_and_truncate()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary()),
+                        );
+                    if let Some(origin) = editor.origin() {
+                        row = row.child(
+                            view()
+                                .test_id("wfe-origin-badge")
+                                .flex_shrink_0()
+                                .child(label(origin.badge_label())),
+                        );
+                    }
+                    if doc.metadata().draft {
+                        row = row.child(label("Draft"));
+                    }
+                    if editor.origin().is_some_and(|origin| origin.is_read_only()) {
+                        row = row.child(label("Save as project override"));
+                    }
+                    if pending || editor.dirty() {
+                        row = row.child(
+                            text("Unsaved changes")
+                                .test_id("wfe-unsaved-badge")
+                                .text_size(px(11.))
+                                .text_color(palette::editor_unsaved_text()),
+                        );
+                    }
+                    row.into_element()
+                }))
+                .child(when(
+                    move || actions.get().is_some(),
+                    move || {
+                        view().window_drag(false).child(
+                            nsh_base::toolbar_group()
+                                .accessibility_label("Edit workflow")
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(editor_action(
+                                    "wfe-toggle-source",
+                                    move || {
+                                        if actions.get().is_some_and(|s| s.yaml) {
+                                            "Canvas"
+                                        } else {
+                                            "YAML"
+                                        }
+                                        .to_owned()
+                                    },
+                                    model::toggle_source,
+                                ))
+                                .child(
+                                    action("wfe-undo", "Undo", model::undo)
+                                        .disabled(move || !actions.get().is_some_and(|s| s.undo)),
+                                )
+                                .child(
+                                    action("wfe-redo", "Redo", model::redo)
+                                        .disabled(move || !actions.get().is_some_and(|s| s.redo)),
+                                )
+                                .child(action("wfe-header-validate", "Validate", model::validate))
+                                .child(action("wfe-header-save", "Save", model::save))
+                                .child(
+                                    action("wfe-header-run", "Run…", || {
+                                        if store::workflow_editor_run_open() {
+                                            store::close_workflow_editor_run_form();
+                                        } else {
+                                            store::open_workflow_editor_run_form();
+                                        }
+                                    })
+                                    .disabled(move || !actions.get().is_some_and(|s| s.run))
+                                    .bg(palette::card_selected_bg()),
+                                ),
+                        )
+                    },
+                )),
+        )
 }
 
 pub fn workflow_editor_view() -> impl IntoElement {
@@ -313,7 +358,8 @@ fn notices_for_source(editor: &Editor, message: Option<&str>) -> AnyElement {
     }
     view()
         .child(when(model::pending, || {
-            view()
+            nsh_base::toolbar()
+                .accessibility_label("Unapplied fields")
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
@@ -342,7 +388,7 @@ fn palette_view(editor: &Editor) -> AnyElement {
         .child(title("New state"))
         .child(label(format!("Inside {}",path_name(&scope))))
         .child(draft("wfe-new-key","State key",key))
-        .child(view().flex_row().gap(px(6.))
+        .child(nsh_base::toolbar().accessibility_label("Add state").gap(px(6.))
             .child(action("wfe-add-state","Add",move ||model::edit(|e|e.add_state(&scope,&key.get(),false))))
             .child(action("wfe-add-initial","Add initial",move ||model::edit(|e|e.add_state(&parent,&key.get(),true)))))
         .child(title("Invoke work"))
@@ -351,7 +397,7 @@ fn palette_view(editor: &Editor) -> AnyElement {
         .child(draft("wfe-palette-search","Find an operation",query))
         .child(dynamic(move ||{
             let q=query.get().to_lowercase();
-            let mut list=view().gap(px(6.));
+            let mut list=nsh_base::toolbar().axis(nsh_core::geometry::Axis::Vertical).accessibility_label("Invoke work").gap(px(6.));
             for entry in registry.iter() {
                 // Always create explicit qualified references. Existing short
                 // references remain unchanged until the author edits them.
@@ -376,9 +422,19 @@ fn path_name(path: &NodePath) -> String {
 }
 
 fn action(id: &str, caption: &str, pressed: impl Fn() + 'static) -> ButtonElement {
+    let caption = caption.to_owned();
+    editor_action(id, move || caption.clone(), pressed)
+}
+
+fn editor_action(
+    id: &str,
+    caption: impl Fn() -> String + 'static,
+    pressed: impl Fn() + 'static,
+) -> ButtonElement {
+    let caption = computed(caption);
     button()
         .test_id(id)
-        .accessibility_label(caption.to_owned())
+        .accessibility_label(move || Some(SharedString::from(caption.get())))
         .on_press(pressed)
         .rounded(px(6.))
         .bg(palette::control_bg())
@@ -390,7 +446,7 @@ fn action(id: &str, caption: &str, pressed: impl Fn() + 'static) -> ButtonElemen
         .active(|s| s.opacity(0.8))
         .disabled_style(|s| s.opacity(0.42))
         .child(
-            text(caption.to_owned())
+            text(move || caption.get())
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_primary()),

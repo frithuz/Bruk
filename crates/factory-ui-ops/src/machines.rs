@@ -16,11 +16,11 @@ const MACHINE_LIST_WIDTH: f32 = 312.0;
 
 /// Header toolbar controls shown on the right when `ActiveView::Machines` is active.
 pub fn machines_header_controls() -> impl IntoElement {
-    view()
+    nsh_base::toolbar_group()
+        .accessibility_label("Machines")
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .window_drag(false)
         .child(
             button()
                 .test_id("machines-header-update-cores")
@@ -475,7 +475,8 @@ fn machine_detail_header(machine: &MachineRecord) -> impl IntoElement {
     let id = machine.id;
     let (pill_bg, pill_fg) = status_pill_colors(machine.status);
 
-    let mut actions = view()
+    let mut actions = nsh_base::toolbar()
+        .accessibility_label("Machine actions")
         .test_id("machine-detail-actions")
         .flex_shrink_0()
         .flex_row()
@@ -1439,7 +1440,6 @@ fn add_machine_drawer(
     draft_address: Signal<String>,
     draft_error: Signal<Option<String>>,
 ) -> impl IntoElement {
-    let platform = draft_platform.get();
     let error = draft_error.get();
 
     let mut card = view()
@@ -1596,7 +1596,7 @@ fn add_machine_drawer(
                 .justify_between()
                 .gap(px(10.0))
                 .child(
-                    view()
+                    nsh_base::radio_group().accessibility_label("Platform")
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
@@ -1606,9 +1606,9 @@ fn add_machine_drawer(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_secondary()),
                         )
-                        .child(platform_chip(MachinePlatform::Linux, platform, draft_platform))
-                        .child(platform_chip(MachinePlatform::Mac, platform, draft_platform))
-                        .child(platform_chip(MachinePlatform::Windows, platform, draft_platform)),
+                        .child(platform_chip(MachinePlatform::Linux, draft_platform))
+                        .child(platform_chip(MachinePlatform::Mac, draft_platform))
+                        .child(platform_chip(MachinePlatform::Windows, draft_platform)),
                 )
                 .child(
                     button()
@@ -1663,27 +1663,32 @@ fn add_machine_drawer(
 
 fn platform_chip(
     platform: MachinePlatform,
-    active: MachinePlatform,
     draft_platform: Signal<MachinePlatform>,
 ) -> impl IntoElement {
-    let selected = platform == active;
-    button()
+    let selected = move || draft_platform.get() == platform;
+    nsh_base::radio()
+        .checked(selected)
+        .focus_visible(factory_ui_common::controls::focus_ring)
         .test_id(&format!("machines-platform-{}", platform.short_badge()))
         .accessibility_label(platform.display_name())
-        .on_press(move || draft_platform.set(platform))
+        .on_change(move |_: &bool| draft_platform.set(platform))
         .h(px(26.0))
         .px(px(10.0))
         .rounded(px(6.5))
         .border_1()
-        .border_color(if selected {
-            palette::card_selected_border()
-        } else {
-            palette::border_color()
+        .border_color(move || {
+            if selected() {
+                palette::card_selected_border()
+            } else {
+                palette::border_color()
+            }
         })
-        .bg(if selected {
-            palette::card_selected_bg()
-        } else {
-            palette::control_bg()
+        .bg(move || {
+            if selected() {
+                palette::card_selected_bg()
+            } else {
+                palette::control_bg()
+            }
         })
         .items_center()
         .justify_center()
@@ -1691,10 +1696,12 @@ fn platform_chip(
             text(platform.display_name())
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if selected {
-                    palette::link_blue()
-                } else {
-                    palette::text_secondary()
+                .text_color(move || {
+                    if selected() {
+                        palette::link_blue()
+                    } else {
+                        palette::text_secondary()
+                    }
                 }),
         )
 }

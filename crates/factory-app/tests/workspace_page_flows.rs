@@ -996,10 +996,11 @@ fn projects_open_on_the_workspace_and_preferences_offer_it_as_the_landing_view()
 
     // The command palette offers Run History.
     app.press_key("mod+k").unwrap();
-    app.wait_for("id:command-palette-input").unwrap();
-    app.type_text("id:command-palette-input", "go to").unwrap();
+    app.wait_for("label:Search commands").unwrap();
+    app.type_text("label:Search commands", "go to").unwrap();
     app.wait_for("Go to Run History").unwrap();
-    app.press_key("escape").unwrap();
+    app.press_key("escape").unwrap(); // Clear the query.
+    app.press_key("escape").unwrap(); // Dismiss the palette.
 
     // Preferences offers it as the landing view.
     app.press_key("mod+,").unwrap();

@@ -171,41 +171,44 @@ fn top_header_bar() -> impl IntoElement {
                 .child(header_title_block()),
         )
         .child(
-            view()
-                .test_id("app-header-controls")
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .child(when(
-                    // The welcome page has no data to filter. Keep the filters out of its tab order.
-                    || {
-                        store::active_view() == ActiveView::Dashboard
-                            && (!store::project_ids().is_empty()
-                                || !store::dashboard_snapshot().is_empty())
-                    },
-                    dashboard_header_controls,
-                ))
-                .child(when(
-                    || store::active_view() == ActiveView::Inbox,
-                    inbox::inbox_header_controls,
-                ))
-                .child(when(
-                    || store::active_view() == ActiveView::Machines,
-                    machines::machines_header_controls,
-                ))
-                .child(when(
-                    || store::active_view() == ActiveView::WorkQueue,
-                    work_queue_header_controls,
-                ))
-                .child(when(
-                    || store::active_view() == ActiveView::Workflows,
-                    workflows::workflows_header_controls,
-                ))
-                .child(when(
-                    || store::active_view() == ActiveView::WorkflowRun,
-                    workflow_run_header_controls,
-                ))
-                .child(module_chrome::module_toolbar_items()),
+            view().window_drag(false).child(
+                nsh_base::toolbar()
+                    .accessibility_label("View controls")
+                    .test_id("app-header-controls")
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .child(when(
+                        // The welcome page has no data to filter. Keep the filters out of its tab order.
+                        || {
+                            store::active_view() == ActiveView::Dashboard
+                                && (!store::project_ids().is_empty()
+                                    || !store::dashboard_snapshot().is_empty())
+                        },
+                        dashboard_header_controls,
+                    ))
+                    .child(when(
+                        || store::active_view() == ActiveView::Inbox,
+                        inbox::inbox_header_controls,
+                    ))
+                    .child(when(
+                        || store::active_view() == ActiveView::Machines,
+                        machines::machines_header_controls,
+                    ))
+                    .child(when(
+                        || store::active_view() == ActiveView::WorkQueue,
+                        work_queue_header_controls,
+                    ))
+                    .child(when(
+                        || store::active_view() == ActiveView::Workflows,
+                        workflows::workflows_header_controls,
+                    ))
+                    .child(when(
+                        || store::active_view() == ActiveView::WorkflowRun,
+                        workflow_run_header_controls,
+                    ))
+                    .child(module_chrome::module_toolbar_items()),
+            ),
         )
 }
 
@@ -377,11 +380,11 @@ fn workflow_run_pause_button() -> impl IntoElement {
 }
 
 fn workflow_run_header_controls() -> impl IntoElement {
-    view()
+    nsh_base::toolbar_group()
+        .accessibility_label("Workflow run")
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .window_drag(false)
         .child(
             button()
                 .test_id("wf-header-search")
@@ -482,11 +485,11 @@ fn workflow_run_header_controls() -> impl IntoElement {
 }
 
 fn work_queue_header_controls() -> impl IntoElement {
-    view()
+    nsh_base::toolbar_group()
+        .accessibility_label("Work queue")
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .window_drag(false)
         .child(work_queue_mode_segmented_control())
         .child(
             button()
@@ -525,7 +528,7 @@ fn work_queue_header_controls() -> impl IntoElement {
 }
 
 fn work_queue_mode_segmented_control() -> impl IntoElement {
-    view()
+    nsh_base::toggle_group()
         .flex_row()
         .items_center()
         .h(px(30.0))
@@ -540,22 +543,24 @@ fn work_queue_mode_segmented_control() -> impl IntoElement {
 fn work_queue_mode_segment(mode: WorkQueueViewMode) -> impl IntoElement {
     let is_active = move || store::work_queue_view_mode() == mode;
 
-    segment(mode.label(), is_active).on_press(move || store::set_work_queue_view_mode(mode))
+    segment(mode.label(), is_active)
+        .on_change(move |_: &bool| store::set_work_queue_view_mode(mode))
 }
 
 fn dashboard_header_controls() -> impl IntoElement {
-    view()
+    nsh_base::toolbar_group()
+        .accessibility_label("Dashboard")
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .window_drag(false)
         .child(period_navigator())
         .child(granularity_segmented_control())
         .child(project_filter_dropdown())
 }
 
 fn period_navigator() -> impl IntoElement {
-    view()
+    nsh_base::toolbar_group()
+        .accessibility_label("Period")
         .flex_row()
         .items_center()
         .h(px(30.0))
@@ -613,7 +618,7 @@ fn period_navigator() -> impl IntoElement {
 }
 
 fn granularity_segmented_control() -> impl IntoElement {
-    view()
+    nsh_base::toggle_group()
         .flex_row()
         .items_center()
         .h(px(30.0))
@@ -629,7 +634,7 @@ fn granularity_segment(granularity: DashboardGranularity) -> impl IntoElement {
     let is_active = move || store::dashboard_granularity() == granularity;
 
     segment(granularity.label(), is_active)
-        .on_press(move || store::set_dashboard_granularity(granularity))
+        .on_change(move |_: &bool| store::set_dashboard_granularity(granularity))
 }
 
 /// The Dashboard's project filter. Its button grows with the project's name up to

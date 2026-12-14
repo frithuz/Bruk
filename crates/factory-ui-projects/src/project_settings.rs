@@ -6,7 +6,7 @@ mod intake_dialog;
 use factory_config::{PreferencesTab, ProjectIntake, ProjectSettingsTab, SandboxRequestAnswer};
 use factory_module_api::issues::DEFAULT_TRUSTED_AUTHORS;
 use factory_types::{AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode};
-use factory_ui_common::controls::{button, checkbox, input};
+use factory_ui_common::controls::{button, checkbox, focus_ring, input, radio_option, radio_row};
 use factory_ui_common::{
     held_back::state_pill,
     secrets::{SecretUpdateDrafts, update_secret_button, update_secret_form},
@@ -84,7 +84,9 @@ fn project_settings_empty_state() -> impl IntoElement {
 // --- Left Section Rail ------------------------------------------------------------------
 
 fn settings_sidebar() -> impl IntoElement {
-    let mut rail = view()
+    let mut rail = nsh_base::tabs()
+        .accessibility_label("Project Settings")
+        .orientation(nsh_core::geometry::Axis::Vertical)
         .w(px(196.0))
         .flex_shrink_0()
         .bg(palette::canvas_bg())
@@ -113,7 +115,8 @@ fn sidebar_tab_item(tab: ProjectSettingsTab) -> impl IntoElement {
         ProjectSettingsTab::AgentsAndLimits => "ps-tab-agents-limits",
     };
 
-    button()
+    nsh_base::tab()
+        .focus_visible(focus_ring)
         .test_id(test_id)
         .accessibility_label(tab.label())
         .selected(is_active)
@@ -1450,50 +1453,51 @@ fn general_tab() -> impl IntoElement {
 // --- Providers Tab ----------------------------------------------------------------------
 
 fn providers_tab() -> impl IntoElement {
+    let choices = computed(|| {
+        let settings = store::active_project_settings();
+        let prefs = store::preferences();
+        // Added or the default, in the order Bruk's modules offer them; one whose module
+        // isn't loaded, or the default when its module is turned off, comes last. An added
+        // agent whose module is turned off isn't offered, as Preferences doesn't list it.
+        let mut choices: Vec<AgentProviderId> = store::offered_agents()
+            .into_iter()
+            .filter(|provider| {
+                prefs.agent_account_for(provider).is_some()
+                    || settings.default_provider == *provider
+            })
+            .collect();
+        let added = prefs
+            .agent_accounts()
+            .into_iter()
+            .map(|account| &account.provider)
+            .filter(|provider| !store::agent_turned_off(provider));
+        for provider in added.chain([&settings.default_provider]) {
+            if !choices.contains(provider) {
+                choices.push(provider.clone());
+            }
+        }
+        choices
+    });
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view()
             .flex_1()
             .px(px(26.0))
             .py(px(22.0))
             .gap(px(18.0))
-            .child(dynamic(|| {
-                let settings = store::active_project_settings();
-                let prefs = store::preferences();
-
-                // The agents added in Preferences, and the project's default even when it isn't.
-                let mut provider_picker = view()
-                    .flex_row()
-                    .p(px(2.5))
-                    .rounded(px(8.0))
-                    .bg(palette::segmented_track_bg())
-                    .gap(px(2.0));
-                // Added or the default, in the order Bruk's modules offer them; one whose module
-                // isn't loaded, or the default when its module is turned off, comes last. An added
-                // agent whose module is turned off isn't offered, as Preferences doesn't list it.
-                let mut choices: Vec<AgentProviderId> = store::offered_agents()
-                    .into_iter()
-                    .filter(|provider| {
-                        prefs.agent_account_for(provider).is_some()
-                            || settings.default_provider == *provider
-                    })
-                    .collect();
-                let added = prefs
-                    .agent_accounts()
-                    .into_iter()
-                    .map(|account| &account.provider)
-                    .filter(|provider| !store::agent_turned_off(provider));
-                for provider in added.chain([&settings.default_provider]) {
-                    if !choices.contains(provider) {
-                        choices.push(provider.clone());
-                    }
-                }
-                for provider in choices {
-                    provider_picker = provider_picker.child(segment_button(
-                        store::agent_label(&provider),
-                        settings.default_provider == provider,
-                        move || store::set_project_default_provider(provider.clone()),
-                    ));
-                }
+            .child({
+                let provider_picker = radio_row("Default provider").child(each(
+                    move || choices.get(),
+                    |provider: &AgentProviderId| provider.clone(),
+                    move |provider, _| {
+                        radio_option(
+                            store::agent_label(&provider.get_untracked()),
+                            move || {
+                                store::active_project_settings().default_provider == provider.get()
+                            },
+                            move || store::set_project_default_provider(provider.get_untracked()),
+                        )
+                    },
+                ));
 
                 view()
                     .gap(px(18.0))
@@ -1522,7 +1526,9 @@ fn providers_tab() -> impl IntoElement {
                                         input("Model override")
                                             .test_id("ps-providers-model")
                                             .flex_1()
-                                            .value(settings.model_override.clone())
+                                            .value(|| {
+                                                store::active_project_settings().model_override
+                                            })
                                             .on_change(store::set_project_model_override)
                                             .placeholder(
                                                 "Inherit provider default (e.g. claude-sonnet-4-5)",
@@ -1539,7 +1545,8 @@ fn providers_tab() -> impl IntoElement {
                                     ),
                             ),
                     )
-                    .child({
+                    .child(dynamic(|| {
+                        let prefs = store::preferences();
                         let mut accounts_card = grouped_card("Available accounts");
                         // As Preferences lists them: not those whose module is turned off.
                         let accounts: Vec<_> = prefs
@@ -1565,7 +1572,7 @@ fn providers_tab() -> impl IntoElement {
                             ));
                         }
                         accounts_card
-                    })
+                    }))
                     .child(view().flex_row().justify_end().child(secondary_button(
                         "ps-open-provider-prefs",
                         "Open Provider Settings…",
@@ -1573,7 +1580,7 @@ fn providers_tab() -> impl IntoElement {
                             store::open_preferences_tab(factory_config::PreferencesTab::Providers);
                         },
                     )))
-            })),
+            }),
     )
 }
 
@@ -1670,6 +1677,8 @@ fn environment_tab() -> impl IntoElement {
     let add_var_open = signal(false);
     let draft_key = signal(String::new());
     let draft_value = signal(String::new());
+    // Switching sources must never expose a Keychain value as a manager reference.
+    let draft_reference = signal(String::new());
     let draft_secret = signal(false);
     let draft_manager = signal("keychain".to_owned());
     let draft_expiry = signal(String::new());
@@ -1980,6 +1989,7 @@ fn environment_tab() -> impl IntoElement {
                                 store::clear_project_settings_messages();
                                 draft_key.set(String::new());
                                 draft_value.set(String::new());
+                                draft_reference.set(String::new());
                                 draft_secret.set(false);
                                 draft_manager.set("keychain".to_owned());
                                 draft_expiry.set(String::new());
@@ -1990,22 +2000,25 @@ fn environment_tab() -> impl IntoElement {
 
                 if show_add {
                     let is_secret = draft_secret.get();
-                    let selected_mgr = draft_manager.get();
-                    let is_keychain = selected_mgr == "keychain";
-                    let current_val = draft_value.get();
-                    let ws_warning =
-                        is_secret && is_keychain && factory_secrets::has_surrounding_whitespace(&current_val);
+                    let is_keychain = move || draft_manager.get() == "keychain";
+                    let ws_warning = move ||
+                        is_secret && is_keychain() && factory_secrets::has_surrounding_whitespace(&draft_value.get());
 
                     let save_var = move || {
                         let key = draft_key.get_untracked();
-                        let value = draft_value.get_untracked();
                         let secret = draft_secret.get_untracked();
                         let mgr = draft_manager.get_untracked();
+                        let value = if secret && mgr != "keychain" {
+                            draft_reference.get_untracked()
+                        } else {
+                            draft_value.get_untracked()
+                        };
                         let expiry = draft_expiry.get_untracked();
                         // Once the Keychain is done, the form may be gone.
                         let saved = move || {
                             draft_key.try_set(String::new());
                             draft_value.try_set(String::new());
+                            draft_reference.try_set(String::new());
                             draft_secret.try_set(false);
                             draft_expiry.try_set(String::new());
                             add_var_open.try_set(false);
@@ -2024,27 +2037,29 @@ fn environment_tab() -> impl IntoElement {
                         }
                     };
 
-                    let mut val_input = input(if is_secret && !is_keychain { "Secret reference" } else { "Environment variable value" })
-                        .test_id("ps-env-value-input")
-                        .value(move || draft_value.get())
-                        .on_change(move |v: &str| draft_value.set(v.to_owned()))
-                        .placeholder(if is_secret && !is_keychain {
-                            "Secret reference"
+                    let val_input = dynamic(move || {
+                        let is_keychain = is_keychain();
+                        let (value, label, hint) = if is_secret && !is_keychain {
+                            (draft_reference, "Secret reference", "Secret reference")
                         } else {
-                            "value"
-                        })
-                        .app_class("font-mono")
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::card_inset_bg())
-                        .text_size(px(12.5))
-                        .text_color(palette::text_primary());
-                    if is_secret && is_keychain {
-                        val_input = val_input.masked(true);
-                    }
+                            (draft_value, "Environment variable value", "value")
+                        };
+                        input(label)
+                            .test_id("ps-env-value-input")
+                            .value(move || value.get())
+                            .on_change(move |v: &str| value.set(v.to_owned()))
+                            .placeholder(hint)
+                            .masked(is_secret && is_keychain)
+                            .app_class("font-mono")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(palette::border_color())
+                            .bg(palette::card_inset_bg())
+                            .text_size(px(12.5))
+                            .text_color(palette::text_primary())
+                    });
 
                     let mut add_form = view()
                         .test_id("ps-env-add-form")
@@ -2089,7 +2104,7 @@ fn environment_tab() -> impl IntoElement {
                                         .flex_1()
                                         .gap(px(4.0))
                                         .child(
-                                            text(if is_secret && !is_keychain {
+                                            text(move || if is_secret && !is_keychain() {
                                                 "Reference"
                                             } else {
                                                 "Value"
@@ -2116,26 +2131,24 @@ fn environment_tab() -> impl IntoElement {
                                 }),
                         );
 
-                    if ws_warning {
-                        add_form = add_form.child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(palette::pill_warning_bg())
-                                .child(
-                                    text("Value has leading or trailing whitespace.")
-                                        .text_size(px(11.5))
-                                        .text_color(palette::pill_warning_text()),
-                                )
-                                .child(secondary_button("ps-env-trim-ws", "Trim whitespace", move || {
-                                    draft_value.update(|v| *v = v.trim().to_owned());
-                                })),
-                        );
-                    }
+                    add_form = add_form.child(when(ws_warning, move ||
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(palette::pill_warning_bg())
+                            .child(
+                                text("Value has leading or trailing whitespace.")
+                                    .text_size(px(11.5))
+                                    .text_color(palette::pill_warning_text()),
+                            )
+                            .child(secondary_button("ps-env-trim-ws", "Trim whitespace", move || {
+                                draft_value.update(|v| *v = v.trim().to_owned());
+                            })),
+                    ));
 
                     if is_secret {
                         // The hint and the sources share the form's width: the hint wraps, and the
@@ -2154,7 +2167,9 @@ fn environment_tab() -> impl IntoElement {
                                     .text_color(palette::text_muted()),
                             );
                         if !managers.is_empty() {
-                            let mut src_row = view()
+                            let mut src_row = nsh_base::radio_group()
+                                .accessibility_label("Secret source")
+                                .axis(nsh_core::geometry::Axis::Horizontal)
                                 .test_id("ps-env-secret-sources")
                                 .flex_shrink(1.0)
                                 .min_w(px(0.0))
@@ -2163,35 +2178,17 @@ fn environment_tab() -> impl IntoElement {
                                 .justify_end()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(segment_button("Keychain", is_keychain, move || {
+                                .child(radio_option("Keychain", is_keychain, move || {
                                     draft_manager.set("keychain".to_owned());
                                 }));
                             for (mid, mlabel) in &managers {
                                 let mid_val = mid.clone();
-                                let active = selected_mgr == mid_val;
-                                let label_owned = mlabel.clone();
-                                src_row = src_row.child(
-                                    button()
-                                        .on_press(move || draft_manager.set(mid_val.clone()))
-                                        .px(px(9.0))
-                                        .py(px(4.5))
-                                        .rounded(px(6.0))
-                                        .bg(if active {
-                                            palette::control_bg()
-                                        } else {
-                                            AdaptiveColor::TRANSPARENT
-                                        })
-                                        .child(
-                                            text(label_owned)
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if active {
-                                                    palette::text_primary()
-                                                } else {
-                                                    palette::text_muted()
-                                                }),
-                                        ),
-                                );
+                                let source = mid.clone();
+                                src_row = src_row.child(radio_option(
+                                    mlabel.clone(),
+                                    move || draft_manager.get() == source,
+                                    move || draft_manager.set(mid_val.clone()),
+                                ));
                             }
                             opts_row = opts_row.child(src_row);
                         }
@@ -2216,6 +2213,7 @@ fn environment_tab() -> impl IntoElement {
                                     .child(secondary_button("ps-env-cancel", "Cancel", move || {
                                         draft_key.set(String::new());
                                         draft_value.set(String::new());
+                                        draft_reference.set(String::new());
                                         draft_expiry.set(String::new());
                                         store::clear_project_settings_messages();
                                         add_var_open.set(false);
@@ -2314,6 +2312,7 @@ fn environment_tab() -> impl IntoElement {
                                             move || {
                                                 draft_key.set(rec_name.clone());
                                                 draft_value.set(String::new());
+                                                draft_reference.set(String::new());
                                                 draft_secret.set(true);
                                                 add_var_open.set(true);
                                             },
@@ -2465,6 +2464,7 @@ fn environment_tab() -> impl IntoElement {
                             row = row.child(secondary_button("ps-mcp-needed-add", "Add", move || {
                                 draft_key.set(var_name.clone());
                                 draft_value.set(String::new());
+                                draft_reference.set(String::new());
                                 draft_secret.set(true);
                                 add_var_open.set(true);
                             }));
@@ -2511,21 +2511,15 @@ fn agents_and_limits_tab() -> impl IntoElement {
             .px(px(26.0))
             .py(px(22.0))
             .gap(px(18.0))
-            .child(dynamic(move || {
-                let settings = store::active_project_settings();
-                let network_card = sandbox_network_card(&settings.sandbox_network, host_draft);
+            .child({
+                let network_card = sandbox_network_card(host_draft);
 
-                let mut sandbox_picker = view()
-                    .flex_row()
-                    .p(px(2.5))
-                    .rounded(px(8.0))
-                    .bg(palette::segmented_track_bg())
-                    .gap(px(2.0));
+                let mut sandbox_picker = radio_row("Sandbox mode");
                 for mode in ProjectSandboxMode::ALL {
                     let mode_val = *mode;
-                    sandbox_picker = sandbox_picker.child(segment_button(
+                    sandbox_picker = sandbox_picker.child(radio_option(
                         mode.label(),
-                        settings.sandbox_mode == mode_val,
+                        move || store::active_project_settings().sandbox_mode == mode_val,
                         move || store::set_project_sandbox_mode(mode_val),
                     ));
                 }
@@ -2533,79 +2527,85 @@ fn agents_and_limits_tab() -> impl IntoElement {
                 // Saved, but runs neither bound loops by them nor ask before CI changes yet.
                 let pending_settings = factory_flags::pending_settings();
 
-                let mut concurrency_card = grouped_card("Concurrency & timeouts")
-                .child(card_divider())
-                .child(runs_at_once_row(settings.max_concurrent_runs))
-                .child(card_divider())
-                .child(setting_row(
-                    "Subagents at once",
-                    "How many subagents one agent step or chat reply runs at the same time in this project; more wait their turn. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
-                    stepper_control(
-                        match settings.max_concurrent_subagents {
-                            Some(limit) => limit.to_string(),
-                            None => format!(
-                                "Default ({})",
-                                store::preferences().general.max_concurrent_subagents
+                let concurrency_card = dynamic(move || {
+                    let settings = store::active_project_settings();
+                    let mut concurrency_card = grouped_card("Concurrency & timeouts")
+                        .child(card_divider())
+                        .child(runs_at_once_row(settings.max_concurrent_runs))
+                        .child(card_divider())
+                        .child(setting_row(
+                            "Subagents at once",
+                            "How many subagents one agent step or chat reply runs at the same time in this project; more wait their turn. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
+                            stepper_control(
+                                match settings.max_concurrent_subagents {
+                                    Some(limit) => limit.to_string(),
+                                    None => format!(
+                                        "Default ({})",
+                                        store::preferences().general.max_concurrent_subagents
+                                    ),
+                                },
+                                "Decrease project subagents at once",
+                                "Increase project subagents at once",
+                                || store::step_project_max_concurrent_subagents(-1),
+                                || store::step_project_max_concurrent_subagents(1),
                             ),
-                        },
-                        "Decrease project subagents at once",
-                        "Increase project subagents at once",
-                        || store::step_project_max_concurrent_subagents(-1),
-                        || store::step_project_max_concurrent_subagents(1),
-                    ),
-                ))
-                .child(card_divider())
-                .child(setting_row(
-                    "Steps at once",
-                    "How many steps of a run run at the same time in its parallel blocks' lanes in this project; more wait their turn, in the order the workflow lists them. An approval gate waiting for you doesn't count. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
-                    stepper_control(
-                        match settings.max_parallel_steps {
-                            Some(limit) => limit.to_string(),
-                            None => format!(
-                                "Default ({})",
-                                store::preferences().general.max_parallel_steps
+                        ))
+                        .child(card_divider())
+                        .child(setting_row(
+                            "Steps at once",
+                            "How many steps of a run run at the same time in its parallel blocks' lanes in this project; more wait their turn, in the order the workflow lists them. An approval gate waiting for you doesn't count. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
+                            stepper_control(
+                                match settings.max_parallel_steps {
+                                    Some(limit) => limit.to_string(),
+                                    None => format!(
+                                        "Default ({})",
+                                        store::preferences().general.max_parallel_steps
+                                    ),
+                                },
+                                "Decrease project steps at once",
+                                "Increase project steps at once",
+                                || store::step_project_max_parallel_steps(-1),
+                                || store::step_project_max_parallel_steps(1),
                             ),
-                        },
-                        "Decrease project steps at once",
-                        "Increase project steps at once",
-                        || store::step_project_max_parallel_steps(-1),
-                        || store::step_project_max_parallel_steps(1),
-                    ),
-                ))
-                .child(card_divider())
-                .child(setting_row(
-                    "Step timeout",
-                    "Stop an agent step or chat reply once its agent and subagents have sent nothing for this long. Time spent waiting for your answer to a question doesn't count. A stopped step holds its run as Timed out, to retry the step or stop the run.",
-                    stepper_control(
-                        format!("{} min", settings.step_timeout_minutes),
-                        "Decrease step timeout",
-                        "Increase step timeout",
-                        || store::step_project_step_timeout(-5),
-                        || store::step_project_step_timeout(5),
-                    ),
-                ));
-                if pending_settings {
-                    concurrency_card = concurrency_card.child(card_divider()).child(setting_row(
-                        "Max loop attempts per step",
-                        "Retry limit for fix-until-tests-pass loops before pausing for human help.",
-                        stepper_control(
-                            settings.max_loop_attempts.to_string(),
-                            "Decrease max loop attempts",
-                            "Increase max loop attempts",
-                            || store::step_project_max_loop_attempts(-1),
-                            || store::step_project_max_loop_attempts(1),
-                        ),
-                    ));
-                }
+                        ))
+                        .child(card_divider())
+                        .child(setting_row(
+                            "Step timeout",
+                            "Stop an agent step or chat reply once its agent and subagents have sent nothing for this long. Time spent waiting for your answer to a question doesn't count. A stopped step holds its run as Timed out, to retry the step or stop the run.",
+                            stepper_control(
+                                format!("{} min", settings.step_timeout_minutes),
+                                "Decrease step timeout",
+                                "Increase step timeout",
+                                || store::step_project_step_timeout(-5),
+                                || store::step_project_step_timeout(5),
+                            ),
+                        ));
+                    if pending_settings {
+                        concurrency_card = concurrency_card.child(card_divider()).child(setting_row(
+                            "Max loop attempts per step",
+                            "Retry limit for fix-until-tests-pass loops before pausing for human help.",
+                            stepper_control(
+                                settings.max_loop_attempts.to_string(),
+                                "Decrease max loop attempts",
+                                "Increase max loop attempts",
+                                || store::step_project_max_loop_attempts(-1),
+                                || store::step_project_max_loop_attempts(1),
+                            ),
+                        ));
+                    }
 
-                let guardrails_card = pending_settings.then(|| {
+                    concurrency_card
+                });
+
+                let guardrails_card = pending_settings.then(|| dynamic(|| {
+                    let settings = store::active_project_settings();
                     grouped_card("Guardrails").child(card_divider()).child(toggle_row(
                         "Require approval before editing CI or deploy config",
                         "Prompt before agents change workflow pipelines or deployment manifests.",
                         settings.require_approval_for_ci,
                         store::toggle_project_require_approval_for_ci,
                     ))
-                });
+                }));
 
                 // The runners on offer stand in for machines, which aren't ready yet.
                 let machines = factory_flags::machines();
@@ -2621,16 +2621,11 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     sandbox_picker,
                 ));
                 if machines {
-                    let mut runner_picker = view()
-                        .flex_row()
-                        .p(px(2.5))
-                        .rounded(px(8.0))
-                        .bg(palette::segmented_track_bg())
-                        .gap(px(2.0));
+                    let mut runner_picker = radio_row("Preferred runner");
                     for runner in ["Auto", "Mac Studio", "Linux builder"] {
-                        runner_picker = runner_picker.child(segment_button(
+                        runner_picker = runner_picker.child(radio_option(
                             runner,
-                            settings.preferred_runner == runner,
+                            move || store::active_project_settings().preferred_runner == runner,
                             move || store::set_project_preferred_runner(runner),
                         ));
                     }
@@ -2659,48 +2654,25 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     .child(sandbox_card)
                     .child(network_card)
                     .child(settings_messages_strip())
-            })),
+            }),
     )
 }
 
-/// A segmented Deny / Ask me picker; `test_ids` name its Deny and Ask me buttons.
 fn answer_picker(
-    current: SandboxRequestAnswer,
+    label: &'static str,
+    current: fn() -> SandboxRequestAnswer,
     test_ids: [&'static str; 2],
-    on_pick: impl Fn(SandboxRequestAnswer) + Copy + 'static,
-) -> View {
-    let mut picker = view()
-        .flex_row()
-        .p(px(2.5))
-        .rounded(px(8.0))
-        .bg(palette::segmented_track_bg())
-        .gap(px(2.0));
+    on_pick: fn(SandboxRequestAnswer),
+) -> impl IntoElement {
+    let mut picker = radio_row(label);
     for (answer, test_id) in SandboxRequestAnswer::ALL.iter().copied().zip(test_ids) {
-        let active = current == answer;
         picker = picker.child(
-            button()
-                .test_id(test_id)
-                .accessibility_label(answer.label())
-                .on_press(move || on_pick(answer))
-                .px(px(11.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .bg(if active {
-                    palette::control_bg()
-                } else {
-                    AdaptiveColor::TRANSPARENT
-                })
-                .active(|s| s.opacity(0.8))
-                .child(
-                    text(answer.label())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if active {
-                            palette::text_primary()
-                        } else {
-                            palette::text_muted()
-                        }),
-                ),
+            radio_option(
+                answer.label(),
+                move || current() == answer,
+                move || on_pick(answer),
+            )
+            .test_id(test_id),
         );
     }
     picker
@@ -2709,44 +2681,45 @@ fn answer_picker(
 /// How workspace-write steps and chats answer an agent's sandbox when it asks to reach a host or
 /// to run a command outside the sandbox: the trusted hosts, and whether the rest are denied or
 /// asked about.
-fn sandbox_network_card(
-    policy: &factory_config::SandboxNetworkPolicy,
-    host_draft: Signal<String>,
-) -> impl IntoElement {
-    let mut hosts = view().gap(px(6.0));
-    if policy.trusted_hosts.is_empty() {
-        hosts = hosts.child(
-            text("No trusted hosts yet.")
-                .text_size(px(12.0))
-                .text_color(palette::text_muted()),
-        );
-    }
-    // A host too long for its row is cut in its middle, so Remove stays whole beside it.
-    for (index, host) in policy.trusted_hosts.iter().enumerate() {
-        let remove = host.clone();
-        hosts = hosts.child(
-            view()
-                .test_id(&format!("ps-trusted-host-row-{index}"))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    text(host.clone())
-                        .test_id(&format!("ps-trusted-host-{index}"))
-                        .shrink_and_truncate_middle()
-                        .selectable(true)
-                        .app_class("font-mono")
-                        .text_size(px(12.5))
-                        .text_color(palette::text_primary()),
-                )
-                .child(secondary_button(
-                    "ps-trusted-host-remove",
-                    "Remove",
-                    move || store::remove_project_trusted_host(&remove),
-                )),
-        );
-    }
+fn sandbox_network_card(host_draft: Signal<String>) -> impl IntoElement {
+    let hosts = dynamic(|| {
+        let policy = store::active_project_settings().sandbox_network;
+        let mut hosts = view().gap(px(6.0));
+        if policy.trusted_hosts.is_empty() {
+            hosts = hosts.child(
+                text("No trusted hosts yet.")
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted()),
+            );
+        }
+        // A host too long for its row is cut in its middle, so Remove stays whole beside it.
+        for (index, host) in policy.trusted_hosts.iter().enumerate() {
+            let remove = host.clone();
+            hosts = hosts.child(
+                view()
+                    .test_id(&format!("ps-trusted-host-row-{index}"))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        text(host.clone())
+                            .test_id(&format!("ps-trusted-host-{index}"))
+                            .shrink_and_truncate_middle()
+                            .selectable(true)
+                            .app_class("font-mono")
+                            .text_size(px(12.5))
+                            .text_color(palette::text_primary()),
+                    )
+                    .child(secondary_button(
+                        "ps-trusted-host-remove",
+                        "Remove",
+                        move || store::remove_project_trusted_host(&remove),
+                    )),
+            );
+        }
+        hosts
+    });
     let add = move || {
         if store::add_project_trusted_host(&host_draft.get_untracked()) {
             host_draft.set(String::new());
@@ -2804,7 +2777,8 @@ fn sandbox_network_card(
             "Other hosts",
             "When a workspace-write agent's sandbox asks to reach a host that isn't trusted below. Read-only steps and chats always deny it; full access allows everything.",
             answer_picker(
-                policy.network_requests,
+                "Other hosts",
+                || store::active_project_settings().sandbox_network.network_requests,
                 ["ps-network-requests-deny", "ps-network-requests-ask"],
                 store::set_project_network_requests,
             ),
@@ -2816,7 +2790,8 @@ fn sandbox_network_card(
             "Commands outside the sandbox",
             "Applies when a workspace-write agent asks to run a command outside its command sandbox. Codex can ask for blocked network access and writes outside the workspace. Bruk treats every Antigravity command request as a sandbox escape.",
             answer_picker(
-                policy.sandbox_escapes,
+                "Commands outside the sandbox",
+                || store::active_project_settings().sandbox_network.sandbox_escapes,
                 ["ps-sandbox-escapes-deny", "ps-sandbox-escapes-ask"],
                 store::set_project_sandbox_escapes,
             ),
@@ -2825,13 +2800,13 @@ fn sandbox_network_card(
         .child(setting_row(
             "Answer within",
             "Questions go to the Inbox for workflow runs and into the chat for chats, and only ever allow the one request. One nobody answers in time is denied.",
-            stepper_control(
-                format!("{} min", policy.prompt_timeout_minutes),
+            dynamic(|| stepper_control(
+                format!("{} min", store::active_project_settings().sandbox_network.prompt_timeout_minutes),
                 "Shorten the wait for an answer",
                 "Lengthen the wait for an answer",
                 || store::step_project_permission_timeout(false),
                 || store::step_project_permission_timeout(true),
-            ),
+            )),
         ))
 }
 
@@ -3004,39 +2979,6 @@ fn checkbox_line(
             text(label.to_owned())
                 .text_size(px(13.0))
                 .text_color(palette::text_primary()),
-        )
-}
-
-fn segment_button(
-    label: impl Into<String>,
-    active: bool,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    button()
-        .selected(active)
-        .on_press(on_press)
-        .px(px(11.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .bg(if active {
-            palette::control_bg()
-        } else {
-            AdaptiveColor::TRANSPARENT
-        })
-        .active(|s| s.opacity(0.8))
-        .child(
-            text(label.into())
-                .text_size(px(12.0))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    palette::accent_text()
-                } else {
-                    palette::text_muted()
-                }),
         )
 }
 

@@ -680,7 +680,8 @@ fn workflow_picker(picker: Memo<store::WorkspaceWorkflows>) -> impl IntoElement 
         .child(when(
             move || workflows.with(|workflows| !workflows.is_empty()),
             move || {
-                view()
+                nsh_base::radio_group()
+                    .accessibility_label("Workflow to run")
                     .flex_row()
                     .flex_wrap()
                     .items_start()
@@ -712,7 +713,9 @@ fn workflow_card(
     let (selected_border, selected_bg, selected_hover) =
         (is_selected.clone(), is_selected.clone(), is_selected);
     let select_id = id;
-    button()
+    nsh_base::radio()
+        .focus_visible(factory_ui_common::controls::focus_ring)
+        .checked(selected_border.clone())
         .test_id(&test_id)
         .accessibility_label(move || {
             Some(SharedString::from(format!(
@@ -720,7 +723,7 @@ fn workflow_card(
                 workflow.with(|workflow| workflow.entry.name.clone())
             )))
         })
-        .on_press(move || store::select_workspace_workflow(&select_id))
+        .on_change(move |_: &bool| store::select_workspace_workflow(&select_id))
         .w(px(250.0))
         .p(px(10.0))
         .gap(px(4.0))

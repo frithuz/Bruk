@@ -396,7 +396,23 @@ fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
         .unwrap();
     app.wait_for("It's a Plan · Bruk automatically queues work only from trusted authors.")
         .unwrap();
-    app.press("id:wq-filter-source-github").unwrap();
+    // Source and kind are two independent groups. Arrow keys browse and
+    // Space applies a choice while keeping the current row focused.
+    app.tab_to("id:wq-filter-sources");
+    app.press_key("right").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:wq-card-itsaplan-issue-12")
+            .unwrap()
+    );
+    app.press_key("space").unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state("id:wq-filter-source-github")
+            .unwrap()
+            .pressed,
+        Some(nsh_core::Checked::True)
+    );
     assert!(
         !app.screen()
             .shows("It's a Plan · Bruk automatically queues work only from trusted authors.")
@@ -408,7 +424,10 @@ fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
             .matches("id:wq-card-itsaplan-issue-12")
             .unwrap()
     );
-    app.press("id:wq-filter-pull_request").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("end").unwrap();
+    assert!(app.screen().matches("id:wq-card-github-issue-12").unwrap());
+    app.press_key("space").unwrap();
     app.wait_for("id:wq-count-WorkedOn >> text:0").unwrap();
     app.wait_for("1 open pull request doesn't match the intake rules")
         .unwrap();
@@ -2881,6 +2900,49 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
 }
 
 #[test]
+fn workflow_filter_arrows_and_menu_navigation_leave_actions_pending_until_activation() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-filter-all").unwrap();
+
+    let pressed = |app: &App, id: &str| app.screen().accessibility_state(id).unwrap().pressed;
+    app.tab_to("id:wfo-filter-all");
+    app.press_key("end").unwrap();
+    assert_eq!(
+        pressed(&app, "id:wfo-filter-all"),
+        Some(nsh_core::Checked::True)
+    );
+    assert!(app.screen().shows("Last run 3 min ago"));
+    app.press_key("space").unwrap();
+    assert_eq!(
+        pressed(&app, "id:wfo-filter-drafts"),
+        Some(nsh_core::Checked::True)
+    );
+    assert!(!app.screen().shows("Last run 3 min ago"));
+    // Return from Sort to the active segment and change filters a second time.
+    app.press_key("tab").unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.press_key("home").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("Last run 3 min ago").unwrap();
+
+    app.press("id:wfo-row-fix-issue").unwrap();
+    app.tab_to("id:wfo-inspector-edit");
+    app.press_key("end").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("id:wfo-action-delete").unwrap();
+    app.press_key("end").unwrap();
+    app.press_key("escape").unwrap();
+    assert!(!app.screen().matches("id:wfo-action-delete").unwrap());
+    // Escape returns focus to the trigger. Down opens it without choosing an item.
+    app.press_key("down").unwrap();
+    app.wait_for("id:wfo-action-delete").unwrap();
+    app.press_key("escape").unwrap();
+    assert!(app.screen().matches("id:wfo-row-fix-issue").unwrap());
+}
+
+#[test]
 fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -3221,6 +3283,15 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
         assert!(app.screen().matches(&format!("id:{id}")).unwrap());
     }
     assert!(!app.screen().matches("id:wfe-unsaved-badge").unwrap());
+    // Moving through the toolbar must not switch modes. Its controls
+    // stay mounted when switching to YAML so Space can switch back.
+    app.tab_to("id:wfe-header-back");
+    app.press_key("right").unwrap();
+    assert!(!app.screen().matches("id:wfe-yaml").unwrap());
+    app.press_key("space").unwrap();
+    app.wait_for("id:wfe-yaml").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("id:wfe-state-plan").unwrap();
     app.type_text("id:wfe-palette-search", "bruk.gate").unwrap();
     app.wait_for("id:wfe-add-bruk.gate").unwrap();
     assert!(!app.screen().matches("id:wfe-add-bruk.shell").unwrap());

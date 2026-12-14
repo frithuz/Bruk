@@ -1847,9 +1847,9 @@ fn sign_in_with_key(app: &mut App, fake: &Fake) {
 fn add_claude_again(app: &mut App) {
     app.wait_for_within("No agents yet", WAIT).unwrap();
     app.press("role:button[Add Account]").unwrap();
-    app.wait_for_within("role:button[Add Claude]", WAIT)
+    app.wait_for_within("role:menuitem[Add Claude]", WAIT)
         .unwrap();
-    app.press("role:button[Add Claude]").unwrap();
+    app.press("role:menuitem[Add Claude]").unwrap();
     app.wait_for_within("Added Claude.", WAIT).unwrap();
     app.wait_for_within("Not signed in", WAIT).unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
@@ -4155,7 +4155,7 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
         "Bruk runs Codex and Antigravity through its agent modules, installing and updating each agent itself."
     ));
     app.press("role:button[Add Account]").unwrap();
-    app.wait_for("role:button[Add Codex]").unwrap();
+    app.wait_for("role:menuitem[Add Codex]").unwrap();
     assert!(app.screen().shows("Add Antigravity"));
     assert!(!app.screen().shows("Add Claude"));
     assert!(!app.screen().shows("Show Claude"));
@@ -4427,7 +4427,7 @@ fn project_settings_leaves_out_an_agent_whose_module_is_turned_off() {
         app.screen()
             .shows("None added yet \u{b7} Add one in Settings")
     );
-    assert!(app.screen().matches("role:button[Claude]").unwrap());
+    assert!(app.screen().matches("role:radio[Claude]").unwrap());
 
     // Turned back on, it's listed again.
     app.press_key("mod+,").unwrap();

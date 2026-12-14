@@ -7,7 +7,10 @@ read, search and copy from it offline, even during setup, without a project or a
 ## Finding a topic
 
 In Contents, click a topic to read its overview. Click the arrow beside it to show or hide
-its pages. **Using Bruk** covers everyday tasks, including managing modules. **Building on Bruk**
+its pages. With the keyboard, Tab to Contents and use Up and Down to read topics. Right
+expands a topic or moves to its first page. Left collapses it or moves to its parent.
+
+**Using Bruk** covers everyday tasks, including managing modules. **Building on Bruk**
 covers writing modules. Use **On this page** to jump to a heading in the current article.
 
 **Help › Workflow Reference** opens [Authoring a workflow](../workflows/statecharts.md).

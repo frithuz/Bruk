@@ -105,6 +105,7 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
     let add_app_open = signal(false);
     let draft_name = signal(String::new());
     let draft_value = signal(String::new());
+    let draft_reference = signal(String::new());
     let draft_manager = signal("keychain".to_owned());
     let draft_all_projects = signal(true);
     let draft_expiry = signal(String::new());
@@ -157,6 +158,7 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
                         add_app_open,
                         draft_name,
                         draft_value,
+                        draft_reference,
                         draft_manager,
                         draft_all_projects,
                         draft_expiry,
@@ -319,6 +321,7 @@ fn app_env_secrets_card(
     add_open: Signal<bool>,
     draft_name: Signal<String>,
     draft_value: Signal<String>,
+    draft_reference: Signal<String>,
     draft_manager: Signal<String>,
     draft_all_projects: Signal<bool>,
     draft_expiry: Signal<String>,
@@ -331,6 +334,7 @@ fn app_env_secrets_card(
             store::clear_secrets_messages();
             draft_name.set(String::new());
             draft_value.set(String::new());
+            draft_reference.set(String::new());
             draft_manager.set("keychain".to_owned());
             draft_all_projects.set(true);
             draft_expiry.set(String::new());
@@ -356,16 +360,18 @@ fn app_env_secrets_card(
     }
 
     if add_open.get() {
-        let selected_mgr = draft_manager.get();
-        let is_keychain = selected_mgr == "keychain";
-        let current_val = draft_value.get();
-        let ws_warning = is_keychain && has_surrounding_whitespace(&current_val);
-        let all_projects = draft_all_projects.get();
+        let is_keychain = move || draft_manager.get() == "keychain";
+        let ws_warning = move || is_keychain() && has_surrounding_whitespace(&draft_value.get());
 
         let save = move || {
             let name = draft_name.get_untracked();
-            let val = draft_value.get_untracked();
             let mgr = draft_manager.get_untracked();
+            let val = if mgr == "keychain" {
+                draft_value
+            } else {
+                draft_reference
+            }
+            .get_untracked();
             let expiry = draft_expiry.get_untracked();
             let sharing = if draft_all_projects.get_untracked() {
                 Sharing::AllProjects
@@ -376,6 +382,7 @@ fn app_env_secrets_card(
             let saved = move || {
                 draft_name.try_set(String::new());
                 draft_value.try_set(String::new());
+                draft_reference.try_set(String::new());
                 draft_expiry.try_set(String::new());
                 add_open.try_set(false);
             };
@@ -388,7 +395,8 @@ fn app_env_secrets_card(
 
         // The sources go on to more lines when they don't fit beside "Source:", and a source's
         // name too long for a line of its own is cut with an ellipsis.
-        let mut source_picker = view()
+        let mut source_picker = nsh_base::radio_group()
+            .accessibility_label("Secret source")
             .test_id("prefs-secrets-src-picker")
             .flex_shrink(1.0)
             .min_w(px(0.0))
@@ -409,7 +417,8 @@ fn app_env_secrets_card(
         for (mgr_id, mgr_label) in managers {
             let mid = mgr_id.clone();
             let label = mgr_label.clone();
-            let active = selected_mgr == mid;
+            let id = mid.clone();
+            let active = move || draft_manager.get() == id;
             let tid = format!("prefs-secrets-src-{mid}");
             source_picker = source_picker.child(
                 pill_toggle(&tid, &label, active, move || {
@@ -420,32 +429,35 @@ fn app_env_secrets_card(
             );
         }
 
-        let mut value_input = input(if is_keychain {
-            "Secret value"
-        } else {
-            "Secret reference"
-        })
-        .test_id("prefs-secrets-app-value-input")
-        .value(move || draft_value.get())
-        .on_change(move |v: &str| draft_value.set(v.to_owned()))
-        .placeholder(if is_keychain {
-            "Secret value (masked)"
-        } else {
-            "Secret reference"
-        })
-        .app_class("font-mono")
-        .flex_1()
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_inset_bg())
-        .text_size(px(12.5))
-        .text_color(palette::text_primary());
-        if is_keychain {
-            value_input = value_input.masked(true);
-        }
+        // Never unmask a Keychain draft when an arrow changes the source.
+        let value_input = dynamic(move || {
+            let secure = is_keychain();
+            let draft = if secure { draft_value } else { draft_reference };
+            input(if secure {
+                "Secret value"
+            } else {
+                "Secret reference"
+            })
+            .test_id("prefs-secrets-app-value-input")
+            .value(move || draft.get())
+            .on_change(move |v: &str| draft.set(v.to_owned()))
+            .placeholder(if secure {
+                "Secret value (masked)"
+            } else {
+                "Secret reference"
+            })
+            .masked(secure)
+            .app_class("font-mono")
+            .flex_1()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::card_inset_bg())
+            .text_size(px(12.5))
+            .text_color(palette::text_primary())
+        });
 
         let mut form = view()
             .test_id("prefs-secrets-app-form")
@@ -501,7 +513,7 @@ fn app_env_secrets_card(
                             .flex_1()
                             .gap(px(4.0))
                             .child(
-                                text(if is_keychain { "Value" } else { "Reference" })
+                                text(move || if is_keychain() { "Value" } else { "Reference" })
                                     .text_size(px(11.5))
                                     .text_color(palette::text_muted()),
                             )
@@ -513,28 +525,26 @@ fn app_env_secrets_card(
                     )),
             );
 
-        if ws_warning {
-            form = form.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(palette::pill_warning_bg())
-                    .child(
-                        text("Value has leading or trailing whitespace.")
-                            .text_size(px(11.5))
-                            .text_color(palette::pill_warning_text()),
-                    )
-                    .child(secondary_button(
-                        "prefs-secrets-trim-ws",
-                        "Trim whitespace",
-                        move || draft_value.update(|v| *v = v.trim().to_owned()),
-                    )),
-            );
-        }
+        form = form.child(when(ws_warning, move || {
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(palette::pill_warning_bg())
+                .child(
+                    text("Value has leading or trailing whitespace.")
+                        .text_size(px(11.5))
+                        .text_color(palette::pill_warning_text()),
+                )
+                .child(secondary_button(
+                    "prefs-secrets-trim-ws",
+                    "Trim whitespace",
+                    move || draft_value.update(|v| *v = v.trim().to_owned()),
+                ))
+        }));
 
         form = form
             .child(
@@ -549,7 +559,8 @@ fn app_env_secrets_card(
                             .text_color(palette::text_muted()),
                     )
                     .child(
-                        view()
+                        nsh_base::radio_group()
+                            .accessibility_label("Share with")
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
@@ -561,13 +572,13 @@ fn app_env_secrets_card(
                             .child(pill_toggle(
                                 "prefs-secrets-share-all",
                                 "All projects",
-                                all_projects,
+                                move || draft_all_projects.get(),
                                 move || draft_all_projects.set(true),
                             ))
                             .child(pill_toggle(
                                 "prefs-secrets-share-none",
                                 "No projects",
-                                !all_projects,
+                                move || !draft_all_projects.get(),
                                 move || draft_all_projects.set(false),
                             )),
                     ),
@@ -583,6 +594,7 @@ fn app_env_secrets_card(
                         move || {
                             draft_name.set(String::new());
                             draft_value.set(String::new());
+                            draft_reference.set(String::new());
                             draft_expiry.set(String::new());
                             add_open.set(false);
                         },
@@ -966,17 +978,21 @@ fn credential_row(credential: &SecretRecord, updates: SecretUpdateDrafts) -> Vie
 
 /// **Add Credential**'s form: a name, a kind, the value (masked) and an optional expiry date.
 fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View {
-    let kind = drafts.kind.get();
-    let mut kinds = view().flex_row().items_center().gap(px(6.0)).child(
-        text("Kind:")
-            .text_size(px(11.5))
-            .text_color(palette::text_muted()),
-    );
+    let mut kinds = nsh_base::radio_group()
+        .accessibility_label("Credential kind")
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text("Kind:")
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        );
     for choice in CredentialKind::ALL {
         kinds = kinds.child(pill_toggle(
             &format!("prefs-secrets-credential-kind-{}", choice.id()),
             choice.label(),
-            kind == choice,
+            move || drafts.kind.get() == choice,
             move || drafts.kind.set(choice),
         ));
     }
@@ -1007,7 +1023,7 @@ fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View
                             .test_id("prefs-secrets-credential-name-input")
                             .value(move || drafts.name.get())
                             .on_change(move |v: &str| drafts.name.set(v.to_owned()))
-                            .placeholder(match kind {
+                            .placeholder(move || match drafts.kind.get() {
                                 CredentialKind::GitHubToken => "e.g. Work GitHub",
                                 CredentialKind::ApiKey => "e.g. It's a Plan",
                                 CredentialKind::Other => "e.g. Webhook signing secret",
@@ -1030,7 +1046,7 @@ fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View
                             .masked(true)
                             .value(move || drafts.value.get())
                             .on_change(move |v: &str| drafts.value.set(v.to_owned()))
-                            .placeholder(match kind {
+                            .placeholder(move || match drafts.kind.get() {
                                 CredentialKind::GitHubToken => "ghp_...",
                                 CredentialKind::ApiKey => "API key (masked)",
                                 CredentialKind::Other => "Value (masked)",
@@ -1799,26 +1815,34 @@ fn source_badge(label: &str) -> View {
 fn pill_toggle(
     test_id: &str,
     label: &str,
-    active: bool,
+    active: impl Fn() -> bool + Clone + 'static,
     on_press: impl Fn() + 'static,
-) -> nsh_base::ButtonElement {
-    button()
+) -> nsh_base::RadioElement {
+    let border = active.clone();
+    let background = active.clone();
+    nsh_base::radio()
+        .focus_visible(crate::controls::focus_ring)
         .test_id(test_id)
-        .selected(active)
-        .on_press(on_press)
+        .accessibility_label(label.to_owned())
+        .checked(active.clone())
+        .on_change(move |_: &bool| on_press())
         .px(px(8.5))
         .py(px(4.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(if active {
-            palette::card_selected_border()
-        } else {
-            palette::border_color()
+        .border_color(move || {
+            if border() {
+                palette::card_selected_border()
+            } else {
+                palette::border_color()
+            }
         })
-        .bg(if active {
-            palette::card_selected_bg()
-        } else {
-            palette::control_bg()
+        .bg(move || {
+            if background() {
+                palette::card_selected_bg()
+            } else {
+                palette::control_bg()
+            }
         })
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(
@@ -1826,10 +1850,12 @@ fn pill_toggle(
                 .shrink_and_truncate()
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if active {
-                    palette::link_blue()
-                } else {
-                    palette::text_secondary()
+                .text_color(move || {
+                    if active() {
+                        palette::link_blue()
+                    } else {
+                        palette::text_secondary()
+                    }
                 }),
         )
 }

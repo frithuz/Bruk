@@ -1094,7 +1094,9 @@ fn detail_tab_bar(run: Memo<WorkflowRunViewData>, active: Memo<RunDetailTab>) ->
             })
             .collect::<Vec<_>>()
     });
-    view()
+    nsh_base::tabs()
+        .orientation(nsh_core::geometry::Axis::Horizontal)
+        .accessibility_label("Run details")
         .test_id("wf-run-tabs")
         .flex_row()
         .flex_wrap()
@@ -1179,6 +1181,7 @@ fn tab_button(
     row = row.child(dynamic(move || {
         let is_active = is_active.get();
         text(label())
+            .shrink_and_truncate()
             .text_size(px(12.5))
             .font_weight(if is_active {
                 FontWeight::SEMIBOLD
@@ -1212,7 +1215,11 @@ fn tab_button(
         );
     }
 
-    button()
+    nsh_base::tab()
+        .focus_visible(factory_ui_common::controls::focus_ring)
+        .max_w(relative(1.0))
+        .min_w(px(0.))
+        .selected(move || is_active.get())
         .test_id(&test_id)
         .accessibility_label(accessibility_label)
         .on_press(move || store::set_workflow_run_tab(tab.clone()))

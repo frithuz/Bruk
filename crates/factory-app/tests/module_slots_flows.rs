@@ -323,10 +323,13 @@ fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_ste
     open_release_prep_run(&mut app);
 
     app.wait_for(COVERAGE_TAB).unwrap();
-    assert!(app.screen().matches("id:wf-tab-output").unwrap());
-    assert!(app.screen().matches("id:wf-tab-diff").unwrap());
-    app.press(COVERAGE_TAB).unwrap();
+    assert!(app.screen().matches("role:tablist[Run details]").unwrap());
+    app.tab_to("id:wf-tab-output");
+    app.press_key("right").unwrap();
+    assert!(app.screen().selected("id:wf-tab-diff").unwrap());
+    app.press_key("right").unwrap();
     app.wait_for("Coverage at Fix until tests pass").unwrap();
+    assert!(app.screen().selected(COVERAGE_TAB).unwrap());
     assert!(app.screen().matches(COVERAGE_CARD).unwrap());
     assert!(
         app.screen()
@@ -351,9 +354,8 @@ fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_ste
     app.wait_for_gone("Coverage at Gather changes", Duration::from_secs(5))
         .unwrap();
     app.press_key("mod+k").unwrap();
-    app.wait_for("id:command-palette-input").unwrap();
-    app.type_text("id:command-palette-input", "coverage")
-        .unwrap();
+    app.wait_for("label:Search commands").unwrap();
+    app.type_text("label:Search commands", "coverage").unwrap();
     app.wait_for("id:palette-tab-acme-insights-coverage")
         .unwrap();
     assert!(app.screen().shows("Switch to Coverage tab"));
@@ -385,6 +387,7 @@ fn turning_a_modules_tab_off_leaves_the_run_view_on_output() {
 
     // Its tab, panels and section leave the window, and the run view shows Output again.
     app.wait_for_gone(COVERAGE_TAB, wait).unwrap();
+    assert!(app.screen().selected("id:wf-tab-output").unwrap());
     assert!(!app.screen().matches(COVERAGE_CARD).unwrap());
     assert!(!app.screen().matches(COST_CARD).unwrap());
     assert!(!app.screen().matches(SECTION).unwrap());

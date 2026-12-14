@@ -59,7 +59,11 @@ pub fn run_history_view() -> impl IntoElement {
 /// workflow (`runs-workflow-select`), a search (`runs-search`), and Clear Filters while any is
 /// set (`runs-clear-filters`).
 fn filters_bar(page: Memo<store::RunsPage>) -> impl IntoElement {
-    let mut statuses = view().flex_row().items_center().gap(px(6.0));
+    let mut statuses = nsh_base::toggle_group()
+        .axis(nsh_core::geometry::Axis::Horizontal)
+        .flex_row()
+        .items_center()
+        .gap(px(6.0));
     for status in store::RunsStatusFilter::ALL {
         statuses = statuses.child(status_filter_button(page, status));
     }
@@ -126,11 +130,12 @@ fn status_filter_button(
     let is_set = move || page.with(|page| page.filters.status == status);
     let is_set_bg = is_set;
     let is_set_text = is_set;
-    button()
+    nsh_base::toggle()
+        .focus_visible(factory_ui_common::controls::focus_ring)
         .test_id(&format!("runs-filter-{}", status.value()))
         .accessibility_label(status.label())
-        .selected(is_set)
-        .on_press(move || store::set_runs_status_filter(status))
+        .pressed(is_set)
+        .on_change(move |_: &bool| store::set_runs_status_filter(status))
         .h(px(28.0))
         .px(px(10.0))
         .rounded(px(7.0))

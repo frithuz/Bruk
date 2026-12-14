@@ -18,7 +18,7 @@ use factory_types::{
     AgentProviderId, DiffFileChange, DiffLineKind, ProjectSandboxMode, SubagentStatus,
     SubagentWait, current_unix_seconds, format_cost_cents,
 };
-use factory_ui_common::controls::{button, input, select};
+use factory_ui_common::controls::{button, focus_ring, input, select};
 use nsh_base::{
     SelectEvent, SelectItem, SelectValue, TextViewPart, TextViewParts, text_view,
     text_view::{MarkdownOptions, TextViewLinks},
@@ -640,8 +640,9 @@ fn provider_and_model_card(picking_model: Signal<bool>) -> impl IntoElement {
 }
 
 fn provider_radio_group() -> impl IntoElement {
-    view().test_id("chat-new-provider").child(dynamic(|| {
-        let providers = store::chat_provider_options();
+    let providers = computed(store::chat_provider_options);
+    view().test_id("chat-new-provider").child(dynamic(move || {
+        let providers = providers.get();
         if providers.is_empty() {
             // No agent added says where to add one; every added agent's module turned off, where
             // to turn one on.
@@ -691,7 +692,12 @@ fn provider_radio_group() -> impl IntoElement {
                 .into_element();
         }
         let single = providers.len() <= 1;
-        let mut row = view().flex_row().items_stretch().gap(px(8.0));
+        let mut row = nsh_base::radio_group()
+            .axis(nsh_core::geometry::Axis::Horizontal)
+            .accessibility_label("Chat provider")
+            .flex_row()
+            .items_stretch()
+            .gap(px(8.0));
         for provider in providers {
             row = row.child(provider_radio_option(provider, single));
         }
@@ -710,15 +716,17 @@ fn provider_radio_option(provider: AgentProviderId, single: bool) -> impl IntoEl
     let is_selected_badge = is_selected;
     let is_selected_text = is_selected;
 
-    let tile = button()
+    let tile = nsh_base::radio()
+        .checked(is_selected)
+        .focus_visible(focus_ring)
         .test_id(&format!("chat-new-provider-{}", provider.as_str()))
         .accessibility_label({
             let provider = provider.clone();
             move || Some(SharedString::from(store::agent_label(&provider)))
         })
-        .on_press({
+        .on_change({
             let provider = provider.clone();
-            move || store::set_chat_new_provider(provider.clone())
+            move |_: &bool| store::set_chat_new_provider(provider.clone())
         })
         .flex_row()
         .items_center()
@@ -1361,7 +1369,8 @@ fn chat_header(
     let controls_shown =
         move || !confirming_delete.get() && meta.get().is_some_and(|m| m.archived_at.is_none());
 
-    view()
+    nsh_base::toolbar()
+        .accessibility_label("Chat actions")
         .test_id("chat-header")
         .flex_row()
         .items_center()
@@ -1496,7 +1505,8 @@ fn chat_header(
                     )
                     .into_element()
             } else {
-                view()
+                nsh_base::toolbar_group()
+                    .accessibility_label("Manage conversation")
                     .flex_row()
                     .items_center()
                     .gap(px(2.0))
@@ -3856,7 +3866,8 @@ fn chat_composer(
                         .bg(palette::card_bg())
                         .child(when(has_pending, move || pending_attachments(pending)))
                         .child(
-                    view()
+                    nsh_base::toolbar()
+                        .accessibility_label("Message actions")
                         .flex_row()
                         .items_end()
                         .gap(px(8.0))
@@ -4302,7 +4313,8 @@ fn changes_panel() -> impl IntoElement {
         .border_color(palette::divider_color())
         .bg(palette::header_bg())
         .child(
-            view()
+            nsh_base::toolbar()
+                .accessibility_label("Changes panel")
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
@@ -4458,17 +4470,29 @@ fn changes_panel_body(
     }
 
     // Scope switcher when both uncommitted and committed branch diffs exist
-    let effective_scope = if status.has_uncommitted_changes() && status.commits_ahead > 0 {
+    let both = status.has_uncommitted_changes() && status.commits_ahead > 0;
+    if both {
         body = body.child(diff_scope_switcher(&status, scope));
-        scope.get()
-    } else if status.has_uncommitted_changes() {
-        ChatDiffScope::Uncommitted
-    } else if status.commits_ahead > 0 {
-        ChatDiffScope::Branch
-    } else {
-        ChatDiffScope::Uncommitted
-    };
+    }
+    // Rerender just the file list when switching scope so the toggle keeps focus.
+    body.child(dynamic(move || {
+        let effective_scope = if both {
+            scope.get()
+        } else if status.commits_ahead > 0 {
+            ChatDiffScope::Branch
+        } else {
+            ChatDiffScope::Uncommitted
+        };
+        changes_file_list(&status, effective_scope, collapsed_files)
+    }))
+}
 
+fn changes_file_list(
+    status: &ChatGitStatus,
+    effective_scope: ChatDiffScope,
+    collapsed_files: Signal<BTreeSet<String>>,
+) -> impl IntoElement + use<> {
+    let mut body = view().gap(px(10.0));
     let (diffs, add_total, del_total, section_label) = match effective_scope {
         ChatDiffScope::Uncommitted => (
             &status.uncommitted_diffs,
@@ -4609,7 +4633,12 @@ fn changes_action_bar(data: &ActiveChatChanges) -> impl IntoElement {
     let locked = data.busy || data.running;
     let working_dir = data.working_dir.clone();
 
-    let mut row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+    let mut row = nsh_base::toolbar()
+        .accessibility_label("Git actions")
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
 
     // Commit button — asks the chat's agent to review and commit the uncommitted changes.
     row = row.child(action_chip_button(
@@ -4764,8 +4793,8 @@ fn commits_ahead_card(status: &ChatGitStatus) -> impl IntoElement {
 }
 
 fn diff_scope_switcher(status: &ChatGitStatus, scope: Signal<ChatDiffScope>) -> impl IntoElement {
-    let active = scope.get();
-    view()
+    nsh_base::toggle_group()
+        .axis(nsh_core::geometry::Axis::Horizontal)
         .flex_row()
         .p(px(2.5))
         .rounded(px(7.0))
@@ -4774,49 +4803,47 @@ fn diff_scope_switcher(status: &ChatGitStatus, scope: Signal<ChatDiffScope>) -> 
         .child(scope_segment_button(
             "chat-diff-scope-uncommitted",
             format!("Uncommitted ({})", status.uncommitted_file_count()),
-            active == ChatDiffScope::Uncommitted,
-            move || scope.set(ChatDiffScope::Uncommitted),
+            ChatDiffScope::Uncommitted,
+            scope,
         ))
         .child(scope_segment_button(
             "chat-diff-scope-branch",
             format!("Branch ({})", status.committed_file_count()),
-            active == ChatDiffScope::Branch,
-            move || scope.set(ChatDiffScope::Branch),
+            ChatDiffScope::Branch,
+            scope,
         ))
 }
 
 fn scope_segment_button(
     test_id: &'static str,
     label: String,
-    selected: bool,
-    on_press: impl Fn() + 'static,
+    value: ChatDiffScope,
+    scope: Signal<ChatDiffScope>,
 ) -> impl IntoElement {
-    button()
+    let selected = move || scope.get() == value;
+    nsh_base::toggle()
+        .focus_visible(focus_ring)
         .test_id(test_id)
         .accessibility_label(label.clone())
-        .on_press(on_press)
+        .pressed(selected)
+        .on_change(move |_: &bool| scope.set(value))
         .flex_1()
         .h(px(24.0))
         .rounded(px(5.5))
         .items_center()
         .justify_center()
-        .bg(if selected {
-            palette::control_bg()
-        } else {
-            AdaptiveColor::TRANSPARENT
-        })
+        .pressed_style(|s| s.bg(palette::control_bg()))
         .child(
             text(label)
                 .text_size(px(11.0))
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if selected {
-                    palette::text_primary()
-                } else {
-                    palette::text_subdued()
+                .font_weight(FontWeight::MEDIUM)
+                .style_when(selected, |s| s.font_weight(FontWeight::SEMIBOLD))
+                .text_color(move || {
+                    if selected() {
+                        palette::text_primary()
+                    } else {
+                        palette::text_subdued()
+                    }
                 }),
         )
 }
