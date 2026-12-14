@@ -5,6 +5,7 @@ tokens, and shows a cost only where the agent or service reports one. It keeps n
 sets no spending limits.
 
 See [OpenTelemetry](opentelemetry.md) to send traces or usage metrics to your own collector.
+Use the optional [Langfuse module](langfuse.md) to inspect a run or conversation.
 
 ## Tokens and cost
 

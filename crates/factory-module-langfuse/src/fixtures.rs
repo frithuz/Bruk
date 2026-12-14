@@ -331,3 +331,102 @@ fn print_module_replay() {
         - 10_000_000_000;
     println!("OTLP {}", wire::encode(&sample(start), "test"));
 }
+
+/// Replay the model, title and tool paths from two isolated managed launches.
+/// Only IDs, operation, source, outcome and numeric usage survive projection.
+/// Epoch and duration are synthetic. Each saved edge keeps its original IDs.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Use a current epoch inside the disposable receiver's retention window."
+)]
+fn managed_ancestry_replay() {
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        - 10_000_000_000;
+    let mut batch = sample(start);
+    batch.records.clear();
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../scripts/telemetry/langfuse/managed.json"
+    ))
+    .unwrap();
+    for provider in ["claude", "codex"] {
+        let case = &cases[provider];
+        let usage = if provider == "claude" {
+            UsageReport::default()
+                .with_input_tokens(120)
+                .with_cache_read_tokens(60)
+                .with_cache_write_tokens(20)
+                .with_output_tokens(40)
+                .with_cost_micros(2088)
+        } else {
+            UsageReport::default()
+                .with_input_tokens(140)
+                .with_cache_read_tokens(60)
+                .with_output_tokens(26)
+                .with_reasoning_tokens(14)
+        };
+        let rows: Vec<(String, Option<String>, Op, Source, End)> =
+            serde_json::from_value(case["spans"].clone()).unwrap();
+        let parents = rows
+            .iter()
+            .map(|(id, parent, ..)| (id.as_str(), parent.as_deref()))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(parents.len(), rows.len());
+        for (span_id, parent_id, operation, source, outcome) in &rows {
+            let mut depth = 0;
+            let mut current = span_id.as_str();
+            while let Some(parent) = parents[current] {
+                depth += 1;
+                assert!(depth < rows.len() as u64);
+                current = parent;
+            }
+            let context = SpanContext {
+                trace_id: case["trace"].as_str().unwrap().into(),
+                span_id: span_id.clone(),
+            };
+            assert!(context.valid());
+            batch.records.push(Record::Trace(Box::new(SpanData {
+                context,
+                parent_id: parent_id.clone(),
+                area: Area::Chat,
+                operation: *operation,
+                start_ns: start + depth * 1_000_000,
+                end_ns: start + 1_000_000_000 - depth * 1_000_000,
+                outcome: *outcome,
+                fields: Fields {
+                    source: Some(*source),
+                    provider: Some(provider.into()),
+                    usage: (*operation == Op::Turn).then(|| usage.clone()),
+                    ..Fields::default()
+                },
+                events: vec![],
+            })));
+        }
+    }
+    let json = wire::encode(&batch, "test");
+    let spans = json["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|s| s["name"] == "model.request")
+            .count(),
+        4
+    );
+    assert_eq!(
+        spans.iter().filter(|s| s["name"] == "model.title").count(),
+        2
+    );
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|s| attr(s, "langfuse.observation.usage_details").is_some())
+            .count(),
+        2
+    );
+    println!("OTLP {json}");
+}

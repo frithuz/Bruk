@@ -1,0 +1,54 @@
+{
+  "claude": {
+    "trace": "4405c8695f4e480e76883d753a8bc280",
+    "spans": [
+      ["33fb5365b1678fc0", null, "agent.turn", "acp", "success"],
+      ["9ef4533aa34ff328", "a35b72cd2ec78264", "model.title", "native", "success"],
+      ["f7f03adfe858941e", "a35b72cd2ec78264", "model.request", "native", "success"],
+      ["0add142016108710", "6c3de5a022a98a83", "wait.permission", "native", "unknown"],
+      ["e08119920d2037e7", "6c3de5a022a98a83", "agent.tool", "native", "success"],
+      ["6c3de5a022a98a83", "a35b72cd2ec78264", "agent.tool", "native", "unknown"],
+      ["6bc4ab6a4dbe1913", "a35b72cd2ec78264", "model.request", "native", "success"],
+      ["a35b72cd2ec78264", "33fb5365b1678fc0", "agent.interaction", "native", "unknown"]
+    ]
+  },
+  "codex": {
+    "trace": "3d65fa60de19496b9708e5470aba0d0b",
+    "spans": [
+      ["a0bc68b6dc33890a", "2fefa507f3664e9c", "agent.interaction", "native", "unknown"],
+      ["1a9f366d730140d6", "8c917c52a1e040d3", "agent.tool", "host", "success"],
+      ["8c917c52a1e040d3", "2fefa507f3664e9c", "agent.prompt", "acp", "success"],
+      ["2fefa507f3664e9c", "73f46fc6134946f5", "agent.turn", "acp", "success"],
+      ["c6bf57ebe50614f3", "2fefa507f3664e9c", "agent.interaction", "native", "unknown"],
+      ["c2e9c4807bee798f", "c6bf57ebe50614f3", "agent.provider_detail", "native", "unknown"],
+      ["0f1a02e3bc5b0ad9", "c2e9c4807bee798f", "agent.provider_detail", "native", "unknown"],
+      ["665f9e628f6f2aa5", "0f1a02e3bc5b0ad9", "agent.interaction", "native", "unknown"],
+      ["b00615cba590bd4c", "665f9e628f6f2aa5", "agent.provider_detail", "native", "unknown"],
+      ["994e2b3398a85974", "b00615cba590bd4c", "agent.provider_detail", "native", "unknown"],
+      ["44c1f172358ee046", "994e2b3398a85974", "agent.provider_detail", "native", "unknown"],
+      ["39861d3dbfbca006", "44c1f172358ee046", "agent.provider_detail", "native", "unknown"],
+      ["7f332f411090b54d", "39861d3dbfbca006", "agent.provider_detail", "native", "unknown"],
+      ["334501a03623d724", "7f332f411090b54d", "model.title", "native", "unknown"],
+      ["2e26f88df6cd6d30", "a0bc68b6dc33890a", "agent.provider_detail", "native", "unknown"],
+      ["691c4476069190a1", "2e26f88df6cd6d30", "agent.provider_detail", "native", "unknown"],
+      ["56a691f3fae96813", "691c4476069190a1", "agent.interaction", "native", "unknown"],
+      ["9b4f266d17386d01", "56a691f3fae96813", "agent.provider_detail", "native", "unknown"],
+      ["8e9743db829847c5", "9b4f266d17386d01", "agent.provider_detail", "native", "unknown"],
+      ["26218ff694b16609", "8e9743db829847c5", "agent.provider_detail", "native", "unknown"],
+      ["9d6313df95b2eb1d", "8e9743db829847c5", "agent.provider_detail", "native", "unknown"],
+      ["ec539ac0ebf72c2a", "9d6313df95b2eb1d", "agent.provider_detail", "native", "unknown"],
+      ["f3a222eab65cbb21", "ec539ac0ebf72c2a", "agent.provider_detail", "native", "unknown"],
+      ["24f13496e74d3947", "f3a222eab65cbb21", "model.request", "native", "unknown"],
+      ["3feb46f64574b452", "26218ff694b16609", "agent.provider_detail", "native", "unknown"],
+      ["5154339be0130370", "3feb46f64574b452", "agent.provider_detail", "native", "unknown"],
+      ["67a7fc6057f9869f", "3feb46f64574b452", "agent.provider_detail", "native", "unknown"],
+      ["2af04f19a36f00d4", "67a7fc6057f9869f", "model.request", "native", "unknown"],
+      ["16810ded0ebabb0c", "5154339be0130370", "agent.provider_detail", "native", "unknown"],
+      ["bc78c5c12a37df7f", "16810ded0ebabb0c", "agent.provider_detail", "native", "unknown"],
+      ["9f5885ee85295e2c", "bc78c5c12a37df7f", "agent.provider_detail", "native", "unknown"],
+      ["5720d280ee161840", "9f5885ee85295e2c", "agent.provider_detail", "native", "unknown"],
+      ["c4dfc1970f027a16", "5720d280ee161840", "agent.tool", "native", "unknown"],
+      ["73f46fc6134946f5", null, "chat.turn", "host", "success"]
+    ]
+  }
+}

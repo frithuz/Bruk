@@ -151,3 +151,112 @@ The self-host launcher reported both `trace_links: passed` and
 `module_checks: passed` in the same isolated run. Separate host tests
 checked concurrent workflows, a hold and resume, profile isolation,
 reloading receipts, rejected deliveries and multiple link providers.
+
+## Combined delivery check
+
+Start with the [independent OpenTelemetry checks](../../check_telemetry.py).
+The optional viewer check adds one built-in module to the same Dev fixture.
+Run `python3 scripts/telemetry/langfuse/verify_routes.py --build` from the
+repository root on macOS. This uses the shipped Settings, secret resolver,
+Langfuse exporter, direct OTLP queues and the standalone example relay.
+Its default receiver is local. All data is synthetic.
+
+To inspect ingestion, add `--port 34554` with a **fresh** local project
+as in [Repeat the check](#repeat-the-check). The launcher prompts for the
+disposable credential. Only its loopback bridge knows the real secret.
+Bruk stores a canary as an API key credential in an isolated memory store.
+The bridge verifies the canary and project headers, then forwards the
+connection test and approved traces to Langfuse. No metrics go there.
+The alternate project is simulated so the canary can never grant further
+access. The script prints five local URLs for signed-in inspection.
+Discard the project after the run. The recorded graphs use fixed IDs.
+
+### What the check covers
+
+- The Dev app runs a local shell workflow with a failure, retry, two
+  parallel lanes and an approval. A scripted agent handles two chat turns.
+- A second workflow uses the host's span API to suspend a root, wait for
+  delivery and restore its identity. It supplies synthetic Antigravity,
+  delegated Codex and OpenRouter reports. This isolates delivery from the
+  separate [provider checks](../usage.md) and the runner's restart tests.
+- The bridge rejects a later machine wait with HTTP 429 and a five-second
+  retry delay. During the delay, the app revokes the grant, disables the
+  module and checks that the link is gone. It re-enables the module with
+  a second project, approves twice, then disables it again. The new project
+  receives one recovery span. The original admits no further deliveries.
+  The other routes keep the original trace and receive the resume, final
+  root and subsequent cleanup.
+- The [recorded graphs](managed.json) retain only the synthetic trace ID
+  and rows of span ID, parent ID, operation, source and outcome. The Claude
+  rows follow the tool case from the [Claude launch](../claude/README.md).
+  The Codex rows are the model, title and tool paths from the
+  [Codex launch](../codex/README.md). The production encoder replays each
+  graph with its turn counters, illustrative durations and delayed titles.
+  The script follows all six request and title paths back to the original
+  turn in Langfuse. These are separate replays of managed ancestry. No
+  live model accounts, subscription prices or enterprise deployments
+  were tested.
+
+### Sanitized viewer evidence
+
+Langfuse OSS 4.98.0, Chromium 160, macOS 27.3 on Apple silicon,
+14 December 2026. The signed-in trace trees and observations API agreed
+on these results. Durations vary across runs. The checks compare each
+observation's start and end with the submitted time at millisecond
+precision, including delayed parents.
+
+```text
+workflow.run                                 Success
+  workflow.execute
+    workflow.step                            Error
+      workflow.shell                         Error (exit 7)
+    wait.machine
+    workflow.step                            Success (attempt 2)
+    workflow.lane
+      workflow.step
+        workflow.gate
+          wait.approval
+    workflow.lane
+
+workflow.run                                 592 tokens
+  workflow.execute                           Held
+  workflow.step                              Error
+  workflow.resume
+  workflow.step
+    agent.turn                               352 tokens
+      agent.child
+        agent.turn                           120 tokens
+          agent.tool
+    model.request                            120 tokens, $0.012345
+      http.attempt                           Warning
+      http.attempt                           Success
+
+conversation                                 240 tokens
+  chat.turn                                  120 tokens
+  chat.turn                                  120 tokens
+```
+
+The separate managed replays preserved all 42 IDs and parent references.
+Claude Agent ACP 0.117.1 with Claude Code 2.1.341 showed 240 tokens and
+$0.002088 in the projected tool case. Codex ACP 2.14.1 with Codex 0.177.4
+showed 240 tokens with unknown cost. Each turn had two model requests
+and one late title. Neither title changed the total.
+
+For the [manual examples](../../../man/costs/langfuse.md), the observations
+API returned two failed steps and one failed shell at `ERROR`, one
+`wait.approval`, four `TOOL` observations, one `gpt-5.5` generation,
+one `outcome=retry` attempt and four `usage_kind=turn_summary` rows.
+The resumed workflow supplied the only reported price in that series.
+The chat estimate stayed in metadata.
+
+The ad hoc signed Bruk Dev package passed the Dev channel check and
+the combined run in a fresh profile. The app sent **45 spans** each
+to direct OTLP and the relay with identical trace IDs, span IDs and
+parents. The original Langfuse project accepted **40 observations**,
+including the preflight before revocation. The five additional spans on the
+independent receivers were the refused wait, resume, final root, new
+project's recovery and post-disable cleanup. All three receivers agreed on **832 tokens**
+for the delivered usage. The test used in-memory credentials. Cloud
+regions, physical Keychain storage and live billing were outside the
+packaged check. The embedded manual's catalog and links were checked
+separately with `cargo test --locked -p factory-manual --lib`.

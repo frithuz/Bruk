@@ -33,7 +33,8 @@ works with delivery off.
 To use only a module, leave both **Send** switches off. Set up the module in
 [Settings › Modules](../modules/managing.md), then approve its destination
 and signals in OpenTelemetry. The [local relay](../modules/exporters.md)
-is a working example. A module and a direct collector can also run together
+is a working example. [Langfuse](langfuse.md) accepts traces and offers viewer links.
+A module and a direct collector can also run together
 at different endpoints. Each has a separate queue and access choices.
 
 ## Control what leaves the Mac

@@ -10,7 +10,7 @@ How to use Bruk, and how to build on its module API.
 | [Agents](agents/README.md) | Adding, installing and signing in to [Claude](agents/anthropic-claude.md), [Codex](agents/openai-codex.md) and [Antigravity](agents/google-antigravity.md); [MCP servers](agents/mcp-servers.md), [Bruk help over MCP](agents/bruk-help.md); [subagents](agents/subagents.md); [network access and sandbox escapes](agents/network-and-sandbox.md) |
 | [Chats](chats/README.md) | Conversations with an agent, attachments, frozen chats, [worktrees and changes](chats/worktrees.md) |
 | [Workflows](workflows/README.md) | [Authoring a workflow](workflows/statecharts.md), [A project's Run history](workflows/README.md#a-projects-run-history), agent steps, [module steps](workflows/module-steps.md), [verifying an interrupted operation](modules/verification.md), [held runs](workflows/held-runs.md) |
-| [Costs](costs/README.md) | Tokens, reported costs, the Dashboard and [OpenTelemetry](costs/opentelemetry.md) |
+| [Costs](costs/README.md) | Tokens, reported costs, the Dashboard, [OpenTelemetry](costs/opentelemetry.md) and [Langfuse](costs/langfuse.md) |
 | [Managing modules](modules/managing.md) | [Install a folder or ZIP](modules/managing.md#installing-a-local-module), review access, turn modules on or off, update, restart or remove them |
 | [Troubleshooting](troubleshooting/README.md) | Reading Bruk's [system logs](troubleshooting/logging.md) |
 | [About Bruk](about/README.md) | [Bruk and Bruk Dev](about/bruk-dev.md), [Reading and searching the manual](about/documentation.md), the fonts and code Bruk includes, and their licenses |
