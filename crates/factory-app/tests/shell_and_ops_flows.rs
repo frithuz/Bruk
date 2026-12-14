@@ -2123,14 +2123,28 @@ fn inbox_arrows_browse_filters_and_select_a_draft_without_sending() {
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
     app.press_key("mod+i").unwrap();
-    app.tab_to("id:inbox-filter-all");
+    let all = "id:inbox-filter-all";
     let questions = "id:inbox-filter-questions";
-    let pressed = |app: &App| app.screen().accessibility_state(questions).unwrap().pressed;
-    app.press_key("right").unwrap();
-    app.press_key("right").unwrap();
-    assert_eq!(pressed(&app), Some(nsh_core::Checked::False));
+    let request = "id:inbox-row-req-5a19";
+    let pressed = |app: &App, id: &str| app.screen().accessibility_state(id).unwrap().pressed;
+    app.tab_to(all);
+    app.focus_to(
+        "Inbox filters",
+        "right",
+        questions,
+        factory_config::InboxFilter::ALL.len(),
+    )
+    .unwrap();
+    assert_eq!(pressed(&app, all), Some(nsh_core::Checked::True));
+    assert_eq!(pressed(&app, questions), Some(nsh_core::Checked::False));
     app.press_key("space").unwrap();
-    assert_eq!(pressed(&app), Some(nsh_core::Checked::True));
+    assert_eq!(pressed(&app, questions), Some(nsh_core::Checked::True));
+    assert_eq!(pressed(&app, all), Some(nsh_core::Checked::False));
+    assert!(app.screen().selected(request).unwrap());
+    assert!(
+        app.screen()
+            .shows("Which pricing page should the comparison table link to?")
+    );
     let first = "role:radio[Link to /pricing]";
     app.tab_to(first);
     app.press_key("down").unwrap();
@@ -2141,6 +2155,8 @@ fn inbox_arrows_browse_filters_and_select_a_draft_without_sending() {
     );
     app.press_key("up").unwrap();
     assert!(app.screen().selected(first).unwrap());
+    app.wait_until_idle().unwrap();
+    assert!(app.screen().selected(request).unwrap());
     assert!(app.screen().matches("id:inbox-send-answer").unwrap());
 }
 
