@@ -2,12 +2,13 @@
 mod links;
 #[cfg(test)]
 mod parse;
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 #[derive(Debug)]
 pub struct Heading {
     pub text: &'static str,
     pub id: &'static str,
+    attribute: Option<Range<usize>>,
     pub level: u8,
     pub own: Range<usize>,
     pub section: Range<usize>,
@@ -31,6 +32,19 @@ pub fn page(id: &str) -> Option<&'static Page> {
 }
 
 impl Page {
+    /// Hide explicit ID markup in the reader and search excerpts. Keep the
+    /// original Markdown and its byte ranges intact for MCP and code fences.
+    pub fn display_markdown(&self, heading: &Heading) -> Cow<'static, str> {
+        let own = heading.own.clone();
+        if let Some(id) = &heading.attribute {
+            return Cow::Owned(format!(
+                "{}{}",
+                &self.markdown[own.start..id.start],
+                &self.markdown[id.end..own.end]
+            ));
+        }
+        Cow::Borrowed(&self.markdown[own])
+    }
     pub fn children(&self) -> impl Iterator<Item = &'static Page> {
         PAGES.iter().filter(|p| p.parent == Some(self.id))
     }
@@ -131,14 +145,55 @@ mod tests {
     }
     #[test]
     fn ranges() {
-        let s = "# Å\n\n## A\n```yaml\n# ignored\n```\n### A\n🙂\n## B\n";
-        let p = parse::parse(s);
+        let s = "# Å\n\n## A\n```yaml\n# ignored\n```\n### A {#a-1}\n🙂\n## B\n";
+        let p = parse::parse(s).unwrap();
         assert_eq!(&s[p.fences[0].1.clone()], "# ignored\n");
         assert_eq!(p.headings.len(), 4);
         assert_eq!(p.headings[2].id, "a-1");
-        assert_eq!(&s[p.headings[2].section.clone()], "### A\n🙂\n");
+        assert_eq!(&s[p.headings[2].attribute.clone().unwrap()], " {#a-1}");
+        assert_eq!(&s[p.headings[2].section.clone()], "### A {#a-1}\n🙂\n");
         assert_eq!(p.headings[1].section.end, p.headings[3].own.start);
         assert_eq!(p.headings[1].own.end, p.headings[2].own.start);
+    }
+
+    #[test]
+    fn inserted_headings_cannot_take_over_a_published_reference() {
+        let id = "approval-and-waiting-cycles";
+        let Some(Link::Manual(page, Some(heading))) =
+            citation("bruk://manual/workflows/statecharts#approval-and-waiting-cycles")
+        else {
+            panic!("missing approval citation");
+        };
+        assert!(page.section(heading.id).unwrap().contains("id: revision"));
+        let insert = |name: &str| {
+            let mut markdown = page.markdown.to_owned();
+            markdown.insert_str(
+                heading.own.start,
+                &format!("## {name}\n\nIntroduction.\n\n"),
+            );
+            markdown
+        };
+        for title in [
+            "Approval and waiting cycles",
+            "Approval and waiting cycles!",
+            "APPROVAL AND WAITING CYCLES",
+            "Other {#approval-and-waiting-cycles}",
+        ] {
+            let error = parse::parse(&insert(title)).unwrap_err();
+            assert!(
+                error.contains(id)
+                    && error.contains("Approval and waiting cycles")
+                    && error.contains("{#distinct-id}"),
+                "{error}"
+            );
+        }
+        let markdown = insert("Approval and waiting cycles {#introduction}");
+        let parsed = parse::parse(&markdown).unwrap();
+        for (anchor, marker) in [(id, "id: revision"), ("introduction", "Introduction.")] {
+            let h = parsed.headings.iter().find(|h| h.id == anchor).unwrap();
+            assert_eq!(h.text, "Approval and waiting cycles");
+            assert!(markdown[h.section.clone()].contains(marker), "{anchor}");
+        }
     }
 }
 mod search;

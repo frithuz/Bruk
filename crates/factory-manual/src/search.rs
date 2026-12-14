@@ -17,7 +17,7 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 heading: h,
                 title: page.title.to_lowercase(),
                 label: h.text.to_lowercase(),
-                body: page.markdown[h.own.clone()].to_lowercase(),
+                body: page.display_markdown(h).to_lowercase(),
             })
         })
         .collect()
@@ -72,7 +72,7 @@ pub fn search(query: &str, limit: usize) -> Vec<Hit> {
     hits.into_iter()
         .take(limit)
         .map(|(_, e, i)| {
-            let source = &e.page.markdown[e.heading.own.clone()];
+            let source = e.page.display_markdown(e.heading);
             let start = e.body[..i].chars().count().saturating_sub(64);
             Hit {
                 page: e.page,

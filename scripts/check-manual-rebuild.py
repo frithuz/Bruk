@@ -44,7 +44,7 @@ def exercise(work):
     check(work, "edit")
 
     topic = about.with_name("fixture.md")
-    topic.write_text("# Fixture\n\n## Repeat\n\nFirst.\n\n## Repeat\n\nSecond.\n")
+    topic.write_text("# Fixture\n\n## Repeat\n\nFirst.\n\n## Repeat {#repeat-1}\n\nSecond.\n")
     about.write_text(original + f"\n[Fixture]({topic.name})\n")
     check(work, "addition")
     topic = topic.rename(about.with_name("renamed.md"))

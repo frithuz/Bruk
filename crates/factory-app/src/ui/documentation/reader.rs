@@ -21,10 +21,10 @@ fn parse(source: &str) -> Document {
         .markdown(source)
 }
 
-/// The catalog owns the boundaries and IDs, including suffixes on repeated headings.
+/// The catalog owns the boundaries and IDs, including explicit IDs on repeated headings.
 /// Use each heading's own bytes, since its section also includes its children's text.
 fn group(page: &Page, heading: &Heading) -> Document {
-    let mut document = parse(&page.markdown[heading.own.clone()]);
+    let mut document = parse(&page.display_markdown(heading));
     for block in &mut document.blocks {
         if let Block::CodeBlock(code) = block {
             // Native Shell drops the final line break. Its Copy button takes this
@@ -128,6 +128,10 @@ mod tests {
             );
         }
         let page = factory_manual::page("workflows/statecharts").unwrap();
+        let approval = group(page, page.heading("approval-and-waiting-cycles").unwrap());
+        assert!(approval.blocks.iter().any(
+            |b| matches!(b, Block::CodeBlock(c) if c.code.lines().any(|line| line == "id: revision"))
+        ));
         let yaml = page
             .fences
             .iter()

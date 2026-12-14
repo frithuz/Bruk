@@ -5,26 +5,35 @@ use std::ops::Range;
 pub struct Heading {
     pub text: String,
     pub id: String,
+    pub attribute: Option<Range<usize>>,
     pub level: u8,
     pub own: Range<usize>,
     pub section: Range<usize>,
 }
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Parsed {
     pub headings: Vec<Heading>,
     pub links: Vec<String>,
     pub fences: Vec<(String, Range<usize>)>,
 }
 
-pub fn parse(markdown: &str) -> Parsed {
+pub fn parse(markdown: &str) -> Result<Parsed, String> {
     let mut out = Parsed::default();
     let mut heading = None;
-    for (event, span) in Parser::new_ext(markdown, Options::ENABLE_TABLES).into_offset_iter() {
+    let options = Options::ENABLE_TABLES | Options::ENABLE_HEADING_ATTRIBUTES;
+    for (event, span) in Parser::new_ext(markdown, options).into_offset_iter() {
         match event {
-            Event::Start(Tag::Heading { level, .. }) => {
+            Event::Start(Tag::Heading { level, id, .. }) => {
+                let attribute = id.as_ref().map(|_| {
+                    let source = &markdown[span.clone()];
+                    let start = source.rfind('{').unwrap();
+                    let end = source.rfind('}').unwrap() + 1;
+                    span.start + source[..start].trim_end().len()..span.start + end
+                });
                 heading = Some(Heading {
                     text: String::new(),
-                    id: String::new(),
+                    id: id.map(|s| s.into_string()).unwrap_or_default(),
+                    attribute,
                     level: level as u8,
                     own: span.start..markdown.len(),
                     section: span.start..markdown.len(),
@@ -37,18 +46,38 @@ pub fn parse(markdown: &str) -> Parsed {
             }
             Event::End(TagEnd::Heading(_)) => {
                 let mut h = heading.take().unwrap();
-                let slug: String = h
-                    .text
-                    .to_lowercase()
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-                    .map(|c| if c == ' ' { '-' } else { c })
-                    .collect();
-                h.id = slug.clone();
-                let mut n = 0;
-                while out.headings.iter().any(|prev| prev.id == h.id) {
-                    n += 1;
-                    h.id = format!("{slug}-{n}");
+                if h.attribute.is_none() {
+                    h.id = h
+                        .text
+                        .to_lowercase()
+                        .chars()
+                        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+                        .map(|c| if c == ' ' { '-' } else { c })
+                        .collect();
+                }
+                if h.id.is_empty()
+                    || !h
+                        .id
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    return Err(format!(
+                        "invalid heading ID {:?} for {:?}. Use {{#distinct-id}} with letters, numbers, hyphens or underscores.",
+                        h.id, h.text
+                    ));
+                }
+                if let Some(prev) = out.headings.iter().find(|prev| prev.id == h.id) {
+                    let line =
+                        |heading: &Heading| markdown[..heading.own.start].lines().count() + 1;
+                    return Err(format!(
+                        "duplicate heading ID #{} for {:?} (line {}) and {:?} (line {}). \
+                         Give the new heading a distinct ID with {{#distinct-id}} and keep the published ID on the original.",
+                        h.id,
+                        prev.text,
+                        line(prev),
+                        h.text,
+                        line(&h)
+                    ));
                 }
                 if let Some(prev) = out.headings.last_mut() {
                     prev.own.end = h.own.start;
@@ -79,5 +108,5 @@ pub fn parse(markdown: &str) -> Parsed {
             _ => (),
         }
     }
-    out
+    Ok(out)
 }

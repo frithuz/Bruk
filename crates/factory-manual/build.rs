@@ -29,7 +29,8 @@ fn collect(root: &Path, dir: &Path, pages: &mut BTreeMap<String, parse::Parsed>)
                 .replace('\\', "/");
             let text = fs::read_to_string(&path).unwrap();
             assert!(text.len() <= 128 * 1024, "Page too large: {file}");
-            pages.insert(file, parse::parse(&text));
+            let page = parse::parse(&text).unwrap_or_else(|error| panic!("{file}: {error}"));
+            pages.insert(file, page);
         }
     }
 }

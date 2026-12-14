@@ -635,7 +635,10 @@ states:
             self.assertNotIn("PRIVATE", str(result))
             self.assertIn("may have changed", result["snapshot"])
             page, _, section = result["manual"].removeprefix("bruk://manual/").partition("#")
-            c.call("read_docs", page_id=page, section_id=section or None)
+            passage = c.call("read_docs", page_id=page, section_id=section or None)
+            if status == "needs_approval":
+                self.assertEqual(result["manual"], "bruk://manual/workflows/statecharts#approval-and-waiting-cycles")
+                self.assertIn("id: revision", passage["markdown"])
             return result
 
         c.rejects("explain_run", project_id=1, run_id="missing")
