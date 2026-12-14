@@ -3129,25 +3129,46 @@ fn workflow_filter_arrows_and_menu_navigation_leave_actions_pending_until_activa
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("id:wfo-filter-all").unwrap();
 
+    let mut filters: Vec<_> = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|node| !node.hidden)
+        .filter_map(|node| {
+            let id = node.test_id?;
+            id.starts_with("wfo-filter-")
+                .then(|| (node.bounds.origin.x.0, format!("id:{id}")))
+        })
+        .collect();
+    filters.sort_by(|(left, _), (right, _)| left.total_cmp(right));
+    let first = &filters.first().unwrap().1;
+    let last = &filters.last().unwrap().1;
+    let all = "id:wfo-filter-all";
+    let drafts = "id:wfo-filter-drafts";
     let pressed = |app: &App, id: &str| app.screen().accessibility_state(id).unwrap().pressed;
-    app.tab_to("id:wfo-filter-all");
+    app.tab_to(all);
     app.press_key("end").unwrap();
-    assert_eq!(
-        pressed(&app, "id:wfo-filter-all"),
-        Some(nsh_core::Checked::True)
-    );
+    assert!(app.has_focus_ring(last), "End should reach {last}");
+    assert_eq!(pressed(&app, all), Some(nsh_core::Checked::True));
     assert!(app.screen().shows("Last run 3 min ago"));
+    app.assert_focus_after("home", first);
+    app.focus_to("Workflow filters", "right", drafts, filters.len())
+        .unwrap();
+    assert_eq!(pressed(&app, all), Some(nsh_core::Checked::True));
+    assert_eq!(pressed(&app, drafts), Some(nsh_core::Checked::False));
     app.press_key("space").unwrap();
-    assert_eq!(
-        pressed(&app, "id:wfo-filter-drafts"),
-        Some(nsh_core::Checked::True)
-    );
+    assert_eq!(pressed(&app, drafts), Some(nsh_core::Checked::True));
+    assert!(app.screen().matches("id:wfo-row-security-audit").unwrap());
     assert!(!app.screen().shows("Last run 3 min ago"));
-    // Return from Sort to the active segment and change filters a second time.
-    app.press_key("tab").unwrap();
-    app.press_key("shift+tab").unwrap();
+
+    // Return from Sort to the active segment, then choose All by identity.
+    app.assert_focus_after("tab", "id:wfo-sort-select");
+    app.assert_focus_after("shift+tab", drafts);
     app.press_key("home").unwrap();
+    app.focus_to("Workflow filters", "right", all, filters.len())
+        .unwrap();
     app.press_key("space").unwrap();
+    assert_eq!(pressed(&app, all), Some(nsh_core::Checked::True));
     app.wait_for("Last run 3 min ago").unwrap();
 
     app.press("id:wfo-row-fix-issue").unwrap();
