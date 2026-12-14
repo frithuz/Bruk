@@ -167,11 +167,11 @@ pub use mcp::{
     McpServerError, ProjectMcpView, apply_mcp_fix, open_project_mcp_file, project_mcp_view,
 };
 pub use module_pages::{
-    ModuleInfo, ModulePane, ModulesPage, PackageFailure, PackageStatus, approve_reviewed_package,
-    cancel_module_install, decline_reviewed_package, ensure_modules_page, install_module_package,
-    load_modules_page, modules_page, pickable_secrets, remove_failed_package,
-    rescan_native_modules, run_module_setting_action, select_module, set_module_enabled,
-    set_module_setting, uninstall_module_package,
+    ModuleInfo, ModulePane, ModulesPage, PackageFailure, PackageStatus, RestartStatus,
+    approve_reviewed_package, cancel_module_install, decline_reviewed_package, ensure_modules_page,
+    install_module_package, load_modules_page, modules_page, pickable_secrets,
+    remove_failed_package, rescan_native_modules, restart_module, run_module_setting_action,
+    select_module, set_module_enabled, set_module_setting, uninstall_module_package,
 };
 pub use module_picker::choose_module_package;
 pub use module_views::{

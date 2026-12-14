@@ -54,9 +54,13 @@ impl Drop for OpenBruk {
 /// several side by side, the processes are left alone: they can be that Bruk's runs and calls,
 /// and this one's runs have already been stopped.
 pub fn shut_down_for_quit() {
+    let host = module_host_slot();
+    // Terminating the children below must not be mistaken for a crash.
+    if let Some(current) = host.current() {
+        current.cancel_native_restarts();
+    }
     crate::module_pages::cancel_module_install();
     let saved = stop_runs(Interruption::Quit);
-    let host = module_host_slot();
     let cancelled = host.cancel_all_sessions();
     let children = terminate_children();
     host.shutdown();

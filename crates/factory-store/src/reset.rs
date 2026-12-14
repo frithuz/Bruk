@@ -299,6 +299,9 @@ fn stop_and_delete(sign_out: bool) {
     let store = secrets().with_untracked(|secrets| Arc::clone(&secrets.secret_store));
     let opened = opened_from();
     let slot = module_host_slot();
+    if let Some(current) = slot.current() {
+        current.cancel_native_restarts();
+    }
     let runs = crate::quit::stop_runs(Interruption::Reset);
     let turns = crate::chats::turns::stop_chat_turns();
     crate::agent_pages::cancel_installs_and_sign_ins();

@@ -1,7 +1,7 @@
 //! Local package controls. This page uses static discovery and the profile’s
 //! access decision. Only the store can change or launch an installation.
 
-use factory_store::{self as store, ModuleInfo, ModulesPage, PackageStatus};
+use factory_store::{self as store, ModuleInfo, ModulesPage, PackageStatus, RestartStatus};
 use factory_ui_common::settings_form::{
     action_button, card, card_divider, primary_button, secondary_button,
 };
@@ -24,7 +24,9 @@ pub(super) fn switch_state(p: &PackageStatus) -> Option<bool> {
 }
 
 pub(super) fn status(p: &PackageStatus) -> &'static str {
-    if p.running {
+    if let Some(restart) = p.restart {
+        restart_label(restart)
+    } else if p.running {
         "Running"
     } else if p.error.is_some() {
         "Failed"
@@ -38,9 +40,42 @@ pub(super) fn status(p: &PackageStatus) -> &'static str {
     }
 }
 
-pub(super) fn status_message(p: &PackageStatus) -> View {
+fn restart_label(restart: RestartStatus) -> &'static str {
+    match restart {
+        RestartStatus::Scheduled { .. } => "Restart scheduled",
+        RestartStatus::Starting => "Restarting…",
+        RestartStatus::Stopped => "Stopped",
+    }
+}
+
+fn restart_message(restart: RestartStatus, error: Option<&str>) -> String {
+    let label = restart_label(restart);
+    let summary = match restart {
+        RestartStatus::Scheduled {
+            attempt,
+            delay_secs,
+        } => {
+            let unit = if delay_secs == 1 { "second" } else { "seconds" };
+            format!("{label} · Attempt {attempt} of 3 after {delay_secs} {unit}")
+        }
+        _ => label.to_owned(),
+    };
+    match error {
+        Some(reason) => format!("{summary} · {reason}"),
+        None => summary,
+    }
+}
+
+pub(super) fn status_message(p: &PackageStatus, busy: bool) -> View {
     let module = p.package.id().as_str();
-    let (message, color) = if let Some(error) = &p.error {
+    let (message, color) = if let Some(restart) = p.restart {
+        let color = if restart == RestartStatus::Stopped {
+            palette::destructive_text()
+        } else {
+            palette::warning_text()
+        };
+        (restart_message(restart, p.error.as_deref()), color)
+    } else if let Some(error) = &p.error {
         (
             format!(
                 "{} · {error} Try Rescan after resolving the problem.",
@@ -80,7 +115,20 @@ pub(super) fn status_message(p: &PackageStatus) -> View {
             .font_weight(FontWeight::MEDIUM)
             .text_color(color),
     );
-    if p.error.is_some() {
+    if p.restart == Some(RestartStatus::Stopped) {
+        let module_id = p.package.id().clone();
+        let revision = p.revision;
+        row.test_id(&id(module, "error")).gap(px(8.0)).child(
+            actions().child(
+                primary_button("Restart Module".into(), move || {
+                    store::restart_module(&module_id, revision)
+                })
+                .test_id(&id(module, "restart"))
+                .accessibility_label("Restart Module")
+                .disabled(busy),
+            ),
+        )
+    } else if p.error.is_some() {
         row.test_id(&id(module, "error"))
     } else if !p.running && switch_state(p) != Some(true) {
         row.test_id(&id(module, "off"))
@@ -379,4 +427,36 @@ pub(super) fn toolbar() -> View {
             )
             .child(buttons),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_status_explains_the_delay_then_preserves_the_stop_reason() {
+        for (attempt, delay_secs, delay) in [(1, 1, "1 second"), (2, 2, "2 seconds")] {
+            let restart = RestartStatus::Scheduled {
+                attempt,
+                delay_secs,
+            };
+            assert_eq!(
+                restart_message(restart, Some("Module disconnected.")),
+                format!(
+                    "Restart scheduled · Attempt {attempt} of 3 after {delay} · Module disconnected."
+                )
+            );
+        }
+        assert_eq!(
+            restart_message(RestartStatus::Starting, None),
+            "Restarting…"
+        );
+        assert_eq!(
+            restart_message(
+                RestartStatus::Stopped,
+                Some("Module disconnected. Restart limit reached.")
+            ),
+            "Stopped · Module disconnected. Restart limit reached."
+        );
+    }
 }

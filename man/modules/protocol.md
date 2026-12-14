@@ -45,6 +45,9 @@ and other sessions to proceed.
   notification `{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":6}}`. Its ID names
   the original request in the same direction. The notification gets no response. Stop dependent
   work and answer the original request once. Ignore cancellation after completion.
+  Once the module is live, Bruk closes the connection if a dispatched call misses its
+  deadline or a cancelled request goes unanswered for ten seconds. An error reply reporting
+  a timeout in an upstream service still counts as a reply.
 - An error has an integer `code`, a safe `message` and optional `data` for the method's typed
   error. Use `-32601` for unknown methods, `-32602` for invalid arguments or handles, `-32603`
   for internal errors and `-32800` for cancellation. A lost reply, cancellation or timeout

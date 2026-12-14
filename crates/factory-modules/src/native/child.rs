@@ -64,6 +64,10 @@ impl NativeChild {
             return Err("Could not start the module diagnostics thread. Try again.".into());
         }
         let peer = Peer::start(stdout, stdin, handler);
+        // A descendant can inherit the writer. Don't rely on EOF to retire
+        // the connection when the supervised process has already exited.
+        let connection = peer.clone();
+        exited.on_cancel(move || connection.close()).keep();
         // Conversely, EOF or an invalid frame need not mean the child has exited.
         peer.disconnected()
             .on_cancel(move || terminator.terminate())

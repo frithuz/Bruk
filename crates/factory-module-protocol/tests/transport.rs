@@ -181,6 +181,63 @@ mod wire {
     }
 
     #[test]
+    fn only_a_missed_deadline_after_dispatch_retires_a_supervised_peer() {
+        let (peer, mut wire) = connect(|_, _, _, _| Err(RpcError::unknown()));
+        peer.monitor_timeouts();
+        let cancel = CancelToken::new();
+        assert_eq!(
+            peer.call("slow", json!({}), &cancel, Duration::ZERO),
+            Err(RpcError::timeout())
+        );
+        assert!(!peer.is_closed());
+
+        // A remote application reporting a timeout is itself a valid reply.
+        let first = prompt(&peer, &cancel);
+        let id = read(&mut wire)["id"].clone();
+        send(
+            &mut wire,
+            json!({"jsonrpc":"2.0","id":id,"error":RpcError::timeout()}),
+        );
+        assert_eq!(first.recv_timeout(WAIT).unwrap(), Err(RpcError::timeout()));
+        assert!(!peer.timed_out());
+
+        let second = prompt(&peer, &cancel);
+        let id = read(&mut wire)["id"].clone();
+        cancel.cancel();
+        assert_eq!(
+            second.recv_timeout(WAIT).unwrap(),
+            Err(RpcError::cancelled())
+        );
+        assert_eq!(read(&mut wire)["params"]["id"], id);
+        send(
+            &mut wire,
+            json!({"jsonrpc":"2.0","id":id,"error":RpcError::cancelled()}),
+        );
+
+        let pending = prompt(&peer, &CancelToken::new());
+        assert_eq!(read(&mut wire)["method"], "session.prompt");
+        assert_eq!(
+            peer.call(
+                "slow",
+                json!({}),
+                &CancelToken::new(),
+                Duration::from_millis(100)
+            ),
+            Err(RpcError::timeout())
+        );
+        assert_eq!(
+            pending.recv_timeout(WAIT).unwrap(),
+            Err(RpcError::disconnected())
+        );
+        assert!(peer.is_closed() && peer.timed_out());
+        assert_eq!(read(&mut wire)["method"], "slow");
+        assert_eq!(
+            peer.call("slow", json!({}), &CancelToken::new(), WAIT),
+            Err(RpcError::disconnected())
+        );
+    }
+
+    #[test]
     fn a_completed_request_id_cannot_be_used_for_another_operation() {
         let (send_id, received) = mpsc::channel();
         let (peer, mut wire) = connect(move |_, _, params, _| {

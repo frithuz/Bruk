@@ -350,6 +350,62 @@ fn install_window_module(home: &Path) -> App {
 }
 
 #[test]
+fn an_outage_restarts_only_the_peer_and_offers_one_inbox_action_at_the_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = install_window_module(temp.path());
+    let outage = temp.path().join("modules/outage");
+    let history = temp.path().join("modules/dispatches");
+    let preview = "id:prefs-module-acme-notes-setting-action-preview";
+    let restart = "id:prefs-module-acme-notes-restart";
+    fs::write(&outage, "").unwrap();
+    app.press(preview).unwrap();
+    // Real production timers. The host tests control the clock to check
+    // the precise boundaries of the rolling window.
+    app.wait_for_within(restart, Duration::from_secs(25))
+        .unwrap();
+    let attempts = "settings.invoke_setting_action\nmodule.init\nmodule.init\nmodule.init\n";
+    assert_eq!(fs::read_to_string(&history).unwrap(), attempts);
+    assert!(!app.screen().matches(NOTE).unwrap());
+    assert!(!app.shows("private diagnostic 8096"));
+    app.press(RESCAN).unwrap();
+    app.wait_for_within(restart, WAIT).unwrap();
+    assert_eq!(fs::read_to_string(&history).unwrap(), attempts);
+
+    fs::remove_file(&outage).unwrap();
+    app.press(restart).unwrap();
+    app.wait_for_within(NOTE, WAIT).unwrap();
+    assert_eq!(fs::read_to_string(&history).unwrap(), attempts);
+
+    // Manual recovery doesn't grant three more automatic starts. A
+    // second outage within the window must still be actionable.
+    fs::write(&outage, "").unwrap();
+    app.press(preview).unwrap();
+    app.wait_for_within(restart, WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.press("id:sidebar-inbox-btn").unwrap();
+    let item = "label:Select Notebook stopped";
+    app.wait_for_within(item, WAIT).unwrap();
+    app.press(item).unwrap();
+    app.wait_for_within("id:inbox-module-restart", WAIT)
+        .unwrap();
+    assert!(app.shows("All 1"));
+    assert!(!app.shows("private diagnostic 8096"));
+    fs::remove_file(&outage).unwrap();
+    app.press("id:inbox-module-restart").unwrap();
+    app.wait_for_gone("id:inbox-module-restart", WAIT).unwrap();
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within(ROW, WAIT).unwrap();
+    app.press(ROW).unwrap();
+    app.wait_for_within(NOTE, WAIT).unwrap();
+    assert_eq!(
+        fs::read_to_string(history).unwrap(),
+        format!("{attempts}settings.invoke_setting_action\n")
+    );
+}
+
+#[test]
 fn external_settings_validate_edits_pick_a_secret_and_refresh_after_an_action() {
     use factory_core::{EnvScope, Exposure, ProjectDatabase, SecretKind, SecretRecord, Sharing};
 

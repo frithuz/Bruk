@@ -9,8 +9,8 @@ mod registry;
 mod services;
 mod sessions;
 pub use proxy::RemoteModuleProxy;
-pub use registry::PackageStatus;
 pub(crate) use registry::Registry;
+pub use registry::{PackageStatus, RestartStatus};
 
 use std::{
     collections::BTreeMap,
@@ -91,6 +91,19 @@ impl Slot {
 }
 
 impl Processes {
+    fn slot(&self, id: &ModuleId) -> (Arc<Slot>, CancelToken) {
+        let slot = lock(&self.0).entry(id.clone()).or_default().clone();
+        let stop = lock(&slot.stop).clone();
+        (slot, stop)
+    }
+
+    fn stop(&self, id: &ModuleId) {
+        let slot = lock(&self.0).get(id).cloned();
+        if let Some(slot) = slot {
+            slot.stop();
+        }
+    }
+
     pub(crate) fn shutdown(&self) {
         let slots = std::mem::take(&mut *lock(&self.0));
         thread::scope(|scope| {
@@ -120,14 +133,13 @@ impl ModuleHost {
         id: ModuleId,
     ) -> Receiver<Result<Arc<NativeModule>, String>> {
         let (send, result) = mpsc::channel();
-        let slot = lock(&self.native.0).entry(id.clone()).or_default().clone();
-        let stop = lock(&slot.stop).clone();
+        let (slot, stop) = self.native.slot(&id);
         let host = self.clone();
         let failure = send.clone();
         if thread::Builder::new()
             .name("native module launch".into())
             .spawn(move || {
-                let outcome = host.launch_native(&id, &slot, &stop);
+                let outcome = host.launch_native(&id, &slot, &stop, None);
                 let _ = send.send(outcome);
             })
             .is_err()
@@ -137,25 +149,21 @@ impl ModuleHost {
         result
     }
 
-    /// Call on a worker before replacing or removing the installation.
-    pub fn stop_native(&self, id: &ModuleId) {
-        let slot = lock(&self.native.0).get(id).cloned();
-        if let Some(slot) = slot {
-            slot.stop();
-        }
-    }
-
     fn launch_native(
         &self,
         id: &ModuleId,
         slot: &Slot,
         stop: &CancelToken,
+        revision: Option<u64>,
     ) -> Result<Arc<NativeModule>, String> {
         let mut current = lock(&slot.current);
-        if stop.is_cancelled() || self.is_shut_down() {
+        if stop.is_cancelled() || self.native_stopping() {
             return Err("Module startup cancelled.".into());
         }
         let package = self.package_for_launch(id).map_err(|err| err.to_string())?;
+        if !self.registry.accepts(&package, revision) {
+            return Err("The module changed or is awaiting a restart.".into());
+        }
         if let Some(module) = current.as_ref() {
             if !module.peer().is_closed() {
                 if module.package() == &package {
@@ -169,7 +177,7 @@ impl ModuleHost {
             *current = None;
         }
         let module = Arc::new(self.negotiate_native(package, stop)?);
-        if self.is_shut_down() || stop.is_cancelled() || module.peer().is_closed() {
+        if self.native_stopping() || stop.is_cancelled() || module.peer().is_closed() {
             module.child.stop();
             return Err("Module stopped during startup.".into());
         }
@@ -248,6 +256,7 @@ impl ModuleHost {
                 "Invalid module.init result. Check the module's contribution descriptors.".into(),
             );
         }
+        peer.monitor_timeouts();
         Ok(NativeModule {
             child,
             package,

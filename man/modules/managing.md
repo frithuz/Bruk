@@ -24,6 +24,22 @@ Approve the whole request to use the package, or decline to leave it inactive. A
 to all projects in this profile. If Bruk can't read an approval, it leaves the module inactive.
 A package that doesn't load shows a reason. You can remove it or install a compatible copy.
 
+## When a local module stops responding
+
+Bruk takes the module's commands, views and providers out of use while it reconnects.
+Other modules keep running. Settings › Modules shows the next restart attempt. Bruk waits
+one second before the first attempt, then two and four seconds. It makes at most three
+automatic attempts for a module in any five minutes. Every attempt checks the installed
+package and its approval again.
+
+If the module keeps failing, look in Settings › Modules or Inbox › Setup. Check the reason,
+fix or replace the module if needed, then choose **Restart Module**. Turning it off or
+removing it cancels a pending restart.
+
+A restart doesn't repeat an interrupted action. If a workflow lost a reply, open the run
+and use **Recover Run**. Check the destination before you confirm a retry. The first
+request might already have taken effect.
+
 ## Updating and removing a module
 
 Choose **Replace…** on the module to select another folder or ZIP with the same ID. A failed

@@ -182,6 +182,11 @@ pub enum AttentionRequestBody {
     RunHeld(RunHeldDetail),
     /// What a module posted for people to fix (BRUK-143).
     ModuleNotice(ModuleNoticeDetail),
+    /// Bruk stopped retrying a local module. Only the host can offer a process restart.
+    ModuleStopped {
+        module_id: ModuleId,
+        revision: u64,
+    },
 }
 
 /// A notification a module posted with `with_inbox_setup(true)`, as the module host keeps it:
@@ -286,16 +291,18 @@ impl AttentionRequest {
     /// shows the module's badge instead ([`Self::badge_module`]).
     pub fn badge_agent(&self) -> Option<&AgentProviderId> {
         match self.body {
-            AttentionRequestBody::AgentsMoved(_) | AttentionRequestBody::ModuleNotice(_) => None,
+            AttentionRequestBody::AgentsMoved(_)
+            | AttentionRequestBody::ModuleNotice(_)
+            | AttentionRequestBody::ModuleStopped { .. } => None,
             _ => Some(&self.agent),
         }
     }
 
-    /// The name of the module whose badge the Inbox detail view shows: the one that posted the
-    /// item, for an item a module posted.
+    /// The badge for a module’s own notice or Bruk’s report about a stopped module.
     pub fn badge_module(&self) -> Option<&str> {
         match &self.body {
             AttentionRequestBody::ModuleNotice(detail) => Some(&detail.module_name),
+            AttentionRequestBody::ModuleStopped { .. } => Some(&self.context_label),
             _ => None,
         }
     }
@@ -379,6 +386,7 @@ impl AttentionRequest {
                 }
                 AttentionRequestBody::AgentsMoved(_) => "Open Settings",
                 AttentionRequestBody::RunHeld(_) => "Open Run",
+                AttentionRequestBody::ModuleStopped { .. } => "Restart Module",
                 AttentionRequestBody::ModuleNotice(detail) => detail
                     .notification
                     .action

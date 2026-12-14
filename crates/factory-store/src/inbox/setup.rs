@@ -305,6 +305,12 @@ pub fn inbox_fix_setup_item() {
             crate::runs::hold::open_held_run(&detail.run_id);
             main_window().focus();
         }
+        AttentionRequestBody::ModuleStopped {
+            module_id,
+            revision,
+        } => {
+            crate::module_pages::restart_module(module_id, *revision);
+        }
         // It stays until the module clears it, once it sees the problem fixed.
         AttentionRequestBody::ModuleNotice(detail) => match detail
             .notification

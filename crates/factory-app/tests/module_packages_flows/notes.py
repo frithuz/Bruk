@@ -66,6 +66,13 @@ for line in sys.stdin:
     if method == "$/cancelRequest":
         continue
     reply = {"jsonrpc": "2.0", "id": frame["id"]}
+    # This state lives outside the installation, so each new process sees
+    # the same outage. Record only the requests whose count matters.
+    if Path("../../outage").exists() and method in ("module.init", "settings.invoke_setting_action"):
+        with Path("../../dispatches").open("a", encoding="utf8") as record:
+            print(method, file=record)
+        print("private diagnostic 8096", file=sys.stderr, flush=True)
+        sys.exit(17)
     if method == "module.hello":
         reply["result"] = hello
     elif method == "module.init":

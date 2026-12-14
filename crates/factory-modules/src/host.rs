@@ -229,7 +229,8 @@ impl ModuleHostConfig {
     /// do the quiet timeouts of the sessions the host opens from requests given no clock of their
     /// own ([`SessionRequest::with_clock`](crate::SessionRequest::with_clock)), and the subagents
     /// opened from clones of them: a test of a step's or a chat's quiet timeout gives it to the
-    /// host it runs on.
+    /// host it runs on. Native module restart delays and the five-minute attempt window also
+    /// advance on this clock.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn with_clock(mut self, clock: FakeClock) -> Self {
@@ -450,7 +451,7 @@ pub(crate) struct LoadedAgent {
     /// Asked for once, when the module loaded.
     pub(crate) descriptor: AgentDescriptor,
     pub(crate) ctx: HostContext,
-    activity: Arc<ModuleActivity>,
+    pub(crate) activity: Arc<ModuleActivity>,
     checks: Arc<Mutex<StatusChecks>>,
 }
 
@@ -1328,7 +1329,7 @@ impl ModuleHost {
             let sessions = lock(&self.sessions)
                 .iter()
                 .filter_map(Weak::upgrade)
-                .any(|session| !session.is_closed() && session.module_id() == id);
+                .any(|session| session.keeps_busy(&entry.activity));
             if !disconnected && (sessions || entry.activity.busy.load(Ordering::SeqCst) > 0) {
                 return Err(HostError::ModuleBusy {
                     module: entry.manifest.name.clone(),

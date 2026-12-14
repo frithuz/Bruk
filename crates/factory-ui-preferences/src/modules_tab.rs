@@ -365,7 +365,7 @@ fn detail(page: &ModulesPage, form: SettingsFormState) -> AnyElement {
         .gap(px(12.0))
         .child(header(manifest, module.enabled, package, busy));
     if let Some(package) = package {
-        column = column.child(packages::status_message(package));
+        column = column.child(packages::status_message(package, busy));
     }
     column = column
         .child(about_card(manifest, package))

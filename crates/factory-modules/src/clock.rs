@@ -1,5 +1,6 @@
 //! The clock the host reads and waits on for its own timeouts: a turn's quiet timeout and the grace
-//! after it (BRUK-116), and a sign-in's timeout and the grace after Cancel (BRUK-19). It's the
+//! after it (BRUK-116), a sign-in's timeout and the grace after Cancel (BRUK-19), and native
+//! module restart delays and attempt windows (BRUK-544). It's the
 //! system's monotonic clock, or in tests a [`FakeClock`] that moves only when told to, so a test
 //! of a timeout neither sleeps nor races the clock.
 
@@ -54,6 +55,31 @@ impl Clock for SystemClock {
 /// The clock a host or a turn uses: the system's unless a test gave it a [`FakeClock`].
 #[derive(Clone)]
 pub(crate) struct SharedClock(Arc<dyn Clock>);
+
+impl SharedClock {
+    /// Wait on a dedicated worker until the deadline, or return false when cancelled.
+    /// Register first so an advance between the time check and the wait isn't lost.
+    pub(crate) fn wait_until(
+        &self,
+        deadline: Instant,
+        stop: &factory_module_api::CancelToken,
+    ) -> bool {
+        let worker = std::thread::current();
+        let wake: Arc<Waker> = Arc::new(move || worker.unpark());
+        self.on_advance(Arc::downgrade(&wake));
+        let _cancel = stop.on_cancel(move || wake());
+        while !stop.is_cancelled() {
+            if self.now() >= deadline {
+                return true;
+            }
+            match self.real_wait(deadline) {
+                Some(left) => std::thread::park_timeout(left),
+                None => std::thread::park(),
+            }
+        }
+        false
+    }
+}
 
 impl Default for SharedClock {
     fn default() -> Self {

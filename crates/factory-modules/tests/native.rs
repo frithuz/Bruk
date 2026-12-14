@@ -5,13 +5,18 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     process::Command,
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use factory_module_api::CancelToken;
-use factory_modules::{ModuleHost, ModuleHostConfig, native::NativeModule, packages::Package};
+use factory_module_protocol::RpcError;
+use factory_modules::{
+    HostError, ModuleHost, ModuleHostConfig,
+    native::{NativeModule, RestartStatus},
+    packages::Package,
+};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -48,6 +53,9 @@ assert params["features"] == ["operation.verify"]
 assert params["api_version"] == manifest["api_version"]
 assert params["host"]["app_version"]
 respond(request, {"settings_pane": True})
+if (root / "hang").exists():
+    receive("settings.settings_schema")
+    time.sleep(30)
 request = receive("module.shutdown")
 # before shutdown reply
 respond(request, None)
@@ -301,4 +309,59 @@ fn shutdown_reaps_a_peer_that_ignores_the_request() {
     assert!(module.peer().is_closed());
     assert!(package.directory.join("module.shutdown").exists());
     assert_reaped(&package);
+}
+
+#[test]
+fn a_hung_peer_fails_other_pending_calls_and_is_reaped_before_recovery() {
+    let root = tempdir().unwrap();
+    let host = Arc::new(ModuleHost::start(
+        ModuleHostConfig::new(root.path()),
+        vec![],
+    ));
+    let package = install(&host, "", "");
+    fs::write(package.directory.join("hang"), []).unwrap();
+    approve(&host, &package);
+    let (changed, changes) = mpsc::channel();
+    host.rescan_native(move || {
+        let _ = changed.send(());
+    });
+    changes.recv_timeout(LIMIT).expect("discovery");
+    changes.recv_timeout(LIMIT).expect("activation");
+    let module = launch(&host, &package).unwrap();
+
+    // Keep a real host call pending while a second request misses its deadline.
+    let worker = host.clone();
+    let (send, pending) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = send.send(worker.module_settings_schema("test.peer"));
+    });
+    wait_for("peer to block on the first call", || {
+        package.directory.join("settings.settings_schema").exists()
+    });
+    let result = module.peer().call(
+        "settings.settings_schema",
+        json!({}),
+        &CancelToken::new(),
+        Duration::from_millis(100),
+    );
+    assert_eq!(result, Err(RpcError::timeout()));
+    assert!(matches!(
+        pending.recv_timeout(LIMIT).unwrap(),
+        Err(HostError::Module(_))
+    ));
+    changes.recv_timeout(LIMIT).expect("timeout published");
+    assert!(module.peer().is_closed());
+    assert!(module.peer().timed_out());
+    let row = &host.native_packages()[0];
+    assert!(!row.running);
+    assert!(row.error.as_deref().unwrap().contains("stopped responding"));
+    assert_eq!(
+        row.restart,
+        Some(RestartStatus::Scheduled {
+            attempt: 1,
+            delay_secs: 1
+        })
+    );
+    assert_reaped(&package);
+    host.set_package_enabled(package.id(), false).unwrap();
 }

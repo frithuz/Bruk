@@ -66,6 +66,10 @@ pub(crate) fn start_module_host() {
     let profile = crate::state::active_profile();
     let isolated = crate::state::is_isolated();
     let slot = module_host_slot();
+    // A retiring host can still finish open sessions while its replacement loads.
+    if let Some(current) = slot.current() {
+        current.cancel_native_restarts();
+    }
     crate::module_pages::forget_everything();
     let start = slot.begin_start();
     if let Some(profile) = &profile

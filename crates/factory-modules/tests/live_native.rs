@@ -14,7 +14,7 @@ use factory_module_api::{
 };
 use factory_modules::{
     HostError, MemorySettings, ModuleHost, ModuleHostConfig, ModuleHostSlot,
-    native::{NativeModule, PackageStatus},
+    native::{NativeModule, PackageStatus, RestartStatus},
     offline_builtin_modules,
     packages::Package,
 };
@@ -24,6 +24,10 @@ use tempfile::{TempDir, tempdir};
 const NOTES: &str = "acme.notes";
 const EXAMPLE: &str = "../../protocol/1.0/examples/acme.notes";
 const LIMIT: Duration = Duration::from_secs(5);
+const FIRST_RETRY: RestartStatus = RestartStatus::Scheduled {
+    attempt: 1,
+    delay_secs: 1,
+};
 
 // The second version adds a definition. Its settings request can be held open
 // to test the busy check independently of process startup and shutdown.
@@ -32,13 +36,16 @@ import json, sys, time
 from pathlib import Path
 
 root = Path(__file__).parent
-(root / "started").touch()
+with (root / "started").open("a") as starts:
+    print("start", file=starts)
 hello = json.loads((root / "module.json").read_text())
 del hello["entrypoint"]
 for line in sys.stdin:
     req = json.loads(line)
     method = req["method"]
     if method == "module.hello":
+        if (root / "mismatch").exists():
+            hello["manifest"]["version"] = "unreviewed"
         result = hello
     elif method == "module.init":
         result = json.loads((root / "handlers.json").read_text())
@@ -47,6 +54,11 @@ for line in sys.stdin:
         while (root / "hold").exists():
             time.sleep(0.01)
         result = {"sections": [{"id": "updated", "title": "Updated notes"}]}
+    elif method == "settings.invoke_setting_action":
+        # The write succeeded, but the caller never received its reply.
+        with (root / "effects").open("a") as effects:
+            print(req["params"]["action_id"], file=effects)
+        sys.exit(23)
     elif method == "module.shutdown":
         if root.exists():
             (root / "stopped").touch()
@@ -200,6 +212,7 @@ fn disable_reenable_update_and_remove_retire_the_old_session_and_its_contributio
     assert!(first.peer().is_closed());
     assert!(!host.module_info(NOTES).unwrap().enabled);
     assert!(!status(&host, NOTES).state.unwrap().enabled);
+    assert_eq!(status(&host, NOTES).restart, None);
     assert!(host.module_settings_schema(NOTES).is_err());
     assert_eq!(host.module_settings(NOTES).unwrap(), values);
 
@@ -311,10 +324,15 @@ fn a_disconnection_notifies_observers_after_withdrawing_the_handlers() {
     assert_eq!(host.definitions().len(), 1);
     running.peer().close();
     changes.recv_timeout(LIMIT).expect("disconnect published");
-    assert!(status(&host, NOTES).error.is_some());
+    let offline = status(&host, NOTES);
+    assert!(offline.error.is_some());
+    assert_eq!(offline.restart, Some(FIRST_RETRY));
+    assert_eq!(host.native_revision(NOTES), None);
     assert!(!host.module_info(NOTES).unwrap().enabled);
     assert!(host.module_settings_schema(NOTES).is_err());
     assert!(host.definitions().is_empty());
+    host.set_package_enabled(notes.id(), false).unwrap();
+    assert_eq!(status(&host, NOTES).restart, None);
 }
 
 #[test]
@@ -421,4 +439,272 @@ fn bad_definition_bundles_do_not_publish_partial_registrations() {
     assert!(host.module_settings_schema("acme.good").is_ok());
     assert_eq!(host.definitions().len(), 1);
     assert_eq!(host.definitions()[0].0.id.as_str(), "acme.good");
+}
+
+#[cfg(feature = "testing")]
+mod recovery {
+    use super::*;
+    use factory_modules::{FakeClock, SettingsBackend};
+
+    fn clocked_host(root: &TempDir, clock: &FakeClock) -> Arc<ModuleHost> {
+        Arc::new(ModuleHost::start(
+            ModuleHostConfig::new(root.path()).with_clock(clock.clone()),
+            vec![],
+        ))
+    }
+
+    fn approved(host: &ModuleHost, id: &str) -> Package {
+        let package = install(host, fixture(id, false).path());
+        approve(host, &package);
+        package
+    }
+
+    fn starts(package: &Package) -> usize {
+        fs::read_to_string(package.directory.join("started"))
+            .unwrap()
+            .lines()
+            .count()
+    }
+
+    fn wait_for(
+        host: &ModuleHost,
+        changes: &mpsc::Receiver<()>,
+        id: &str,
+        ready: impl Fn(&PackageStatus) -> bool,
+    ) -> PackageStatus {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            changes
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| panic!("{e} waiting for {id}: {:?}", status(host, id)));
+            let row = status(host, id);
+            if ready(&row) {
+                return row;
+            }
+        }
+    }
+
+    fn crash(host: &ModuleHost, changes: &mpsc::Receiver<()>, id: &str) -> PackageStatus {
+        assert!(matches!(
+            host.invoke_module_setting_action(id, "append", &Default::default()),
+            Err(HostError::Module(_))
+        ));
+        let row = wait_for(host, changes, id, |s| !s.running);
+        assert!(row.error.is_some());
+        assert_eq!(host.native_revision(id), None);
+        row
+    }
+
+    #[test]
+    fn a_crash_restarts_only_the_process_and_never_replays_the_action() {
+        let root = tempdir().unwrap();
+        let clock = FakeClock::new();
+        let host = clocked_host(&root, &clock);
+        let notes = approved(&host, NOTES);
+        let good = approved(&host, "acme.good");
+        let changes = rescan(&host, 2);
+        let old = session(&host);
+        let revision = host.native_revision(NOTES).unwrap();
+        let healthy = host.native_revision("acme.good").unwrap();
+        let pending = crash(&host, &changes, NOTES);
+        assert_eq!(pending.restart, Some(FIRST_RETRY));
+        assert!(old.peer().is_closed());
+        assert_eq!(host.definitions().len(), 1);
+        assert_eq!(&host.definitions()[0].0.id, good.id());
+        assert!(host.module_settings_schema("acme.good").is_ok());
+
+        // Rescanning while waiting must neither bypass nor reset the original deadline.
+        clock.advance(Duration::from_millis(999));
+        rescan(&host, 0);
+        assert_eq!(status(&host, NOTES).restart, pending.restart);
+        assert!(
+            host.start_native(notes.id().clone())
+                .recv_timeout(LIMIT)
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(starts(&notes), 1);
+        clock.advance(Duration::from_millis(1));
+        let recovered = wait_for(&host, &changes, NOTES, |s| s.running);
+        assert_eq!(recovered.restart, None);
+        assert_eq!(recovered.error, None);
+        assert_ne!(recovered.revision, revision);
+        assert!(!Arc::ptr_eq(&old, &session(&host)));
+        assert!(host.module_settings_schema(NOTES).is_ok());
+        assert_eq!(host.definitions().len(), 2);
+        assert_eq!(host.native_revision("acme.good"), Some(healthy));
+        assert_eq!(starts(&good), 1);
+        assert_eq!(starts(&notes), 2);
+        assert_eq!(
+            fs::read_to_string(notes.directory.join("effects")).unwrap(),
+            "append\n"
+        );
+        host.uninstall_package(notes.id()).unwrap();
+    }
+
+    #[test]
+    fn failing_handshakes_exhaust_only_this_modules_budget_until_manual_restart() {
+        let root = tempdir().unwrap();
+        let clock = FakeClock::new();
+        let host = clocked_host(&root, &clock);
+        let notes = approved(&host, NOTES);
+        approved(&host, "acme.other");
+        let changes = rescan(&host, 2);
+        let mut failure = crash(&host, &changes, NOTES);
+        let mismatch = notes.directory.join("mismatch");
+        fs::write(&mismatch, []).unwrap();
+        for (attempt, delay_secs) in [(1, 1), (2, 2), (3, 4)] {
+            let scheduled = Some(RestartStatus::Scheduled {
+                attempt,
+                delay_secs,
+            });
+            assert_eq!(failure.restart, scheduled);
+            clock.advance(Duration::from_secs(delay_secs) - Duration::from_millis(1));
+            assert_eq!(starts(&notes), usize::from(attempt));
+            assert_eq!(status(&host, NOTES).restart, scheduled);
+            clock.advance(Duration::from_millis(1));
+            failure = wait_for(&host, &changes, NOTES, |s| {
+                s.restart != scheduled && s.restart != Some(RestartStatus::Starting)
+            });
+            assert!(!failure.running);
+            assert!(failure.error.is_some());
+            assert_eq!(host.definitions().len(), 1);
+        }
+        assert_eq!(failure.restart, Some(RestartStatus::Stopped));
+        assert!(failure.error.unwrap().contains("Restart Module"));
+        fs::remove_file(mismatch).unwrap();
+        rescan(&host, 0);
+        assert_eq!(status(&host, NOTES).restart, Some(RestartStatus::Stopped));
+
+        // An unrelated module still has its own full allowance.
+        let other = crash(&host, &changes, "acme.other");
+        assert_eq!(other.restart, Some(FIRST_RETRY));
+        clock.advance(Duration::from_secs(1));
+        wait_for(&host, &changes, "acme.other", |s| s.running);
+        assert_eq!(starts(&notes), 4);
+
+        host.restart_native(notes.id()).unwrap();
+        let manual = rescan(&host, 1);
+        assert!(status(&host, NOTES).running);
+        assert_eq!(starts(&notes), 5);
+        let failed_again = crash(&host, &manual, NOTES);
+        assert_eq!(failed_again.restart, Some(RestartStatus::Stopped));
+    }
+
+    #[test]
+    fn a_retry_rechecks_both_the_package_and_the_stored_approval() {
+        for change in ["approval", "package"] {
+            let root = tempdir().unwrap();
+            let clock = FakeClock::new();
+            let settings = Arc::new(MemorySettings::new());
+            let host = Arc::new(ModuleHost::start(
+                ModuleHostConfig::new(root.path())
+                    .with_clock(clock.clone())
+                    .with_settings(settings.clone()),
+                vec![],
+            ));
+            let notes = approved(&host, NOTES);
+            let changes = rescan(&host, 1);
+            crash(&host, &changes, NOTES);
+            // Change one input outside the host, without triggering a rescan.
+            if change == "approval" {
+                settings.save_external_state(notes.id(), None).unwrap();
+            } else {
+                let path = notes.directory.join("module.json");
+                let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                file["manifest"]["version"] = json!("3.0.0");
+                fs::write(path, file.to_string()).unwrap();
+                assert!(host.review_package(notes.id()).unwrap().can_launch());
+            }
+            clock.advance(Duration::from_secs(1));
+            let blocked = wait_for(&host, &changes, NOTES, |s| s.restart.is_none());
+            assert!(!blocked.running, "{change}");
+            assert_eq!(starts(&notes), 1);
+            assert!(host.definitions().is_empty());
+        }
+    }
+
+    #[test]
+    fn manual_restart_supersedes_the_timer_and_deliberate_stop_stays_stopped() {
+        let root = tempdir().unwrap();
+        let clock = FakeClock::new();
+        let host = clocked_host(&root, &clock);
+        let notes = approved(&host, NOTES);
+        let changes = rescan(&host, 1);
+        let pending = crash(&host, &changes, NOTES);
+        assert_eq!(pending.restart, Some(FIRST_RETRY));
+
+        host.restart_native(notes.id()).unwrap();
+        assert_eq!(status(&host, NOTES).restart, Some(RestartStatus::Starting));
+        assert!(host.restart_native(notes.id()).is_err());
+        assert_eq!(
+            changes.recv_timeout(LIMIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let manual = rescan(&host, 1);
+        let active = session(&host);
+        host.stop_native(notes.id());
+        assert!(active.peer().is_closed());
+        assert!(notes.directory.join("stopped").exists());
+        assert_eq!(
+            manual.recv_timeout(LIMIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+
+        clock.advance(Duration::from_secs(300));
+        let row = status(&host, NOTES);
+        assert!(!row.running);
+        assert_eq!(row.restart, None);
+        assert_eq!(row.error, None);
+        assert!(host.definitions().is_empty());
+        assert_eq!(starts(&notes), 2);
+    }
+
+    #[test]
+    fn retiring_the_installation_cancels_the_queued_retry() {
+        for action in ["disable", "replace", "uninstall", "reset", "shutdown"] {
+            let root = tempdir().unwrap();
+            let clock = FakeClock::new();
+            let host = clocked_host(&root, &clock);
+            let notes = approved(&host, NOTES);
+            let changes = rescan(&host, 1);
+            let pending = crash(&host, &changes, NOTES);
+            assert_eq!(pending.restart, Some(FIRST_RETRY));
+            let id = notes.id();
+            match action {
+                "disable" => host.set_package_enabled(id, false).unwrap(),
+                "replace" => {
+                    host.replace_package(id, fixture(NOTES, false).path(), &CancelToken::new())
+                        .unwrap();
+                }
+                "uninstall" => host.uninstall_package(id).unwrap(),
+                "reset" => host.cancel_native_restarts(),
+                "shutdown" => ModuleHostSlot::running(host.clone()).shutdown(),
+                _ => unreachable!(),
+            }
+            // The retry must release its observer without any clock advance.
+            assert_eq!(
+                changes.recv_timeout(LIMIT),
+                Err(mpsc::RecvTimeoutError::Disconnected),
+                "{action}"
+            );
+            clock.advance(Duration::from_secs(300));
+            assert!(
+                host.native_packages()
+                    .iter()
+                    .all(|p| !p.running && p.restart.is_none())
+            );
+            assert!(host.definitions().is_empty());
+            match action {
+                "replace" => {
+                    assert!(!notes.directory.join("started").exists());
+                    rescan(&host, 1);
+                    assert!(status(&host, NOTES).running);
+                    assert_eq!(starts(&notes), 1);
+                }
+                "uninstall" => assert!(!notes.directory.exists()),
+                _ => assert_eq!(starts(&notes), 1),
+            }
+        }
+    }
 }

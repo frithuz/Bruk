@@ -41,6 +41,8 @@ struct State {
     writer: Option<SyncSender<Vec<u8>>>,
     queued: usize,
     draining: bool,
+    cancel_grace: Option<Duration>,
+    timed_out: bool,
     pending: HashMap<u64, SyncSender<Option<Reply>>>,
     last_request: u64,
     running: HashMap<u64, CancelToken>,
@@ -84,6 +86,8 @@ impl Peer {
                 writer: Some(tx),
                 queued: 0,
                 draining: false,
+                cancel_grace: None,
+                timed_out: false,
                 pending: HashMap::new(),
                 last_request: 0,
                 running: HashMap::new(),
@@ -105,6 +109,19 @@ impl Peer {
             peer.close();
         }
         peer
+    }
+
+    /// Enable host supervision once a module has successfully initialized.
+    /// A missed deadline after dispatch or an unanswered cancellation means
+    /// this connection is no longer usable. SDK calls made in the reverse
+    /// direction and peers without a supervisor keep their own deadlines.
+    pub fn monitor_timeouts(&self) {
+        self.0.state.lock().unwrap().cancel_grace = Some(Duration::from_secs(10));
+    }
+
+    /// Whether this connection was retired for a local reply timeout.
+    pub fn timed_out(&self) -> bool {
+        self.0.state.lock().unwrap().timed_out
     }
 
     /// Wait for the reply, cancellation or deadline without blocking the
@@ -166,11 +183,47 @@ impl Peer {
             Err(mpsc::RecvTimeoutError::Timeout) => RpcError::timeout(),
             Err(mpsc::RecvTimeoutError::Disconnected) => RpcError::disconnected(),
         };
-        let outstanding = self.0.state.lock().unwrap().pending.remove(&id);
-        if outstanding.is_some() && self.send(Frame::Cancel { id }).is_err() {
+        self.abandon(id, rx, error == RpcError::timeout());
+        Err(error)
+    }
+
+    fn abandon(&self, id: u64, rx: Receiver<Option<Reply>>, expired: bool) {
+        let grace = {
+            let mut state = self.0.state.lock().unwrap();
+            if !state.pending.contains_key(&id) {
+                return; // A reply or disconnect already won the race.
+            }
+            if state.cancel_grace.is_none() {
+                state.pending.remove(&id);
+            }
+            state.cancel_grace
+        };
+        if self.send(Frame::Cancel { id }).is_err() {
+            self.close();
+            return;
+        }
+        let Some(grace) = grace else { return };
+        if expired {
+            self.0.expire(id);
+            return;
+        }
+        // Return Stop to the caller immediately. Keep the original slot
+        // against MAX_PENDING until the peer settles it. A reply is only an
+        // acknowledgement here, never an instruction to finish or retry.
+        let connection = Arc::downgrade(&self.0);
+        if thread::Builder::new()
+            .name("module cancellation".into())
+            .spawn(move || {
+                if matches!(rx.recv_timeout(grace), Err(mpsc::RecvTimeoutError::Timeout))
+                    && let Some(connection) = connection.upgrade()
+                {
+                    connection.expire(id);
+                }
+            })
+            .is_err()
+        {
             self.close();
         }
-        Err(error)
     }
 
     /// Decode a successful reply as the result type for this method.
@@ -313,6 +366,15 @@ impl Peer {
 }
 
 impl Connection {
+    fn expire(&self, id: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.pending.remove(&id).is_some() {
+            state.timed_out = true;
+            drop(state);
+            self.disconnect(RpcError::disconnected());
+        }
+    }
+
     fn disconnect(&self, reason: RpcError) {
         let (pending, running) = {
             let mut state = self.state.lock().unwrap();
@@ -381,5 +443,41 @@ fn write_loop(connection: Weak<Connection>, mut writer: impl Write, queue: Recei
             peer.close();
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+    use serde_json::json;
+
+    const WAIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn a_module_that_never_settles_a_cancelled_request_is_retired() {
+        let (input, _output) = io::pipe().unwrap();
+        let (wire, writer) = io::pipe().unwrap();
+        let mut reader = BufReader::new(wire);
+        let host = Peer::start(input, writer, |_, _, _, _| Err(RpcError::unknown()));
+        host.0.state.lock().unwrap().cancel_grace = Some(Duration::from_millis(50));
+        let cancel = CancelToken::new();
+        thread::scope(|scope| {
+            let pending =
+                scope.spawn(|| host.call("command.run_command", json!({}), &cancel, WAIT));
+            assert!(matches!(
+                Frame::read(&mut reader).unwrap(),
+                Some(Frame::Request { id: 1, .. })
+            ));
+            cancel.cancel();
+            assert_eq!(pending.join().unwrap(), Err(RpcError::cancelled()));
+            assert!(matches!(
+                Frame::read(&mut reader).unwrap(),
+                Some(Frame::Cancel { id: 1 })
+            ));
+            assert!(host.disconnected().wait_timeout(WAIT));
+            assert!(host.timed_out());
+        });
     }
 }

@@ -21,7 +21,11 @@ use factory_module_api::settings::{
 };
 use factory_module_api::{AgentProviderId, CancelToken, ModuleManifest, services::SettingsScope};
 use factory_modules::{HostError, HostState, HostWaitError, ModuleHost};
-pub use factory_modules::{ModuleInfo, native::PackageStatus, packages::PackageFailure};
+pub use factory_modules::{
+    ModuleInfo,
+    native::{PackageStatus, RestartStatus},
+    packages::PackageFailure,
+};
 use factory_secrets::{CredentialKind, NaiveDate, SecretRecord, local_today};
 use factory_types::ProviderLabel;
 use nsh_core::prelude::*;
@@ -36,7 +40,8 @@ mod packages;
 pub(crate) use packages::package_picker_error;
 pub use packages::{
     approve_reviewed_package, cancel_module_install, decline_reviewed_package,
-    install_module_package, remove_failed_package, rescan_native_modules, uninstall_module_package,
+    install_module_package, remove_failed_package, rescan_native_modules, restart_module,
+    uninstall_module_package,
 };
 
 /// What Settings › Modules shows.
@@ -224,11 +229,7 @@ pub fn load_modules_page() {
 /// Called on the UI thread for discovery and each change to the running packages. Reading
 /// metadata alone must not ask an unselected package (or a built-in) to draw a settings pane.
 pub(crate) fn refresh_native_modules(host: &ModuleHost) {
-    // The package job publishes its result and the new inventory together. Hold notifications
-    // until then so a row can't appear before its review or removal actions are available.
-    if !page_signal().with_untracked(|s| s.page.package_busy) {
-        refresh_list(host, false);
-    }
+    refresh_list(host, false);
 }
 
 fn refresh_list(host: &ModuleHost, opening: bool) {
@@ -238,7 +239,6 @@ fn refresh_list(host: &ModuleHost, opening: bool) {
         .native_packages()
         .into_iter()
         .partition(|status| host.is_native(status.package.id().as_str()));
-    let modules = host.module_infos();
     // Include both sides of a change. Removed modules no longer appear in the host, and an
     // update can keep its id but drop a whole contribution.
     let changes: Vec<_> = previous
@@ -251,6 +251,12 @@ fn refresh_list(host: &ModuleHost, opening: bool) {
                 .filter(|new| !previous.packages.contains(new)),
         )
         .collect();
+    // Publish package jobs together with their review/removal actions. A crash or
+    // recovery of a live module can't wait for an unrelated installation to finish.
+    if !opening && previous.package_busy && !changes.iter().any(|p| p.restart.is_some()) {
+        return;
+    }
+    let modules = host.module_infos();
     let changed = |id: &str| changes.iter().any(|p| p.package.id().as_str() == id);
     let failures = host
         .failures()
@@ -293,6 +299,7 @@ fn refresh_list(host: &ModuleHost, opening: bool) {
         load_module_pane(module);
     }
     if !changes.is_empty() {
+        crate::inbox::modules::refresh_stopped_modules(&changes, &packages);
         let activated = packages
             .iter()
             .any(|p| p.running && changed(p.package.id().as_str()));
@@ -373,18 +380,25 @@ pub fn select_module(module: &str) {
 fn pane_is_current(host: &Arc<ModuleHost>, id: &str) -> impl Fn() -> bool + use<> {
     let owner = Arc::downgrade(host);
     let id = id.to_owned();
-    let revision = move || {
+    let revision = |id: &str| {
         page_signal().with_untracked(|pages| {
             pages
                 .page
                 .packages
                 .iter()
                 .find(|p| p.package.id().as_str() == id)
-                .map(|p| (p.revision, p.running))
+                .map(|p| p.revision)
         })
     };
-    let started = revision();
-    move || owner.upgrade().as_ref().is_some_and(is_current_host) && started == revision()
+    let started = revision(&id);
+    move || {
+        owner.upgrade().is_some_and(|host| {
+            // The crash notification may still be queued on the UI thread.
+            is_current_host(&host)
+                && started == revision(&id)
+                && started == host.native_revision(&id)
+        })
+    }
 }
 
 /// Reads `module`'s settings pane and what is saved on it, when it has one and is on.
@@ -819,6 +833,10 @@ mod tests {
         update_pane(id.as_str(), |p| p.loading = true);
 
         host.set_package_enabled(id, false).unwrap();
+        assert!(
+            !valid(),
+            "the old process retired before its UI notification"
+        );
         host.rescan_native(|| {});
         refresh_native_modules(&host);
         assert!(!valid());

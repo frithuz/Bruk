@@ -7,7 +7,10 @@
 //! first time a module posts each key, unless the Inbox's notifications are snoozed. Its title
 //! starts with the module's name, so it can't read like Bruk's own (BRUK-160).
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use factory_config::{
     AttentionRequest, AttentionRequestBody, AttentionRequestKind, ModuleNoticeDetail,
@@ -21,6 +24,85 @@ use crate::host::{module_host, module_host_slot};
 use crate::inbox::setup::{close_notifications, post_mcp_notifications};
 use crate::inbox::{Inbox, inbox};
 use crate::jobs::{ThreadChannelTx, run_in_background, thread_channel};
+use crate::module_pages::{PackageStatus, RestartStatus};
+
+/// Host failures live outside the module notification service. They need no grant
+/// and a module cannot clear them or supply its own restart action. Only process
+/// changed rows so an unrelated scan doesn't reopen a dismissed failure.
+pub(crate) fn refresh_stopped_modules(changes: &[&PackageStatus], packages: &[PackageStatus]) {
+    let affected: BTreeSet<_> = changes
+        .iter()
+        .filter(|p| p.restart == Some(RestartStatus::Stopped))
+        .map(|p| p.package.id())
+        .collect();
+    if affected.is_empty() {
+        return;
+    }
+    inbox().update(|inbox| {
+        for id in affected {
+            let request = format!("module-stopped:{id}");
+            let current = packages.iter().find(|p| p.package.id() == id);
+            if let Some(status) = current.filter(|p| p.restart == Some(RestartStatus::Stopped)) {
+                let item = stopped_module_request(request, status);
+                if let Some(old) = inbox.inbox.pending.iter_mut().find(|r| r.id == item.id) {
+                    *old = item;
+                } else {
+                    inbox.inbox.answered_today.retain(|r| r.id != item.id);
+                    inbox.inbox.pending.insert(0, item);
+                }
+            } else {
+                let outcome = match current {
+                    Some(p) if p.running => "Restarted",
+                    Some(p) if p.restart.is_some() => "Restart requested",
+                    _ => "Module inactive",
+                };
+                inbox.inbox.settle(&request, outcome, None);
+            }
+        }
+        // Preserve the draft on any unrelated item the user is answering.
+        if inbox
+            .inbox_selected_id
+            .as_deref()
+            .is_none_or(|id| inbox.inbox.pending_by_id(id).is_none())
+        {
+            inbox.sync_inbox_selection_and_drafts();
+        }
+    });
+}
+
+fn stopped_module_request(id: String, status: &PackageStatus) -> AttentionRequest {
+    let module = status.package.manifest();
+    let title = format!("{} stopped", module.name);
+    let reason = status
+        .error
+        .clone()
+        .unwrap_or_else(|| "Bruk reached the automatic restart limit.".into());
+    AttentionRequest {
+        id,
+        kind: AttentionRequestKind::Setup,
+        agent: default_provider(),
+        project_name: String::new(),
+        workflow_name: String::new(),
+        context_label: module.name.clone(),
+        run_number: 0,
+        machine_name: "This Mac".into(),
+        inbox_title: title.clone(),
+        inbox_subtitle: reason.clone(),
+        menubar_title: title,
+        menubar_subtitle: module.name.clone(),
+        waiting_minutes: 0,
+        past_reminder_threshold: false,
+        status_pill: "Stopped".into(),
+        why_text: reason,
+        deadline_badge: None,
+        timeout_footer: "You can also restart or turn off the module in Settings › Modules.".into(),
+        note_placeholder: String::new(),
+        body: AttentionRequestBody::ModuleStopped {
+            module_id: module.id.clone(),
+            revision: status.revision,
+        },
+    }
+}
 
 /// The id of the Inbox item, and of the macOS notification, for what `module_id` posted with
 /// `dedupe_key`.
@@ -312,6 +394,83 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn restart_limit_is_a_host_item_per_profile_even_without_notification_access() {
+        use factory_modules::packages::{ExternalState, inspect};
+        use nsh_core::element::Runtime;
+        use std::{path::Path, slice::from_ref};
+
+        let first = Runtime::default();
+        let second = Runtime::default();
+        let _first = first.enter();
+        let package = inspect(Path::new("../../protocol/1.0/examples/acme.notes")).unwrap();
+        let scheduled = PackageStatus {
+            state: Some(ExternalState {
+                approved: Some(package.manifest().capabilities.clone()),
+                enabled: true,
+            }),
+            package,
+            running: false,
+            error: Some("Module disconnected.".into()),
+            restart: Some(RestartStatus::Scheduled {
+                attempt: 3,
+                delay_secs: 4,
+            }),
+            revision: 42,
+            additional: vec![],
+        };
+        refresh_stopped_modules(&[&scheduled], from_ref(&scheduled));
+        assert!(crate::inbox_state().pending.is_empty());
+
+        let stopped = PackageStatus {
+            restart: Some(RestartStatus::Stopped),
+            error: Some("Module disconnected. Restart limit reached.".into()),
+            ..scheduled.clone()
+        };
+        let post = || refresh_stopped_modules(&[&scheduled, &stopped], from_ref(&stopped));
+        post();
+        post();
+        // Bruk's item survives the service clearing all of the module's notifications.
+        inbox().update(|s| {
+            assert!(s.module_notices_match(&[]));
+            assert!(s.sync_module_notices(vec![], on).is_empty());
+        });
+        assert_eq!(crate::inbox_state().pending.len(), 1);
+        let req = crate::inbox_selected_pending().unwrap();
+        assert_eq!(req.id, "module-stopped:acme.notes");
+        assert_eq!(req.kind, AttentionRequestKind::Setup);
+        assert_eq!(req.badge_agent(), None);
+        assert_eq!(req.badge_module(), Some("Notes"));
+        assert_eq!(req.inbox_title, "Notes stopped");
+        assert_eq!(req.why_text, stopped.error.as_deref().unwrap());
+        assert_eq!(req.primary_action_label(), "Restart Module");
+        assert_eq!(
+            req.body,
+            AttentionRequestBody::ModuleStopped {
+                module_id: stopped.package.id().clone(),
+                revision: stopped.revision,
+            }
+        );
+        {
+            let _second = second.enter();
+            assert!(crate::inbox_state().pending.is_empty());
+            post();
+            assert_eq!(crate::inbox_state().pending.len(), 1);
+            refresh_stopped_modules(&[&stopped], &[]);
+            assert!(crate::inbox_selected_pending().is_none());
+        }
+        assert_eq!(crate::inbox_state().pending.len(), 1);
+        let running = PackageStatus {
+            restart: None,
+            running: true,
+            error: None,
+            ..scheduled
+        };
+        refresh_stopped_modules(&[&stopped, &running], from_ref(&running));
+        assert!(crate::inbox_state().pending.is_empty());
+        assert_eq!(crate::inbox_state().answered_today[0].outcome, "Restarted");
+    }
 
     fn no_key(body: &str) -> ModuleNoticeDetail {
         ModuleNoticeDetail {

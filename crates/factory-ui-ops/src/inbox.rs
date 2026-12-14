@@ -877,6 +877,9 @@ fn pending_detail_surface(req: &AttentionRequest, feedback: Option<String>) -> i
         AttentionRequestBody::ModuleNotice(detail) => {
             body = body.child(module_notice_detail_section(detail));
         }
+        AttentionRequestBody::ModuleStopped { .. } => {
+            body = body.child(stopped_module_section(req));
+        }
     }
 
     let trigger = element_ref();
@@ -2114,6 +2117,33 @@ fn run_held_detail_section(detail: &factory_config::RunHeldDetail) -> impl IntoE
                 .text_color(palette::text_muted()),
         )
         .child(actions)
+}
+
+fn stopped_module_section(req: &AttentionRequest) -> impl IntoElement {
+    use factory_ui_common::settings_form::{primary_button, secondary_button};
+
+    let restart = req.primary_action_label();
+    view()
+        .gap(px(14.0))
+        .child(
+            text("Restarting the module won’t repeat interrupted work. Check what completed before trying it again.")
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            view().flex_row().flex_wrap().items_center().gap(px(10.0))
+                .child(
+                    primary_button(restart.to_owned(), store::inbox_fix_setup_item)
+                        .accessibility_label(restart.to_owned())
+                        .test_id("inbox-module-restart")
+                        .disabled(|| store::modules_page().package_busy),
+                )
+                .child(
+                    secondary_button("Dismiss".into(), store::inbox_dismiss_setup_item)
+                        .accessibility_label("Dismiss")
+                        .test_id("inbox-module-dismiss"),
+                ),
+        )
 }
 
 /// What a module posted (BRUK-143): its title, body and tone as the module's own notice, with

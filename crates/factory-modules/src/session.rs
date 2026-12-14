@@ -1265,13 +1265,10 @@ pub(crate) struct SessionInner {
 }
 
 impl SessionInner {
-    /// The module whose agent the session runs.
-    pub(crate) fn module_id(&self) -> &factory_module_api::ModuleId {
-        &self.agent.module_id
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+    /// A retiring session can outlive its connection. Only block changes
+    /// to the exact instance that opened it, even on a same-ID restart.
+    pub(crate) fn keeps_busy(&self, activity: &Arc<crate::host::ModuleActivity>) -> bool {
+        Arc::ptr_eq(&self.agent.activity, activity) && !self.closed.load(Ordering::SeqCst)
     }
 
     /// [`HostSession::cancel`].

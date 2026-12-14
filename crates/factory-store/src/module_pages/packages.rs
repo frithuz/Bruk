@@ -10,7 +10,7 @@ use nsh_core::prelude::*;
 use crate::host::{is_current_host, package_changes};
 
 use super::{
-    PackageFailure, PackageStatus, host, host_answer, installing_agent, page_signal,
+    PackageFailure, PackageStatus, RestartStatus, host, host_answer, installing_agent, page_signal,
     refresh_native_modules, run_in_background, update_page,
 };
 
@@ -89,9 +89,28 @@ fn change_package(
     );
 }
 
-/// Discover manually installed packages and retry failed launches on the current profile.
+/// Discover manually installed packages without overriding the host’s restart policy.
 pub fn rescan_native_modules() {
     change_package(None, |_| Ok(Change::Refresh));
+}
+
+/// Restart only the stopped installation shown in Settings or the Inbox. The host
+/// rechecks the package and its approval on the ensuing scan. No request is retried.
+pub fn restart_module(id: &ModuleId, revision: u64) {
+    if !page_signal().with_untracked(|s| {
+        s.page.packages.iter().any(|status| {
+            status.package.id() == id
+                && status.revision == revision
+                && status.restart == Some(RestartStatus::Stopped)
+        })
+    }) {
+        return;
+    }
+    let id = id.clone();
+    change_package(None, move |host| {
+        host.restart_native(&id)?;
+        Ok(Change::Refresh)
+    });
 }
 
 fn agent_installing(id: &str) -> bool {
