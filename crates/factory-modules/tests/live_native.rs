@@ -709,6 +709,9 @@ mod recovery {
     }
 }
 
+#[path = "support/receiver.rs"]
+mod receiver;
+
 #[test]
 fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
     use factory_module_api::{
@@ -716,11 +719,7 @@ fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
         secret::SecretString,
     };
     use factory_modules::telemetry::{DIRECT_METRICS, DIRECT_TRACES, Operation, Outcome};
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-        process::Command,
-    };
+    use std::process::Command;
     const ID: &str = "acme.relay";
     let package = tempdir().unwrap();
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/native-module");
@@ -744,8 +743,8 @@ fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
     approve(&host, &relay);
     let changes = rescan(&host, 1);
     assert!(status(&host, ID).running, "{:?}", status(&host, ID).error);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let receiver = receiver::Receiver::start();
+    let port = receiver.address.port();
     host.save_module_settings(
         ID,
         &[("port".into(), json!(port.to_string()))]
@@ -754,39 +753,13 @@ fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
     )
     .unwrap();
     assert!(host.telemetry.route_ids().is_empty());
-    let (tx, rx) = mpsc::channel();
-    let receiver = thread::spawn(move || {
-        // Relay, three routes together, direct following disconnect, relay after restart.
-        for _ in 0..6 {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(LIMIT)).unwrap();
-            let mut reader = BufReader::new(&stream);
-            let mut head = String::new();
-            while !head.ends_with("\r\n\r\n") {
-                assert!(reader.read_line(&mut head).unwrap() > 0);
-            }
-            let head = head.to_ascii_lowercase();
-            let size = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut data = vec![0; size];
-            reader.read_exact(&mut data).unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                .unwrap();
-            let body = serde_json::from_slice::<Value>(&data).unwrap();
-            assert!(!body.to_string().contains("CANARY"));
-            assert_eq!(
-                head.contains("authorization: bearer canary"),
-                head.starts_with("post /v1/traces ")
-            );
-            tx.send(body).unwrap();
-        }
-    });
-    let recv = || rx.recv_timeout(LIMIT).unwrap();
+    let check = |head: &str, body: &Value| {
+        assert!(!body.to_string().contains("CANARY"));
+        assert_eq!(
+            head.contains("authorization: bearer canary"),
+            head.starts_with("post /v1/traces ")
+        );
+    };
     let configure = |direct: bool, metrics: bool, chats: bool| {
         let mut page = host.telemetry_page().unwrap();
         for (key, value) in [
@@ -826,8 +799,8 @@ fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
     turn.fields().content.prompt = Some("CANARY".into());
     turn.finish(Outcome::Success);
     chat.finish(Outcome::Success);
-    let payload = recv();
-    let rows = payload["rows"].as_array().unwrap();
+    let (_, rows) = receiver.collect(0, 0, 2, check);
+    assert_eq!(rows.len(), recording.records().len());
     assert!(
         rows.iter()
             .any(|r| r["parent"] == chat_ctx.span_id && r["trace"] == chat_ctx.trace_id)
@@ -847,28 +820,11 @@ fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
     let run = host.telemetry.start(Operation::Run);
     let root_id = run.context().context.trace_id;
     run.finish(Outcome::Success);
-    let received = [recv(), recv(), recv()];
-    let direct = received
-        .iter()
-        .find(|p| p.get("resourceSpans").is_some())
-        .unwrap();
-    assert!(direct.to_string().contains(&root_id));
-    assert!(direct.to_string().contains(&private));
-    assert!(
-        received
-            .iter()
-            .all(|p| !p["rows"].to_string().contains(&private))
-    );
-    assert!(
-        received
-            .iter()
-            .any(|p| p["rows"].to_string().contains(&root_id))
-    );
-    assert!(received.iter().any(|p| {
-        p["resourceMetrics"]
-            .to_string()
-            .contains("bruk.operation.completed")
-    }));
+    let (direct, rows) = receiver.collect(2, 2, 1, check);
+    assert!(direct.iter().any(|s| s["traceId"] == root_id));
+    assert!(direct.iter().any(|s| s["traceId"] == private));
+    assert!(!serde_json::to_string(&rows).unwrap().contains(&private));
+    assert!(rows.iter().any(|r| r["trace"] == root_id));
     configure(true, false, false);
     assert!(host.telemetry.health(DIRECT_METRICS).is_none());
     let stale = host
@@ -883,7 +839,7 @@ fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
     host.telemetry
         .start(Operation::Chat)
         .finish(Outcome::Success);
-    assert!(recv().get("resourceSpans").is_some());
+    receiver.collect(1, 0, 0, check);
     host.set_package_enabled(id, true).unwrap();
     rescan(&host, 1);
     assert!(stale.peer().is_closed());
@@ -892,8 +848,8 @@ fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
     host.telemetry
         .start(Operation::Chat)
         .finish(Outcome::Success);
-    assert!(recv().get("rows").is_some());
-    receiver.join().unwrap();
+    receiver.collect(0, 0, 1, check);
+    receiver.finish();
     host.uninstall_package(id).unwrap();
     assert!(host.telemetry.health(ID).is_none());
     let again = install(&host, &source);

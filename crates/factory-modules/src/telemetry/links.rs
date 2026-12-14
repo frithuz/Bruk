@@ -289,6 +289,7 @@ mod tests {
         let mut turn = t.start(Operation::Chat);
         turn.fields().session_id = Some(t.opaque("chat", "chat"));
         turn.finish(Outcome::Success);
+        t.shutdown_and_wait_for_tests();
         host.shutdown();
         let host = start(home.path());
         let t = &host.telemetry;
@@ -323,6 +324,7 @@ mod tests {
         );
         assert!(other_host.viewer_url(&held[1]).is_none());
         run(&other_host.telemetry, "refused").finish(Outcome::Failure);
+        other_host.telemetry.shutdown_and_wait_for_tests();
         other_host.shutdown();
         let restarted = start(other.path());
         assert!(

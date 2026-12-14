@@ -25,6 +25,7 @@ factory-module-claude
 factory-module-codex
 factory-module-antigravity
 factory-module-github
+factory-module-langfuse
 factory-module-openrouter
 factory-module-itsaplan
 factory-modules
@@ -92,6 +93,7 @@ examples/native-module/:factory-module-sdk,factory-app
 scripts/test-native-sdk.py:factory-module-sdk
 scripts/module-conformance:factory-module-sdk
 scripts/test-module-conformance.py:factory-module-sdk
+scripts/telemetry/langfuse/managed.json:factory-module-langfuse
 man/:factory-manual scripts/check-mcp.py:factory-mcp
 scripts/xstate-graph.mjs:factory-mcp
 assets/:factory-app,factory-desktop deny.toml:factory-licenses

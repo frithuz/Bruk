@@ -555,7 +555,7 @@ states:
         req.agent_modules =
             AgentModules::new(factory_modules::ModuleHostSlot::running(host.clone()), []);
         let events = launch_events(req, launch);
-        host.telemetry.shutdown();
+        host.telemetry.shutdown_and_wait_for_tests();
         spans.extend(sink.spans());
         let saved = store.0.lock().unwrap().last().unwrap().clone();
         let host = saved.checkpoint().host();
@@ -917,12 +917,9 @@ states:
 
 #[test]
 fn telemetry_keeps_gate_decisions_separate_from_terminal_status() {
-    for expected in [End::Denied, End::Timeout, End::Cancelled] {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Memory::default());
-        let (mut request, launch) = launch_for(
-            dir.path(),
-            r#"
+    // Only the timeout case should race a deadline. A slow builder must
+    // still let the other two cases answer or stop the gate.
+    let workflow = r#"
 id: test
 initial: ask
 states:
@@ -930,13 +927,22 @@ states:
     invoke:
       id: review
       src: bruk.gate
-      timeout: 300ms
-      onTimeout: {target: done}
       onDone: {target: done}
   done: {type: final}
-"#,
-            &store,
-        );
+"#;
+    let timed = workflow.replace(
+        "src: bruk.gate",
+        "src: bruk.gate\n      timeout: 300ms\n      onTimeout: {target: done}",
+    );
+    for expected in [End::Denied, End::Timeout, End::Cancelled] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Memory::default());
+        let yaml = if expected == End::Timeout {
+            &timed
+        } else {
+            workflow
+        };
+        let (mut request, launch) = launch_for(dir.path(), yaml, &store);
         let recording = record(&mut request);
         let (control, rx) = spawn(request, launch);
         loop {

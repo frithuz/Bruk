@@ -238,19 +238,17 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
             }
         }
         if !reopen {
+            let approval = approval.unwrap_or_else(|| panic!("no approval requested: {outcome:?}"));
             let mut journal = disk.load();
             let checkpoint = journal.checkpoint();
             let mut state = checkpoint.host().clone();
             let session = checkpoint.restore(&registry).unwrap();
-            let gate = session
-                .execution
-                .pending()
-                .first()
-                .expect("pending gate")
-                .clone();
-            assert_eq!(approval, gate.gate_id(), "{outcome:?}");
+            let [gate] = session.execution.pending() else {
+                panic!("expected one pending gate after interruption: {outcome:?}");
+            };
+            assert_eq!(approval, gate.gate_id().unwrap());
             state.gate_answers.insert(
-                approval.unwrap(),
+                approval,
                 factory_workflows::GateAnswer::Approve { note: None },
             );
             journal.undispatched(&gate.id);
@@ -270,7 +268,7 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
             );
         }
         records.extend(sink.records());
-        host.telemetry.shutdown();
+        host.telemetry.shutdown_and_wait_for_tests();
     }
     assert_eq!(services.http().requests().len(), 1);
     assert_eq!(disk.load().phase(), Phase::Completed);

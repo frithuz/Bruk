@@ -229,13 +229,14 @@ impl<'a> Driver<'a> {
         let mut was_paused = false;
         loop {
             self.flush_events()?;
-            if self.env.control.is_interrupted() {
-                return Ok(());
-            }
-            if self.env.control.is_stopped() && self.session.execution.status() == Status::Active {
-                self.host.buffered.clear();
-                self.session.execution.stop()?;
-                self.save(Phase::Running)?;
+            match self.env.control.run_stop() {
+                Some(RunStop::Interrupt) => return Ok(()),
+                Some(RunStop::Operator) if self.session.execution.status() == Status::Active => {
+                    self.host.buffered.clear();
+                    self.session.execution.stop()?;
+                    self.save(Phase::Running)?;
+                }
+                _ => {}
             }
             for (id, job) in &self.running {
                 if !self.active(id) {

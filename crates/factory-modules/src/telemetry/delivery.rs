@@ -75,11 +75,6 @@ impl Queue {
     pub(super) fn finish(&mut self) {
         self.sender.take();
     }
-    pub(super) fn wait(&self, start: Instant) {
-        let _ = self
-            .done
-            .recv_timeout(FLUSH.saturating_sub(start.elapsed()));
-    }
 }
 impl Drop for Queue {
     fn drop(&mut self) {
@@ -498,6 +493,17 @@ impl Telemetry {
         drop(retired);
     }
     pub fn shutdown(&self) {
+        self.drain(FLUSH);
+    }
+
+    /// Tests comparing all exported records need worker completion, even when
+    /// scheduling a loopback receiver takes longer than the app's quit budget.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn shutdown_and_wait_for_tests(&self) {
+        assert!(self.drain(TIMEOUT), "telemetry worker did not finish");
+    }
+
+    fn drain(&self, limit: Duration) -> bool {
         let mut sinks = {
             let mut r = lock(&self.0.routes);
             r.closed = true;
@@ -509,11 +515,16 @@ impl Telemetry {
                 q.finish()
             }
         }
+        let mut finished = true;
         for s in sinks.values() {
             if let Sink::Queue(q) = &s.sink {
-                q.wait(start)
+                finished &= q
+                    .done
+                    .recv_timeout(limit.saturating_sub(start.elapsed()))
+                    .is_ok();
             }
         }
+        finished
     }
 }
 
@@ -744,10 +755,11 @@ mod tests {
         let second = host.telemetry.start(Operation::Chat);
         let chat = second.context().context.trace_id;
         second.finish(Outcome::Success);
-        host.shutdown();
         assert_eq!(fast.recv_timeout(TIMEOUT).unwrap(), chat);
+        rx.recv_timeout(TIMEOUT).unwrap();
+        host.shutdown();
         assert!(slow.try_recv().is_err());
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -757,7 +769,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let transport = ReceiverScript {
                 inbound: tx,
-                replies: Mutex::new(vec![status]),
+                replies: Mutex::new(vec![status; 2]),
             };
             let host = ModuleHost::start(
                 ModuleHostConfig::new(dir.path()).with_transport(Arc::new(transport)),
@@ -773,11 +785,14 @@ mod tests {
             let root = host.telemetry.start(Operation::Run);
             root.child(Operation::Step).finish(Outcome::Failure);
             root.finish(Outcome::Success);
-            host.shutdown();
-            let spans =
-                &rx.recv_timeout(TIMEOUT).unwrap().1["resourceSpans"][0]["scopeSpans"][0]["spans"];
+            host.telemetry.shutdown_and_wait_for_tests();
+            let mut spans = Vec::new();
+            for (_, payload) in rx.try_iter() {
+                let batch = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"];
+                spans.extend_from_slice(batch.as_array().unwrap());
+            }
+            assert_eq!(spans.len(), 2, "unexpected replay for HTTP {status}");
             assert_eq!(spans[0]["parentSpanId"], spans[1]["spanId"]);
-            assert!(rx.try_recv().is_err());
         }
     }
 }

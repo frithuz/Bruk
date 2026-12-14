@@ -361,20 +361,21 @@ fn execute(
             d.drive()?;
         }
     }
-    if d.env.control.is_interrupted() {
-        log::info!(target:"bruk::workflow",
-            "workflow.machine.interrupted run_id={} stage=running", request.run_id.escape_debug());
-        return Ok(());
-    }
     d.terminal(failure, lease)
 }
 
 impl Driver<'_> {
     fn terminal(&mut self, mut error: Option<String>, lease: std::fs::File) -> Result<(), String> {
+        let stop = self.env.control.run_stop();
+        if stop == Some(RunStop::Interrupt) {
+            log::info!(target:"bruk::workflow",
+                "workflow.machine.interrupted run_id={} stage=running", self.env.request.run_id.escape_debug());
+            return Ok(());
+        }
         self.flush_events()?;
         self.snapshot_lanes()?;
         let started = error.is_none() && !self.host.working_dir.as_os_str().is_empty();
-        let (phase, event, summary) = if self.env.control.is_stopped()
+        let (phase, event, summary) = if stop == Some(RunStop::Operator)
             || self.session.execution.status() == Status::Stopped
         {
             (

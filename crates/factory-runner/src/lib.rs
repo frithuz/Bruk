@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -235,10 +235,17 @@ struct Gates {
     kept: BTreeMap<String, GateDecision>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunStop {
+    Operator,
+    Interrupt,
+}
+
 struct ControlShared {
-    interrupted: AtomicBool,
+    // Publish cancellation and its cause together. Only an operator Stop
+    // may discard pending work from the recovery checkpoint.
+    stop: OnceLock<RunStop>,
     paused: AtomicBool,
-    stopped: AtomicBool,
     cancel: CancellationToken,
     /// Cancelled on Stop: stops an agent module session that is still starting, and a running
     /// shell command the moment Stop is pressed.
@@ -339,18 +346,15 @@ impl Default for RunControlHandle {
 impl RunControlHandle {
     /// Application shutdown cancels workers without declaring an operator Stop.
     pub fn interrupt(&self) {
-        if self
-            .shared
-            .stopped
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            self.shared.interrupted.store(true, Ordering::SeqCst);
-            self.stop();
-        }
+        self.request_stop(RunStop::Interrupt);
     }
+
+    fn run_stop(&self) -> Option<RunStop> {
+        self.shared.stop.get().copied()
+    }
+
     pub fn is_interrupted(&self) -> bool {
-        self.shared.interrupted.load(Ordering::SeqCst)
+        self.run_stop() == Some(RunStop::Interrupt)
     }
     /// Suspend machine time and dispatch. Workers already started can finish.
     pub fn set_paused(&self, paused: bool) {
@@ -365,9 +369,8 @@ impl RunControlHandle {
             #[cfg(test)]
             test_hooks: TestHooks::default(),
             shared: Arc::new(ControlShared {
-                interrupted: AtomicBool::new(false),
+                stop: OnceLock::new(),
                 paused: AtomicBool::new(false),
-                stopped: AtomicBool::new(false),
                 cancel: CancellationToken::new(),
                 agent_cancel: CancelToken::new(),
                 gates: Mutex::default(),
@@ -404,7 +407,13 @@ impl RunControlHandle {
     /// subprocesses are stopped with everything they started, and an agent module session that
     /// is starting is stopped (the running step cancels its turn). Every lane stops.
     pub fn stop(&self) {
-        self.shared.stopped.store(true, Ordering::SeqCst);
+        self.request_stop(RunStop::Operator);
+    }
+
+    fn request_stop(&self, reason: RunStop) {
+        if self.shared.stop.set(reason).is_err() {
+            return;
+        }
         self.shared.cancel.cancel();
         self.shared.agent_cancel.cancel();
         let _guard = self.shared.gates.lock().expect("gate mutex poisoned");
@@ -413,7 +422,7 @@ impl RunControlHandle {
 
     /// Whether the run was stopped, or for a step's own handle, that step.
     pub fn is_stopped(&self) -> bool {
-        self.shared.stopped.load(Ordering::SeqCst)
+        self.run_stop().is_some()
             || self
                 .step
                 .as_ref()
@@ -1684,6 +1693,26 @@ mod tests {
         apply_runner_event_to_view_data(&mut live, &finished(RunExecutionState::Running));
         apply_runner_event_to_view_data(&mut live, &finished(RunExecutionState::NeedsApproval));
         assert_eq!(live.execution_state, RunExecutionState::Running);
+    }
+
+    #[test]
+    fn the_first_stop_request_decides_whether_the_run_can_resume() {
+        for interrupt_first in [true, false] {
+            let control = RunControlHandle::new();
+            let step = control.for_step(0);
+            step.open_gate("review");
+            if interrupt_first {
+                control.interrupt();
+                control.stop();
+            } else {
+                control.stop();
+                control.interrupt();
+            }
+            assert!(control.is_stopped());
+            assert_eq!(control.is_interrupted(), interrupt_first);
+            assert!(step.agent_cancel().is_cancelled());
+            assert_eq!(step.wait_for_gate(), GateDecision::Stop);
+        }
     }
 
     #[test]

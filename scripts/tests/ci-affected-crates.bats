@@ -369,6 +369,18 @@ EOF
   in_list factory-logging "$MACOS_SENSITIVE_DOMAIN_CRATES"
 }
 
+@test "editing the managed trace fixture runs the Langfuse replay on Linux" {
+  sed 's|    "crates/factory-types",|    "crates/factory-types", "crates/factory-module-langfuse",|' "$REPO/Cargo.toml" >"$REPO/tmp"
+  mv "$REPO/tmp" "$REPO/Cargo.toml"
+  write_crate factory-module-langfuse lib <<'EOF'
+[package]
+name = "factory-module-langfuse"
+EOF
+  commit langfuse
+  plan_change scripts/telemetry/langfuse/managed.json '{}'
+  expect domain_test_args "-p factory-module-langfuse"
+}
+
 @test "Linux tests the runner API and the desktop store and views stay independent of the worker" {
   source "$SCRIPT"
   in_list factory-runner-api "$DOMAIN_CRATES"

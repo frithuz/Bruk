@@ -596,15 +596,14 @@ impl ModuleHost {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/receiver.rs"]
+mod receiver;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{MemorySettings, ModuleHostConfig};
     use factory_secrets::MemoryStore;
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-        time::Duration,
-    };
 
     fn headers(auth: &str) -> [SecretString; 2] {
         [SecretString::new(auth), SecretString::new("")]
@@ -714,36 +713,8 @@ mod tests {
         };
         let host = open("a");
         assert!(host.telemetry.route_ids().is_empty());
-        let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", receiver.local_addr().unwrap());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            for _ in 0..5 {
-                let (mut conn, _) = receiver.accept().unwrap();
-                conn.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-                let mut reader = BufReader::new(&conn);
-                let mut head = String::new();
-                while !head.ends_with("\r\n\r\n") {
-                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
-                }
-                let head = head.to_lowercase();
-                let size = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length: "))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let mut body = vec![0; size];
-                reader.read_exact(&mut body).unwrap();
-                conn.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                )
-                .unwrap();
-                tx.send((head, serde_json::from_slice::<Value>(&body).unwrap()))
-                    .unwrap();
-            }
-        });
-        let received = || rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        let receiver = receiver::Receiver::start();
+        let base = format!("http://{}", receiver.address);
         let mut page = host.telemetry_page().unwrap();
         let mut set = |k: &str, v: Value| {
             page.values.insert(k.into(), v);
@@ -761,7 +732,7 @@ mod tests {
         assert!(!format!("{:?}", page.values).contains("canary"));
         host.test_otlp(&page, "traces", SecretString::new(""))
             .unwrap();
-        let (head, body) = received();
+        let (head, body) = receiver.request();
         assert!(head.contains("authorization: bearer canary"));
         assert_eq!(body, json!({}));
         host.telemetry.stop_delivery();
@@ -782,12 +753,16 @@ mod tests {
         let span = host.telemetry.start(Operation::Run);
         let id = span.context().context.trace_id.clone();
         span.finish(Outcome::Success);
-        let mut both = [received(), received()];
-        both.sort_by_key(|(head, _)| head.contains("/v1/traces"));
-        assert!(!both[0].0.contains("authorization"));
-        assert!(both[0].1.to_string().contains("bruk.operation.completed"));
-        assert!(both[1].0.contains("authorization: bearer canary"));
-        assert!(both[1].1.to_string().contains(&id));
+        let (spans, _) = receiver.collect(1, 1, 0, |head, body| {
+            if body.get("resourceSpans").is_some() {
+                assert!(head.starts_with("post /v1/traces "));
+                assert!(head.contains("authorization: bearer canary"));
+            } else {
+                assert!(head.starts_with("post /v1/metrics "));
+                assert!(!head.contains("authorization"));
+            }
+        });
+        assert_eq!(spans[0]["traceId"], id);
         page.values.insert(
             "traces.endpoint".into(),
             json!(format!("{base}/new/v1/traces")),
@@ -795,7 +770,7 @@ mod tests {
         host.save_telemetry(&page, headers("")).unwrap();
         host.test_otlp(&page, "traces", SecretString::new(""))
             .unwrap();
-        let (head, _) = received();
+        let (head, _) = receiver.request();
         assert!(head.starts_with("post /new/") && !head.contains("authorization"));
         page.values.insert("traces.traces".into(), json!(false));
         host.save_telemetry(&page, headers("")).unwrap();
@@ -803,10 +778,13 @@ mod tests {
         host.telemetry
             .start(Operation::Run)
             .finish(Outcome::Success);
-        assert!(received().0.contains("/v1/metrics"));
+        receiver.collect(0, 1, 0, |head, _| {
+            assert!(head.starts_with("post /v1/metrics "));
+            assert!(!head.contains("authorization"));
+        });
         host.stop_telemetry(false).unwrap();
         assert!(host.telemetry.route_ids().is_empty());
         assert!(open("a").telemetry.route_ids().is_empty());
-        server.join().unwrap();
+        receiver.finish();
     }
 }

@@ -540,7 +540,7 @@ fn langfuse_only_uses_the_selected_key_and_live_project_grant() {
     run.fields().content.prompt = Some("private-prompt".into());
     run.child(Operation::Tool).finish(Outcome::Success);
     run.finish(Outcome::Success);
-    t.shutdown();
+    t.shutdown_and_wait_for_tests();
     fakes.check(
         &["selected", "selected"],
         &["Bearer sk-lf-original", "Bearer sk-lf-rotated"],
