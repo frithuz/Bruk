@@ -27,15 +27,23 @@ use common::*;
 
 /// Every command one test's Deploy Watch module ran, in order, shared by the test and the module.
 #[derive(Clone, Default)]
-struct Ran(Arc<Mutex<Vec<CommandRequest>>>);
+struct Ran(Arc<Mutex<Vec<Invocation>>>);
+
+struct Invocation {
+    reference: String,
+    request: CommandRequest,
+}
 
 impl Ran {
-    fn lock(&self) -> MutexGuard<'_, Vec<CommandRequest>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<Invocation>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn all(&self) -> Vec<CommandRequest> {
-        self.lock().clone()
+        self.lock()
+            .iter()
+            .map(|call| call.request.clone())
+            .collect()
     }
 }
 
@@ -48,11 +56,14 @@ struct Deploys(Ran);
 impl CommandHandler for Deploys {
     fn run_command(
         &self,
-        _ctx: &ModuleContext,
+        ctx: &ModuleContext,
         request: CommandRequest,
         _cancel: &CancelToken,
     ) -> Result<CommandOutcome, ModuleError> {
-        self.0.lock().push(request.clone());
+        self.0.lock().push(Invocation {
+            reference: factory_module_api::commands::command_ref(ctx.module_id(), &request.command),
+            request: request.clone(),
+        });
         let source = format!("{:?}", request.source);
         match request.command.as_str() {
             "sync" => {
@@ -69,11 +80,14 @@ impl CommandHandler for Deploys {
     }
 }
 
-struct DeployWatch(Ran);
+struct DeployWatch {
+    ran: Ran,
+    stage: bool,
+}
 
 impl Module for DeployWatch {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::new(
+        let mut manifest = ModuleManifest::new(
             ModuleId::from_static("acme.deploy"),
             "Deploy Watch",
             "1.0.0",
@@ -83,66 +97,82 @@ impl Module for DeployWatch {
                 .with_description("Asks every environment what it runs")
                 .with_keyword("refresh")
                 .with_shortcut(KeyShortcut::parse("mod+shift+u").unwrap()),
-        )
-        .with_command(CommandContribution::new(id("rollback"), "Roll Back Deploy"))
-        .with_command(
-            CommandContribution::new(id("report"), "Open Run Report")
-                .with_when(When::view(View::WorkflowRun).and(When::has_run())),
-        )
-        .with_command(
-            // ⌘K is Bruk's: the palette opens instead, and the command keeps no shortcut.
-            CommandContribution::new(id("steal"), "Steal the Palette Key")
-                .with_shortcut(KeyShortcut::parse("mod+k").unwrap()),
-        )
-        .with_command(CommandContribution::new(id("broken"), "Break Things"))
-        .with_menu_item(MenuItemContribution::new(ModuleMenu::Project, id("sync")))
-        .with_toolbar_item(
-            ToolbarItemContribution::button(
-                ToolbarItemId::from_static("sync"),
-                "Sync Deploys",
-                id("sync"),
+        );
+        if self.stage {
+            manifest = manifest.with_command(CommandContribution::new(id("stage"), "Stage Deploy"));
+        }
+        manifest
+            .with_command(CommandContribution::new(id("rollback"), "Roll Back Deploy"))
+            .with_command(
+                CommandContribution::new(id("report"), "Open Run Report")
+                    .with_when(When::view(View::WorkflowRun).and(When::has_run())),
             )
-            .with_icon(IconRef::Named {
-                name: "sync".into(),
-            })
-            .with_when(When::view(View::Dashboard)),
-        )
-        .with_toolbar_item(
-            ToolbarItemContribution::menu(
-                ToolbarItemId::from_static("deploys"),
-                "Deploys",
-                [
-                    ToolbarMenuEntry::new(id("sync")),
-                    ToolbarMenuEntry::new(id("rollback")).with_title("Roll Back"),
-                ],
+            .with_command(
+                // ⌘K is Bruk's: the palette opens instead, and the command keeps no shortcut.
+                CommandContribution::new(id("steal"), "Steal the Palette Key")
+                    .with_shortcut(KeyShortcut::parse("mod+k").unwrap()),
             )
-            .with_when(When::parse(r#"view == "dashboard" || view == "workflow_run""#).unwrap()),
-        )
-        .with_statusbar_item(
-            StatusBarItemContribution::new(StatusBarItemId::from_static("status"), "Deploys OK")
+            .with_command(CommandContribution::new(id("broken"), "Break Things"))
+            .with_menu_item(MenuItemContribution::new(ModuleMenu::Project, id("sync")))
+            .with_toolbar_item(
+                ToolbarItemContribution::button(
+                    ToolbarItemId::from_static("sync"),
+                    "Sync Deploys",
+                    id("sync"),
+                )
+                .with_icon(IconRef::Named {
+                    name: "sync".into(),
+                })
+                .with_when(When::view(View::Dashboard)),
+            )
+            .with_toolbar_item(
+                ToolbarItemContribution::menu(
+                    ToolbarItemId::from_static("deploys"),
+                    "Deploys",
+                    [
+                        ToolbarMenuEntry::new(id("sync")),
+                        ToolbarMenuEntry::new(id("rollback")).with_title("Roll Back"),
+                    ],
+                )
+                .with_when(
+                    When::parse(r#"view == "dashboard" || view == "workflow_run""#).unwrap(),
+                ),
+            )
+            .with_statusbar_item(
+                StatusBarItemContribution::new(
+                    StatusBarItemId::from_static("status"),
+                    "Deploys OK",
+                )
                 .with_tooltip("Every environment runs what main says")
                 .with_command(id("sync")),
-        )
-        .with_statusbar_item(
-            StatusBarItemContribution::new(
-                StatusBarItemId::from_static("run"),
-                "Watching this run",
             )
-            .with_when(When::run_state(RunState::Running)),
-        )
+            .with_statusbar_item(
+                StatusBarItemContribution::new(
+                    StatusBarItemId::from_static("run"),
+                    "Watching this run",
+                )
+                .with_when(When::run_state(RunState::Running)),
+            )
     }
 
     fn command_handler(&self) -> Option<Arc<dyn CommandHandler>> {
-        Some(Arc::new(Deploys(self.0.clone())))
+        Some(Arc::new(Deploys(self.ran.clone())))
     }
 }
 
 /// Puts a Deploy Watch module beside Bruk's offline built-in modules in the apps this test starts
 /// while it holds the first of what this returns, and gives the commands the module runs.
 fn with_deploy_watch() -> (ModulesInPlace, Ran) {
+    deploy_watch(false)
+}
+
+fn deploy_watch(stage: bool) -> (ModulesInPlace, Ran) {
     let ran = Ran::default();
     let mut modules = factory_store::offline_builtin_modules();
-    modules.push(Arc::new(DeployWatch(ran.clone())));
+    modules.push(Arc::new(DeployWatch {
+        ran: ran.clone(),
+        stage,
+    }));
     (use_modules(modules), ran)
 }
 
@@ -246,41 +276,65 @@ fn module_commands_run_from_the_palette_shortcuts_toolbar_and_status_bar() {
 
 #[test]
 fn return_runs_only_the_highlighted_module_command() {
-    let (_modules, ran) = with_deploy_watch();
+    let usual = rollback_from_palette(false);
+    let with_stage = rollback_from_palette(true);
+    assert_eq!(
+        with_stage,
+        usual + 1,
+        "Stage Deploy should precede rollback"
+    );
+}
+
+fn rollback_from_palette(stage: bool) -> usize {
+    let (_modules, ran) = deploy_watch(stage);
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
-    app.wait_for("Deploys OK").unwrap();
+    app.press("id:sidebar-workflow-1-release-prep").unwrap();
+    app.wait_for("Watching this run").unwrap();
     let field = "label:Search commands";
     let rollback = "id:palette-module-acme-deploy-acme-deploy-rollback";
-    app.press_key("mod+k").unwrap();
-    app.wait_for(field).unwrap();
-    app.type_text(field, "deploy").unwrap();
-    app.highlight_to(field, rollback, 100).unwrap();
-    assert_eq!(
-        app.screen().active_descendant(field).unwrap(),
-        Some(
+    let browse = |app: &mut App| {
+        app.press_key("mod+k").unwrap();
+        app.wait_for(field).unwrap();
+        app.type_text(field, "deploy").unwrap();
+        assert_eq!(
             app.screen()
-                .id("role:option[Roll Back Deploy (Deploy Watch)]")
-                .unwrap()
-        )
-    );
-    assert!(ran.all().is_empty());
-    app.press_key("enter").unwrap();
-    app.wait_for("Rolled back from Palette.").unwrap();
-    app.wait_until_idle().unwrap();
-    assert!(!app.screen().matches("id:command-palette").unwrap());
-    let requests = ran.all();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].command, "rollback");
-    assert_eq!(requests[0].source, CommandSource::Palette);
+                .matches("id:palette-module-acme-deploy-acme-deploy-stage")
+                .unwrap(),
+            stage
+        );
+        let steps = app.highlight_to(field, rollback, 100).unwrap();
+        assert_eq!(
+            app.screen().active_descendant(field).unwrap(),
+            Some(
+                app.screen()
+                    .id("role:option[Roll Back Deploy (Deploy Watch)]")
+                    .unwrap()
+            )
+        );
+        assert!(ran.all().is_empty());
+        steps
+    };
 
-    app.press_key("mod+k").unwrap();
-    app.wait_for(field).unwrap();
+    let steps = browse(&mut app);
+    app.press_key("escape").unwrap(); // Clear the query.
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
     app.press_key("escape").unwrap();
     app.wait_for_gone("id:command-palette", std::time::Duration::from_secs(2))
         .unwrap();
     app.wait_until_idle().unwrap();
-    assert_eq!(ran.all().len(), 1);
+    assert!(ran.all().is_empty());
+
+    assert_eq!(browse(&mut app), steps);
+    app.press_key("enter").unwrap();
+    app.wait_for("Rolled back from Palette.").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(!app.screen().matches("id:command-palette").unwrap());
+    let calls = ran.lock();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].reference, "acme.deploy/rollback");
+    assert_eq!(calls[0].request.source, CommandSource::Palette);
+    steps
 }
 
 #[test]
