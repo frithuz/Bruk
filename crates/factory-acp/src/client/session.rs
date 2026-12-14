@@ -1314,6 +1314,9 @@ impl AgentSession for AcpSession {
         };
         // A turn that ends without an answer still reports what it used so far, when `_turn`
         // ends it.
+        if let Some(stop) = answer.as_ref().ok().and_then(stop_reason) {
+            core.callbacks.on_acp_stop(stop);
+        }
         let answer = match (answer, stopping) {
             (Ok(answer), Some(Stopping::TimedOut))
                 if stop_reason(&answer) == Some(StopReason::Cancelled) =>

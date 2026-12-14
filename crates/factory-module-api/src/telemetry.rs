@@ -60,6 +60,11 @@ vocabulary!(Operation {
 vocabulary!(Outcome { Success=>"success", Failure=>"failure", Cancelled=>"cancelled", Timeout=>"timeout",
     Denied=>"denied", Skipped=>"skipped", Held=>"held", Interrupted=>"interrupted",
     Unknown=>"unknown", Retry=>"retry", Refused=>"refused" });
+vocabulary!(Failure {
+    Authentication=>"authentication", Quota=>"quota", Timeout=>"timeout",
+    Refusal=>"refusal", Process=>"process", Protocol=>"protocol",
+    Unavailable=>"unavailable", Mcp=>"mcp", Workspace=>"workspace", Other=>"other",
+});
 vocabulary!(Source { Host=>"host", Acp=>"acp", Native=>"native", Module=>"module", Transcript=>"transcript" });
 vocabulary!(Confidence { Verified=>"verified", Uncertain=>"uncertain", Unknown=>"unknown" });
 vocabulary!(Area { Workflow=>"workflow", Chat=>"chat", Agent=>"agent" });
@@ -104,6 +109,9 @@ pub struct Fields {
     pub exit_code: Option<i32>,
     pub http_status: Option<u16>,
     pub stop: Option<Outcome>,
+    /// The wire stop precedes any provider error normalization.
+    pub acp_stop: Option<crate::agent::StopReason>,
+    pub failure: Option<Failure>,
     pub provider_outcome: Option<Outcome>,
     pub source: Option<Source>,
     pub confidence: Option<Confidence>,

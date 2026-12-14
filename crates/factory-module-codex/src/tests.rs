@@ -1759,6 +1759,12 @@ fn a_turn_codex_ends_with_its_own_error_fails_with_it() {
         Err(AgentError::Other { message }) => assert_eq!(message, ERROR),
         other => panic!("expected Codex's error, got {other:?}"),
     }
+    // BRUK-551 streamfail: HTTP 200 and a normal ACP stop coexist with
+    // the adapter's normalized failure and the usage that preceded it.
+    assert_eq!(
+        callbacks.acp_stops(),
+        [factory_module_api::agent::StopReason::EndTurn]
+    );
     assert_eq!(callbacks.message_text(), "Let me look. ");
     assert!(
         callbacks.events().iter().any(|event| matches!(

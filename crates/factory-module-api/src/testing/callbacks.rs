@@ -7,7 +7,7 @@ use crate::{
     ProgressReport, ProgressSink,
     agent::{
         AgentEvent, AgentSessionCallbacks, AuthEvent, AuthEventSink, PermissionDecision,
-        PermissionOptionKind, PermissionRequest,
+        PermissionOptionKind, PermissionRequest, StopReason,
     },
 };
 
@@ -19,6 +19,7 @@ type Policy = Box<dyn Fn(&PermissionRequest) -> PermissionDecision + Send + Sync
 pub struct RecordingSessionCallbacks {
     events: Mutex<Vec<AgentEvent>>,
     requests: Mutex<Vec<PermissionRequest>>,
+    stops: Mutex<Vec<StopReason>>,
     changes: Changes,
     policy: Policy,
 }
@@ -52,6 +53,7 @@ impl RecordingSessionCallbacks {
         Self {
             events: Mutex::default(),
             requests: Mutex::default(),
+            stops: Mutex::default(),
             changes: Changes::default(),
             policy: Box::new(policy),
         }
@@ -59,6 +61,10 @@ impl RecordingSessionCallbacks {
 
     pub fn events(&self) -> Vec<AgentEvent> {
         lock(&self.events).clone()
+    }
+
+    pub fn acp_stops(&self) -> Vec<StopReason> {
+        lock(&self.stops).clone()
     }
 
     pub fn permission_requests(&self) -> Vec<PermissionRequest> {
@@ -91,6 +97,7 @@ impl RecordingSessionCallbacks {
     pub fn clear(&self) {
         lock(&self.events).clear();
         lock(&self.requests).clear();
+        lock(&self.stops).clear();
         self.changes.note();
     }
 
@@ -136,6 +143,11 @@ impl fmt::Debug for RecordingSessionCallbacks {
 }
 
 impl AgentSessionCallbacks for RecordingSessionCallbacks {
+    fn on_acp_stop(&self, reason: StopReason) {
+        lock(&self.stops).push(reason);
+        self.changes.note();
+    }
+
     fn on_event(&self, event: AgentEvent) {
         lock(&self.events).push(event);
         self.changes.note();

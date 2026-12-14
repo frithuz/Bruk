@@ -2200,3 +2200,5 @@ fn sessions_say_which_named_mcp_servers_a_deny_rule_kept_out_and_by_which_rule()
     );
     assert_eq!(started_servers(&f.fake), [vec!["linear"]]);
 }
+
+mod trace;

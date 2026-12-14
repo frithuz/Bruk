@@ -57,6 +57,10 @@ use crate::{
     },
 };
 
+mod observation;
+use crate::telemetry::{Context, Operation, Outcome, Span};
+use observation::SessionTrace;
+
 /// Hands out each session's key in the host's broker of questions.
 static NEXT_SESSION_KEY: AtomicU64 = AtomicU64::new(1);
 
@@ -103,6 +107,8 @@ where
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SessionRequest {
+    pub(crate) telemetry: Option<Context>,
+    pub(crate) agent_id: Option<String>,
     pub provider: AgentProviderId,
     pub working_dir: PathBuf,
     /// Original project checkout when the working directory is a separate worktree.
@@ -342,6 +348,8 @@ impl SessionRequest {
     ) -> Self {
         Self {
             provider,
+            telemetry: None,
+            agent_id: None,
             working_dir: working_dir.into(),
             project_root: None,
             additional_dirs: Vec::new(),
@@ -371,6 +379,19 @@ impl SessionRequest {
             bruk_tools: None,
             subagent_id: None,
         }
+    }
+
+    /// The session startup and first turn share this parent across worker threads.
+    #[must_use]
+    pub fn with_telemetry(mut self, parent: Context) -> Self {
+        self.telemetry = Some(parent);
+        self
+    }
+
+    #[must_use]
+    pub fn with_agent_id(mut self, agent: impl Into<String>) -> Self {
+        self.agent_id = Some(agent.into());
+        self
     }
 
     /// Gives the agent tools of Bruk's, answered by `tools`' handler, through Bruk's own MCP
@@ -672,6 +693,7 @@ impl std::error::Error for TurnError {
 
 struct CallbackState {
     redactor: EventRedactor,
+    acp_stop: Option<StopReason>,
     refusals: Vec<Refusal>,
     /// The latest [`UsageScope::Turn`] report of the prompt that is running.
     turn_usage: Option<UsageReport>,
@@ -783,6 +805,7 @@ impl HostCallbacks {
         self.activity.forget_calls(self.session_key);
         let mut state = lock(&self.state);
         state.refusals.clear();
+        state.acp_stop = None;
         state.turn_usage = None;
         self.close_streams_locked(&mut state);
     }
@@ -856,6 +879,10 @@ impl HostCallbacks {
 }
 
 impl AgentSessionCallbacks for HostCallbacks {
+    fn on_acp_stop(&self, reason: StopReason) {
+        lock(&self.state).acp_stop = Some(reason);
+    }
+
     fn session_key(&self) -> Option<u64> {
         Some(self.session_key)
     }
@@ -1228,6 +1255,7 @@ fn recovery_prompt(refusals: &[Refusal], mode: SandboxMode) -> String {
 }
 
 pub(crate) struct SessionInner {
+    trace: SessionTrace,
     session: Arc<dyn AgentSession>,
     agent: LoadedAgent,
     callbacks: Arc<HostCallbacks>,
@@ -1335,6 +1363,7 @@ impl SessionInner {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.trace.abandon();
         drop(lock(&self.disconnect).take());
         // The forced stops waiting on the turn have nothing left to stop: closing stops it all.
         self.turn.close();
@@ -1679,6 +1708,19 @@ impl HostSession {
         cancel: &CancelToken,
     ) -> Result<TurnOutcome, TurnError> {
         let inner = &self.inner;
+        let mut operation = inner.trace.turn();
+        let result = self.prompt_turn(request, cancel, &mut operation);
+        observation::complete(operation, &result, self.went_quiet().is_some());
+        result
+    }
+
+    fn prompt_turn(
+        &self,
+        request: PromptRequest,
+        cancel: &CancelToken,
+        operation: &mut Span,
+    ) -> Result<TurnOutcome, TurnError> {
+        let inner = &self.inner;
         if inner.closed.load(Ordering::SeqCst) {
             return Err(HostError::SessionClosed.into());
         }
@@ -1697,6 +1739,9 @@ impl HostSession {
         let mut request = inner.asked(request);
         let mut outcome = TurnOutcome::new(StopReason::EndTurn);
         loop {
+            let mut attempt = operation.child(Operation::Prompt);
+            attempt.fields().attempt = Some(outcome.recovery_prompts + 1);
+            observation::capture_prompt(&mut attempt, &request, &inner.callbacks);
             inner.callbacks.begin_turn();
             let watch = inner
                 .agent
@@ -1711,6 +1756,11 @@ impl HostSession {
                 inner.callbacks.stop_questions();
             }
             let (text, refusals, reported_usage) = inner.callbacks.finish_turn();
+            attempt.fields().acp_stop = lock(&inner.callbacks.state).acp_stop;
+            operation.fields().acp_stop = attempt.fields().acp_stop;
+            if attempt.context().captures(|c| c.replies) {
+                attempt.fields().content.reply = Some(text.clone());
+            }
             outcome.message_text.push_str(&text);
             outcome.refusals.extend(refusals.iter().cloned());
             let result = result.map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)));
@@ -1719,6 +1769,10 @@ impl HostSession {
                 Err(error) => {
                     // What it reported before failing still counts, with the prompts before it,
                     // and what it changed is put back all the same.
+                    let status =
+                        observation::error(&mut attempt, &error, self.went_quiet().is_some());
+                    attempt.fields().incomplete = true;
+                    attempt.finish(status);
                     return Err(TurnError {
                         error,
                         usage: add_prompt_usage(outcome.usage, reported_usage).map(Box::new),
@@ -1735,6 +1789,13 @@ impl HostSession {
                 && turn.stop_reason == StopReason::Cancelled
                 && !stopped_by_user
                 && !refusals.is_empty();
+            let stop = observation::stop(turn.stop_reason);
+            attempt.fields().stop = Some(stop);
+            attempt.finish(if refusal_ended_turn {
+                Outcome::Refused
+            } else {
+                stop
+            });
             if !refusal_ended_turn {
                 break;
             }
@@ -2022,9 +2083,37 @@ impl ModuleHost {
     /// `cancel` covers starting up; each prompt gets its own token.
     pub fn open_session(
         &self,
+        request: SessionRequest,
+        sink: Arc<dyn SessionEventSink>,
+        cancel: &CancelToken,
+    ) -> Result<HostSession, HostError> {
+        let trace = SessionTrace::new(&self.telemetry, &request);
+        let mut turn = trace.start(request.telemetry.as_ref());
+        let mut startup = turn.child(Operation::Session);
+        match self.open_session_inner(request, sink, cancel, trace, &mut turn) {
+            Ok(session) => {
+                startup.fields().configured_model = turn.fields().configured_model.clone();
+                startup.finish(Outcome::Success);
+                session.inner.trace.bind(turn);
+                Ok(session)
+            }
+            Err(error) => {
+                let status = observation::error(&mut startup, &error, false);
+                observation::error(&mut turn, &error, false);
+                startup.finish(status);
+                turn.finish(status);
+                Err(error)
+            }
+        }
+    }
+
+    fn open_session_inner(
+        &self,
         mut request: SessionRequest,
         sink: Arc<dyn SessionEventSink>,
         cancel: &CancelToken,
+        trace: SessionTrace,
+        turn: &mut Span,
     ) -> Result<HostSession, HostError> {
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(HostError::ShutDown);
@@ -2266,6 +2355,7 @@ impl ModuleHost {
             }),
             state: Mutex::new(CallbackState {
                 redactor: EventRedactor::new(redactor),
+                acp_stop: None,
                 refusals: Vec::new(),
                 turn_usage: None,
             }),
@@ -2304,6 +2394,7 @@ impl ModuleHost {
         }
 
         let model = start.model.clone();
+        turn.fields().configured_model = model.clone();
         let effort = start.reasoning_effort.clone();
         let session_ctx = agent.ctx.for_project(request.project_id);
         let watch = session_ctx
@@ -2347,6 +2438,7 @@ impl ModuleHost {
         );
 
         let inner = Arc::new(SessionInner {
+            trace,
             session,
             agent,
             callbacks,
