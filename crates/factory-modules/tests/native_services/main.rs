@@ -1,6 +1,7 @@
 //! Run the same module in-process and over the SDK's real stdio transport.
 mod agents;
 mod definitions;
+mod github;
 mod issues;
 mod process;
 mod sessions;
@@ -59,6 +60,8 @@ fn main() {
         "agents-peer" => return factory_module_sdk::run(agents::Kit("4")).unwrap(),
         "agents-update" => return factory_module_sdk::run(agents::Kit("5")).unwrap(),
         "definitions-peer" => return factory_module_sdk::run(definitions::Kit).unwrap(),
+        "github-peer" => return factory_module_sdk::run(github::External::default()).unwrap(),
+        "gh" => return github::fake_gh(&executable),
         "issues-peer" => {
             return factory_module_sdk::run_with_features(
                 issues::Kit::default(),
@@ -82,6 +85,7 @@ fn main() {
         ("native_service_parity", service_parity),
         ("native_agent_parity", agents::parity),
         ("native_definition_parity", definitions::parity),
+        ("native_github_parity", github::parity),
         ("native_issue_parity", issues::parity),
         ("native_session_parity", sessions::parity),
         ("native_step_parity", steps::parity),
@@ -127,13 +131,16 @@ fn install(host: &ModuleHost, root: &Path, peer: &str, module: &dyn Module) {
         .unwrap();
 }
 
-fn write_peer(dir: &Path, peer: &str, manifest: &ModuleManifest) {
-    fs::create_dir_all(dir).unwrap();
+fn link_test_binary(destination: &Path) {
     let binary = env::current_exe().unwrap();
-    let destination = dir.join(peer);
-    if fs::hard_link(&binary, &destination).is_err() {
+    if fs::hard_link(&binary, destination).is_err() {
         fs::copy(binary, destination).unwrap();
     }
+}
+
+fn write_peer(dir: &Path, peer: &str, manifest: &ModuleManifest) {
+    fs::create_dir_all(dir).unwrap();
+    link_test_binary(&dir.join(peer));
     let declaration = json!({
         "entrypoint": peer,
         "protocol": factory_module_protocol::PROTOCOL,

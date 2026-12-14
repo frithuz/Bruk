@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline peer for the window tests. State lasts for one activation."""
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -70,6 +71,26 @@ def dispatch(operation, output):
         sys.exit(1)
 
 
+def initialize_storage():
+    # The reset fixture issues calls synchronously during init, before registration.
+    def host(number, method, **params):
+        print(json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params}), flush=True)
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == number
+        return reply["result"]
+
+    for number, method in enumerate(("host.storage.data_dir", "host.storage.cache_dir"), 1):
+        with (Path(host(number, method)) / "owner").open("x", encoding="utf8") as file:
+            print(os.getpid(), file=file)
+    assert host(3, "host.secrets.get", name="token") is None
+    host(4, "host.secrets.set", name="token", label="Notes", value=f"fixture-{os.getpid()}")
+
+
+storage = {"kind": "storage"} in hello["manifest"]["capabilities"]
+if storage:
+    record("launches", [Path.cwd().name, os.getpid()])
+
+
 for line in sys.stdin:
     frame = json.loads(line)
     if "method" not in frame:
@@ -90,7 +111,10 @@ for line in sys.stdin:
     if method == "module.hello":
         reply["result"] = hello
     elif method == "module.init":
-        if hello["manifest"]["contributions"].get("agent_providers"):
+        if storage:
+            initialize_storage()
+            reply["result"] = {"settings_pane": True}
+        elif hello["manifest"]["contributions"].get("agent_providers"):
             agent = json.loads(Path("agent.json").read_text(encoding="utf8"))
             reply["result"] = {"agent_providers": [agent["descriptor"]]}
         elif hello["manifest"]["contributions"].get("step_types"):

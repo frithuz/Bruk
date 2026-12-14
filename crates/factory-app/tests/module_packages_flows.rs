@@ -8,6 +8,7 @@ mod verification;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
 
 use common::*;
+use factory_config::profile::Launch;
 use factory_module_api::{Capability, ModuleId, services::SettingsScope};
 use factory_modules::{SettingsBackend, SqliteSettings, packages::ExternalState};
 use serde_json::{Value, json};
@@ -25,7 +26,10 @@ const RESCAN: &str = "id:prefs-module-rescan";
 const ERROR: &str = "id:prefs-module-package-error";
 
 fn modules(home: &Path) -> App {
-    let mut app = start_with_db(home.join("factory.db"));
+    open_modules(start_with_db(home.join("factory.db")))
+}
+
+fn open_modules(mut app: App) -> App {
     wait_for_event(&mut app, |event| {
         matches!(event, AppEvent::ModuleHostStarted)
     });
@@ -76,6 +80,12 @@ fn state(home: &Path) -> Option<ExternalState> {
         .unwrap()
 }
 
+fn release(root: &Path) -> Launch {
+    let mut environment = isolated_home_environment(root);
+    environment.env_override = Some(environment.default_root.clone());
+    Launch::isolated_release(environment).unwrap()
+}
+
 // Follow the author guide with the actual standalone Rust executable, its
 // resource and ZIP. Each profile gets its own database and installation.
 #[test]
@@ -91,16 +101,36 @@ fn packaged_greeting_uses_the_name_saved_in_each_profile() {
             .unwrap()
             .success()
     );
-    for (package, name) in [("acme.greeting.zip", "Ada"), ("acme.greeting", "Lin")] {
-        let home = temp.path().join(name);
-        fs::create_dir(&home).unwrap();
-        enable_demo_mode_in_db(&home.join("factory.db"));
-        let mut app = modules(&home);
+    let base = temp.path().join("Bruk Dev");
+    let named = || Launch::isolated_dev(&base, Some("Review")).unwrap();
+    let fresh = || Launch::isolated_dev(&base, None).unwrap();
+    let row = "id:prefs-module-row-acme-greeting";
+    let approve = "id:prefs-module-acme-greeting-approve";
+    let input = "id:prefs-module-acme-greeting-setting-name";
+    let greet = |mut app: App, name: &str| {
+        app.press_window_close("preferences").unwrap();
+        app.press_key("mod+k").unwrap();
+        let command = "id:palette-module-acme-greeting-acme-greeting-greet";
+        app.wait_for(command).unwrap();
+        assert_eq!(app.screen().count(command).unwrap(), 1);
+        assert!(app.shows("Show greeting"));
+        app.press(command).unwrap();
+        app.wait_for_within(&format!("Hello, {name}!"), WAIT)
+            .unwrap();
+    };
+    for (launch, package, name) in [
+        (release(temp.path()), "acme.greeting.zip", "Ada"),
+        (named(), "acme.greeting", "Lin"),
+        (fresh(), "acme.greeting", "Sam"),
+    ] {
+        let home = launch.profile().unwrap().home().clone();
+        let installed = home.modules_dir().join("external/acme.greeting");
+        let mut app = open_modules(start_with_launch(launch));
+        assert!(!installed.exists());
         app.on_pick_paths(vec![out.join(package)]).unwrap();
         app.press(INSTALL).unwrap();
-        let approve = "id:prefs-module-acme-greeting-approve";
-        let input = "id:prefs-module-acme-greeting-setting-name";
         app.wait_for_within(approve, WAIT).unwrap();
+        assert!(installed.join("bin/greeting").is_file());
         assert!(app.shows("Keep settings"));
         assert!(!app.screen().matches(input).unwrap());
         app.press(approve).unwrap();
@@ -109,14 +139,24 @@ fn packaged_greeting_uses_the_name_saved_in_each_profile() {
         app.clear(input).unwrap();
         app.type_text(input, name).unwrap();
         app.press(&format!("{input}-save")).unwrap();
-        app.press_window_close("preferences").unwrap();
-        app.press_key("mod+k").unwrap();
-        let command = "id:palette-module-acme-greeting-acme-greeting-greet";
-        app.wait_for(command).unwrap();
-        assert!(app.shows("Show greeting"));
-        app.press(command).unwrap();
-        app.wait_for_within(&format!("Hello, {name}!"), WAIT)
-            .unwrap();
+        greet(app, name);
+    }
+
+    // Isolated launches leave discovery to Rescan. A new session starts
+    // empty. Returning to either persistent profile needs no new approval.
+    let mut app = open_modules(start_with_launch(fresh()));
+    app.press(RESCAN).unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(!app.screen().matches(row).unwrap());
+    drop(app);
+    for (launch, name) in [(named(), "Lin"), (release(temp.path()), "Ada")] {
+        let mut app = open_modules(start_with_launch(launch));
+        app.press(RESCAN).unwrap();
+        app.wait_for_within(row, WAIT).unwrap();
+        app.press(row).unwrap();
+        app.wait_for_within(input, WAIT).unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some(name));
+        greet(app, name);
     }
 }
 

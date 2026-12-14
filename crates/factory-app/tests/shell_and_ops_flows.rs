@@ -563,6 +563,18 @@ fn rejects_a_second_project_with_a_name_already_in_use() {
     assert_eq!(projects.len(), 1);
 }
 
+// In either mode, Modules shows the host's built-ins and the local package controls.
+fn check_loaded_modules(app: &mut App) {
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for("id:prefs-module-row-bruk-github").unwrap();
+    app.wait_for("Requested access").unwrap();
+    assert!(app.shows("api.github.com"));
+    assert!(app.shows("Install a module folder or ZIP. Rescan to find manual changes in modules/external. Manage agents in Providers."));
+    assert!(app.screen().enabled("id:prefs-module-rescan").unwrap());
+    assert!(app.screen().enabled("id:prefs-module-install").unwrap());
+    assert!(!app.screen().shows("GitHub Issues & Pull Requests"));
+}
+
 #[test]
 fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
     let temp = TempDir::new().unwrap();
@@ -600,11 +612,7 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
         app.press("id:prefs-tab-general").unwrap();
         app.wait_for("Default landing view").unwrap();
 
-        // Modules lists what the module host loaded, not Demo Mode samples. (Tests here run side
-        // by side and share the process's module host, so which state it is in varies.)
-        app.press("id:prefs-tab-modules").unwrap();
-        app.wait_for("Modules add to what Bruk can do. Each asks for the access it needs, and Bruk refuses it anything else.").unwrap();
-        assert!(!app.screen().shows("GitHub Issues & Pull Requests"));
+        check_loaded_modules(&mut app);
 
         app.press("id:prefs-tab-advanced").unwrap();
         app.wait_for("Run workspaces").unwrap();
@@ -1409,9 +1417,7 @@ fn fresh_launch_without_demo_mode_shows_proper_empty_states_across_views() {
     assert!(!app.screen().shows("jonathan@garbee.me"));
     assert!(!app.screen().shows("Acme team"));
 
-    app.press("id:prefs-tab-modules").unwrap();
-    app.wait_for("Modules add to what Bruk can do. Each asks for the access it needs, and Bruk refuses it anything else.").unwrap();
-    assert!(!app.screen().shows("GitHub Issues & Pull Requests"));
+    check_loaded_modules(&mut app);
 
     app.press_window_close("preferences").unwrap();
 

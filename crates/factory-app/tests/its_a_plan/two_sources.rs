@@ -141,18 +141,25 @@ states:
                 None,
             )
             .unwrap();
-        SqliteSettings::open(&db_path)
-            .unwrap()
+        let store = SqliteSettings::open(&db_path).unwrap();
+        let module = ModuleId::from_static(factory_module_itsaplan::MODULE_ID);
+        let scope = SettingsScope::Project(project.id);
+        let reference = key.id.to_string();
+        store
             .save(
-                &ModuleId::from_static(factory_module_itsaplan::MODULE_ID),
-                SettingsScope::Project(project.id),
+                &module,
+                scope,
                 &[
                     ("server".into(), json!(SERVER)),
                     ("project".into(), json!("acme.MKT")),
-                    ("api_key".into(), json!(key.id.to_string())),
+                    ("api_key".into(), json!(reference)),
                 ]
                 .into(),
             )
+            .unwrap();
+        // This fixture skips the picker UI. Seed its project-scoped selection separately.
+        store
+            .set_picked_secret(&module, scope, "issues/itsaplan/api_key/", Some(&reference))
             .unwrap();
 
         let mut settings = ProjectSettings::empty(name, repo.to_str().unwrap(), "main");

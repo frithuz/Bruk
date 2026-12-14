@@ -39,6 +39,10 @@ fn main() {
         ("chat_session", chat::exercise),
         ("workflow_session", workflow::exercise),
     ];
+    // Nextest asks for ignored cases separately. Neither of these is ignored.
+    if env::args().any(|arg| arg == "--ignored") {
+        return;
+    }
     if env::args().any(|arg| arg == "--list") {
         for (name, _) in cases {
             println!("{name}: test");

@@ -12,13 +12,17 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use factory_config::{BrukHome, profile::Launch};
 use factory_core::secrets::{
     EnvScope, Exposure, MemoryStore, SecretError, SecretKind, SecretRecord, SecretStore, Sharing,
     StoreStatus, keychain_account_key,
 };
 use factory_core::storage::TwoStoreSecrets;
 use factory_core::{HomeEnvironment, ProjectDatabase};
+use factory_module_api::{Capability, ModuleId, services::SettingsScope};
+use factory_modules::{SettingsBackend, SqliteSettings};
 use nsh_core::Command as ViewCommand;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use common::*;
@@ -559,7 +563,7 @@ fn demo_mode_shows_the_reset_turned_off_and_why() {
 
 #[test]
 fn reset_reopens_only_the_active_dev_profile_under_its_original_lock() {
-    use factory_config::profile::{LOCK_FILE, Launch, MARKER_FILE};
+    use factory_config::profile::{LOCK_FILE, MARKER_FILE};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
 
@@ -639,5 +643,199 @@ fn reset_reopens_only_the_active_dev_profile_under_its_original_lock() {
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "pending");
         assert_eq!(fs::read_to_string(&release).unwrap(), "release");
         assert_eq!(fs::read_to_string(&staged).unwrap(), "staged");
+    }
+}
+
+struct LiveNotes {
+    app: App,
+    home: BrukHome,
+    account: String,
+    pid: u32,
+    note: &'static str,
+}
+
+impl LiveNotes {
+    const GRANTS: [Capability; 3] = [
+        Capability::Settings,
+        Capability::Storage,
+        Capability::Secrets,
+    ];
+
+    fn start(
+        launch: Launch,
+        store: &Arc<MemoryStore>,
+        note: &'static str,
+        duplicate: bool,
+    ) -> Self {
+        let profile = launch.profile().unwrap();
+        let home = profile.home().clone();
+        let namespace = ProjectDatabase::open_profile(profile)
+            .unwrap()
+            .ensure_db_instance_id()
+            .unwrap();
+        let account = keychain_account_key(&namespace, "module:acme.notes:token");
+        let keychain = store.clone();
+        look_for_relay_flag();
+        let mut app = start_window(factory_app::root_with_launch(launch), move || {
+            factory_store::replace_secret_store(keychain.clone())
+        });
+        wait_for_event(&mut app, |event| {
+            matches!(event, AppEvent::ModuleHostStarted)
+        });
+
+        let modules = home.modules_dir();
+        let mut package: Value = serde_json::from_str(include_str!(
+            "../../../protocol/1.0/examples/acme.notes/module.json"
+        ))
+        .unwrap();
+        package["entrypoint"] = json!("notes");
+        package["manifest"]["capabilities"] = json!(Self::GRANTS);
+        let install = |folder: &str| {
+            let dir = modules.join("external").join(folder);
+            put(dir.join("module.json"), &package.to_string());
+            write_fake_cli(
+                &dir,
+                "notes",
+                include_str!("module_packages_flows/notes.py"),
+            );
+        };
+        install("acme.notes");
+        if duplicate {
+            install("a.copy");
+        }
+        app.press_key("mod+,").unwrap();
+        app.wait_for("id:prefs-tab-modules").unwrap();
+        app.press("id:prefs-tab-modules").unwrap();
+        app.press("id:prefs-module-rescan").unwrap();
+        let row = "id:prefs-module-row-acme-notes";
+        app.wait_for_within(row, WAIT).unwrap();
+        if duplicate {
+            app.wait_for("id:prefs-module-invalid-0 >> text:/Duplicate module ID/")
+                .unwrap();
+        }
+        assert_eq!(app.screen().count(row).unwrap(), 1);
+        app.press(row).unwrap();
+        let approve = "id:prefs-module-acme-notes-approve";
+        app.wait_for(approve).unwrap();
+        let launches = modules.join("launches");
+        assert!(!launches.exists());
+        app.press(approve).unwrap();
+        let field = "id:prefs-module-acme-notes-setting-note";
+        app.wait_for_within(field, WAIT).unwrap();
+        app.type_text(field, note).unwrap();
+        app.press(&format!("{field}-save")).unwrap();
+        app.press_window_close("preferences").unwrap();
+
+        // One record per launch. More than one is invalid as a single JSON value.
+        let (folder, pid): (String, u32) =
+            serde_json::from_slice(&std::fs::read(launches).unwrap()).unwrap();
+        assert_eq!(folder, "acme.notes");
+        Self {
+            app,
+            home,
+            account,
+            pid,
+            note,
+        }
+    }
+
+    fn running(pid: u32) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    fn assert_intact(&self, store: &MemoryStore) {
+        assert!(Self::running(self.pid));
+        assert!(store.get(&self.account).unwrap().is_some());
+        let modules = self.home.modules_dir();
+        assert!(modules.join("external/acme.notes/notes").is_file());
+        for dir in ["data", "cache"] {
+            let owner = modules.join("acme.notes").join(dir).join("owner");
+            assert_eq!(
+                std::fs::read_to_string(owner).unwrap().trim(),
+                self.pid.to_string()
+            );
+        }
+        let settings = SqliteSettings::open(self.home.database_path()).unwrap();
+        let id = ModuleId::from_static("acme.notes");
+        let state = settings.external_state(&id).unwrap().unwrap();
+        assert!(state.enabled);
+        assert_eq!(state.approved.unwrap(), Self::GRANTS);
+        assert_eq!(
+            settings.load(&id, SettingsScope::Global).unwrap()["note"],
+            json!(self.note)
+        );
+    }
+}
+
+#[test]
+fn reset_stops_only_the_active_profiles_external_module() {
+    let temp = TempDir::new().unwrap();
+    let base = temp.path().join("Bruk Dev");
+    let mut environment = isolated_home_environment(temp.path());
+    environment.env_override = Some(environment.default_root.clone());
+    // Share one in-memory store so a missing database namespace is observable.
+    let store = Arc::new(MemoryStore::new());
+    let release = LiveNotes::start(
+        Launch::isolated_release(environment).unwrap(),
+        &store,
+        "release",
+        false,
+    );
+    let mut named = LiveNotes::start(
+        Launch::isolated_dev(&base, Some("Review")).unwrap(),
+        &store,
+        "named",
+        true,
+    );
+    let fresh = LiveNotes::start(
+        Launch::isolated_dev(&base, None).unwrap(),
+        &store,
+        "fresh",
+        false,
+    );
+    for notes in [&release, &named, &fresh] {
+        notes.assert_intact(&store);
+    }
+
+    ask_and_confirm(&mut named.app);
+    wait_for_event(&mut named.app, |event| {
+        matches!(event, AppEvent::ModuleHostStarted)
+    });
+    let modules = named.home.modules_dir();
+    for folder in ["external/acme.notes", "external/a.copy", "acme.notes"] {
+        assert!(!modules.join(folder).exists(), "{folder} survived reset");
+    }
+    assert!(store.get(&named.account).unwrap().is_none());
+    let settings = SqliteSettings::open(named.home.database_path()).unwrap();
+    let id = ModuleId::from_static("acme.notes");
+    assert_eq!(settings.external_state(&id).unwrap(), None);
+    assert!(
+        settings
+            .load(&id, SettingsScope::Global)
+            .unwrap()
+            .is_empty()
+    );
+
+    // The supervisor retains each exited PID through the process group's kill grace.
+    let mut wait_for_exit = |pid| {
+        named
+            .app
+            .poll_until(
+                &format!("module {pid} to be reaped"),
+                Duration::from_secs(3),
+                |_| !LiveNotes::running(pid),
+            )
+            .unwrap();
+    };
+    wait_for_exit(named.pid);
+    for notes in [release, fresh] {
+        notes.assert_intact(&store);
+        drop(notes.app);
+        wait_for_exit(notes.pid);
     }
 }

@@ -1,7 +1,7 @@
 //! Headless Native Shell UI tests for the agents in Settings › Providers, fonts, MCP, secrets,
 //! and the Inbox item about the agents' move to their modules.
 //!
-//! No agent module loads in these tests (see `common::load_test_modules`); flows that run
+//! The account test loads the built-in agent modules with fake ACP peers. Flows that run
 //! an agent live in `agent_modules_flows.rs`.
 
 mod common;
@@ -74,6 +74,14 @@ fn project_settings_accounts(app: &nsh_testing::Headless) -> usize {
 
 #[test]
 fn every_agent_is_added_on_request_and_can_be_removed() {
+    use factory_modules::testing::{BuiltinAgent, ModuleUnderTest};
+
+    // Project Settings offers accounts only while their providers are available.
+    let _modules = use_modules(
+        BuiltinAgent::ALL
+            .map(|agent| ModuleUnderTest::new(agent, agent.fake()).module())
+            .into(),
+    );
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
 
