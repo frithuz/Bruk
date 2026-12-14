@@ -293,7 +293,7 @@ fn failed_start_can_be_repaired_by_hand_and_rescanned_without_another_grant() {
         .unwrap();
 }
 
-// The same local install path with an executable that also contributes commands and a popover.
+// The same local install path with an executable that contributes commands and views.
 fn install_window_module(home: &Path) -> App {
     let mut package = notes_package();
     package["entrypoint"] = json!("notes");
@@ -322,7 +322,15 @@ fn install_window_module(home: &Path) -> App {
             {"id": "sync", "text": "Sync Now", "command": "sync"},
             {"id": "inbox", "text": "Read Notes", "view": "inbox"}
         ],
-        "views": [{"id": "inbox", "title": "Note Inbox"}]
+        "views": [
+            {"id": "inbox", "title": "Note Inbox"},
+            {"id": "pins", "title": "Pinned Notes"},
+            {"id": "history", "title": "Note History"},
+            {"id": "task", "title": "Task Notes"}
+        ],
+        "sidebar_sections": [{"view": "pins"}],
+        "run_tabs": [{"view": "history", "when": "has_run"}],
+        "inspector_panels": [{"view": "task", "step_kinds": ["agent_task"]}]
     });
     let source = home.join("download");
     fs::create_dir(&source).unwrap();
@@ -500,4 +508,111 @@ fn external_commands_and_a_popover_follow_the_window_and_module_switch() {
         .unwrap();
     app.press(inbox).unwrap();
     app.wait_for("One unread note").unwrap();
+}
+
+const PINS: &str = "id:module-sidebar-acme-notes-pins";
+const HISTORY_TAB: &str = "id:wf-tab-module-acme-notes-history";
+const HISTORY: &str = "id:module-view-acme-notes-history";
+const TASK: &str = "id:module-view-acme-notes-task";
+
+fn open_notes_run(home: &Path) -> App {
+    enable_demo_mode_in_db(&home.join("factory.db"));
+    let mut app = install_window_module(home);
+    assert!(app.shows(
+        "Sidebar: Pinned Notes · Run view: Note History · Step inspector: Task Notes (agent tasks)"
+    ));
+    app.press_window_close("preferences").unwrap();
+    app.press("id:sidebar-workflow-1-release-prep").unwrap();
+    app.wait_for("Pin Fix until tests pass").unwrap();
+    app.wait_for("api-gateway pins: 0").unwrap();
+    assert!(!app.screen().matches(HISTORY).unwrap());
+    app.press(HISTORY_TAB).unwrap();
+    app.wait_for("Notes for Fix until tests pass").unwrap();
+    app
+}
+
+#[test]
+fn external_views_follow_project_and_step_selection_and_refresh_only_the_requested_section() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = open_notes_run(temp.path());
+    assert!(app.screen().selected(HISTORY_TAB).unwrap());
+    for place in [PINS, HISTORY, TASK] {
+        assert!(
+            app.screen()
+                .matches(&format!("{place}-badge >> text:Notebook"))
+                .unwrap(),
+            "{place}"
+        );
+    }
+
+    let pin = format!("{TASK}-action-pin");
+    let share = format!("{TASK}-action-share");
+    assert!(!app.screen().enabled(&share).unwrap());
+    assert_eq!(
+        app.screen().accessibility_state(&pin).unwrap().checked,
+        Some(nsh_core::Checked::False)
+    );
+    app.press(&pin).unwrap();
+    app.wait_for("Pinned Fix until tests pass").unwrap();
+    app.wait_for("api-gateway pins: 1").unwrap();
+    app.wait_until_idle().unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(&pin).unwrap().checked,
+        Some(nsh_core::Checked::True)
+    );
+    assert!(app.screen().enabled(&share).unwrap());
+    // The peer requested a refresh of the sidebar only. The open tab keeps its snapshot.
+    assert!(app.shows("Pins at last refresh: 0"));
+    // Share replies with a replacement document instead of asking for a redraw.
+    app.press(&share).unwrap();
+    app.wait_for(&format!("{TASK} >> text:Shared Fix until tests pass"))
+        .unwrap();
+    assert!(!app.screen().matches(&share).unwrap());
+
+    app.press("id:wf-step-card-4").unwrap();
+    app.wait_for("Notes for Review gate").unwrap();
+    assert!(app.shows("Pins at last refresh: 1"));
+    assert!(!app.screen().matches(TASK).unwrap());
+    app.press("role:treeitem[marketing-site]").unwrap();
+    app.press("id:sidebar-work-queue-2").unwrap();
+    app.wait_for("marketing-site pins: 0").unwrap();
+    assert!(!app.screen().matches(HISTORY_TAB).unwrap());
+    app.press(&format!("{PINS}-toggle")).unwrap();
+    app.wait_for_gone("marketing-site pins: 0", WAIT).unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(&format!("{PINS}-toggle"))
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+}
+
+#[test]
+fn failed_and_invalid_external_renders_can_be_retried_in_their_card() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = open_notes_run(temp.path());
+    let error = format!("{HISTORY}-error");
+    let retry = format!("{HISTORY}-retry");
+    app.press(&format!("{HISTORY}-action-import")).unwrap();
+    app.wait_for(&format!("{error} >> text:/Notes service offline/"))
+        .unwrap();
+    assert!(!app.screen().matches("text:/Raw RPC message/").unwrap());
+    app.press(&retry).unwrap();
+    app.wait_for(&format!("{error} >> text:/action id/"))
+        .unwrap();
+    assert!(!app.shows("Invalid import"));
+
+    // The window and other views of the same peer remain usable between retries.
+    app.press("id:module-status-acme-notes-sync").unwrap();
+    app.wait_for("sync from status_bar on workflow_run")
+        .unwrap();
+    assert!(app.shows("Pin Fix until tests pass"));
+    assert!(app.shows("api-gateway pins: 0"));
+    assert!(app.shows("Run usage"));
+    app.press(&retry).unwrap();
+    app.wait_for("Imported notes").unwrap();
+    assert!(!app.screen().matches(&error).unwrap());
+    app.press("id:wf-tab-diff").unwrap();
+    app.wait_for("id:wf-run-diff-toggle-all").unwrap();
 }

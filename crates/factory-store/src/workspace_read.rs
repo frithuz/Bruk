@@ -113,16 +113,18 @@ pub(crate) struct SelectionKey {
     project: Option<u64>,
     view: ActiveView,
     run: (String, String),
+    // Two live runs of the same workflow share the key above, even at the same step.
+    run_id: Option<String>,
     selected_step: usize,
     run_state: Option<RunExecutionState>,
     active_step: Option<usize>,
     editor_step: Option<String>,
 }
 
-fn selection_key() -> SelectionKey {
+pub(crate) fn selection_key() -> SelectionKey {
     let project = core().with(|core| core.selected_project);
     let view = active_view();
-    let (run, selected_step, run_state, active_step) = core().with(|core| {
+    let (run, run_id, selected_step, run_state, active_step) = core().with(|core| {
         run_views().with(|views| {
             let state = views.active_workflow_run_open_state(core);
             let active = views
@@ -131,6 +133,10 @@ fn selection_key() -> SelectionKey {
                 .map(|run| run.active_step_index);
             (
                 views.active_workflow_run_key.clone(),
+                views
+                    .workflow_run_slots
+                    .get(&views.active_workflow_run_key)
+                    .cloned(),
                 views.workflow_run_selected_step,
                 state,
                 active,
@@ -142,6 +148,7 @@ fn selection_key() -> SelectionKey {
         project,
         view,
         run,
+        run_id,
         selected_step,
         run_state,
         active_step,

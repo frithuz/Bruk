@@ -125,10 +125,14 @@ step or the step it's on, the step selected in the Workflow Editor) or when the 
 with the selected step on the Workflow Run and Workflow Editor pages. Keep it quick: do slow work on
 a thread of the module's own and draw what it last found.
 
-Bruk removes every live secret from the document before drawing it. While a view is drawn again,
-what it showed last stays on screen. A view that fails (an error, a panic, a document Bruk can't
-draw) shows the error and a *Try Again* button in its card, in place of the view or above what it
-showed last, and nothing else in the window is touched.
+Bruk removes live secrets and checks the document before drawing it. Keep secrets out of
+control IDs and option values. Masking a secret can make an ID invalid or leave two options
+with the same value. Bruk rejects a document that would make a choice ambiguous.
+
+During a refresh for the same selection, the previous document can stay on screen.
+Switching projects, runs or steps discards replies for the old selection, even between two
+runs of the same workflow. Hiding a view or replacing its module also retires its controls.
+A failure shows an error and **Try Again** in the affected card. Other views stay usable.
 
 ## Controls
 

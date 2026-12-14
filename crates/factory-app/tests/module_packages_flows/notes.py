@@ -8,9 +8,60 @@ hello = json.loads(Path("module.json").read_text(encoding="utf8"))
 del hello["entrypoint"]
 preview = "No preview"
 read = False
+pins = {}
+import_state = None
+
+
+def text(value):
+    return {"kind": "text", "text": value}
+
+
+def render(request):
+    global import_state
+    view, context = request["view"], request["context"]
+    if view == "inbox":
+        return {"result": {"nodes": [
+            text("All caught up" if read else "One unread note"),
+            {"kind": "button", "label": "Mark Read", "action_id": "read"},
+        ]}}
+    project = context["project"]["name"]
+    pinned = pins.setdefault(project, set())
+    if view == "pins":
+        return {"result": {"nodes": [text(f"{project} pins: {len(pinned)}")]}}
+    step = context["step"]["name"]
+    if view == "task":
+        assert context["step"]["kind"] == "agent_task"
+        return {"result": {"nodes": [
+            {"kind": "toggle", "action_id": "pin", "label": f"Pin {step}", "on": step in pinned},
+            {"kind": "button", "action_id": "share", "label": "Share", "disabled": step not in pinned},
+        ]}}
+    assert view == "history"
+    if import_state == "offline":
+        import_state = "invalid"
+        return {"error": {
+            "code": -32000,
+            "message": "Raw RPC message",
+            "data": {"kind": "other", "message": "Notes service offline"},
+        }}
+    if import_state == "invalid":
+        import_state = "done"
+        return {"result": {"nodes": [
+            {"kind": "button", "action_id": "Bad ID", "label": "Invalid import"},
+        ]}}
+    nodes = [text(f"Notes for {step}"), text(f"Pins at last refresh: {len(pinned)}")]
+    if import_state == "done":
+        nodes.append(text("Imported notes"))
+    else:
+        nodes.append({"kind": "button", "action_id": "import", "label": "Import Notes"})
+    return {"result": {"nodes": nodes}}
+
 
 for line in sys.stdin:
     frame = json.loads(line)
+    if "method" not in frame:
+        # The reply to our refresh can arrive on either side of the next draw.
+        assert frame["id"] == 1 and frame["result"] is None
+        continue
     method, params = frame["method"], frame["params"]
     if method == "$/cancelRequest":
         continue
@@ -52,17 +103,31 @@ for line in sys.stdin:
             origin += f' for {context["project"]["name"]} ({context["run_state"]})'
         reply["result"] = {"message": f'{request["command"]} from {origin}'}
     elif method == "view.render_view":
-        assert params["request"]["view"] == "inbox"
-        reply["result"] = {"nodes": [
-            {"kind": "text", "text": "All caught up" if read else "One unread note"},
-            {"kind": "button", "label": "Mark Read", "action_id": "read"},
-        ]}
+        reply.update(render(params["request"]))
     elif method == "view.on_view_action":
         action = params["request"]
-        assert action["view_id"] == "inbox" and action["action_id"] == "read"
-        assert action["value"] == {"kind": "press"}
-        read = True
-        reply["result"] = {"message": "Marked as read"}
+        control = action["view_id"], action["action_id"]
+        if control == ("task", "pin"):
+            assert action["value"] == {"kind": "toggle", "on": True}
+            step = action["context"]["step"]["name"]
+            pins[action["context"]["project"]["name"]].add(step)
+            print(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "host.ui_refresh.refresh_view",
+                              "params": {"view": "pins"}}), flush=True)
+            reply["result"] = {"message": f"Pinned {step}"}
+        elif control == ("task", "share"):
+            assert action["value"] == {"kind": "press"}
+            step = action["context"]["step"]["name"]
+            assert step in pins[action["context"]["project"]["name"]]
+            reply["result"] = {"document": {"nodes": [text(f"Shared {step}")]}}
+        elif control == ("history", "import"):
+            assert action["value"] == {"kind": "press"}
+            import_state = "offline"
+            reply["result"] = {}
+        else:
+            assert control == ("inbox", "read")
+            assert action["value"] == {"kind": "press"}
+            read = True
+            reply["result"] = {"message": "Marked as read"}
     elif method == "module.shutdown":
         reply["result"] = None
     else:

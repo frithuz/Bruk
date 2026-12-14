@@ -78,6 +78,15 @@ impl ModuleHost {
     pub fn package_failures(&self) -> Vec<PackageFailure> {
         lock(&self.registry.failures).clone()
     }
+    /// Identify the live process behind a window request, even before its
+    /// replacement or withdrawal has reached the UI thread.
+    pub fn native_revision(&self, module: &str) -> Option<u64> {
+        lock(&self.registry.rows)
+            .get(module)
+            .filter(|row| row.status.running)
+            .map(|row| row.status.revision)
+    }
+
     pub fn is_native(&self, id: &str) -> bool {
         lock(&self.registry.rows)
             .get(id)

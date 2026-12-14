@@ -9,23 +9,28 @@
 //! the document it had stays on screen; an error takes its place in the view's card, with a way to
 //! try again, and never touches anything else in the window.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
 
 use factory_module_api::{
     ModuleId, ViewId,
     commands::{CommandContext, View, When},
-    views::{ViewAction, ViewActionValue, ViewDocument, ViewRequest, view_ref},
+    views::{ViewAction, ViewActionOutcome, ViewActionValue, ViewDocument, ViewRequest, view_ref},
 };
-use factory_modules::{HostState, ModuleViews, ViewRefreshSink};
+use factory_modules::{HostState, ModuleHost, ModuleViews, ViewRefreshSink};
 use nsh_core::prelude::*;
 
 use crate::{
     commands::{call_context, command_context, selected_step},
     events::{AppEvent, publish},
-    host::module_host_slot,
-    jobs::{ThreadChannelTx, WorkerPanicked, run_in_background, thread_channel},
+    host::{is_current_host, module_host_slot},
+    jobs::{
+        ThreadChannelTx, WorkerPanicked, flatten_worker_result, run_in_background, thread_channel,
+    },
     shell::set_status_message,
-    workspace_read::capture_window,
+    workspace_read::{SelectionKey, capture_window, selection_key},
 };
 
 /// A module's view, as the window draws it.
@@ -54,20 +59,73 @@ impl ModuleView {
     }
 }
 
+/// A document and its controls belong to the selection and provider that drew it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewContext {
+    selection: SelectionKey,
+    revision: Option<u64>,
+}
+
+impl ViewContext {
+    fn read(host: &ModuleHost, module: &str) -> Self {
+        Self {
+            selection: untracked(selection_key),
+            revision: host.native_revision(module),
+        }
+    }
+
+    fn current(&self, host: &Arc<ModuleHost>, module: &str) -> bool {
+        is_current_host(host) && *self == Self::read(host, module)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Slot {
+    context: Option<ViewContext>,
     document: Option<ViewDocument>,
     error: Option<String>,
     loading: bool,
-    action_running: Option<String>,
+    /// A refresh can overtake an action. Only that action may release its controls.
+    action_running: Option<(String, u64)>,
     /// How many places show it now; only those are drawn again.
     shown: u32,
     /// Grows with every drawing asked for, so an older answer never replaces a newer one.
     generation: u64,
 }
 
+impl Slot {
+    fn clear(&mut self) {
+        *self = Self {
+            shown: self.shown,
+            generation: self.generation + 1,
+            ..Self::default()
+        };
+    }
+
+    fn start_render(&mut self, context: ViewContext) -> u64 {
+        if self.context.as_ref() != Some(&context) {
+            self.clear();
+            self.context = Some(context);
+        }
+        self.generation += 1;
+        self.loading = true;
+        self.generation
+    }
+
+    fn actionable(&self, context: &ViewContext) -> Option<&ViewDocument> {
+        if self.shown == 0
+            || self.action_running.is_some()
+            || self.context.as_ref() != Some(context)
+        {
+            return None;
+        }
+        self.document.as_ref()
+    }
+}
+
 #[derive(Clone, Default)]
 struct ViewsState {
+    host: Weak<ModuleHost>,
     /// The views of the modules that are on, from the host that is up.
     modules: Vec<ModuleViews>,
     slots: BTreeMap<String, Slot>,
@@ -118,7 +176,7 @@ pub fn module_view(module: &str, view: &str) -> ModuleView {
             document: slot.document,
             error,
             loading: slot.loading,
-            action_running: slot.action_running,
+            action_running: slot.action_running.map(|(id, _)| id),
         }
     })
 }
@@ -136,6 +194,9 @@ pub fn hide_module_view(module: &str, view: &str) {
     state().update(|s| {
         if let Some(slot) = s.slots.get_mut(&reference) {
             slot.shown = slot.shown.saturating_sub(1);
+            if slot.shown == 0 {
+                slot.clear();
+            }
         }
     });
 }
@@ -148,25 +209,42 @@ pub fn redraw_module_view(module: &str, view: &str) {
     };
     let reference = view_ref(&module_id, &view_id);
     let HostState::Ready(host) = module_host_slot().state() else {
-        state().update(|s| {
-            let slot = s.slots.entry(reference).or_default();
-            slot.error = Some("Bruk's modules are starting.".to_owned());
-        });
         return;
     };
+    let visible = state().with_untracked(|s| {
+        s.host.ptr_eq(&Arc::downgrade(&host))
+            && s.slots.get(&reference).is_some_and(|slot| slot.shown > 0)
+            && s.modules
+                .iter()
+                .any(|m| m.module_id == module_id && m.view(view).is_some())
+    });
+    if !visible {
+        return;
+    }
+    let context = ViewContext::read(&host, module);
+    let request = ViewRequest::new(view_id, call_context());
+    let job = host.prepare_render_view(module, request);
+    // A native process can change before the window receives its registration update.
+    if !context.current(&host, module) {
+        return;
+    }
     let mut generation = 0;
     state().update(|s| {
-        let slot = s.slots.entry(reference.clone()).or_default();
-        slot.generation += 1;
-        slot.loading = true;
-        generation = slot.generation;
+        generation = s
+            .slots
+            .get_mut(&reference)
+            .unwrap()
+            .start_render(context.clone());
     });
     capture_window();
-    let request = ViewRequest::new(view_id, call_context());
     run_in_background(
         "drawing a module's view",
-        move || host.render_view(module_id.as_str(), request),
-        move |answer| view_drawn(reference, generation, answer),
+        move || job?(),
+        move |answer| {
+            if context.current(&host, module_id.as_str()) {
+                view_drawn(reference, generation, answer);
+            }
+        },
     );
 }
 
@@ -179,23 +257,48 @@ pub(crate) fn view_drawn<E: std::fmt::Display>(
     generation: u64,
     answer: Result<Result<ViewDocument, E>, WorkerPanicked>,
 ) {
+    view_answered(
+        reference,
+        generation,
+        flatten_worker_result(answer).map(ViewActionOutcome::render),
+    );
+}
+
+/// A stale answer must not post its message, report an error or unlock a newer action.
+fn view_answered(reference: String, generation: u64, answer: Result<ViewActionOutcome, String>) {
     let mut drawn = false;
+    let mut message = None;
     state().update(|s| {
         let slot = s.slots.entry(reference.clone()).or_default();
+        let action = slot
+            .action_running
+            .as_ref()
+            .is_some_and(|(_, id)| *id == generation);
+        if action {
+            slot.action_running = None;
+        }
         if slot.generation != generation {
             return;
         }
         slot.loading = false;
         match answer {
-            Ok(Ok(document)) => {
-                slot.document = Some(document);
-                slot.error = None;
+            Ok(outcome) => {
+                if let Some(document) = outcome.document {
+                    slot.document = Some(document);
+                    slot.error = None;
+                    drawn = true;
+                }
+                message = outcome.message.filter(|m| !m.trim().is_empty());
             }
-            Ok(Err(err)) => slot.error = Some(err.to_string()),
-            Err(panicked) => slot.error = Some(panicked.to_string()),
+            Err(err) => {
+                slot.error = Some(err);
+                drawn = !action;
+            }
         }
-        drawn = true;
     });
+    if let Some(message) = message {
+        set_status_message(message);
+    }
     if drawn {
         publish(AppEvent::ModuleViewDrawn { view: reference });
     }
@@ -226,59 +329,42 @@ pub fn use_module_view_control(module: &str, view: &str, action_id: &str, value:
         return;
     };
     let reference = view_ref(&module_id, &view_id);
+    let HostState::Ready(host) = module_host_slot().state() else {
+        return;
+    };
+    let context = ViewContext::read(&host, module);
     let Some(shown) = state().with_untracked(|s| {
-        s.slots
-            .get(&reference)
-            .filter(|slot| slot.action_running.is_none())
-            .and_then(|slot| slot.document.clone())
+        if !s.host.ptr_eq(&Arc::downgrade(&host)) {
+            return None;
+        }
+        s.slots.get(&reference)?.actionable(&context).cloned()
     }) else {
         return;
     };
     let action = ViewAction::new(view_id, action_id, value, call_context());
-    if let Err(err) = shown.check_action(&action) {
-        log::warn!(target: "bruk::modules", "view.action_refused view={reference} error={err}");
+    if shown.check_action(&action).is_err() {
+        log::warn!(target: "bruk::modules", "view.action_refused view={reference}");
         return;
     }
-    let HostState::Ready(host) = module_host_slot().state() else {
+    let job = host.prepare_view_action(module, shown, action);
+    if !context.current(&host, module) {
         return;
-    };
+    }
     let mut generation = 0;
     state().update(|s| {
-        let slot = s.slots.entry(reference.clone()).or_default();
+        let slot = s.slots.get_mut(&reference).unwrap();
         slot.generation += 1;
-        slot.action_running = Some(action.action_id.clone());
+        slot.loading = false;
+        slot.action_running = Some((action_id.to_owned(), slot.generation));
         generation = slot.generation;
     });
     capture_window();
     run_in_background(
         "answering a module view's control",
-        move || host.view_action(module_id.as_str(), &shown, action),
+        move || job?(),
         move |answer| {
-            let mut message = None;
-            let mut drawn = false;
-            state().update(|s| {
-                let slot = s.slots.entry(reference.clone()).or_default();
-                slot.action_running = None;
-                let current = slot.generation == generation;
-                match answer {
-                    Ok(Ok(outcome)) => {
-                        if current && let Some(document) = outcome.document {
-                            slot.document = Some(document);
-                            slot.error = None;
-                            drawn = true;
-                        }
-                        message = outcome.message.filter(|m| !m.trim().is_empty());
-                    }
-                    Ok(Err(err)) => slot.error = Some(err.to_string()),
-                    Err(panicked) => slot.error = Some(panicked.to_string()),
-                }
-            });
-            if let Some(message) = message {
-                set_status_message(message);
-            }
-            // The module drew the view again as it answered the control.
-            if drawn {
-                publish(AppEvent::ModuleViewDrawn { view: reference });
+            if context.current(&host, module_id.as_str()) {
+                view_answered(reference, generation, flatten_worker_result(answer));
             }
         },
     );
@@ -486,24 +572,168 @@ pub(crate) fn refresh_module_views(changed: &std::collections::BTreeSet<&str>) {
         return;
     };
     let modules = host.views();
-    if !changed.is_empty() || state().with_untracked(|s| s.modules != modules) {
+    let new_host = state().with_untracked(|s| !s.host.ptr_eq(&Arc::downgrade(&host)));
+    if new_host || !changed.is_empty() || state().with_untracked(|s| s.modules != modules) {
         state().update(|s| {
             // A replacement may advertise the same view ids. Discard the old documents and
             // in-flight drawings even then, preserving where the views are shown.
             for (reference, slot) in &mut s.slots {
-                if reference
-                    .split_once('/')
-                    .is_some_and(|(module, _)| changed.contains(module))
+                if new_host
+                    || reference
+                        .split_once('/')
+                        .is_some_and(|(module, _)| changed.contains(module))
                 {
-                    *slot = Slot {
-                        shown: slot.shown,
-                        generation: slot.generation + 1,
-                        ..Slot::default()
-                    };
+                    slot.clear();
                 }
             }
+            s.host = Arc::downgrade(&host);
             s.modules = modules;
         });
         redraw_shown_module_views();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use factory_module_api::views::Button;
+    use factory_modules::ModuleHostConfig;
+    use nsh_core::element::Runtime;
+
+    use super::*;
+    use crate::{runs::view::run_views, shell::status_message, state::core};
+
+    const MODULE: &str = "acme.insights";
+    const VIEW: &str = "coverage";
+    const REFERENCE: &str = "acme.insights/coverage";
+
+    fn document() -> ViewDocument {
+        ViewDocument::new().with_node(Button::new("sync", "Sync"))
+    }
+
+    #[test]
+    fn a_document_belongs_to_its_project_run_step_process_and_host() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let temp = tempfile::tempdir().unwrap();
+        let host = Arc::new(ModuleHost::start(
+            ModuleHostConfig::new(temp.path()),
+            vec![],
+        ));
+        let hosts = module_host_slot();
+        hosts.started(hosts.begin_start(), host.clone());
+        core().update(|core| core.selected_project = Some(1));
+        let key = ("web".to_owned(), "deploy".to_owned());
+        let show = |id: &str| {
+            run_views().update(|views| {
+                views.active_workflow_run_key = key.clone();
+                views.workflow_run_slots.insert(key.clone(), id.to_owned());
+            });
+        };
+        show("run-1");
+        let context = ViewContext::read(&host, MODULE);
+        assert!(context.current(&host, MODULE));
+        let mut slot = Slot {
+            shown: 1,
+            context: Some(context.clone()),
+            document: Some(document()),
+            ..Slot::default()
+        };
+        assert!(slot.actionable(&context).is_some());
+
+        // The same workflow at the same step can be open on a different run.
+        show("run-2");
+        assert!(!context.current(&host, MODULE));
+        assert!(slot.actionable(&ViewContext::read(&host, MODULE)).is_none());
+        let second = ViewContext::read(&host, MODULE);
+        run_views().update(|views| views.workflow_run_selected_step = 1);
+        assert!(!second.current(&host, MODULE));
+        let step = ViewContext::read(&host, MODULE);
+        core().update(|core| core.selected_project = Some(2));
+        assert!(!step.current(&host, MODULE));
+
+        let project = ViewContext::read(&host, MODULE);
+        slot.error = Some("old error".into());
+        slot.action_running = Some(("sync".into(), 1));
+        slot.start_render(project.clone());
+        assert!(slot.loading);
+        assert!(slot.document.is_none() && slot.error.is_none() && slot.action_running.is_none());
+
+        // A process can be replaced before the UI receives its change notification.
+        let retired = ViewContext {
+            revision: Some(7),
+            ..project.clone()
+        };
+        assert!(!retired.current(&host, MODULE));
+        let start = hosts.begin_start();
+        hosts.started(
+            start,
+            Arc::new(ModuleHost::start(
+                ModuleHostConfig::new(temp.path().join("other")),
+                vec![],
+            )),
+        );
+        assert!(!project.current(&host, MODULE));
+        hosts.shutdown();
+    }
+
+    #[test]
+    fn only_the_last_place_closing_retires_a_shared_document_and_its_controls() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let context = ViewContext {
+            selection: selection_key(),
+            revision: Some(1),
+        };
+        state().update(|s| {
+            s.slots.insert(
+                REFERENCE.into(),
+                Slot {
+                    shown: 2,
+                    context: Some(context.clone()),
+                    document: Some(document()),
+                    generation: 1,
+                    ..Slot::default()
+                },
+            );
+        });
+        hide_module_view(MODULE, VIEW);
+        let can_act =
+            || state().with_untracked(|s| s.slots[REFERENCE].actionable(&context).is_some());
+        assert!(can_act());
+        hide_module_view(MODULE, VIEW);
+        assert!(!can_act());
+        view_drawn::<String>(REFERENCE.into(), 1, Ok(Ok(document())));
+        assert!(module_view(MODULE, VIEW).document.is_none());
+    }
+
+    #[test]
+    fn an_old_control_cannot_publish_a_message_error_or_document_or_unlock_a_new_action() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        state().update(|s| {
+            s.slots.insert(
+                REFERENCE.into(),
+                Slot {
+                    shown: 1,
+                    document: Some(document()),
+                    generation: 3,
+                    action_running: Some(("sync".into(), 3)),
+                    ..Slot::default()
+                },
+            );
+        });
+        let outcome = || ViewActionOutcome::render(ViewDocument::new()).with_message("Synced");
+        view_answered(REFERENCE.into(), 1, Ok(outcome()));
+        view_answered(REFERENCE.into(), 2, Err("old error".into()));
+        let shown = module_view(MODULE, VIEW);
+        assert_eq!(shown.document, Some(document()));
+        assert_eq!(shown.action_running.as_deref(), Some("sync"));
+        assert_eq!(shown.error, None);
+        assert_eq!(status_message(), None);
+        view_answered(REFERENCE.into(), 3, Ok(outcome()));
+        let shown = module_view(MODULE, VIEW);
+        assert_eq!(shown.action_running, None);
+        assert_eq!(shown.document, Some(ViewDocument::new()));
+        assert_eq!(status_message().as_deref(), Some("Synced"));
     }
 }

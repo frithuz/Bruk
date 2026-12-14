@@ -63,6 +63,15 @@ impl ActiveRedactors {
     where
         T: serde::Serialize + serde::de::DeserializeOwned,
     {
+        self.try_redact_value(&value).unwrap_or(value)
+    }
+
+    /// Reject an unrepresentable redaction when sending data to the
+    /// window or an external service would otherwise expose the original.
+    pub(crate) fn try_redact_value<T>(&self, value: &T) -> Option<T>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
         fn walk(redactors: &ActiveRedactors, json: &mut serde_json::Value) {
             match json {
                 serde_json::Value::String(text) => *text = redactors.redact(text),
@@ -81,11 +90,9 @@ impl ActiveRedactors {
                 _ => {}
             }
         }
-        let Ok(mut json) = serde_json::to_value(&value) else {
-            return value;
-        };
+        let mut json = serde_json::to_value(value).ok()?;
         walk(self, &mut json);
-        serde_json::from_value(json).unwrap_or(value)
+        serde_json::from_value(json).ok()
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {

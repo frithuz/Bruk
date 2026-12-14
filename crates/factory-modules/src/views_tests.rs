@@ -608,3 +608,49 @@ fn a_module_drawing_a_view_cannot_be_turned_off_under_it() {
     drawing.join().unwrap().unwrap();
     host.set_module_enabled("acme.deploy", false).unwrap();
 }
+
+#[test]
+fn pending_view_jobs_hold_the_original_provider_and_stop_at_shutdown() {
+    let deploys = Arc::new(DeployModule::new("acme.deploy"));
+    let panel = deploys.panel();
+    let (_home, host) = host(vec![deploys]);
+    let host = Arc::new(host);
+    let job = host.prepare_render_view("acme.deploy", request()).unwrap();
+    assert!(matches!(
+        host.set_module_enabled("acme.deploy", false),
+        Err(HostError::ModuleBusy { .. })
+    ));
+    assert_eq!(*lock(&panel.renders), 0);
+    let shown = job().unwrap();
+    let prepare = || {
+        host.prepare_view_action(
+            "acme.deploy",
+            shown.clone(),
+            ViewAction::new(
+                status(),
+                "watch",
+                ViewActionValue::Toggle { on: true },
+                CommandContext::default(),
+            ),
+        )
+        .unwrap()
+    };
+    let click = prepare();
+    assert!(matches!(
+        host.set_module_enabled("acme.deploy", false),
+        Err(HostError::ModuleBusy { .. })
+    ));
+    assert!(lock(&panel.actions).is_empty());
+    assert!(click().unwrap().document.is_some());
+    assert_eq!(*lock(&panel.renders), 2);
+    drop(prepare());
+    host.set_module_enabled("acme.deploy", false).unwrap();
+    host.set_module_enabled("acme.deploy", true).unwrap();
+    let obsolete = prepare();
+    let repaint = host.prepare_render_view("acme.deploy", request()).unwrap();
+    host.shutdown();
+    assert!(matches!(obsolete(), Err(HostError::ShutDown)));
+    assert!(matches!(repaint(), Err(HostError::ShutDown)));
+    assert_eq!(lock(&panel.actions).len(), 1);
+    assert_eq!(*lock(&panel.renders), 2);
+}

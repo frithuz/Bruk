@@ -135,7 +135,13 @@ impl HostWorkspaceService {
         let Some(source) = self.center.workspace() else {
             return Ok(None);
         };
-        Ok(f(source.as_ref())?.map(|value| self.redactors.redact_value(value)))
+        f(source.as_ref())?
+            .map(|value| {
+                self.redactors.try_redact_value(&value).ok_or_else(|| {
+                    ModuleError::other("The workspace snapshot couldn’t be safely redacted.")
+                })
+            })
+            .transpose()
     }
 }
 
@@ -242,7 +248,29 @@ impl ModuleHost {
         module: &str,
         request: ViewRequest,
     ) -> Result<ViewDocument, HostError> {
-        let (entry, provider, _busy) = self.view_call(module, &request.view)?;
+        self.draw_view(&self.view_call(module, &request.view)?, request)
+    }
+
+    /// Bind a worker job to the live provider that contributed the view.
+    /// Dropping the job without calling it releases the reservation as well.
+    pub fn prepare_render_view(
+        self: &Arc<Self>,
+        module: &str,
+        request: ViewRequest,
+    ) -> Result<impl FnOnce() -> Result<ViewDocument, HostError> + Send + 'static, HostError> {
+        let call = self.view_call(module, &request.view)?;
+        let host = self.clone();
+        Ok(move || host.draw_view(&call, request))
+    }
+
+    fn draw_view(
+        &self,
+        (entry, provider, _): &ViewCall,
+        request: ViewRequest,
+    ) -> Result<ViewDocument, HostError> {
+        if self.is_shut_down() {
+            return Err(HostError::ShutDown);
+        }
         let reference = view_ref(&entry.manifest.id, &request.view);
         let document = self.call("drawing a view", || {
             let ctx = entry
@@ -271,15 +299,41 @@ impl ModuleHost {
         shown: &ViewDocument,
         action: ViewAction,
     ) -> Result<ViewActionOutcome, HostError> {
-        let (entry, provider, busy) = self.view_call(module, &action.view_id)?;
+        self.dispatch_view_action(&self.view_call(module, &action.view_id)?, shown, action)
+    }
+
+    /// Capture the same provider for the click and any follow-up render.
+    /// The window can discard this job if the selection changed meanwhile.
+    pub fn prepare_view_action(
+        self: &Arc<Self>,
+        module: &str,
+        shown: ViewDocument,
+        action: ViewAction,
+    ) -> Result<impl FnOnce() -> Result<ViewActionOutcome, HostError> + Send + 'static, HostError>
+    {
+        let call = self.view_call(module, &action.view_id)?;
+        let host = self.clone();
+        Ok(move || host.dispatch_view_action(&call, &shown, action))
+    }
+
+    fn dispatch_view_action(
+        &self,
+        call: &ViewCall,
+        shown: &ViewDocument,
+        action: ViewAction,
+    ) -> Result<ViewActionOutcome, HostError> {
+        if self.is_shut_down() {
+            return Err(HostError::ShutDown);
+        }
+        let (entry, provider, _) = call;
         let reference = view_ref(&entry.manifest.id, &action.view_id);
-        shown
-            .check_action(&action)
-            .map_err(|err| HostError::InvalidViewAction(err.to_string()))?;
+        shown.check_action(&action).map_err(|err| {
+            HostError::InvalidViewAction(self.shared.redactors.redact(&err.to_string()))
+        })?;
         log::info!(
             target: "bruk::modules",
             "view.action view={reference} action={}",
-            action.action_id
+            self.shared.redactors.redact(&action.action_id)
         );
         let request = ViewRequest::new(action.view_id.clone(), action.context.clone());
         let outcome = self.call("handling a view's control", || {
@@ -298,18 +352,14 @@ impl ModuleHost {
                 return Err(err);
             }
         };
-        let document = match outcome.document.take() {
+        outcome.document = Some(match outcome.document.take() {
             Some(document) => self.checked(&reference, Ok(document))?,
-            None => {
-                drop(busy);
-                return self.render_view(module, request).map(|document| {
-                    outcome.document = Some(document);
-                    self.shared.redactors.redact_value(outcome)
-                });
-            }
-        };
-        outcome.document = Some(document);
-        Ok(self.shared.redactors.redact_value(outcome))
+            None => self.draw_view(call, request)?,
+        });
+        outcome.message = outcome
+            .message
+            .map(|text| self.shared.redactors.redact(&text));
+        Ok(outcome)
     }
 
     /// The module, its view provider and a mark that it is busy, for a call about its view `view`.
@@ -348,13 +398,73 @@ impl ModuleHost {
                 return Err(err);
             }
         };
-        if let Err(err) = document.validate() {
-            log::warn!(target: "bruk::modules", "view.invalid view={reference} error={err}");
-            return Err(HostError::InvalidView {
+        let invalid = |reason: &str| {
+            let message = self.shared.redactors.redact(reason);
+            log::warn!(target: "bruk::modules", "view.invalid view={reference} error={message}");
+            HostError::InvalidView {
                 view: reference.to_owned(),
-                message: self.shared.redactors.redact(&err.to_string()),
-            });
-        }
-        Ok(self.shared.redactors.redact_value(document))
+                message,
+            }
+        };
+        document
+            .validate()
+            .map_err(|err| invalid(&err.to_string()))?;
+        // Redaction can turn a valid ID into an invalid one or merge two
+        // different options. Check the actual controls the window will draw.
+        let safe = self
+            .shared
+            .redactors
+            .try_redact_value(&document)
+            .ok_or_else(|| invalid("The view couldn’t be safely redacted."))?;
+        safe.validate().map_err(|err| invalid(&err.to_string()))?;
+        Ok(safe)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_documents_never_expose_the_original_in_errors_or_logs() {
+    use crate::{ModuleHostConfig, log::capture};
+    use factory_module_api::{
+        settings::SelectChoice,
+        views::{Select, Text, TextStyle},
+    };
+    use factory_secrets::SecretRedactor;
+
+    let home = tempfile::tempdir().unwrap();
+    let host = ModuleHost::start(ModuleHostConfig::new(home.path()), vec![]);
+    let secret = "view-value-123456789";
+    let redactor = Arc::new(SecretRedactor::from_raw_pairs([
+        ("VIEW_TOKEN".into(), secret.into()),
+        ("OTHER_TOKEN".into(), "secondary".into()),
+    ]));
+    let masked = redactor.redact(secret);
+    assert_ne!(masked, secret);
+    host.set_app_redactor(Some(redactor));
+    let select = |other: &str| {
+        ViewDocument::new().with_node(Select::new(
+            "branch",
+            "Branch",
+            [
+                SelectChoice::new(secret, "Option A"),
+                SelectChoice::new(other, "Option B"),
+            ],
+        ))
+    };
+    let already_invalid = select(secret);
+    let invalid_after_masking = select(&masked);
+    invalid_after_masking.validate().unwrap();
+    // A secret also matches an enum tag. Deserialization must never fall
+    // back to the original text if the sanitized document can't be decoded.
+    let undecodable =
+        ViewDocument::new().with_node(Text::new(secret).with_style(TextStyle::Secondary));
+    let log = capture("bruk::modules", || {
+        for doc in [already_invalid, invalid_after_masking, undecodable] {
+            let error = host.checked("acme.deploy/watch", Ok(doc)).unwrap_err();
+            assert!(matches!(error, HostError::InvalidView { .. }));
+            assert!(!error.to_string().contains(secret));
+        }
+    });
+    assert_eq!(log.matches("view.invalid").count(), 3);
+    assert!(!log.contains(secret));
 }

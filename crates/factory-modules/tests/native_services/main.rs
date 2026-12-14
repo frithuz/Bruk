@@ -1,5 +1,6 @@
 //! Run the same module in-process and over the SDK's real stdio transport.
 mod process;
+mod views;
 mod window;
 
 use std::{
@@ -48,6 +49,7 @@ fn main() {
             return factory_module_sdk::run(Services).unwrap();
         }
         "process-peer" => return factory_module_sdk::run(process::Probe).unwrap(),
+        "views-peer" => return factory_module_sdk::run(views::Probe).unwrap(),
         "window-peer" => return factory_module_sdk::run(window::Probe).unwrap(),
         "limited-peer" => return factory_module_sdk::run(Limited).unwrap(),
         _ => {}
@@ -55,6 +57,7 @@ fn main() {
     // nextest discovers tests separately before launching each by name.
     let tests: &[(&str, fn())] = &[
         ("native_service_parity", service_parity),
+        ("native_view_parity", views::parity),
         ("native_window_parity", window::parity),
         ("native_process_parity", process::parity),
         #[cfg(unix)]
@@ -494,7 +497,12 @@ impl Module for Limited {
 }
 
 impl ViewProvider for Limited {
-    fn render_view(&self, _: &ModuleContext, _: &ViewRequest) -> Result<ViewDocument, ModuleError> {
+    fn render_view(
+        &self,
+        ctx: &ModuleContext,
+        _: &ViewRequest,
+    ) -> Result<ViewDocument, ModuleError> {
+        ctx.workspace().active_run()?;
         Ok(ViewDocument::new())
     }
 }
@@ -515,8 +523,22 @@ fn limited_access() {
             .unwrap()
             .unwrap()
     };
+    start_peer(&host);
     let old = start();
     let view = ViewId::from_static("local");
+    let source = workspace();
+    host.set_workspace(Some(source.clone()));
+    let error = host
+        .render_view(
+            id.as_str(),
+            ViewRequest::new(view.clone(), Default::default()),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, HostError::Module(ModuleError::Denied { .. })),
+        "{error:?}"
+    );
+    assert_eq!(source.read_count(), 0);
     assert_eq!(
         *sink.refreshes.lock().unwrap(),
         [(id.clone(), view.clone())]
