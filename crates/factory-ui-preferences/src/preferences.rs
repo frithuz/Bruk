@@ -431,7 +431,11 @@ fn agent_rows() -> Vec<AgentRow> {
         .map(|account| AgentRow {
             id: account.id.clone(),
             provider: account.provider.clone(),
-            title: account.display_name.clone(),
+            title: if store::agent_selectable(&account.provider) {
+                store::agent_label(&account.provider)
+            } else {
+                account.display_name.clone()
+            },
             subtitle: prefs.agent_list_subtitle(account),
             selected: account.id == selected,
         })

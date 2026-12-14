@@ -30,13 +30,13 @@ use std::{
 use factory_module_api::{
     AgentProviderId, CancelToken, ModuleError,
     agent::{AgentError, AuthEvent, AuthEventSink, AuthStatus, SignInRequest},
+    services::diagnostic_id,
 };
 
 use crate::{
     HostError,
     clock::{SharedClock, Waker},
-    host::LoadedAgent,
-    host::guard,
+    host::{LoadedAgent, agent_reply, guard},
     lock,
     log::ActiveRedactors,
 };
@@ -331,7 +331,7 @@ pub(crate) fn run(
     log::info!(
         target: "bruk::modules",
         "sign_in.started agent={provider} method={} timeout_secs={timeout_secs}",
-        request.method_id
+        diagnostic_id(&redactors.redact(&request.method_id))
     );
     {
         let agent = agent.clone();
@@ -360,7 +360,14 @@ pub(crate) fn run(
     let mut timed_out = false;
     let mut give_up_at: Option<Instant> = None;
     let mut show = |event: AuthEvent| {
-        let shown = present(sign_ins, redactors.redact_value(event), &mut opened);
+        // Never launch a browser from an event queued after Stop.
+        if token.is_cancelled() {
+            return;
+        }
+        let Some(event) = redactors.try_redact_value(&event) else {
+            return;
+        };
+        let shown = present(sign_ins, event, &mut opened);
         for event in shown {
             sign_ins.update(provider.as_str(), generation, |progress| {
                 if progress.events.len() == KEPT_EVENTS {
@@ -413,6 +420,12 @@ pub(crate) fn run(
                 while let Ok(Message::Event(event)) = rx.try_recv() {
                     show(event);
                 }
+                // A late success cannot revive a stopped or timed-out sign-in.
+                let result = if token.is_cancelled() {
+                    Err(ModuleError::Cancelled)
+                } else {
+                    result
+                };
                 // A provider's message can include a live sign-in URL or device code.
                 match &result {
                     Ok(_) => {
@@ -424,8 +437,8 @@ pub(crate) fn run(
                     }
                 }
                 return match result {
-                    Ok(status) => Ok(redactors.redact_value(status)),
-                    Err(err) if timed_out && err.is_cancelled() => Err(stopped(true, timeout_secs)),
+                    Ok(status) => agent_reply(redactors, status),
+                    Err(err) if err.is_cancelled() => Err(stopped(timed_out, timeout_secs)),
                     Err(ModuleError::Agent { error }) => {
                         Err(HostError::Agent(redactors.redact_value(error)))
                     }

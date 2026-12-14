@@ -194,6 +194,36 @@ fn host_answer<T>(answer: Result<Result<T, HostError>, WorkerPanicked>) -> Resul
     answer.unwrap_or_else(|panicked| Err(panicked_call(panicked)))
 }
 
+/// A provider ID can be reused by an updated package and by a different
+/// profile. A completion belongs to the registration the user acted on.
+#[derive(Clone)]
+struct ProviderRevision {
+    host: std::sync::Weak<ModuleHost>,
+    provider: AgentProviderId,
+    owner: Option<(factory_module_api::ModuleId, Option<u64>)>,
+}
+
+impl ProviderRevision {
+    fn capture(host: &Arc<ModuleHost>, provider: &AgentProviderId) -> Self {
+        let owner = host.agent(provider.as_str()).map(|agent| {
+            let revision = host.native_revision(agent.module_id.as_str());
+            (agent.module_id, revision)
+        });
+        Self {
+            host: Arc::downgrade(host),
+            provider: provider.clone(),
+            owner,
+        }
+    }
+
+    fn current(&self) -> bool {
+        self.host.upgrade().is_some_and(|host| {
+            crate::host::is_current_host(&host)
+                && Self::capture(&host, &self.provider).owner == self.owner
+        })
+    }
+}
+
 /// The host and the agent's id, or why the page can't be shown. While another Bruk folder's
 /// host replaces the one that is up, the page waits for the new one.
 fn host_for(provider: &AgentProviderId) -> Result<Arc<ModuleHost>, Unavailable> {
@@ -310,6 +340,7 @@ fn load_page(provider: &AgentProviderId, reading: Reading) {
         page.unavailable = None;
     });
     let id = provider.clone();
+    let revision = ProviderRevision::capture(&host, provider);
     let provider = provider.clone();
     run_in_background(
         format!("{}'s page: reading it", id.as_str()),
@@ -321,6 +352,9 @@ fn load_page(provider: &AgentProviderId, reading: Reading) {
             (descriptor, schema, values)
         },
         move |answer| {
+            if !revision.current() {
+                return;
+            }
             let provider = &provider;
             let (descriptor, schema, values) = match answer {
                 Ok(answer) => answer,
@@ -364,6 +398,14 @@ fn load_page(provider: &AgentProviderId, reading: Reading) {
 pub(crate) fn agent_module_switched(provider: &AgentProviderId) {
     let shown = pages().with_untracked(|pages| pages.0.contains_key(provider.as_str()));
     if shown {
+        if let Some(cancel) = installs()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(provider.as_str())
+        {
+            cancel.cancel();
+        }
+        update_page(provider, |page| *page = AgentModulePage::default());
         load_agent_module_page(provider);
     }
     let added = core().with_untracked(|s| s.preferences.agent_account_for(provider).is_some());
@@ -602,6 +644,7 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
     // finds it signed in with what it was to forget.
     let forget_first = forget_pending(provider);
     let id = provider.clone();
+    let revision = ProviderRevision::capture(&host, provider);
     let provider = provider.clone();
     run_in_background(
         format!("{}'s page: checking its status", id.as_str()),
@@ -629,6 +672,9 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
             (status, efforts, forgot)
         },
         move |answer| {
+            if !revision.current() {
+                return;
+            }
             let (status, efforts, forgot) =
                 answer.unwrap_or_else(|panicked| (Some(Err(panicked_call(panicked))), None, None));
             if let Some(forgot) = forgot {
@@ -860,6 +906,7 @@ fn reload_schema(provider: &AgentProviderId) {
         return;
     };
     let id = provider.clone();
+    let revision = ProviderRevision::capture(&host, provider);
     let provider = provider.clone();
     run_in_background(
         format!("{}'s page: reading its settings again", id.as_str()),
@@ -870,6 +917,9 @@ fn reload_schema(provider: &AgentProviderId) {
             )
         },
         move |answer| {
+            if !revision.current() {
+                return;
+            }
             let provider = &provider;
             let (schema, values) = answer.unwrap_or_else(|panicked| {
                 (Err(panicked_call(panicked)), Err(panicked_call(panicked)))
@@ -944,6 +994,7 @@ pub fn set_agent_module_setting(
     let saves = page_saves();
     let key = provider.as_str().to_owned();
     saves.queue(key.clone(), values, pick);
+    let revision = ProviderRevision::capture(&host, provider);
     let provider = provider.clone();
     run_in_background(
         "an agent's page: saving a setting",
@@ -955,6 +1006,9 @@ pub fn set_agent_module_setting(
             })
         },
         move |saved| {
+            if !revision.current() {
+                return;
+            }
             let provider = &provider;
             let saved = host_answer(saved);
             let ok = saved.is_ok();
@@ -991,6 +1045,7 @@ pub fn run_agent_module_action(provider: &AgentProviderId, action_id: &str) {
         page.feedback = None;
     });
     let id = provider.as_str().to_owned();
+    let revision = ProviderRevision::capture(&host, provider);
     let provider = provider.clone();
     let saves = page_saves();
     run_in_background(
@@ -1000,6 +1055,9 @@ pub fn run_agent_module_action(provider: &AgentProviderId, action_id: &str) {
             host.invoke_setting_action(&id, &action_id, &values)
         },
         move |outcome| {
+            if !revision.current() {
+                return;
+            }
             let provider = &provider;
             let outcome = host_answer(outcome);
             update_page(provider, |page| {
@@ -1188,6 +1246,8 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
     let sink = FollowedProgress(followed.clone());
     let id = provider.clone();
     let ticking = provider.clone();
+    let revision = ProviderRevision::capture(&host, provider);
+    let progress_revision = revision.clone();
     let provider = provider.clone();
     follow(
         followed,
@@ -1196,6 +1256,9 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
         installing,
         move || host.install_or_update(id.as_str(), request, &sink, &cancel),
         move |followed| {
+            if !progress_revision.current() {
+                return;
+            }
             let progress = followed.progress();
             update_page(&ticking, |page| {
                 if let Some(install) = page.install.as_mut() {
@@ -1204,6 +1267,9 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
             });
         },
         move |result| {
+            if !revision.current() {
+                return;
+            }
             let provider = &provider;
             let result = host_answer(result);
             installs
@@ -1279,11 +1345,15 @@ pub fn pin_agent_module_version(provider: &AgentProviderId, version: Option<Stri
         return;
     };
     let id = provider.clone();
+    let revision = ProviderRevision::capture(&host, provider);
     let provider = provider.clone();
     run_in_background(
         format!("{}'s page: pinning its version", id.as_str()),
         move || host.pin_version(id.as_str(), version),
         move |result| {
+            if !revision.current() {
+                return;
+            }
             apply_install_change(&provider, host_answer(result));
             refresh_agent_module_status(&provider);
         },
@@ -1296,11 +1366,15 @@ pub fn rollback_agent_module_version(provider: &AgentProviderId) {
         return;
     };
     let id = provider.clone();
+    let revision = ProviderRevision::capture(&host, provider);
     let provider = provider.clone();
     run_in_background(
         format!("{}'s page: rolling it back", id.as_str()),
         move || host.rollback_version(id.as_str()),
         move |result| {
+            if !revision.current() {
+                return;
+            }
             apply_install_change(&provider, host_answer(result));
             refresh_agent_module_status(&provider);
         },
@@ -1493,6 +1567,8 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
     let events = followed.clone();
     let id = provider.clone();
     let ticking = provider.clone();
+    let revision = ProviderRevision::capture(&host, provider);
+    let progress_revision = revision.clone();
     let provider = provider.clone();
     follow(
         followed,
@@ -1508,6 +1584,9 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
             )
         },
         move |_| {
+            if !progress_revision.current() {
+                return;
+            }
             open_pages_waiting();
             let progress = watcher.sign_in_progress(ticking.as_str());
             update_page(&ticking, |page| {
@@ -1517,6 +1596,9 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
             });
         },
         move |result| {
+            if !revision.current() {
+                return;
+            }
             let provider = &provider;
             let result = host_answer(result);
             open_pages_waiting();
@@ -1615,11 +1697,15 @@ pub fn sign_out_agent_module(provider: &AgentProviderId) {
         page.feedback = None;
     });
     let id = provider.clone();
+    let revision = ProviderRevision::capture(&host, provider);
     let provider = provider.clone();
     run_in_background(
         format!("{}'s page: signing it out", id.as_str()),
         move || host.sign_out(id.as_str()),
         move |result| {
+            if !revision.current() {
+                return;
+            }
             let provider = &provider;
             let result = host_answer(result);
             update_page(provider, |page| {
@@ -1737,11 +1823,16 @@ pub(crate) fn forget_pending_agent_secrets() {
 fn forget_in_background(host: &Arc<ModuleHost>, providers: Vec<AgentProviderId>) {
     for provider in providers {
         let host = Arc::clone(host);
+        let revision = ProviderRevision::capture(&host, &provider);
         let id = provider.clone();
         run_in_background(
             format!("{}: forgetting what its module keeps", id.as_str()),
             move || host.forget_secrets(id.as_str()),
-            move |result| settle_pending_forget(&provider, host_answer(result)),
+            move |result| {
+                if revision.current() {
+                    settle_pending_forget(&provider, host_answer(result));
+                }
+            },
         );
     }
 }
@@ -1966,6 +2057,16 @@ fn module_agents<T>(read: impl FnOnce(&ModuleAgents) -> T) -> Option<T> {
 /// and Project Settings leave the agent out. Known once the module host has started.
 pub fn agent_turned_off(provider: &AgentProviderId) -> bool {
     module_agents(|agents| agents.turned_off.contains_key(provider)).unwrap_or(false)
+}
+
+/// Keep a saved account for later, but never select a missing or disabled
+/// provider for new work. Built-in metadata is available during startup.
+pub fn agent_selectable(provider: &AgentProviderId) -> bool {
+    match agent_module_reach(provider) {
+        AgentModuleReach::Provided => true,
+        AgentModuleReach::Unknown => manifest_agents().contains(provider),
+        AgentModuleReach::Missing | AgentModuleReach::TurnedOff(_) => false,
+    }
 }
 
 /// Whether a module can run an agent, as the module host that is up says.

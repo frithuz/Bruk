@@ -1,13 +1,19 @@
 //! Collect handlers once. The same instances that supplied the descriptors
 //! at registration receive calls for the lifetime of the connection.
 
+mod agents;
 mod issues;
 mod steps;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use factory_module_api::{
-    CancelToken, IssueSourceId, Module, ModuleContext, ModuleError, ModuleSettingsHandler,
+    AgentProviderId, CancelToken, IssueSourceId, Module, ModuleContext, ModuleError,
+    ModuleSettingsHandler,
     agent::AgentProvider,
     commands::CommandHandler,
     issues::IssueSourceProvider,
@@ -15,14 +21,14 @@ use factory_module_api::{
     steps::{StepTypeDescriptor, WorkflowStepHandler},
     views::ViewProvider,
 };
-use factory_module_protocol::{Offer, Peer, Registration, RpcError, VERIFY};
+use factory_module_protocol::{MAX_ID, Offer, Peer, Registration, RpcError, VERIFY};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::Reply;
 
 pub(crate) struct Handlers {
-    pub(crate) agents: Vec<Arc<dyn AgentProvider>>,
+    agents: BTreeMap<AgentProviderId, Arc<dyn AgentProvider>>,
     sources: BTreeMap<IssueSourceId, Arc<dyn IssueSourceProvider>>,
     steps: Vec<(StepTypeDescriptor, Arc<dyn WorkflowStepHandler>)>,
     pub(crate) settings: Option<Arc<dyn ModuleSettingsHandler>>,
@@ -35,10 +41,16 @@ impl Handlers {
         module: &dyn Module,
         selected: &Offer,
     ) -> Result<(Self, Registration), RpcError> {
+        let agents = module.agent_providers();
+        let agent_providers: Vec<_> = agents.iter().map(|a| a.descriptor()).collect();
         let sources = module.issue_sources();
         let issue_sources: Vec<_> = sources.iter().map(|s| s.descriptor()).collect();
         let handlers = Self {
-            agents: module.agent_providers(),
+            agents: agent_providers
+                .iter()
+                .map(|a| a.id.clone())
+                .zip(agents)
+                .collect(),
             sources: issue_sources
                 .iter()
                 .map(|s| s.id.clone())
@@ -54,7 +66,7 @@ impl Handlers {
             views: module.view_provider(),
         };
         let mut registration = Registration {
-            agent_providers: handlers.agents.iter().map(|a| a.descriptor()).collect(),
+            agent_providers,
             issue_sources,
             step_types: handlers
                 .steps
@@ -111,6 +123,9 @@ impl Handlers {
             "step.settings_schema" | "step.execute" if !self.steps.is_empty() => {
                 self.dispatch_step(ctx, peer, method, &params, cancel)
             }
+            _ if method.starts_with("agent.") && !self.agents.is_empty() => {
+                self.dispatch_agent(ctx, peer, method, &params, cancel)
+            }
             _ if method.starts_with("issues.") => {
                 self.dispatch_issues(ctx, method, &params, cancel)
             }
@@ -138,6 +153,54 @@ fn object<T: DeserializeOwned>(value: &Value) -> Result<T, RpcError> {
 fn reply(result: Result<impl Serialize, ModuleError>) -> Reply {
     let value = result.map_err(|error| RpcError::typed(&error))?;
     serde_json::to_value(value).map_err(|_| RpcError::protocol())
+}
+
+// A rejected callback stops just this operation. Keep it distinct from
+// host cancellation and from an error reported by the module.
+fn with_callback<Event: Serialize, Output: Serialize>(
+    peer: &Peer,
+    method: &str,
+    handle: &Value,
+    cancel: &CancelToken,
+    run: impl FnOnce(&(dyn Fn(Event) + Send + Sync), &CancelToken) -> Result<Output, ModuleError>,
+) -> Reply {
+    const CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
+    let handle = handle
+        .as_u64()
+        .filter(|id| (1..=MAX_ID).contains(id))
+        .ok_or_else(RpcError::invalid)?;
+    let stop = CancelToken::new();
+    let token = stop.clone();
+    let _registration = cancel.on_cancel(move || token.cancel());
+    if stop.is_cancelled() {
+        return Err(RpcError::cancelled());
+    }
+    let failed = Mutex::new(false);
+    let send = |value: Event| {
+        // A handler may report from several threads. Await each acknowledgement
+        // in order, without blocking another invocation.
+        let mut failed = failed.lock().unwrap();
+        if *failed || stop.is_cancelled() {
+            return;
+        }
+        let args = json!({"handle":handle, "value":value});
+        if peer
+            .request::<()>(method, args, &stop, CALLBACK_TIMEOUT)
+            .is_err()
+        {
+            *failed = true;
+            drop(failed);
+            stop.cancel();
+        }
+    };
+    let outcome = run(&send, &stop);
+    if cancel.is_cancelled() {
+        return Err(RpcError::cancelled());
+    }
+    if failed.into_inner().unwrap() {
+        return Err(RpcError::protocol());
+    }
+    reply(outcome)
 }
 
 #[cfg(test)]

@@ -1385,25 +1385,18 @@ fn providers_tab() -> impl IntoElement {
     let choices = computed(|| {
         let settings = store::active_project_settings();
         let prefs = store::preferences();
-        // Added or the default, in the order Bruk's modules offer them; one whose module
-        // isn't loaded, or the default when its module is turned off, comes last. An added
-        // agent whose module is turned off isn't offered, as Preferences doesn't list it.
-        let mut choices: Vec<AgentProviderId> = store::offered_agents()
+        // Preserve the saved default while its package is unavailable.
+        // Only an active provider can be picked for a new assignment.
+        let mut choices = store::offered_agents()
             .into_iter()
             .filter(|provider| {
-                prefs.agent_account_for(provider).is_some()
-                    || settings.default_provider == *provider
+                store::agent_selectable(provider)
+                    && (prefs.agent_account_for(provider).is_some()
+                        || settings.default_provider == *provider)
             })
-            .collect();
-        let added = prefs
-            .agent_accounts()
-            .into_iter()
-            .map(|account| &account.provider)
-            .filter(|provider| !store::agent_turned_off(provider));
-        for provider in added.chain([&settings.default_provider]) {
-            if !choices.contains(provider) {
-                choices.push(provider.clone());
-            }
+            .collect::<Vec<AgentProviderId>>();
+        if !choices.contains(&settings.default_provider) {
+            choices.push(settings.default_provider);
         }
         choices
     });
@@ -1416,7 +1409,7 @@ fn providers_tab() -> impl IntoElement {
             .child({
                 let provider_picker = radio_row("Default provider").child(each(
                     move || choices.get(),
-                    |provider: &AgentProviderId| provider.clone(),
+                    |provider: &AgentProviderId| (provider.clone(), store::agent_label(provider)),
                     move |provider, _| {
                         radio_option(
                             store::agent_label(&provider.get_untracked()),
@@ -1481,7 +1474,7 @@ fn providers_tab() -> impl IntoElement {
                         let accounts: Vec<_> = prefs
                             .agent_accounts()
                             .into_iter()
-                            .filter(|account| !store::agent_turned_off(&account.provider))
+                            .filter(|account| store::agent_selectable(&account.provider))
                             .collect();
                         if accounts.is_empty() {
                             accounts_card = accounts_card.child(card_divider()).child(static_row(

@@ -69,7 +69,10 @@ for line in sys.stdin:
     if method == "module.hello":
         reply["result"] = hello
     elif method == "module.init":
-        if hello["manifest"]["contributions"].get("step_types"):
+        if hello["manifest"]["contributions"].get("agent_providers"):
+            agent = json.loads(Path("agent.json").read_text(encoding="utf8"))
+            reply["result"] = {"agent_providers": [agent["descriptor"]]}
+        elif hello["manifest"]["contributions"].get("step_types"):
             step = json.loads(Path("step.json").read_text(encoding="utf8"))
             reply["result"] = {"step_types": [step["descriptor"]]}
         elif hello["manifest"]["contributions"].get("issue_sources"):
@@ -78,6 +81,14 @@ for line in sys.stdin:
             reply["result"] = {"definitions": json.loads(Path("definitions.json").read_text(encoding="utf8"))}
         else:
             reply["result"] = {"commands": True, "views": True, "settings_pane": True}
+    elif method == "agent.settings_schema":
+        assert params["id"] == "scribe"
+        reply["result"] = {"sections": []}
+    elif method == "agent.status":
+        assert params["id"] == "scribe"
+        reply["result"] = agent["status"]
+    elif method == "agent.forget_secrets":
+        reply["result"] = None
     elif method == "step.settings_schema":
         assert params["id"] == "post"
         reply["result"] = step["schema"]

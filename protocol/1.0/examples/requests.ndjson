@@ -18,3 +18,6 @@
 {"jsonrpc":"2.0","id":19,"method":"issues.list_pull_requests","params":{"id":"boards","project":{"id":41,"name":"api","root_path":"/work/api"},"filters":[{"qualifier":"label","value":"docs"}]}}
 {"jsonrpc":"2.0","id":20,"method":"issues.update_labels","params":{"id":"boards","project":{"id":41,"name":"api","root_path":"/work/api"},"target":{"kind":"pull_request","number":12},"add":["agent-working"],"remove":[]}}
 {"jsonrpc":"2.0","id":21,"method":"callback.step_log","params":{"handle":17,"value":{"message":"Received report","level":"info"}}}
+{"jsonrpc":"2.0","id":23,"method":"agent.install_or_update","params":{"id":"scribe","progress":9,"request":{"request":"install_version","version":"1.1"}}}
+{"jsonrpc":"2.0","id":24,"method":"agent.sign_in","params":{"id":"scribe","events":10,"request":{"method_id":"browser","timeout_secs":60}}}
+{"jsonrpc":"2.0","id":25,"method":"agent.pin_version","params":{"id":"scribe","version":null}}

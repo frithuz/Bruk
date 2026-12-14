@@ -9,6 +9,27 @@ The shapes follow the Agent Client Protocol (sessions, prompt turns, streamed up
 and permission requests), so an ACP agent maps onto them directly, but nothing in the API depends on
 an ACP crate. The three built-in agents share that mapping in `factory-acp`.
 
+## Setup in a local module
+
+Declare `agent.provider` and register the same provider ID in your module. Bruk lists active
+providers in Settings. After you add an account, you can choose it in project settings and
+chats. Disabling a module keeps the saved account but takes it out of new choices.
+
+The SDK routes setup calls by provider `id`. For a direct protocol implementation, return
+the settings and available models through `agent.settings_schema` and `agent.status`.
+Use `agent.invoke_setting_action` for an action with its current values. During
+`agent.install_or_update`, send `callback.progress` updates to the supplied `progress`
+handle. Pinning (`agent.pin_version`, with a null version to unpin) and rolling back
+(`agent.rollback_version`) change the agent installation. Replacing your module package
+leaves the installed agent version alone.
+
+Send sign-in instructions through `callback.sign_in` on the `events` handle from
+`agent.sign_in`. Stop on cancellation or timeout. Keep secrets out of events and logs.
+Use fake logins in isolated tests and independent accounts in private profiles. Report any
+machine-wide or linked login accurately. Only a profile that allows shared accounts can
+use one. Keep `agent.sign_out` separate from `agent.forget_secrets`, which must only
+delete credentials belonging to your module. Removal and reset leave shared logins alone.
+
 ## Describing the agent
 
 `descriptor` says who the agent is and what it supports. Bruk hides what an agent can't do and

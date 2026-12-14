@@ -191,7 +191,7 @@ pub(crate) fn start_module_host() {
             crate::inbox::modules::refresh_module_notices_once_modules_start();
             // Settings › Providers leaves out the agents of the modules that are turned off, and
             // chats whose agent no module that is on provides are frozen.
-            when_module_host_ready(move |started| {
+            wait_for_modules("reading modules' agents once they start", move |started| {
                 if let Ok(host) = started
                     && is_current_host(&host)
                 {
@@ -318,9 +318,16 @@ pub fn module_host() -> Option<Arc<factory_modules::ModuleHost>> {
 pub(crate) fn when_module_host_ready(
     then: impl FnOnce(Result<Arc<ModuleHost>, HostWaitError>) + 'static,
 ) {
+    wait_for_modules("waiting for Bruk's modules to start", then);
+}
+
+fn wait_for_modules(
+    task: &'static str,
+    then: impl FnOnce(Result<Arc<ModuleHost>, HostWaitError>) + 'static,
+) {
     let slot = module_host_slot();
     run_in_background(
-        "waiting for Bruk's modules to start",
+        task,
         move || slot.wait(HOST_START_LIMIT, &|| false),
         move |started| then(started.unwrap_or_else(wait_panicked)),
     );

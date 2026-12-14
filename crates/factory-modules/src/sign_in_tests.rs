@@ -899,3 +899,56 @@ fn modules_get_the_default_timeout_when_none_is_asked_for() {
     .unwrap();
     assert_eq!(*lock(&seen), Some(SignInRequest::DEFAULT_TIMEOUT_SECS));
 }
+
+#[test]
+fn stopping_sign_in_ignores_late_success_and_browser_events() {
+    let script: Arc<Script> = Arc::new(|_, events, cancel| {
+        events.emit(AuthEvent::Status {
+            message: "Waiting".into(),
+        });
+        assert!(cancel.wait_timeout(SURE));
+        events.emit(AuthEvent::open_url(GOOGLE_URL));
+        Ok(AuthStatus::signed_in())
+    });
+    let host = start(
+        "scripted",
+        Arc::new(Scripted(script)),
+        Duration::from_secs(1),
+    );
+    let opened = with_opener(&host);
+    let cancel = CancelToken::new();
+    let result = host.sign_in(
+        "scripted",
+        SignInRequest::new("device"),
+        &|_| cancel.cancel(),
+        &cancel,
+    );
+    assert_eq!(result.unwrap_err(), HostError::Agent(AgentError::Cancelled));
+    assert!(lock(&opened).is_empty());
+    assert!(!host.is_signing_in("scripted"));
+}
+
+#[test]
+fn a_failed_attempts_key_remains_hidden_in_later_provider_messages() {
+    const KEY: &str = "sk-previous-secret-0123456789";
+    let script: Arc<Script> = Arc::new(|request, events, _| {
+        if request.secret_input.is_some() {
+            return Err(ModuleError::denied("invalid key"));
+        }
+        events.emit(AuthEvent::Status {
+            message: format!("Retrying with {KEY}"),
+        });
+        Err(ModuleError::denied(format!("Failed to sign in with {KEY}")))
+    });
+    let host = start(
+        "scripted",
+        Arc::new(Scripted(script)),
+        Duration::from_secs(1),
+    );
+    let events = RecordingAuthEvents::new();
+    let sign_in = |request| host.sign_in("scripted", request, &events, &CancelToken::new());
+    assert!(sign_in(SignInRequest::new("key").with_secret_input(KEY)).is_err());
+    let error = sign_in(SignInRequest::new("retry")).unwrap_err();
+    assert!(!error.to_string().contains(KEY));
+    assert!(!format!("{:?}", events.events()).contains(KEY));
+}

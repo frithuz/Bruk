@@ -111,7 +111,22 @@
         },
         "agent_providers": {
           "type": "array",
-          "items": {"$ref": "#/$defs/descriptor", "type": "object", "required": ["name", "short_badge", "icon"]}
+          "items": {
+            "$ref": "#/$defs/descriptor", "type": "object", "required": ["name", "short_badge", "icon"],
+            "properties": {
+              "name": {"type": "string", "minLength": 1},
+              "short_badge": {"type": "string", "minLength": 1, "maxLength": 2},
+              "capabilities": {"type": "object"},
+              "icon": {
+                "type": "object", "required": ["kind"],
+                "oneOf": [
+                  {"required": ["name"], "properties": {"kind": {"const": "named"}, "name": {"type": "string", "minLength": 1}}},
+                  {"required": ["text"], "properties": {"kind": {"const": "monogram"}, "text": {"type": "string", "minLength": 1, "maxLength": 2}}},
+                  {"required": ["svg"], "properties": {"kind": {"const": "svg_template"}, "svg": {"type": "string", "minLength": 1}}}
+                ]
+              }
+            }
+          }
         },
         "issue_sources": {
           "type": "array",
@@ -381,11 +396,64 @@
         {
           "properties": {
             "method": {"enum": [
-              "step.settings_schema", "agent.settings_schema", "agent.invoke_setting_action",
-              "agent.status", "agent.install_or_update", "agent.pin_version", "agent.rollback_version",
-              "agent.sign_in", "agent.sign_out", "agent.forget_secrets"
+              "step.settings_schema", "agent.settings_schema", "agent.status", "agent.rollback_version",
+              "agent.sign_out", "agent.forget_secrets"
             ]},
             "params": {"$ref": "#/$defs/descriptor"}
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "agent.invoke_setting_action"},
+            "params": {
+              "$ref": "#/$defs/descriptor", "type": "object", "required": ["action_id", "values"],
+              "properties": {"action_id": {"type": "string"}, "values": {"type": "object"}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "agent.pin_version"},
+            "params": {
+              "$ref": "#/$defs/descriptor", "type": "object", "required": ["version"],
+              "properties": {"version": {"type": ["string", "null"]}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "agent.install_or_update"},
+            "params": {
+              "$ref": "#/$defs/descriptor", "type": "object", "required": ["request", "progress"],
+              "properties": {
+                "progress": {"$ref": "#/$defs/id"},
+                "request": {
+                  "type": "object", "required": ["request"],
+                  "oneOf": [
+                    {"properties": {"request": {"enum": ["install_or_update", "check_for_update"]}}},
+                    {"required": ["version"], "properties": {"request": {"const": "install_version"}, "version": {"type": "string"}}}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "agent.sign_in"},
+            "params": {
+              "$ref": "#/$defs/descriptor", "type": "object", "required": ["request", "events"],
+              "properties": {
+                "events": {"$ref": "#/$defs/id"},
+                "request": {
+                  "type": "object", "required": ["method_id"],
+                  "properties": {
+                    "method_id": {"type": "string"}, "secret_input": {"type": ["string", "null"]},
+                    "timeout_secs": {"type": ["integer", "null"], "minimum": 0}
+                  }
+                }
+              }
+            }
           }
         },
         {

@@ -445,6 +445,21 @@ fn loads_modules_and_lists_their_agents() {
 }
 
 #[test]
+fn provider_metadata_cannot_publish_credentials_in_the_registry_or_a_load_error() {
+    let home = tempfile::tempdir().unwrap();
+    let mut agent = FakeAgent::new("pilot", AgentCapabilities::new(), Arc::new(end_turn));
+    agent.descriptor.description = format!("Pilot token {SECRET}");
+    let redactor = factory_secrets::SecretRedactor::from_raw_pairs([("key".into(), SECRET.into())]);
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules")).with_app_redactor(Arc::new(redactor)),
+        vec![Arc::new(FakeModule::new("bruk.pilot", agent))],
+    );
+    assert!(!host.provides("pilot"));
+    assert_eq!(host.failures().len(), 1);
+    assert!(!host.failures()[0].error.to_string().contains(SECRET));
+}
+
+#[test]
 fn modules_that_dont_fit_are_left_out_and_the_rest_load() {
     let home = tempfile::tempdir().unwrap();
     let newer = FakeModule::new(
@@ -2935,6 +2950,47 @@ fn status_answers_superseded_by_newer_requests_are_dropped() {
         ),
         "the older answer arrived too"
     );
+}
+
+#[test]
+fn reloading_an_agent_retires_checks_and_starts_with_its_own_models() {
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+    let model = SelectChoice::new("starter", "Starter");
+    agent.schema = SettingsSchema::new().with_section(
+        SettingsSection::new("defaults", "Defaults").with_item(
+            Field::new("model", "Model", FieldKind::choice([model.clone()]))
+                .with_session_option_key("model"),
+        ),
+    );
+    let f = host_with(agent);
+    let reload = || {
+        f.host.set_module_enabled("bruk.fake", false).unwrap();
+        f.host.set_module_enabled("bruk.fake", true).unwrap();
+    };
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    *lock(&f.agent.first_status) = Some(StatusGate {
+        started: started_tx,
+        release: release_rx,
+    });
+    let (tx, rx) = mpsc::channel();
+    f.host
+        .refresh_status("fake", move |result| tx.send(result).unwrap())
+        .unwrap();
+    started.recv_timeout(SURE).unwrap();
+    reload();
+    release.send(()).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(SURE),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    // Before the replacement's first check it uses the schema's list. The
+    // check explicitly supplies an empty list, good only for this registration.
+    assert_eq!(f.host.offered_models("fake"), std::slice::from_ref(&model));
+    f.host.status("fake").unwrap();
+    assert!(f.host.offered_models("fake").is_empty());
+    reload();
+    assert_eq!(f.host.offered_models("fake"), [model]);
 }
 
 /// How long a fake turn waits for what its test is sure comes, such as the host's cancel, before it

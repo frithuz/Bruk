@@ -1,4 +1,5 @@
 //! Run the same module in-process and over the SDK's real stdio transport.
+mod agents;
 mod definitions;
 mod issues;
 mod process;
@@ -42,8 +43,10 @@ const PROJECT: SettingsScope = SettingsScope::Project(7);
 const WAIT: Duration = Duration::from_secs(5);
 
 fn main() {
-    if env::args().nth(1).as_deref() == Some("--fake-child") {
-        return process::fake_child();
+    match env::args().nth(1).as_deref() {
+        Some("--fake-child") => return process::fake_child(),
+        Some("--fake-agent-model") => return println!("acme/fast"),
+        _ => {}
     }
     let executable = PathBuf::from(env::args_os().next().unwrap());
     match executable.file_stem().unwrap().to_str().unwrap() {
@@ -51,6 +54,8 @@ fn main() {
             eprintln!("wire-only {PICKED}");
             return factory_module_sdk::run(Services).unwrap();
         }
+        "agents-peer" => return factory_module_sdk::run(agents::Kit("4")).unwrap(),
+        "agents-update" => return factory_module_sdk::run(agents::Kit("5")).unwrap(),
         "definitions-peer" => return factory_module_sdk::run(definitions::Kit).unwrap(),
         "issues-peer" => return factory_module_sdk::run(issues::Kit).unwrap(),
         "process-peer" => return factory_module_sdk::run(process::Probe).unwrap(),
@@ -63,6 +68,7 @@ fn main() {
     // nextest discovers tests separately before launching each by name.
     let tests: &[(&str, fn())] = &[
         ("native_service_parity", service_parity),
+        ("native_agent_parity", agents::parity),
         ("native_definition_parity", definitions::parity),
         ("native_issue_parity", issues::parity),
         ("native_step_parity", steps::parity),
@@ -103,7 +109,13 @@ fn service_parity() {
 fn install(host: &ModuleHost, root: &Path, peer: &str, module: &dyn Module) {
     let manifest = module.manifest();
     let dir = root.join(EXTERNAL_DIR).join(manifest.id.as_str());
-    fs::create_dir_all(&dir).unwrap();
+    write_peer(&dir, peer, &manifest);
+    host.approve_package(&host.review_package(&manifest.id).unwrap())
+        .unwrap();
+}
+
+fn write_peer(dir: &Path, peer: &str, manifest: &ModuleManifest) {
+    fs::create_dir_all(dir).unwrap();
     let binary = env::current_exe().unwrap();
     let destination = dir.join(peer);
     if fs::hard_link(&binary, &destination).is_err() {
@@ -115,8 +127,6 @@ fn install(host: &ModuleHost, root: &Path, peer: &str, module: &dyn Module) {
         "manifest": manifest,
     });
     fs::write(dir.join("module.json"), declaration.to_string()).unwrap();
-    host.approve_package(&host.review_package(&manifest.id).unwrap())
-        .unwrap();
 }
 
 fn start_peer(host: &Arc<ModuleHost>) {

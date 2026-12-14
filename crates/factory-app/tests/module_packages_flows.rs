@@ -978,3 +978,115 @@ fn lost_reply_keeps_the_original_dispatch_even_with_an_error_transition() {
     assert!(journal.issued()[0].uncertain());
     assert_eq!(journal.issued()[0].operation_id(), operation);
 }
+
+fn scribe(source: &Path, version: &str, name: &str) {
+    use factory_module_api::{
+        AgentProviderId,
+        agent::{AgentDescriptor, AgentStatus, AuthStatus, InstallStatus},
+        settings::SelectChoice,
+    };
+    let mut package = notes_package();
+    package["entrypoint"] = json!("notes");
+    package["manifest"]["version"] = json!(version);
+    package["manifest"]["contributions"] = json!({"agent_providers":["scribe"]});
+    fs::create_dir_all(source).unwrap();
+    fs::write(source.join("module.json"), package.to_string()).unwrap();
+    let descriptor = AgentDescriptor::new(AgentProviderId::from_static("scribe"), name, "Sc");
+    let status = AgentStatus::new(InstallStatus::installed("4.2.0"), AuthStatus::signed_in())
+        .with_model(SelectChoice::new("light", format!("{name} Light")));
+    let provider = json!({"descriptor":descriptor,"status":status});
+    fs::write(source.join("agent.json"), provider.to_string()).unwrap();
+    write_fake_cli(
+        source,
+        "notes",
+        include_str!("module_packages_flows/notes.py"),
+    );
+}
+
+#[test]
+fn a_local_provider_follows_the_live_package_in_settings_projects_and_chats() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let source = home.join("download");
+    let db = factory_core::ProjectDatabase::open(home.join("factory.db")).unwrap();
+    db.register_project("alpha", init_origin_repo(&home.join("alpha")), "trunk", "")
+        .unwrap();
+    let mut app = modules(home);
+    scribe(&source, "1.2.0", "Scribe");
+    app.on_pick_paths(vec![source.clone()]).unwrap();
+    app.press(INSTALL).unwrap();
+    app.wait_for_within(APPROVE, WAIT).unwrap();
+    app.press(APPROVE).unwrap();
+    app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
+    app.press("id:prefs-tab-providers").unwrap();
+    app.wait_for("role:button[Add Account]").unwrap();
+    app.press("role:button[Add Account]").unwrap();
+    app.wait_for_within("role:menuitem[Add Scribe]", WAIT)
+        .unwrap();
+    app.press("role:menuitem[Add Scribe]").unwrap();
+    app.wait_for_within("id:prefs-scribe-module-install", WAIT)
+        .unwrap();
+    app.wait_for_within("text:/4\\.2\\.0/", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    let check = |app: &mut App, name: &str| {
+        app.press_key("mod+shift+,").unwrap();
+        app.wait_for("id:ps-tab-providers").unwrap();
+        app.press("id:ps-tab-providers").unwrap();
+        app.wait_for_within(&format!("role:radio[{name}]"), WAIT)
+            .unwrap();
+        app.press("id:sidebar-chats-1").unwrap();
+        app.wait_for_within("id:chat-new-provider-scribe", WAIT)
+            .unwrap();
+        app.press("id:chat-new-provider-scribe").unwrap();
+        app.wait_until_idle().unwrap();
+        app.press("id:chat-new-model").unwrap();
+        let option = format!("role:option[{name} Light]");
+        app.wait_for_within(&option, WAIT).unwrap();
+        app.press(&option).unwrap();
+    };
+    check(&mut app, "Scribe");
+    scribe(&source, "1.3.0", "Journal");
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within(ROW, WAIT).unwrap();
+    app.press(ROW).unwrap();
+    app.wait_for_within(REPLACE, WAIT).unwrap();
+    app.on_pick_paths(vec![source]).unwrap();
+    app.press(REPLACE).unwrap();
+    app.wait_for_within("1.3.0", WAIT).unwrap();
+    app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
+    app.press("id:prefs-tab-providers").unwrap();
+    app.wait_for_within("role:tab[Journal]", WAIT).unwrap();
+    app.wait_for_within("text:/4\\.2\\.0/", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    check(&mut app, "Journal");
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within(SWITCH, WAIT).unwrap();
+    app.press(SWITCH).unwrap();
+    app.wait_for_within("id:prefs-module-acme-notes-off", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.wait_for_gone("id:chat-new-provider-scribe", WAIT)
+        .unwrap();
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within(UNINSTALL, WAIT).unwrap();
+    app.press(UNINSTALL).unwrap();
+    app.press("id:prefs-module-acme-notes-confirm-uninstall")
+        .unwrap();
+    app.wait_for_gone(ROW, WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(!app.screen().matches("id:chat-new-provider-scribe").unwrap());
+    app.press_key("mod+shift+,").unwrap();
+    app.press("id:ps-tab-providers").unwrap();
+    app.wait_for("Available accounts").unwrap();
+    assert!(!app.screen().matches("role:radio[Journal]").unwrap());
+    assert!(
+        db.load_preferences()
+            .unwrap()
+            .unwrap()
+            .agent_account("scribe")
+            .is_some()
+    );
+}

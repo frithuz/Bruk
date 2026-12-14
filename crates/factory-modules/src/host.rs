@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -17,7 +17,8 @@ use std::{
 use factory_config::{bruk_home::BrukHome, profile::Profile};
 use factory_module_api::{
     AgentProviderId, CancelToken, HostInfo, HostServices, IssueSourceId, Module, ModuleContext,
-    ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler, ProgressSink, ProviderLogins,
+    ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler, ProgressReport, ProgressSink,
+    ProviderLogins,
     agent::{
         AgentDescriptor, AgentProvider, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
         InstallStatus, SignInRequest,
@@ -294,6 +295,10 @@ impl std::ops::Deref for HostContext {
 }
 
 impl HostContext {
+    pub(crate) fn check_active(&self) -> Result<(), ModuleError> {
+        self.gate.active().map_err(ModuleError::denied)
+    }
+
     pub(crate) fn check_process_access(
         &self,
     ) -> Result<(), factory_module_api::services::ProcessError> {
@@ -442,6 +447,7 @@ pub(crate) struct LoadedAgent {
     pub(crate) descriptor: AgentDescriptor,
     pub(crate) ctx: HostContext,
     activity: Arc<ModuleActivity>,
+    checks: Arc<Mutex<StatusChecks>>,
 }
 
 /// A module the host registered: on, or turned off in Settings › Modules.
@@ -504,36 +510,47 @@ impl ModuleInfo {
     }
 }
 
-/// Which status request is the newest for each agent, so answers to older ones are dropped.
+/// A provider's cache belongs to this registration, even if a replacement
+/// has the very same ID. Withdrawal retires any outstanding status checks.
 #[derive(Default)]
-struct StatusGenerations {
-    latest: Mutex<BTreeMap<AgentProviderId, u64>>,
-    /// The models each agent's last check listed (BRUK-138).
-    listed: Mutex<BTreeMap<AgentProviderId, Vec<SelectChoice>>>,
+struct StatusChecks {
+    latest: u64,
+    retired: bool,
+    listed: Option<Vec<SelectChoice>>,
 }
 
-impl StatusGenerations {
-    /// Keeps the models a check of `provider` listed, when it found any status at all.
-    fn note(&self, provider: &AgentProviderId, status: &Result<AgentStatus, HostError>) {
-        if let Ok(status) = status {
-            lock(&self.listed).insert(provider.clone(), status.available_models.clone());
+/// A reply that cannot be decoded after redaction must never be shown raw.
+pub(crate) fn agent_reply<T: serde::Serialize + serde::de::DeserializeOwned>(
+    redactors: &ActiveRedactors,
+    value: T,
+) -> Result<T, HostError> {
+    redactors.try_redact_value(&value).ok_or_else(|| {
+        HostError::Module(ModuleError::other(
+            "Could not safely display the agent's reply.",
+        ))
+    })
+}
+
+impl LoadedAgent {
+    fn check_status(&self, redactors: &ActiveRedactors) -> Result<AgentStatus, HostError> {
+        guard("checking the agent's status", || {
+            self.provider.status(&self.ctx)
+        })
+        .and_then(|result| result)
+        .map_err(|err| HostError::Module(redactors.redact_value(err)))
+        .and_then(|status| agent_reply(redactors, status))
+    }
+
+    /// Check freshness and update the model cache in one critical section.
+    fn note_status(&self, generation: u64, result: &Result<AgentStatus, HostError>) -> bool {
+        let mut checks = lock(&self.checks);
+        if checks.retired || checks.latest != generation {
+            return false;
         }
-    }
-
-    /// The models `provider`'s last check listed; `None` before its first.
-    fn listed(&self, provider: &AgentProviderId) -> Option<Vec<SelectChoice>> {
-        lock(&self.listed).get(provider).cloned()
-    }
-
-    fn next(&self, provider: &AgentProviderId) -> u64 {
-        let mut latest = lock(&self.latest);
-        let generation = latest.get(provider).copied().unwrap_or(0) + 1;
-        latest.insert(provider.clone(), generation);
-        generation
-    }
-
-    fn is_current(&self, provider: &AgentProviderId, generation: u64) -> bool {
-        lock(&self.latest).get(provider) == Some(&generation)
+        if let Ok(status) = result {
+            checks.listed = Some(status.available_models.clone());
+        }
+        true
     }
 }
 
@@ -568,7 +585,7 @@ pub struct ModuleHost {
     step_types: RwLock<BTreeMap<String, LoadedStepType>>,
     /// One module is turned on or off at a time.
     pub(crate) toggling: Mutex<()>,
-    status: Arc<StatusGenerations>,
+    next_status: AtomicU64,
     sign_ins: SignIns,
     /// What the quiet timeouts of sessions given no clock of their own read
     /// ([`ModuleHostConfig::with_clock`]).
@@ -662,7 +679,7 @@ impl ModuleHost {
             issue_sources: RwLock::default(),
             step_types: RwLock::default(),
             toggling: Mutex::default(),
-            status: Arc::default(),
+            next_status: AtomicU64::new(1),
             sign_ins: SignIns::new(config.sign_in_stop_grace, config.clock.clone()),
             clock: config.clock,
             sessions: Mutex::new(Vec::new()),
@@ -886,6 +903,12 @@ impl ModuleHost {
         let mut agents: Vec<LoadedAgent> = Vec::new();
         for provider in providers {
             let descriptor = guard("describing an agent", || provider.descriptor())?;
+            // Redacting in place could change an ID or a workspace path.
+            if self.shared.redactors.try_redact_value(&descriptor).as_ref() != Some(&descriptor) {
+                return Err(invalid(format!(
+                    "module `{id}` returned sensitive agent metadata"
+                )));
+            }
             let agent = descriptor.id.clone();
             if agents.iter().any(|loaded| loaded.descriptor.id == agent) {
                 return Err(invalid(format!(
@@ -909,6 +932,7 @@ impl ModuleHost {
                 descriptor,
                 ctx: entry.ctx.clone(),
                 activity: Arc::clone(&entry.activity),
+                checks: Arc::default(),
             });
         }
         if let Some(missing) = declared.into_iter().next() {
@@ -1306,7 +1330,13 @@ impl ModuleHost {
                     module: entry.manifest.name.clone(),
                 });
             }
-            agents.retain(|_, agent| agent.module_id != *id);
+            agents.retain(|_, agent| {
+                if agent.module_id != *id {
+                    return true;
+                }
+                lock(&agent.checks).retired = true;
+                false
+            });
             sources.retain(|_, source| source.info.module_id != *id);
             steps.retain(|_, step_type| step_type.module_id != *id);
             running.take();
@@ -1350,6 +1380,9 @@ impl ModuleHost {
         }
         self.telemetry.shutdown();
         self.quit.cancel();
+        for agent in self.agents_ref().values() {
+            lock(&agent.checks).retired = true;
+        }
         self.sign_ins.cancel_all();
         let sessions: Vec<_> = lock(&self.sessions)
             .drain(..)
@@ -1587,13 +1620,21 @@ impl ModuleHost {
         self.scrubbed(guard(what, f).and_then(|result| result))
     }
 
+    fn begin_status(&self, provider: &str) -> Result<(LoadedAgent, u64), HostError> {
+        let agent = self.loaded(provider)?;
+        let generation = {
+            let mut checks = lock(&agent.checks);
+            checks.latest = self.next_status.fetch_add(1, Ordering::Relaxed);
+            checks.latest
+        };
+        Ok((agent, generation))
+    }
+
     /// Whether the agent is installed and signed in. Blocks; see [`ModuleHost::refresh_status`].
     pub fn status(&self, provider: &str) -> Result<AgentStatus, HostError> {
-        let agent = self.loaded(provider)?;
-        let status = self.call("checking the agent's status", || {
-            agent.provider.status(&agent.ctx)
-        });
-        self.status.note(&agent.descriptor.id, &status);
+        let (agent, generation) = self.begin_status(provider)?;
+        let status = agent.check_status(&self.shared.redactors);
+        agent.note_status(generation, &status);
         status
     }
 
@@ -1605,9 +1646,7 @@ impl ModuleHost {
         provider: &str,
         on_done: impl FnOnce(Result<AgentStatus, HostError>) + Send + 'static,
     ) -> Result<u64, HostError> {
-        let agent = self.loaded(provider)?;
-        let generations = Arc::clone(&self.status);
-        let generation = generations.next(&agent.descriptor.id);
+        let (agent, generation) = self.begin_status(provider)?;
         let redactors = Arc::clone(&self.shared.redactors);
         // The check is the work of what asked for it, which a wait outside the app parks.
         let work = factory_types::outside::ThreadWork::current();
@@ -1615,13 +1654,8 @@ impl ModuleHost {
             .name(format!("bruk-agent-status-{}", agent.descriptor.id))
             .spawn(move || {
                 let _here = work.map(factory_types::outside::ThreadWork::enter);
-                let result = guard("checking the agent's status", || {
-                    agent.provider.status(&agent.ctx)
-                })
-                .and_then(|result| result)
-                .map_err(|err| HostError::Module(redactors.redact_value(err)));
-                if generations.is_current(&agent.descriptor.id, generation) {
-                    generations.note(&agent.descriptor.id, &result);
+                let result = agent.check_status(&redactors);
+                if agent.note_status(generation, &result) {
                     on_done(result);
                 }
             })
@@ -1639,7 +1673,7 @@ impl ModuleHost {
         let schema = self.call("describing its settings", || {
             agent.provider.settings_schema(&agent.ctx)
         })?;
-        let schema = self.shared.redactors.redact_value(schema);
+        let schema = agent_reply(&self.shared.redactors, schema)?;
         schema.validate().map_err(|err| {
             HostError::Module(ModuleError::invalid_input(format!(
                 "the settings page of `{provider}` is malformed: {err}"
@@ -1659,7 +1693,7 @@ impl ModuleHost {
         let Ok(agent) = self.loaded(provider) else {
             return Vec::new();
         };
-        if let Some(listed) = self.status.listed(&agent.descriptor.id) {
+        if let Some(listed) = lock(&agent.checks).listed.clone() {
             return listed;
         }
         let Ok(schema) = self.settings_schema(provider) else {
@@ -1692,7 +1726,7 @@ impl ModuleHost {
         scope: SettingsScope,
         values: &SettingsMap,
     ) -> Result<(), HostError> {
-        let agent = self.loaded(provider)?;
+        let (agent, _busy) = self.loaded_busy(provider)?;
         let schema = self.settings_schema(provider)?;
         let own: SettingsMap = values
             .iter()
@@ -1718,7 +1752,7 @@ impl ModuleHost {
         action_id: &str,
         values: &SettingsMap,
     ) -> Result<SettingActionOutcome, HostError> {
-        let agent = self.loaded(provider)?;
+        let (agent, _busy) = self.loaded_busy(provider)?;
         self.call("running a settings action", || {
             agent
                 .provider
@@ -1734,11 +1768,16 @@ impl ModuleHost {
         cancel: &CancelToken,
     ) -> Result<InstallStatus, HostError> {
         let result = self.loaded_busy(provider).and_then(|(agent, _busy)| {
+            let report = |mut update: ProgressReport| {
+                update.phase = self.shared.redactors.redact(&update.phase);
+                progress.report(update);
+            };
             self.call("installing the agent", || {
                 agent
                     .provider
-                    .install_or_update(&agent.ctx, request, progress, cancel)
+                    .install_or_update(&agent.ctx, request, &report, cancel)
             })
+            .and_then(|status| agent_reply(&self.shared.redactors, status))
         });
         log_install_result("agent.install.finished", provider, &result);
         result
@@ -1754,10 +1793,11 @@ impl ModuleHost {
         } else {
             "agent.version_unpinned"
         };
-        let result = self.loaded(provider).and_then(|agent| {
+        let result = self.loaded_busy(provider).and_then(|(agent, _busy)| {
             self.call("pinning the agent's version", || {
                 agent.provider.pin_version(&agent.ctx, version)
             })
+            .and_then(|status| agent_reply(&self.shared.redactors, status))
         });
         log_install_result(event, provider, &result);
         result
@@ -1765,10 +1805,11 @@ impl ModuleHost {
 
     pub fn rollback_version(&self, provider: &str) -> Result<InstallStatus, HostError> {
         let event = "agent.version_rolled_back";
-        let result = self.loaded(provider).and_then(|agent| {
+        let result = self.loaded_busy(provider).and_then(|(agent, _busy)| {
             self.call("rolling the agent back", || {
                 agent.provider.rollback_version(&agent.ctx)
             })
+            .and_then(|status| agent_reply(&self.shared.redactors, status))
         });
         log_install_result(event, provider, &result);
         result
@@ -1794,14 +1835,14 @@ impl ModuleHost {
         cancel: &CancelToken,
     ) -> Result<AuthStatus, HostError> {
         let (agent, _busy) = self.loaded_busy(provider)?;
-        let _key = request.secret_input.as_ref().map(|key| {
-            self.shared
-                .redactors
-                .register(Arc::new(SecretRedactor::from_raw_pairs([(
-                    "sign_in".to_owned(),
-                    key.expose().to_owned(),
-                )])))
-        });
+        // The provider may retain this value after the sign-in returns,
+        // even if it timed out or never wrote to the host's secret store.
+        if let Some(key) = &request.secret_input {
+            self.shared.redactors.module_values.add(
+                "sign_in",
+                &secrecy::SecretString::from(key.expose().to_owned()),
+            );
+        }
         sign_in::run(
             &self.sign_ins,
             &self.shared.redactors,
@@ -1837,8 +1878,11 @@ impl ModuleHost {
 
     pub fn sign_out(&self, provider: &str) -> Result<AuthStatus, HostError> {
         let result = self
-            .loaded(provider)
-            .and_then(|agent| self.call("signing out", || agent.provider.sign_out(&agent.ctx)));
+            .loaded_busy(provider)
+            .and_then(|(agent, _busy)| {
+                self.call("signing out", || agent.provider.sign_out(&agent.ctx))
+            })
+            .and_then(|status| agent_reply(&self.shared.redactors, status));
         match &result {
             Ok(status) => {
                 log::info!(target: "bruk::modules", "agent.sign_out.finished agent={provider} ok=true signed_out={}", status.is_signed_out())
@@ -1854,7 +1898,7 @@ impl ModuleHost {
     /// ([`AgentProvider::forget_secrets`]), so it isn't signed in with them when it's added again:
     /// when people remove it, or reset Settings. Blocks; call it from a worker thread.
     pub fn forget_secrets(&self, provider: &str) -> Result<(), HostError> {
-        let agent = self.loaded(provider)?;
+        let (agent, _busy) = self.loaded_busy(provider)?;
         self.call("deleting the agent's secrets", || {
             agent.provider.forget_secrets(&agent.ctx)
         })

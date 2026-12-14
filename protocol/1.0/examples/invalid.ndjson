@@ -23,3 +23,6 @@
 {"jsonrpc":"2.0","id":20,"method":"issues.comment_for_operation","params":{"id":"boards","project":{"id":41,"name":"api","root_path":"/work/api"},"target":{"kind":"issue","number":12},"body":"Thanks!"}}
 {"jsonrpc":"2.0","id":21,"method":"step.execute","params":{"id":"summarize","request":{"step_id":"report","env_token":"env-34"}}}
 {"jsonrpc":"2.0","id":22,"method":"callback.step_log","params":{"handle":17,"value":{"message":false}}}
+{"jsonrpc":"2.0","id":23,"method":"agent.install_or_update","params":{"id":"scribe","progress":9,"request":{"request":"install_version"}}}
+{"jsonrpc":"2.0","id":24,"method":"agent.sign_in","params":{"id":"scribe","events":0,"request":{"method_id":"browser"}}}
+{"jsonrpc":"2.0","id":25,"method":"agent.pin_version","params":{"id":"scribe"}}

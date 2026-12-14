@@ -1,12 +1,18 @@
 //! Adapt a single, already initialized native connection to the host's Module API.
 
+mod agents;
 mod issues;
 mod steps;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
 
 use factory_module_api::{
     CancelToken, Module, ModuleContext, ModuleError, ModuleManifest, ModuleSettingsHandler,
+    agent::AgentProvider,
     commands::{CommandHandler, CommandOutcome, CommandRequest},
     definitions::DefinitionBundle,
     issues::IssueSourceProvider,
@@ -14,7 +20,7 @@ use factory_module_api::{
     steps::WorkflowStepHandler,
     views::{ViewAction, ViewActionOutcome, ViewDocument, ViewProvider, ViewRequest},
 };
-use factory_module_protocol::{Offer, Registration, RpcError};
+use factory_module_protocol::{Offer, Peer, Registration, RpcError};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -25,6 +31,7 @@ use super::NativeModule;
 pub struct RemoteModuleProxy {
     native: Arc<NativeModule>,
     registration: Registration,
+    agent_providers: Vec<Arc<dyn AgentProvider>>,
     issue_sources: Vec<Arc<dyn IssueSourceProvider>>,
     step_handlers: Vec<Arc<dyn WorkflowStepHandler>>,
 }
@@ -36,11 +43,13 @@ impl RemoteModuleProxy {
             native.package().manifest(),
             native.selected(),
         )?;
+        let agent_providers = agents::prepare(&native, &registration.agent_providers);
         let issue_sources = issues::prepare(&native, &registration.issue_sources)?;
         let step_handlers = steps::prepare(&native, &registration.step_types)?;
         Ok(Self {
             native,
             registration,
+            agent_providers,
             issue_sources,
             step_handlers,
         })
@@ -59,12 +68,7 @@ fn checked_registration(
             .to_owned()
     })?;
 
-    // Never publish a subset if one of the handlers lacks a host adapter.
-    if !registration.agent_providers.is_empty() {
-        return Err(
-            "This version of Bruk does not support all the requested native handlers.".into(),
-        );
-    }
+    agents::check_shapes(result, &registration.agent_providers)?;
     // Serde also accepts positional arrays for structs. Require named
     // fields for descriptors (especially the write flag) and their ports.
     for (index, step) in registration.step_types.iter().enumerate() {
@@ -84,6 +88,10 @@ fn checked_registration(
 impl Module for RemoteModuleProxy {
     fn manifest(&self) -> ModuleManifest {
         self.native.package().manifest().clone()
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        self.agent_providers.clone()
     }
 
     fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
@@ -152,6 +160,50 @@ pub(super) fn module_error(error: RpcError) -> ModuleError {
     error
         .decode()
         .unwrap_or_else(|| ModuleError::other(error.to_string()))
+}
+
+/// Keep a borrowed sink on the caller's thread. The peer acknowledges each
+/// callback after handoff, and drops the sender on reply, cancellation or
+/// disconnect. A sink panic stops this RPC without cancelling sibling calls.
+fn with_callback<T: DeserializeOwned + Send + 'static, R: Send>(
+    peer: &Peer,
+    method: &'static str,
+    cancel: &CancelToken,
+    sink: impl Fn(T),
+    call: impl FnOnce(u64, &CancelToken) -> Result<R, ModuleError> + Send,
+) -> Result<R, ModuleError> {
+    let stop = CancelToken::new();
+    let token = stop.clone();
+    let _forward = cancel.on_cancel(move || token.cancel());
+    let (send, events) = mpsc::sync_channel(0);
+    let callback = peer
+        .callbacks()
+        .register(method, &stop, move |value| {
+            if !value.is_object() {
+                return Err(RpcError::invalid());
+            }
+            let event = serde_json::from_value(value).map_err(|_| RpcError::invalid())?;
+            send.send(event).map_err(|_| RpcError::cancelled())?;
+            Ok(Value::Null)
+        })
+        .map_err(module_error)?;
+    thread::scope(|scope| {
+        let rpc_cancel = &stop;
+        let worker = thread::Builder::new()
+            .name(format!("native {method}"))
+            .spawn_scoped(scope, move || call(callback.id(), rpc_cancel))
+            .map_err(|_| ModuleError::other("Could not start a module request worker"))?;
+        for event in events {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if crate::host::guard("receiving a module callback", || sink(event)).is_err() {
+                stop.cancel();
+                return Err(ModuleError::Interrupted);
+            }
+        }
+        worker.join().unwrap_or(Err(ModuleError::Interrupted))
+    })
 }
 
 struct RemoteWindow(Arc<NativeModule>);

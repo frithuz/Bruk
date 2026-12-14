@@ -2,8 +2,7 @@
 //! redaction with built-ins. Only the form and execution cross the connection.
 
 use std::{
-    sync::{Arc, mpsc},
-    thread,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -18,7 +17,7 @@ use factory_module_api::{
 use factory_module_protocol::{Peer, RpcError};
 use serde_json::{Value, json};
 
-use super::{NativeModule, SHORT_TIMEOUT, module_error};
+use super::{NativeModule, SHORT_TIMEOUT, module_error, with_callback};
 
 struct Step {
     native: Arc<NativeModule>,
@@ -108,49 +107,17 @@ fn execute(
     log: &dyn StepLogSink,
     cancel: &CancelToken,
 ) -> Result<Value, ModuleError> {
-    // Keep the borrowed, redacting sink on the run thread. Each callback
-    // waits for handoff before acknowledging the line. Dropping the lease
-    // on reply, cancellation or disconnect closes this invocation's channel.
-    let stop = CancelToken::new();
-    let token = stop.clone();
-    let _forward = cancel.on_cancel(move || token.cancel());
-    let (send, lines) = mpsc::sync_channel(0);
-    let callback = peer
-        .callbacks()
-        .register(STEP_LOG, &stop, move |value| {
-            if !value.is_object() {
-                return Err(RpcError::invalid());
-            }
-            let entry: StepLogEntry =
-                serde_json::from_value(value).map_err(|_| RpcError::invalid())?;
-            send.send(entry).map_err(|_| RpcError::cancelled())?;
-            Ok(Value::Null)
-        })
-        .map_err(module_error)?;
-    params["log"] = json!(callback.id());
-    thread::scope(|scope| {
-        let rpc_cancel = &stop;
-        let call = thread::Builder::new()
-            .name("native step".into())
-            .spawn_scoped(scope, move || {
-                let _lease = callback;
-                peer.call("step.execute", params, rpc_cancel, EXECUTE_TIMEOUT)
-                    .map_err(execution_error)
-            })
-            .map_err(|_| ModuleError::other("Could not start a worker for this step"))?;
-        for entry in lines {
-            if cancel.is_cancelled() {
-                break;
-            }
-            // If the sink panics, release the RPC worker before the scope
-            // joins it, without cancelling any sibling using the run token.
-            if crate::host::guard("logging a step", || log.log(entry)).is_err() {
-                stop.cancel();
-                return Err(ModuleError::Interrupted);
-            }
-        }
-        call.join().unwrap_or(Err(ModuleError::Interrupted))
-    })
+    with_callback(
+        peer,
+        STEP_LOG,
+        cancel,
+        |entry: StepLogEntry| log.log(entry),
+        move |handle, stop| {
+            params["log"] = json!(handle);
+            peer.call("step.execute", params, stop, EXECUTE_TIMEOUT)
+                .map_err(execution_error)
+        },
+    )
 }
 
 // A missing or unrecognizable reply cannot prove an operation failed. Only
@@ -195,7 +162,10 @@ fn outcome(descriptor: &StepTypeDescriptor, reply: Value) -> Result<StepExecOutc
 mod tests {
     use super::*;
     use factory_module_api::{StepTypeId, steps::StepPort};
-    use std::{io, sync::Mutex};
+    use std::{
+        io,
+        sync::{Mutex, mpsc},
+    };
 
     fn step() -> StepTypeDescriptor {
         StepTypeDescriptor::new(StepTypeId::from_static("build"), "Build", "B")

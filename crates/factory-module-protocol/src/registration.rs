@@ -3,7 +3,7 @@
 
 use factory_module_api::{
     IssueSourceId, StepTypeId,
-    agent::AgentDescriptor,
+    agent::{AgentDescriptor, IconRef},
     definitions::{DefinitionBundle, DefinitionKind},
     issues::IssueSourceDescriptor,
     steps::StepTypeDescriptor,
@@ -62,6 +62,19 @@ fn read_bundle<'de, D: serde::Deserializer<'de>>(
         .map_err(|_| D::Error::custom("invalid module definition source"))
 }
 
+fn valid_agent(agent: &AgentDescriptor) -> bool {
+    let label = |text: &str| !text.trim().is_empty() && !text.contains(char::is_control);
+    let badge = |text: &str| label(text) && text.chars().count() <= 2;
+    label(&agent.name)
+        && badge(&agent.short_badge)
+        && match &agent.icon {
+            IconRef::Named { name } => label(name),
+            IconRef::Monogram { text } => badge(text),
+            IconRef::SvgTemplate { svg } => !svg.trim().is_empty(),
+            _ => false,
+        }
+}
+
 impl Registration {
     /// The host checks this independently, regardless of how a peer was built.
     pub fn check(
@@ -74,6 +87,7 @@ impl Registration {
         if self.settings_pane != c.settings_pane
             || self.views == c.views.is_empty()
             || self.commands == c.commands.is_empty()
+            || !self.agent_providers.iter().all(valid_agent)
             || !same(
                 self.agent_providers.iter().map(|d| &d.id),
                 &c.agent_providers,
@@ -107,4 +121,30 @@ fn subset<T: Ord>(received: &[T], expected: &[T]) -> bool {
     received
         .iter()
         .all(|id| expected.contains(id) && seen.insert(id))
+}
+
+#[test]
+fn a_provider_needs_a_name_and_a_usable_badge_and_icon() {
+    use factory_module_api::{AgentProviderId, ModuleId, ModuleManifest};
+    let id = AgentProviderId::from_static("notes");
+    let manifest = ModuleManifest::new(ModuleId::from_static("acme.notes"), "Notes", "1")
+        .with_agent_provider(id.clone());
+    let check = |agent| {
+        Registration {
+            agent_providers: vec![agent],
+            ..Registration::default()
+        }
+        .check(&manifest, &crate::Offer::default())
+    };
+    let good = AgentDescriptor::new(id.clone(), "Notes", "No");
+    assert!(check(good.clone()).is_ok());
+    for (name, badge) in [
+        (" ", "No"),
+        ("Bad\nname", "X"),
+        ("Notes", ""),
+        ("Notes", "ABC"),
+    ] {
+        assert!(check(AgentDescriptor::new(id.clone(), name, badge)).is_err());
+    }
+    assert!(check(good.with_icon(IconRef::Monogram { text: "   ".into() })).is_err());
 }

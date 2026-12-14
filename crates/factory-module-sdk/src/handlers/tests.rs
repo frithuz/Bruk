@@ -1,3 +1,4 @@
+mod agents;
 mod issues;
 mod steps;
 
@@ -187,6 +188,7 @@ fn unregistered_methods_are_unknown_even_if_the_arguments_are_missing() {
         "command.run_command",
         "view.render_view",
         "view.on_view_action",
+        "agent.status",
         "issues.list_issues",
         "step.settings_schema",
         "step.execute",
