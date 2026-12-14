@@ -169,6 +169,10 @@ jobs:
           python3 scripts/check-mcp.py target/debug/factory-desktop
           python3 scripts/check-channel-startup.py target/debug/factory-desktop dev "$(jq -r .version nsh.json)"
 
+      - name: Check native modules in a disposable copy of packaged Bruk Dev
+        if: contains(needs.plan.outputs.macos_test_args, 'factory-app') || contains(needs.plan.outputs.macos_test_args, '--workspace')
+        run: pnpm test:self-host --build --modules
+
       - name: Stress the UI tests the change reaches
         # The UI test binaries a pull request touches, or all of them when it touches what they're
         # all built from, run again and again beside copies of themselves, with timing jitter, so a

@@ -84,14 +84,17 @@ lists it.
 
 ## Everything goes through modules
 
-Every agent and integration is a module, in every build. The runner and chat see only the module
-API: they reach agents through the module host, which stands between modules and the rest of Bruk.
-The host checks manifests and capabilities, provides processes, folders, downloads, settings and
-Keychain secrets, removes secrets from everything a module says, answers agents' permission
-requests from the sandbox mode and the project's network policy, and checks read-only steps or
-runs them in throwaway copies. Work
-takes the host when it reaches an agent, not when it's queued, so work started while modules load,
-or while a host for another Bruk folder starts, waits for it.
+Both compiled-in providers and separately installed native programs register through the
+same module host. The runner and chat resolve the current profile's host when they reach
+an agent, so work queued during startup or a profile change waits for the right providers.
+The host checks capabilities, supplies managed processes and credentials, masks known
+secrets and applies project policy to agent tool requests.
+
+The host keeps the static package inventory separate from live contributions. Approval
+belongs to a module ID in one profile. A process has to repeat the reviewed declaration
+before it can use services or publish handlers. Handles expire with the connection. A
+restart restores availability and leaves the workflow journal responsible for uncertain
+writes. Native programs run with the user's OS privileges and can bypass host services.
 
 ## One change at a time to a repository's worktrees
 

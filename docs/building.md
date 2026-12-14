@@ -33,6 +33,15 @@ secrets. The child mounts the desktop on a headless engine, starts a workflow an
 its saved result and history. The final JSON line reports the channel, temporary profile,
 PID and result. The path is diagnostic and goes away after shutdown.
 
+Pass `--modules` to check all thirteen native contribution points in the packaged Dev
+process. The launcher requests fixed offline fixtures over the private acknowledgement
+pipe. It accepts no package or executable from the caller. The first package exercises
+the window and module host. A second exercises ZIP installation, inherited and expanded
+access, failed registration, bounded restarts and quit with a hung process group. The
+launcher checks that the recorded processes disappear after the desktop exits. The
+matched in-process and SDK tests in `native_services` and `native_sessions` cover real
+provider adapters with fake upstreams.
+
 Use `--timeout 120` to change the default 90-second launch-through-exit limit. Packaging has
 a separate 30-minute limit. Stop the step to cancel it. For an interactive launch use
 `pnpm package:run`. A fresh session isolates cooperating copies. Use a disposable macOS user

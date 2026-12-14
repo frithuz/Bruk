@@ -162,7 +162,31 @@ def event(child, deadline, token, name, home):
     return profile
 
 
-def launch(exe, home, timeout):
+def check_module_exit(profile):
+    # The fixtures report their own PIDs. Never send them a signal based on
+    # the log. A disappeared parent alone is insufficient evidence of cleanup.
+    folder = profile / "modules"
+    parity = (folder / "parity.log").read_text().splitlines()
+    lifecycle = (folder / "lifecycle.log").read_text().splitlines()
+    if (sum(row.startswith("start ") for row in parity) != 1
+            or sum(row.startswith("helper ") for row in lifecycle) != 1):
+        raise ValueError("missing module checks or duplicate registration")
+    children = {int(row.split()[1]) for row in parity + lifecycle}
+    if not all(0 < pid < 2**31 for pid in children):
+        raise ValueError("invalid module process ID")
+    deadline = time.monotonic() + 3
+    while children:
+        # ps may still see a helper exiting from a different process group.
+        live = subprocess.check_output(["/bin/ps", "-axo", "pid="], timeout=5)
+        children.intersection_update(int(pid) for pid in live.split())
+        if not children:
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError("module or descendant still running after quit")
+        time.sleep(0.05)
+
+
+def launch(exe, home, timeout, modules=False):
     token = secrets.token_hex(16)
     work = home / "tmp"
     work.mkdir(parents=True)
@@ -176,13 +200,18 @@ def launch(exe, home, timeout):
                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                        stderr=subprocess.DEVNULL) as child:
         profile = event(child, deadline, token, "ready", home)
-        child.stdin.write((token + "\n").encode())
+        ack = token + (" modules" if modules else "")
+        child.stdin.write((ack + "\n").encode())
         child.stdin.flush()
         if event(child, deadline, token, "complete", home) != profile:
             raise ValueError("profile changed during run")
         if child.wait(timeout=max(0, deadline - time.monotonic())):
             raise ValueError("Dev shutdown failed")
-        return {"channel": "dev", "profile": str(profile), "pid": child.pid, "result": "succeeded"}
+        result = {"channel": "dev", "profile": str(profile), "pid": child.pid, "result": "succeeded"}
+        if modules:
+            check_module_exit(profile)
+            result["module_checks"] = "passed"
+        return result
 
 
 def stop(signum, frame):
@@ -198,6 +227,7 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", action="store_true", help="rebuild the Dev bundle first")
+    parser.add_argument("--modules", action="store_true", help="exercise local module installation and contributions")
     parser.add_argument("--timeout", type=float, default=90, help="seconds from launch through exit")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -210,7 +240,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bruk-self-host-") as folder:
         root = Path(folder).resolve()
         exe = snapshot(root / BUNDLE.name, args.build)
-        result = launch(exe, root / "home", args.timeout)
+        result = launch(exe, root / "home", args.timeout, modules=args.modules)
     print(json.dumps(result))
 
 

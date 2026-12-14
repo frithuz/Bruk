@@ -47,6 +47,26 @@ send("complete")
         self.assertTrue(Path(result["profile"]).is_relative_to(self.home))
         self.assertEqual(set(result), {"channel", "profile", "pid", "result"})
 
+    def test_module_checks_require_traces_and_no_remaining_children(self):
+        self.fixture("""
+send("ready")
+assert input() == sys.argv[2] + " modules"
+folder = profile / "modules"
+folder.mkdir()
+(folder / "parity.log").write_text("start 1234")
+(folder / "lifecycle.log").write_text("start 2345\\nhelper 3456")
+send("complete")
+""")
+        with patch.object(launcher.subprocess, "check_output", return_value=b"1 2345 3456") as ps:
+            ps.side_effect = [b"1 2345 3456", b"1 3456", b"1"]
+            result = launcher.launch(self.exe, self.home, 10, modules=True)
+            self.assertEqual(result["module_checks"], "passed")
+            self.assertEqual(ps.call_count, 3)
+        folder = Path(result["profile"]) / "modules"
+        (folder / "parity.log").write_text("start 1234\nstart 4321")
+        with self.assertRaisesRegex(ValueError, "duplicate registration"):
+            launcher.check_module_exit(folder.parent)
+
     def test_wrong_token_early_exit_and_failed_shutdown(self):
         for index, body in enumerate([
             'send("ready", "foreign")', 'send("ready"); input(); sys.exit(9)',

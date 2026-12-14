@@ -1,6 +1,9 @@
 //! Dev-only smoke test. Mount the actual desktop root on a headless Native Shell engine.
 //! The launcher owns stdin and the temporary HOME. No path, command or workflow is taken
 //! from the caller or a saved project.
+mod contributions;
+mod lifecycle;
+
 use std::{
     ffi::OsStr,
     fs,
@@ -62,6 +65,7 @@ pub fn run(token: &OsStr) -> ! {
         .ok_or("invalid launch token")
         .and_then(exercise);
     if let Err(reason) = result {
+        factory_types::terminate_all_children(Duration::from_millis(100));
         eprintln!("Bruk Dev self-host failed ({reason})");
         process::exit(1);
     }
@@ -124,14 +128,18 @@ pub(crate) fn mounted() {
 
 /// Keep reading after the acknowledgement. A closed pipe means Stop, timeout
 /// or a lost parent, including when Git or a step is in its own process group.
-fn watch_launcher(token: &str) -> mpsc::Receiver<()> {
+fn watch_launcher(token: &str) -> mpsc::Receiver<bool> {
     let token = token.to_owned();
     let (ack, ready) = mpsc::channel();
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         let mut line = String::new();
-        if input.read_line(&mut line).is_ok() && line.trim_end() == token {
-            let _ = ack.send(());
+        if input.read_line(&mut line).is_err() {
+            line.clear();
+        }
+        let modules = line.trim_end() == format!("{token} modules");
+        if modules || line.trim_end() == token {
+            let _ = ack.send(modules);
             let _ = input.read_line(&mut String::new());
         }
         factory_types::terminate_all_children(Duration::from_millis(100));
@@ -197,8 +205,7 @@ fn exercise(token: &str) -> Result<(), &'static str> {
     {
         return Err("unexpected storage or services");
     }
-    drop(host);
-    drop(mounted.modules);
+
     let report = |event| -> Result<(), &'static str> {
         let message = json!({"event":event, "channel":"dev", "pid":process::id(),
                              "token":token, "profile":root, "db":mounted.db, "modules":modules, "secrets":"memory"});
@@ -208,7 +215,7 @@ fn exercise(token: &str) -> Result<(), &'static str> {
             .map_err(|_| "launcher disconnected")
     };
     report("ready")?;
-    ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
+    let check_modules = ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
     for target in [
         "id:sidebar-workflows-1",
         "id:wfo-row-self-host",
@@ -233,6 +240,12 @@ fn exercise(token: &str) -> Result<(), &'static str> {
         return Err("workflow failed");
     }
     work.wait_until_idle(LIMIT).map_err(|_| "background work")?;
+    if check_modules {
+        contributions::verify(&mut app, &host, root)?;
+        lifecycle::verify(&mut app, &host, root)?;
+    }
+    drop(host);
+    drop(mounted.modules);
     drop(app);
     let runs = db.list_all_workflow_runs().map_err(|_| "read result")?;
     if runs.len() != 1
