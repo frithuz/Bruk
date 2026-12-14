@@ -128,3 +128,26 @@ requested model names where the price is estimated or unknown. The
 receiver derives latency from the root's start and end timestamps.
 Use `step_execution_id`, `step_attempt` and `workflow_version` to compare
 executions, including a handled failure under a successful root.
+
+## Desktop links
+
+Run `pnpm test:self-host --build --trace-links` on macOS. The packaged Dev
+app runs a local workflow and opens a saved chat in a temporary profile.
+The fixture uses the shipped module's settings and link handler, supplies
+a local delivery acknowledgement and intercepts URL opens in Native Shell.
+It checks the selected trace and session under the self-hosted base path
+`https://viewer.invalid/team/project/offline/`, then disables the module
+and checks that its action disappears. No browser, network or key is needed.
+
+A profile retains up to 4,096 recent trace and session references per
+destination grant. The index contains opaque IDs. An unavailable link
+may mean delivery is pending, the reference expired, or the project or
+grant changed. Viewing an old record never starts a new trace. A receiver
+can acknowledge a batch before the trace is visible in its web app.
+
+On 14 December 2026 an ad hoc signed Bruk Dev bundle built with Native
+Shell 0.9.0 on macOS 27.3 (arm64) passed the channel and signature check.
+The self-host launcher reported both `trace_links: passed` and
+`module_checks: passed` in the same isolated run. Separate host tests
+checked concurrent workflows, a hold and resume, profile isolation,
+reloading receipts, rejected deliveries and multiple link providers.
