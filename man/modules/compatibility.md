@@ -29,6 +29,13 @@ trait signatures, so check your implementations when rebuilding. Use constructor
 `with_*` setters for `#[non_exhaustive]` structs and a wildcard arm when matching
 non-exhaustive enums.
 
+## Module API 0.7
+
+The optional [OpenTelemetry exporter](exporters.md) adds signal registration,
+approved batches, delivery acknowledgements and optional viewer links. A
+standalone exporter negotiates `telemetry.export.v1`. Modules without
+exporters can keep their existing API and protocol declarations.
+
 ## Module API 0.6
 
 Check `ctx.host().provider_logins` before starting an agent or looking for an account.

@@ -4,6 +4,8 @@ Bruk tracks what agents use, not what they may spend: it counts every step's, ru
 tokens, and shows a cost only where the agent or service reports one. It keeps no price list and
 sets no spending limits.
 
+See [OpenTelemetry](opentelemetry.md) to send traces or usage metrics to your own collector.
+
 ## Tokens and cost
 
 Each agent step's and chat turn's tokens, by kind (input, cache reads and writes, output and

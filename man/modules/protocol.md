@@ -122,6 +122,13 @@ that exact operation. Return `null` when there is none, or the receipt's own ID 
 `#/$defs/evidence`. An empty search cannot prove `NeverExecuted`. Only the operator can
 authorize retrying uncertain work.
 
+For [OpenTelemetry exporters](exporters.md), negotiate `telemetry.export.v1`
+and echo the signal declaration in `module.init`. Implement
+`telemetry.destination`, `telemetry.export`, `telemetry.flush` and
+`telemetry.shutdown`. Only register `telemetry.link` when offering links.
+The [relay scenario](../../examples/native-module/relay/scenario.json) shows
+the request objects and replies.
+
 ## Host calls, callbacks and closing
 
 Call `host.<service>.<method>` with named arguments, for example
