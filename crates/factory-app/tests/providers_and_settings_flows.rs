@@ -1408,20 +1408,39 @@ fn settings_tabs_radios_and_add_account_keep_keyboard_focus() {
     app.press_key("right").unwrap();
     app.wait_for("No agents yet").unwrap();
 
-    app.press_key("tab").unwrap();
+    let trigger = "role:button[Add Account]";
+    app.assert_focus_after("tab", trigger);
     app.press_key("down").unwrap();
-    app.wait_for("role:menuitem[Add Claude]").unwrap();
+    app.wait_for("role:menu").unwrap();
     app.press_key("down").unwrap();
     app.press_key("escape").unwrap();
-    app.wait_for_gone("role:menuitem[Add Claude]", WAIT)
-        .unwrap();
+    app.wait_for_gone("role:menu", WAIT).unwrap();
+    assert!(app.has_focus_ring(trigger));
     assert!(app.screen().shows("No agents yet"));
+    assert!(saved_preferences(&db).agent_accounts().is_empty());
+
     app.press_key("down").unwrap();
-    app.wait_for("role:menuitem[Add Claude]").unwrap();
-    app.press_key("down").unwrap();
+    app.wait_for("role:menu").unwrap();
+    // Menu items show keyboard focus with a filled background.
+    app.move_to("Add Account", "down", "Add Codex", 50, |app| {
+        let menu = app.screen().accessibility(Some("role:menu")).unwrap()?;
+        menu.children.into_iter().find_map(|item| {
+            let selector = format!("role:menuitem[{}]", item.name);
+            app.screen()
+                .view_style(&selector)
+                .unwrap()?
+                .background_color
+                .map(|_| item.name)
+        })
+    })
+    .unwrap();
+    assert!(saved_preferences(&db).agent_accounts().is_empty());
     app.press_key("enter").unwrap();
     app.wait_for("Added Codex.").unwrap();
-    assert!(saved_preferences(&db).agent_account("claude").is_none());
+    app.wait_until_idle().unwrap();
+    let saved = saved_preferences(&db);
+    assert_eq!(saved.agent_accounts().len(), 1);
+    assert!(saved.agent_account("codex").is_some());
 }
 
 #[test]
