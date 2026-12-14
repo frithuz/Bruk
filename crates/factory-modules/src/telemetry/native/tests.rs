@@ -333,14 +333,19 @@ fn recorded_claude_topologies_reach_only_their_expected_parent() {
     for line in include_str!("claude-0.117.1.jsonl").lines() {
         let mut case: Value = serde_json::from_str(line).unwrap();
         let (host, sink) = runtime();
-        let mut root = host.start(Operation::Turn);
-        let mut ticket = root.native_launch("bruk.claude", "claude").unwrap();
-        if let Some(parent) = case["parent"].as_str() {
+        let host_only = host.record("host-only");
+        let mut root = if let Some(parent) = case["parent"].as_str() {
             let mut parts = parent.split('-').skip(1);
-            ticket.parent.context.trace_id = parts.next().unwrap().into();
-            ticket.parent.context.span_id = parts.next().unwrap().into();
-        }
-        *lock(&ticket.phase) = Phase::Active(Instant::now() + MAX_AGE);
+            let context = SpanContext {
+                trace_id: parts.next().unwrap().into(),
+                span_id: parts.next().unwrap().into(),
+            };
+            host.resume(context, Operation::Turn, 1)
+        } else {
+            host.start(Operation::Turn)
+        };
+        let ticket = root.native_launch("bruk.claude", "claude").unwrap();
+        *lock(&ticket.phase) = Phase::Active(host.0.clock.now() + MAX_AGE);
         let mut graph = Graph::default();
         let kind = case["case"].as_str().unwrap().to_owned();
         let rows = case["spans"].as_array_mut().unwrap();
@@ -398,7 +403,60 @@ fn recorded_claude_topologies_reach_only_their_expected_parent() {
             }
             _ => {}
         }
-        root.suspend();
+        if kind == "tool" || kind == "toolbad" {
+            check_tool_accounting(root, &host_only, &sink);
+        } else {
+            root.suspend();
+        }
     }
     assert_eq!(count, 108);
+}
+
+/// Apply the same main ACP report to both grants. A failed command may
+/// still have a successful follow-up. The automatic title adds no charge.
+fn check_tool_accounting(mut turn: Span, host: &Recording, native: &Recording) {
+    use factory_module_api::agent::{UsageReport, UsageScope};
+    turn.fields().source = Some(Source::Acp);
+    turn.fields().usage = Some(
+        UsageReport::new(UsageScope::Turn)
+            .with_input_tokens(120)
+            .with_cache_read_tokens(60)
+            .with_cache_write_tokens(20)
+            .with_output_tokens(40)
+            .with_cost_micros(2088),
+    );
+    turn.finish(Outcome::Success);
+    assert_eq!(host.spans().len(), 1);
+    assert_eq!(host.spans().last(), native.spans().last());
+    let counters = |records: &Recording, name: &str| {
+        records
+            .records()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Metric(m) if m.name == name => Some(m),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for name in [
+        "bruk.usage.tokens",
+        "bruk.usage.cost",
+        "bruk.usage.coverage",
+    ] {
+        assert_eq!(counters(host, name), counters(native, name));
+    }
+    let sum = |name| counters(native, name).iter().map(|m| m.value).sum::<f64>();
+    assert_eq!(sum("bruk.usage.tokens"), 240.);
+    assert_eq!(sum("bruk.usage.cost"), 0.002088);
+    assert_eq!(sum("bruk.usage.coverage"), 1.);
+    assert_eq!(counters(host, "bruk.operation.completed").len(), 1);
+    let completed = counters(native, "bruk.operation.completed");
+    assert_eq!(completed.len(), 4);
+    for (op, n) in [
+        (Operation::Turn, 1),
+        (Operation::ModelRequest, 2),
+        (Operation::Title, 1),
+    ] {
+        assert_eq!(completed.iter().filter(|m| m.operation == op).count(), n);
+    }
 }

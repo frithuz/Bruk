@@ -811,11 +811,15 @@ fn text_of(answer: &Value) -> String {
 /// (BRUK-112), the subagent read-only in a session of its own.
 #[test]
 fn each_agents_chat_hands_work_to_its_subagent() {
+    use factory_modules::telemetry::{Operation, Record, Role};
     for agent in BuiltinAgent::ALL {
         let fake = agent.fake().starting_mcp_servers().on_prompt(|turn| {
+            let responses = |n| json!({
+                "inputTokens": 70*n, "cachedReadTokens": 30*n, "outputTokens": 20*n, "totalTokens": 120*n
+            });
             if turn.prompt_text() != PROMPT {
                 turn.message(&format!("done: {}", turn.prompt_text()));
-                return FakeTurnEnd::end_turn().with_usage(usage());
+                return FakeTurnEnd::end_turn().with_usage(responses(1));
             }
             let server = turn.mcp_server("bruk").expect("the chat has Bruk's server");
             let started =
@@ -823,9 +827,10 @@ fn each_agents_chat_hands_work_to_its_subagent() {
             let id = started.split('`').nth(1).unwrap_or_default().to_owned();
             let report = text_of(&server.call("wait_for_subagents", json!({ "ids": [id] })));
             turn.message(&report);
-            FakeTurnEnd::end_turn().with_usage(usage())
+            FakeTurnEnd::end_turn().with_usage(responses(3))
         });
         let f = fixture(agent, fake);
+        let sink = f.host.telemetry.record("accounting");
         let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
         req.agent = Some("lead".to_owned());
         let events = turn(req);
@@ -844,7 +849,26 @@ fn each_agents_chat_hands_work_to_its_subagent() {
         assert!(chat.bruk_mcp_server.is_some(), "{agent}");
         assert_eq!(child.sandbox_mode, SandboxMode::ReadOnly, "{agent}");
         assert!(child.bruk_mcp_server.is_none(), "{agent}");
-        assert_eq!(turn_usage(&events).0, 2 * TOKENS, "{agent}");
+        // Dashboard events include the helper. Only the two independent
+        // turns contribute to the metric, never the enclosing chat.
+        assert_eq!(turn_usage(&events).0, 480, "{agent}");
+        let spans = sink.spans();
+        let mut turns = spans.iter().filter(|s| s.operation == Operation::Turn);
+        for (role, expected) in [(Role::Child, 120), (Role::Lead, 360)] {
+            let turn = turns.next().unwrap();
+            assert_eq!(turn.fields.role, Some(role), "{agent}");
+            assert_eq!(turn.fields.usage.as_ref().unwrap().total_tokens(), expected);
+        }
+        assert!(turns.next().is_none());
+        let measured: f64 = sink
+            .records()
+            .iter()
+            .filter_map(|record| match record {
+                Record::Metric(m) if m.name == "bruk.usage.tokens" => Some(m.value),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(measured, 480., "{agent}");
     }
 }
 
