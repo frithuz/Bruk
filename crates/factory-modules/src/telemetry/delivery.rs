@@ -91,6 +91,7 @@ struct ModuleRoute {
     ctx: HostContext,
     handler: Arc<dyn Exporter>,
     offer: Offer,
+    approval_epoch: u64,
 }
 enum Target {
     Direct {
@@ -387,6 +388,15 @@ impl ModuleHost {
     /// Settings must show the exact offer that was approved. Re-read the
     /// endpoint from the live registration before starting a worker.
     pub fn approve_exporter(&self, offer: &Offer, grant: Grant) -> Result<(), HostError> {
+        let epoch = lock(&self.telemetry.0.routes).approval_epoch;
+        self.approve_exporter_at(offer, grant, epoch)
+    }
+    pub(super) fn approve_exporter_at(
+        &self,
+        offer: &Offer,
+        grant: Grant,
+        approval_epoch: u64,
+    ) -> Result<(), HostError> {
         let id = &offer.module;
         let entry = self.entry(id)?;
         if !offer.allows(grant) || self.exporter_offer(id)?.as_ref() != Some(offer) {
@@ -401,6 +411,7 @@ impl ModuleHost {
             ctx: entry.ctx.clone(),
             handler,
             offer: offer.clone(),
+            approval_epoch,
         }));
         self.subscribe(id, grant, target, offer.destination.clone(), "", None)
     }
@@ -431,7 +442,10 @@ impl ModuleHost {
             _ => None,
         };
         let mut r = lock(&self.telemetry.0.routes);
-        if r.closed {
+        if r.closed
+            || r.stopped
+            || matches!(&target, Target::Module(m) if m.approval_epoch != r.approval_epoch)
+        {
             return Err(invalid());
         }
         let queue = Queue::new(Worker {
@@ -473,7 +487,15 @@ impl Telemetry {
             .collect()
     }
     pub fn stop_delivery(&self) {
-        lock(&self.0.routes).sinks.clear();
+        let retired = {
+            let mut routes = lock(&self.0.routes);
+            routes.stop_epoch += 1;
+            routes.approval_epoch += 1;
+            routes.stopped = true;
+            std::mem::take(&mut routes.sinks)
+        };
+        // Cancellation can run a module's hooks. Release the routing lock first.
+        drop(retired);
     }
     pub fn shutdown(&self) {
         let mut sinks = {
@@ -577,6 +599,78 @@ mod tests {
         Grant {
             traces: true,
             ..Grant::default()
+        }
+    }
+    #[test]
+    fn stop_and_reset_win_over_pending_settings_and_exporter_activation() {
+        let (tx, _rx) = mpsc::channel();
+        let dir = tempfile::tempdir().unwrap();
+        let host = ModuleHost::start(
+            ModuleHostConfig::new(dir.path()),
+            vec![Arc::new(TestModule("test.fast", tx))],
+        );
+        host.set_module_enabled("test.fast", true).unwrap();
+        let offer = host.exporter_offer("test.fast").unwrap().unwrap();
+        let save = |page: &SettingsPage| {
+            host.save_telemetry(page, [SecretString::new(""), SecretString::new("")])
+        };
+        for reset in [false, true] {
+            let mut page = host.telemetry_page().unwrap();
+            page.values.insert("enabled".into(), json!(true));
+            page.values
+                .insert("module.test.fast.traces".into(), json!(true));
+            page.values.insert("metrics.metrics".into(), json!(true));
+            page.values.insert(
+                "metrics.endpoint".into(),
+                json!("https://collector.invalid/v1/metrics"),
+            );
+            save(&page).unwrap();
+            assert_eq!(host.telemetry.route_ids().len(), 2);
+            host.set_module_enabled("test.fast", false).unwrap();
+            assert_eq!(host.telemetry.route_ids().len(), 1);
+            host.set_module_enabled("test.fast", true).unwrap();
+            assert_eq!(host.telemetry.route_ids().len(), 2);
+            let pending = host.telemetry_page().unwrap();
+            let epoch = lock(&host.telemetry.0.routes).approval_epoch;
+
+            // The UI stops delivery immediately. A native restart can
+            // finish before the settings worker persists that choice.
+            host.telemetry.stop_delivery();
+            host.restore_exporter("test.fast");
+            assert!(host.telemetry.route_ids().is_empty());
+            host.stop_telemetry(reset).unwrap();
+            assert!(save(&pending).is_err());
+            host.set_module_enabled("test.fast", false).unwrap();
+            host.set_module_enabled("test.fast", true).unwrap();
+            assert!(host.telemetry.route_ids().is_empty());
+
+            // A fresh page can re-enable delivery. An old destination
+            // lookup finishing now must not resurrect its earlier grant.
+            let mut fresh = host.telemetry_page().unwrap();
+            assert_ne!(fresh.values.get("enabled"), Some(&json!(true)));
+            assert_eq!(fresh.values.contains_key("metrics.endpoint"), !reset);
+            fresh.values.insert("enabled".into(), json!(true));
+            fresh
+                .values
+                .insert("module.test.fast.traces".into(), json!(false));
+            save(&fresh).unwrap();
+            assert!(host.approve_exporter_at(&offer, traces(), epoch).is_err());
+            assert!(host.telemetry.health("test.fast").is_none());
+            assert_eq!(host.telemetry.health(DIRECT_METRICS).is_none(), reset);
+
+            // Revoking one module also supersedes a pending activation,
+            // even if global delivery stays on throughout.
+            fresh
+                .values
+                .insert("module.test.fast.traces".into(), json!(true));
+            save(&fresh).unwrap();
+            let epoch = lock(&host.telemetry.0.routes).approval_epoch;
+            fresh
+                .values
+                .insert("module.test.fast.traces".into(), json!(false));
+            save(&fresh).unwrap();
+            assert!(host.approve_exporter_at(&offer, traces(), epoch).is_err());
+            assert!(host.telemetry.health("test.fast").is_none());
         }
     }
     #[test]

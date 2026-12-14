@@ -40,6 +40,12 @@ struct Runtime {
 #[derive(Default)]
 struct Routes {
     closed: bool,
+    // Stop is immediate, even while a settings worker is blocked on
+    // Keychain or an exporter. Only a newly opened page may resume.
+    stopped: bool,
+    stop_epoch: u64,
+    // An async exporter lookup must not restore a grant narrowed by Apply.
+    approval_epoch: u64,
     generation: u64,
     capture: Capture,
     sinks: BTreeMap<String, Subscription>,

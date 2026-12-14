@@ -33,6 +33,7 @@ pub struct SettingsPage {
     pub values: SettingsMap,
     offers: Vec<Offer>,
     profile: String,
+    stop_epoch: u64,
 }
 
 fn choices(section: &mut SettingsSection, values: &mut SettingsMap, prefix: &str, rich: bool) {
@@ -138,6 +139,7 @@ impl ModuleHost {
         )
     }
     pub fn telemetry_page(&self) -> Result<SettingsPage, HostError> {
+        let stop_epoch = lock(&self.telemetry.0.routes).stop_epoch;
         let mut values = self.telemetry_values()?;
         let mut host=SettingsSection::new("capture","OpenTelemetry")
             .with_description("External delivery starts off. Both Bruk and the destination must allow each source. Claude and Codex need a verified local build for request detail. Antigravity provides ACP events and optional local transcript usage. OpenRouter reports chat usage directly. Organization-managed traffic is separate.")
@@ -245,6 +247,7 @@ impl ModuleHost {
             values,
             offers,
             profile: self.binding(),
+            stop_epoch,
         })
     }
 
@@ -256,6 +259,9 @@ impl ModuleHost {
         let _guard = lock(&self.telemetry.0.settings);
         if page.profile != self.binding() {
             return Err(invalid("The active folder changed. Reopen OpenTelemetry."));
+        }
+        if page.stop_epoch != lock(&self.telemetry.0.routes).stop_epoch {
+            return Err(invalid("Delivery was stopped. Reopen OpenTelemetry."));
         }
         let previous = self.telemetry_values()?;
         let mut next = page.schema.resolve(&page.values);
@@ -346,7 +352,23 @@ impl ModuleHost {
             }
             return Err(error);
         }
-        let applied = self.apply_delivery(&next, &previous);
+        // A concurrent Stop can clear the routes while the save writes
+        // secrets. Never reopen the gate for a superseded save.
+        let current = {
+            let mut routes = lock(&self.telemetry.0.routes);
+            if page.stop_epoch == routes.stop_epoch {
+                routes.approval_epoch += 1;
+                routes.stopped = !on(&next, "enabled");
+                true
+            } else {
+                false
+            }
+        };
+        let applied = if current {
+            self.apply_delivery(&next, &previous)
+        } else {
+            Err(invalid("Delivery was stopped. Reopen OpenTelemetry."))
+        };
         for (signal, _) in DIRECT {
             if let Some(old) = self.account(&previous, signal)
                 && self.account(&next, signal).as_ref() != Some(&old)
@@ -417,7 +439,8 @@ impl ModuleHost {
                 self.telemetry.remove(id)
             }
             if self.telemetry.health(id).is_none() {
-                failed |= self.activate_exporter(id, map).is_err();
+                let epoch = lock(&self.telemetry.0.routes).approval_epoch;
+                failed |= self.activate_exporter(id, map, epoch).is_err();
             }
         }
         if failed {
@@ -427,7 +450,12 @@ impl ModuleHost {
         }
         Ok(())
     }
-    fn activate_exporter(&self, id: &str, map: &SettingsMap) -> Result<(), HostError> {
+    fn activate_exporter(
+        &self,
+        id: &str,
+        map: &SettingsMap,
+        approval_epoch: u64,
+    ) -> Result<(), HostError> {
         let prefix = format!("module.{id}");
         let access = grant(map, &prefix);
         if on(map, "enabled")
@@ -436,7 +464,7 @@ impl ModuleHost {
             && let Some(offer) = self.exporter_offer(id)?
             && self.offer_binding(&offer) == text(map, &format!("{prefix}.approved"))
         {
-            self.approve_exporter(&offer, access)?;
+            self.approve_exporter_at(&offer, access, approval_epoch)?;
         }
         Ok(())
     }
@@ -466,8 +494,17 @@ impl ModuleHost {
         Ok(())
     }
     pub(crate) fn restore_exporter(&self, id: &str) {
+        // Reading a module's destination may block. Carry the epoch through
+        // that call instead of holding either host lock across activation.
+        let epoch = {
+            let routes = lock(&self.telemetry.0.routes);
+            if routes.closed || routes.stopped {
+                return;
+            }
+            routes.approval_epoch
+        };
         if let Ok(map) = self.telemetry_values() {
-            let _ = self.activate_exporter(id, &map);
+            let _ = self.activate_exporter(id, &map, epoch);
         }
     }
     pub fn stop_telemetry(&self, reset: bool) -> Result<(), HostError> {
@@ -503,6 +540,7 @@ impl ModuleHost {
         let field = format!("{signal}.endpoint");
         let endpoint = text(&page.values, &field);
         if page.profile != self.binding()
+            || page.stop_epoch != lock(&self.telemetry.0.routes).stop_epoch
             || key.expose().contains(char::is_control)
             || key.expose().len() > 4096
             || !matches!(signal, "metrics" | "traces")
