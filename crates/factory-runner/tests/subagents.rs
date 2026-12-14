@@ -2334,3 +2334,6 @@ fn a_codex_step_calls_the_tools_of_the_mcp_server_it_or_its_agent_names() {
         );
     }
 }
+
+#[path = "subagents/telemetry.rs"]
+mod telemetry;
