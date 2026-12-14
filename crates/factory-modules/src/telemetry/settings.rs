@@ -381,8 +381,9 @@ impl ModuleHost {
                 continue;
             }
             self.telemetry.remove(id);
-            let key = if let Some(account) = self.account(map, signal) {
-                match self.telemetry_secrets().get(&account) {
+            let account = self.account(map, signal);
+            let key = if let Some(id) = account.as_deref() {
+                match self.telemetry_secrets().get(id) {
                     Ok(Some(v)) => Some(v),
                     _ => {
                         failed = true;
@@ -393,11 +394,12 @@ impl ModuleHost {
                 None
             };
             failed |= self
-                .direct_otlp(
+                .direct_otlp_with_revision(
                     text(map, &format!("{signal}.endpoint")),
                     text(map, &env),
                     access,
                     key,
+                    account.as_deref(),
                 )
                 .is_err();
         }
@@ -555,6 +557,63 @@ mod tests {
 
     fn headers(auth: &str) -> [SecretString; 2] {
         [SecretString::new(auth), SecretString::new("")]
+    }
+
+    #[test]
+    fn held_run_cannot_follow_a_rotated_authorization_to_a_different_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(MemorySettings::new());
+        let secrets = Arc::new(MemoryStore::new());
+        let open = || {
+            ModuleHost::start(
+                ModuleHostConfig::new(dir.path())
+                    .with_settings(settings.clone())
+                    .with_secret_store(secrets.clone(), "profile"),
+                vec![],
+            )
+        };
+        let host = open();
+        let mut page = host.telemetry_page().unwrap();
+        page.values.insert("enabled".into(), json!(true));
+        for (signal, _) in DIRECT {
+            page.values
+                .insert(format!("{signal}.{signal}"), json!(true));
+            page.values.insert(
+                format!("{signal}.endpoint"),
+                json!(format!("https://collector.invalid/v1/{signal}")),
+            );
+        }
+        host.save_telemetry(&page, headers("Bearer tenant-one"))
+            .unwrap();
+        let saved = host.telemetry.route_ids();
+        assert_eq!(saved.len(), 2);
+        host.shutdown();
+        let host = open();
+        assert_eq!(host.telemetry.route_ids(), saved);
+        let can_resume = |ids: &[String]| {
+            // The runner restores the original grants from the checkpoint.
+            let mut run = host.telemetry.start(Operation::Run);
+            run.restrict_routes(ids.to_vec());
+            let traces = run.context().captures(|_| true);
+            run.suspend();
+            traces
+        };
+        assert!(can_resume(&saved));
+        let page = host.telemetry_page().unwrap();
+        host.save_telemetry(&page, headers("Bearer tenant-two"))
+            .unwrap();
+        let rotated = host.telemetry.route_ids();
+        assert_eq!(rotated.len(), 2);
+        // Only the trace header changed. Metrics retain their identity.
+        assert_eq!(rotated.iter().filter(|id| saved.contains(id)).count(), 1);
+        assert!(!can_resume(&saved));
+        assert!(can_resume(&rotated));
+
+        let mut page = host.telemetry_page().unwrap();
+        page.values.insert("traces.forget".into(), json!(true));
+        host.save_telemetry(&page, headers("")).unwrap();
+        assert!(!can_resume(&rotated));
+        assert!(can_resume(&host.telemetry.route_ids()));
     }
 
     #[test]

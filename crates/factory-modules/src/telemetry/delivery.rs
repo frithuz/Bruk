@@ -338,7 +338,26 @@ impl ModuleHost {
         grant: Grant,
         authorization: Option<SecretString>,
     ) -> Result<(), HostError> {
+        // An ad hoc key has no stable account binding across registrations.
+        let revision = authorization.as_ref().map(|_| Uuid::new_v4().to_string());
+        self.direct_otlp_with_revision(
+            endpoint,
+            environment,
+            grant,
+            authorization,
+            revision.as_deref(),
+        )
+    }
+    pub(super) fn direct_otlp_with_revision(
+        &self,
+        endpoint: &str,
+        environment: &str,
+        grant: Grant,
+        authorization: Option<SecretString>,
+        revision: Option<&str>,
+    ) -> Result<(), HostError> {
         if grant.traces == grant.metrics
+            || authorization.is_some() != revision.is_some()
             || !valid_endpoint(endpoint, grant.traces)
             || environment.len() > 64
             || !environment
@@ -363,7 +382,7 @@ impl ModuleHost {
             endpoint: endpoint.into(),
             project: environment.into(),
         };
-        self.subscribe(id, grant, target, destination, environment)
+        self.subscribe(id, grant, target, destination, environment, revision)
     }
     /// Settings must show the exact offer that was approved. Re-read the
     /// endpoint from the live registration before starting a worker.
@@ -383,7 +402,7 @@ impl ModuleHost {
             handler,
             offer: offer.clone(),
         }));
-        self.subscribe(id, grant, target, offer.destination.clone(), "")
+        self.subscribe(id, grant, target, offer.destination.clone(), "", None)
     }
     fn subscribe(
         &self,
@@ -392,13 +411,19 @@ impl ModuleHost {
         target: Target,
         destination: Destination,
         environment: &str,
+        revision: Option<&str>,
     ) -> Result<(), HostError> {
         let mut resource = self.telemetry.resource().clone();
         resource.environment = (!environment.is_empty()).then(|| environment.into());
-        let fingerprint = self.telemetry.opaque(
-            id,
-            &serde_json::to_string(&(&destination, grant)).map_err(|_| invalid())?,
-        );
+        // A collector can select a different tenant solely by Authorization.
+        // Persist only an opaque binding to the random account revision.
+        // Preserve existing module receipts and anonymous route IDs.
+        let binding = match revision {
+            Some(revision) => serde_json::to_string(&(&destination, grant, revision)),
+            None => serde_json::to_string(&(&destination, grant)),
+        }
+        .map_err(|_| invalid())?;
+        let fingerprint = self.telemetry.opaque(id, &binding);
         let receipts = match &target {
             Target::Module(module) if grant.traces && module.offer.signals.links => Some(
                 links::Receipts::load(&self.shared.modules_dir, &module.offer, &fingerprint),
