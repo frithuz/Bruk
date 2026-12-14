@@ -1283,6 +1283,7 @@ impl AgentSession for AcpSession {
                     self.label()
                 )));
             }
+            state.events.begin_turn();
             state.turn = Some(Turn {
                 snapshot: None,
                 update_model: None,

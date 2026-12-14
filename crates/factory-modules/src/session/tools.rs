@@ -133,6 +133,10 @@ impl Calls {
                     self.parent.telemetry().now_ns(),
                 )
             });
+            // Preserve the transport completion even if the command failed.
+            if call.span.fields().tool_kind == Some(Kind::Command) {
+                call.span.fields().stop = call.terminal.map(|(status, _)| status);
+            }
             if outcome == Outcome::Success && call.span.fields().exit_code.is_some_and(|v| v != 0) {
                 outcome = Outcome::Failure;
             }

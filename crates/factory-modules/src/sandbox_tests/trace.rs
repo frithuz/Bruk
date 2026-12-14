@@ -312,3 +312,133 @@ fn an_aborted_prompt_keeps_the_last_snapshot_and_never_reuses_it() {
     assert_eq!(turns[2].fields.tokens_reported, Some(true));
     assert_eq!(turns[2].fields.usage.as_ref().unwrap().total_tokens(), 0);
 }
+
+/// BRUK-552's synthetic ACP capture. Group interleaved streams by the
+/// case-local session alias. Each open and resume starts a fresh prompt.
+#[test]
+fn managed_antigravity_acp_replay() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let records = include_str!("antigravity-1.5.30.jsonl");
+    assert_eq!(records.lines().count(), 137);
+    let mut pending = BTreeMap::new();
+    let mut prompts = Vec::new();
+    for line in records.lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        let key = (
+            row["case"].as_str().unwrap().to_owned(),
+            row["sessionId"].as_str().unwrap().to_owned(),
+        );
+        match row["method"].as_str().unwrap() {
+            "session/new" | "session/resume" => assert!(pending.insert(key, Vec::new()).is_none()),
+            "session/update" => {
+                let mut update = row["update"].clone();
+                // The sanitized fixture retains only the name in place
+                // of the protocol's required human-readable title.
+                if let Some(name) = update.get("name").cloned() {
+                    update["title"] = json!(format!("Run {}", name.as_str().unwrap()));
+                }
+                pending.get_mut(&key).unwrap().push(update);
+            }
+            "session/prompt" => {
+                let updates = pending.remove(&key).unwrap();
+                prompts.push((key.0, updates, row["result"].clone()));
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert!(pending.is_empty());
+    assert_eq!(prompts.len(), 22);
+    let scripts = prompts.clone();
+    let f = fixture_with(Agent::Antigravity, move |fake| {
+        let options = json!([
+            {"id":"mode","name":"Mode","type":"select","category":"mode",
+             "currentValue":"default","options":[{"name":"default","value":"default"}]},
+            {"id":"model","name":"Model","type":"select","category":"model",
+             "currentValue":"gemini-3.8-flash","options":[{"name":"Flash","value":"gemini-3.8-flash"}]}
+        ]);
+        fake.with_config_options(options).on_prompt(move |turn| {
+            let (_, updates, result) = &scripts[turn.prompt_text().parse::<usize>().unwrap()];
+            for update in updates {
+                turn.update(update.clone());
+            }
+            let mut end = FakeTurnEnd::new(result["stopReason"].as_str().unwrap());
+            end.usage = result.get("usage").cloned();
+            end
+        })
+    });
+    let sink = f.host.telemetry.record("test");
+    let mut trace_ids = BTreeSet::new();
+    let mut command_ids = BTreeSet::new();
+    let mut delegated = 0;
+    for (index, (case, _, result)) in prompts.iter().enumerate() {
+        let (session, _) = f.open(f.request(SandboxMode::WorkspaceWrite));
+        let reply = session
+            .prompt(PromptRequest::text(index.to_string()), &CancelToken::new())
+            .unwrap();
+        let spans = sink.spans();
+        let turn = spans.last().unwrap();
+        assert_eq!(turn.operation, Operation::Turn);
+        let trace = &turn.context.trace_id;
+        assert!(trace_ids.insert(trace.clone()));
+        let fields = &turn.fields;
+        let tokens = fields.usage.as_ref().map(|report| {
+            assert_eq!(report.cost_micros, None);
+            report.total_tokens()
+        });
+        assert_eq!(tokens, result["usage"]["totalTokens"].as_u64(), "{case}");
+        assert_eq!(fields.reported_model, None);
+        assert_eq!(fields.configured_model.as_deref(), Some("gemini-3.8-flash"));
+        assert_eq!(fields.acp_stop, Some(reply.stop_reason));
+        match case.as_str() {
+            "fail" | "broken" | "quota" | "quote" => {
+                assert_eq!(turn.outcome, Outcome::Success);
+                assert_eq!(fields.provider_outcome, Some(Outcome::Unknown));
+                assert!(reply.message_text.contains("⚠ agent executor error:"));
+                assert!(fields.incomplete);
+            }
+            "cancel" => assert_eq!(turn.outcome, Outcome::Cancelled),
+            "lead" => {
+                assert!(
+                    !spans
+                        .iter()
+                        .any(|s| s.context.trace_id == *trace && s.operation == Operation::Tool)
+                );
+                delegated += tokens.unwrap();
+            }
+            case if case.starts_with("tool") => {
+                let tools: Vec<_> = spans
+                    .iter()
+                    .filter(|s| s.context.trace_id == *trace && s.operation == Operation::Tool)
+                    .collect();
+                assert_eq!(tools.len(), 1);
+                let tool = tools[0];
+                let bad = case == "toolbad";
+                assert_eq!(tool.fields.exit_code, Some(if bad { 7 } else { 0 }));
+                assert_eq!(tool.fields.stop, Some(Outcome::Success));
+                assert_eq!(
+                    tool.outcome,
+                    if bad {
+                        Outcome::Failure
+                    } else {
+                        Outcome::Success
+                    }
+                );
+                assert!(command_ids.insert(tool.fields.tool_id.clone().unwrap()));
+                assert_eq!(turn.outcome, Outcome::Success);
+                assert_eq!(tokens, Some(240));
+            }
+            _ => assert_eq!(turn.outcome, Outcome::Success),
+        }
+    }
+    assert_eq!(delegated, 480);
+    let spans = sink.spans();
+    assert!(!spans.iter().any(|s| matches!(
+        s.operation,
+        Operation::ModelRequest | Operation::HttpAttempt | Operation::Usage
+    )));
+    let json = serde_json::to_string(&spans).unwrap();
+    for private in ["ANSWER552", "ERROR552", "cmd552", "step-1"] {
+        assert!(!json.contains(private));
+    }
+}

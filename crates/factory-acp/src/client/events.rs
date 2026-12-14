@@ -39,6 +39,13 @@ pub(crate) struct EventState {
 }
 
 impl EventState {
+    /// A provider may reuse short message and tool identifiers on the
+    /// next prompt. Never let an old call fill a new permission request.
+    pub(crate) fn begin_turn(&mut self) {
+        // The host has already closed late streams before this prompt.
+        *self = Self::default();
+    }
+
     /// Boundaries for the stream that is open, closing it.
     pub(crate) fn close_streams(&mut self) -> Vec<AgentEvent> {
         self.message_id = None;
@@ -405,6 +412,29 @@ mod tests {
         assert_eq!(update.status, Some(ToolCallStatus::Completed));
         assert_eq!(update.output_text.as_deref(), Some("ok"));
         assert_eq!(state.tool("t1").unwrap().title, "Edit a.rs");
+    }
+
+    #[test]
+    fn reused_ids_do_not_carry_tool_or_message_state_to_the_next_prompt() {
+        let mut state = EventState::default();
+        run(
+            &mut state,
+            vec![
+                json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"Previous","kind":"execute","rawInput":{"command":"private"}}),
+                json!({"sessionUpdate":"agent_message_chunk","messageId":"step-1","content":{"type":"text","text":"previous"}}),
+            ],
+        );
+        state.begin_turn();
+        assert!(state.close_streams().is_empty());
+        let events = run(
+            &mut state,
+            vec![
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"in_progress"}),
+            ],
+        );
+        assert!(
+            matches!(&events[0], AgentEvent::ToolCallStarted(call) if call.title=="Tool call" && call.raw_input.is_none())
+        );
     }
 
     #[test]

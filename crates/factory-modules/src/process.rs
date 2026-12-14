@@ -528,6 +528,31 @@ mod tests {
     }
 
     #[test]
+    fn inherited_telemetry_does_not_enter_antigravity_or_its_commands() {
+        let canaries = [
+            "TRACEPARENT",
+            "TRACESTATE",
+            "BAGGAGE",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "OTEL_RESOURCE_ATTRIBUTES",
+        ];
+        let ambient = |name: &str| {
+            if canaries.contains(&name) {
+                Some("canary".to_owned())
+            } else {
+                host(name)
+            }
+        };
+        let session = SessionEnvironment::new();
+        for program in ["antigravity", "sh", "chat-mcp-relay"] {
+            let env = child_environment(&ProcessSpec::new(program), Some(&session), &ambient);
+            assert!(canaries.iter().all(|key| !env.contains_key(*key)));
+        }
+    }
+
+    #[test]
     fn the_internal_credentials_redactor_covers_only_bruks_own_credentials() {
         let redactor = internal_credentials_redactor(
             [

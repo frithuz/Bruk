@@ -226,6 +226,7 @@ pub fn is_subagent_tool_call(call: &ToolCall) -> bool {
     let named = [
         "mcp__bruk__",
         "mcp_bruk_",
+        "Run mcp_bruk_",
         "bruk: ",
         "mcp.bruk.",
         "bruk_",
