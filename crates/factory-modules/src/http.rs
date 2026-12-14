@@ -2,7 +2,7 @@
 //!
 //! Requests go through `ureq` with the operating system's certificate verifier. Redirects are
 //! followed here rather than by `ureq`, so every hop's host is checked against the module's
-//! [`Capability::Network`] list, and credentials aren't carried to another host.
+//! [`factory_module_api::Capability::Network`] list, and credentials aren't carried to another host.
 
 use std::{
     collections::BTreeMap,
@@ -15,7 +15,7 @@ use std::{
 
 use base64::Engine as _;
 use factory_module_api::{
-    CancelToken, Capability, CapabilityRequest, ModuleId, ProgressReport, ProgressSink,
+    CancelToken, CapabilityRequest, ModuleId, ProgressReport, ProgressSink,
     services::{
         Checksum, DEFAULT_MAX_RESPONSE_BYTES, DownloadOutcome, DownloadRequest, HttpError,
         HttpMethod, HttpRequest, HttpResponse, HttpService,
@@ -23,7 +23,7 @@ use factory_module_api::{
 };
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
-use crate::storage::HostStorageService;
+use crate::{gate::Gate, storage::HostStorageService};
 
 /// Redirects followed before a request fails.
 pub const MAX_REDIRECTS: usize = 10;
@@ -227,7 +227,7 @@ fn resolve_redirect(base: &str, location: &str) -> String {
 /// [`HttpService`] for one module.
 pub(crate) struct HostHttpService {
     module_id: ModuleId,
-    grants: Arc<[Capability]>,
+    gate: Arc<Gate>,
     storage: Arc<HostStorageService>,
     transport: Arc<dyn HttpTransport>,
 }
@@ -235,13 +235,13 @@ pub(crate) struct HostHttpService {
 impl HostHttpService {
     pub(crate) fn new(
         module_id: ModuleId,
-        grants: Arc<[Capability]>,
+        gate: Arc<Gate>,
         storage: Arc<HostStorageService>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
         Self {
             module_id,
-            grants,
+            gate,
             storage,
             transport,
         }
@@ -250,16 +250,10 @@ impl HostHttpService {
     fn check_host(&self, url: &str, record: &mut RequestLog) -> Result<String, HttpError> {
         let host = https_host(url).inspect_err(|_| record.host = "-".into())?;
         record.host = host.clone();
-        if Capability::granted(&self.grants, CapabilityRequest::Network { host: &host }) {
-            Ok(host)
-        } else {
-            Err(HttpError::Denied {
-                reason: format!(
-                    "module `{}` can't reach {host}: its manifest doesn't ask for it",
-                    self.module_id
-                ),
-            })
-        }
+        self.gate
+            .authorize(CapabilityRequest::Network { host: &host })
+            .map_err(|reason| HttpError::Denied { reason })?;
+        Ok(host)
     }
 
     /// Sends the request, following redirects whose hosts the module may reach: a 307 or 308
@@ -907,12 +901,16 @@ mod tests {
             &module,
         ));
         let transport = Arc::new(ScriptedTransport::default());
-        let grants: Arc<[Capability]> = vec![
-            Capability::network(hosts.iter().copied()),
-            Capability::Storage,
-        ]
-        .into();
-        let service = HostHttpService::new(module, grants, storage.clone(), transport.clone());
+        use factory_module_api::{Capability, ModuleManifest};
+        let manifest = ModuleManifest::new(module.clone(), "Test", "1.0")
+            .with_capability(Capability::network(hosts.iter().copied()))
+            .with_capability(Capability::Storage);
+        let service = HostHttpService::new(
+            module,
+            Gate::new(&manifest, None),
+            storage.clone(),
+            transport.clone(),
+        );
         Fixture {
             _home: home,
             storage,

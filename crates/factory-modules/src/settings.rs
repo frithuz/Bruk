@@ -1,6 +1,6 @@
-//! Module settings, stored in Bruk's database (`module_settings` in `bruk.db`), one row per
-//! module and scope, and which modules people turned off in Settings › Modules
-//! (`module_state`), one row per module they turned off or on again.
+//! In the active profile's `bruk.db`, modules can write their own scoped `module_settings`.
+//! Only the host manages built-in switches (`module_state`) and the approval, grants and
+//! on/off choice for each external module (`external_module_state`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,16 +11,16 @@ use std::{
 
 use factory_config::profile::Profile;
 use factory_module_api::{
-    ModuleId,
+    Capability, ModuleId,
     services::{SettingsScope, SettingsStore, StorageError},
     settings::SettingsMap,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::lock;
+use crate::{lock, packages::ExternalState};
 
-/// Where module settings live, and which modules are turned off. [`SqliteSettings`] in the app;
-/// [`MemorySettings`] in tests and when there's no database.
+/// The host's settings and approval store. The app uses [`SqliteSettings`].
+/// Tests and hosts without a database use [`MemorySettings`].
 pub trait SettingsBackend: Send + Sync {
     fn load(&self, module: &ModuleId, scope: SettingsScope) -> Result<SettingsMap, StorageError>;
 
@@ -31,11 +31,29 @@ pub trait SettingsBackend: Send + Sync {
         values: &SettingsMap,
     ) -> Result<(), StorageError>;
 
-    /// The modules people turned off. A module is on until it is turned off.
+    /// Built-in modules are on until someone turns them off.
     fn disabled_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError>;
 
-    /// Keeps whether `module` is on.
+    /// Keeps whether a built-in `module` is on.
     fn set_module_enabled(&self, module: &ModuleId, enabled: bool) -> Result<(), StorageError>;
+
+    /// Missing state never implies permission to run an external module.
+    fn external_state(&self, id: &ModuleId) -> Result<Option<ExternalState>, StorageError> {
+        Err(StorageError::Denied {
+            reason: format!("This settings backend cannot read approval for `{id}`."),
+        })
+    }
+
+    /// Replace the entire approval and on/off choice together. Uninstall passes `None`.
+    fn save_external_state(
+        &self,
+        id: &ModuleId,
+        _state: Option<&ExternalState>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Denied {
+            reason: format!("This settings backend cannot save approval for `{id}`."),
+        })
+    }
 
     /// Lets go of the file the settings are in, if they're in one: the host they were for has shut
     /// down. Reading or saving any fails from then on.
@@ -65,9 +83,24 @@ fn db_error(err: rusqlite::Error) -> StorageError {
     }
 }
 
+fn decode_grants(id: &ModuleId, json: &str) -> Result<Vec<Capability>, StorageError> {
+    let invalid = || StorageError::Corrupt {
+        message: format!("The approved access for `{id}` is invalid."),
+    };
+    let grants = serde_json::from_str::<Vec<Capability>>(json).map_err(|_| invalid())?;
+    // Only Bruk writes this column. Require exactly what our writer would have stored,
+    // including every field. The manifest decoder's defaults would otherwise turn a
+    // missing or misspelled `hosts` field into permission to reach any host.
+    if serde_json::to_string(&grants).map_err(|_| invalid())? != json {
+        return Err(invalid());
+    }
+    Capability::validate_all(id, &grants).map_err(|_| invalid())?;
+    Ok(grants)
+}
+
 /// Settings in Bruk's SQLite database, on a connection of their own.
 ///
-/// The table's project rows reference `projects`, so deleting a project through Bruk's own
+/// Project-scoped settings reference `projects`, so deleting a project through Bruk's own
 /// connection (which enforces foreign keys) deletes its module settings too.
 pub struct SqliteSettings {
     /// `None` once closed ([`SettingsBackend::close`]).
@@ -87,7 +120,7 @@ impl SqliteSettings {
         Ok(settings)
     }
 
-    /// Opens `bruk.db` at `path`, creating the table if it is missing.
+    /// Opens `bruk.db` at `path`, creating any missing tables.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         factory_types::self_host::database(path.as_ref());
         let conn = Connection::open(path).map_err(db_error)?;
@@ -101,9 +134,8 @@ impl SqliteSettings {
     fn with_connection(conn: Connection) -> Result<Self, StorageError> {
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(db_error)?;
-        // This connection only touches `module_settings`. It doesn't check that a project row
-        // exists (an in-memory or brand-new database has no `projects` table); Bruk's own
-        // connection enforces foreign keys, so deleting a project there still cascades here.
+        // A new database has no `projects` table. Bruk's main connection enforces foreign
+        // keys so deleting a project there still deletes its settings here.
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
              CREATE TABLE IF NOT EXISTS module_settings (
@@ -119,6 +151,12 @@ impl SqliteSettings {
                  module_id  TEXT PRIMARY KEY NOT NULL,
                  enabled    INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+             );
+             CREATE TABLE IF NOT EXISTS external_module_state (
+                 module_id     TEXT PRIMARY KEY NOT NULL,
+                 approved_json TEXT,
+                 enabled       INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                 updated_at    INTEGER NOT NULL DEFAULT (unixepoch())
              );",
         )
         .map_err(db_error)?;
@@ -220,6 +258,76 @@ impl SettingsBackend for SqliteSettings {
         })
     }
 
+    fn external_state(&self, id: &ModuleId) -> Result<Option<ExternalState>, StorageError> {
+        let row = self.with_conn(|conn| {
+            conn.prepare_cached(
+                "SELECT approved_json, enabled FROM external_module_state WHERE module_id = ?1",
+            )
+            .map_err(db_error)?
+            .query_row([id.as_str()], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()
+            .map_err(db_error)
+        })?;
+        let Some((approved_json, enabled)) = row else {
+            return Ok(None);
+        };
+        // SQLite's bool conversion would treat *any* nonzero value as on.
+        let enabled = match enabled {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(StorageError::Corrupt {
+                    message: format!("The on/off choice for `{id}` is invalid."),
+                });
+            }
+        };
+        // SQL NULL means no approval. An empty JSON array means an approved module
+        // that needs no host services.
+        let approved = approved_json
+            .as_deref()
+            .map(|json| decode_grants(id, json))
+            .transpose()?;
+        Ok(Some(ExternalState { approved, enabled }))
+    }
+
+    fn save_external_state(
+        &self,
+        id: &ModuleId,
+        state: Option<&ExternalState>,
+    ) -> Result<(), StorageError> {
+        let Some(state) = state else {
+            return self.with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM external_module_state WHERE module_id = ?1",
+                    [id.as_str()],
+                )
+                .map(drop)
+                .map_err(db_error)
+            });
+        };
+        let grants = state
+            .approved
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| StorageError::Io {
+                message: err.to_string(),
+            })?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO external_module_state (module_id, approved_json, enabled)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (module_id) DO UPDATE SET approved_json = excluded.approved_json,
+                 enabled = excluded.enabled, updated_at = unixepoch()",
+                params![id.as_str(), grants, state.enabled],
+            )
+            .map(drop)
+            .map_err(db_error)
+        })
+    }
+
     fn close(&self) {
         lock(&self.conn).take();
     }
@@ -230,6 +338,7 @@ impl SettingsBackend for SqliteSettings {
 pub struct MemorySettings {
     values: Mutex<BTreeMap<(ModuleId, SettingsScope), SettingsMap>>,
     disabled: Mutex<BTreeSet<ModuleId>>,
+    external: Mutex<BTreeMap<ModuleId, ExternalState>>,
 }
 
 impl MemorySettings {
@@ -266,6 +375,24 @@ impl SettingsBackend for MemorySettings {
             disabled.remove(module);
         } else {
             disabled.insert(module.clone());
+        }
+        Ok(())
+    }
+
+    fn external_state(&self, id: &ModuleId) -> Result<Option<ExternalState>, StorageError> {
+        Ok(lock(&self.external).get(id).cloned())
+    }
+
+    fn save_external_state(
+        &self,
+        id: &ModuleId,
+        state: Option<&ExternalState>,
+    ) -> Result<(), StorageError> {
+        let mut external = lock(&self.external);
+        if let Some(state) = state {
+            external.insert(id.clone(), state.clone());
+        } else {
+            external.remove(id);
         }
         Ok(())
     }
@@ -355,6 +482,147 @@ mod tests {
         );
         assert!(store.disabled_modules().is_err());
         assert!(store.set_module_enabled(&codex, false).is_err());
+        assert!(store.external_state(&codex).is_err());
+        assert!(store.save_external_state(&codex, None).is_err());
+    }
+
+    #[test]
+    fn module_settings_cannot_create_or_change_external_approval() {
+        let stores: [Arc<dyn SettingsBackend>; 2] = [
+            Arc::new(MemorySettings::new()),
+            Arc::new(SqliteSettings::open_in_memory().unwrap()),
+        ];
+        let id = ModuleId::from_static("acme.demo");
+        let other = ModuleId::from_static("acme.other");
+        let forged = values(&[
+            ("approved", json!([{"kind":"secrets"}])),
+            ("enabled", json!(true)),
+        ]);
+        for store in stores {
+            let module = ModuleSettings::new(id.clone(), store.clone());
+            module.save(SettingsScope::Global, &forged).unwrap();
+            store.set_module_enabled(&id, true).unwrap();
+            assert_eq!(store.external_state(&id).unwrap(), None);
+
+            // An approved module can require no grants. Revoking approval is distinct
+            // from turning the module off, and neither erases the other choice.
+            for state in [
+                ExternalState {
+                    approved: Some(vec![]),
+                    enabled: true,
+                },
+                ExternalState {
+                    approved: Some(vec![Capability::Storage]),
+                    enabled: false,
+                },
+                ExternalState {
+                    approved: None,
+                    enabled: false,
+                },
+            ] {
+                store.save_external_state(&id, Some(&state)).unwrap();
+                module.save(SettingsScope::Global, &forged).unwrap();
+                assert_eq!(store.external_state(&id).unwrap(), Some(state));
+                assert_eq!(store.external_state(&other).unwrap(), None);
+                assert!(store.disabled_modules().unwrap().is_empty());
+            }
+            store.save_external_state(&id, None).unwrap();
+            assert_eq!(store.external_state(&id).unwrap(), None);
+            assert_eq!(module.load(SettingsScope::Global).unwrap(), forged);
+        }
+    }
+
+    #[test]
+    fn external_approval_and_on_off_choice_belong_to_the_active_profile() {
+        use factory_config::{HomeEnvironment, profile::Launch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let release = Launch::isolated_release(HomeEnvironment {
+            env_override: Some(root.join("release")),
+            default_root: root.join("default"),
+            locator_path: root.join("support/Bruk/location"),
+            cache_dir: root.join("cache"),
+        })
+        .unwrap();
+        let named = Launch::isolated_dev(root, Some("fixture")).unwrap();
+        let fresh = || Launch::isolated_dev(root, None).unwrap();
+        let open =
+            |launch: &Launch| SqliteSettings::for_profile(launch.profile().unwrap()).unwrap();
+        let id = ModuleId::from_static("acme.demo");
+        let release_grant = ExternalState {
+            approved: Some(vec![Capability::network(["a.test"]), Capability::process()]),
+            enabled: false,
+        };
+        let dev_grant = ExternalState {
+            approved: Some(vec![Capability::process_with_login_shell_path()]),
+            enabled: true,
+        };
+        open(&release)
+            .save_external_state(&id, Some(&release_grant))
+            .unwrap();
+        assert_eq!(open(&named).external_state(&id).unwrap(), None);
+        open(&named)
+            .save_external_state(&id, Some(&dev_grant))
+            .unwrap();
+
+        let session = open(&fresh());
+        assert_eq!(session.external_state(&id).unwrap(), None);
+        session.save_external_state(&id, Some(&dev_grant)).unwrap();
+        assert_eq!(open(&fresh()).external_state(&id).unwrap(), None);
+        assert_eq!(
+            open(&release).external_state(&id).unwrap(),
+            Some(release_grant)
+        );
+        assert_eq!(open(&named).external_state(&id).unwrap(), Some(dev_grant));
+    }
+
+    #[test]
+    fn unreadable_grants_or_on_off_choice_never_authorize_a_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bruk.db");
+        let store = SqliteSettings::open(&path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        let id = ModuleId::from_static("acme.demo");
+        for raw in [
+            "broken",
+            "null",
+            r#"[{"kind":"future"}]"#,
+            r#"[{"kind":"network","host":["example.org"]}]"#,
+            r#"[{"kind":"network","hosts":["example.org"],"hosts":[]}]"#,
+            r#"[{"kind":"network"}]"#,
+            r#"[{"kind":"network","hosts":["https://invalid"]}]"#,
+            r#"[{"kind":"storage","future":true}]"#,
+        ] {
+            db.execute(
+                "INSERT OR REPLACE INTO external_module_state (module_id, approved_json, enabled)
+                 VALUES (?1, ?2, 1)",
+                params![id.as_str(), raw],
+            )
+            .unwrap();
+            assert!(
+                matches!(store.external_state(&id), Err(StorageError::Corrupt { .. })),
+                "{raw}"
+            );
+        }
+        db.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE external_module_state SET approved_json = '[]', enabled = 2;",
+        )
+        .unwrap();
+        assert!(matches!(
+            store.external_state(&id),
+            Err(StorageError::Corrupt { .. })
+        ));
+
+        db.execute_batch("DROP TABLE external_module_state")
+            .unwrap();
+        assert!(matches!(
+            store.external_state(&id),
+            Err(StorageError::Io { .. })
+        ));
+        assert!(store.save_external_state(&id, None).is_err());
+        assert!(store.disabled_modules().unwrap().is_empty());
     }
 
     #[test]

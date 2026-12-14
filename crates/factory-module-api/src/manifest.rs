@@ -102,6 +102,21 @@ impl Capability {
         }
     }
 
+    /// Check the same constraints on a manifest's requests and on persisted grants.
+    pub fn validate_all(module: &ModuleId, capabilities: &[Self]) -> Result<(), ManifestError> {
+        for capability in capabilities {
+            if let Self::Network { hosts } = capability
+                && let Some(host) = hosts.iter().find(|host| !is_host_name(host))
+            {
+                return Err(ManifestError::InvalidNetworkHost {
+                    module: module.clone(),
+                    host: host.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `capabilities` cover `request`.
     pub fn granted(capabilities: &[Capability], request: CapabilityRequest<'_>) -> bool {
         capabilities
@@ -381,17 +396,7 @@ impl ModuleManifest {
         }
         crate::commands::validate(&self.id, &self.contributions)?;
         crate::views::validate(&self.id, &self.contributions)?;
-        for capability in &self.capabilities {
-            if let Capability::Network { hosts } = capability
-                && let Some(host) = hosts.iter().find(|host| !is_host_name(host))
-            {
-                return Err(ManifestError::InvalidNetworkHost {
-                    module: self.id.clone(),
-                    host: host.clone(),
-                });
-            }
-        }
-        Ok(())
+        Capability::validate_all(&self.id, &self.capabilities)
     }
 }
 

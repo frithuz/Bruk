@@ -4,43 +4,72 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use factory_module_api::{
-    CancelToken, Capability, CapabilityRequest, ModuleError, ModuleId, ProgressSink,
+    CancelToken, CapabilityRequest, ModuleError, ModuleManifest, ProgressSink, ViewId,
     secret::{SecretEnv, SecretString},
     services::{
         DiffSnapshot, DownloadOutcome, DownloadRequest, EnvironmentService, HttpError, HttpRequest,
-        HttpResponse, HttpService, Notification, NotificationService, PipedProcess, ProcessError,
-        ProcessOutput, ProcessService, ProcessSpec, ProjectSnapshot, RunSnapshot, SecretsService,
-        SessionEnvToken, SettingsScope, SettingsStore, StepOutput, StepSnapshot, StorageError,
-        StorageService, WorkspaceReadService,
+        HttpResponse, HttpService, LogLevel, LogService, Notification, NotificationService,
+        PipedProcess, ProcessError, ProcessOutput, ProcessService, ProcessSpec, ProjectSnapshot,
+        RunSnapshot, SecretsService, SessionEnvToken, SettingsScope, SettingsStore, StepOutput,
+        StepSnapshot, StorageError, StorageService, UiRefreshService, WorkspaceReadService,
     },
     settings::SettingsMap,
 };
 
-use crate::http::https_host;
+use crate::{SettingsBackend, http::https_host};
+
+pub(crate) struct ExternalAccess {
+    pub(crate) settings: Arc<dyn SettingsBackend>,
+    pub(crate) disconnected: CancelToken,
+    pub(crate) quit: CancelToken,
+}
 
 pub(crate) struct Gate {
-    module_id: ModuleId,
-    grants: Arc<[Capability]>,
+    manifest: ModuleManifest,
+    // Only the host constructs this. Never infer trust from a module ID.
+    external: Option<ExternalAccess>,
 }
 
 impl Gate {
-    pub(crate) fn new(module_id: ModuleId, grants: Arc<[Capability]>) -> Arc<Self> {
-        Arc::new(Self { module_id, grants })
+    pub(crate) fn new(manifest: &ModuleManifest, external: Option<ExternalAccess>) -> Arc<Self> {
+        Arc::new(Self {
+            manifest: manifest.clone(),
+            external,
+        })
+    }
+
+    // The manifest describes this connection, even if a replacement is on
+    // disk. Check the profile on every call and retire the old context at
+    // disconnect. A later approval must never revive a retired connection.
+    pub(crate) fn active(&self) -> Result<(), String> {
+        if let Some(access) = &self.external
+            && (access.disconnected.is_cancelled()
+                || access.quit.is_cancelled()
+                || !access
+                    .settings
+                    .external_state(&self.manifest.id)
+                    .is_ok_and(|state| state.is_some_and(|state| state.allows(&self.manifest))))
+        {
+            return Err("This module is inactive or needs approval in Settings › Modules.".into());
+        }
+        Ok(())
     }
 
     fn check(&self, request: CapabilityRequest<'_>) -> Result<(), String> {
-        if Capability::granted(&self.grants, request) {
+        self.authorize(request).inspect_err(|_| {
+            log::warn!(target: "bruk::modules", "module={} denied={}", self.manifest.id, request.describe());
+        })
+    }
+
+    // HTTP logs a single outcome for all hops, including denied redirects.
+    pub(crate) fn authorize(&self, request: CapabilityRequest<'_>) -> Result<(), String> {
+        self.active()?;
+        if self.manifest.grants(request) {
             return Ok(());
         }
-        log::warn!(
-            target: "bruk::modules",
-            "module={} denied={}",
-            self.module_id,
-            request.describe()
-        );
         Err(format!(
             "module `{}` can't do this without {}",
-            self.module_id,
+            self.manifest.id,
             request.describe()
         ))
     }
@@ -161,6 +190,7 @@ impl<T: EnvironmentService> EnvironmentService for Gated<T> {
         &self,
         token: &SessionEnvToken,
     ) -> Result<BTreeMap<String, String>, ModuleError> {
+        self.gate.active().map_err(ModuleError::denied)?;
         self.inner.project_plain_vars(token)
     }
 
@@ -252,5 +282,28 @@ impl<T: WorkspaceReadService> WorkspaceReadService for Gated<T> {
             .check(CapabilityRequest::WorkspaceRead)
             .map_err(ModuleError::denied)?;
         self.inner.run_diff()
+    }
+}
+
+impl<T: UiRefreshService> UiRefreshService for Gated<T> {
+    fn refresh_view(&self, view: &ViewId) -> Result<(), ModuleError> {
+        self.gate.active().map_err(ModuleError::denied)?;
+        self.inner.refresh_view(view)
+    }
+}
+
+impl<T: LogService> LogService for Gated<T> {
+    fn log(&self, level: LogLevel, target: &str, message: &str) {
+        if self.gate.active().is_ok() {
+            self.inner.log(level, target, message);
+        }
+    }
+
+    fn agent_startup(&self) -> Box<dyn Send> {
+        if self.gate.active().is_ok() {
+            self.inner.agent_startup()
+        } else {
+            Box::new(())
+        }
     }
 }

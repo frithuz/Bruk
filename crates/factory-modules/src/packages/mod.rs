@@ -15,8 +15,11 @@ use serde::Deserialize;
 
 use crate::BUILTIN_MODULE_IDS;
 
+mod access;
 #[cfg(test)]
 mod tests;
+
+pub use access::{AccessError, ExternalState, PackageReview};
 
 /// Under the active profile's `modules` directory, alongside per-module writable storage.
 pub const EXTERNAL_DIR: &str = "external";

@@ -16,9 +16,8 @@ use std::{
 
 use factory_config::{bruk_home::BrukHome, profile::Profile};
 use factory_module_api::{
-    AgentProviderId, CancelToken, Capability, HostInfo, HostServices, IssueSourceId, Module,
-    ModuleContext, ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler, ProgressSink,
-    ProviderLogins,
+    AgentProviderId, CancelToken, HostInfo, HostServices, IssueSourceId, Module, ModuleContext,
+    ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler, ProgressSink, ProviderLogins,
     agent::{
         AgentDescriptor, AgentProvider, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
         InstallStatus, SignInRequest,
@@ -273,10 +272,8 @@ pub(crate) struct Shared {
 impl Shared {
     /// The context a module gets: its id, the host's facts, and every service behind a check of
     /// the capabilities its manifest asks for.
-    fn context_for(&self, manifest: &ModuleManifest) -> ModuleContext {
+    fn context_for(&self, manifest: &ModuleManifest, gate: Arc<Gate>) -> ModuleContext {
         let id = manifest.id.clone();
-        let grants: Arc<[Capability]> = manifest.capabilities.clone().into();
-        let gate = Gate::new(id.clone(), grants.clone());
         let storage = Arc::new(HostStorageService::new(&self.modules_dir, &id));
         let process = HostProcessService::new(
             id.clone(),
@@ -286,7 +283,7 @@ impl Shared {
         .with_tool_path(self.tool_path.clone());
         let http = HostHttpService::new(
             id.clone(),
-            grants,
+            gate.clone(),
             Arc::clone(&storage),
             Arc::clone(&self.transport),
         );
@@ -327,14 +324,14 @@ impl Shared {
             .with_http(Arc::new(Gated::new(Arc::new(http), gate.clone())))
             .with_settings(Arc::new(Gated::new(Arc::new(settings), gate.clone())))
             .with_environment(Arc::new(Gated::new(Arc::new(environment), gate.clone())))
-            .with_log(Arc::new(HostLogService::new(
-                &id,
-                Arc::clone(&self.redactors),
+            .with_log(Arc::new(Gated::new(
+                Arc::new(HostLogService::new(&id, Arc::clone(&self.redactors))),
+                gate.clone(),
             )))
             .with_notifications(Arc::new(Gated::new(Arc::new(notifications), gate.clone())))
             .with_secrets(Arc::new(Gated::new(Arc::new(secrets), gate.clone())))
-            .with_workspace(Arc::new(Gated::new(Arc::new(workspace), gate)))
-            .with_ui_refresh(Arc::new(ui_refresh));
+            .with_workspace(Arc::new(Gated::new(Arc::new(workspace), gate.clone())))
+            .with_ui_refresh(Arc::new(Gated::new(Arc::new(ui_refresh), gate)));
         ModuleContext::new(id, self.host_info.clone(), services)
     }
 }
@@ -503,7 +500,7 @@ pub struct ModuleHost {
     /// The step types (`step.type`) of the modules that are on, by `<module id>/<step type id>`.
     step_types: RwLock<BTreeMap<String, LoadedStepType>>,
     /// One module is turned on or off at a time.
-    toggling: Mutex<()>,
+    pub(crate) toggling: Mutex<()>,
     status: Arc<StatusGenerations>,
     sign_ins: SignIns,
     /// What the quiet timeouts of sessions given no clock of their own read
@@ -651,7 +648,9 @@ impl ModuleHost {
         }
 
         let entry = ModuleEntry {
-            ctx: self.shared.context_for(&manifest),
+            ctx: self
+                .shared
+                .context_for(&manifest, Gate::new(&manifest, None)),
             manifest,
             module,
             activity: Arc::default(),
@@ -946,6 +945,32 @@ impl ModuleHost {
         self.agents
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Services for a verified external peer. Drop its access by cancelling
+    /// `disconnected` before closing or replacing the connection.
+    pub fn external_context(
+        &self,
+        package: &crate::packages::Package,
+        disconnected: CancelToken,
+    ) -> Result<ModuleContext, StorageError> {
+        if self.quit.is_cancelled()
+            || disconnected.is_cancelled()
+            || self.package_for_launch(package.id()).as_ref().ok() != Some(package)
+        {
+            return Err(StorageError::Denied {
+                reason: "This package is no longer approved and active.".into(),
+            });
+        }
+        let gate = Gate::new(
+            package.manifest(),
+            Some(crate::gate::ExternalAccess {
+                settings: self.shared.settings.clone(),
+                disconnected,
+                quit: self.quit.clone(),
+            }),
+        );
+        Ok(self.shared.context_for(package.manifest(), gate))
     }
 
     /// Read the active profile's static packages on a worker. Review and
