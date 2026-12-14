@@ -2044,6 +2044,98 @@ fn picked_model_state(temp: &TempDir) -> (AppState, ProjectId, ProjectId) {
     (s, web.id, api.id)
 }
 
+/// The picker and Start Fresh admit unchecked agents and inconclusive checks. A positive
+/// finding blocks even a preferred provider as soon as its module's reach is known (BRUK-265).
+#[test]
+fn a_new_chat_and_start_fresh_follow_the_same_provider_checks() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let (mut state, web, _) = picked_model_state(&temp);
+    let claude = AgentProviderId::from_static("claude");
+    let codex = AgentProviderId::from_static("codex");
+    let added = [claude.clone(), codex.clone()];
+    state
+        .core
+        .preferences
+        .agent_modules
+        .record_check("claude", AgentModuleCheck::NotInstalled);
+    let project = state.core.factory.project(web).unwrap().clone();
+    chat_in(&mut state, &project, "original", "Hello");
+    update_app_state(|s| s.set(state));
+
+    // Until the module host starts both stay offered. Codex has no check yet.
+    assert_eq!(crate::chat_provider_options(), added);
+    crate::agent_pages::set_module_agents(&added, &[]);
+    assert_eq!(crate::chat_provider_options(), std::slice::from_ref(&codex));
+    assert_eq!(crate::chat_new_provider().as_ref(), Some(&codex));
+    update_app_state(|s| {
+        s.chats.prepare_fresh_chat(s.core, s.settings, "original");
+        assert_eq!(s.chats.chat_new_provider.as_ref(), Some(&codex));
+        s.core.preferences.agent_modules.record_check(
+            "claude",
+            AgentModuleCheck::CheckFailed {
+                message: "timed out".to_owned(),
+            },
+        );
+    });
+    assert_eq!(crate::chat_provider_options(), added);
+    assert_eq!(crate::chat_new_provider(), Some(codex.clone()));
+    update_app_state(|s| {
+        s.core.note_found_signed_out(&codex);
+    });
+    assert_eq!(
+        crate::chat_provider_options(),
+        std::slice::from_ref(&claude)
+    );
+    assert_eq!(crate::chat_new_provider(), Some(claude));
+    assert_eq!(crate::chat_no_agent(), None);
+}
+
+#[test]
+fn losing_the_last_provider_drops_its_model_even_if_that_provider_comes_back() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let (state, _, _) = picked_model_state(&temp);
+    let claude = AgentProviderId::from_static("claude");
+    let codex = AgentProviderId::from_static("codex");
+    let (owner, ()) = create_root(crate::watch_chat_new_model_agent);
+    update_app_state(|s| s.set(state));
+    crate::agent_pages::set_module_agents(std::slice::from_ref(&claude), &[(codex, "Codex")]);
+    crate::set_chat_new_model(Some("claude-picked".to_owned()));
+    assert_eq!(crate::chat_new_model().as_deref(), Some("claude-picked"));
+    update_app_state(|s| {
+        s.core.note_found_signed_out(&claude);
+    });
+    assert_eq!(crate::chat_new_provider(), None);
+    assert_eq!(crate::chat_new_model(), None);
+    let Some(crate::NoChatAgent::Unavailable(locks)) = crate::chat_no_agent() else {
+        panic!("expected a reason for each provider");
+    };
+    assert!(matches!(
+        locks.as_slice(),
+        [
+            ChatLock::NeedsSignIn { .. },
+            ChatLock::Frozen(FrozenChat::ModuleOff { .. })
+        ]
+    ));
+    update_app_state(|s| {
+        s.core.note_agent_check(
+            &claude,
+            AgentModuleCheck::Ready {
+                version: "1.2.0".to_owned(),
+                account: None,
+                plan: None,
+            },
+            None,
+        );
+    });
+    assert_eq!(crate::chat_new_provider(), Some(claude));
+    assert_eq!(crate::chat_new_model(), None);
+    owner.dispose();
+}
+
 /// A model picked for a new chat goes to the agent it was picked for and no other (BRUK-103).
 /// Picked for Claude before Claude's module listed any models, it's Claude's; a new chat whose
 /// agent is Codex because another project is selected has Default, and starts without it; picking
@@ -2054,7 +2146,11 @@ fn a_model_picked_for_one_agent_goes_to_no_other() {
     let (mut s, web, api) = picked_model_state(&temp);
     let claude = AgentProviderId::from_static("claude");
     let codex = AgentProviderId::from_static("codex");
-    let provider = |s: &AppState| s.chats.resolved_chat_new_provider(&s.core, &s.settings);
+    let provider = |s: &AppState| {
+        s.chats
+            .resolved_chat_new_provider(&s.core, &s.settings)
+            .unwrap()
+    };
     let model = |s: &AppState| s.chats.resolved_chat_new_model(&s.core, &s.settings);
 
     // Picked for Claude, web's agent, before Claude's module listed any models: it stays Claude's.
@@ -2130,10 +2226,10 @@ fn a_new_chats_model_goes_back_to_default_once_its_agent_changes_on_its_own() {
 
     // api's default agent is Codex: Default, and back in web, Claude's new chat has Default too.
     update_app_state(|s| s.core.selected_project = Some(api));
-    assert_eq!(crate::chat_new_provider(), codex);
+    assert_eq!(crate::chat_new_provider().as_ref(), Some(&codex));
     assert_eq!(crate::chat_new_model(), None);
     update_app_state(|s| s.core.selected_project = Some(web));
-    assert_eq!(crate::chat_new_provider(), claude);
+    assert_eq!(crate::chat_new_provider().as_ref(), Some(&claude));
     assert_eq!(crate::chat_new_model(), None);
 
     // Claude removed, the new chat is Codex's with Default; added again, it's Claude's, still
@@ -2142,12 +2238,12 @@ fn a_new_chats_model_goes_back_to_default_once_its_agent_changes_on_its_own() {
     update_app_state(|s| {
         s.core.preferences.remove_agent_account(&claude).unwrap();
     });
-    assert_eq!(crate::chat_new_provider(), codex);
+    assert_eq!(crate::chat_new_provider().as_ref(), Some(&codex));
     assert_eq!(crate::chat_new_model(), None);
     update_app_state(|s| {
         s.core.preferences.add_agent_account(&claude);
     });
-    assert_eq!(crate::chat_new_provider(), claude);
+    assert_eq!(crate::chat_new_provider().as_ref(), Some(&claude));
     assert_eq!(crate::chat_new_model(), None);
 
     // Picked for Codex once it's the agent, it's Codex's.

@@ -134,9 +134,7 @@ impl Chats {
                 .map(|request| (chat_id, request));
         }
 
-        if let Some(refusal) = self.new_chat_refusal(core, settings) {
-            return Err(refusal);
-        }
+        let provider = self.new_chat_provider(core, settings)?;
         let seq = chat_registry()
             .lock()
             .map(|mut reg| {
@@ -167,7 +165,7 @@ impl Chats {
             id.clone(),
             project.id,
             project.name.clone(),
-            self.resolved_chat_new_provider(core, settings),
+            provider,
             agent,
             agent_name,
             self.resolved_chat_new_sandbox(core, settings),

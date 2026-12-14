@@ -1,14 +1,24 @@
 # Chats
 
-Next to workflows, each project has **Chats**: open-ended conversations with one of its agents
-(sidebar › project › Chats, or File › New Chat, ⌘T). A new chat picks a provider (one of the
-agents added in Settings › Providers whose module is on in Settings › Modules; with none added,
-it says to add one, and when every added agent's module is turned off, it says to turn one on), a
-model, an effort when the agent offers effort levels, an optional agent from the project's
-[definitions](../projects/definitions.md) (picking one switches to the provider and access it
-declares), what the agent may do (Read-only, Workspace write, Full access; changeable later), and
-where it works. When the choices can't start a chat, the composer says why (see
-[When a message can't be sent](#when-a-message-cant-be-sent)).
+Each project has **Chats** for open-ended conversations with its agents. Open Chats in the
+project's sidebar or choose File › New Chat (⌘T).
+
+**Provider** lists the agents you added in Settings › Providers. Bruk leaves out an agent if
+its module is off or failed to load, or its last check found it signed out, missing, still
+installing or unable to install. The list updates as checks finish. Agents stay available
+while Bruk starts up, before their first check, or if a check fails. You can also pick
+[Antigravity](../agents/google-antigravity.md#signing-in) with a saved sign-in method while
+its sign-in is still unknown.
+
+If your provider becomes unavailable, Bruk picks the project's default if available, then
+the first available provider in Settings. Your draft stays in place. If none are available,
+the list shows why and where to fix each one. See
+[When a message can't be sent](#when-a-message-cant-be-sent).
+
+You can pick a model, an effort level if offered, and an optional agent from the project's
+[definitions](../projects/definitions.md). Picking an agent applies its access setting and
+selects its provider if available. You can change access later. Choose where the agent works
+before sending your first message.
 
 - **Project checkout**: the agent works in your checkout, next to your own edits. A Read-only chat
   on Antigravity, which can't keep itself from writing, works in a throwaway copy of the checkout
@@ -27,10 +37,8 @@ where it works. When the choices can't start a chat, the composer says why (see
 See [Worktrees and changes](worktrees.md) for the Changes drawer, pruning merged worktrees and
 archiving chats.
 
-A model picked for a new chat goes only to the agent it was picked for: once the new chat's agent
-changes, whether another one is picked or not (its module turned off in Settings › Modules, the
-agent removed in Settings › Providers, a project with another default agent selected), the model
-goes back to Default, and stays there when that agent comes back.
+When the provider changes or becomes unavailable, the model goes back to **Default** and
+stays there even if the provider comes back.
 
 ## Messages
 
@@ -92,18 +100,18 @@ message to an agent whose module can't reopen conversations.
 When a message can't go, the reason shows in red under the message box, with what to do about it.
 Your message and its files stay in the composer.
 
-What Bruk can tell beforehand shows before you press Send, and Send is disabled meanwhile, with the
-reason as its tooltip; Return doesn't send either. Once the cause is fixed the reason goes away, and
-you can send. It says when:
+When Bruk already knows what would block your message, it disables Send and shows the reason
+in the button's tooltip too. Return won't send the message either. Once the cause is fixed,
+the reason goes away and you can send.
 
-- a new chat has no agent to pick: **Add an Agent** opens Settings › Providers, or **Open Modules**
-  opens Settings › Modules when every added agent's module is turned off;
-- the new chat's agent isn't signed in, isn't installed, is still installing or failed to install:
-  **Sign In**, **Install** or **Show Progress** opens the agent's page in Settings › Providers.
-  When its sign-in was refused, **Try Again** lets it be tried again;
-- no module Bruk loaded provides the new chat's agent: **Open Modules**, or pick another agent;
-- the new chat's agent doesn't offer the model picked: **Pick a Model** opens the Model picker;
-- Bruk is checking whether the chat's branch merged, to prune its worktree: try again in a moment.
+- If a new chat has no available provider, **Add an Agent** opens Settings › Providers if you
+  haven't added any. Otherwise, use the buttons in the Provider list. **Open Modules** opens
+  Settings › Modules to check on a disabled or missing module. **Sign In**, **Install** and
+  **Show Progress** open the agent's page in Settings › Providers. If a sign-in was refused,
+  **Try Again** lets Bruk try it again.
+- If the provider no longer offers the selected model, use **Pick a Model** to choose another.
+- If Bruk is checking whether the chat's branch merged before pruning its worktree, try again
+  in a moment.
 
 The rest shows once you press Send or Return: a file that can't be read or is too large (remove it
 to send the message), a chat whose saved messages can't be read, nothing written or attached, or

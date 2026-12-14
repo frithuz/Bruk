@@ -3,10 +3,11 @@
 use factory_chat::ChatWorkspace;
 use factory_config::ProjectSettings;
 use factory_module_api::settings::SelectChoice;
-use factory_types::{AgentProviderId, ProjectSandboxMode, ProviderLabel, default_provider};
+use factory_types::{AgentProviderId, ProjectSandboxMode, ProviderLabel};
 use factory_workflows::BrukCatalog;
 use nsh_core::prelude::*;
 
+use crate::chats::access::{ChatLock, FrozenChat};
 use crate::chats::{Chats, chats};
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::state::{Core, core};
@@ -22,40 +23,56 @@ impl ProjectSettingsState {
 }
 
 impl Core {
-    /// Whether new chats can pick `provider`: the user has added it, and its module isn't turned
-    /// off in Settings › Modules.
-    pub(super) fn chat_provider_allowed(&self, provider: &AgentProviderId) -> bool {
-        self.preferences.agent_account_for(provider).is_some()
-            && !crate::agent_pages::agent_turned_off(provider)
+    /// A provider can be picked unless a chat with its default model would already be locked.
+    /// In particular, an unknown sign-in or a failed check leaves it available (BRUK-265).
+    fn chat_provider_allowed(&self, provider: &AgentProviderId) -> bool {
+        self.chat_lock(provider, None).is_none()
     }
 
-    /// The agents new chats can pick, in Settings' order: the added ones whose module is on. An
-    /// added agent whose module is turned off comes back when it's turned on again.
-    fn chat_providers(&self) -> Vec<AgentProviderId> {
+    /// The agents a new chat can pick, in Settings' order.
+    fn chat_providers(&self) -> impl Iterator<Item = &AgentProviderId> {
         self.preferences
             .agent_accounts()
             .into_iter()
-            .map(|account| account.provider.clone())
-            .filter(|provider| !crate::agent_pages::agent_turned_off(provider))
-            .collect()
+            .map(|account| &account.provider)
+            .filter(|provider| self.chat_provider_allowed(provider))
     }
 
-    /// Why a new chat has no agent to pick, when it has none.
-    pub(super) fn no_chat_agent(&self) -> Option<NoChatAgent> {
-        if !self.chat_providers().is_empty() {
-            return None;
-        }
-        let added: Vec<AgentProviderId> = self
-            .preferences
-            .agent_accounts()
+    /// The last pick (the original chat's provider for Start Fresh), then the project default,
+    /// then the first available agent in Settings.
+    pub(super) fn runnable_chat_provider(
+        &self,
+        settings: Option<&ProjectSettings>,
+        preferred: Option<&AgentProviderId>,
+    ) -> Option<AgentProviderId> {
+        preferred
             .into_iter()
-            .map(|account| account.provider.clone())
-            .collect();
-        Some(if added.is_empty() {
+            .chain(settings.map(|settings| &settings.default_provider))
+            .find(|provider| self.chat_provider_allowed(provider))
+            .or_else(|| self.chat_providers().next())
+            .cloned()
+    }
+
+    /// Called when there is no runnable provider. Keep each reason with its own fix, except
+    /// when a single trip to Settings › Modules lets the user turn any of them back on.
+    pub(super) fn unavailable_chat_agents(&self) -> NoChatAgent {
+        let mut locks = Vec::new();
+        let mut off = Vec::new();
+        for account in self.preferences.agent_accounts() {
+            if let Some(lock) = self.chat_lock(&account.provider, None) {
+                if matches!(lock, ChatLock::Frozen(FrozenChat::ModuleOff { .. })) {
+                    off.push(account.provider.clone());
+                }
+                locks.push(lock);
+            }
+        }
+        if locks.is_empty() {
             NoChatAgent::NoneAdded
+        } else if off.len() == locks.len() {
+            NoChatAgent::ModulesOff(off)
         } else {
-            NoChatAgent::ModulesOff(added)
-        })
+            NoChatAgent::Unavailable(locks)
+        }
     }
 }
 
@@ -66,15 +83,17 @@ pub enum NoChatAgent {
     NoneAdded,
     /// The agents added, every one of them with its module turned off in Settings › Modules.
     ModulesOff(Vec<AgentProviderId>),
+    /// Why each added provider is unavailable, in Settings' order.
+    Unavailable(Vec<ChatLock>),
 }
 
 impl NoChatAgent {
     /// What to do to start a chat, as the new chat and its composer say it: `"Turn on Claude's
-    /// module in Settings › Modules to start a chat"`.
+    /// module in Settings › Modules to start a chat."`.
     pub fn message(&self) -> String {
         match self {
             Self::NoneAdded => {
-                "Add an agent in Settings \u{203a} Providers to start a chat".to_owned()
+                "Add an agent in Settings \u{203a} Providers to start a chat.".to_owned()
             }
             Self::ModulesOff(agents) => {
                 let modules: Vec<String> = agents
@@ -86,31 +105,27 @@ impl NoChatAgent {
                     Some((last, [])) => last.clone(),
                     Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
                 };
-                format!("Turn on {modules} module in Settings \u{203a} Modules to start a chat")
+                format!("Turn on {modules} module in Settings \u{203a} Modules to start a chat.")
             }
+            Self::Unavailable(locks) => match locks.as_slice() {
+                [lock] => lock.new_chat_message(),
+                _ => "Set up one of the providers above to start a chat.".to_owned(),
+            },
         }
     }
 }
 
 impl Chats {
-    /// The agent the next new chat uses: the one picked last, else the project's default, else
-    /// the first one added, each only while it's added and its module is on.
+    /// The agent the next new chat uses, if any.
     pub(crate) fn resolved_chat_new_provider(
         &self,
         core: &Core,
         settings_state: &ProjectSettingsState,
-    ) -> AgentProviderId {
-        self.chat_new_provider
-            .clone()
-            .filter(|p| core.chat_provider_allowed(p))
-            .or_else(|| {
-                settings_state
-                    .selected_project_settings(core)
-                    .map(|settings| settings.default_provider.clone())
-                    .filter(|p| core.chat_provider_allowed(p))
-            })
-            .or_else(|| core.chat_providers().into_iter().next())
-            .unwrap_or_else(default_provider)
+    ) -> Option<AgentProviderId> {
+        core.runnable_chat_provider(
+            settings_state.selected_project_settings(core),
+            self.chat_new_provider.as_ref(),
+        )
     }
 
     pub(crate) fn resolved_chat_new_sandbox(
@@ -146,7 +161,7 @@ impl Chats {
         core: &Core,
         settings: &ProjectSettingsState,
     ) -> Option<String> {
-        let levels = core.effort_levels(&self.resolved_chat_new_provider(core, settings));
+        let levels = core.effort_levels(&self.resolved_chat_new_provider(core, settings)?);
         self.chat_new_effort
             .clone()
             .filter(|e| levels.iter().any(|level| level.value == *e))
@@ -159,7 +174,10 @@ impl Chats {
         core: &Core,
         settings: &ProjectSettingsState,
     ) -> Vec<(String, String)> {
-        core.effort_levels(&self.resolved_chat_new_provider(core, settings))
+        let Some(provider) = self.resolved_chat_new_provider(core, settings) else {
+            return Vec::new();
+        };
+        core.effort_levels(&provider)
             .iter()
             .filter(|level| level.value != AGENT_DEFAULT_EFFORT)
             .map(|level| (level.value.clone(), effort_name(level)))
@@ -195,7 +213,7 @@ impl Chats {
         settings: &ProjectSettingsState,
     ) -> Option<String> {
         let picked = self.chat_new_model.as_ref()?;
-        (picked.provider == self.resolved_chat_new_provider(core, settings))
+        (picked.provider == self.resolved_chat_new_provider(core, settings)?)
             .then(|| picked.model.clone())
     }
 
@@ -207,18 +225,14 @@ impl Chats {
         settings: &ProjectSettingsState,
         model: Option<String>,
     ) {
-        self.chat_new_model = model
-            .filter(|m| !m.trim().is_empty())
-            .map(|model| PickedModel {
-                provider: self.resolved_chat_new_provider(core, settings),
-                model,
-            });
+        self.chat_new_model = model.filter(|m| !m.trim().is_empty()).and_then(|model| {
+            let provider = self.resolved_chat_new_provider(core, settings)?;
+            Some(PickedModel { provider, model })
+        });
     }
 
-    /// Drops the picked model once the next new chat's agent isn't the one it was picked for,
-    /// which happens without anyone picking another agent: its module turned off, the agent
-    /// removed in Settings › Providers, a project with another default agent selected. Dropped,
-    /// it doesn't come back with that agent. Whether there was one to drop.
+    /// Drops the model if the provider changed or disappeared, even when no replacement is
+    /// available. The model stays at Default if the provider comes back.
     pub(crate) fn drop_chat_new_model_of_another_agent(
         &mut self,
         core: &Core,
@@ -228,12 +242,13 @@ impl Chats {
             return false;
         }
         if let Some(picked) = self.chat_new_model.take() {
+            let provider = self.resolved_chat_new_provider(core, settings);
             log::info!(
                 target: "bruk::chat",
                 "chat.new_model_dropped model={} picked_for={} provider={}",
                 picked.model,
                 picked.provider.label(),
-                self.resolved_chat_new_provider(core, settings).label()
+                provider.as_ref().map_or_else(|| "none".to_owned(), ProviderLabel::label)
             );
         }
         true
@@ -247,7 +262,7 @@ impl Chats {
         settings: &ProjectSettingsState,
         provider: AgentProviderId,
     ) {
-        if self.resolved_chat_new_provider(core, settings) != provider {
+        if self.resolved_chat_new_provider(core, settings).as_ref() != Some(&provider) {
             self.chat_new_model = None;
             self.chat_new_effort = None;
         }
@@ -285,15 +300,19 @@ impl Chats {
     }
 }
 
-/// Providers a new chat can talk to: the agents added in Settings whose module is on, in
-/// Settings' order. Follows modules being turned on and off.
+/// Providers a new chat can talk to, in Settings' order. Follows modules and agent checks.
 pub fn chat_provider_options() -> Vec<AgentProviderId> {
-    core().with(Core::chat_providers)
+    core().with(|core| core.chat_providers().cloned().collect())
 }
 
 /// Why a new chat has no agent to pick, when `chat_provider_options` is empty.
 pub fn chat_no_agent() -> Option<NoChatAgent> {
-    core().with(Core::no_chat_agent)
+    core().with(|core| {
+        core.chat_providers()
+            .next()
+            .is_none()
+            .then(|| core.unavailable_chat_agents())
+    })
 }
 
 /// The selected project's agents as `(reference, name)`. An agent a module adds carries the
@@ -323,7 +342,7 @@ pub fn chat_agent_options() -> Vec<(String, String)> {
     })
 }
 
-pub fn chat_new_provider() -> AgentProviderId {
+pub fn chat_new_provider() -> Option<AgentProviderId> {
     core().with(|core| {
         chats().with(|chats| {
             project_settings().with(|settings| chats.resolved_chat_new_provider(core, settings))
@@ -349,8 +368,9 @@ pub fn chat_model_options() -> Vec<(String, String)> {
     core().with(|core| {
         chats().with(|chats| {
             project_settings().with(|settings| {
-                core.preferences
-                    .agent_account_for(&chats.resolved_chat_new_provider(core, settings))
+                chats
+                    .resolved_chat_new_provider(core, settings)
+                    .and_then(|provider| core.preferences.agent_account_for(&provider))
                     .map(|account| {
                         account
                             .available_models
@@ -419,11 +439,8 @@ pub fn set_chat_new_model(model: Option<String>) {
     });
 }
 
-/// Puts the next new chat's model back to Default once its agent changes without anyone picking
-/// another one (its module turned off in Settings › Modules, the agent removed in Settings ›
-/// Providers, a project with another default agent selected), as picking another agent does, so
-/// a model picked for one agent never goes to another and doesn't come back with its agent
-/// (BRUK-103). Call it once, from inside the window.
+/// Resets the model when a provider check, module, account or project change switches the
+/// new chat's provider or leaves it without one (BRUK-103, BRUK-265). Call once in the window.
 pub fn watch_chat_new_model_agent() {
     effect(move || {
         let stale = core().with(|core| {

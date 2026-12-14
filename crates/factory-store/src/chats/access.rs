@@ -20,7 +20,7 @@
 //! last message again when its last turn failed.
 
 use factory_chat::{ChatSession, ChatSessionSummary, UnreadableProvider};
-use factory_config::{AgentModuleCheck, ProjectSettings};
+use factory_config::AgentModuleCheck;
 use factory_types::{AgentProviderId, ProjectId, ProviderLabel};
 use nsh_core::prelude::*;
 
@@ -205,7 +205,7 @@ impl ChatLock {
     /// What can't be reached, and why when the agent's module says, as the banners say it:
     /// `"Claude isn't signed in. Claude signs in with Amazon Bedrock, but its AWS region isn't
     /// set: …"`, with no full stop at the end, for what to do to follow.
-    pub(crate) fn explained_cause(&self) -> String {
+    pub fn explained_cause(&self) -> String {
         let cause = self.cause();
         match self.why() {
             Some(why) => format!("{cause}. {}", why.trim_end_matches('.')),
@@ -259,6 +259,9 @@ impl ChatLock {
                 "{} doesn't offer the model {model}. Pick another model.",
                 provider.label()
             ),
+            Self::Frozen(FrozenChat::NoModule(_)) => {
+                format!("{cause}. Open Settings › Modules to see why.")
+            }
             Self::Frozen(_) => format!("{cause}. Pick another agent."),
             Self::NeedsSignIn { reason, .. } => match reason {
                 SignInNeeded::SignedOut => format!(
@@ -429,27 +432,6 @@ impl Core {
             })
         })
     }
-
-    /// The agent Start Fresh gives the new chat for a frozen chat with `own`: its own when it can
-    /// run, else its project's default (`settings`), else the first agent added that can.
-    fn runnable_chat_provider(
-        &self,
-        settings: Option<&ProjectSettings>,
-        own: &AgentProviderId,
-    ) -> Option<AgentProviderId> {
-        let can_run = |provider: &AgentProviderId| {
-            self.chat_provider_allowed(provider) && self.chat_lock(provider, None).is_none()
-        };
-        std::iter::once(own.clone())
-            .chain(settings.map(|settings| settings.default_provider.clone()))
-            .chain(
-                self.preferences
-                    .agent_accounts()
-                    .into_iter()
-                    .map(|account| account.provider.clone()),
-            )
-            .find(can_run)
-    }
 }
 
 /// Why the open chat can't be sent to, if it can't. An archived chat has a banner of its own.
@@ -514,7 +496,7 @@ impl Chats {
             .factory
             .project(pid)
             .and_then(|project| settings.project_settings.get(&project.name));
-        let runnable = core.runnable_chat_provider(project_settings, &provider);
+        let runnable = core.runnable_chat_provider(project_settings, Some(&provider));
         log::info!(
             target: "bruk::chat",
             "chat.start_fresh chat_id={id} provider={} new_provider={}",
@@ -671,7 +653,7 @@ mod tests {
         assert_eq!(missing.action(), Some(ChatLockAction::OpenModules));
         assert_eq!(
             missing.new_chat_message(),
-            "No module Bruk loaded provides Claude. Pick another agent."
+            "No module Bruk loaded provides Claude. Open Settings › Modules to see why."
         );
 
         // Nothing gives back a model the agent no longer lists: only Start Fresh.

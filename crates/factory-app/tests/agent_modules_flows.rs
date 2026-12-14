@@ -4710,6 +4710,140 @@ fn a_new_chat_offers_only_the_agents_whose_module_is_on() {
     assert!(app.screen().matches("id:chat-new-provider-codex").unwrap());
 }
 
+/// With no provider available, each reason leads to the right page. Installing a provider
+/// with an existing login and signing it out again change the open picker (BRUK-265).
+#[test]
+fn a_new_chat_shows_each_fix_and_follows_install_and_sign_out() {
+    let claude = Fake::ready();
+    claude.state().installed = None;
+    let antigravity = Fake::ready_as("antigravity", "Antigravity");
+    antigravity.state().account = None;
+    let _modules = with_fakes(&[&claude, &antigravity]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("no-provider");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    add_agents(
+        &db_path,
+        &[
+            AgentProviderId::from_static("claude"),
+            AgentProviderId::from_static("antigravity"),
+        ],
+    );
+    let mut app = start_with_db(db_path.clone());
+    open_chats_for(&mut app, "no-provider", &repo_dir);
+    app.wait_for_within(
+        "id:chat-new-no-agents >> text:Claude isn't installed.",
+        WAIT,
+    )
+    .unwrap();
+    app.wait_for_within(
+        "id:chat-new-no-agents >> text:Antigravity isn't signed in.",
+        WAIT,
+    )
+    .unwrap();
+    assert!(!app.screen().matches("id:chat-new-model").unwrap());
+    assert!(!app.screen().enabled("id:chat-send-btn").unwrap());
+    let layout = Layout::of(app.screen());
+    layout.assert_inside("id:chat-new-fix-0", "id:chat-new-provider-group");
+    layout.assert_inside("id:chat-new-fix-1", "id:chat-new-provider-group");
+    app.type_text("id:chat-composer-input", "Keep my draft")
+        .unwrap();
+
+    // Each button targets the provider beside it, even when the other page was just open.
+    app.press("id:chat-new-fix-1").unwrap();
+    app.wait_for_within("id:prefs-antigravity-module-api-key-key", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.press("id:chat-new-fix-0").unwrap();
+    app.wait_for_within("id:prefs-claude-module-install-button", WAIT)
+        .unwrap();
+    press_for(
+        &mut app,
+        "id:prefs-claude-module-install-button",
+        "id:prefs-claude-module-install-progress",
+    );
+    claude.state().finish_install = true;
+    app.wait_for_within("Claude 1.2.0 is installed.", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.wait_for_within("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:chat-new-provider-antigravity")
+            .unwrap()
+    );
+    assert!(!app.screen().matches("id:chat-new-no-agents").unwrap());
+    wait_not_refused(&mut app);
+
+    sign_claude_out(&mut app, &db_path);
+    app.wait_for_within(
+        "id:chat-new-no-agents >> text:Claude isn't signed in.",
+        WAIT,
+    )
+    .unwrap();
+    assert!(!app.screen().matches("id:chat-new-provider-claude").unwrap());
+    app.press("id:chat-new-fix-0").unwrap();
+    sign_in_with_key(&mut app, &claude);
+    app.press_window_close("preferences").unwrap();
+    app.wait_for_within("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    wait_not_refused(&mut app);
+    app.press("id:chat-send-btn").unwrap();
+    wait_for_event(&mut app, |event| {
+        matches!(event, AppEvent::ChatTurnEnded { .. })
+    });
+    assert_eq!(claude.prompt_texts(), ["Keep my draft"]);
+}
+
+/// A successful turn isn't a prerequisite for picking Antigravity. When the selected provider
+/// signs out, the draft goes to Antigravity with its own default model (BRUK-265, BRUK-103).
+#[test]
+fn a_new_chat_falls_back_to_antigravity_with_an_unknown_sign_in() {
+    let claude = Fake::ready();
+    claude.state().models = vec![SelectChoice::new("fake-model-9", "Fake Model 9")];
+    let antigravity = Fake::ready_as("antigravity", "Antigravity");
+    antigravity.state().unverified = true;
+    let _modules = with_fakes(&[&claude, &antigravity]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("unknown-login");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    add_agents(
+        &db_path,
+        &[
+            AgentProviderId::from_static("claude"),
+            AgentProviderId::from_static("antigravity"),
+        ],
+    );
+    let mut app = start_with_db(db_path.clone());
+    wait_for_event(&mut app, |event| {
+        matches!(event, AppEvent::AgentCheckLanded { agent, status: AgentModuleCheck::SignInUnknown { .. } }
+            if agent.as_str() == "antigravity")
+    });
+    wait_for_claude_check(&mut app, |check| *check == ready_as("me@example.com"));
+    open_chats_for(&mut app, "unknown-login", &repo_dir);
+    app.wait_for_within("id:chat-new-provider-antigravity", WAIT)
+        .unwrap();
+    app.press("id:chat-new-provider-claude").unwrap();
+    pick_fake_model_9(&mut app);
+    sign_claude_out(&mut app, &db_path);
+    app.wait_for_gone("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    app.wait_for_within("Default (provider default)", WAIT)
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:chat-new-provider-antigravity")
+            .unwrap()
+    );
+    assert!(!app.shows("Fake Model 9"));
+    send_and_wait(&mut app, &antigravity, "Hello there", 1);
+    assert!(claude.prompt_texts().is_empty());
+    assert_eq!(session_models(&antigravity), [Some("opus".to_owned())]);
+}
+
 // ---- Why Send is refused (BRUK-266) ----------------------------------------------------------
 
 /// Waits until the composer says `message`, which the last press of Send or Return found.
@@ -4764,6 +4898,11 @@ fn a_new_chat_whose_agent_isnt_signed_in_says_so_under_the_composer_and_offers_t
 
     let reason = "Antigravity isn't signed in. Sign in on its page in Settings \u{203a} Providers to chat with it.";
     wait_refused_ahead(&mut app, reason);
+    assert!(
+        !app.screen()
+            .matches("id:chat-new-provider-antigravity")
+            .unwrap()
+    );
     app.type_text("id:chat-composer-input", "Hello there")
         .unwrap();
     app.submit("id:chat-composer-input").unwrap();
@@ -4788,6 +4927,8 @@ fn a_new_chat_whose_agent_isnt_signed_in_says_so_under_the_composer_and_offers_t
         .unwrap();
     app.press_window_close("preferences").unwrap();
     wait_not_refused(&mut app);
+    app.wait_for_within("id:chat-new-provider-antigravity", WAIT)
+        .unwrap();
     app.press("id:chat-send-btn").unwrap();
     wait_until(&mut app, "Antigravity getting the message", || {
         antigravity

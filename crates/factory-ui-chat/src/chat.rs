@@ -636,9 +636,8 @@ fn setup_field_label(label: &'static str) -> impl IntoElement {
 }
 
 fn provider_and_model_card(picking_model: Signal<bool>) -> impl IntoElement {
-    // Only agents that offer effort levels get the picker. Read on its own, so that picking a model
-    // leaves the Model picker it was picked in, which closes its list.
-    let has_effort = computed(|| !store::chat_effort_options().is_empty());
+    let providers = computed(store::chat_provider_options);
+    let has_provider = computed(move || !providers.with(Vec::is_empty));
     view()
         .test_id("chat-new-provider-group")
         .rounded(px(12.0))
@@ -652,100 +651,62 @@ fn provider_and_model_card(picking_model: Signal<bool>) -> impl IntoElement {
                 .py(px(12.0))
                 .gap(px(8.0))
                 .child(setup_section_heading("PROVIDER"))
-                .child(provider_radio_group()),
+                .child(provider_radio_group(providers)),
         )
-        .child(
-            view()
-                .px(px(14.0))
-                .py(px(11.0))
-                .border_t_1()
-                .border_color(palette::divider_color())
-                .bg(palette::card_inset_bg())
-                .child(dynamic(move || {
-                    if has_effort.get() {
-                        view()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(10.0))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(4.0))
-                                    .child(setup_field_label("Model"))
-                                    .child(model_picker(picking_model)),
-                            )
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(4.0))
-                                    .child(setup_field_label("Effort"))
-                                    .child(effort_picker()),
-                            )
-                            .into_element()
-                    } else {
-                        view()
-                            .gap(px(4.0))
-                            .child(setup_field_label("Model"))
-                            .child(model_picker(picking_model))
-                            .into_element()
-                    }
-                })),
-        )
+        .child(when(
+            move || has_provider.get(),
+            move || model_and_effort(picking_model),
+        ))
 }
 
-fn provider_radio_group() -> impl IntoElement {
-    let providers = computed(store::chat_provider_options);
+fn model_and_effort(picking_model: Signal<bool>) -> impl IntoElement {
+    // Only agents that offer effort levels get the picker. Read on its own, so that picking a model
+    // leaves the Model picker it was picked in, which closes its list.
+    let has_effort = computed(|| !store::chat_effort_options().is_empty());
+    view()
+        .px(px(14.0))
+        .py(px(11.0))
+        .border_t_1()
+        .border_color(palette::divider_color())
+        .bg(palette::card_inset_bg())
+        .child(dynamic(move || {
+            if has_effort.get() {
+                view()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(4.0))
+                            .child(setup_field_label("Model"))
+                            .child(model_picker(picking_model)),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(4.0))
+                            .child(setup_field_label("Effort"))
+                            .child(effort_picker()),
+                    )
+                    .into_element()
+            } else {
+                view()
+                    .gap(px(4.0))
+                    .child(setup_field_label("Model"))
+                    .child(model_picker(picking_model))
+                    .into_element()
+            }
+        }))
+}
+
+fn provider_radio_group(providers: Memo<Vec<AgentProviderId>>) -> impl IntoElement {
     view().test_id("chat-new-provider").child(dynamic(move || {
         let providers = providers.get();
         if providers.is_empty() {
-            // No agent added says where to add one; every added agent's module turned off, where
-            // to turn one on.
-            let reason = store::chat_no_agent().unwrap_or(store::NoChatAgent::NoneAdded);
-            let (button_id, label, open): (&str, &str, fn()) = match reason {
-                store::NoChatAgent::NoneAdded => (
-                    "chat-new-add-agent",
-                    "Add an Agent",
-                    store::open_providers_preferences,
-                ),
-                store::NoChatAgent::ModulesOff(_) => (
-                    "chat-new-open-modules",
-                    "Open Modules",
-                    store::open_modules_preferences,
-                ),
-            };
-            return view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    text(format!("{}.", reason.message()))
-                        .test_id("chat-new-no-agents")
-                        .flex_1()
-                        .text_size(px(12.5))
-                        .text_color(palette::text_muted()),
-                )
-                .child(
-                    button()
-                        .test_id(button_id)
-                        .accessibility_label(label)
-                        .on_press(open)
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(
-                            text(label)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .into_element();
+            return no_chat_agent().into_element();
         }
         let single = providers.len() <= 1;
         let mut row = nsh_base::radio_group()
@@ -761,10 +722,57 @@ fn provider_radio_group() -> impl IntoElement {
     }))
 }
 
+/// Keep the fixes next to the providers they belong to. Multiple checks can change the
+/// reasons without changing the (empty) list of providers.
+fn no_chat_agent() -> impl IntoElement {
+    let reason = store::chat_no_agent().unwrap_or(store::NoChatAgent::NoneAdded);
+    let mut rows = view().test_id("chat-new-no-agents").gap(px(8.0));
+    match reason {
+        store::NoChatAgent::NoneAdded => {
+            rows = rows.child(provider_problem(reason.message()).child(banner_button(
+                "chat-new-add-agent",
+                "Add an Agent".to_owned(),
+                store::open_providers_preferences,
+            )));
+        }
+        store::NoChatAgent::ModulesOff(_) => {
+            rows = rows.child(provider_problem(reason.message()).child(banner_button(
+                "chat-new-open-modules",
+                "Open Modules".to_owned(),
+                store::open_modules_preferences,
+            )));
+        }
+        store::NoChatAgent::Unavailable(locks) => {
+            for (index, lock) in locks.into_iter().enumerate() {
+                let mut row = provider_problem(format!("{}.", lock.explained_cause()));
+                if let Some(action) = lock.action() {
+                    row = row.child(banner_button(
+                        &format!("chat-new-fix-{index}"),
+                        action.label(),
+                        move || take_lock_action(&action, None),
+                    ));
+                }
+                rows = rows.child(row);
+            }
+        }
+    }
+    scroll().max_h(px(150.0)).child(rows)
+}
+
+fn provider_problem(message: String) -> View {
+    view().flex_row().items_center().gap(px(10.0)).child(
+        text(message)
+            .flex_1()
+            .min_w(px(0.0))
+            .text_size(px(12.5))
+            .text_color(palette::text_muted()),
+    )
+}
+
 fn provider_radio_option(provider: AgentProviderId, single: bool) -> impl IntoElement {
     let selected = {
         let provider = provider.clone();
-        computed(move || store::chat_new_provider() == provider)
+        computed(move || store::chat_new_provider().as_ref() == Some(&provider))
     };
     let is_selected = move || selected.get();
     let is_selected_bg = is_selected;
@@ -1181,7 +1189,10 @@ fn effort_picker() -> impl IntoElement {
 
 /// How `level` reads for the next new chat's agent: the name its settings page gives it.
 fn effort_label(level: &str) -> String {
-    store::effort_label(&store::chat_new_provider(), level)
+    store::chat_new_provider().map_or_else(
+        || level.to_owned(),
+        |provider| store::effort_label(&provider, level),
+    )
 }
 
 fn sandbox_field_picker(
@@ -1854,16 +1865,18 @@ fn lock_action_button(
         store::ChatLockAction::OpenAgentPage(..) => "chat-locked-open-agent",
         store::ChatLockAction::TryAgain(_) => "chat-locked-try-again",
     };
-    banner_button(test_id, label, move || take_lock_action(&action, meta))
+    banner_button(test_id, label, move || {
+        take_lock_action(&action, meta.get_untracked())
+    })
 }
 
 /// Does what gives a locked chat back: the open one, or a new one, which has no `meta`.
-fn take_lock_action(action: &store::ChatLockAction, meta: Memo<Option<ActiveChatMeta>>) {
+fn take_lock_action(action: &store::ChatLockAction, meta: Option<ActiveChatMeta>) {
     match action {
         store::ChatLockAction::AddAgent(provider) => store::add_agent_in_providers(provider),
         store::ChatLockAction::OpenModules => store::open_modules_preferences(),
         store::ChatLockAction::OpenAgentPage(provider, _) => store::open_agent_page(provider),
-        store::ChatLockAction::TryAgain(provider) => match meta.get_untracked() {
+        store::ChatLockAction::TryAgain(provider) => match meta {
             Some(meta) => store::try_chat_again(&meta.id),
             None => store::try_agent_again(provider),
         },
@@ -4078,7 +4091,9 @@ fn send_refusal_notice(
                 .child(dynamic(move || match fix.get() {
                     Some(fix) => banner_button("chat-send-fix", fix.label(), move || match &fix {
                         store::ChatSendFix::AddAnAgent => store::open_providers_preferences(),
-                        store::ChatSendFix::Unlock(action) => take_lock_action(action, meta),
+                        store::ChatSendFix::Unlock(action) => {
+                            take_lock_action(action, meta.get_untracked())
+                        }
                         store::ChatSendFix::PickModel => pick_model(),
                     })
                     .into_element(),

@@ -85,7 +85,7 @@ impl ChatSendRefusal {
     pub fn message(&self) -> String {
         match self {
             Self::NoProject => "Select a project to chat in.".to_owned(),
-            Self::NoAgent(reason) => format!("{}.", reason.message()),
+            Self::NoAgent(reason) => reason.message(),
             Self::NewChatLocked(lock) => lock.new_chat_message(),
             Self::Locked(lock) => lock.message(),
             Self::Archived => "This chat is archived. Unarchive it to keep chatting.".to_owned(),
@@ -113,6 +113,10 @@ impl ChatSendRefusal {
             Self::NoAgent(NoChatAgent::ModulesOff(_)) => {
                 Some(ChatSendFix::Unlock(ChatLockAction::OpenModules))
             }
+            Self::NoAgent(NoChatAgent::Unavailable(locks)) => match locks.as_slice() {
+                [lock] => lock.action().map(ChatSendFix::Unlock),
+                _ => None,
+            },
             Self::NewChatLocked(ChatLock::Frozen(FrozenChat::ModelGone { .. })) => {
                 Some(ChatSendFix::PickModel)
             }
@@ -191,7 +195,7 @@ impl Chats {
             .active_chat_id(core)
             .and_then(|id| self.chat_sessions.get(id))
         else {
-            return self.new_chat_refusal(core, settings);
+            return self.new_chat_provider(core, settings).err();
         };
         if !chat.is_running() {
             return self.turn_refusal(core, chat);
@@ -205,21 +209,22 @@ impl Chats {
         }
     }
 
-    /// Why a new chat can't start with the composer's choices, if it can't: it has no agent to
-    /// pick, or would be frozen, or need signing in, from its first message. A model picked for
-    /// another agent isn't this one's.
-    pub(crate) fn new_chat_refusal(
+    /// Resolve the same provider for Send and its advance warning. The provider must be
+    /// available with its default model, then the specific model picked for it must still exist.
+    pub(super) fn new_chat_provider(
         &self,
         core: &Core,
         settings: &ProjectSettingsState,
-    ) -> Option<ChatSendRefusal> {
-        if let Some(reason) = core.no_chat_agent() {
-            return Some(ChatSendRefusal::NoAgent(reason));
+    ) -> Result<AgentProviderId, ChatSendRefusal> {
+        let provider = self
+            .resolved_chat_new_provider(core, settings)
+            .ok_or_else(|| ChatSendRefusal::NoAgent(core.unavailable_chat_agents()))?;
+        if let Some(model) = self.resolved_chat_new_model(core, settings)
+            && let Some(lock) = core.chat_lock(&provider, Some(&model))
+        {
+            return Err(ChatSendRefusal::NewChatLocked(lock));
         }
-        let provider = self.resolved_chat_new_provider(core, settings);
-        let model = self.resolved_chat_new_model(core, settings);
-        core.chat_lock(&provider, model.as_deref())
-            .map(ChatSendRefusal::NewChatLocked)
+        Ok(provider)
     }
 
     /// Why `chat` can't start a turn now, if it can't: it's replying, archived, locked, waiting for
@@ -504,10 +509,12 @@ mod tests {
 
         // No module provides it.
         set_module_agents(&[], &[]);
+        assert!(crate::chat_provider_options().is_empty());
+        assert_eq!(crate::chat_new_provider(), None);
         let refusal = refused_ahead("Hello");
         assert_eq!(
             refusal.message(),
-            "No module Bruk loaded provides Claude. Pick another agent."
+            "No module Bruk loaded provides Claude. Open Settings › Modules to see why."
         );
         assert_eq!(
             refusal.fix(),
@@ -544,6 +551,8 @@ mod tests {
             ),
         ] {
             check(found);
+            assert!(crate::chat_provider_options().is_empty(), "{reason:?}");
+            assert_eq!(crate::chat_new_provider(), None);
             let refusal = refused_ahead("Hello");
             assert_eq!(refusal.message(), says);
             assert_eq!(refusal.fix(), Some(page(reason)));
