@@ -13,7 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check(work, step, *extra_checks):
+def check(work, step, *extra_checks, flows=()):
     print(f"Checking {step}", flush=True)
     env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"),
                CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_DEV_STRIP="none",
@@ -22,15 +22,17 @@ def check(work, step, *extra_checks):
     def run(*args):
         subprocess.run(args, cwd=work, env=env, check=True)
 
-    run("cargo", "test", "--locked", "-p", "factory-app", "--test", "documentation_flows",
-        "installed_manual_opens_each_public_page_and_every_repeated_heading")
+    run("cargo", "test", "--locked", "-p", "factory-manual", "--lib", "tests::catalog")
     run("cargo", "build", "--locked", "-p", "factory-mcp", "--example", "help")
     run(sys.executable, "scripts/check-mcp.py", "target/debug/examples/help", "0.0.0",
         "Protocol.test_resources", "Protocol.test_installed_manual", *extra_checks)
+    run("cargo", "test", "--locked", "-p", "factory-app", "--test", "documentation_flows", "--",
+        "--exact", "installed_manual_opens_each_public_page_and_every_repeated_heading", *flows)
 
 
 def exercise(work):
-    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deny.toml", "nsh.json"):
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deny.toml", "nsh.json",
+                 "build-channel", "channels.json"):
         shutil.copy2(ROOT / name, work / name)
     for name in (".cargo", "assets", "crates", "man", "scripts"):
         shutil.copytree(ROOT / name, work / name)
@@ -38,12 +40,30 @@ def exercise(work):
         (work / name).symlink_to(ROOT / name, target_is_directory=True)
 
     examples = ("Protocol.test_list_examples", "Protocol.test_get_example", "Protocol.test_search")
-    check(work, "original", *examples)
+    navigation = ("contents_are_one_tab_stop_and_arrows_select_and_disclose_nested_pages",
+                  "contents_reach_every_page_once_and_indexes_open_separately",
+                  "outline_jumps_and_the_sidebar_fits_at_minimum_size")
+    check(work, "original", *examples, flows=navigation)
 
     charts = work / "man/workflows/statecharts.md"
     source = charts.read_text()
     charts.write_text(source.replace("id: greeting\n", "id: greeting\ndescription: Try retry-check next.\n", 1))
     check(work, "earlier example match", *examples, "Protocol.fixture_earlier_example")
+    charts.write_text(source)
+
+    index = work / "man/README.md"
+    contents = index.read_text()
+    rows = contents.splitlines(keepends=True)
+    agents = next(row for row in rows if "](agents/README.md)" in row)
+    rows.remove(agents)
+    projects = next(i for i, row in enumerate(rows) if "](projects/README.md)" in row)
+    rows.insert(projects, agents)
+    index.write_text("".join(rows))
+    approval = "## Approval and waiting cycles\n"
+    charts.write_text(source.replace(approval, "## Outline fixture\n\nAn extra section.\n\n" + approval, 1))
+    check(work, "reordered topics and inserted heading", "Protocol.fixture_editorial_order",
+          "Protocol.test_read_docs", flows=navigation)
+    index.write_text(contents)
     charts.write_text(source)
 
     about = work / "man/about/README.md"
@@ -60,7 +80,7 @@ def exercise(work):
     check(work, "rename")
     topic.unlink()
     about.write_text(original)
-    check(work, "removal")
+    check(work, "removal and restored manual", "Protocol.test_read_docs", flows=navigation)
 
 
 if __name__ == "__main__":

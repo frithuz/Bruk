@@ -117,6 +117,15 @@ class Protocol(unittest.TestCase):
                     "bruk://manual/AGENTS", "bruk://manual/docs/architecture"]:
             self.assertIn("error", self.client.request("resources/read", uri=uri))
 
+    def directory(self, key):
+        entries, offset = [], 0
+        while offset is not None:
+            directory = self.client.call("list_docs", page_id=key, limit=5, offset=offset)
+            entries.extend((item["type"], item.get("section_id", item["page_id"]))
+                           for item in directory["entries"])
+            offset = directory["next_offset"]
+        return entries
+
     def test_installed_manual(self):
         # Get expectations directly from the Rust catalog the reader uses.
         # Only the client needs a checkout. The server has already started
@@ -138,13 +147,7 @@ class Protocol(unittest.TestCase):
             resource = self.client.request("resources/read", uri=page["uri"])["result"]["contents"][0]
             source = page["markdown"].encode()
             self.assertEqual(resource["text"].encode(), source)
-            entries, offset = [], 0
-            while offset is not None:
-                directory = self.client.call("list_docs", page_id=key, limit=5, offset=offset)
-                entries.extend((item["type"], item.get("section_id", item["page_id"]))
-                               for item in directory["entries"])
-                offset = directory["next_offset"]
-            self.assertEqual(entries, [("page", child) for child in page["children"]] +
+            self.assertEqual(self.directory(key), [("page", child) for child in page["children"]] +
                              [("heading", h[0]) for h in page["headings"]])
             for section, start, end, uri in page["headings"]:
                 chunks, offset = [], 0
@@ -261,15 +264,23 @@ class Protocol(unittest.TestCase):
         self.assertIn("plan", composite["inputs"])
         self.client.rejects("get_example", id="../../.env")
 
-    # Selected explicitly by check-manual-rebuild.py on its edited manual only.
+    # Selected explicitly by check-manual-rebuild.py on its edited manuals only.
+    def assert_before(self, items, first, second):
+        self.assertIn(first, items)
+        self.assertIn(second, items)
+        self.assertLess(items.index(first), items.index(second), items)
+
+    def fixture_editorial_order(self):
+        self.assert_before(self.directory("index"), ("page", "agents"), ("page", "projects"))
+        self.assert_before(self.directory("workflows/statecharts"),
+                           ("heading", "outline-fixture"), ("heading", "approval-and-waiting-cycles"))
+
     def fixture_earlier_example(self):
         matches = self.client.call("list_examples", topic="retry-check")["examples"]
         ids = [e["id"] for e in matches]
         greeting = "manual/workflows/statecharts/greeting"
         retry = "manual/workflows/statecharts/retry-check"
-        self.assertIn(greeting, ids)
-        self.assertIn(retry, ids)
-        self.assertLess(ids.index(greeting), ids.index(retry), ids)
+        self.assert_before(ids, greeting, retry)
         report = self.client.call("validate_workflow", yaml=self.client.chart("greeting"))
         self.assertTrue(report["valid"], report)
 
