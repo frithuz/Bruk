@@ -85,6 +85,8 @@ impl Stage<'_> {
         if self.root.read_dir()?.next().is_some() {
             return Err(io::Error::other("Module staging directory must be empty"));
         }
+        // A trailing separator would make lstat follow a final directory symlink.
+        let source = source.components().as_path();
         if source.symlink_metadata()?.is_dir() {
             if self
                 .root
@@ -466,6 +468,7 @@ mod tests {
         let link = source.path().join("link");
         symlink(other.path(), &link).unwrap();
         assert!(copy_package(&link, dest.path(), &CancelToken::new()).is_err());
+        assert!(copy_package(&link.join(""), dest.path(), &CancelToken::new()).is_err());
         assert!(copy_package(source.path(), dest.path(), &CancelToken::new()).is_err());
         fs::remove_file(link).unwrap();
         let _listener = UnixListener::bind(source.path().join("socket")).unwrap();
