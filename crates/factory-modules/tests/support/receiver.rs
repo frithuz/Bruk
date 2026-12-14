@@ -9,6 +9,8 @@ use std::{
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
+// A delivery can make four 4 s attempts with backoff between them.
+const DELIVERY_LIMIT: Duration = Duration::from_secs(20);
 
 pub struct Receiver {
     pub address: SocketAddr,
@@ -27,8 +29,13 @@ impl Receiver {
                 stream.set_read_timeout(Some(LIMIT)).unwrap();
                 let mut reader = BufReader::new(&stream);
                 let mut head = String::new();
+                // A connection can arrive after the client has already timed
+                // out. Keep listening for the exporter's next attempt.
                 if reader.read_line(&mut head).unwrap() == 0 {
-                    break; // finish() wakes accept with an empty connection.
+                    continue;
+                }
+                if head == "STOP\r\n" {
+                    break;
                 }
                 while !head.ends_with("\r\n\r\n") {
                     assert!(reader.read_line(&mut head).unwrap() > 0);
@@ -61,7 +68,7 @@ impl Receiver {
 
     pub fn request(&self) -> (String, Value) {
         self.requests
-            .recv_timeout(LIMIT)
+            .recv_timeout(DELIVERY_LIMIT)
             .expect("missing HTTP request")
     }
 
@@ -107,7 +114,10 @@ impl Receiver {
     }
 
     pub fn finish(self) {
-        drop(TcpStream::connect(self.address).unwrap());
+        TcpStream::connect_timeout(&self.address, DELIVERY_LIMIT)
+            .unwrap()
+            .write_all(b"STOP\r\n")
+            .unwrap();
         self.worker.join().unwrap();
         assert!(self.requests.try_recv().is_err(), "unexpected HTTP request");
     }

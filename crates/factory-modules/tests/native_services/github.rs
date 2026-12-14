@@ -69,7 +69,7 @@ fn exercise(remote: bool) -> (SettingsSchema, IssueList, IssueList) {
     let modules = root.path().join("modules");
     let bin = root.path().join("bin");
     fs::create_dir(&bin).unwrap();
-    link_test_binary(&bin.join(format!("gh{}", env::consts::EXE_SUFFIX)));
+    install_test_binary(&bin.join(format!("gh{}", env::consts::EXE_SUFFIX)));
     let host = Arc::new(ModuleHost::start(
         ModuleHostConfig::new(&modules).with_tool_path([bin.clone()]),
         if remote {

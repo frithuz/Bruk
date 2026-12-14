@@ -107,7 +107,7 @@ fn bruk_app(app: Headless, bruk: BrukHandedOver) -> App {
 /// done, or doesn't show at all: a run saved as it ended, an agent's check landing, a label changed
 /// on an issue, the module host starting. Wait for the screen where it is what the test checks.
 pub fn wait_for_event(app: &mut App, matches: impl FnMut(&AppEvent) -> bool) -> AppEvent {
-    app.wait_for_event(matches)
+    app.wait_for_event(std::time::Duration::from_secs(10), matches)
         .unwrap_or_else(|failure| panic!("{failure}"))
 }
 
@@ -119,13 +119,26 @@ pub fn wait_for_run_saved(
     number: u32,
     status: factory_core::RunExecutionState,
 ) -> String {
-    let saved = wait_for_event(app, |event| {
-        matches!(
-            event,
-            AppEvent::RunSaved { number: saved, status: saved_as, .. }
-                if *saved == number && *saved_as == status
-        )
-    });
+    wait_for_saved_run_matching(app, |n, state| n == number && state == status)
+}
+
+/// A run can check out a worktree and execute several commands before reaching a gate or
+/// saving its result. Allow the same time for this work whether waiting on a view or an event.
+pub const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Waits for the first saved run matching `saved` and gives its id.
+pub fn wait_for_saved_run_matching(
+    app: &mut App,
+    saved: impl Fn(u32, factory_core::RunExecutionState) -> bool,
+) -> String {
+    let saved = app
+        .wait_for_event(RUN_WAIT, |event| {
+            matches!(
+                event,
+                AppEvent::RunSaved { number, status, .. } if saved(*number, *status)
+            )
+        })
+        .unwrap_or_else(|failure| panic!("{failure}"));
     let AppEvent::RunSaved { run_id, .. } = saved else {
         unreachable!("the wait takes only a run saved");
     };

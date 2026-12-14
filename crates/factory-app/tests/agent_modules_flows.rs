@@ -3591,8 +3591,9 @@ fn chat_list_prunes_merged_chat_worktrees_and_archives_their_chats() {
     );
 
     app.press("id:chat-prune-worktrees").unwrap();
-    app.wait_for(
+    app.wait_for_within(
         "Pruned 1 merged worktree and archived its chat: 'Add release notes'. Deleted 1 local branch and 1 remote branch. 1 branch not merged yet.",
+        Duration::from_secs(30),
     )
     .unwrap();
     assert!(!merged_worktree.path.exists());

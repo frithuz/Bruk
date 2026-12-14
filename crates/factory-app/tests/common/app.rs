@@ -22,10 +22,6 @@ const DRAWS: usize = 8;
 /// How long [`App::poll_until`] waits for the app to draw something between looks.
 const LOOK: Duration = Duration::from_millis(10);
 
-/// How long [`App::wait_for_event`] waits for an event, as long as the tests wait for anything to
-/// show.
-const EVENT_WAIT: Duration = Duration::from_secs(10);
-
 /// The app a UI test drives, which the start helpers give: [`Headless`], whose steps that act on a
 /// view (`press`, `press_key`, `type_text` and the rest) first wait for the app to be idle and for
 /// what its work changed to be drawn ([`App::wait_until_idle`]), then act.
@@ -390,15 +386,16 @@ impl App {
     /// the change it names, so one settle is enough. The wait takes the event: the next wait for the
     /// same event waits for another ([`factory_store::EventFeed::wait_for`]).
     ///
-    /// Fails once 10 s have passed without one, saying what came instead, and when the last step
+    /// Fails once `timeout` has passed without one, saying what came instead, and when the last step
     /// went to a view that has gone ([`App::explained`]).
     pub fn wait_for_event(
         &mut self,
+        timeout: Duration,
         matches: impl FnMut(&factory_store::AppEvent) -> bool,
     ) -> Result<factory_store::AppEvent, String> {
         let event = self
             .events()
-            .wait_for(EVENT_WAIT, matches)
+            .wait_for(timeout, matches)
             .map_err(|none| self.explained(none.to_string()))?;
         self.app.settle();
         Ok(event)

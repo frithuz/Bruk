@@ -7,7 +7,7 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, OnceLock, PoisonError,
+        Arc, Condvar, Mutex, Once, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -1371,6 +1371,9 @@ pub(crate) struct SessionInner {
     #[cfg(test)]
     stops: Mutex<Vec<thread::JoinHandle<()>>>,
     closed: AtomicBool,
+    /// Shutdown and the turn's own thread can both close a child. The second caller must
+    /// wait for the agent's close to finish before it can close the parent.
+    close_once: Once,
     leases: Mutex<Option<(SessionEnvLease, RedactorLease, crate::host::HostContext)>>,
     disconnect: Mutex<Option<CancelRegistration>>,
     /// Bruk's own MCP server's socket, closed with the session.
@@ -1461,9 +1464,11 @@ impl SessionInner {
     /// [`SessionInner::close`], leaving the session's throwaway copy for the host to remove as it
     /// shuts down, waiting a few seconds at most.
     pub(crate) fn close_session(&self) {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        self.close_once.call_once(|| self.finish_close());
+    }
+
+    fn finish_close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.trace.abandon();
         drop(lock(&self.disconnect).take());
         // The forced stops waiting on the turn have nothing left to stop: closing stops it all.
@@ -2592,6 +2597,7 @@ impl ModuleHost {
             #[cfg(test)]
             stops: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
+            close_once: Once::new(),
             leases: Mutex::new(Some((env_lease, redactor_lease, session_ctx))),
             disconnect: Mutex::default(),
             bruk_mcp,

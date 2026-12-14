@@ -332,7 +332,8 @@ fn a_sidebar_section_shows_its_view_for_the_selected_project_and_folds_away() {
     // The section stays with the project on other pages.
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("id:wfo-inspector-edit").unwrap();
-    assert!(app.screen().shows("Deploys for api-gateway"));
+    // The module redraws its section asynchronously for the new page.
+    app.wait_for("Deploys for api-gateway").unwrap();
 }
 
 #[test]
@@ -474,7 +475,7 @@ fn a_panel_that_fails_shows_its_error_in_its_card_and_the_inspector_carries_on()
     // The rest of the inspector and the window carry on.
     assert!(app.screen().shows("Run usage"));
     assert!(app.screen().shows("Cost $0.84"));
-    assert!(app.screen().shows("Deploys for api-gateway"));
+    app.wait_for("Deploys for api-gateway").unwrap();
 
     insights.state(|s| s.cost_failing = false);
     app.press(&format!("{COST_CARD}-retry")).unwrap();

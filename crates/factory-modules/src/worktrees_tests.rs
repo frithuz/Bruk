@@ -367,7 +367,10 @@ fn a_locked_git_call_past_its_timeout_is_stopped_and_the_next_operation_goes_ahe
         in_background(move || {
             with_worktree_lock(&common, || {
                 taken.send(()).unwrap();
-                locked_git(&repo, &["-c", &alias, "hang"], Duration::from_millis(500))
+                // Queue the next operation before starting the timeout. Git still needs
+                // time to launch the alias and let its shell record its pid.
+                assert!(waits.wait_for(&common, LIMIT), "the next add never waited");
+                locked_git(&repo, &["-c", &alias, "hang"], Duration::from_secs(2))
             })
         })
     };
@@ -376,8 +379,6 @@ fn a_locked_git_call_past_its_timeout_is_stopped_and_the_next_operation_goes_ahe
         let (repo, path) = (repo.clone(), temp.path().join("next"));
         in_background(move || add_detached_worktree(&repo, &path, "HEAD"))
     };
-    assert!(waits.wait_for(&common, LIMIT), "the next add never waited");
-
     let err = hanging.recv_timeout(LIMIT).unwrap().unwrap_err();
     assert!(err.contains("didn't finish within"), "{err}");
     next.recv_timeout(LIMIT).unwrap().unwrap();

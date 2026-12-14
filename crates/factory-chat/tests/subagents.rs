@@ -1488,8 +1488,10 @@ fn quiet_after_two_waits(
 fn a_chat_turn_waiting_on_a_quiet_subagent_ends_however_often_it_waits() {
     for agent in AGENTS {
         let clock = FakeClock::new();
+        let child_started = Flag::default();
         let f = fixture_on(agent, Some(clock.clone()), move |turn| {
             if turn.prompt_text() != CHAT_PROMPT {
+                child_started.set();
                 // Hung, without a word.
                 turn.wait_for_cancel(Duration::from_secs(20));
                 return FakeTurnEnd::cancelled().with_usage(child_usage());
@@ -1504,6 +1506,8 @@ fn a_chat_turn_waiting_on_a_quiet_subagent_ends_however_often_it_waits() {
                 json!({ "task": "Dig." }),
             );
             let id = started.split('`').nth(1).unwrap_or_default().to_owned();
+            // The child's prompt resets the shared clock. Start counting waits after it.
+            assert!(child_started.wait(), "Helper never started");
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut waits = 0;
             while !turn.is_cancelled() && Instant::now() < deadline {
@@ -1560,8 +1564,10 @@ fn a_chat_turn_waiting_on_a_quiet_subagent_ends_however_often_it_waits() {
 fn a_chat_turn_whose_agent_talks_between_waits_on_a_quiet_subagent_still_ends() {
     for agent in AGENTS {
         let clock = FakeClock::new();
+        let child_started = Flag::default();
         let f = fixture_on(agent, Some(clock.clone()), move |turn| {
             if turn.prompt_text() != CHAT_PROMPT {
+                child_started.set();
                 // Hung, without a word.
                 turn.wait_for_cancel(Duration::from_secs(20));
                 return FakeTurnEnd::cancelled().with_usage(child_usage());
@@ -1576,6 +1582,8 @@ fn a_chat_turn_whose_agent_talks_between_waits_on_a_quiet_subagent_still_ends() 
                 json!({ "task": "Dig." }),
             );
             let id = started.split('`').nth(1).unwrap_or_default().to_owned();
+            // The child's prompt resets the shared clock. Start counting waits after it.
+            assert!(child_started.wait(), "Helper never started");
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut waits = 0;
             while !turn.is_cancelled() && Instant::now() < deadline {

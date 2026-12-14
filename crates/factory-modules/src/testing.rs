@@ -28,6 +28,9 @@
 //! let host = ModuleHost::start(ModuleHostConfig::new(modules_dir), vec![module.module()]);
 //! ```
 
+mod otlp;
+pub use otlp::OtlpReceiver;
+
 use std::{
     fmt, fs,
     sync::{Arc, Mutex},

@@ -232,7 +232,9 @@ fn install(host: &Arc<ModuleHost>, root: &Path, module: &Local) {
     fs::create_dir_all(&dir).unwrap();
     let bin = env::current_exe().unwrap();
     let target = dir.join(PEER);
-    if fs::hard_link(&bin, &target).is_err() {
+    // Concurrently linking and unlinking the running test executable on
+    // macOS can kill a peer at launch, before it speaks the protocol.
+    if cfg!(target_os = "macos") || fs::hard_link(&bin, &target).is_err() {
         fs::copy(bin, target).unwrap();
     }
     fs::write(

@@ -1,9 +1,5 @@
 //! Workflow steps through the same host API the editor and runner use.
-use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
-    thread,
-};
+use std::thread;
 
 use super::*;
 use factory_module_api::{
@@ -341,7 +337,7 @@ fn failures(host: &ModuleHost, root: &Path, remote: bool) {
 }
 
 // Keep the real ModelCall request, parser, usage accounting and picked-secret
-// lookup. Replace only its HTTPS service with one confined to the test server.
+// lookup. Check the outgoing request at the HTTPS service boundary in both peers.
 struct OfflineModel;
 
 impl WorkflowStepHandler for OfflineModel {
@@ -361,37 +357,41 @@ impl WorkflowStepHandler for OfflineModel {
         cancel: &CancelToken,
     ) -> Result<StepExecOutcome, ModuleError> {
         let vars = ctx.environment().project_plain_vars(&request.env_token)?;
-        let port = vars["MOCK_PORT"].parse().unwrap();
-        let services = ctx.services().clone().with_http(Arc::new(Loopback(port)));
+        let services = ctx
+            .services()
+            .clone()
+            .with_http(Arc::new(ModelReply(vars["MOCK_MODEL"].clone())));
         let offline = ModuleContext::new(ctx.module_id().clone(), ctx.host().clone(), services);
         ModelCall.execute(&offline, request, log, cancel)
     }
 }
 
-struct Loopback(u16);
+struct ModelReply(String);
 
-impl HttpService for Loopback {
+impl HttpService for ModelReply {
     fn send(&self, request: HttpRequest, _: &CancelToken) -> Result<HttpResponse, HttpError> {
         assert_eq!(request.method, HttpMethod::Post);
         assert_eq!(request.url, "https://openrouter.ai/api/v1/chat/completions");
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(WAIT))
-            .build()
-            .into();
-        let mut post = agent.post(format!(
-            "http://127.0.0.1:{}/api/v1/chat/completions",
-            self.0
-        ));
-        for (name, value) in request.headers {
-            post = post.header(name, value);
-        }
-        let mut reply = post.send(request.body.unwrap().as_slice()).unwrap();
+        assert_eq!(request.headers["Authorization"], format!("Bearer {PICKED}"));
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model":self.0, "max_tokens":50, "stream":true,
+                "messages":[{"role":"user","content":"Summarize"}]
+            })
+        );
+        let reply = json!({
+            "model":self.0,
+            "choices":[{"message":{"content":format!("Answer {PICKED}")},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":4},
+                     "completion_tokens":7,"completion_tokens_details":{"reasoning_tokens":2},
+                     "cost":0.000123}
+        });
         Ok(HttpResponse::new(
-            reply.status().as_u16(),
+            200,
             request.url,
-            reply.body_mut().read_to_vec().unwrap(),
+            serde_json::to_vec(&reply).unwrap(),
         ))
     }
 
@@ -409,52 +409,7 @@ impl HttpService for Loopback {
     }
 }
 
-fn answer(listener: TcpListener) {
-    let (mut stream, _) = listener.accept().unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    let mut reader = BufReader::new(&stream);
-    let mut lines = reader.by_ref().lines().map(Result::unwrap);
-    assert_eq!(
-        lines.next().unwrap(),
-        "POST /api/v1/chat/completions HTTP/1.1"
-    );
-    let headers: std::collections::BTreeMap<_, _> = lines
-        .take_while(|line| !line.is_empty())
-        .map(|line| {
-            let (key, value) = line.split_once(':').unwrap();
-            (key.to_ascii_lowercase(), value.trim().to_owned())
-        })
-        .collect();
-    assert_eq!(headers["authorization"], format!("Bearer {PICKED}"));
-    let mut body = vec![0; headers["content-length"].parse().unwrap()];
-    reader.read_exact(&mut body).unwrap();
-    let request: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        request,
-        json!({
-            "model":"example/unit", "max_tokens":50, "stream":true,
-            "messages":[{"role":"user","content":"Summarize"}]
-        })
-    );
-    let reply = json!({
-        "model":"example/unit",
-        "choices":[{"message":{"content":format!("Answer {PICKED}")},"finish_reason":"stop"}],
-        "usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":4},
-                 "completion_tokens":7,"completion_tokens_details":{"reasoning_tokens":2},
-                 "cost":0.000123}
-    })
-    .to_string();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-        reply.len()
-    )
-    .unwrap();
-}
-
 fn model(host: &ModuleHost, root: &Path) -> StepExecOutcome {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
     let request = StepRunRequest::new("ask", root)
         .with_project(Some(7), "Demo")
         .with_inputs(SettingsMap::from([
@@ -463,7 +418,7 @@ fn model(host: &ModuleHost, root: &Path) -> StepExecOutcome {
             ("api_key".into(), json!("router-key")),
             ("model".into(), json!("example/unit")),
         ]))
-        .with_environment(SessionEnvironment::new().with_plain_var("MOCK_PORT", port.to_string()));
+        .with_environment(SessionEnvironment::new().with_plain_var("MOCK_MODEL", "example/unit"));
     host.set_picked_secret(
         &Kit.manifest().id,
         PROJECT,
@@ -480,7 +435,6 @@ fn model(host: &ModuleHost, root: &Path) -> StepExecOutcome {
         ),
         Err(HostError::Module(ModuleError::Denied { .. }))
     ));
-    let server = thread::spawn(move || answer(listener));
     let log = Mutex::new(Vec::new());
     let reply = host
         .run_step(
@@ -490,7 +444,6 @@ fn model(host: &ModuleHost, root: &Path) -> StepExecOutcome {
             &CancelToken::new(),
         )
         .unwrap();
-    server.join().unwrap();
     let log = log.into_inner().unwrap();
     assert_eq!(log.len(), 2);
     assert_eq!(

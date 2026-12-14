@@ -36,6 +36,8 @@ fn first_launch_sets_up_custom_bruk_folder_and_remembers_it() {
         ))
         .unwrap();
         assert!(!app.screen().shows("Create Bruk Folder"));
+        // Startup jobs still hold the profile lock after the folder is on screen.
+        app.wait_until_idle().unwrap();
     }
 
     assert!(custom_root.join("bruk.db").is_file());

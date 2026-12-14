@@ -617,18 +617,14 @@ fn quitting_mid_turn_ends_each_agents_chat_session() {
             }
         });
         let f = fixture(agent, fake);
-        let host = Arc::clone(&f.host);
-        let (_, events) = turn_with(f.request(ProjectSandboxMode::WorkspaceWrite), |_, event| {
-            if matches!(event, ChatEvent::TurnStarted) {
-                let host = Arc::clone(&host);
-                let started = Arc::clone(&started);
-                thread::spawn(move || {
-                    if started.wait() {
-                        host.cancel_all_sessions();
-                        host.shutdown();
-                    }
-                });
-            }
+        // TurnFinished can arrive while shutdown is still closing the session.
+        let events = thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(started.wait(), "{agent} never started the prompt");
+                f.host.cancel_all_sessions();
+                f.host.shutdown();
+            });
+            turn(f.request(ProjectSandboxMode::WorkspaceWrite))
         });
         let (status, _) = finished(&events);
         assert_ne!(status, ChatSessionStatus::Idle, "{agent}");

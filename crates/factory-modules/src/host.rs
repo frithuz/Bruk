@@ -208,8 +208,7 @@ impl ModuleHostConfig {
         self
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub(crate) fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
         self.transport = Some(transport);

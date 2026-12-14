@@ -1,5 +1,6 @@
 use super::*;
 use factory_module_api::definitions::DefinitionBundle;
+use factory_modules::testing::OtlpReceiver;
 use factory_workflows::{catalog::Catalog, registry::Registry};
 
 #[derive(Default)]
@@ -521,7 +522,7 @@ states:
     let mut retry = None;
     let mut attempts = std::collections::BTreeSet::new();
     let mut spans = Vec::new();
-    let (endpoint, receiver) = otlp_receiver();
+    let receiver = OtlpReceiver::default();
     for attempt in 0..3 {
         let (mut req, mut launch) = launch_for(dir.path(), yaml, &store);
         if attempt > 0 {
@@ -534,7 +535,9 @@ states:
             fs::write(dir.path().join("allow"), "").unwrap()
         }
         let host = Arc::new(factory_modules::ModuleHost::start(
-            factory_modules::ModuleHostConfig::new(req.runtime_root.join("modules")),
+            receiver.attach(factory_modules::ModuleHostConfig::new(
+                req.runtime_root.join("modules"),
+            )),
             vec![],
         ));
         let sink = host.telemetry.record("test");
@@ -542,7 +545,7 @@ states:
         // neither change the original identity nor replay the missed attempt.
         if attempt != 1 {
             host.direct_otlp(
-                &endpoint,
+                OtlpReceiver::TRACES,
                 "test",
                 factory_modules::telemetry::Grant {
                     traces: true,
@@ -559,7 +562,11 @@ states:
         spans.extend(sink.spans());
         let saved = store.0.lock().unwrap().last().unwrap().clone();
         let host = saved.checkpoint().host();
-        assert!(!serde_json::to_string(host).unwrap().contains(&endpoint));
+        assert!(
+            !serde_json::to_string(host)
+                .unwrap()
+                .contains(OtlpReceiver::TRACES)
+        );
         assert!(attempts.insert(host.rows[&1].attempt.clone()));
         if attempt < 2 {
             assert_eq!(saved.phase(), Phase::Failed, "{:?}", events.last());
@@ -603,7 +610,7 @@ states:
     );
     let ids: std::collections::BTreeSet<_> = spans.iter().map(|s| &s.context.span_id).collect();
     assert_eq!(ids.len(), spans.len());
-    let received = receiver();
+    let received = receiver.into_spans();
     assert!(
         received
             .iter()
@@ -1014,10 +1021,6 @@ fn telemetry_records_failure_before_the_first_machine_step() {
     assert_eq!(spans.last().unwrap().operation, Op::Run);
     assert_eq!(spans.last().unwrap().outcome, End::Failure);
 }
-
-#[path = "../../tests/support/otlp.rs"]
-mod otlp;
-use otlp::otlp_receiver;
 
 #[test]
 fn stop_saved_is_committed_once_and_legacy_journals_stay_unobserved() {

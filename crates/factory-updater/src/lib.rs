@@ -883,27 +883,37 @@ fn http_get_response(
     limit: Duration,
 ) -> Result<Fetched<ureq::http::Response<ureq::Body>>, String> {
     let user_agent = format!("Bruk/{}", current_version());
-    let deadline = Instant::now() + limit;
-    let mut current = url.to_owned();
-    let mut urls = vec![current.clone()];
-
-    for _ in 0..=MAX_REDIRECTS {
-        check_allowed_url(&current)?;
-        let Some(remaining) = remaining_budget(deadline, Instant::now()) else {
-            return Err(format!(
-                "Network request failed: {}",
-                describe_timeout(ureq::Timeout::Global)
-            ));
-        };
-        let response = http
-            .agent
-            .get(&current)
+    follow_redirects(url, limit, Instant::now, |current, remaining| {
+        http.agent
+            .get(current)
             .header("User-Agent", &user_agent)
             .config()
             .timeout_global(Some(remaining))
             .build()
             .call()
-            .map_err(|err| format!("Network request failed: {}", describe_http_error(&err)))?;
+            .map_err(|err| format!("Network request failed: {}", describe_http_error(&err)))
+    })
+}
+
+fn follow_redirects<T>(
+    url: &str,
+    limit: Duration,
+    now: impl Fn() -> Instant,
+    mut get: impl FnMut(&str, Duration) -> Result<ureq::http::Response<T>, String>,
+) -> Result<Fetched<ureq::http::Response<T>>, String> {
+    let deadline = now() + limit;
+    let mut current = url.to_owned();
+    let mut urls = vec![current.clone()];
+
+    for _ in 0..=MAX_REDIRECTS {
+        check_allowed_url(&current)?;
+        let Some(remaining) = remaining_budget(deadline, now()) else {
+            return Err(format!(
+                "Network request failed: {}",
+                describe_timeout(ureq::Timeout::Global)
+            ));
+        };
+        let response = get(&current, remaining)?;
         let status = response.status();
         if status.is_redirection() {
             let location = response
@@ -1126,12 +1136,28 @@ mod tests {
             if let Err(mpsc::TryRecvError::Disconnected) = released.try_recv() {
                 return;
             }
-            // The client may give up and close the connection at any point, even mid-request.
+            // A test timing the response body can open the connection first with HEAD.
+            // The client may give up and close the connection even mid-request.
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let mut warmup = false;
             loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-                    break;
+                line.clear();
+                if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                    return;
+                }
+                warmup |= line.starts_with("HEAD ");
+                if line.trim().is_empty() {
+                    if !warmup {
+                        break;
+                    }
+                    if stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .is_err()
+                    {
+                        return;
+                    }
+                    warmup = false;
                 }
             }
             let head = format!(
@@ -1157,54 +1183,6 @@ mod tests {
             release: Some(release),
             handle: Some(handle),
         }
-    }
-
-    /// Serves one request: a `302` to `location`, sent after `pause`.
-    fn start_slow_redirect(pause: Duration, location: String) -> SlowServer {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (release, released) = mpsc::channel::<()>();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            // A busy test process can time out before connecting. In that case
-            // the wake-up connection in SlowServer::drop is the only one.
-            if matches!(released.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
-                return;
-            }
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_err() {
-                    return;
-                }
-                if line.trim().is_empty() {
-                    break;
-                }
-            }
-            if !matches!(
-                released.recv_timeout(pause),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                return;
-            }
-            let head = format!(
-                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            let _ = stream
-                .write_all(head.as_bytes())
-                .and_then(|()| stream.flush());
-        });
-        SlowServer {
-            base: format!("http://{addr}"),
-            addr,
-            release: Some(release),
-            handle: Some(handle),
-        }
-    }
-
-    #[test]
-    fn a_redirect_fixture_stops_even_when_no_client_connects() {
-        drop(start_slow_redirect(Duration::from_secs(600), String::new()));
     }
 
     fn update_at(url: String, payload_sha256: String, size: u64) -> AvailableUpdate {
@@ -1311,8 +1289,9 @@ mod tests {
             .map(|_| (Duration::from_millis(50), b" ".to_vec()))
             .collect();
         let server = start_slow_server(100, parts);
-        // Allow a busy test runner to establish the connection before this body timeout.
-        let http = quick_client(Duration::from_secs(4), Duration::from_secs(2));
+        // Reuse an open connection so a slow connect can't consume the body timeout.
+        let http = quick_client(Duration::from_secs(4), Duration::from_secs(1));
+        http.agent.head(&server.base).call().unwrap();
         let config = Config::parse(
             &serde_json::to_vec(&serde_json::json!({
                 "id": "dev.frithuz.bruk",
@@ -1341,39 +1320,44 @@ mod tests {
 
     #[test]
     fn the_time_limit_of_a_manifest_fetch_covers_its_redirects_together() {
-        // Each hop fits in the 300 ms limit on its own, the two together don't: the redirect takes
-        // 200 ms, and the manifest it leads to trickles in over 200 ms. The fetch only fails if
-        // the manifest gets what the redirect left of the limit rather than all of it.
-        let parts = (0..8)
-            .map(|_| (Duration::from_millis(25), b" ".to_vec()))
-            .collect();
-        let file_server = start_slow_server(8, parts);
-        let redirect_server = start_slow_redirect(
-            Duration::from_millis(200),
-            format!("{}/download/latest.json", file_server.base),
-        );
-        let http = quick_client(Duration::from_secs(2), Duration::from_millis(300));
+        use std::cell::Cell;
 
-        let err = http_get_bytes(
-            &http,
-            &format!(
-                "{}/releases/latest/download/latest.json",
-                redirect_server.base
-            ),
-            MAX_MANIFEST_BYTES,
+        // Two redirects take 200 ms each. The first leaves 100 ms for the
+        // second, and the client must never begin a third request.
+        let now = Cell::new(Instant::now());
+        let mut hops = Vec::new();
+        let err = follow_redirects(
+            "https://example.test/latest.json",
+            Duration::from_millis(300),
+            || now.get(),
+            |url, remaining| {
+                hops.push((url.to_owned(), remaining));
+                now.set(now.get() + Duration::from_millis(200));
+                Ok(ureq::http::Response::builder()
+                    .status(302)
+                    .header("Location", format!("/hop{}", hops.len()))
+                    .body(())
+                    .unwrap())
+            },
         )
         .unwrap_err();
-
-        // A busy machine can push the end of the limit before the manifest's headers arrive.
-        assert!(
+        assert_eq!(
+            hops,
             [
-                "Network request failed: the server took too long to send it",
-                "Failed reading response body: the server took too long to send it",
+                (
+                    "https://example.test/latest.json".to_owned(),
+                    Duration::from_millis(300)
+                ),
+                (
+                    "https://example.test/hop1".to_owned(),
+                    Duration::from_millis(100)
+                ),
             ]
-            .contains(&err.as_str()),
-            "{err}"
         );
-        drop(redirect_server);
+        assert_eq!(
+            err,
+            "Network request failed: the server took too long to send it"
+        );
     }
 
     #[test]

@@ -186,7 +186,12 @@ impl AgentProvider for Pilot {
             .with_arg("--fake-agent-model")
             .with_timeout_secs(5);
         let output = ctx.process().run(command, &CancelToken::new())?;
-        assert!(output.success());
+        if !output.success() {
+            return Err(ModuleError::other(format!(
+                "Model discovery failed: {:?}",
+                output.status
+            )));
+        }
         Ok(status
             .with_model(SelectChoice::new(output.stdout.trim(), "Fast"))
             .with_effort(SelectChoice::new("high", "High")))
@@ -681,14 +686,6 @@ fn exercise(policy: ProviderLogins, remote: bool) -> (SettingsSchema, AgentStatu
     (schema, status)
 }
 
-pub(super) fn parity() {
-    std::thread::scope(|scope| {
-        for policy in [
-            ProviderLogins::Isolated,
-            ProviderLogins::Private,
-            ProviderLogins::Shared,
-        ] {
-            scope.spawn(move || assert_eq!(exercise(policy, false), exercise(policy, true)));
-        }
-    });
+pub(super) fn parity(policy: ProviderLogins) {
+    assert_eq!(exercise(policy, false), exercise(policy, true));
 }

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::machine_tests::fixtures::*;
@@ -15,7 +15,7 @@ use factory_workflows::workflow_run::{RunExecutionState, RunStepStatus, Workflow
 use serde_json::json;
 
 use super::*;
-use crate::tests::tool_only_request;
+use crate::tests::{gone, read_pid, tool_only_request};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -240,6 +240,27 @@ fn with_one_step_at_once_the_lanes_steps_take_turns_in_lane_order() {
     assert!(project.marked("a") && project.marked("b"));
 }
 
+/// Keep a sibling running until the test releases it or the runner stops it.
+/// A missed cancellation leaves a mark even if the runner waits for it to exit.
+fn waiting_lane(marks: &Path, name: &str) -> State {
+    let marks = marks.display();
+    checked(read_only(
+        name,
+        "done",
+        &format!(
+            "echo $$ > '{marks}/waiting.pid'; i=0; while [ ! -f '{marks}/release' ]; do \
+             i=$((i+1)); [ $i -gt 400 ] && break; sleep 0.05; done; touch '{marks}/{name}'"
+        ),
+    ))
+}
+
+fn after_sibling_starts(marks: &Path, command: &str) -> String {
+    format!(
+        "until [ -s '{}/waiting.pid' ]; do sleep 0.05; done; {command}",
+        marks.display()
+    )
+}
+
 fn failing_block(policy: &str, marks: &Path) -> Vec<State> {
     let mut block = parallel(
         "checks",
@@ -251,17 +272,10 @@ fn failing_block(policy: &str, marks: &Path) -> Vec<State> {
                 vec![checked(read_only(
                     "lint",
                     "done",
-                    "echo 2 problems; exit 3",
+                    &after_sibling_starts(marks, "echo 2 problems; exit 3"),
                 ))],
             ),
-            (
-                "test",
-                vec![checked(read_only(
-                    "unit",
-                    "done",
-                    &format!("sleep 1.5; touch '{}/unit'", marks.display()),
-                ))],
-            ),
+            ("test", vec![waiting_lane(marks, "unit")]),
         ],
     );
     block.1["states"]["failure"]["invoke"]["input"]["message"] =
@@ -273,7 +287,6 @@ fn failing_block(policy: &str, marks: &Path) -> Vec<State> {
 #[test]
 fn a_failing_lane_stops_the_others_and_fails_the_run() {
     let project = Project::new(|marks| failing_block("cancel", marks));
-    let started = Instant::now();
     let events = run_with(project.request.clone(), |_, _| {});
     let (status, error) = finished(&events);
     assert_eq!(status, RunExecutionState::Failed);
@@ -286,7 +299,7 @@ fn a_failing_lane_stops_the_others_and_fails_the_run() {
         ended(&events, "checks/workers/test/unit/unit"),
         Some(RunStepStatus::Stopped)
     );
-    assert!(started.elapsed() < Duration::from_millis(1400));
+    assert!(gone(read_pid(&project.marks.join("waiting.pid"))));
     assert!(!project.marked("unit") && !project.marked("ship"));
 }
 
@@ -294,7 +307,14 @@ fn a_failing_lane_stops_the_others_and_fails_the_run() {
 #[test]
 fn with_wait_the_other_lanes_finish_before_the_block_fails() {
     let project = Project::new(|marks| failing_block("all", marks));
-    let events = run_with(project.request.clone(), |_, _| {});
+    let events = run_with(project.request.clone(), |_, event| {
+        if matches!(event, RunnerEvent::StepFinished { node_path, .. }
+            if node_path.to_string() == "checks/workers/lint/lint/lint")
+        {
+            fs::write(project.marks.join("release"), "").unwrap();
+        }
+    });
+    assert!(project.marked("release"));
     let (status, error) = finished(&events);
     assert_eq!(status, RunExecutionState::Failed);
     assert!(
@@ -319,31 +339,27 @@ fn under_first_the_first_lane_to_succeed_wins() {
                 "ship",
                 "first",
                 vec![
-                    (
-                        "slow",
-                        vec![checked(read_only(
-                            "slow",
-                            "done",
-                            &format!("sleep 5; touch '{}/slow'", marks.display()),
-                        ))],
-                    ),
+                    ("slow", vec![waiting_lane(marks, "slow")]),
                     (
                         "broken",
                         vec![checked(read_only("broken", "done", "exit 1"))],
                     ),
                     (
                         "fast",
-                        vec![checked(read_only("fast", "done", "sleep 0.2; echo fast"))],
+                        vec![checked(read_only(
+                            "fast",
+                            "done",
+                            &after_sibling_starts(marks, "echo fast"),
+                        ))],
                     ),
                 ],
             ),
             ship(marks),
         ]
     });
-    let started = Instant::now();
     let events = run_with(project.request.clone(), |_, _| {});
     assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
-    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(gone(read_pid(&project.marks.join("waiting.pid"))));
     assert_eq!(
         ended(&events, "mirrors/workers/slow/slow/slow"),
         Some(RunStepStatus::Stopped)

@@ -292,7 +292,7 @@ states:
     app.press("id:wq-filter-source-github").unwrap();
     app.wait_for("GitHub · Issue #12").unwrap();
     app.press("id:wq-inspector-start-now").unwrap();
-    app.wait_for("Run #2 failed").unwrap();
+    app.wait_for_within("Run #2 failed", RUN_WAIT).unwrap();
     app.wait_for("id:wq-inspector-retry").unwrap();
 
     // A failed run exists for the same number, but stopped work can only be re-queued.
@@ -788,7 +788,7 @@ states:
         );
         app.press(&pick).unwrap();
         app.press("id:wfo-run-start").unwrap();
-        app.wait_for("Review required").unwrap();
+        app.wait_for_within("Review required", RUN_WAIT).unwrap();
         let branch = match key.kind {
             WorkKind::Issue => "agent/issue-12-run-1",
             WorkKind::PullRequest => "agent/pr-12-run-2",
@@ -5287,12 +5287,7 @@ fn runs_once_saved(
     db_path: &std::path::Path,
     saved: impl Fn(u32, factory_core::RunExecutionState) -> bool,
 ) -> Vec<factory_core::PersistedWorkflowRun> {
-    wait_for_event(app, |event| {
-        matches!(
-            event,
-            AppEvent::RunSaved { number, status, .. } if saved(*number, *status)
-        )
-    });
+    wait_for_saved_run_matching(app, saved);
     factory_core::ProjectDatabase::open(db_path)
         .unwrap()
         .list_all_workflow_runs()
@@ -5669,8 +5664,7 @@ states:
     app.wait_for("ledger-api · GitHub · acme/ledger-api")
         .unwrap();
     release.open();
-    app.wait_for_within("Run #1 succeeded", std::time::Duration::from_secs(30))
-        .unwrap();
+    app.wait_for_within("Run #1 succeeded", RUN_WAIT).unwrap();
     let runs = factory_core::ProjectDatabase::open(&db_path)
         .unwrap()
         .list_all_workflow_runs()
@@ -7120,8 +7114,7 @@ states:
     app.press("id:wq-card-github-issue-303").unwrap();
     app.wait_for("When you press Start Now").unwrap();
     release(302);
-    app.wait_for_within("Run #2 succeeded", std::time::Duration::from_secs(30))
-        .unwrap();
+    app.wait_for_within("Run #2 succeeded", RUN_WAIT).unwrap();
     app.wait_until_idle().unwrap();
     assert!(!started(303));
 
@@ -8618,7 +8611,8 @@ states:
     app.press("id:wfo-run-start").unwrap();
 
     // The run view offers each lane, with the files it changed, in place of Approve.
-    app.wait_for("id:wf-gate-choice-first").unwrap();
+    app.wait_for_within("id:wf-gate-choice-first", RUN_WAIT)
+        .unwrap();
     assert!(app.screen().matches("id:wf-gate-choice-second").unwrap());
     assert!(!app.screen().matches("id:wf-approve-gate-btn").unwrap());
     assert!(
@@ -8766,7 +8760,8 @@ states:
     app.press("id:wfo-inspector-run").unwrap();
     app.wait_for("id:wfo-run-start").unwrap();
     app.press("id:wfo-run-start").unwrap();
-    app.wait_for("id:wf-gate-choice-ship").unwrap();
+    app.wait_for_within("id:wf-gate-choice-ship", RUN_WAIT)
+        .unwrap();
     app.press("id:sidebar-inbox-btn").unwrap();
     app.wait_for("id:inbox-gate-choice-ship").unwrap();
     app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();

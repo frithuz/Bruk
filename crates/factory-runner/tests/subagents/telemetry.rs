@@ -1,8 +1,6 @@
 //! A durable workflow through both ACP and the shipped OpenRouter handler.
 //! The remote model, credential and HTTP services are local test doubles.
 use super::*;
-#[path = "../support/otlp.rs"]
-mod otlp;
 use factory_module_api::{
     ModuleSettingsHandler,
     services::{HttpMethod, SettingsScope},
@@ -12,6 +10,7 @@ use factory_module_api::{
     testing::{HttpFixture, TestHost},
 };
 use factory_modules::telemetry::{Operation as Op, Outcome, Record};
+use factory_modules::testing::OtlpReceiver;
 use factory_runner::chart::{Launch, resume_info, spawn};
 use factory_workflow_runtime::journal::{Journal, Phase, Store};
 
@@ -154,11 +153,13 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
     );
     let disk = Arc::new(Disk(home.join("journal.json")));
     let mut records = vec![];
-    let (endpoint, drain) = otlp::otlp_receiver();
+    let receiver = OtlpReceiver::default();
     for reopen in [false, true] {
         let host = Arc::new(ModuleHost::start(
-            ModuleHostConfig::new(home.join("modules"))
-                .with_mcp_relay(McpRelay::new(RELAY, Vec::<String>::new())),
+            receiver.attach(
+                ModuleHostConfig::new(home.join("modules"))
+                    .with_mcp_relay(McpRelay::new(RELAY, Vec::<String>::new())),
+            ),
             vec![
                 Arc::new(AgentModule(fixture.provider.clone())),
                 Arc::new(Router(router.clone(), services.clone())),
@@ -167,7 +168,7 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
         assert!(host.failures().is_empty(), "{:?}", host.failures());
         let sink = host.telemetry.record("workflow");
         host.direct_otlp(
-            &endpoint,
+            OtlpReceiver::TRACES,
             "fixture",
             factory_modules::telemetry::Grant {
                 traces: true,
@@ -284,7 +285,7 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
         .collect();
     let root = spans.iter().find(|s| s.operation == Op::Run).unwrap();
     assert_eq!(root.outcome, Outcome::Success);
-    let wire = drain();
+    let wire = receiver.into_spans();
     assert_eq!(wire.len(), spans.len());
     assert!(!serde_json::to_string(&wire).unwrap().contains("CANARY"));
     for span in &spans {

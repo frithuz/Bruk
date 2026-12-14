@@ -301,10 +301,29 @@ pub(crate) fn seed_scratch_index(working_dir: &Path, scratch_index: &Path) -> Re
         &["rev-parse", "--git-path", "index"],
     )?);
     if index.is_file() {
-        fs::copy(&index, scratch_index)
+        copy_index(&index, scratch_index)
             .map_err(|err| format!("couldn't copy the git index: {err}"))?;
     }
     Ok(())
+}
+
+/// Git rechecks the contents of files as new as the index. Giving the copy a
+/// later timestamp can hide an edit made in the same clock tick with no size
+/// change. Read both the timestamp and bytes from the same open index in case
+/// another Git command replaces it while we copy.
+pub(crate) fn copy_index(index: &Path, destination: &Path) -> std::io::Result<()> {
+    let mut source = fs::File::open(index)?;
+    let metadata = source.metadata()?;
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(metadata.permissions().mode());
+    }
+    let mut copy = options.open(destination)?;
+    std::io::copy(&mut source, &mut copy)?;
+    copy.set_modified(metadata.modified()?)
 }
 
 /// `git` with `args` in `dir`, for taking a run's diff: without a terminal, without the locks

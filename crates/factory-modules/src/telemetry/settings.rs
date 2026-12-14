@@ -596,13 +596,9 @@ impl ModuleHost {
 }
 
 #[cfg(test)]
-#[path = "../../tests/support/receiver.rs"]
-mod receiver;
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MemorySettings, ModuleHostConfig};
+    use crate::{MemorySettings, ModuleHostConfig, testing::OtlpReceiver};
     use factory_secrets::MemoryStore;
 
     fn headers(auth: &str) -> [SecretString; 2] {
@@ -703,9 +699,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = Arc::new(MemorySettings::new());
         let secrets = Arc::new(MemoryStore::new());
+        let receiver = OtlpReceiver::default();
+        let request = || {
+            receiver
+                .requests
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        };
+        let base = "https://collector.invalid";
         let open = |profile: &str| {
             ModuleHost::start(
-                ModuleHostConfig::new(dir.path())
+                receiver
+                    .attach(ModuleHostConfig::new(dir.path()))
                     .with_settings(settings.clone())
                     .with_secret_store(secrets.clone(), profile),
                 vec![],
@@ -713,8 +718,6 @@ mod tests {
         };
         let host = open("a");
         assert!(host.telemetry.route_ids().is_empty());
-        let receiver = receiver::Receiver::start();
-        let base = format!("http://{}", receiver.address);
         let mut page = host.telemetry_page().unwrap();
         let mut set = |k: &str, v: Value| {
             page.values.insert(k.into(), v);
@@ -732,9 +735,10 @@ mod tests {
         assert!(!format!("{:?}", page.values).contains("canary"));
         host.test_otlp(&page, "traces", SecretString::new(""))
             .unwrap();
-        let (head, body) = receiver.request();
-        assert!(head.contains("authorization: bearer canary"));
-        assert_eq!(body, json!({}));
+        let probe = request();
+        assert_eq!(probe.url, OtlpReceiver::TRACES);
+        assert_eq!(probe.headers["authorization"], "Bearer canary");
+        assert_eq!(probe.body, json!({}));
         host.telemetry.stop_delivery();
         let other = open("b");
         assert!(other.telemetry.route_ids().is_empty());
@@ -753,16 +757,34 @@ mod tests {
         let span = host.telemetry.start(Operation::Run);
         let id = span.context().context.trace_id.clone();
         span.finish(Outcome::Success);
-        let (spans, _) = receiver.collect(1, 1, 0, |head, body| {
-            if body.get("resourceSpans").is_some() {
-                assert!(head.starts_with("post /v1/traces "));
-                assert!(head.contains("authorization: bearer canary"));
-            } else {
-                assert!(head.starts_with("post /v1/metrics "));
-                assert!(!head.contains("authorization"));
+        // Workers can send the two signals in either order and split the metrics across posts.
+        let check_run = |mut expected_trace: Option<&str>| {
+            let mut completed = false;
+            while !completed || expected_trace.is_some() {
+                let post = request();
+                if post.body.get("resourceSpans").is_some() {
+                    assert_eq!(post.url, OtlpReceiver::TRACES);
+                    assert_eq!(post.headers["authorization"], "Bearer canary");
+                    let spans = &post.body["resourceSpans"][0]["scopeSpans"][0]["spans"];
+                    assert_eq!(spans.as_array().unwrap().len(), 1);
+                    assert_eq!(spans[0]["traceId"], expected_trace.take().unwrap());
+                } else {
+                    assert_eq!(post.url, format!("{base}/v1/metrics"));
+                    assert!(!post.headers.contains_key("authorization"));
+                    let metrics = &post.body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"];
+                    for metric in metrics.as_array().unwrap() {
+                        if metric["name"] == "bruk.operation.completed" {
+                            assert!(!completed);
+                            let points = metric["sum"]["dataPoints"].as_array().unwrap();
+                            assert_eq!(points.len(), 1);
+                            assert_eq!(points[0]["asDouble"], 1.0);
+                            completed = true;
+                        }
+                    }
+                }
             }
-        });
-        assert_eq!(spans[0]["traceId"], id);
+        };
+        check_run(Some(&id));
         page.values.insert(
             "traces.endpoint".into(),
             json!(format!("{base}/new/v1/traces")),
@@ -770,21 +792,22 @@ mod tests {
         host.save_telemetry(&page, headers("")).unwrap();
         host.test_otlp(&page, "traces", SecretString::new(""))
             .unwrap();
-        let (head, _) = receiver.request();
-        assert!(head.starts_with("post /new/") && !head.contains("authorization"));
+        let probe = request();
+        assert_eq!(probe.url, format!("{base}/new/v1/traces"));
+        assert!(!probe.headers.contains_key("authorization"));
         page.values.insert("traces.traces".into(), json!(false));
         host.save_telemetry(&page, headers("")).unwrap();
         assert_eq!(host.telemetry.route_ids().len(), 1);
         host.telemetry
             .start(Operation::Run)
             .finish(Outcome::Success);
-        receiver.collect(0, 1, 0, |head, _| {
-            assert!(head.starts_with("post /v1/metrics "));
-            assert!(!head.contains("authorization"));
-        });
+        check_run(None);
         host.stop_telemetry(false).unwrap();
         assert!(host.telemetry.route_ids().is_empty());
         assert!(open("a").telemetry.route_ids().is_empty());
-        receiver.finish();
+        assert!(
+            receiver.requests.try_recv().is_err(),
+            "unexpected HTTP request"
+        );
     }
 }

@@ -80,10 +80,20 @@ fn main() {
         "limited-peer" => return factory_module_sdk::run(Limited).unwrap(),
         _ => {}
     }
-    // nextest discovers tests separately before launching each by name.
+    // Give each independent agent and cleanup case its own nextest process. If
+    // the temp dir is on another filesystem, installing a peer copies it. A
+    // concurrent fork in the same process can inherit the writer (ETXTBSY).
     let tests: &[(&str, fn())] = &[
         ("native_service_parity", service_parity),
-        ("native_agent_parity", agents::parity),
+        ("native_agent_parity::isolated", || {
+            agents::parity(ProviderLogins::Isolated)
+        }),
+        ("native_agent_parity::private", || {
+            agents::parity(ProviderLogins::Private)
+        }),
+        ("native_agent_parity::shared", || {
+            agents::parity(ProviderLogins::Shared)
+        }),
         ("native_definition_parity", definitions::parity),
         ("native_github_parity", github::parity),
         ("native_issue_parity", issues::parity),
@@ -93,7 +103,17 @@ fn main() {
         ("native_window_parity", window::parity),
         ("native_process_parity", process::parity),
         #[cfg(unix)]
-        ("native_process_cleanup", process::cleanup),
+        ("native_process_cleanup::drop", || {
+            process::check_cleanup("drop")
+        }),
+        #[cfg(unix)]
+        ("native_process_cleanup::crash", || {
+            process::check_cleanup("crash")
+        }),
+        #[cfg(unix)]
+        ("native_process_cleanup::quit", || {
+            process::check_cleanup("quit")
+        }),
     ];
     if env::args().any(|arg| arg == "--ignored") {
         return;
@@ -131,16 +151,19 @@ fn install(host: &ModuleHost, root: &Path, peer: &str, module: &dyn Module) {
         .unwrap();
 }
 
-fn link_test_binary(destination: &Path) {
+fn install_test_binary(destination: &Path) {
     let binary = env::current_exe().unwrap();
-    if fs::hard_link(&binary, destination).is_err() {
+    // On macOS, launching a hard link while other tests link and unlink
+    // the same executable can kill the process before main. Give each peer
+    // its own file (a copy-on-write clone on APFS).
+    if cfg!(target_os = "macos") || fs::hard_link(&binary, destination).is_err() {
         fs::copy(binary, destination).unwrap();
     }
 }
 
 fn write_peer(dir: &Path, peer: &str, manifest: &ModuleManifest) {
     fs::create_dir_all(dir).unwrap();
-    link_test_binary(&dir.join(peer));
+    install_test_binary(&dir.join(peer));
     let declaration = json!({
         "entrypoint": peer,
         "protocol": factory_module_protocol::PROTOCOL,

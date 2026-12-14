@@ -32,7 +32,7 @@ use factory_workflows::{
     run_hold::{ConflictFile, ConflictLane, LaneCopy, MergeConflict},
 };
 
-use crate::git::{diff_git_command, git_command, git_output, seed_scratch_index};
+use crate::git::{copy_index, diff_git_command, git_command, git_output, seed_scratch_index};
 
 /// Why a block's writing lanes can't get their copies of `dir`, if they can't: it isn't in a git
 /// repository, isn't the top of one, or the repository has no commit yet.
@@ -149,7 +149,7 @@ fn fill_copy(parent: &Path, at: &Path, start: &str, scratch: &Path) -> Result<bo
             let parent_index = git_path(parent, "index")?;
             if parent_index.is_file() {
                 let index = git_path(at, "index")?;
-                fs::copy(&parent_index, &index)
+                copy_index(&parent_index, &index)
                     .map_err(|err| format!("couldn't copy the git index: {err}"))?;
             }
             // The clones' times differ from what the index says: git reads each file once here,
@@ -890,6 +890,32 @@ mod tests {
         remove_copy(&lane.dir);
         assert!(!lane.dir.exists());
         assert!(!git(&repo, &["worktree", "list"]).contains("lane-fmt"));
+    }
+
+    #[test]
+    fn a_same_size_edit_in_the_index_clock_tick_survives_a_snapshot() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (_temp, repo, run) = repo(&[("a.txt", "a\n")]);
+        // Model a filesystem where the write and Git's index update share a
+        // timestamp. Ignore ctime so the test can reproduce it on fast clocks.
+        git(&repo, &["config", "core.trustctime", "false"]);
+        let stamp = |path: &Path| {
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+        };
+        let file = repo.join("a.txt");
+        stamp(&file);
+        git(&repo, &["add", "a.txt"]);
+        stamp(&repo.join(".git/index"));
+        fs::write(&file, "A\n").unwrap();
+        stamp(&file);
+
+        let tree = tree_of(&repo, &run.join("snapshot.index"), &[]).unwrap();
+        assert_eq!(git(&repo, &["show", &format!("{tree}:a.txt")]), "A");
+        assert_eq!(git(&repo, &["show", ":a.txt"]), "a");
     }
 
     /// A lane that changed nothing says so, and one that changed many files names the first ten.

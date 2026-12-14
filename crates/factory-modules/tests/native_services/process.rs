@@ -239,16 +239,7 @@ pub(super) fn parity() {
 }
 
 #[cfg(unix)]
-pub(super) fn cleanup() {
-    thread::scope(|scope| {
-        for action in ["drop", "crash", "quit"] {
-            scope.spawn(move || check_cleanup(action));
-        }
-    });
-}
-
-#[cfg(unix)]
-fn check_cleanup(action: &str) {
+pub(super) fn check_cleanup(action: &str) {
     use factory_module_protocol::RpcError;
     // Keep the old peer and host alive until reaping. Dropping them earlier
     // could mask a leak when the module crashes.

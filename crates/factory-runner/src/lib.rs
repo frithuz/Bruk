@@ -4442,7 +4442,7 @@ states:
         clippy::disallowed_methods,
         reason = "nothing tells a test when a process it didn't start ends, so it polls"
     )]
-    fn gone(pid: u32) -> bool {
+    pub(super) fn gone(pid: u32) -> bool {
         let deadline = Instant::now() + PROMPTLY;
         while alive(pid) {
             if Instant::now() >= deadline {
@@ -4459,7 +4459,7 @@ states:
         clippy::disallowed_methods,
         reason = "a script writes the pid, and nothing says when, so the test polls the file"
     )]
-    fn read_pid(path: &Path) -> u32 {
+    pub(super) fn read_pid(path: &Path) -> u32 {
         let deadline = Instant::now() + PROMPTLY;
         loop {
             if let Ok(text) = fs::read_to_string(path)
