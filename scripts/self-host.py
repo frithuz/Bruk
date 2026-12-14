@@ -49,7 +49,7 @@ def digest(paths, root):
 
 
 def source_digest():
-    inputs = [ROOT / name for name in ("build-channel", "channels.json", "nsh.json",
+    inputs = [ROOT / name for name in ("examples/native-module/relay/module.json", "build-channel", "channels.json", "nsh.json",
               "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml",
               "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml")]
     for folder in ("crates", "assets", "man"):
@@ -187,7 +187,7 @@ def check_module_exit(profile):
         time.sleep(0.05)
 
 
-def launch(exe, home, timeout, modules=False, links=False):
+def launch(exe, home, timeout, modules=False, links=False, probe=None):
     token = secrets.token_hex(16)
     work = home / "tmp"
     work.mkdir(parents=True)
@@ -198,11 +198,13 @@ def launch(exe, home, timeout, modules=False, links=False):
                GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     deadline = time.monotonic() + timeout
     args = [str(exe), "--self-host", token] + (["--trace-links"] if links else [])
+    if probe:
+        args.append("--telemetry")
     with owned_process(args, cwd=home, env=env,
                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                        stderr=subprocess.DEVNULL) as child:
         profile = event(child, deadline, token, "ready", home, links)
-        ack = token + (" modules" if modules else "")
+        ack = token + (" " + probe if probe else " modules" if modules else "")
         child.stdin.write((ack + "\n").encode())
         child.stdin.flush()
         if event(child, deadline, token, "complete", home, links) != profile:
@@ -233,8 +235,11 @@ def main():
     parser.add_argument("--build", action="store_true", help="rebuild the Dev bundle first")
     parser.add_argument("--modules", action="store_true", help="exercise local module installation and contributions")
     parser.add_argument("--trace-links", action="store_true", help="verify run and chat trace actions without a network request")
+    parser.add_argument("--telemetry", action="store_true", help="exercise isolated loopback OTLP and SDK exporters")
     parser.add_argument("--timeout", type=float, default=90, help="seconds from launch through exit")
     args = parser.parse_args()
+    if args.telemetry and (args.modules or args.trace_links):
+        parser.error("--telemetry requires its own profile")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("timeout must be a positive number of seconds")
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -245,7 +250,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bruk-self-host-") as folder:
         root = Path(folder).resolve()
         exe = snapshot(root / BUNDLE.name, args.build)
-        result = launch(exe, root / "home", args.timeout, modules=args.modules, links=args.trace_links)
+        if args.telemetry:
+            import check_telemetry
+            result = check_telemetry.exercise(root, exe, launch, args.timeout)
+        else:
+            result = launch(exe, root / "home", args.timeout, modules=args.modules, links=args.trace_links)
     print(json.dumps(result))
 
 

@@ -93,9 +93,10 @@ fn resolve() -> Result<Launch, String> {
     #[cfg(bruk_dev)]
     if let [mode, token, options @ ..] = args.as_slice()
         && mode == "--self-host"
-        && (options.is_empty() || matches!(options, [flag] if flag == "--trace-links"))
+        && (options.is_empty()
+            || matches!(options, [flag] if flag == "--trace-links" || flag == "--telemetry"))
     {
-        crate::self_host::run(token, !options.is_empty());
+        crate::self_host::run(token, options.first().map(|flag| flag.as_os_str()));
     }
     let name = profile_name(&args, channel)?;
     let launch = Launch::system(channel, name).map_err(|err| err.to_string())?;

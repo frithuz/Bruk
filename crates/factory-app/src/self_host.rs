@@ -3,6 +3,7 @@
 //! from the caller or a saved project.
 mod contributions;
 mod lifecycle;
+mod telemetry;
 mod trace_links;
 
 use std::{
@@ -59,12 +60,12 @@ states:
   done: {type: final}
 "#;
 
-pub fn run(token: &OsStr, links: bool) -> ! {
+pub fn run(token: &OsStr, option: Option<&OsStr>) -> ! {
     let result = token
         .to_str()
         .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("invalid launch token")
-        .and_then(|token| exercise(token, links));
+        .and_then(|token| exercise(token, option));
     if let Err(reason) = result {
         factory_types::terminate_all_children(Duration::from_millis(100));
         eprintln!("Bruk Dev self-host failed ({reason})");
@@ -73,10 +74,10 @@ pub fn run(token: &OsStr, links: bool) -> ! {
     process::exit(0)
 }
 
-fn fixture(repo: &Path) -> Result<(), &'static str> {
+fn fixture(repo: &Path, flow: &str) -> Result<(), &'static str> {
     let workflows = repo.join(".agents/bruk/workflows");
     fs::create_dir_all(&workflows).map_err(|_| "fixture folder")?;
-    fs::write(workflows.join("self-host.yaml"), FLOW).map_err(|_| "fixture workflow")?;
+    fs::write(workflows.join("self-host.yaml"), flow).map_err(|_| "fixture workflow")?;
     for args in [
         &["init", "-b", "main"][..],
         &["add", ".agents"],
@@ -129,7 +130,7 @@ pub(crate) fn mounted() {
 
 /// Keep reading after the acknowledgement. A closed pipe means Stop, timeout
 /// or a lost parent, including when Git or a step is in its own process group.
-fn watch_launcher(token: &str) -> mpsc::Receiver<bool> {
+fn watch_launcher(token: &str) -> mpsc::Receiver<String> {
     let token = token.to_owned();
     let (ack, ready) = mpsc::channel();
     std::thread::spawn(move || {
@@ -138,9 +139,8 @@ fn watch_launcher(token: &str) -> mpsc::Receiver<bool> {
         if input.read_line(&mut line).is_err() {
             line.clear();
         }
-        let modules = line.trim_end() == format!("{token} modules");
-        if modules || line.trim_end() == token {
-            let _ = ack.send(modules);
+        if let Some(options) = line.trim_end().strip_prefix(&token) {
+            let _ = ack.send(options.to_owned());
             let _ = input.read_line(&mut String::new());
         }
         factory_types::terminate_all_children(Duration::from_millis(100));
@@ -149,7 +149,9 @@ fn watch_launcher(token: &str) -> mpsc::Receiver<bool> {
     ready
 }
 
-fn exercise(token: &str, links: bool) -> Result<(), &'static str> {
+fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
+    let links = option == Some(OsStr::new("--trace-links"));
+    let otel = option == Some(OsStr::new("--telemetry"));
     let ack = watch_launcher(token);
     let restrict = factory_types::self_host::begin();
     let launch = Launch::isolated_dev(&dev_base().map_err(|_| "Dev location")?, None)
@@ -158,7 +160,7 @@ fn exercise(token: &str, links: bool) -> Result<(), &'static str> {
     let root = profile.home().root();
     restrict(root);
     let repo = profile.home().projects_dir().join("fixture");
-    fixture(&repo)?;
+    fixture(&repo, if otel { telemetry::FLOW } else { FLOW })?;
     let db = ProjectDatabase::open_profile(&profile).map_err(|_| "open")?;
     let project = db
         .register_project("fixture", &repo, "main", "")
@@ -181,7 +183,7 @@ fn exercise(token: &str, links: bool) -> Result<(), &'static str> {
     let (observer, mounted) = mpsc::channel();
     registry.setup(move || {
         OBSERVER.set(Some(observer.clone()));
-        let mut modules: Vec<Arc<dyn Module>> = vec![Arc::new(Offline)];
+        let mut modules: Vec<Arc<dyn Module>> = vec![Arc::new(Offline(otel))];
         if links {
             modules.push(trace_links::fixture());
         }
@@ -227,7 +229,17 @@ fn exercise(token: &str, links: bool) -> Result<(), &'static str> {
             .map_err(|_| "launcher disconnected")
     };
     report("ready")?;
-    let check_modules = ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
+    let options = ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
+    let check_modules = options == " modules";
+    let probe = if otel {
+        Some(telemetry::Probe::configure(
+            &mut app, &host, root, &options,
+        )?)
+    } else if options.is_empty() || check_modules {
+        None
+    } else {
+        return Err("invalid launch options");
+    };
     if links {
         trace_links::enable(&host)?;
     }
@@ -241,6 +253,11 @@ fn exercise(token: &str, links: bool) -> Result<(), &'static str> {
             .and_then(|()| app.press(target))
             .map_err(|_| target)?;
     }
+    let expected_status = if let Some(probe) = &probe {
+        probe.at_gate(&mut app, &host)?
+    } else {
+        RunExecutionState::Succeeded
+    };
     let saved = events
         .wait_for(LIMIT, |e| matches!(e, AppEvent::RunSaved { .. }))
         .map_err(|_| "no saved run")?;
@@ -248,15 +265,18 @@ fn exercise(token: &str, links: bool) -> Result<(), &'static str> {
         saved,
         AppEvent::RunSaved {
             number: 1,
-            status: RunExecutionState::Succeeded,
+            status,
             ..
-        }
+        } if status == expected_status
     ) {
         return Err("workflow failed");
     }
     work.wait_until_idle(LIMIT).map_err(|_| "background work")?;
     if links {
         trace_links::verify(&mut app, &host, &db)?;
+    }
+    if let Some(probe) = probe {
+        probe.chat(&host, root, &repo, project.id)?;
     }
     if check_modules {
         contributions::verify(&mut app, &host, root)?;
@@ -267,7 +287,7 @@ fn exercise(token: &str, links: bool) -> Result<(), &'static str> {
     drop(app);
     let runs = db.list_all_workflow_runs().map_err(|_| "read result")?;
     if runs.len() != 1
-        || runs[0].status != RunExecutionState::Succeeded
+        || runs[0].status != expected_status
         || db
             .list_run_events(&runs[0].id)
             .map_err(|_| "read history")?
@@ -285,9 +305,9 @@ fn exercise(token: &str, links: bool) -> Result<(), &'static str> {
     report("complete")
 }
 
-/// Synthetic providers only. Any attempt to contact a tracker or start an agent
-/// session is an error, including at startup.
-struct Offline;
+/// Synthetic providers only. Only the telemetry fixture allows a scripted chat.
+#[derive(Clone)]
+struct Offline(bool);
 
 impl Module for Offline {
     fn manifest(&self) -> ModuleManifest {
@@ -300,16 +320,21 @@ impl Module for Offline {
         .with_issue_source(IssueSourceId::from_static("fixture"))
     }
     fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
-        vec![Arc::new(Self)]
+        vec![Arc::new(self.clone())]
     }
     fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
-        vec![Arc::new(Self)]
+        vec![Arc::new(self.clone())]
     }
 }
 
 impl AgentProvider for Offline {
     fn descriptor(&self) -> AgentDescriptor {
         AgentDescriptor::new(AgentProviderId::from_static("fixture"), "Fixture", "FX")
+            .with_capabilities(
+                factory_module_api::agent::AgentCapabilities::new()
+                    .with_session_load(true)
+                    .with_command_sandbox(true),
+            )
     }
     fn status(&self, _: &ModuleContext) -> Result<AgentStatus, ModuleError> {
         Ok(AgentStatus::new(
@@ -320,10 +345,16 @@ impl AgentProvider for Offline {
     fn open_session(
         &self,
         _: &ModuleContext,
-        _: SessionStartRequest,
-        _: Arc<dyn AgentSessionCallbacks>,
+        start: SessionStartRequest,
+        callbacks: Arc<dyn AgentSessionCallbacks>,
         _: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        if self.0 {
+            return Ok(Arc::new(telemetry::Peer(
+                callbacks,
+                start.resume_session_id.is_some(),
+            )));
+        }
         factory_types::self_host::external("agent session");
         Err(AgentError::other("Offline test"))
     }
