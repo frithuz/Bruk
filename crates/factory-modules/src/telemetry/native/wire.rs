@@ -139,6 +139,33 @@ impl JsonSpan {
             .or_else(|| string("model"))
             .and_then(model);
         span.fields.reported_model = string("gen_ai.response.model").and_then(model);
+        // Claude's gen_ai.usage.input_tokens already includes both cache
+        // buckets. Its four disjoint counters explain one observed request.
+        // Only the ACP main report contributes to the turn's totals.
+        let tokens = |key| number(&get(key)?["intValue"]);
+        if matches!(op, Operation::ModelRequest | Operation::Title)
+            && let (Some(input), Some(output), Some(read), Some(write)) = (
+                tokens("input_tokens"),
+                tokens("output_tokens"),
+                tokens("cache_read_tokens"),
+                tokens("cache_creation_tokens"),
+            )
+            && let Some(total) = [output, read, write]
+                .into_iter()
+                .try_fold(input, u64::checked_add)
+        {
+            span.events.push(Event {
+                time_ns: span.end_ns,
+                operation: Operation::Usage,
+                outcome: span.outcome,
+                source: Source::Native,
+                tokens: Some(total),
+                input_tokens: Some(input),
+                output_tokens: Some(output),
+                cache_read_tokens: Some(read),
+                cache_write_tokens: Some(write),
+            });
+        }
         Some(span)
     }
 }
@@ -227,6 +254,7 @@ impl BinarySpan {
                     input_tokens: None,
                     output_tokens: None,
                     cache_read_tokens: None,
+                    cache_write_tokens: None,
                 });
             }
         }
@@ -274,4 +302,46 @@ pub(super) fn decode(kind: Kind, body: Vec<u8>) -> Option<Vec<SpanData>> {
         }
     }
     (!spans.is_empty()).then_some(spans)
+}
+
+#[test]
+fn claude_primary_and_title_tokens_are_supporting_observations_only() {
+    for source in ["sdk", "generate_session_title"] {
+        let span: JsonSpan = serde_json::from_value(serde_json::json!({
+            "traceId":"a".repeat(32), "spanId":"b".repeat(16), "parentSpanId":"c".repeat(16),
+            "startTimeUnixNano":"1", "endTimeUnixNano":"2", "name":"claude_code.llm_request",
+            "attributes":[
+                {"key":"query_source_safe","value":{"stringValue":source}},
+                {"key":"gen_ai.request.model","value":{"stringValue":"claude-opus-5-5"}},
+                {"key":"gen_ai.response.model","value":{"stringValue":"claude-sonnet-4-6"}},
+                {"key":"input_tokens","value":{"intValue":60}},
+                {"key":"output_tokens","value":{"intValue":"20"}},
+                {"key":"cache_read_tokens","value":{"intValue":30}},
+                {"key":"cache_creation_tokens","value":{"intValue":10}},
+                {"key":"gen_ai.usage.input_tokens","value":{"intValue":100}},
+                {"key":"error","value":{"stringValue":"private"}}
+            ]
+        }))
+        .unwrap();
+        let result = span.parse().unwrap();
+        assert_eq!(
+            result.operation,
+            if source == "sdk" {
+                Operation::ModelRequest
+            } else {
+                Operation::Title
+            }
+        );
+        assert_eq!(result.fields.usage, None);
+        assert_eq!(
+            result.fields.requested_model.as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            result.fields.reported_model.as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(result.events[0].tokens, Some(120));
+        assert!(!serde_json::to_string(&result).unwrap().contains("private"));
+    }
 }

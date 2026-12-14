@@ -340,6 +340,7 @@ fn emit(job: &Job, responses: Vec<Counts>) {
             tokens: Some(c.input.saturating_add(c.cached).saturating_add(c.output)),
             input_tokens: Some(c.input),
             cache_read_tokens: Some(c.cached),
+            cache_write_tokens: None,
             output_tokens: Some(c.output),
         });
     }
