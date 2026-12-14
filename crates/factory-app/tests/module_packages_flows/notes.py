@@ -69,10 +69,27 @@ for line in sys.stdin:
     if method == "module.hello":
         reply["result"] = hello
     elif method == "module.init":
-        if "definitions" in hello["manifest"]["contributions"]:
+        if hello["manifest"]["contributions"].get("issue_sources"):
+            reply["result"] = {"issue_sources": [{"id": "notes", "name": "Note board", "badge": "NB"}]}
+        elif "definitions" in hello["manifest"]["contributions"]:
             reply["result"] = {"definitions": json.loads(Path("definitions.json").read_text(encoding="utf8"))}
         else:
             reply["result"] = {"commands": True, "views": True, "settings_pane": True}
+    elif method.startswith("issues."):
+        assert params["id"] == "notes"
+        if method in ("issues.settings_schema", "issues.settings_page"):
+            reply["result"] = {"sections": []}
+        elif method in ("issues.filter_qualifiers", "issues.validate_settings"):
+            reply["result"] = []
+        elif method in ("issues.list_issues", "issues.test_and_sync"):
+            assert params["project"]["name"] == "alpha"
+            assert params["filters"] == []
+            reply["result"] = {"source_label": "Alpha board", "issues": [
+                {"number": 7, "author_trusted": True, "title": "Write a note", "url": "https://example.invalid/7"},
+                {"number": 8, "title": "Untrusted note", "url": "https://example.invalid/8"},
+            ]}
+        else:
+            reply["error"] = {"code": -32601, "message": "Method unavailable"}
     elif method == "settings.settings_schema":
         items = [
             {"item": "field", "id": "note", "label": "Note", "kind": {"type": "text"}},

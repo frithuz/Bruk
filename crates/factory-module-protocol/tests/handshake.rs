@@ -28,6 +28,7 @@ fn published_payloads_decode_as_the_corresponding_api_types() {
     use factory_module_api::{
         agent::{AgentEvent, PermissionRequest},
         commands::CommandRequest,
+        issues::{IssueFilterClause, IssueProject, WorkTarget},
         services::{HttpRequest, SettingsScope},
         steps::StepExecRequest,
         verification::OperationId,
@@ -38,6 +39,14 @@ fn published_payloads_decode_as_the_corresponding_api_types() {
         match frame["method"].as_str().unwrap_or("") {
             "command.run_command" => {
                 serde_json::from_value::<CommandRequest>(params["request"].clone()).unwrap();
+            }
+            "issues.list_pull_requests" | "issues.update_labels" => {
+                serde_json::from_value::<IssueProject>(params["project"].clone()).unwrap();
+                if let Some(filters) = params.get("filters") {
+                    serde_json::from_value::<Vec<IssueFilterClause>>(filters.clone()).unwrap();
+                } else {
+                    serde_json::from_value::<WorkTarget>(params["target"].clone()).unwrap();
+                }
             }
             "step.execute" => {
                 serde_json::from_value::<StepExecRequest>(params["request"].clone()).unwrap();

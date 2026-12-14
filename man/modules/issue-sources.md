@@ -7,7 +7,8 @@ the settings from the source's `SettingsSchema` and stores them per project
 changes and the `agent-working` label go through the source the run's work came from.
 
 Only kinds with enabled intakes participate in [syncs](../projects/issues.md#syncing).
-Turning off a module leaves its existing connections and intakes listed with a warning.
+If the module is off or fails to start, Bruk keeps its connections and intakes, displays a
+warning and blocks automatic starts from the unavailable source.
 See GitHub (`crates/factory-module-github`) and It's a Plan (`crates/factory-module-itsaplan`)
 for examples.
 
@@ -104,6 +105,33 @@ to the original post. An [operation verifier](verification.md) may read the exac
 **Recover Run**. It receives only an ID and cancellation token. If the tracker cannot prove
 who posted a comment or recover the result for that ID, leave `comment_verifier` at its default.
 Searching by body or checking a current label cannot establish the outcome.
+
+## Local tracker packages
+
+List each source ID under `manifest.contributions.issue_sources`. The Rust SDK registers
+your providers and routes calls to the instance that supplied each descriptor. Other
+[protocol](protocol.md) implementations return the descriptors in `module.init` and handle
+the following methods. All take the source ID as `params.id`. Bruk reads qualifiers once for
+each advertised kind before making the source available.
+
+| Method under `issues.` | Other parameters | Result |
+|---|---|---|
+| `filter_qualifiers` | `kind` | Qualifiers for this kind |
+| `settings_schema`, `settings_page` | `project` | Settings schema |
+| `validate_settings` | `project` | Field problems |
+| `test_and_sync`, `list_issues`, `list_pull_requests` | `project`, `filters` | Issue list |
+| `tracker_states` | `project`, `kind` | Tracker states |
+| `lookup_work` | `project`, `target` | Issue or `null` |
+| `comment_on_issue` | `project`, `target`, `body` | `null` |
+| `comment_for_operation` | `project`, `target`, `body`, `operation_id` | `null` |
+| `update_labels` | `project`, `target`, `add`, `remove` | `null` |
+| `set_status` | `project`, `target`, `status` | `null` |
+
+The [example requests](../../protocol/1.0/examples/requests.ndjson) show a pull request
+filter and a label update. Use `issue` or `pull_request` for the kind. The project carries
+its ID, name, root path, optional Git remote and settings. Resolve a picked credential
+through the context of the current call. Keep the supplied operation ID for a verifiable
+comment so you can recognize it if the connection drops.
 
 ## Work kinds and targets
 

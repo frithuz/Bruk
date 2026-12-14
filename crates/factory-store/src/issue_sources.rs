@@ -8,7 +8,10 @@
 //! the same settings form as a module's pane, and saved through the host, which checks it against
 //! the schema and the source. Every call that reaches a module runs on a worker thread.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use factory_config::ProjectSettings;
 use factory_module_api::{
@@ -170,6 +173,10 @@ pub(crate) fn unavailable_in(sources: &[IssueSourceInfo], id: &str) -> Option<St
         return None;
     };
     Some(match host.module_for_issue_source(id) {
+        Some(module) if native_source_failed(&host, &module) => format!(
+            "The {} module failed. Check Settings › Modules and retry.",
+            module.manifest.name
+        ),
         Some(module) => format!(
             "The {} module, which this source comes from, is turned off. Turn it on in Settings \u{203a} Modules.",
             module.manifest.name
@@ -178,19 +185,38 @@ pub(crate) fn unavailable_in(sources: &[IssueSourceInfo], id: &str) -> Option<St
     })
 }
 
+pub(crate) fn native_source_failed(
+    host: &ModuleHost,
+    module: &factory_modules::ModuleInfo,
+) -> bool {
+    host.is_native(module.manifest.id.as_str())
+        && host.native_packages().iter().any(|status| {
+            status.package.id() == &module.manifest.id && status.error.is_some() && !status.running
+        })
+}
+
 /// Reads the list from the host that is up, after it started or a module was turned on or off,
 /// and the settings page again when its source came or went.
-pub(crate) fn refresh_issue_sources() {
+pub(crate) fn refresh_issue_sources(changed: &BTreeSet<&str>) {
     let HostState::Ready(host) = module_host_slot().state() else {
         return;
     };
     let sources = host.issue_sources();
     // Compared with what readers see now (Bruk's own modules' sources until the host is up), so
     // the host starting with the sources expected redraws nothing.
-    if issue_sources_untracked() != sources {
+    if !changed.is_empty() || issue_sources_untracked() != sources {
         state().update(|s| {
             s.sources = Some(sources);
-            s.pages.clear();
+            // Even an identical descriptor can now have a new settings schema.
+            // Keep the read counter so a reply from the previous peer cannot win.
+            for (id, page) in &mut s.pages {
+                if changed.is_empty() || changed.contains(id.as_str()) {
+                    *page = IssueSourcePage {
+                        schema_reads: page.schema_reads,
+                        ..Default::default()
+                    };
+                }
+            }
         });
         crate::project_settings::reapply_project_settings_to_queues();
     }
@@ -204,7 +230,7 @@ pub(crate) fn refresh_issue_sources_once_modules_start() {
         move || slot.wait(HOST_START_LIMIT, &|| false).is_ok(),
         |started| {
             if started == Ok(true) {
-                refresh_issue_sources();
+                refresh_issue_sources(&BTreeSet::new());
             }
         },
     );

@@ -776,3 +776,90 @@ fn external_definitions_follow_replacement_disable_and_removal_in_every_project(
     app.press_window_close("preferences").unwrap();
     check_notes_catalogs(&mut app, None);
 }
+
+#[test]
+fn a_saved_tracker_connection_survives_disable_and_failed_start() {
+    use factory_config::{ProjectSettings, ProjectSources};
+    use factory_types::{IssueSourceKind, ProjectIntake, WorkKind};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = home.join("alpha");
+    fs::create_dir(&repo).unwrap();
+    let db = factory_core::ProjectDatabase::open(home.join("factory.db")).unwrap();
+    let project = db.register_project("alpha", &repo, "main", "").unwrap();
+    let mut settings = ProjectSettings::empty("alpha", repo.to_str().unwrap(), "main");
+    settings.sources = ProjectSources::default();
+    settings.set_issue_source(IssueSourceKind::Module("notes".into()));
+    let source_id = settings.sources.first().unwrap().id.clone();
+    let mut intake = ProjectIntake::new("Notes", source_id.clone(), WorkKind::Issue);
+    intake.workflow_name = Some("fix-issue".into());
+    settings.auto_start_matching_work = false;
+    let intake_id = intake.id;
+    settings.intakes.add(intake).unwrap();
+    db.save_project_settings(project.id, &settings).unwrap();
+
+    let mut app = modules(home);
+    let installed = home.join("modules/external/acme.notes");
+    fs::create_dir_all(&installed).unwrap();
+    let mut package = notes_package();
+    package["entrypoint"] = json!("notes");
+    package["manifest"]["contributions"] = json!({"issue_sources":["notes"]});
+    fs::write(installed.join("module.json"), package.to_string()).unwrap();
+    write_fake_cli(
+        &installed,
+        "notes",
+        include_str!("module_packages_flows/notes.py"),
+    );
+    app.press(RESCAN).unwrap();
+    app.wait_for_within(ROW, WAIT).unwrap();
+    app.press(ROW).unwrap();
+    app.press(APPROVE).unwrap();
+    app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for_within("id:wq-header-sync", WAIT).unwrap();
+    app.press("id:wq-header-sync").unwrap();
+    app.wait_for_within("id:wq-card-notes-issue-7", WAIT)
+        .unwrap();
+    assert!(app.shows("Write a note"));
+    assert!(app.shows("1 open issue doesn't match the intake rules"));
+    assert!(!app.screen().matches("id:wq-card-notes-issue-8").unwrap());
+    for failed in [false, true] {
+        app.press_key("mod+,").unwrap();
+        app.wait_for_within(SWITCH, WAIT).unwrap();
+        if failed {
+            fs::write(installed.join("notes"), "#!/bin/sh\nexit 1\n").unwrap();
+        }
+        app.press(SWITCH).unwrap();
+        let state = if failed {
+            "id:prefs-module-acme-notes-error"
+        } else {
+            "id:prefs-module-acme-notes-off"
+        };
+        app.wait_for_within(state, WAIT).unwrap();
+        app.press_window_close("preferences").unwrap();
+        app.press("id:wq-header-sync").unwrap();
+        app.wait_until_idle().unwrap();
+        app.press_key("mod+shift+,").unwrap();
+        app.wait_for_within("id:ps-source-status-notes", WAIT)
+            .unwrap();
+        app.wait_for_within("id:ps-source-unavailable-notes", WAIT)
+            .unwrap();
+        app.wait_for_within(&format!("id:ps-intake-unavailable-{intake_id}"), WAIT)
+            .unwrap();
+        let saved = db.load_project_settings(project.id).unwrap().unwrap();
+        let connection = &saved.sources.get(&source_id).unwrap().settings;
+        assert!(!connection.connected);
+        let reason = connection.last_error.as_deref().unwrap();
+        assert!(
+            reason.contains(if failed { "failed" } else { "turned off" }),
+            "{reason}"
+        );
+        let queue = db.load_project_work_queue(project.id).unwrap().unwrap();
+        let key = factory_types::WorkKey::new(source_id.clone(), WorkKind::Issue, 7);
+        assert!(!queue.automatic_start_allowed(queue.work_item(&key).unwrap()));
+        assert!(db.list_all_workflow_runs().unwrap().is_empty());
+        app.press("id:sidebar-work-queue-1").unwrap();
+    }
+}

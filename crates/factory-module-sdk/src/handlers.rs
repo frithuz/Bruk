@@ -1,12 +1,14 @@
 //! Collect handlers once. The same instances that supplied the descriptors
 //! at registration receive calls for the lifetime of the connection.
 
-use std::sync::Arc;
+mod issues;
+
+use std::{collections::BTreeMap, sync::Arc};
 
 use factory_module_api::{
-    CancelToken, Module, ModuleContext, ModuleError, ModuleSettingsHandler, agent::AgentProvider,
-    commands::CommandHandler, issues::IssueSourceProvider, settings::SettingsMap,
-    steps::WorkflowStepHandler, views::ViewProvider,
+    CancelToken, IssueSourceId, Module, ModuleContext, ModuleError, ModuleSettingsHandler,
+    agent::AgentProvider, commands::CommandHandler, issues::IssueSourceProvider,
+    settings::SettingsMap, steps::WorkflowStepHandler, views::ViewProvider,
 };
 use factory_module_protocol::{Offer, Peer, Registration, RpcError, VERIFY};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -16,7 +18,7 @@ use crate::Reply;
 
 pub(crate) struct Handlers {
     pub(crate) agents: Vec<Arc<dyn AgentProvider>>,
-    pub(crate) sources: Vec<Arc<dyn IssueSourceProvider>>,
+    sources: BTreeMap<IssueSourceId, Arc<dyn IssueSourceProvider>>,
     pub(crate) steps: Vec<Arc<dyn WorkflowStepHandler>>,
     pub(crate) settings: Option<Arc<dyn ModuleSettingsHandler>>,
     pub(crate) commands: Option<Arc<dyn CommandHandler>>,
@@ -28,9 +30,15 @@ impl Handlers {
         module: &dyn Module,
         selected: &Offer,
     ) -> Result<(Self, Registration), RpcError> {
+        let sources = module.issue_sources();
+        let issue_sources: Vec<_> = sources.iter().map(|s| s.descriptor()).collect();
         let handlers = Self {
             agents: module.agent_providers(),
-            sources: module.issue_sources(),
+            sources: issue_sources
+                .iter()
+                .map(|s| s.id.clone())
+                .zip(sources)
+                .collect(),
             steps: module.step_handlers(),
             settings: module.settings_handler(),
             commands: module.command_handler(),
@@ -38,7 +46,7 @@ impl Handlers {
         };
         let mut registration = Registration {
             agent_providers: handlers.agents.iter().map(|a| a.descriptor()).collect(),
-            issue_sources: handlers.sources.iter().map(|s| s.descriptor()).collect(),
+            issue_sources,
             step_types: handlers.steps.iter().map(|s| s.descriptor()).collect(),
             settings_pane: handlers.settings.is_some(),
             commands: handlers.commands.is_some(),
@@ -52,9 +60,9 @@ impl Handlers {
                     registration.step_verifiers.push(descriptor.id.clone());
                 }
             }
-            for (source, descriptor) in handlers.sources.iter().zip(&registration.issue_sources) {
+            for (id, source) in &handlers.sources {
                 if source.comment_verifier().is_some() {
-                    registration.comment_verifiers.push(descriptor.id.clone());
+                    registration.comment_verifiers.push(id.clone());
                 }
             }
         }
@@ -87,18 +95,28 @@ impl Handlers {
             }
             "view.render_view" => reply(views()?.render_view(ctx, &request(&params)?)),
             "view.on_view_action" => reply(views()?.on_view_action(ctx, request(&params)?)),
+            _ if method.starts_with("issues.") => {
+                self.dispatch_issues(ctx, method, &params, cancel)
+            }
             _ => Err(RpcError::unknown()),
         }
     }
 }
 
 fn request<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
-    // Serde also accepts positional arrays for structs. The protocol requires objects.
     let request = &params["request"];
-    if !request.is_object() || request.get("context").is_some_and(|ctx| !ctx.is_object()) {
+    if request.get("context").is_some_and(|ctx| !ctx.is_object()) {
         return Err(RpcError::invalid());
     }
-    T::deserialize(request).map_err(|_| RpcError::invalid())
+    object(request)
+}
+
+fn object<T: DeserializeOwned>(value: &Value) -> Result<T, RpcError> {
+    // Serde also accepts positional arrays for structs. The protocol requires objects.
+    if !value.is_object() {
+        return Err(RpcError::invalid());
+    }
+    T::deserialize(value).map_err(|_| RpcError::invalid())
 }
 
 fn reply(result: Result<impl Serialize, ModuleError>) -> Reply {

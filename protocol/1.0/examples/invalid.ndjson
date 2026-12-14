@@ -19,3 +19,5 @@
 {"jsonrpc":"2.0","id":15,"method":"settings.invoke_setting_action","params":{"values":{}}}
 {"jsonrpc":"2.0","id":16,"method":"settings.validate_settings","params":{"values":[]}}
 {"jsonrpc":"2.0","id":17,"method":"view.on_view_action","params":{"request":{"view_id":"tasks","action_id":"pin","value":{"kind":"toggle"}}}}
+{"jsonrpc":"2.0","id":19,"method":"issues.lookup_work","params":{"id":"boards","project":{"id":41,"name":"api","root_path":"/work/api"},"target":{"number":12}}}
+{"jsonrpc":"2.0","id":20,"method":"issues.comment_for_operation","params":{"id":"boards","project":{"id":41,"name":"api","root_path":"/work/api"},"target":{"kind":"issue","number":12},"body":"Thanks!"}}

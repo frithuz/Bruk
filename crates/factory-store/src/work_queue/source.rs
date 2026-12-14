@@ -254,14 +254,18 @@ fn prepare_project_sync(project_name: &str) -> Vec<SyncJob> {
                     format!("{} already syncing", source.module_source_id)
                 }
                 None => {
-                    let module = crate::host::module_host()
-                        .and_then(|host| host.module_for_issue_source(&source.module_source_id));
-                    match module {
-                        Some(module) if !module.enabled => {
-                            format!("{} turned off", module.manifest.name)
-                        }
-                        _ => format!("{} failed", source.module_source_id),
-                    }
+                    let id = &source.module_source_id;
+                    crate::host::module_host()
+                        .and_then(|host| {
+                            let module = host.module_for_issue_source(id)?;
+                            let name = &module.manifest.name;
+                            if crate::issue_sources::native_source_failed(&host, &module) {
+                                Some(format!("{name} failed"))
+                            } else {
+                                (!module.enabled).then(|| format!("{name} turned off"))
+                            }
+                        })
+                        .unwrap_or_else(|| format!("{id} failed"))
                 }
             };
             report.0.borrow_mut().push((source.id.clone(), status));

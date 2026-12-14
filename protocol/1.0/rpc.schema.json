@@ -130,6 +130,42 @@
       "required": ["id"],
       "properties": {"id": {"$ref": "manifest.schema.json#/$defs/id"}}
     },
+    "workKind": {"enum": ["issue", "pull_request"]},
+    "issueCall": {
+      "$ref": "#/$defs/descriptor",
+      "type": "object", "required": ["project"],
+      "properties": {
+        "project": {
+          "type": "object", "required": ["id", "name", "root_path"],
+          "properties": {
+            "id": {"type": "integer", "minimum": 0},
+            "name": {"type": "string"}, "root_path": {"type": "string"},
+            "git_remote_url": {"type": ["string", "null"]}, "settings": {"type": "object"}
+          }
+        },
+        "filters": {
+          "type": "array",
+          "items": {
+            "type": "object", "required": ["qualifier", "value"],
+            "properties": {
+              "qualifier": {"type": "string"}, "value": {"type": "string"}, "negated": {"type": "boolean"}
+            }
+          }
+        },
+        "kind": {"$ref": "#/$defs/workKind"},
+        "target": {
+          "type": "object", "required": ["kind", "number"],
+          "properties": {
+            "kind": {"$ref": "#/$defs/workKind"}, "number": {"type": "integer", "minimum": 0, "maximum": 2147483647}
+          }
+        },
+        "body": {"type": "string"},
+        "operation_id": {"$ref": "#/$defs/operationId"},
+        "add": {"type": "array", "items": {"type": "string"}},
+        "remove": {"type": "array", "items": {"type": "string"}},
+        "status": {"type": "string"}
+      }
+    },
     "operationId": {
       "type": "array", "minItems": 32, "maxItems": 32,
       "items": {"type": "integer", "minimum": 0, "maximum": 255}
@@ -252,11 +288,65 @@
         },
         {
           "properties": {
+            "method": {"const": "issues.filter_qualifiers"},
+            "params": {
+              "$ref": "#/$defs/descriptor", "type": "object", "required": ["kind"],
+              "properties": {"kind": {"$ref": "#/$defs/workKind"}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["issues.settings_schema", "issues.settings_page", "issues.validate_settings"]},
+            "params": {"$ref": "#/$defs/issueCall"}
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["issues.test_and_sync", "issues.list_issues", "issues.list_pull_requests"]},
+            "params": {"$ref": "#/$defs/issueCall", "type": "object", "required": ["filters"]}
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "issues.tracker_states"},
+            "params": {"$ref": "#/$defs/issueCall", "type": "object", "required": ["kind"]}
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "issues.lookup_work"},
+            "params": {"$ref": "#/$defs/issueCall", "type": "object", "required": ["target"]}
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "issues.comment_for_operation"},
+            "params": {"$ref": "#/$defs/issueCall", "type": "object", "required": ["target", "body", "operation_id"]}
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "issues.comment_on_issue"},
+            "params": {"$ref": "#/$defs/issueCall", "type": "object", "required": ["target", "body"]}
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "issues.update_labels"},
+            "params": {"$ref": "#/$defs/issueCall", "type": "object", "required": ["target", "add", "remove"]}
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "issues.set_status"},
+            "params": {"$ref": "#/$defs/issueCall", "type": "object", "required": ["target", "status"]}
+          }
+        },
+        {
+          "properties": {
             "method": {"enum": [
-              "step.settings_schema", "issues.filter_qualifiers", "issues.settings_schema", "issues.settings_page",
-              "issues.validate_settings", "issues.test_and_sync", "issues.list_issues", "issues.list_pull_requests",
-              "issues.tracker_states", "issues.lookup_work", "issues.comment_for_operation", "issues.comment_on_issue",
-              "issues.update_labels", "issues.set_status", "agent.settings_schema", "agent.invoke_setting_action",
+              "step.settings_schema", "agent.settings_schema", "agent.invoke_setting_action",
               "agent.status", "agent.install_or_update", "agent.pin_version", "agent.rollback_version",
               "agent.sign_in", "agent.sign_out", "agent.forget_secrets"
             ]},

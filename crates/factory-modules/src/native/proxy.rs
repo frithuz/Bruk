@@ -1,11 +1,14 @@
 //! Adapt a single, already initialized native connection to the host's Module API.
 
+mod issues;
+
 use std::{sync::Arc, time::Duration};
 
 use factory_module_api::{
     CancelToken, Module, ModuleContext, ModuleError, ModuleManifest, ModuleSettingsHandler,
     commands::{CommandHandler, CommandOutcome, CommandRequest},
     definitions::DefinitionBundle,
+    issues::IssueSourceProvider,
     settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
     views::{ViewAction, ViewActionOutcome, ViewDocument, ViewProvider, ViewRequest},
 };
@@ -20,6 +23,7 @@ use super::NativeModule;
 pub struct RemoteModuleProxy {
     native: Arc<NativeModule>,
     registration: Registration,
+    issue_sources: Vec<Arc<dyn IssueSourceProvider>>,
 }
 
 impl RemoteModuleProxy {
@@ -29,9 +33,11 @@ impl RemoteModuleProxy {
             native.package().manifest(),
             native.selected(),
         )?;
+        let issue_sources = issues::prepare(&native, &registration.issue_sources)?;
         Ok(Self {
             native,
             registration,
+            issue_sources,
         })
     }
 }
@@ -49,10 +55,7 @@ fn checked_registration(
     })?;
 
     // Never publish a subset if one of the handlers lacks a host adapter.
-    if !registration.agent_providers.is_empty()
-        || !registration.issue_sources.is_empty()
-        || !registration.step_types.is_empty()
-    {
+    if !registration.agent_providers.is_empty() || !registration.step_types.is_empty() {
         return Err(
             "This version of Bruk does not support all the requested native handlers.".into(),
         );
@@ -63,6 +66,10 @@ fn checked_registration(
 impl Module for RemoteModuleProxy {
     fn manifest(&self) -> ModuleManifest {
         self.native.package().manifest().clone()
+    }
+
+    fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
+        self.issue_sources.clone()
     }
 
     fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
@@ -111,7 +118,7 @@ impl NativeModule {
     /// redacts typed errors just as it does for in-process modules.
     fn request<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, ModuleError> {
         self.peer()
-            .request(method, params, &CancelToken::new(), Duration::from_secs(5))
+            .request(method, params, &CancelToken::new(), SHORT_TIMEOUT)
             .map_err(module_error)
     }
 }
@@ -159,7 +166,8 @@ impl ModuleSettingsHandler for RemoteWindow {
     }
 }
 
-// A click may start work that contacts a remote service or needs a Keychain prompt.
+const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
+// Calls that contact a remote service or need a Keychain prompt can take longer.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl CommandHandler for RemoteWindow {
@@ -190,7 +198,7 @@ impl ViewProvider for RemoteWindow {
             "view.render_view",
             json!({"request":request}),
             &CancelToken::new(),
-            Duration::from_secs(5),
+            SHORT_TIMEOUT,
         )
     }
 
@@ -259,6 +267,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn issue_sources_must_match_the_manifest_before_loading_qualifiers() {
+        use factory_module_api::IssueSourceId;
+
+        let manifest = manifest().with_issue_source(IssueSourceId::from_static("boards"));
+        let check = |id: &str| {
+            let result = json!({
+                "settings_pane": true,
+                "issue_sources": [{"id": id, "name": "Boards", "badge": "B",
+                                   "work_kinds": ["issue", "pull_request"]}]
+            });
+            checked_registration(&result, &manifest, &Offer::default())
+        };
+        assert!(check("other").is_err());
+        let source = &check("boards").unwrap().issue_sources[0];
+        assert_eq!(source.id.as_str(), "boards");
+        assert_eq!(source.work_kinds.len(), 2);
     }
 
     #[test]

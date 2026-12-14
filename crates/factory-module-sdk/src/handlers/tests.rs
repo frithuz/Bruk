@@ -1,3 +1,5 @@
+mod issues;
+
 use std::{io, sync::mpsc, thread, time::Duration};
 
 use factory_module_api::{
@@ -102,14 +104,22 @@ impl ViewProvider for Window {
 
 fn connect() -> (Peer, mpsc::Receiver<CancelToken>) {
     let (tx, rx) = mpsc::channel();
-    let (host_in, module_out) = io::pipe().unwrap();
-    let (module_in, host_out) = io::pipe().unwrap();
-    thread::spawn(move || Session::new(Window(tx), &[], &[]).serve(module_in, module_out));
-    let host = Peer::start(host_in, host_out, |_, method, params, _| {
+    let host = connect_module(Window(tx), |_, method, params, _| {
         assert_eq!(method, "host.secrets.get_picked");
         assert_eq!(params, json!({"reference":"token","context":15}));
         Ok(Value::Null)
     });
+    (host, rx)
+}
+
+fn connect_module(
+    module: impl Module + 'static,
+    handler: impl Fn(&Peer, &str, Value, &CancelToken) -> Reply + Send + Sync + 'static,
+) -> Peer {
+    let (host_in, module_out) = io::pipe().unwrap();
+    let (module_in, host_out) = io::pipe().unwrap();
+    thread::spawn(move || Session::new(module, &[], &[]).serve(module_in, module_out));
+    let host = Peer::start(host_in, host_out, handler);
     let offer = Offer::default();
     let hello: Hello = host
         .request("module.hello", json!(offer), &CancelToken::new(), WAIT)
@@ -120,7 +130,7 @@ fn connect() -> (Peer, mpsc::Receiver<CancelToken>) {
     };
     host.call("module.init", json!(init), &CancelToken::new(), WAIT)
         .unwrap();
-    (host, rx)
+    host
 }
 
 #[test]
@@ -176,6 +186,7 @@ fn unregistered_methods_are_unknown_even_if_the_arguments_are_missing() {
         "command.run_command",
         "view.render_view",
         "view.on_view_action",
+        "issues.list_issues",
     ] {
         assert_eq!(
             handlers.dispatch(&ctx, &peer, method, json!({}), &CancelToken::new()),

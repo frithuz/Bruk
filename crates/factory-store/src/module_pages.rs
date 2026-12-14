@@ -313,19 +313,19 @@ fn refresh_contributions<'a>(
     let mut agent_list = false;
     let mut catalogs = false;
     let mut steps = false;
-    let mut sources = false;
+    let mut sources = BTreeSet::new();
     let mut chrome = false;
     let mut views = BTreeSet::new();
     for (manifest, live) in changes {
         let c = &manifest.contributions;
         agent_list |= !c.agent_providers.is_empty();
+        sources.extend(c.issue_sources.iter().map(|id| id.as_str()));
         if !live {
             continue;
         }
         agents.extend(c.agent_providers.iter());
         catalogs |= !c.definitions.is_empty();
         steps |= !c.step_types.is_empty();
-        sources |= !c.issue_sources.is_empty();
         chrome |= c.has_chrome() || !c.views.is_empty();
         if !c.views.is_empty() {
             views.insert(manifest.id.as_str());
@@ -346,8 +346,8 @@ fn refresh_contributions<'a>(
     if steps {
         crate::step_types::refresh_step_types();
     }
-    if sources {
-        crate::issue_sources::refresh_issue_sources();
+    if !sources.is_empty() {
+        crate::issue_sources::refresh_issue_sources(&sources);
     }
     if chrome {
         crate::commands::refresh_module_commands(&views);
