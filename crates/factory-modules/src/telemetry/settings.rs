@@ -88,17 +88,30 @@ fn grant(map: &SettingsMap, prefix: &str) -> Grant {
 fn status(t: &Telemetry, id: &str) -> String {
     match t.health(id) {
         None => "Off".into(),
-        Some(h) => format!(
-            "{} · {} dropped · {} retries",
-            h.error.unwrap_or(if h.last_success_ns.is_some() {
-                "Delivered"
-            } else {
-                "Waiting for data"
-            }),
-            h.dropped,
-            h.retries
-        ),
+        Some(h) => delivery_status(h, t.now_ns()),
     }
+}
+
+fn delivery_status(h: Health, now_ns: u64) -> String {
+    let mut parts = Vec::new();
+    if let Some(error) = h.error {
+        parts.push(error.to_owned());
+    }
+    if let Some(last) = h.last_success_ns {
+        let seconds = now_ns.saturating_sub(last) / 1_000_000_000;
+        parts.push(match seconds {
+            0 => "Last success just now".into(),
+            1..60 => format!("Last success {seconds}s ago"),
+            60..3600 => format!("Last success {}m ago", seconds / 60),
+            3600..86400 => format!("Last success {}h ago", seconds / 3600),
+            _ => format!("Last success {}d ago", seconds / 86400),
+        });
+    } else if h.error.is_none() {
+        parts.push("Waiting for data".into());
+    }
+    parts.push(format!("{} dropped", h.dropped));
+    parts.push(format!("{} retries", h.retries));
+    parts.join(" · ")
 }
 
 impl ModuleHost {
@@ -595,6 +608,38 @@ mod tests {
 
     fn headers(auth: &str) -> [SecretString; 2] {
         [SecretString::new(auth), SecretString::new("")]
+    }
+
+    #[test]
+    fn delivery_age_remains_visible_after_a_later_failure() {
+        let last = 5_000_000_000;
+        let health = Health {
+            last_success_ns: Some(last),
+            error: Some("Access denied. Check credentials and project."),
+            dropped: 17,
+            retries: 3,
+        };
+        assert_eq!(
+            delivery_status(health, last + 125_000_000_000),
+            "Access denied. Check credentials and project. · Last success 2m ago · 17 dropped · 3 retries"
+        );
+        let delivered = Health {
+            error: None,
+            ..health
+        };
+        assert!(delivery_status(delivered, last - 1).starts_with("Last success just now"));
+        for (s, age) in [(59, "59s"), (60, "1m"), (3600, "1h"), (86400, "1d")] {
+            assert!(
+                delivery_status(delivered, last + s * 1_000_000_000)
+                    .starts_with(&format!("Last success {age} ago"))
+            );
+        }
+        let failed = Health {
+            last_success_ns: None,
+            ..health
+        };
+        assert!(!delivery_status(failed, last).contains("success"));
+        assert!(delivery_status(Health::default(), last).starts_with("Waiting for data"));
     }
 
     #[test]
