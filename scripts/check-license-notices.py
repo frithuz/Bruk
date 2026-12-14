@@ -23,8 +23,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
-DEFAULT_BINARY = ".nsh/out/Bruk.app/Contents/MacOS/Bruk"
+from channel import executable
+
 FONTS_HEADING = "Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono\nSIL Open Font License 1.1\n"
 NO_CRATES = "was made without the list of its Rust crates"
 APP_CRATE = re.compile(r"\bnsh-macos-app \d")
@@ -60,7 +62,7 @@ def run(binary: str, timeout: float) -> tuple[int | None, str, str]:
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
-            env={**os.environ, "BRUK_HOME": os.path.join(tmp, "home")},
+            env={**os.environ, "HOME": tmp, "CFFIXED_USER_HOME": tmp, "BRUK_HOME": os.path.join(tmp, "home")},
         )
         try:
             out, err = proc.communicate(timeout=timeout)
@@ -75,7 +77,7 @@ def run(binary: str, timeout: float) -> tuple[int | None, str, str]:
 
 
 def main(argv: list[str]) -> int:
-    binary = argv[1] if len(argv) > 1 else DEFAULT_BINARY
+    binary = argv[1] if len(argv) > 1 else str(executable(Path(".nsh/out/Bruk Dev.app")))
     wait = argv[2] if len(argv) > 2 else "30"
     try:
         timeout = float(wait)

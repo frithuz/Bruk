@@ -87,8 +87,11 @@ impl Fixture {
 
     fn on(os: &str, fake: FakeAcpAgent) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let host = TestHost::for_module(&ClaudeModule::new(), dir.path())
-            .with_host_info(HostInfo::new("0.0.0-test").with_os(os));
+        let host = TestHost::for_module(&ClaudeModule::new(), dir.path()).with_host_info(
+            HostInfo::new("0.0.0-test")
+                .with_provider_logins(factory_module_api::ProviderLogins::Shared)
+                .with_os(os),
+        );
         let fake = fake
             .with_capabilities(json!({ "auth": { "logout": {}, "status": {} } }))
             .with_config_options(claude_options())
@@ -301,7 +304,7 @@ fn the_descriptor_says_what_claude_does() {
     // Removing it deletes the key it keeps, and says so, and that only the key goes.
     let note = &descriptor.removal_note;
     assert!(
-        note.contains("The API key Bruk keeps for Claude is deleted from the Keychain.")
+        note.contains("Claude's API key from this profile's Keychain or session memory")
             && note.contains("Claude's own login stays")
             && note.contains("Claude Code's isn't touched"),
         "{note}"
@@ -1972,4 +1975,68 @@ fn mcp_servers_that_fail_to_start_are_reported() {
             if server_name == "linear"
     )));
     session.close().unwrap();
+}
+
+#[test]
+fn a_fresh_profile_has_a_separate_claude_config_and_no_ambient_cloud_account() {
+    use factory_module_api::ProviderLogins;
+    let f = Fixture::on(
+        "macos",
+        FakeAcpAgent::new().with_auth_methods(claude_methods()),
+    );
+    f.install(VERSION);
+    let context = |policy| {
+        let ctx = f.ctx();
+        ModuleContext::new(
+            ctx.module_id().clone(),
+            ctx.host().clone().with_provider_logins(policy),
+            ctx.services().clone(),
+        )
+    };
+    let isolated = context(ProviderLogins::Isolated);
+    assert!(f.agent.status(&isolated).unwrap().auth.is_signed_out());
+    assert!(f.agent.sign_out(&isolated).is_err());
+    assert!(f.fake.spawned().is_empty());
+    let fresh = context(ProviderLogins::Private);
+    let status = f.agent.status(&fresh).unwrap();
+    assert!(status.auth.methods().iter().any(|m| {
+        m.id == API_KEY_LOGIN
+            && m.description
+                .as_deref()
+                .is_some_and(|s| s.contains("in memory"))
+    }));
+    assert_eq!(
+        f.adapter_spec(0).env[home::CONFIG_DIR_ENV],
+        f.config_dir().canonicalize().unwrap().display().to_string()
+    );
+    assert!(
+        f.adapter_spec(0)
+            .required_env
+            .iter()
+            .any(|key| key == home::CONFIG_DIR_ENV)
+    );
+    for method in [BEDROCK_LOGIN, VERTEX_LOGIN] {
+        assert!(status.auth.methods().iter().all(|m| m.id != method));
+        assert!(matches!(
+            f.agent.sign_in(
+                &fresh,
+                SignInRequest::new(method),
+                &RecordingAuthEvents::new(),
+                &CancelToken::new()
+            ),
+            Err(ModuleError::Denied { .. })
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_refuses_a_link_to_another_profiles_configuration() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let sibling = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(sibling.path(), f.config_dir()).unwrap();
+    assert!(f.agent.sign_out(&f.ctx()).is_err());
+    assert!(f.fake.spawned().is_empty());
+    assert_eq!(sibling.path().read_dir().unwrap().count(), 0);
 }

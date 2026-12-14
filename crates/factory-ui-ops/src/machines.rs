@@ -718,7 +718,8 @@ fn machine_status_banner(
                 .child(
                     button()
                         .test_id("machine-banner-check-bruk-update")
-                        .accessibility_label("Check for Bruk Update")
+                        .accessibility_label(update_label())
+                        .disabled(|| !factory_types::Channel::current().updates_enabled())
                         .on_press(store::check_bruk_update)
                         .h(px(28.0))
                         .px(px(11.0))
@@ -732,7 +733,7 @@ fn machine_status_banner(
                         .hover(|s| s.bg(palette::subtle_surface_bg()))
                         .active(|s| s.opacity(0.8))
                         .child(
-                            text("Check for Bruk Update")
+                            text(update_label())
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_primary()),
@@ -1902,4 +1903,12 @@ fn slugify(value: &str) -> String {
     value
         .to_ascii_lowercase()
         .replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+}
+
+fn update_label() -> &'static str {
+    if factory_types::Channel::current().updates_enabled() {
+        "Check for Bruk Update"
+    } else {
+        "Rebuild Bruk Dev to Update"
+    }
 }

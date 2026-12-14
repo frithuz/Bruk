@@ -308,9 +308,8 @@ jobs:
             echo "error: the UPDATER_SIGNING_KEY secret is not set, and a release needs it" >&2
             exit 1
           fi
-          jq --arg pk "$public_key" '.updater.publicKey = $pk' nsh.json > nsh.json.tmp
-          mv nsh.json.tmp nsh.json
-          echo "Set updater.publicKey from the UPDATER_PUBLIC_KEY variable"
+          # Only this ephemeral workspace selects Release, for prereleases too.
+          python3 scripts/channel.py stamp-release
 
       - name: Package macOS app bundle
         run: |
@@ -327,9 +326,13 @@ jobs:
           # Cargo doesn't strip release builds while Rust 1.100's rust-objcopy can't run (see
           # .cargo/config.toml), so the app's executable is stripped here, before it's signed.
           bash scripts/strip-macos-app.sh ".nsh/out/Bruk.app"
-          bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
+          bundle=".nsh/out/Bruk.app"
+          bash scripts/apply-macos-icon.sh "$bundle" "assets/Bruk.icon"
+          codesign --force --sign - --timestamp=none --identifier "$(jq -r .release.id channels.json)" "$bundle"
+          exe="$(python3 scripts/channel.py verify release "$bundle")"
+          echo "BRUK_RELEASE_EXE=$exe" >> "$GITHUB_ENV"
           # Bruk runs on Apple silicon only, so its executable holds arm64 and nothing else.
-          archs="$(lipo -archs ".nsh/out/Bruk.app/Contents/MacOS/Bruk")"
+          archs="$(lipo -archs "$exe")"
           echo "Bruk.app's executable is built for: ${archs}"
           if [ "$archs" != "arm64" ]; then
             echo "error: Bruk.app's executable is built for '${archs}', not arm64 alone" >&2
@@ -354,18 +357,18 @@ jobs:
       - name: Check the app runs Bruk's MCP relay
         # Agents start the app's own binary with --bruk-mcp-relay for subagents' tools. A build
         # that starts the app instead would open a second Bruk for every session with subagents.
-        run: bash scripts/check-mcp-relay.sh ".nsh/out/Bruk.app/Contents/MacOS/Bruk"
+        run: bash scripts/check-mcp-relay.sh "$BRUK_RELEASE_EXE"
 
       - name: Check the packaged help server
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
-        run: python3 scripts/check-mcp.py ".nsh/out/Bruk.app/Contents/MacOS/Bruk" "$RELEASE_VERSION"
+        run: python3 scripts/check-mcp.py "$BRUK_RELEASE_EXE" "$RELEASE_VERSION"
 
       - name: Check the app prints its licenses
         # `Bruk license` prints the licenses of what the app ships, as Bruk › Licenses… shows
         # them: the fonts', the Rust standard library's, those of the crates nsh built it through
         # (which only the build nsh runs, scripts/nsh.sh, lists) and what those crates need.
-        run: python3 scripts/check-license-notices.py ".nsh/out/Bruk.app/Contents/MacOS/Bruk"
+        run: python3 scripts/check-license-notices.py "$BRUK_RELEASE_EXE"
 
       - name: Show sccache stats
         if: always() && env.RUSTC_WRAPPER != ''
@@ -405,7 +408,7 @@ jobs:
           codesign --force --options runtime --timestamp \
             --entitlements assets/entitlements.plist \
             --sign "$SIGNING_IDENTITY" \
-            --identifier dev.frithuz.bruk \
+            --identifier "$(jq -r .release.id channels.json)" \
             --keychain "$keychain_path" \
             ".nsh/out/Bruk.app"
 
@@ -422,6 +425,7 @@ jobs:
           echo "requirement=${requirement}" >> "$GITHUB_OUTPUT"
 
           codesign --verify --deep --strict --verbose=2 -R="$requirement" ".nsh/out/Bruk.app"
+          python3 scripts/channel.py verify release ".nsh/out/Bruk.app"
           codesign --display --verbose=2 --entitlements - ".nsh/out/Bruk.app"
           # The signature just verified covers the Internet Access Policy Little Snitch shows.
           plutil -lint ".nsh/out/Bruk.app/Contents/Resources/InternetAccessPolicy.plist"
@@ -546,6 +550,7 @@ jobs:
           xcrun stapler validate -v ".nsh/out/Bruk.app"
           codesign --verify --deep --strict --verbose=2 -R="$CODE_REQUIREMENT" ".nsh/out/Bruk.app"
           spctl --assess --type execute --verbose=4 ".nsh/out/Bruk.app"
+          python3 scripts/channel.py verify release ".nsh/out/Bruk.app"
 
           archive="dist/Bruk-${RELEASE_VERSION}-macos-aarch64.tar.gz"
           COPYFILE_DISABLE=1 tar -czf "$archive" -C .nsh/out Bruk.app

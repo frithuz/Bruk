@@ -11,12 +11,34 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use factory_types::Channel;
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use zeroize::Zeroize;
 
 /// Keychain service identifier (`kSecAttrService`) for Bruk's secrets.
 pub const BRUK_KEYCHAIN_SERVICE: &str = "dev.frithuz.bruk.secrets";
+pub const DEV_KEYCHAIN_SERVICE: &str = "dev.frithuz.bruk.dev.secrets";
+
+/// Choose one service before any availability check or migration. All accounts within it
+/// retain the existing database UUID prefix, including those of modules.
+pub fn profile_secret_store(channel: Channel, fresh: bool) -> Arc<dyn SecretStore> {
+    select_store(channel, fresh, platform_store)
+}
+
+fn select_store(
+    channel: Channel,
+    fresh: bool,
+    persistent: impl FnOnce(&'static str) -> Arc<dyn SecretStore>,
+) -> Arc<dyn SecretStore> {
+    if fresh {
+        return Arc::new(MemoryStore::new());
+    }
+    persistent(match channel {
+        Channel::Release => BRUK_KEYCHAIN_SERVICE,
+        Channel::Dev => DEV_KEYCHAIN_SERVICE,
+    })
+}
 
 /// Current availability of the underlying OS secret store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,19 +97,24 @@ pub trait SecretStore: Send + Sync {
     }
 }
 
-/// Returns the default OS-native [`SecretStore`] for the current platform.
+/// The existing Release store, including during first-launch setup.
 pub fn default_secret_store() -> Arc<dyn SecretStore> {
+    profile_secret_store(Channel::Release, false)
+}
+
+fn platform_store(service: &'static str) -> Arc<dyn SecretStore> {
+    factory_types::self_host::external("platform secret store");
     #[cfg(target_os = "macos")]
     {
-        Arc::new(MacOsKeychainStore::default_login())
+        Arc::new(MacOsKeychainStore::new(service, None))
     }
     #[cfg(target_os = "linux")]
     {
-        Arc::new(KeyringCoreStore::new_linux())
+        Arc::new(KeyringCoreStore::linux_with_service(service))
     }
     #[cfg(target_os = "windows")]
     {
-        Arc::new(KeyringCoreStore::new_windows())
+        Arc::new(KeyringCoreStore::windows_with_service(service))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -302,29 +329,29 @@ mod macos {
 
     /// macOS Keychain secret store backed directly by `Security.framework`.
     pub struct MacOsKeychainStore {
-        service: String,
+        service: &'static str,
         /// Optional explicit keychain file path (used in automated tests with isolated keychains).
         keychain_path: Option<PathBuf>,
         last_status: AtomicU8,
     }
 
     impl MacOsKeychainStore {
+        pub(super) fn new(service: &'static str, keychain_path: Option<PathBuf>) -> Self {
+            Self {
+                service,
+                last_status: AtomicU8::new(0),
+                keychain_path,
+            }
+        }
+
         /// Store targeting the user's default login keychain under [`BRUK_KEYCHAIN_SERVICE`].
         pub fn default_login() -> Self {
-            Self {
-                service: BRUK_KEYCHAIN_SERVICE.to_owned(),
-                last_status: AtomicU8::new(0),
-                keychain_path: None,
-            }
+            Self::new(BRUK_KEYCHAIN_SERVICE, None)
         }
 
         /// Store targeting a specific keychain file (for isolated integration tests).
         pub fn with_keychain_path(path: PathBuf) -> Self {
-            Self {
-                service: BRUK_KEYCHAIN_SERVICE.to_owned(),
-                last_status: AtomicU8::new(0),
-                keychain_path: Some(path),
-            }
+            Self::new(BRUK_KEYCHAIN_SERVICE, Some(path))
         }
 
         fn keychain(&self) -> Result<SecKeychain, security_framework::base::Error> {
@@ -360,7 +387,7 @@ mod macos {
             let mut opts = ItemSearchOptions::new();
             opts.keychains(std::slice::from_ref(kc))
                 .class(ItemClass::generic_password())
-                .service(&self.service);
+                .service(self.service);
             opts
         }
 
@@ -457,7 +484,7 @@ mod macos {
                 class: ItemClass::generic_password(),
                 data: CFData::from_buffer(bytes),
             });
-            add.set_service(&self.service)
+            add.set_service(self.service)
                 .set_account_name(account_key)
                 .set_label(label)
                 .set_location(Location::FileKeychain(kc.clone()));
@@ -526,27 +553,38 @@ mod keyring_store {
     use keyring_core::api::CredentialStoreApi;
     use secrecy::{ExposeSecret, SecretString};
 
-    use super::{BRUK_KEYCHAIN_SERVICE, SecretError, SecretStore, StoreStatus};
+    use super::{SecretError, SecretStore, StoreStatus};
 
     pub struct KeyringCoreStore {
+        service: &'static str,
         store: Result<Arc<dyn CredentialStoreApi + Send + Sync>, String>,
     }
 
     impl KeyringCoreStore {
         #[cfg(target_os = "linux")]
         pub fn new_linux() -> Self {
+            Self::linux_with_service(super::BRUK_KEYCHAIN_SERVICE)
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn linux_with_service(service: &'static str) -> Self {
             let store = dbus_secret_service_keyring_store::Store::new()
                 .map(|s| s as Arc<dyn CredentialStoreApi + Send + Sync>)
                 .map_err(|e| e.to_string());
-            Self { store }
+            Self { service, store }
         }
 
         #[cfg(target_os = "windows")]
         pub fn new_windows() -> Self {
+            Self::windows_with_service(super::BRUK_KEYCHAIN_SERVICE)
+        }
+
+        #[cfg(target_os = "windows")]
+        pub(super) fn windows_with_service(service: &'static str) -> Self {
             let store = windows_native_keyring_store::Store::new()
                 .map(|s| s as Arc<dyn CredentialStoreApi + Send + Sync>)
                 .map_err(|e| e.to_string());
-            Self { store }
+            Self { service, store }
         }
     }
 
@@ -564,7 +602,7 @@ mod keyring_store {
                 .as_ref()
                 .map_err(|m| SecretError::Unavailable(m.clone()))?;
             let entry = store
-                .build(BRUK_KEYCHAIN_SERVICE, account_key, None)
+                .build(self.service, account_key, None)
                 .map_err(|e| SecretError::Platform(e.to_string()))?;
             match entry.get_password() {
                 Ok(val) => Ok(Some(SecretString::from(val))),
@@ -584,7 +622,7 @@ mod keyring_store {
                 .as_ref()
                 .map_err(|m| SecretError::Unavailable(m.clone()))?;
             let entry = store
-                .build(BRUK_KEYCHAIN_SERVICE, account_key, None)
+                .build(self.service, account_key, None)
                 .map_err(|e| SecretError::Platform(e.to_string()))?;
             entry
                 .set_password(value.expose_secret())
@@ -601,7 +639,7 @@ mod keyring_store {
                 .as_ref()
                 .map_err(|m| SecretError::Unavailable(m.clone()))?;
             let entry = store
-                .build(BRUK_KEYCHAIN_SERVICE, account_key, None)
+                .build(self.service, account_key, None)
                 .map_err(|e| SecretError::Platform(e.to_string()))?;
             match entry.delete_credential() {
                 Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
@@ -617,7 +655,7 @@ mod keyring_store {
             // Windows' store searches by a pattern alone, and refuses this: a reset then stops with
             // nothing deleted.
             let items = store
-                .search(&HashMap::from([("service", BRUK_KEYCHAIN_SERVICE)]))
+                .search(&HashMap::from([("service", self.service)]))
                 .map_err(|e| SecretError::Platform(e.to_string()))?;
             let mut keys = Vec::new();
             for item in items {
@@ -735,6 +773,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn profile_services_and_database_namespaces_are_independent() {
+        let release = Arc::new(MemoryStore::new());
+        let dev = Arc::new(MemoryStore::new());
+        let open = |channel, fresh| {
+            select_store(channel, fresh, |service| {
+                assert!(!fresh, "a fresh session tried to open a persistent store");
+                assert_eq!(service, format!("{}.secrets", channel.identifier()));
+                match service {
+                    BRUK_KEYCHAIN_SERVICE => release.clone(),
+                    DEV_KEYCHAIN_SERVICE => dev.clone(),
+                    _ => panic!("unexpected service"),
+                }
+            })
+        };
+        let key = "db:module:bruk.claude:api-key";
+        let first = open(Channel::Dev, true);
+        let second = open(Channel::Dev, true);
+        assert!(first.is_memory() && second.is_memory());
+        for (store, value) in [
+            (open(Channel::Release, false), "release"),
+            (open(Channel::Dev, false), "named"),
+            (first.clone(), "first"),
+            (second.clone(), "second"),
+        ] {
+            store
+                .set(key, "API key", &SecretString::from(value))
+                .unwrap();
+        }
+        dev.set(
+            "db2:module:bruk.claude:api-key",
+            "API key",
+            &SecretString::from("other"),
+        )
+        .unwrap();
+        let reopened = open(Channel::Dev, false);
+        assert_eq!(reopened.get(key).unwrap().unwrap().expose_secret(), "named");
+        dev.set_status(StoreStatus::Locked);
+        assert_eq!(reopened.get(key).unwrap_err(), SecretError::Locked);
+        dev.set_status(StoreStatus::Available);
+        reopened.update_label(key, "changed").unwrap();
+        assert_eq!(release.label_of(key).unwrap(), "API key");
+        for account in reopened.account_keys("db:").unwrap() {
+            reopened.delete(&account).unwrap();
+        }
+        assert!(dev.get(key).unwrap().is_none());
+        assert_eq!(
+            dev.get("db2:module:bruk.claude:api-key")
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "other"
+        );
+        assert_eq!(
+            release.get(key).unwrap().unwrap().expose_secret(),
+            "release"
+        );
+        assert_eq!(first.get(key).unwrap().unwrap().expose_secret(), "first");
+        assert_eq!(second.get(key).unwrap().unwrap().expose_secret(), "second");
+    }
+
     /// Automated macOS Keychain integration test using an isolated ephemeral keychain in TempDir.
     #[cfg(target_os = "macos")]
     #[test]
@@ -768,6 +867,21 @@ mod tests {
         write_and_verify(&store, "dbA:sec1", "Bruk: TEST_KEY (api)", &val1).unwrap();
         let got = store.get("dbA:sec1").unwrap().unwrap();
         assert_eq!(got.expose_secret(), val1.expose_secret());
+
+        // A named Dev profile with the exact same database and account ids cannot
+        // see, relabel or delete the Release item. Both stores use only this test file.
+        let dev = MacOsKeychainStore::new(DEV_KEYCHAIN_SERVICE, Some(kc_path.clone()));
+        assert!(dev.account_keys("dbA:").unwrap().is_empty());
+        assert!(dev.get("dbA:sec1").unwrap().is_none());
+        let own = SecretString::from("dev-value");
+        write_and_verify(&dev, "dbA:sec1", "Bruk Dev: TEST_KEY", &own).unwrap();
+        dev.update_label("dbA:sec1", "Dev renamed").unwrap();
+        assert_eq!(dev.account_keys("dbA:").unwrap(), ["dbA:sec1"]);
+        dev.delete("dbA:sec1").unwrap();
+        assert_eq!(
+            store.get("dbA:sec1").unwrap().unwrap().expose_secret(),
+            val1.expose_secret()
+        );
 
         // Verify db_instance_id isolation
         assert!(store.get("dbB:sec1").unwrap().is_none());

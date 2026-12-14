@@ -57,13 +57,21 @@ impl GeminiHome {
             .canonicalize()
             .map_err(io_error)?
             .join(HOME_DIR);
-        fs::create_dir_all(dir.join(ACP_DIR)).map_err(io_error)?;
+        fs::create_dir_all(&dir).map_err(io_error)?;
         let path = dir.canonicalize().map_err(io_error)?;
         if path != dir || path.to_str().is_none() {
             return Err(ModuleError::other(
                 "Antigravity's private home must be a UTF-8 folder inside the module's data folder",
             ));
         }
+        for child in [ACP_DIR, "antigravity-acp", "antigravity-cli/settings.json"] {
+            if path.join(child).is_symlink() {
+                return Err(ModuleError::denied(
+                    "Antigravity's settings and chats must stay in this profile.",
+                ));
+            }
+        }
+        fs::create_dir_all(path.join(ACP_DIR)).map_err(io_error)?;
         Ok(Self { path })
     }
 

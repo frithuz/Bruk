@@ -312,7 +312,12 @@ impl AgentUnderTest {
     fn ctx(&self, ctx: &ModuleContext) -> ModuleContext {
         ModuleContext::new(
             ctx.module_id().clone(),
-            ctx.host().clone().with_os(self.os.clone()),
+            // Only the fake process service sees this. The fake Codex has no external
+            // login candidates, and the other adapters use the test's own fixtures.
+            ctx.host()
+                .clone()
+                .with_os(self.os.clone())
+                .with_provider_logins(factory_module_api::ProviderLogins::Shared),
             self.fake.services(ctx.services().clone()),
         )
     }

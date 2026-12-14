@@ -188,7 +188,7 @@ impl Fixture {
             project_env: BTreeMap::new(),
             command_path: factory_types::CommandPath::Bruk,
             ssh_auth_sock: None,
-            runtime_root: Some(self.repo.parent().unwrap().join("rt")),
+            runtime_root: self.repo.parent().unwrap().join("rt"),
             agent_modules: AgentModules::new(
                 ModuleHostSlot::running(Arc::clone(&self.host)),
                 [provider],
@@ -568,7 +568,7 @@ fn parallel_read_only_antigravity_sessions_each_have_a_copy_until_they_close() {
     let f = fixture(agent, fake);
     let mut req = f.request(ProjectSandboxMode::ReadOnly);
     req.use_isolated_worktrees = true;
-    let worktree = req.runtime_root.as_ref().unwrap().join("worktree");
+    let worktree = req.runtime_root.join("worktree");
     let lane = |id: &str| {
         json!({"initial":"task","states":{
             "task":{"invoke":{"id":id,"src":"bruk.agent","input":{"agent":"worker","prompt":id},"onDone":{"target":"done"}}},

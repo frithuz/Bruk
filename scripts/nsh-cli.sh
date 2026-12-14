@@ -29,9 +29,15 @@ if [[ "$pinned" != "$version" ]]; then
   exit 1
 fi
 
-if [[ "${1-}" == --check ]]; then
-  exit 0
-fi
+# Both the macOS runner and the app it embeds read this identity. Check before spawning
+# either of them, including the unbundled development host.
+case "${1-}" in
+  --check | run | dev | test)
+    python3 "$root/scripts/channel.py" validate dev
+    [[ "$1" == --check ]] && exit 0
+    ;;
+  package) python3 "$root/scripts/channel.py" validate "$(cat "$root/build-channel")" ;;
+esac
 
 nsh="$root/node_modules/.bin/nsh"
 if [[ ! -x "$nsh" ]]; then

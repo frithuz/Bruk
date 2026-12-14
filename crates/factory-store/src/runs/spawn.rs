@@ -398,7 +398,7 @@ pub(crate) fn spawn_real_workflow_run(
                     // same second while the first still owns a checkpoint.
                     let run_id = format!("run-{}", uuid::Uuid::new_v4());
                     let task = start.task.clone();
-                    let request = run_request(
+                    let request = match run_request(
                         core,
                         settings_state,
                         secrets,
@@ -408,7 +408,10 @@ pub(crate) fn spawn_real_workflow_run(
                         &start,
                         run_id,
                         run_number,
-                    );
+                    ) {
+                        Ok(request) => request,
+                        Err(message) => return Some(Err(NotStarted::Failed(message))),
+                    };
 
                     Some(Ok(RunLaunch {
                         input_keys: start.input_keys,
@@ -517,6 +520,23 @@ pub(crate) struct RunLaunch {
     pub(crate) view: Option<WorkflowRunViewData>,
 }
 
+/// A recovered id comes from disk. It must still name one directory under runs.
+pub(super) fn run_directory(core: &Core, id: &str) -> Result<std::path::PathBuf, String> {
+    let home = core
+        .home
+        .as_ref()
+        .ok_or("Open a Bruk folder before starting a workflow.")?;
+    let root = home.run_dir(id);
+    if std::path::Path::new(id).file_name() != Some(std::ffi::OsStr::new(id))
+        || !root.is_absolute()
+        || home.runs_dir().is_symlink()
+        || root.is_symlink()
+    {
+        return Err("The workflow folder is outside the active Bruk folder.".to_owned());
+    }
+    Ok(root)
+}
+
 /// The request to run `workflow` of `project` with the inputs `start` works out as run
 /// `run_number`, with id `run_id`, with the project's settings as they are now. It starts knowing
 /// which of its agents and models can't run a step now.
@@ -531,7 +551,7 @@ fn run_request(
     start: &RunStart,
     run_id: String,
     run_number: u32,
-) -> WorkflowRunRequest {
+) -> Result<WorkflowRunRequest, String> {
     let settings = settings_state
         .project_settings
         .get(&project.name)
@@ -558,7 +578,7 @@ fn run_request(
         |s| s.name.clone(),
     );
     let inputs = start.inputs(&source_name);
-    let runtime_root = core.home.as_ref().map(|home| home.run_dir(&run_id));
+    let runtime_root = run_directory(core, &run_id)?;
     let step_timeout = settings.step_timeout();
     let workflow_parallel_steps = workflow.max_parallel_steps;
     let request = WorkflowRunRequest {
@@ -614,7 +634,7 @@ fn run_request(
     request
         .access
         .set(core.agent_holds(&workflow_agents(&request)));
-    request
+    Ok(request)
 }
 
 /// The agent and model of every agent step `request`'s workflow has, each once.
@@ -688,7 +708,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                         .get(&project.name)
                         .cloned()
                         .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
-                    let mut request = run_request(
+                    let mut request = match run_request(
                         core,
                         settings_state,
                         secrets,
@@ -698,7 +718,10 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                         &start,
                         saved.id.clone(),
                         saved.run_number,
-                    );
+                    ) {
+                        Ok(request) => request,
+                        Err(message) => return Some(Err(message)),
+                    };
                     request.resume = held.record.resume.clone();
                     let view = request.resume.as_ref().map(|_| {
                         let mut view = saved.view.clone();
@@ -714,7 +737,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                         }
                         view
                     });
-                    Some(RunLaunch {
+                    Some(Ok(RunLaunch {
                         input_keys: start.input_keys,
                         request,
                         task: held.record.task.clone(),
@@ -722,7 +745,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                         started_at: saved.started_at,
                         db: core.db.clone(),
                         view,
-                    })
+                    }))
                 })
             })
         })
@@ -739,6 +762,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
             saved.run_number
         ));
     };
+    let launch = launch?;
     let journal = launch
         .db
         .as_ref()
@@ -1737,7 +1761,8 @@ states:
                 &start,
                 id.clone(),
                 number,
-            );
+            )
+            .unwrap();
             // The project only has GitHub configured. A saved Plan issue must
             // never inherit that connection, even for the same issue number.
             assert_eq!(
@@ -1814,6 +1839,7 @@ states:
                 "run-tools".to_owned(),
                 1,
             )
+            .unwrap()
             .command_path
         };
         let own = std::env::var_os("PATH").unwrap_or_default();
@@ -1880,7 +1906,8 @@ states:
             &RunStart::again(BTreeMap::new(), None, None, None, "Review"),
             run_id.to_owned(),
             1,
-        );
+        )
+        .unwrap();
         let (control, events) = spawn_workflow_run(request);
         let next = || {
             events
@@ -1993,7 +2020,8 @@ states:
                 &RunStart::again(BTreeMap::new(), None, None, None, "Review"),
                 run_id.clone(),
                 run_number,
-            );
+            )
+            .unwrap();
             let (control, events) = spawn_workflow_run(request);
             let item = loop {
                 let event = next(&events);

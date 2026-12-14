@@ -70,6 +70,9 @@ impl Module for AntigravityModule {
     }
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        if !ctx.host().provider_logins.allows_live() {
+            return Ok(());
+        }
         let refresher = RegistryRefresher::start(self.agent.registry().clone(), ctx.clone());
         let previous = self
             .refresher

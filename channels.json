@@ -1,0 +1,14 @@
+{
+  "dev": {
+    "name": "Bruk Dev",
+    "id": "dev.frithuz.bruk.dev",
+    "icon": "assets/icon-dev.png",
+    "updates": false
+  },
+  "release": {
+    "name": "Bruk",
+    "id": "dev.frithuz.bruk",
+    "icon": "assets/icon.png",
+    "updates": true
+  }
+}

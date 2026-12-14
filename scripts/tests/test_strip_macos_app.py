@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import plistlib
 from pathlib import Path
 
 from support import TempDirTestCase, run_script
@@ -66,10 +67,17 @@ class StripMacosAppTests(TempDirTestCase):
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "FAKE_LOG": str(self.log),
         }
-        self.bundle = self.tmp / "out" / "Bruk.app"
-        self.executable = self.bundle / "Contents" / "MacOS" / "Bruk"
+        self.bundle = self.tmp / "out" / "Bruk Dev.app"
+        self.executable = self.bundle / "Contents" / "MacOS" / "BrukDev"
+
+    def make_bundle(self) -> None:
+        (self.bundle / "Contents").mkdir(parents=True)
+        (self.bundle / "Contents" / "Info.plist").write_bytes(
+            plistlib.dumps({"CFBundleExecutable": self.executable.name})
+        )
 
     def fake_app(self, nm_output: str = UNSTRIPPED) -> None:
+        self.make_bundle()
         self.executable.parent.mkdir(parents=True)
         self.executable.write_text(nm_output, encoding="utf-8")
         self.executable.chmod(0o755)
@@ -134,7 +142,7 @@ class StripMacosAppTests(TempDirTestCase):
         self.assertFalse(any(call.startswith("codesign") for call in self.calls()))
 
     def test_fails_without_an_executable(self) -> None:
-        self.bundle.mkdir(parents=True)
+        self.make_bundle()
         proc = self.strip()
         self.assertEqual(proc.returncode, 1)
         self.assertIn(f"no executable at {self.executable}", proc.stderr)

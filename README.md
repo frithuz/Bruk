@@ -98,6 +98,25 @@ and integrations are modules, written against the same API that modules from out
 
 The [manual](man/README.md) covers each of these in depth.
 
+## Running from source
+
+On an Apple silicon Mac with the Xcode Command Line Tools, run `pnpm install` in the checkout.
+All local builds open [Bruk Dev](man/about/bruk-dev.md). Use the official Bruk app to reopen
+work from before the split.
+
+| Task | Command |
+| --- | --- |
+| Start a fresh Dev session | `pnpm dev` |
+| Create or reopen a profile | `pnpm dev:profile "UI Testing"` or `pnpm dev --dev-profile "UI Testing"` |
+| Package a local app | `pnpm package` produces `.nsh/out/Bruk Dev.app` |
+| Run a [self-hosted workflow test](docs/building.md#testing-bruk-from-a-workflow) | `pnpm test:self-host --build` |
+
+To print an existing database path, use `pnpm --silent db:path --release`,
+`pnpm --silent db:path --dev-profile "UI Testing"` or
+`pnpm --silent db:path --dev-session "$session_id"` with the full folder name from
+`Sessions`. Choose one target explicitly. Release honors `BRUK_HOME` and the saved location.
+The lookup leaves the database untouched and works while the app is open.
+
 ## Documentation
 
 | Topic | Covers |

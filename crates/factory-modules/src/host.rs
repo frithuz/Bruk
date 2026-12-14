@@ -14,10 +14,11 @@ use std::{
     time::Duration,
 };
 
-use factory_config::bruk_home::BrukHome;
+use factory_config::{bruk_home::BrukHome, profile::Profile};
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, HostInfo, HostServices, IssueSourceId, Module,
     ModuleContext, ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler, ProgressSink,
+    ProviderLogins,
     agent::{
         AgentDescriptor, AgentProvider, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
         InstallStatus, SignInRequest,
@@ -67,6 +68,7 @@ pub(crate) fn guard<T>(what: &str, f: impl FnOnce() -> T) -> Result<T, ModuleErr
 
 /// How to set up a [`ModuleHost`].
 pub struct ModuleHostConfig {
+    provider_logins: ProviderLogins,
     modules_dir: PathBuf,
     app_version: String,
     settings: Arc<dyn SettingsBackend>,
@@ -90,8 +92,12 @@ impl ModuleHostConfig {
     /// are kept in memory until [`ModuleHostConfig::with_settings`] and
     /// [`ModuleHostConfig::with_secret_store`] say otherwise.
     pub fn new(modules_dir: impl Into<PathBuf>) -> Self {
+        let modules_dir = modules_dir.into();
+        factory_types::self_host::modules(&modules_dir);
         Self {
-            modules_dir: modules_dir.into(),
+            provider_logins: ProviderLogins::Isolated,
+            copies_dir: modules_dir.join(".bruk-copies"),
+            modules_dir,
             app_version: factory_types::BRUK_APP_VERSION.to_owned(),
             settings: Arc::new(MemorySettings::new()),
             secret_store: Arc::new(MemoryStore::new()),
@@ -99,7 +105,6 @@ impl ModuleHostConfig {
             transport: None,
             sign_in_stop_grace: sign_in::STOP_GRACE,
             clock: SharedClock::default(),
-            copies_dir: CopiesDir::system_dir(),
             picked_secrets: None,
             tool_path: None,
             mcp_relay: None,
@@ -108,8 +113,26 @@ impl ModuleHostConfig {
         }
     }
 
-    /// The configuration for a Bruk folder: module files in its `modules/` folder, settings in
-    /// its `bruk.db`.
+    /// Open settings only while holding the same profile as the main connection.
+    pub fn for_profile(profile: &Profile) -> Result<Self, StorageError> {
+        let settings = SqliteSettings::for_profile(profile)?;
+        let mut config = Self::new(profile.home().modules_dir()).with_settings(Arc::new(settings));
+        config.provider_logins = if profile.is_fresh() {
+            ProviderLogins::Private
+        } else {
+            ProviderLogins::Shared
+        };
+        Ok(config)
+    }
+
+    /// Headless fixtures that exercise the guarded desktop path still use only fakes.
+    #[must_use]
+    pub fn isolated(mut self) -> Self {
+        self.provider_logins = ProviderLogins::Isolated;
+        self
+    }
+
+    /// For explicit headless fixtures with their own database path. No live providers.
     pub fn for_home(home: &BrukHome) -> Result<Self, StorageError> {
         let settings = SqliteSettings::open(home.database_path())?;
         Ok(Self::new(home.modules_dir()).with_settings(Arc::new(settings)))
@@ -215,8 +238,7 @@ impl ModuleHostConfig {
     }
 
     /// Where the host's throwaway copies go, and the place it sweeps of those that hosts that
-    /// have ended left, rather than `bruk-copies` in the system's temporary folder: for tests,
-    /// whose hosts would otherwise share it.
+    /// have ended left, for tests that prepare their own fixture.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_copies_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -541,7 +563,8 @@ impl ModuleHost {
         redactors.set_app(config.app_redactor);
         redactors.set_handled(config.handled_secrets);
         let shared = Arc::new(Shared {
-            host_info: HostInfo::new(config.app_version),
+            host_info: HostInfo::new(config.app_version)
+                .with_provider_logins(config.provider_logins),
             modules_dir: config.modules_dir,
             sessions: SessionEnvRegistry::new(),
             processes: Arc::new(ProcessTracker::default()),

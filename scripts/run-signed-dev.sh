@@ -1,32 +1,23 @@
 #!/usr/bin/env bash
+# Both pnpm dev and pnpm dev:profile build the same app. Keep the profile name in argv,
+# never in the environment that a workflow or another Bruk launch could inherit.
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+python3 scripts/channel.py validate dev
+if [[ "${1-}" == --dev-profile && -z "${2-}" ]]; then
+  echo 'usage: pnpm dev:profile <name>' >&2
+  exit 2
+fi
 
-# Builds factory-desktop and signs the debug binary on macOS with a stable
-# identifier (`dev.frithuz.bruk`) and local dev certificate when available,
-# preventing repeated macOS Keychain ACL prompts across rebuilds.
-
-# Build flags (see crates/factory-flags): dev runs include unreleased work by default. Set
-# BRUK_FEATURES to pick specific flags, or to the empty string to run what a release ships.
+# The optional unreleased features do not select an app identity.
 BRUK_FEATURES="${BRUK_FEATURES-unreleased}"
-if [ -n "$BRUK_FEATURES" ]; then
+if [[ -n "$BRUK_FEATURES" ]]; then
   cargo build -p factory-desktop --features "$BRUK_FEATURES"
 else
   cargo build -p factory-desktop
 fi
 
-BIN="target/debug/factory-desktop"
-if [ "$(uname -s)" = "Darwin" ] && [ -x "$BIN" ]; then
-  IDENTITY="${BRUK_DEV_SIGN_IDENTITY:-}"
-  if [ -z "$IDENTITY" ] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Bruk Local Dev"'; then
-    IDENTITY="Bruk Local Dev"
-  fi
-
-  if [ -n "$IDENTITY" ]; then
-    codesign --force --sign "$IDENTITY" --identifier dev.frithuz.bruk --timestamp=none "$BIN"
-  else
-    echo "note: no local dev signing identity found (run \`pnpm macos:setup-dev-cert\` to avoid repeated macOS Keychain prompts); signing ad hoc" >&2
-    codesign --force --sign - --identifier dev.frithuz.bruk --timestamp=none "$BIN"
-  fi
-fi
-
-exec "$BIN" "$@"
+bin="${CARGO_TARGET_DIR:-target}/debug/factory-desktop"
+python3 scripts/channel.py verify-image dev "$bin"
+bash scripts/sign-dev.sh "$bin"
+exec "$bin" "$@"

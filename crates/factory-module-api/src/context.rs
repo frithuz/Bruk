@@ -13,6 +13,31 @@ use crate::{
     },
 };
 
+/// What accounts a provider may use in this host. Since API 0.6.
+/// Missing authorization is deliberately isolated, including in a test host.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProviderLogins {
+    /// No live providers. Tests inject a fake adapter and its own login fixtures.
+    #[default]
+    Isolated,
+    /// Interactive disposable session. Only independent sign-ins in this profile.
+    Private,
+    /// Interactive persistent profile. Providers may use supported external logins.
+    Shared,
+}
+
+impl ProviderLogins {
+    pub fn allows_live(self) -> bool {
+        matches!(self, Self::Private | Self::Shared)
+    }
+
+    pub fn allows_shared(self) -> bool {
+        matches!(self, Self::Shared)
+    }
+}
+
 /// Facts about the host a module runs in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -25,6 +50,9 @@ pub struct HostInfo {
     pub os: String,
     /// The CPU architecture, as in `std::env::consts::ARCH` (`"aarch64"`).
     pub arch: String,
+    /// Which sign-ins this host permits (since API 0.6).
+    #[serde(default)]
+    pub provider_logins: ProviderLogins,
 }
 
 impl HostInfo {
@@ -35,6 +63,7 @@ impl HostInfo {
             api_version: API_VERSION,
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
+            provider_logins: ProviderLogins::default(),
         }
     }
 }
@@ -43,7 +72,21 @@ setters!(HostInfo {
     with_api_version(api_version): exact ApiVersion;
     with_os(os): into String;
     with_arch(arch): into String;
+    with_provider_logins(provider_logins): exact ProviderLogins;
 });
+
+#[cfg(test)]
+#[test]
+fn a_host_without_an_explicit_login_policy_is_isolated() {
+    let host = HostInfo::new("1.0.0");
+    assert!(!host.provider_logins.allows_live());
+    let mut older = serde_json::to_value(host).unwrap();
+    older.as_object_mut().unwrap().remove("provider_logins");
+    let decoded: HostInfo = serde_json::from_value(older).unwrap();
+    assert_eq!(decoded.provider_logins, ProviderLogins::Isolated);
+    assert!(ProviderLogins::Private.allows_live());
+    assert!(!ProviderLogins::Private.allows_shared());
+}
 
 /// The services the host offers a module, each already checking the module's capabilities.
 ///

@@ -8,10 +8,10 @@ set -euo pipefail
 # the bundle with the Developer ID. Little Snitch only reads the policy of an app with an
 # Apple-issued signature.
 #
-# Usage: add-internet-access-policy.sh [<app bundle>]
+# Usage: add-internet-access-policy.sh <app bundle>
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_BUNDLE="${1:-.nsh/out/Bruk.app}"
+APP_BUNDLE="${1:?expected an app bundle}"
 POLICY="${INTERNET_ACCESS_POLICY:-$ROOT/assets/InternetAccessPolicy.plist}"
 RESOURCES="$APP_BUNDLE/Contents/Resources"
 

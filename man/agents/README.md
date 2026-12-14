@@ -18,9 +18,9 @@ Bruk installs the agents it needs, including its own copy of the Antigravity CLI
 
 Settings › Providers lists only the agents you added there; a new Bruk folder has none, Claude
 included. **Add Account** adds Claude, Codex or Antigravity, and each agent's page can remove it;
-what its module installed stays, for when it's added again. Removing an agent deletes the secrets
-its module keeps for it, which the confirmation names, so it isn't signed in with them when it's
-added again: Claude's API key, and nothing of Codex's or Antigravity's, whose logins stay. **Reset
+what its module installed stays, for when it's added again. Removing an agent deletes Claude's saved
+API key, disconnects a linked Codex login or forgets Antigravity's sign-in method in this profile.
+The confirmation explains what goes. Your other apps stay signed in. **Reset
 Settings to Defaults** in Settings › Advanced takes every agent off the list the same way,
 and its message says what goes. A module that is turned off, or hasn't loaded yet (Bruk is still
 starting), can't delete anything then: Bruk keeps a note with its settings, the reset's message says
@@ -52,6 +52,15 @@ Bruk keeps a copy of the ACP Registry for offline use and refreshes it in the ba
 download shows its progress on the agent's page, with a Cancel.
 
 ## Signing in
+
+Bruk and each named Bruk Dev profile keep their own agents, settings, sessions and saved keys.
+They can use the same external Codex or Antigravity CLI login. The provider page shows when a
+login is linked or shared. Check the confirmation before signing out of a shared login, since
+that can sign you out of other profiles and apps too.
+
+A fresh Bruk Dev session allows separate Claude and Codex logins. It keeps keys you save through
+Bruk's secret store in memory for that session. To use an existing CLI login, Claude through AWS
+or Google Cloud, or Antigravity, open a named profile.
 
 Signing in happens inside Bruk, on the agent's page: the agent's sign-in page opens in your
 browser, Bruk shows a device code to copy, or it takes an API key, with a Cancel. Codex can link
@@ -210,8 +219,8 @@ then, the work fails saying so.
 
 Agents used to run through their own CLIs. The first launch after they moved to their modules files
 one Inbox › Setup item saying what each added agent needs, until you choose its **Open Settings** or
-dismiss it: Claude and Antigravity installing and signing in again, since their logins are their own
-now, and Codex installing, with its existing login linked. It also says that the CLIs' launch
+dismiss it. Install each agent, sign in to Claude, choose a sign-in method for Antigravity
+and check the link to your existing Codex login. It also says that the CLIs' launch
 settings, the per-step spending cap among them, no longer apply. A chat from before then starts a
 new conversation with its next message, and says so: a module can't reopen a session its agent's
 CLI started.

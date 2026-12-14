@@ -393,7 +393,7 @@ fn a_read_only_step_that_changes_a_file_fails_and_the_file_is_put_back() {
 /// The copies of the run's files the run's writing lanes worked in that are still in its folder
 /// (BRUK-176).
 fn lane_copies(request: &WorkflowRunRequest) -> Vec<String> {
-    let root = request.runtime_root.as_ref().unwrap();
+    let root = &request.runtime_root;
     let mut copies: Vec<String> = fs::read_dir(root)
         .map(|entries| {
             entries
@@ -489,12 +489,7 @@ fn two_writing_lanes_merge_into_the_runs_worktree() {
     let project = Project::new(two_writing_lanes);
     let events = run_with(project.request.clone(), |_, _| {});
     assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
-    let worktree = project
-        .request
-        .runtime_root
-        .clone()
-        .unwrap()
-        .join("worktree");
+    let worktree = project.request.runtime_root.join("worktree");
     assert_eq!(
         fs::read_to_string(worktree.join("docs.md")).unwrap(),
         "hello\n"
@@ -604,12 +599,7 @@ fn held_at_a_conflict(project: &Project) -> (RunHoldReport, PathBuf) {
     let (status, error) = finished(&events);
     assert_eq!(status, RunExecutionState::MergeConflict, "{error:?}");
     let report = held_report(&events);
-    let worktree = project
-        .request
-        .runtime_root
-        .clone()
-        .unwrap()
-        .join("worktree");
+    let worktree = project.request.runtime_root.join("worktree");
     (report, worktree)
 }
 
@@ -696,12 +686,7 @@ fn resolving_lanes(marks: &Path, resolver: State) -> Vec<State> {
 }
 /// The run's worktree.
 fn worktree_of(project: &Project) -> PathBuf {
-    project
-        .request
-        .runtime_root
-        .clone()
-        .unwrap()
-        .join("worktree")
+    project.request.runtime_root.join("worktree")
 }
 
 /// A person resolves the conflict at an approval gate in the conflict handler, which reads it in
@@ -1232,18 +1217,14 @@ fn a_failed_block_brings_nothing_in_and_its_copies_stay_as_asked() {
                 .contains("lane 'bad' of parallel block 'Checks' failed"),
             "keep={keep}"
         );
-        let worktree = request.runtime_root.clone().unwrap().join("worktree");
+        let worktree = request.runtime_root.join("worktree");
         assert!(!worktree.join("good.txt").exists() && !worktree.join("bad.txt").exists());
         if keep {
             assert_eq!(
                 lane_copies(&request),
                 ["lane-checks-workers-bad", "lane-checks-workers-good"]
             );
-            let kept = request
-                .runtime_root
-                .clone()
-                .unwrap()
-                .join("lane-checks-workers-good");
+            let kept = request.runtime_root.join("lane-checks-workers-good");
             assert_eq!(fs::read_to_string(kept.join("good.txt")).unwrap(), "good\n");
         } else {
             assert!(lane_copies(&request).is_empty(), "keep={keep}");
@@ -1583,4 +1564,39 @@ fn a_siblings_result_is_buffered_until_resume_before_a_reset_and_retry() {
             .count(),
         1
     );
+}
+
+#[test]
+fn a_missing_or_linked_run_root_cannot_create_locks_or_resume_another_workspace() {
+    use factory_workflow_runtime::checkpoint::HostState;
+
+    let mut project = Project::new(|_| Vec::new());
+    let req = &mut project.request;
+    let root = std::mem::take(&mut req.runtime_root);
+    assert!(crate::recovery::worker_lease(req).is_err());
+    req.runtime_root = root.join("../marks");
+    assert!(crate::recovery::worker_lease(req).is_err());
+    assert!(!root.exists());
+    req.runtime_root = root.clone();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&project.marks, &root).unwrap();
+        assert!(crate::recovery::worker_lease(req).is_err());
+        assert!(!project.marks.join(".worker.lock").exists());
+        fs::remove_file(&root).unwrap();
+    }
+    let mut saved = HostState {
+        is_isolated_worktree: true,
+        working_dir: project.marks.clone(),
+        ..HostState::default()
+    };
+    assert!(req.validate_workspace(&saved).is_err());
+    saved.working_dir = root.join(RUN_WORKTREE_DIR);
+    fs::create_dir_all(&saved.working_dir).unwrap();
+    req.validate_workspace(&saved).unwrap();
+    assert!(!factory_runner_api::is_run_lane(
+        &root,
+        &project.marks.join("lane-1")
+    ));
+    assert!(factory_runner_api::is_run_lane(&root, &root.join("lane-1")));
 }

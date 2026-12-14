@@ -118,7 +118,7 @@ jobs:
     if: needs.plan.outputs.run_macos_clippy == 'true' || needs.plan.outputs.run_macos_test == 'true'
     runs-on: macos-26
     environment: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'CI Cache Write' || 'CI Cache Read' }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -159,6 +159,21 @@ jobs:
         run: |
           cargo build --locked -p factory-desktop
           python3 scripts/check-mcp.py target/debug/factory-desktop
+          python3 scripts/check-channel-startup.py target/debug/factory-desktop dev "$(jq -r .version nsh.json)"
+
+      - name: Exercise both packaged channels on disposable profiles
+        if: contains(needs.plan.outputs.macos_test_args, 'factory-app') || contains(needs.plan.outputs.macos_test_args, '--workspace')
+        env:
+          BRUK_DEV_SIGN_IDENTITY: "-"
+          CARGO_PROFILE_RUNNER_LTO: "off"
+          CARGO_PROFILE_RUNNER_OPT_LEVEL: "0"
+          CARGO_PROFILE_RUNNER_CODEGEN_UNITS: "16"
+        run: |
+          pnpm package
+          pnpm test:self-host
+          export BRUK_TEST_BUNDLE="$PWD/.nsh/out/$(jq -r .dev.name channels.json).app"
+          cargo nextest run --locked -p factory-app --test self_host_flows
+          pnpm exec bash scripts/check-release-channel.sh
 
       - name: Stress the UI tests the change reaches
         # The UI test binaries a pull request touches, or all of them when it touches what they're

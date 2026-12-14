@@ -148,7 +148,7 @@ impl ClaudeAgent {
             Err(err) => (Credentials::ClaudeLogin, Some(err)),
         };
         let running = self.connect(ctx, &credentials, &cancel)?;
-        let methods = sign_in::methods(running.connection.agent_info());
+        let methods = methods(ctx, &running.connection);
         match problem {
             Some(ModuleError::Agent {
                 error: AgentError::AuthRequired { message },
@@ -243,6 +243,24 @@ impl ClaudeAgent {
             .with_current_dir(&request.working_dir)
             .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()))
     }
+}
+
+/// Cloud methods rely on a personal AWS or Google login. The other methods
+/// use this profile's private Claude configuration or its Bruk-managed key.
+fn methods(
+    ctx: &ModuleContext,
+    conn: &AcpConnection,
+) -> Vec<factory_module_api::agent::AuthMethod> {
+    let mut methods = sign_in::methods(conn.agent_info());
+    if !ctx.host().provider_logins.allows_shared() {
+        methods.retain(|m| !credentials::shared(&m.id));
+        if let Some(key) = methods.iter_mut().find(|m| m.id == sign_in::API_KEY_LOGIN) {
+            key.description = Some(
+                "A key from the Anthropic Console, billed per use. This session keeps it in memory until you quit and starts Claude with it as ANTHROPIC_API_KEY.".into(),
+            );
+        }
+    }
+    methods
 }
 
 /// What people call one of Bruk's own methods, after "the".
@@ -430,6 +448,9 @@ impl AgentProvider for ClaudeAgent {
     }
 
     fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        if let Err(err) = factory_acp::sign_in::require_live(ctx) {
+            return Ok(factory_acp::sign_in::unavailable(err.to_string()));
+        }
         let install = self.installer.status(ctx);
         let auth = if install.usable_version().is_some() {
             self.auth_status(ctx)
@@ -475,6 +496,7 @@ impl AgentProvider for ClaudeAgent {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<InstallStatus, ModuleError> {
+        factory_acp::sign_in::require_live(ctx)?;
         self.installer
             .install_or_update(ctx, request, progress, cancel)
     }
@@ -502,11 +524,12 @@ impl AgentProvider for ClaudeAgent {
         events: &dyn AuthEventSink,
         cancel: &CancelToken,
     ) -> Result<AuthStatus, ModuleError> {
+        factory_acp::sign_in::require_live(ctx)?;
         if credentials::is_own(&request.method_id) {
             return self.sign_in_with_own(ctx, &request, events, cancel);
         }
         let running = self.connect(ctx, &Credentials::ClaudeLogin, cancel)?;
-        let methods = sign_in::methods(running.connection.agent_info());
+        let methods = methods(ctx, &running.connection);
         if !methods.iter().any(|method| method.id == request.method_id) {
             return Err(ModuleError::unsupported(format!(
                 "signing in to Claude with `{}`",
@@ -536,6 +559,7 @@ impl AgentProvider for ClaudeAgent {
     /// `logout`, which deletes Bruk's keychain item and account details. The user's own Claude
     /// Code login, and their AWS and Google logins, aren't touched.
     fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
+        factory_acp::sign_in::require_live(ctx)?;
         credentials::forget_api_key(ctx)?;
         ctx.log()
             .info("sign-in", "agent.sign_out agent=claude outcome=key_deleted");
@@ -545,9 +569,7 @@ impl AgentProvider for ClaudeAgent {
         running.connection.logout(&cancel)?;
         ctx.log()
             .info("sign-in", "agent.sign_out agent=claude outcome=logged_out");
-        Ok(AuthStatus::signed_out(sign_in::methods(
-            running.connection.agent_info(),
-        )))
+        Ok(AuthStatus::signed_out(methods(ctx, &running.connection)))
     }
 
     /// Deletes the API key from the Keychain, when Bruk keeps one, so Claude added again isn't
@@ -565,6 +587,7 @@ impl AgentProvider for ClaudeAgent {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        factory_acp::sign_in::require_live(ctx)?;
         // The repository's deny rules would beat Bruk's allow for its own tools, so a session whose
         // repository has them goes without them, and a new one says so (BRUK-156).
         let mut request = request;

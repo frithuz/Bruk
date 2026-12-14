@@ -333,8 +333,32 @@ pub(crate) fn credentials_store(current: &login::PrivateLogin, os: &str) -> &'st
     }
 }
 
+/// An inherited CODEX_HOME may be a parent agent's own private home. Check both
+/// the lexical and physical parent before testing for an auth file. A symlink or
+/// hard link at the candidate could otherwise lead back into a different profile.
+pub(crate) fn external_login(file: &Path) -> bool {
+    let Some(dir) = file.parent().filter(|p| p.is_absolute()) else {
+        return false;
+    };
+    let private = |p: &Path| p.ancestors().any(|p| p.ends_with("modules/bruk.codex"));
+    if private(dir) || dir.canonicalize().is_ok_and(|p| private(&p)) {
+        return false;
+    }
+    match fs::symlink_metadata(file) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                return false;
+            }
+            meta.is_file()
+        }
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 pub(crate) struct LockedHome {
     pub path: PathBuf,
+    private: bool,
     _lock: File,
 }
 
@@ -369,7 +393,32 @@ impl LockedHome {
                 return Err(ModuleError::Cancelled);
             }
             match file.try_lock() {
-                Ok(()) => return Ok(Self { path, _lock: file }),
+                Ok(()) => {
+                    let private = !ctx.host().provider_logins.allows_shared();
+                    let current = login::PrivateLogin::read(&path).map_err(storage_error)?;
+                    // Older adapters could replace the link during refresh. The
+                    // source marker still identifies that file as an external login.
+                    if (private && current.is_user_login())
+                        || matches!(&current, login::PrivateLogin::Linked { target } if !external_login(target))
+                    {
+                        return Err(ModuleError::denied(
+                            "Codex can't use another profile's login. Reconnect your own CLI login.",
+                        ));
+                    }
+                    #[cfg(unix)]
+                    if path
+                        .join(login::AUTH_FILE)
+                        .symlink_metadata()
+                        .is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) != 1)
+                    {
+                        return Err(ModuleError::denied("Codex can't use a hard-linked login."));
+                    }
+                    return Ok(Self {
+                        path,
+                        private,
+                        _lock: file,
+                    });
+                }
                 Err(fs::TryLockError::WouldBlock) => {
                     cancel.wait_timeout(Duration::from_millis(25));
                 }
@@ -440,7 +489,14 @@ impl LockedHome {
         let login = login::PrivateLogin::read(&self.path).map_err(storage_error)?;
         config.insert(
             "cli_auth_credentials_store".into(),
-            toml::Value::String(credentials_store(&login, os).into()),
+            toml::Value::String(
+                if self.private {
+                    "file"
+                } else {
+                    credentials_store(&login, os)
+                }
+                .into(),
+            ),
         );
         config.insert("projects".into(), toml::Value::Table(projects));
         let text = toml::to_string(&config).map_err(|err| ModuleError::other(err.to_string()))?;

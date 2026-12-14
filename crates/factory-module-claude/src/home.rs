@@ -57,9 +57,19 @@ impl ClaudeHome {
 
     /// The folder, created when needed, without touching what's in it.
     pub(crate) fn locate(ctx: &ModuleContext) -> Result<Self, ModuleError> {
-        let dir = ctx.storage().data_dir()?.join(CONFIG_DIR);
+        let dir = ctx
+            .storage()
+            .data_dir()?
+            .canonicalize()
+            .map_err(io_error)?
+            .join(CONFIG_DIR);
         fs::create_dir_all(&dir).map_err(io_error)?;
         let config_dir = dir.canonicalize().map_err(io_error)?;
+        if config_dir != dir || config_dir.to_str().is_none() {
+            return Err(ModuleError::denied(
+                "Claude's configuration must stay in this profile.",
+            ));
+        }
         Ok(Self { config_dir })
     }
 
@@ -92,8 +102,8 @@ impl ClaudeHome {
         mcp_timeout_ms: u64,
     ) -> ProcessSpec {
         let spec = spec
-            .with_env(CONFIG_DIR_ENV, self.config_dir.display().to_string())
-            .with_env(TMPDIR_ENV, tmp_dir.display().to_string())
+            .with_required_env(CONFIG_DIR_ENV, self.config_dir.display().to_string())
+            .with_required_env(TMPDIR_ENV, tmp_dir.display().to_string())
             .with_env(PROTOCOL_ENV, "v1")
             .with_env(MCP_TIMEOUT_ENV, mcp_timeout_ms.to_string());
         REMOVED_ENV

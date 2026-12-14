@@ -15,8 +15,9 @@ class Client:
     def __init__(self, cwd, *flags):
         self.cwd = Path(cwd)
         self.home = self.cwd / "home"
+        self.env = dict(os.environ, HOME=str(cwd), CFFIXED_USER_HOME=str(cwd), BRUK_HOME=str(self.home))
         self.proc = subprocess.Popen(
-            [binary, "mcp", *flags], cwd=cwd, env=dict(os.environ, BRUK_HOME=str(self.home)),
+            [binary, "mcp", *flags], cwd=cwd, env=self.env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.serial = 0
@@ -90,7 +91,7 @@ class Protocol(unittest.TestCase):
         self.client.rejects("unknown")
         self.client.send("notifications/cancelled", {"requestId": 99})
         self.assertIn("result", self.client.request("ping"))
-        bad = subprocess.run([binary, "mcp", "--http", "SENTINEL"], cwd=self.client.cwd,
+        bad = subprocess.run([binary, "mcp", "--http", "SENTINEL"], cwd=self.client.cwd, env=self.client.env,
                              timeout=10, capture_output=True)
         self.assertEqual(bad.returncode, 2)
         self.assertFalse(bad.stdout)

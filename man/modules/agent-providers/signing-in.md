@@ -1,5 +1,11 @@
 # Signing in
 
+Check [the host's login policy](../compatibility.md) before checking status,
+looking up an account, starting a session or changing a login. In an isolated host, tests
+provide fake adapters and their own credentials. In a fresh Bruk Dev session offer only a
+separate login. Codex uses a private file store there and Claude leaves out AWS and Google
+Cloud. Antigravity requires a shared CLI account, so it explains how to use a named profile.
+
 `AuthStatus::SignedOut` lists the `AuthMethod`s the agent offers. `sign_in` gets the chosen
 method, plus what the user typed for an API key (`SignInRequest::secret_input`, a `SecretString`
 whose `Debug` output hides it). Pass the key to the agent, or keep it with `ctx.secrets()` when
@@ -86,8 +92,8 @@ itself, alone, and never touch another app's login. An error is shown in Setting
 nothing is deleted and there's no note. While the module is turned off, or hasn't loaded yet, Bruk
 keeps a note and calls `forget_secrets` as soon as it loads, before it checks the agent.
 
-Claude's deletes only the key it keeps (`"The API key Bruk keeps for Claude is deleted from the
-Keychain. Claude's own login stays until you sign out, and Claude Code's isn't touched."`):
+Codex removes its local link. Antigravity clears the selected method in this profile's
+settings. Neither calls the provider's logout. Claude deletes only the API key Bruk keeps.
 
 ```rust
 fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
@@ -165,16 +171,22 @@ no methods without it) and `with_elicitation_url` (Codex's device code).
 
 | | Claude (`sign_in::claude`) | Codex (`sign_in::codex`) | Antigravity (`sign_in::antigravity`) |
 |---|---|---|---|
-| `methods` offers | the subscription and Console logins that have a terminal command, then Bruk's own (`own_methods`): an Anthropic API key, which the module keeps in the Keychain, Amazon Bedrock and Google Vertex AI | the user's own login when there's one to link (`USER_LOGIN`), then the device code, the browser and an API key | Google login, Gemini Enterprise and Agent Platform; not the API key |
+| `methods` offers | subscription and Console logins with a terminal command, then Bruk's own (`own_methods`) for an Anthropic API key, Amazon Bedrock and Google Vertex AI | the user's own login when there's one to link (`USER_LOGIN`), then the device code, the browser and an API key | Google login, Gemini Enterprise and Agent Platform |
 | Signing in | `sign_in_options`: the command's URLs are only shown; Bruk's own methods start the adapter with the key or the cloud settings instead | `prepare_private_sign_in` first, `sign_in_status` while the browser login waits, `sign_in_options` (the key in `_meta`); the adapter's `sign_in_output_events` come from here | the client's default: the URL on stderr is opened by Bruk |
 | `classify_error` | a session refused for its organization (`org_pin_mismatch`, `org_config_refused`) isn't a sign-in; cloud credentials that fail (`cloud_credential_error`) are | a sign-in that didn't complete (`-32000` from `authenticate`) is a failed sign-in, and port 1455 taken says so; a session codex-acp logged out of (`LOGGED_OUT`) is a sign-out | only `logged_out`, `onboarding_failed` and no method chosen (`NO_METHOD`) are sign-outs. A session's server gets `NO_BROWSER`, and `starts_sign_in` finds the sign-in it starts by itself. `reply_reports_lost_login` reads a login lost mid-turn in the server's error, which only the module tells from the reply: the turn's last message, when the server logged during the turn that it failed |
 | `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module says signed out when its `settings.json` names no method (`auth.type`, which both the server and the module write after signing in), signed in when it names one and a turn has worked since launch or the last sign-in, and unknown before that, and forgets the method when a session finds the login gone (`-32000`) |
 | Signing out | `logout` | `sign_out`: the user's own login is only removed from the private home, never `logout` (it revokes the user's tokens with OpenAI), even after a token refresh replaced the link with a file; Bruk's own gets `logout` | `logout` |
 
-Codex links the user's `auth.json` into its private `CODEX_HOME` with `link_user_login` before it
+Where the CLI offers Google login, Antigravity adds **Use Antigravity CLI login**. It sets
+`auth.type` in this profile's settings without sending `authenticate`. Return `Unknown` until
+the CLI or a successful turn confirms the account.
+
+In a persistent interactive profile, Codex links the user's `auth.json` into its private
+`CODEX_HOME` with `link_user_login` before it
 starts, never copying it, and records that the login came from there. `user_auth_files` says where
 to look, `auth.json` in the `CODEX_HOME` of Bruk's environment and then in `~/.codex`, and
-`find_user_auth_file` picks the first that's there, never one in the private home itself. The
+`find_user_auth_file` picks the first that's there. Exclude every Bruk profile's private Codex
+home, including an inherited path from a parent agent and aliases to those folders. The
 private config keeps a linked login in the file store (`cli_auth_credentials_store = "file"`):
 Codex 0.172 saves refreshed tokens by renaming a new file over the one the link points to, so the
 link survives, while the keyring store would delete it. A login the user's Codex keeps in the

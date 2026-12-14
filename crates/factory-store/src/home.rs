@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use factory_config::{BrukHome, HomeEnvironment, display_with_tilde};
-use factory_types::{ProjectId, expand_tilde};
+use factory_config::{HomeEnvironment, display_with_tilde, profile::Launch};
+use factory_types::ProjectId;
 
 use crate::folder_icon;
 use crate::secrets::secrets;
 use crate::shell::shell;
-use crate::state::{AppState, core, install_state};
+use crate::state::{OpenedFrom, core, install_state, is_isolated};
 
 /// First-launch choice of where the Bruk folder lives.
 #[derive(Clone)]
@@ -43,10 +43,9 @@ pub fn set_home_setup_root_input(value: &str) {
 /// Whether the folder typed in setup already holds a Bruk database (it will be reused as-is).
 pub fn home_setup_target_has_database() -> bool {
     shell().with(|s| {
-        s.home_setup.as_ref().is_some_and(|d| {
-            let trimmed = d.root_input.trim();
-            !trimmed.is_empty() && BrukHome::at(expand_tilde(trimmed)).is_initialized()
-        })
+        s.home_setup
+            .as_ref()
+            .is_some_and(|d| Launch::can_adopt(&d.environment, &d.root_input))
     })
 }
 
@@ -71,8 +70,8 @@ pub fn complete_home_setup() {
     }) else {
         return;
     };
-    match draft.environment.set_up(&draft.root_input) {
-        Ok(setup) => {
+    match Launch::set_up(&draft.environment, &draft.root_input, is_isolated()) {
+        Ok((launch, setup)) => {
             let root_display = display_with_tilde(setup.home.root());
             log::info!(
                 target: "bruk::app",
@@ -83,7 +82,7 @@ pub fn complete_home_setup() {
             let new_default_folder = (!setup.adopted_existing
                 && setup.home.root() == draft.environment.default_root)
                 .then(|| setup.home.root().to_path_buf());
-            let mut loaded = AppState::from_home(setup.home, path_lookup, secret_store);
+            let mut loaded = OpenedFrom::Desktop(launch).open(path_lookup, secret_store);
             if loaded.shell.status_message.is_none() {
                 loaded.shell.status_message = Some(if setup.adopted_existing {
                     format!("Using existing Bruk folder at {root_display}")

@@ -111,8 +111,8 @@ fn the_crates_are_grouped_by_an_allowed_license() {
     };
     // Bruk's own crates have no license to list.
     assert_eq!(group_of("factory-app"), None);
-    // Nor do the crates only tests use.
-    assert_eq!(group_of("nsh-testing"), None);
+    // The Dev workflow launcher now ships the headless engine.
+    assert_eq!(group_of("nsh-testing"), Some("Apache-2.0"));
 }
 
 #[test]

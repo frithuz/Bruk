@@ -459,6 +459,16 @@ pub fn start_with_home_environment_and_secret_store(
     bruk_app(Headless::start(config).unwrap(), work)
 }
 
+pub fn start_with_launch(launch: factory_config::profile::Launch) -> App {
+    look_for_relay_flag();
+    let mut config = EngineConfig::new(factory_app::root_with_launch(launch));
+    let work = load_test_modules(&mut config);
+    on_a_mac(&mut config);
+    config.viewport = Size::new(px(1360.0), px(920.0));
+    config.clock = manual_clock();
+    bruk_app(Headless::start(config).unwrap(), work)
+}
+
 /// The file macOS keeps the icon of the folder `root` in, there while the folder has one of its own.
 pub fn folder_icon_file(root: &std::path::Path) -> PathBuf {
     root.join("Icon\r")

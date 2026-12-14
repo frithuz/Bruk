@@ -7,6 +7,7 @@ pub mod inbox;
 pub mod mcp;
 pub mod parallel_steps;
 pub mod preferences;
+pub mod profile;
 pub mod project_settings;
 pub mod project_sources;
 pub mod reset;

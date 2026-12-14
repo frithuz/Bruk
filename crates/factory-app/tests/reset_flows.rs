@@ -546,3 +546,71 @@ fn demo_mode_shows_the_reset_turned_off_and_why() {
     assert!(!app.shows(WHY));
     assert!(app.screen().enabled("id:prefs-reset-bruk").unwrap());
 }
+
+#[test]
+fn reset_reopens_only_the_active_dev_profile_under_its_original_lock() {
+    use factory_config::profile::{LOCK_FILE, Launch, MARKER_FILE};
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = TempDir::new().unwrap();
+    let base = temp.path().join("Bruk Dev");
+    let release = put(temp.path().join("Bruk/location"), "release");
+    let staged = put(temp.path().join("Caches/Bruk/update"), "staged");
+    let other = Launch::isolated_dev(&base, Some("Other")).unwrap();
+    let sentinel = put(
+        other.profile().unwrap().home().root().join(".pasted/file"),
+        "pending",
+    );
+    for name in [Some("UI Testing"), None] {
+        let launch = Launch::isolated_dev(&base, name).unwrap();
+        let profile = launch.profile().unwrap();
+        let root = profile.home().root().to_owned();
+        let lock = fs::metadata(root.join(LOCK_FILE)).unwrap().ino();
+        let marker = fs::read(root.join(MARKER_FILE)).unwrap();
+        let clone = put(root.join("projects/mine/README"), "uncommitted");
+        let scratch = put(root.join(".pasted/file"), "temporary");
+        let db = ProjectDatabase::open_profile(profile).unwrap();
+        db.register_project("mine", root.join("projects/mine"), "main", "")
+            .unwrap();
+        drop(db);
+        let mut app = start_with_launch(launch);
+        app.wait_for("id:app-dev-profile").unwrap();
+        open_advanced(&mut app);
+        app.press("id:prefs-reset-bruk").unwrap();
+        app.wait_for("id:prefs-reset-bruk-confirm").unwrap();
+        let label = name.map(str::to_owned).unwrap_or_else(|| {
+            format!(
+                "Session {}",
+                &root.file_name().unwrap().to_str().unwrap()[..8]
+            )
+        });
+        assert!(
+            app.screen()
+                .matches(&text_reading(&format!(
+                    "Reset Bruk Dev · {label}? This can't be undone."
+                )))
+                .unwrap()
+        );
+        assert!(!app.screen().matches("text:/Downloaded updates/").unwrap());
+        app.press("id:prefs-reset-bruk-confirm").unwrap();
+        app.wait_for_within("id:dashboard-empty-register-project", WAIT)
+            .unwrap();
+        app.wait_until_idle().unwrap();
+        assert!(app.shows(&format!("Bruk Dev · {label}")));
+        assert!(root.join("bruk.db").is_file());
+        assert_eq!(fs::metadata(root.join(LOCK_FILE)).unwrap().ino(), lock);
+        assert_eq!(fs::read(root.join(MARKER_FILE)).unwrap(), marker);
+        assert!(
+            fs::File::open(root.join(LOCK_FILE))
+                .unwrap()
+                .try_lock()
+                .is_err()
+        );
+        assert!(!scratch.exists());
+        assert_eq!(fs::read_to_string(clone).unwrap(), "uncommitted");
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "pending");
+        assert_eq!(fs::read_to_string(&release).unwrap(), "release");
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "staged");
+    }
+}

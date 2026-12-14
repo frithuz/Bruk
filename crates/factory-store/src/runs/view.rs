@@ -820,7 +820,7 @@ fn answer_review_gate(run_id: &str, step_index: usize, choice: Option<&str>) -> 
             None => inbox.inbox.approve_review(&gate_id, None),
         };
         if let Some(answered) = answered {
-            nsh_core::element::close_notification(answered.id);
+            crate::identity::close_notification(answered.id);
             inbox.sync_inbox_selection_and_drafts();
         }
     });

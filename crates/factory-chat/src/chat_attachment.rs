@@ -18,6 +18,20 @@ use serde::{Deserialize, Serialize};
 
 /// The folder inside a chat's runtime folder that holds its attachments.
 pub const CHAT_ATTACHMENTS_DIR: &str = "attachments";
+
+/// The profile owns `chats/<id>/<child>`. A link at any of those levels would
+/// let a saved chat read, write or remove a different profile's files.
+pub(crate) fn check_chat_subdirectory(dir: &Path) -> Result<(), String> {
+    for path in dir.ancestors().take(3) {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err("The chat needs private folders inside this Bruk profile.".into()),
+        }
+    }
+    Ok(())
+}
+
 /// The largest file that can be attached.
 pub const CHAT_ATTACHMENT_MAX_BYTES: u64 = 100 * 1024 * 1024;
 /// The largest image sent to the model inline (Claude's API, the strictest, caps an image at
@@ -130,6 +144,7 @@ pub fn plan_chat_attachments(
     sources: &[PathBuf],
 ) -> Result<Vec<ChatAttachmentUpload>, String> {
     let dir = chat_dir.join(CHAT_ATTACHMENTS_DIR);
+    check_chat_subdirectory(&dir)?;
     let mut taken = BTreeSet::new();
     let mut uploads = Vec::with_capacity(sources.len());
     for source in sources {
@@ -165,16 +180,29 @@ fn too_large(name: &str, bytes: u64) -> String {
 
 /// Copies each attachment to the chat's folder (skipping ones already there). A file that grew
 /// past [`CHAT_ATTACHMENT_MAX_BYTES`] since it was checked isn't copied.
-pub(crate) fn stage_chat_attachments(uploads: &[ChatAttachmentUpload]) -> Result<(), String> {
+pub(crate) fn stage_chat_attachments(
+    chat_dir: &Path,
+    uploads: &[ChatAttachmentUpload],
+) -> Result<(), String> {
+    let dir = chat_dir.join(CHAT_ATTACHMENTS_DIR);
+    check_chat_subdirectory(&dir)?;
     for upload in uploads {
         let target = &upload.attachment.path;
-        if target.is_file() {
+        if target.parent() != Some(dir.as_path()) || target.file_name().is_none() {
+            return Err("That attachment belongs to a different chat.".into());
+        }
+        if let Ok(meta) = fs::symlink_metadata(target) {
+            if !meta.is_file() {
+                return Err("The saved attachment must be a regular file.".into());
+            }
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                return Err("The saved attachment must belong only to this chat.".into());
+            }
             continue;
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("Couldn't create {}: {err}", parent.display()))?;
-        }
+        fs::create_dir_all(&dir)
+            .map_err(|err| format!("Couldn't create {}: {err}", dir.display()))?;
         copy_attachment(&upload.source, target, &upload.attachment.name)?;
     }
     Ok(())
@@ -193,12 +221,12 @@ fn copy_attachment(source: &Path, target: &Path, name: &str) -> Result<(), Strin
     if meta.len() > CHAT_ATTACHMENT_MAX_BYTES {
         return Err(too_large(name, meta.len()));
     }
-    let copied = fs::File::create(target).and_then(|mut out| {
-        io::copy(
-            &mut (&mut file).take(CHAT_ATTACHMENT_MAX_BYTES + 1),
-            &mut out,
-        )
-    });
+    // Clean up only a file we created. A collision can be a dangling link.
+    let mut out = fs::File::create_new(target).map_err(couldnt)?;
+    let copied = io::copy(
+        &mut (&mut file).take(CHAT_ATTACHMENT_MAX_BYTES + 1),
+        &mut out,
+    );
     match copied {
         Ok(bytes) if bytes <= CHAT_ATTACHMENT_MAX_BYTES => Ok(()),
         Ok(bytes) => {
@@ -309,7 +337,7 @@ fn unique_path(dir: &Path, name: &str, taken: &mut BTreeSet<String>) -> PathBuf 
     let (stem, extension) = split_extension(name);
     let mut candidate = name.to_owned();
     let mut n = 2;
-    while taken.contains(&candidate) || dir.join(&candidate).exists() {
+    while taken.contains(&candidate) || fs::symlink_metadata(dir.join(&candidate)).is_ok() {
         candidate = format!("{stem}-{n}{extension}");
         n += 1;
     }
@@ -353,7 +381,7 @@ mod tests {
         assert_eq!(uploads[0].attachment.size_bytes, 3);
         assert!(uploads[0].attachment.is_image());
 
-        stage_chat_attachments(&uploads).unwrap();
+        stage_chat_attachments(&chat, &uploads).unwrap();
         assert_eq!(fs::read(&uploads[1].attachment.path).unwrap(), b"png");
 
         assert!(
@@ -362,6 +390,39 @@ mod tests {
                 .contains("folder")
         );
         assert!(plan_chat_attachments(&chat, &[temp.path().join("nope.txt")]).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn attachments_stay_inside_their_chat_even_if_a_path_changes_after_planning() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let chat = temp.path().join("chats/one");
+        let other = temp.path().join("chats/two");
+        let dir = chat.join(CHAT_ATTACHMENTS_DIR);
+        let source = temp.path().join("note");
+        fs::write(&source, b"one").unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let plan = || plan_chat_attachments(&chat, std::slice::from_ref(&source));
+        let uploads = plan().unwrap();
+        assert!(stage_chat_attachments(&other, &uploads).is_err());
+        symlink(&other, &dir).unwrap();
+        assert!(plan().is_err());
+        assert!(stage_chat_attachments(&chat, &uploads).is_err());
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let outside = other.join("note");
+        symlink(&outside, dir.join("note")).unwrap();
+        assert!(stage_chat_attachments(&chat, &uploads).is_err());
+        assert!(!outside.exists());
+        assert!(plan().unwrap()[0].attachment.path.ends_with("note-2"));
+        fs::write(&outside, b"two").unwrap();
+        fs::remove_file(dir.join("note")).unwrap();
+        fs::hard_link(&outside, dir.join("note")).unwrap();
+        assert!(stage_chat_attachments(&chat, &uploads).is_err());
+        assert_eq!(fs::read(outside).unwrap(), b"two");
     }
 
     #[test]
@@ -478,13 +539,13 @@ mod tests {
             .unwrap()
             .set_len(CHAT_ATTACHMENT_MAX_BYTES + 1)
             .unwrap();
-        let err = stage_chat_attachments(&uploads).unwrap_err();
+        let err = stage_chat_attachments(&chat, &uploads).unwrap_err();
         assert!(err.contains("attachments can be up to 100 MB"), "{err}");
         assert!(!uploads[0].attachment.path.exists());
 
         // Back within the limit, it copies.
         fs::write(&source, b"small again").unwrap();
-        stage_chat_attachments(&uploads).unwrap();
+        stage_chat_attachments(&chat, &uploads).unwrap();
         assert_eq!(
             fs::read(&uploads[0].attachment.path).unwrap(),
             b"small again"

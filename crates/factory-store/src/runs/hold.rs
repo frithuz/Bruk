@@ -1642,7 +1642,10 @@ fn end_saved_run(
     }
     // The copies its parallel blocks' writing lanes worked in (BRUK-176) go as a stopped run's
     // do: unless failed runs keep theirs.
-    let copies = record.map(held_lane_copies).unwrap_or_default();
+    let root = core().with_untracked(|core| super::spawn::run_directory(core, &run_id).ok());
+    let Some(root) = root else { return true };
+    let mut copies = record.map(held_lane_copies).unwrap_or_default();
+    copies.retain(|dir| factory_runner_api::is_run_lane(&root, dir));
     if may_clean_up && !keep_failed && !copies.is_empty() {
         let runner = crate::state::runner();
         let removing = work_in_flight().start(format!(
@@ -1656,9 +1659,11 @@ fn end_saved_run(
             });
         });
     }
-    let checkout = record
-        .and_then(|r| r.resume.as_ref())
-        .filter(|resume| resume.is_isolated_worktree);
+    let checkout = record.and_then(|r| r.resume.as_ref()).filter(|resume| {
+        resume.is_isolated_worktree
+            && resume.working_dir == root.join(factory_runner_api::RUN_WORKTREE_DIR)
+            && !resume.working_dir.is_symlink()
+    });
     if worktree_goes && let Some(resume) = checkout {
         let project_root = core().with_untracked(|core| {
             core.factory

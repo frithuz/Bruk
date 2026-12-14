@@ -1,6 +1,8 @@
 # Resetting Bruk
 
-Settings › Advanced has two resets, which do very different things:
+Both resets in Settings › Advanced affect only the open profile. [Bruk Dev](../about/bruk-dev.md)
+reopens the same profile after a full reset. Resetting Dev leaves other profiles, Bruk's folder
+choice and any staged Bruk update in place. Shared provider logins stay signed in.
 
 - **Reset Settings to Defaults** restores Bruk's settings, takes every agent off the list, and
   deletes the secrets only the settings referred to, with those modules keep for their agents.
@@ -17,7 +19,7 @@ Settings › Advanced has two resets, which do very different things:
 - `modules/` in the Bruk folder: installed agents, Bruk's Node.js and pnpm, and the agents' private
   homes, with the logins in them. Agents only Bruk is signed in to are signed out first.
 - Everything in `runs/` and `chats/` that isn't a worktree, such as step bundles and attachments.
-- Which folder Bruk keeps its data in, and downloaded updates.
+- In the official app, the saved folder choice and downloaded updates.
 - Bruk's icon on the Bruk folder. An icon you gave the folder yourself stays.
 
 ## What stays
@@ -53,6 +55,6 @@ The reset stops, and Settings › Advanced says why, when:
 In Demo Mode **Reset Bruk…** is turned off: your own data is still open behind the sample data.
 Turn off Demo Mode in the Bruk menu first. **Reset Settings to Defaults** works in both.
 
-With `BRUK_HOME` set there's no first-launch setup, so Bruk opens the same folder with a new, empty
+When you launch the official app with `BRUK_HOME` set, a reset reopens that folder with an empty
 database. The folder remembered from first-launch setup is kept then: it's the one Bruk opens
 without `BRUK_HOME`.

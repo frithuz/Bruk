@@ -17,7 +17,9 @@ mod folder_icon;
 mod github_auth;
 mod home;
 mod host;
+mod identity;
 mod in_flight;
+pub use identity::{pressed_notification, profile_title, uses_memory_secrets, window_title};
 mod inbox;
 mod issue_sources;
 mod jitter;
@@ -234,7 +236,7 @@ pub use projects::{
     select_project, selected_project, selected_project_id, toggle_project_expanded,
     tracked_project_ids,
 };
-pub use quit::{OpenBruk, shut_down_for_quit};
+pub use quit::{OpenBruk, close_idle_session, shut_down_for_quit};
 pub use reset::{
     ResetFailure, ResetPlaces, ask_to_reset, cancel_reset, reset_bruk,
     reset_bruk_without_signing_out, reset_checking, reset_confirming, reset_failure, reset_places,
@@ -306,8 +308,8 @@ pub use shell::{
     sidebar_visible, status_message, toggle_menubar_popover, toggle_sidebar,
 };
 pub use state::{
-    PathLookup, init_default, init_with_database_path, init_with_database_path_and_path_lookup,
-    init_with_home_environment, replace_secret_store,
+    PathLookup, active_profile, init_default, init_with_database_path,
+    init_with_database_path_and_path_lookup, init_with_home_environment, replace_secret_store,
 };
 pub use step_types::{StepTypeInfo, module_step_type, module_step_types};
 pub use updater::{

@@ -1,17 +1,54 @@
 use super::*;
+use crate::state::{AppState, PathLookup};
+use factory_config::{HomeEnvironment, profile::Launch};
 use factory_module_api::definitions::DefinitionBundle;
 use factory_storage::JournalStore;
 use factory_types::{ProjectSourceId, WorkKey, WorkKind};
 use factory_workflow_runtime::{checkpoint::HostState, journal::Destination, session::Session};
 use factory_workflows::{WorkflowRunViewData, catalog::Catalog, registry::Registry};
 use serde_json::json;
-use std::sync::Mutex;
+use std::{fs, path::Path, process::Command, sync::Mutex};
+
+fn release(root: &Path) -> Result<Launch, factory_config::HomeError> {
+    Launch::isolated_release(HomeEnvironment {
+        env_override: Some(root.to_owned()),
+        default_root: root.join("unused"),
+        locator_path: root.parent().unwrap().join("support/Bruk/location"),
+        cache_dir: root.join("unused-cache"),
+    })
+}
+
+/// Launched explicitly by the fixture below. A regression would reach real startup recovery.
+#[test]
+fn other_desktop_tries_to_open_the_live_run() {
+    let Some(root) = std::env::var_os("BRUK_TEST_OCCUPIED_FOLDER") else {
+        return;
+    };
+    match release(Path::new(&root)) {
+        Ok(launch) => {
+            let runtime = nsh_core::element::Runtime::default();
+            let _entered = runtime.enter();
+            let _state = AppState::from_launch(
+                launch,
+                PathLookup::ExplicitPath(Default::default()),
+                Arc::new(factory_secrets::MemoryStore::new()),
+            );
+            panic!("another desktop reached recovery");
+        }
+        Err(error) => {
+            assert!(error.to_string().contains("Another Bruk window"), "{error}");
+            eprintln!("occupied folder refused before recovery");
+        }
+    }
+}
 
 #[test]
 fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("bruk.db");
-    let db = ProjectDatabase::open(&path).unwrap();
+    let root = temp.path().join("Release");
+    let launch = release(&root).unwrap();
+    let profile = launch.profile().unwrap();
+    let db = ProjectDatabase::open_profile(profile).unwrap();
     let project = db.register_project("app", temp.path(), "main", "").unwrap();
     let mut host = HostState {
         work_key: Some(WorkKey::new(
@@ -52,7 +89,23 @@ fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
         0,
     )
     .unwrap();
-    let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    let workspace = profile.home().run_dir(&run.id);
+    let worktree = workspace.join("worktree");
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(worktree.join("unsaved.txt"), b"parent work").unwrap();
+    let worker = fs::File::create(workspace.join(".worker.lock")).unwrap();
+    worker.try_lock().unwrap();
+    let started = RunnerEvent::RunStarted {
+        run_id: run.id.clone(),
+        run_number: run.run_number,
+        branch_name: "main".into(),
+        worktree_path: worktree.clone(),
+        is_isolated_worktree: true,
+        steps: Vec::new(),
+    }
+    .to_history_json()
+    .unwrap();
+    let mut journal = Journal::start(&session, &host, &store, &[started]).unwrap();
     let job = &session.execution.pending()[0];
     host.row(&job.id);
     let operation = journal
@@ -65,8 +118,43 @@ fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
             &[],
         )
         .unwrap();
+    let reader = ProjectDatabase::open_profile(profile).unwrap();
+    let history = reader.list_run_events(&run.id).unwrap();
+    assert_eq!(history.len(), 1);
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runs::recovery::tests::other_desktop_tries_to_open_the_live_run",
+            "--nocapture",
+        ])
+        .env("BRUK_TEST_OCCUPIED_FOLDER", &root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(
+        child.status.success() && stderr.contains("occupied folder refused"),
+        "{stderr}"
+    );
+    let live = reader.get_workflow_run_by_id(&run.id).unwrap().unwrap();
+    assert_eq!(live.status, RunExecutionState::Running);
+    let saved = reader
+        .workflow_journal(project.id, &run.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.revision(), journal.revision());
+    assert_eq!(saved.issued()[0].operation_id(), operation);
+    assert_eq!(reader.list_run_events(&run.id).unwrap(), history);
+    assert_eq!(
+        fs::read(worktree.join("unsaved.txt")).unwrap(),
+        b"parent work"
+    );
+    drop((reader, worker, store, launch));
+
+    // A genuine restart still discovers the interrupted run with its original operation.
+    let launch = release(&root).unwrap();
+    let profile = launch.profile().unwrap();
     for _ in 0..2 {
-        let db = Arc::new(Mutex::new(ProjectDatabase::open(&path).unwrap()));
+        let db = Arc::new(Mutex::new(ProjectDatabase::open_profile(profile).unwrap()));
         let held = HeldRuns::load(Some(&db));
         assert!(held.runs.is_empty() && held.failed.is_empty());
         assert_eq!(held.interrupted.len(), 1);
@@ -84,8 +172,9 @@ fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
             operation
         );
     }
+    let db = Arc::new(Mutex::new(ProjectDatabase::open_profile(profile).unwrap()));
+    let store = JournalStore::new(Arc::clone(&db), project.id);
     journal.stop_interrupted(&store, &[]).unwrap();
-    let db = Arc::new(Mutex::new(ProjectDatabase::open(path).unwrap()));
     let held = HeldRuns::load(Some(&db));
     assert!(held.interrupted.is_empty());
     let saved = db

@@ -156,6 +156,21 @@ fn top_header_bar() -> impl IntoElement {
                             .child(icons::sidebar_toggle(palette::text_secondary())),
                     ),
                 )
+                .child(when(
+                    || {
+                        store::active_profile()
+                            .is_some_and(|p| p.channel() == factory_types::Channel::Dev)
+                    },
+                    || {
+                        text(store::profile_title())
+                            .test_id("app-dev-profile")
+                            .max_w(px(190.0))
+                            .shrink_and_truncate()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_secondary())
+                    },
+                ))
                 .child(header_title_block()),
         )
         .child(

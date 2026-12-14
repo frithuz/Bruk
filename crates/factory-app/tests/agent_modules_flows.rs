@@ -1475,6 +1475,7 @@ fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
     app.wait_for_within("Ready", WAIT).unwrap();
 
     // Signing out says what it does to a linked login, and asks first.
+    assert!(app.shows("Linked CLI login"));
     assert!(
         app.shows("Bruk uses your own Claude login, linked into its folder rather than copied.")
     );
@@ -1517,6 +1518,7 @@ fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_
 
     // A login kept machine-wide is shared with the other apps that run the agent, not with the
     // user's own copy of it.
+    assert!(app.shows("Shared across apps"));
     assert!(app.shows("Other apps on this Mac that run the same Claude server share this login."));
     press_for(
         &mut app,
@@ -1810,6 +1812,7 @@ fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
         fake.state().status_calls > calls && saved_check(&db_path) == Some(ready_as("API key user"))
     });
 
+    assert!(app.shows("This profile"));
     let calls = fake.state().status_calls;
     press_for(
         &mut app,

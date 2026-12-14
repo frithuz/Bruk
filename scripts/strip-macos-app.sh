@@ -12,16 +12,17 @@ set -euo pipefail
 # so .cargo/config.toml turns that off, and the packaging tasks and the release workflow strip here
 # with Xcode's strip instead.
 #
-# Usage: strip-macos-app.sh [<app bundle>]
+# Usage: strip-macos-app.sh <app bundle>
 
-APP_BUNDLE="${1:-.nsh/out/Bruk.app}"
-EXECUTABLE="$APP_BUNDLE/Contents/MacOS/$(basename "$APP_BUNDLE" .app)"
+APP_BUNDLE="${1:?expected an app bundle}"
+
 
 if [ ! -d "$APP_BUNDLE" ]; then
   echo "error: app bundle not found at $APP_BUNDLE" >&2
   exit 1
 fi
 
+EXECUTABLE="$(python3 "$(dirname "${BASH_SOURCE[0]}")/channel.py" executable "$APP_BUNDLE")"
 if [ ! -f "$EXECUTABLE" ] || [ ! -x "$EXECUTABLE" ]; then
   echo "error: no executable at $EXECUTABLE" >&2
   exit 1
@@ -51,8 +52,7 @@ if [ "$after" -ne 0 ]; then
   exit 1
 fi
 
-# The release workflow signs the bundle with the Developer ID afterwards; apply-macos-icon.sh signs
-# it again too when it adds the icon.
+# The packaging scripts sign the bundle once more after the icon step.
 codesign --force --sign - \
   --preserve-metadata=identifier,entitlements,requirements,flags,runtime \
   --timestamp=none \

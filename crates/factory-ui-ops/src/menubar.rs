@@ -138,8 +138,8 @@ pub fn install_menubar_and_attention_surfaces() {
     spawn(async move {
         loop {
             let pressed_id = next_notification_press().await;
-            if !pressed_id.is_empty() {
-                store::open_inbox_for_request(&pressed_id);
+            if let Some(id) = store::pressed_notification(&pressed_id) {
+                store::open_inbox_for_request(id);
             }
         }
     });
@@ -148,7 +148,7 @@ pub fn install_menubar_and_attention_surfaces() {
 fn build_tray(snap: &TraySnapshot) -> nsh_core::element::desktop::Tray {
     tray()
         .icon(ImageSrc::svg_markup(snap.icon_svg()))
-        .tooltip(snap.tooltip())
+        .tooltip(snap.tooltip().replacen("Bruk", &store::profile_title(), 1))
         .title(snap.title_runs())
         .title_placement(TrayTitlePlacement::Right)
         .menu(tray_menu_items(snap))
@@ -179,9 +179,12 @@ fn tray_menu_items(snap: &TraySnapshot) -> Vec<MenuItem> {
     items.extend([
         MenuItem::new(snooze_label).on_select(store::toggle_snooze_notifications),
         MenuItem::separator(),
-        MenuItem::new("Show Bruk").on_select(|| store::main_window().focus()),
+        MenuItem::new(format!("Show {}", store::profile_title()))
+            .on_select(|| store::main_window().focus()),
         MenuItem::separator(),
-        MenuItem::new("Quit Bruk").role_like_quit().on_select(quit),
+        MenuItem::new(format!("Quit {}", store::profile_title()))
+            .role_like_quit()
+            .on_select(quit),
     ]);
     items
 }
@@ -328,12 +331,17 @@ fn popover_header() -> impl IntoElement {
         .child(
             text(move || {
                 let count = store::pending_inbox_count();
+                if store::active_profile().is_some_and(|p| p.name().is_some()) {
+                    return format!("{} · {count} waiting", store::profile_title());
+                }
                 if count == 0 {
                     "All caught up".to_owned()
                 } else {
                     format!("Waiting on you · {count}")
                 }
             })
+            .flex_shrink(1.0)
+            .truncate()
             .text_size(px(13.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette::text_primary()),

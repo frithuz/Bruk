@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Run the Dev image from this checkout on synthetic data, with a private stdin handshake."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+import channel
+
+ROOT = channel.ROOT
+OUTPUT = ROOT / ".nsh/out"
+BUNDLE = OUTPUT / (channel.CHANNELS["dev"]["name"] + ".app")
+RECEIPT = OUTPUT / "self-host.json"
+
+
+def digest(paths, root):
+    """Include file names, boundaries and contents, even for uncommitted changes."""
+    result = hashlib.sha256()
+    for path in sorted(paths):
+        if path.is_symlink():
+            raise ValueError("unexpected link in build inputs or bundle")
+        if path.is_dir() or path.name == ".DS_Store":
+            continue
+        if not path.is_file():
+            raise ValueError("missing build input")
+        result.update(os.fsencode(path.relative_to(root)) + b"\0")
+        file_hash = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                file_hash.update(block)
+        result.update(file_hash.digest())
+    return result.hexdigest()
+
+
+def source_digest():
+    inputs = [ROOT / name for name in ("build-channel", "channels.json", "nsh.json",
+              "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml",
+              "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml")]
+    for folder in ("crates", "assets", "man"):
+        inputs.extend((ROOT / folder).rglob("*"))
+    inputs.extend((ROOT / "scripts").glob("*.sh"))
+    inputs.extend((ROOT / "scripts").glob("*.py"))
+    return digest(inputs, ROOT)
+
+
+def receipt(bundle):
+    return {"checkout": str(ROOT), "sources": source_digest(),
+            "bundle": digest(bundle.rglob("*"), bundle)}
+
+
+def write_receipt(inputs):
+    channel.verify("dev", BUNDLE)
+    build = receipt(BUNDLE)
+    if inputs != build["sources"]:
+        raise ValueError("sources changed during packaging, rebuild before launching")
+    with tempfile.NamedTemporaryFile(mode="w", dir=OUTPUT, delete=False) as out:
+        json.dump(build, out)
+    os.replace(out.name, RECEIPT)
+
+
+@contextmanager
+def owned_process(command, **kwargs):
+    # Keep the child unreaped until the group has been signalled. Only a process
+    # launched here may be stopped, never an app found by name or a reported PID.
+    child = subprocess.Popen(command, start_new_session=True, **kwargs)
+    try:
+        yield child
+    finally:
+        if child.returncode is None:
+            # The desktop has a separate supervisor for Git and shell groups.
+            # EOF asks it to stop those workers even when the launcher dies.
+            if child.stdin and child.stdout:
+                try:
+                    child.stdin.close()
+                except BrokenPipeError:
+                    pass
+                with selectors.DefaultSelector() as channel:
+                    channel.register(child.stdout, selectors.EVENT_READ)
+                    channel.select(0.5)
+            try:
+                # The leader may already have exited without its helpers. Never
+                # reap it and then try to signal a potentially reused group id.
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # Darwin can report EPERM when the group is already a zombie.
+                if child.poll() is None:
+                    child.kill()
+            child.wait(timeout=5)
+        for pipe in (child.stdout, child.stdin):
+            if pipe:
+                pipe.close()
+
+
+def snapshot(dest, build):
+    channel.validate("dev")
+    if OUTPUT.is_symlink() or OUTPUT.parent.is_symlink():
+        raise ValueError("checkout output directory is a link")
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    # First use may be simultaneous in two workflow steps. Hold the lock only for
+    # the build and copy. The snapshots can run concurrently across rebuilds.
+    with (OUTPUT / ".self-host-build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if build or (not BUNDLE.exists() and not RECEIPT.exists()):
+            before = source_digest()
+            with owned_process(["bash", "scripts/package-app.sh"], cwd=ROOT,
+                               env=dict(os.environ, BRUK_DEV_SIGN_IDENTITY="-"),
+                               stdin=subprocess.DEVNULL, stdout=sys.stderr) as package:
+                if package.wait(timeout=1800) or before != source_digest():
+                    raise ValueError("Dev build failed or its inputs changed")
+        if RECEIPT.is_symlink() or not RECEIPT.is_file():
+            raise ValueError("missing build receipt, run pnpm package")
+        expected = json.loads(RECEIPT.read_text())
+        channel.verify("dev", BUNDLE)
+        if expected != receipt(BUNDLE):
+            raise ValueError("stale or foreign Dev bundle, run pnpm package")
+        shutil.copytree(BUNDLE, dest, symlinks=True)
+        if digest(dest.rglob("*"), dest) != expected["bundle"]:
+            raise ValueError("Dev bundle changed while preparing the launch")
+    return channel.verify("dev", dest)
+
+
+def event(child, deadline, token, name, home, details=False):
+    data = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(child.stdout, selectors.EVENT_READ)
+        while b"\n" not in data:
+            if not selector.select(max(0, deadline - time.monotonic())):
+                raise TimeoutError(name)
+            block = os.read(child.stdout.fileno(), 4096)
+            if not block or len(data) + len(block) > 8192:
+                raise ValueError(f"missing or invalid {name} event")
+            data.extend(block)
+    message = json.loads(data)
+    if (message["event"], message["channel"], message["token"], message["pid"]) != (
+            name, "dev", token, child.pid):
+        raise ValueError(f"wrong {name} event identity")
+    profile = Path(message["profile"])
+    sessions = home / "Library/Application Support" / channel.CHANNELS["dev"]["name"] / "Sessions"
+    if (profile.parent != sessions or profile.resolve() != profile
+            or str(uuid.UUID(profile.name)) != profile.name or not profile.is_dir()
+            or message["db"] != str(profile / "bruk.db")
+            or message["secrets"] != "memory" or message["modules"] != ["fixture.offline"]):
+        raise ValueError(f"unexpected {name} profile or services")
+    return message if details else profile
+
+
+def launch(exe, home, timeout):
+    token = secrets.token_hex(16)
+    work = home / "tmp"
+    work.mkdir(parents=True)
+    # Never inherit user accounts, Git worktree state, shell startup files or
+    # Native Shell's development overrides. The fixture has no remote.
+    env = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(work), PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+               GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+               GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    deadline = time.monotonic() + timeout
+    with owned_process([str(exe), "--self-host", token], cwd=home, env=env,
+                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL) as child:
+        profile = event(child, deadline, token, "ready", home)
+        child.stdin.write((token + "\n").encode())
+        child.stdin.flush()
+        if event(child, deadline, token, "complete", home) != profile:
+            raise ValueError("profile changed during run")
+        if child.wait(timeout=max(0, deadline - time.monotonic())):
+            raise ValueError("Dev shutdown failed")
+        return {"channel": "dev", "profile": str(profile), "pid": child.pid, "result": "succeeded"}
+
+
+def stop(signum, frame):
+    raise InterruptedError("stopped")
+
+
+def main():
+    if sys.argv[1:] == ["inputs"]:
+        print(source_digest())
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "receipt":
+        write_receipt(sys.argv[2])
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", action="store_true", help="rebuild the Dev bundle first")
+    parser.add_argument("--timeout", type=float, default=90, help="seconds from launch through exit")
+    args = parser.parse_args()
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("timeout must be a positive number of seconds")
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop)
+    # Bound even a stalled build lock or signature check.
+    signal.signal(signal.SIGALRM, stop)
+    signal.alarm(1900 + math.ceil(args.timeout))
+    with tempfile.TemporaryDirectory(prefix="bruk-self-host-") as folder:
+        root = Path(folder).resolve()
+        exe = snapshot(root / BUNDLE.name, args.build)
+        result = launch(exe, root / "home", args.timeout)
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (TimeoutError, subprocess.TimeoutExpired):
+        sys.exit("Bruk Dev self-host timed out")
+    except (OSError, KeyError, TypeError, ValueError, shutil.Error) as error:
+        # Do not echo child output, user paths or the environment in CI diagnostics.
+        reason = str(error) if type(error) is ValueError else type(error).__name__
+        sys.exit(f"Bruk Dev self-host failed ({reason})")

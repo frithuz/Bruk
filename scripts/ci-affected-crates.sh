@@ -46,6 +46,7 @@ factory-core
 # service built on it), so they're also checked and tested on macOS when affected.
 MACOS_SENSITIVE_DOMAIN_CRATES="
 factory-types
+factory-config
 factory-modules
 factory-secrets
 factory-chat
@@ -70,6 +71,8 @@ package.json
 pnpm-workspace.yaml
 pnpm-lock.yaml
 nsh.json
+build-channel
+channels.json
 clippy.toml
 scripts/ci-affected-crates.sh
 .github/workflows/lint.yml
@@ -81,7 +84,12 @@ GLOBAL_TRIGGER_PREFIXES=".github/actions/setup-rust/"
 # Paths outside the crates that feed specific crates, as <prefix>:<crate>,<crate>: a folder, or a
 # file (deny.toml's allowed licenses have to match factory-licenses' own, which its tests check).
 EXTRA_PATH_TO_CRATES="man/:factory-manual scripts/check-mcp.py:factory-mcp
-assets/:factory-app,factory-desktop deny.toml:factory-licenses"
+assets/:factory-app,factory-desktop deny.toml:factory-licenses
+scripts/channel.py:factory-app scripts/self-host.py:factory-app
+scripts/check-channel-startup.py:factory-app scripts/check-release-channel.sh:factory-app
+scripts/package-app.sh:factory-app scripts/run-signed-dev.sh:factory-app
+scripts/sign-dev.sh:factory-app scripts/apply-macos-icon.sh:factory-app
+scripts/db-path.sh:factory-config"
 
 # The outputs, in the order the plan prints them.
 OUTPUT_NAMES="full_workspace run_domain_clippy run_domain_test run_macos_clippy run_macos_test

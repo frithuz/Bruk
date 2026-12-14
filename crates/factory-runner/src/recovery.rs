@@ -7,6 +7,9 @@ use factory_workflows::machine::Work;
 /// The journal owns the right to dispatch. These OS locks also cover the
 /// period after a crash where a local worker could still produce an effect.
 fn lease(path: &std::path::Path) -> Result<std::fs::File, String> {
+    if path.is_symlink() {
+        return Err("Cannot use a linked worker lock".into());
+    }
     let file = std::fs::File::options()
         .read(true)
         .write(true)
@@ -20,9 +23,23 @@ fn lease(path: &std::path::Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
+fn private_run_dir(request: &WorkflowRunRequest) -> Result<&std::path::Path, String> {
+    use std::path::{Component, Path};
+    let root = &request.runtime_root;
+    if !root.is_absolute()
+        || root.file_name().is_none()
+        || root.components().any(|part| part == Component::ParentDir)
+        || root.is_symlink()
+        || root.parent().is_some_and(Path::is_symlink)
+    {
+        return Err("A workflow requires a private, absolute run directory.".into());
+    }
+    std::fs::create_dir_all(root).map_err(|_| "Cannot access the workflow directory")?;
+    Ok(root)
+}
+
 pub(crate) fn worker_lease(request: &WorkflowRunRequest) -> Result<std::fs::File, String> {
-    let root = request.runtime_root();
-    std::fs::create_dir_all(&root).map_err(|_| "Cannot access the workflow directory")?;
+    let root = private_run_dir(request)?;
     lease(&root.join(".worker.lock"))
 }
 
@@ -35,8 +52,7 @@ pub(crate) fn shell_lease(
     if !attempt.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err("Invalid shell attempt identity".into());
     }
-    let root = request.runtime_root();
-    std::fs::create_dir_all(&root).map_err(|_| "Cannot access the workflow directory")?;
+    let root = private_run_dir(request)?;
     lease(&root.join(format!(".shell-{attempt}.lock")))
 }
 
@@ -99,9 +115,7 @@ pub fn destination(request: &WorkflowRunRequest, work: &Work) -> Result<Destinat
     }
 }
 
-use crate::{
-    RUN_WORKTREE_DIR, RunStepStatus, RunnerEvent, chart::history, chart_lanes::ChartLanes,
-};
+use crate::{RunStepStatus, RunnerEvent, chart::history, chart_lanes::ChartLanes};
 use factory_module_api::CancelToken;
 use factory_workflow_runtime::{
     checkpoint::HostState,
@@ -168,26 +182,7 @@ impl RecoveryAccess for Providers<'_> {
         // removed from the snapshot when its process was asked to exit.
         #[cfg(unix)]
         check_shells(&root)?;
-        let expected = if host.is_isolated_worktree {
-            root.join(RUN_WORKTREE_DIR)
-        } else {
-            request.project_root.clone()
-        };
-        // A checkpoint before checkout has no working directory yet.
-        if !host.working_dir.as_os_str().is_empty()
-            && (expected != host.working_dir
-                || !expected.is_dir()
-                || (host.is_isolated_worktree && expected.is_symlink()))
-        {
-            return Err("Restore the original run folder before recovery".into());
-        }
-        if host
-            .lane_copies
-            .iter()
-            .any(|copy| !copy.dir.starts_with(&root) || !copy.dir.is_dir() || copy.dir.is_symlink())
-        {
-            return Err("Restore the saved lane folders before recovery".into());
-        }
+        request.validate_workspace(host)?;
         for agent in crate::chart::agents(request, session)? {
             if let Some(hold) = request.access.hold_for(&agent.agent) {
                 return Err(hold.cause);

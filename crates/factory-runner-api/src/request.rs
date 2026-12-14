@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -20,7 +20,6 @@ use factory_workflows::{
     registry::Registry,
     run_hold::{RunResume, StepAgent},
     run_status::RunHold,
-    step_context::default_step_runtime_dir,
     workflow_run::RunExecutionState,
 };
 use serde::{Deserialize, Serialize};
@@ -125,7 +124,8 @@ pub struct WorkflowRunRequest {
     pub command_path: CommandPath,
     /// `SSH_AUTH_SOCK` from Settings › Advanced for shell steps, agents and Git commands.
     pub ssh_auth_sock: Option<String>,
-    pub runtime_root: Option<PathBuf>,
+    /// This run’s directory in its owning profile. Required even when resuming a run.
+    pub runtime_root: PathBuf,
     /// The module host that runs every agent step.
     pub agent_modules: AgentModules,
     /// How workspace-write steps answer network requests and sandbox escapes: the project's
@@ -155,13 +155,34 @@ pub struct WorkflowRunRequest {
 }
 
 impl WorkflowRunRequest {
+    /// A checkpoint can have been copied with the database. Never follow its
+    /// absolute paths into the previous owner's workspace.
+    pub fn validate_workspace(&self, host: &HostState) -> Result<(), String> {
+        if !host.working_dir.as_os_str().is_empty() {
+            let expected = if host.is_isolated_worktree {
+                self.runtime_root.join(crate::RUN_WORKTREE_DIR)
+            } else {
+                self.project_root.clone()
+            };
+            if host.working_dir != expected
+                || (host.is_isolated_worktree && expected.is_symlink())
+                || !expected.is_dir()
+            {
+                return Err("Restore the original run folder before recovery".into());
+            }
+        }
+        if host
+            .lane_copies
+            .iter()
+            .any(|copy| !crate::is_run_lane(&self.runtime_root, &copy.dir) || !copy.dir.is_dir())
+        {
+            return Err("Restore the saved lane folders before recovery".into());
+        }
+        Ok(())
+    }
+
     pub fn runtime_root(&self) -> PathBuf {
-        self.runtime_root.clone().unwrap_or_else(|| {
-            default_step_runtime_dir(&self.run_id, 0)
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(std::env::temp_dir)
-        })
+        self.runtime_root.clone()
     }
 }
 

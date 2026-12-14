@@ -26,9 +26,35 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 
-use factory_module_api::agent::{AuthMethod, AuthMethodKind, AuthStatus};
+use factory_module_api::{
+    ModuleContext, ModuleError,
+    agent::{AgentStatus, AuthMethod, AuthMethodKind, AuthStatus, InstallStatus},
+};
 
 use crate::client::AgentInfo;
+
+/// Test hosts use scripted agents. Block a real adapter even when a fixture contains
+/// a complete installation, before a status check could discover an account.
+pub fn require_live(ctx: &ModuleContext) -> Result<(), ModuleError> {
+    if ctx.host().provider_logins.allows_live() {
+        Ok(())
+    } else {
+        Err(ModuleError::denied(
+            "Live providers are disabled in this isolated test.",
+        ))
+    }
+}
+
+/// A provider whose login cannot be isolated in this host.
+pub fn unavailable(reason: impl Into<String>) -> AgentStatus {
+    let reason = reason.into();
+    AgentStatus::new(
+        InstallStatus::NotInstalled {
+            download_preview: None,
+        },
+        AuthStatus::needs_sign_in(reason, []),
+    )
+}
 
 /// The methods `info` lists that `kind` draws, in the order of `order` (methods it doesn't name
 /// go last, in the agent's order).

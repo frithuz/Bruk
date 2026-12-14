@@ -23,7 +23,6 @@
 use std::{
     fs,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use factory_modules::worktrees;
@@ -721,13 +720,12 @@ pub fn keep_lane_version(conflict: &MergeConflict, lane: &str) -> Result<Vec<Str
         .map(|file| file.path.clone())
         .collect();
     let dir = &conflict.dir;
-    // A scratch index of its own, named for the process and numbered within it.
-    static SCRATCH: AtomicU64 = AtomicU64::new(0);
-    let scratch = std::env::temp_dir().join(format!(
-        "bruk-keep-lane-{}-{}",
-        std::process::id(),
-        SCRATCH.fetch_add(1, Ordering::Relaxed)
-    ));
+    // A private index. A recycled pid cannot select a stale file from another Bruk.
+    let scratch_dir = tempfile::Builder::new()
+        .prefix("bruk-keep-lane-")
+        .tempdir()
+        .map_err(|error| format!("Could not create a temporary Git index ({error})"))?;
+    let scratch = scratch_dir.path().join("index");
     let kept = run(dir, &["read-tree", &tree], Some(&scratch)).and_then(|_| {
         for path in &paths {
             if run(dir, &["cat-file", "-e", &format!("{tree}:{path}")], None).is_ok() {
@@ -738,7 +736,6 @@ pub fn keep_lane_version(conflict: &MergeConflict, lane: &str) -> Result<Vec<Str
         }
         Ok(())
     });
-    let _ = fs::remove_file(&scratch);
     kept.map(|()| paths)
 }
 

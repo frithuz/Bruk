@@ -34,7 +34,7 @@ use crate::{
 pub struct CodexAgent {
     pub(crate) installer: NpmAgentInstaller,
     /// Where the user's own Codex may keep its login, in the order Bruk looks.
-    pub(crate) user_auth_files: Vec<PathBuf>,
+    pub(crate) user_auth_files: Option<Vec<PathBuf>>,
 }
 
 impl CodexAgent {
@@ -47,16 +47,16 @@ impl CodexAgent {
                 Arc::new(RegistryClient::new()),
                 Arc::new(Toolchain::new()),
             ),
-            user_auth_files: login::user_auth_files(),
+            user_auth_files: None,
         }
     }
 
     /// Where the user's own Codex may keep its login, in the order Bruk looks: the first of these
     /// files that's there is linked into Bruk's private Codex home. `auth.json` in `CODEX_HOME`
-    /// and then in `~/.codex` unless set here ([`login::user_auth_files`]). None never links one.
+    /// and then in `~/.codex` unless set here ([`login::user_auth_files`]). An empty list never links one.
     #[must_use]
     pub fn with_user_auth_files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
-        self.user_auth_files = files.into_iter().collect();
+        self.user_auth_files = Some(files.into_iter().collect());
         self
     }
 
@@ -67,8 +67,21 @@ impl CodexAgent {
     }
 
     /// The user's login to link into `home` now ([`login::find_user_auth_file`]).
-    fn user_auth_file(&self, home: &LockedHome) -> Option<PathBuf> {
-        login::find_user_auth_file(&self.user_auth_files, &home.path)
+    fn user_auth_file(&self, ctx: &ModuleContext, home: &LockedHome) -> Option<PathBuf> {
+        if !ctx.host().provider_logins.allows_shared() {
+            return None;
+        }
+        // A shell started by a parent Codex may point CODEX_HOME at that profile's private
+        // module. Look only for an external CLI login, and only in interactive persistent hosts.
+        let candidates = self
+            .user_auth_files
+            .clone()
+            .unwrap_or_else(login::user_auth_files);
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|file| crate::home::external_login(file))
+            .collect();
+        login::find_user_auth_file(&candidates, &home.path)
     }
 
     /// `user_file`, when it holds a login found dead that Bruk doesn't link
@@ -186,7 +199,7 @@ impl CodexAgent {
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
         let home = LockedHome::open(ctx, &cancel)?;
-        let user_file = self.user_auth_file(&home);
+        let user_file = self.user_auth_file(ctx, &home);
         let login = home.current_login(user_file.as_deref())?;
         let dead = self.dead_login(&home, user_file.as_deref())?;
         let offered = self.offered_user_file(&home, user_file.as_deref())?;
@@ -238,11 +251,12 @@ impl AgentProvider for CodexAgent {
             );
         AgentDescriptor::new(AgentProviderId::from_static(PROVIDER_ID), "Codex", "Cx")
             .with_description("OpenAI’s Codex, installed with its ACP adapter.")
+            .with_removal_note("Bruk disconnects any linked Codex login in this profile. Your Codex CLI stays signed in.")
             .with_capabilities(capabilities)
             .with_caveat(Notice::new("temporary-files", NoticeTone::Info, "Writable temporary folders",
                 "Workspace-write sessions can write to /tmp and $TMPDIR."))
             .with_caveat(Notice::new("keychain-login", NoticeTone::Info, "Codex logins in the Keychain",
-                "Bruk links your Codex login only when Codex keeps it in a file, auth.json in $CODEX_HOME or ~/.codex. A login your Codex keeps in the Keychain (cli_auth_credentials_store set to keyring or auto) isn't used: sign in here instead."))
+                "Bruk and named Bruk Dev profiles can link your Codex CLI login from auth.json in $CODEX_HOME or ~/.codex. A fresh Bruk Dev session always signs in separately. If your CLI keeps its login in the Keychain, sign in separately here."))
             .with_caveat(Notice::new("login-file", NoticeTone::Warning, "Shell access to credentials",
                 "Sandboxed commands can read $CODEX_HOME/auth.json, including your Codex credentials when you use a linked login."))
             .with_caveat(Notice::new("protected-folders", NoticeTone::Info, "Protected folders",
@@ -266,12 +280,16 @@ impl AgentProvider for CodexAgent {
         id: &str,
         _: &SettingsMap,
     ) -> Result<SettingActionOutcome, ModuleError> {
+        factory_acp::sign_in::require_live(ctx)?;
         self.installer
             .invoke_setting_action(ctx, id)
             .unwrap_or_else(|| Err(ModuleError::unsupported(id)))
     }
 
     fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        if let Err(err) = factory_acp::sign_in::require_live(ctx) {
+            return Ok(factory_acp::sign_in::unavailable(err.to_string()));
+        }
         let install = self.installer.status(ctx);
         let auth = if install.usable_version().is_some() {
             self.auth_status(ctx)
@@ -304,6 +322,7 @@ impl AgentProvider for CodexAgent {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<InstallStatus, ModuleError> {
+        factory_acp::sign_in::require_live(ctx)?;
         self.installer
             .install_or_update(ctx, request, progress, cancel)
     }
@@ -326,9 +345,10 @@ impl AgentProvider for CodexAgent {
         events: &dyn AuthEventSink,
         cancel: &CancelToken,
     ) -> Result<AuthStatus, ModuleError> {
+        factory_acp::sign_in::require_live(ctx)?;
         let options = login::sign_in_options(&request)?;
         let home = LockedHome::open(ctx, cancel)?;
-        let user_file = self.user_auth_file(&home);
+        let user_file = self.user_auth_file(ctx, &home);
         if request.method_id == login::USER_LOGIN {
             let file = user_file
                 .as_deref()
@@ -388,9 +408,10 @@ impl AgentProvider for CodexAgent {
     }
 
     fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
+        factory_acp::sign_in::require_live(ctx)?;
         let cancel = CancelToken::new();
         let home = LockedHome::open(ctx, &cancel)?;
-        let user_file = self.user_auth_file(&home);
+        let user_file = self.user_auth_file(ctx, &home);
         // The user's own login, linked or in a file that replaced the link, is only removed, which
         // works even if the adapter cannot currently start. Codex's logout would revoke it.
         let mut logged_out = None;
@@ -426,6 +447,15 @@ impl AgentProvider for CodexAgent {
         Ok(AuthStatus::signed_out(methods))
     }
 
+    // Removing a provider detaches its link without asking the adapter to revoke a token.
+    fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        if ctx.host().provider_logins.allows_shared() {
+            let home = LockedHome::open(ctx, &CancelToken::new())?;
+            login::unlink_user_login(&home.path, None).map_err(storage_error)?;
+        }
+        Ok(())
+    }
+
     fn open_session(
         &self,
         ctx: &ModuleContext,
@@ -433,8 +463,9 @@ impl AgentProvider for CodexAgent {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        factory_acp::sign_in::require_live(ctx)?;
         let home = LockedHome::open(ctx, cancel)?;
-        home.current_login(self.user_auth_file(&home).as_deref())?;
+        home.current_login(self.user_auth_file(ctx, &home).as_deref())?;
         let failures = TurnFailures::default();
         let conn = self.connect_with(ctx, &home, Some(&request), failures.clone(), cancel)?;
         drop(home);

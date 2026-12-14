@@ -50,9 +50,10 @@ let child = ctx.process().spawn_piped(agent, cancel)?;
 rather than reach a child process.
 
 **Secrets.** A secret the module has to keep itself, such as an API key the agent can only read
-from its environment, goes through `ctx.secrets()` rather than a file in `data_dir`. Bruk keeps it
-in the Keychain, apart from every other module's and every other Bruk folder's, under a name of
-the module's choosing (1 to 64 lowercase letters, digits, `.`, `-` and `_`), and removes the value
+from its environment, goes through `ctx.secrets()`. Bruk and named Bruk Dev profiles use separate
+Keychain services. Each database has its own namespace within its service. Fresh Bruk Dev
+sessions and isolated tests keep these secrets in memory. Each module chooses a name
+(1 to 64 lowercase letters, digits, `.`, `-` and `_`). Bruk removes the value
 from everything the module logs or reports once it has been kept or read. It needs
 `Capability::Secrets`, as does `get_picked`, which reads one of Bruk's own secrets that people
 picked on the module's settings pane (see

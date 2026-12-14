@@ -1,0 +1,345 @@
+//! Dev-only smoke test. Mount the actual desktop root on a headless Native Shell engine.
+//! The launcher owns stdin and the temporary HOME. No path, command or workflow is taken
+//! from the caller or a saved project.
+use std::{
+    ffi::OsStr,
+    fs,
+    io::{self, BufRead, Write},
+    path::Path,
+    process,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+
+use factory_config::{
+    ProjectSettings,
+    profile::{Launch, dev_base},
+};
+use factory_module_api::{
+    AgentProviderId, CancelToken, IssueSourceId, Module, ModuleContext, ModuleError, ModuleId,
+    ModuleManifest,
+    agent::{
+        AgentDescriptor, AgentError, AgentProvider, AgentSession, AgentSessionCallbacks,
+        AgentStatus, AuthStatus, InstallStatus, SessionStartRequest,
+    },
+    issues::{
+        IssueFilterClause, IssueList, IssueProject, IssueSourceDescriptor, IssueSourceProvider,
+        WorkTarget,
+    },
+    settings::SettingsSchema,
+};
+use factory_storage::ProjectDatabase;
+use factory_store::AppEvent;
+use factory_types::ChildCommand;
+use factory_workflows::RunExecutionState;
+use nsh_core::{
+    element::Registry,
+    platform::{Idiom, Os},
+    prelude::{Size, px},
+};
+use nsh_engine::EngineConfig;
+use nsh_testing::Headless;
+use serde_json::json;
+
+const LIMIT: Duration = Duration::from_secs(20);
+const FLOW: &str = r#"id: self-host
+meta: {bruk: {name: Self host}}
+initial: verify
+states:
+  verify:
+    invoke:
+      id: verify
+      src: bruk.shell
+      input: {command: "test -f .agents/bruk/workflows/self-host.yaml && echo verified"}
+      onDone: {target: done}
+  done: {type: final}
+"#;
+
+pub fn run(token: &OsStr) -> ! {
+    let result = token
+        .to_str()
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("invalid launch token")
+        .and_then(exercise);
+    if let Err(reason) = result {
+        eprintln!("Bruk Dev self-host failed ({reason})");
+        process::exit(1);
+    }
+    process::exit(0)
+}
+
+fn fixture(repo: &Path) -> Result<(), &'static str> {
+    let workflows = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&workflows).map_err(|_| "fixture folder")?;
+    fs::write(workflows.join("self-host.yaml"), FLOW).map_err(|_| "fixture workflow")?;
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", ".agents"],
+        &[
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "user.name=Fixture",
+            "commit",
+            "-m",
+            "Fixture",
+        ],
+    ] {
+        let git = ChildCommand::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(repo)
+            .args(args.iter().copied())
+            .timeout(LIMIT)
+            .run();
+        if !git.is_ok_and(|out| out.success()) {
+            return Err("fixture Git repository");
+        }
+    }
+    Ok(())
+}
+
+struct Mounted {
+    db: String,
+    in_memory: bool,
+    modules: factory_modules::ModuleHostSlot,
+}
+
+thread_local! {
+    static OBSERVER: std::cell::RefCell<Option<mpsc::Sender<Mounted>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The UI thread reports what actually opened, independently of what the fixture requested.
+pub(crate) fn mounted() {
+    if let Some(observer) = OBSERVER.take() {
+        let _ = observer.send(Mounted {
+            db: factory_store::db_path_display(),
+            in_memory: factory_store::uses_memory_secrets(),
+            modules: factory_store::module_host_slot(),
+        });
+    }
+}
+
+/// Keep reading after the acknowledgement. A closed pipe means Stop, timeout
+/// or a lost parent, including when Git or a step is in its own process group.
+fn watch_launcher(token: &str) -> mpsc::Receiver<()> {
+    let token = token.to_owned();
+    let (ack, ready) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        let mut line = String::new();
+        if input.read_line(&mut line).is_ok() && line.trim_end() == token {
+            let _ = ack.send(());
+            let _ = input.read_line(&mut String::new());
+        }
+        factory_types::terminate_all_children(Duration::from_millis(100));
+        process::exit(1);
+    });
+    ready
+}
+
+fn exercise(token: &str) -> Result<(), &'static str> {
+    let ack = watch_launcher(token);
+    let restrict = factory_types::self_host::begin();
+    let launch = Launch::isolated_dev(&dev_base().map_err(|_| "Dev location")?, None)
+        .map_err(|_| "fresh profile")?;
+    let profile = launch.profile().ok_or("missing profile")?.clone();
+    let root = profile.home().root();
+    restrict(root);
+    let repo = profile.home().projects_dir().join("fixture");
+    fixture(&repo)?;
+    let db = ProjectDatabase::open_profile(&profile).map_err(|_| "open")?;
+    let project = db
+        .register_project("fixture", &repo, "main", "")
+        .map_err(|_| "project")?;
+    let mut settings = ProjectSettings::empty("fixture", &repo.to_string_lossy(), "main");
+    settings.inherit_host_path = false;
+    db.save_project_settings(project.id, &settings)
+        .map_err(|_| "project settings")?;
+
+    let mut config = EngineConfig::new(crate::root_with_launch(launch));
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.viewport = Size::new(px(1360.0), px(920.0));
+    config.clock = nsh_engine::Clock::manual(factory_types::system_time_now());
+    let mut registry = Registry::new();
+    let (send, started) = mpsc::channel();
+    let (observer, mounted) = mpsc::channel();
+    registry.setup(move || {
+        OBSERVER.set(Some(observer.clone()));
+        factory_store::replace_builtin_modules(vec![Arc::new(Offline)]);
+        let _ = send.send((
+            factory_store::work_in_flight(),
+            factory_store::app_events().feed(),
+        ));
+    });
+    config.ui_sets.push(registry);
+    let mut app = Headless::start(config).map_err(|_| "engine")?;
+    let (work, events) = started.recv_timeout(LIMIT).map_err(|_| "mount")?;
+    events
+        .wait_for(LIMIT, |e| matches!(e, AppEvent::ModuleHostStarted))
+        .map_err(|_| "module startup")?;
+    app.wait_for("id:app-dev-profile")
+        .map_err(|_| "desktop identity")?;
+    let mounted = mounted.recv_timeout(LIMIT).map_err(|_| "missing profile")?;
+    let host = mounted.modules.current().ok_or("no fixture modules")?;
+    let modules: Vec<_> = host
+        .modules()
+        .iter()
+        .map(|m| m.id.as_str().to_owned())
+        .collect();
+    if !mounted.in_memory
+        || modules != ["fixture.offline"]
+        || !host.failures().is_empty()
+        || Path::new(&mounted.db) != profile.home().database_path()
+    {
+        return Err("unexpected storage or services");
+    }
+    drop(host);
+    drop(mounted.modules);
+    let report = |event| -> Result<(), &'static str> {
+        let message = json!({"event":event, "channel":"dev", "pid":process::id(),
+                             "token":token, "profile":root, "db":mounted.db, "modules":modules, "secrets":"memory"});
+        let mut out = io::stdout().lock();
+        writeln!(out, "{message}")
+            .and_then(|_| out.flush())
+            .map_err(|_| "launcher disconnected")
+    };
+    report("ready")?;
+    ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
+    for target in [
+        "id:sidebar-workflows-1",
+        "id:wfo-row-self-host",
+        "id:wfo-inspector-run",
+        "id:wfo-run-start",
+    ] {
+        app.wait_for(target)
+            .and_then(|()| app.press(target))
+            .map_err(|_| target)?;
+    }
+    let saved = events
+        .wait_for(LIMIT, |e| matches!(e, AppEvent::RunSaved { .. }))
+        .map_err(|_| "no saved run")?;
+    if !matches!(
+        saved,
+        AppEvent::RunSaved {
+            number: 1,
+            status: RunExecutionState::Succeeded,
+            ..
+        }
+    ) {
+        return Err("workflow failed");
+    }
+    work.wait_until_idle(LIMIT).map_err(|_| "background work")?;
+    drop(app);
+    let runs = db.list_all_workflow_runs().map_err(|_| "read result")?;
+    if runs.len() != 1
+        || runs[0].status != RunExecutionState::Succeeded
+        || db
+            .list_run_events(&runs[0].id)
+            .map_err(|_| "read history")?
+            .is_empty()
+        || events
+            .heard()
+            .iter()
+            .filter(|e| matches!(e, AppEvent::RunSaved { .. }))
+            .count()
+            != 1
+    {
+        return Err("saved result or history");
+    }
+    drop(db);
+    report("complete")
+}
+
+/// Synthetic providers only. Any attempt to contact a tracker or start an agent
+/// session is an error, including at startup.
+struct Offline;
+
+impl Module for Offline {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(
+            ModuleId::new("fixture.offline").unwrap(),
+            "Offline",
+            "1.0.0",
+        )
+        .with_agent_provider(AgentProviderId::from_static("fixture"))
+        .with_issue_source(IssueSourceId::from_static("fixture"))
+    }
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        vec![Arc::new(Self)]
+    }
+    fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
+        vec![Arc::new(Self)]
+    }
+}
+
+impl AgentProvider for Offline {
+    fn descriptor(&self) -> AgentDescriptor {
+        AgentDescriptor::new(AgentProviderId::from_static("fixture"), "Fixture", "FX")
+    }
+    fn status(&self, _: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        Ok(AgentStatus::new(
+            InstallStatus::installed("1.0.0"),
+            AuthStatus::signed_in(),
+        ))
+    }
+    fn open_session(
+        &self,
+        _: &ModuleContext,
+        _: SessionStartRequest,
+        _: Arc<dyn AgentSessionCallbacks>,
+        _: &CancelToken,
+    ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        factory_types::self_host::external("agent session");
+        Err(AgentError::other("Offline test"))
+    }
+}
+
+impl IssueSourceProvider for Offline {
+    fn descriptor(&self) -> IssueSourceDescriptor {
+        IssueSourceDescriptor::new(IssueSourceId::from_static("fixture"), "Fixture", "FX")
+    }
+    fn settings_schema(
+        &self,
+        _: &ModuleContext,
+        _: &IssueProject,
+    ) -> Result<SettingsSchema, ModuleError> {
+        Ok(SettingsSchema::new())
+    }
+    fn list_issues(
+        &self,
+        _: &ModuleContext,
+        _: &IssueProject,
+        _: &[IssueFilterClause],
+        _: &CancelToken,
+    ) -> Result<IssueList, ModuleError> {
+        factory_types::self_host::external("intake");
+        Err(ModuleError::unsupported("intake"))
+    }
+    fn comment_on_issue(
+        &self,
+        _: &ModuleContext,
+        _: &IssueProject,
+        _: WorkTarget,
+        _: &str,
+        _: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        factory_types::self_host::external("comments");
+        Err(ModuleError::unsupported("comments"))
+    }
+    fn update_labels(
+        &self,
+        _: &ModuleContext,
+        _: &IssueProject,
+        _: WorkTarget,
+        _: &[String],
+        _: &[String],
+        _: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        factory_types::self_host::external("labels");
+        Err(ModuleError::unsupported("labels"))
+    }
+}

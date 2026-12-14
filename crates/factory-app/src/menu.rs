@@ -157,7 +157,7 @@ fn build_application_menu(snapshot: &MenuSnapshot) -> Vec<MenuItem> {
 
 fn app_menu(snapshot: &MenuSnapshot) -> MenuItem {
     MenuItem::submenu(
-        "Bruk",
+        factory_types::Channel::current().name(),
         [
             MenuItem::role(MenuRole::About),
             MenuItem::new("Licenses…").on_select(crate::ui::licenses::open_licenses),
@@ -531,6 +531,14 @@ fn from_modules_group(snapshot: &MenuSnapshot, menu: ModuleMenu) -> Vec<MenuItem
 }
 
 fn update_menu_item(state: &crate::updater::UpdaterState) -> MenuItem {
+    if crate::updater::updates_enabled() {
+        release_update_menu_item(state)
+    } else {
+        MenuItem::new("Rebuild Bruk Dev to Update").disabled(true)
+    }
+}
+
+fn release_update_menu_item(state: &crate::updater::UpdaterState) -> MenuItem {
     use crate::updater::UpdaterState;
     match state {
         UpdaterState::Checking => MenuItem::new("Checking for Updates…").disabled(true),
@@ -965,7 +973,15 @@ pub(crate) mod tests {
     #[test]
     fn app_menu_update_item_reflects_updater_state() {
         let mut snap = sample_snapshot();
-        assert!(format!("{:?}", app_menu(&snap)).contains("Check for Updates…"));
+        if !crate::updater::updates_enabled() {
+            let app = format!("{:?}", app_menu(&snap));
+            assert!(app.contains("Rebuild Bruk Dev to Update"));
+            assert!(!app.contains("Check for Updates…"));
+        }
+        assert!(
+            format!("{:?}", release_update_menu_item(&snap.updater_state))
+                .contains("Check for Updates…")
+        );
 
         snap.updater_state = crate::updater::UpdaterState::Available(crate::updater::AvailableUpdate {
             version: "0.2.0".to_owned(),
@@ -976,13 +992,19 @@ pub(crate) mod tests {
             can_install: true,
             install_blocked_reason: None,
         });
-        assert!(format!("{:?}", app_menu(&snap)).contains("Download Update (v0.2.0)…"));
+        assert!(
+            format!("{:?}", release_update_menu_item(&snap.updater_state))
+                .contains("Download Update (v0.2.0)…")
+        );
 
         snap.updater_state = crate::updater::UpdaterState::ReadyToRestart {
             version: "0.2.0".to_owned(),
             notes: None,
             archive_path: std::path::PathBuf::from("/tmp/Bruk-0.2.0.tar.gz"),
         };
-        assert!(format!("{:?}", app_menu(&snap)).contains("Restart to Update (v0.2.0)…"));
+        assert!(
+            format!("{:?}", release_update_menu_item(&snap.updater_state))
+                .contains("Restart to Update (v0.2.0)…")
+        );
     }
 }

@@ -68,5 +68,5 @@ security add-trusted-cert -p codeSign -k "$LOGIN_KEYCHAIN" "$TMP_DIR/cert.pem"
 
 echo ""
 echo "Installed local code-signing identity \"$CERT_NAME\"."
-echo "Local \`pnpm dev\` and \`pnpm package\` runs will now sign Bruk with --identifier dev.frithuz.bruk."
+echo "Local \`pnpm dev\` and \`pnpm package\` runs will now sign Bruk Dev with this certificate."
 security find-identity -v -p codesigning | grep -F "\"$CERT_NAME\"" || true

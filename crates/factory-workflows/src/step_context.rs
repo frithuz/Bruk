@@ -11,7 +11,7 @@
 //! The agent's module opens the session with what the bundle holds; the module keeps the user's
 //! own agent configuration out of it.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -402,15 +402,6 @@ fn session_mcp(
     let session_lookup = |key: &str| find(&agent_env, key).or_else(|| find(mcp_scope.env, key));
     preflight_mcp_servers(&mut mcp, &session_lookup);
     (mcp, secret_problems)
-}
-
-/// Default out-of-repo runtime directory for a workflow run step: `<Bruk folder>/runs/<run-id>/`,
-/// or the system temp directory when no Bruk folder has been set up.
-pub fn default_step_runtime_dir(run_id: &str, step_index: usize) -> PathBuf {
-    let base = factory_config::bruk_home::resolve_system_home()
-        .map(|home| home.run_dir(run_id))
-        .unwrap_or_else(|| std::env::temp_dir().join("bruk-runs").join(run_id));
-    base.join(format!("step-{step_index:03}"))
 }
 
 #[cfg(test)]

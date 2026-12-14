@@ -414,7 +414,7 @@ impl Fixture {
             project_env: BTreeMap::new(),
             command_path: factory_types::CommandPath::Bruk,
             ssh_auth_sock: None,
-            runtime_root: Some(self.repo.parent().unwrap().join("rt")),
+            runtime_root: self.repo.parent().unwrap().join("rt"),
             agent_modules: AgentModules::new(
                 ModuleHostSlot::running(Arc::clone(&self.host)),
                 [provider],

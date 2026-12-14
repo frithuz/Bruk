@@ -343,6 +343,9 @@ pub(crate) fn sweep_run_folders(
     is_live: impl Fn(&str) -> bool,
 ) -> RunFolderSweepReport {
     let mut report = RunFolderSweepReport::default();
+    if sweep.runs_dir.is_symlink() {
+        return report;
+    }
     let Ok(entries) = fs::read_dir(&sweep.runs_dir) else {
         return report;
     };
@@ -371,7 +374,9 @@ pub(crate) fn sweep_run_folders(
             continue;
         }
         let worktree = run_dir.join(RUN_WORKTREE_DIR);
-        let cleared = if fs::symlink_metadata(worktree.join(".git")).is_ok() {
+        let cleared = if worktree.is_symlink() {
+            Err("its worktree folder is a link".to_owned())
+        } else if fs::symlink_metadata(worktree.join(".git")).is_ok() {
             let repositories = repositories.get_or_insert_with(|| {
                 sweep
                     .projects
@@ -382,8 +387,6 @@ pub(crate) fn sweep_run_folders(
                     .collect::<Vec<_>>()
             });
             remove_run_worktree(sweep, &run_id, &worktree, repositories, &mut fetched)
-        } else if fs::symlink_metadata(&worktree).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            Err("its worktree folder is a link".to_owned())
         } else {
             // A run in the project's checkout, or one whose worktree is already gone.
             Ok(())

@@ -13,7 +13,7 @@ How to use Bruk, and how to build on its module API.
 | [Costs](costs/README.md) | Tokens, the costs agents report, and the Dashboard |
 | [Modules](modules/managing.md) | Turning modules on and off, and what they add to the window |
 | [Troubleshooting](troubleshooting/README.md) | Reading Bruk's [system logs](troubleshooting/logging.md) |
-| [About Bruk](about/README.md) | [Reading and searching the manual](about/documentation.md), the fonts and code Bruk includes, and their licenses |
+| [About Bruk](about/README.md) | [Bruk and Bruk Dev](about/bruk-dev.md), [Reading and searching the manual](about/documentation.md), the fonts and code Bruk includes, and their licenses |
 
 ## Building on Bruk
 

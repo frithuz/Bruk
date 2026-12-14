@@ -64,6 +64,15 @@ pub const RUN_WORKTREE_DIR: &str = "worktree";
 /// work in start with (`lane-<block>-<lane>`, BRUK-176).
 pub const LANE_COPY_PREFIX: &str = "lane-";
 
+/// Both resumption and removal require a direct child of this particular run.
+pub fn is_run_lane(root: &std::path::Path, dir: &std::path::Path) -> bool {
+    dir.parent() == Some(root)
+        && dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(LANE_COPY_PREFIX))
+        && !dir.is_symlink()
+}
+
 /// The Inbox item for an approval gate, stable across holds and resumes.
 pub fn approval_gate_id(run_id: &str, step_index: usize) -> String {
     format!("gate-{run_id}-{step_index}")

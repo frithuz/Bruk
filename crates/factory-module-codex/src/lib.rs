@@ -77,6 +77,9 @@ impl Module for CodexModule {
 
     /// Fetches the registry now, then every hour, so the agent's status shows updates.
     fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        if !ctx.host().provider_logins.allows_live() {
+            return Ok(());
+        }
         let refresher =
             RegistryRefresher::start(self.agent.installer.registry().clone(), ctx.clone());
         let previous = self

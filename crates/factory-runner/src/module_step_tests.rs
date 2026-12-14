@@ -265,7 +265,7 @@ fn request(
         project_env: BTreeMap::new(),
         command_path: factory_types::CommandPath::Bruk,
         ssh_auth_sock: None,
-        runtime_root: Some(runtime_root),
+        runtime_root,
         // A step type needs no agent added.
         agent_modules: AgentModules::new(ModuleHostSlot::running(Arc::clone(host)), []),
         sandbox_network: SandboxNetworkPolicy::default(),

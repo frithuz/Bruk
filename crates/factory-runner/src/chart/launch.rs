@@ -128,13 +128,7 @@ fn execute(
                 .collect();
         }
         host.held_reason = None;
-        if host
-            .lane_copies
-            .iter()
-            .any(|c| !c.dir.is_dir() || c.dir.is_symlink())
-        {
-            return Err("A saved lane workspace is missing or has changed".into());
-        }
+        request.validate_workspace(&host)?;
         if host.working_dir.as_os_str().is_empty() {
             // A preflight hold has no workspace. Build lanes only after the
             // retry obtains the checkout, using the actual working directory.

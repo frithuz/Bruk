@@ -260,7 +260,8 @@ pub(crate) fn post_mcp_notifications(notifications: Vec<nsh_core::notifications:
                 let granted = permission == nsh_core::notifications::NotificationPermission::Granted;
                 log::info!(target: "bruk::inbox", "inbox.notification.permission granted={granted} status={}", permission.as_str());
             });
-            for notification in notifications {
+            for mut notification in notifications {
+                crate::identity::identify(&mut notification);
                 if !nsh_core::element::show_notification(notification).await {
                     log::warn!(target: "bruk::inbox", "inbox.notification.failed err=not_delivered permission={}", permission.as_str());
                 }
@@ -271,7 +272,7 @@ pub(crate) fn post_mcp_notifications(notifications: Vec<nsh_core::notifications:
 
 pub(crate) fn close_notifications(ids: Vec<String>) {
     for id in ids {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -359,6 +360,6 @@ pub fn inbox_dismiss_setup_item() {
         host.dismiss_setup_item(&module_id, &dedupe_key);
     }
     if let Some(id) = closed {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }

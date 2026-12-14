@@ -10,11 +10,18 @@ its conversation by session ID.
 
 ## Signing in
 
-Use **Sign In** on the provider page to choose a Google login, Gemini Enterprise or Agent
+In Bruk or a named Bruk Dev profile, choose **Use Antigravity CLI login** if you already use
+a Google login with the CLI. This selects the method for this profile. The CLI manages the
+account in the Keychain, and other profiles and apps can use it too. A fresh Bruk Dev session
+can install Antigravity but needs a named profile to use that shared account.
+
+To sign in again, use **Sign In** on the provider page to choose a Google login, Gemini Enterprise or Agent
 Platform. For Enterprise and Agent Platform, enter the Google Cloud project and location on
 that page. The CLI keeps its method and cloud settings under `antigravity-cli/settings.json` in
-Bruk’s private Gemini folder. The CLI can share a keychain login with other apps that use it,
-so **Sign Out** may sign them out too. The previous standalone server used its own login.
+Bruk’s private Gemini folder. **Sign Out** asks you to confirm because it can sign out every
+app and profile sharing that CLI login. To disconnect only this profile, remove Antigravity
+from Settings › Providers. Removing the agent or resetting Bruk leaves the shared account
+signed in. The previous standalone server used its own login.
 
 A successful turn proves the login for this launch of Bruk. Until then a saved sign-in method
 can show **Sign-in unknown**. If a session reports that its login is gone, Bruk holds the step

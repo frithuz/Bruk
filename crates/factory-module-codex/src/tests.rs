@@ -61,8 +61,11 @@ impl Fixture {
     /// A fixture whose fake Codex `configure` changes.
     fn with(configure: impl FnOnce(FakeAcpAgent) -> FakeAcpAgent) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let host = TestHost::for_module(&CodexModule::new(), dir.path())
-            .with_host_info(HostInfo::new("test").with_os("macos"));
+        let host = TestHost::for_module(&CodexModule::new(), dir.path()).with_host_info(
+            HostInfo::new("test")
+                .with_provider_logins(factory_module_api::ProviderLogins::Shared)
+                .with_os("macos"),
+        );
         let ctx = host.context();
         let select = |id: &str, values: &[&str]| {
             json!({"id": id, "name": id, "type": "select", "currentValue": values[0],
@@ -92,7 +95,7 @@ impl Fixture {
         let user_file = dir.path().join("user/auth.json");
         fs::create_dir(user_file.parent().unwrap()).unwrap();
         let agent = CodexAgent {
-            user_auth_files: vec![user_file.clone()],
+            user_auth_files: Some(vec![user_file.clone()]),
             ..CodexAgent::new()
         };
         install(agent.installer.store(), &ctx, "2.12.1", ENTRY);
@@ -1294,7 +1297,7 @@ fn a_login_under_codex_home_is_found_and_linked() {
         .join("codex home");
     fs::create_dir(&codex_home).unwrap();
     let theirs = codex_home.join("auth.json");
-    f.agent.user_auth_files = vec![theirs.clone(), f.user_file.clone()];
+    f.agent.user_auth_files = Some(vec![theirs.clone(), f.user_file.clone()]);
     let private = f.home.join("auth.json");
     let cancel = CancelToken::new();
     let connect = || {
@@ -1620,7 +1623,7 @@ fn the_settings_page_says_a_login_in_the_keychain_isnt_used() {
         .expect("a caveat about Codex logins in the Keychain");
     assert_eq!(
         keychain.body,
-        "Bruk links your Codex login only when Codex keeps it in a file, auth.json in $CODEX_HOME or ~/.codex. A login your Codex keeps in the Keychain (cli_auth_credentials_store set to keyring or auto) isn't used: sign in here instead."
+        "Bruk and named Bruk Dev profiles can link your Codex CLI login from auth.json in $CODEX_HOME or ~/.codex. A fresh Bruk Dev session always signs in separately. If your CLI keeps its login in the Keychain, sign in separately here."
     );
 }
 
@@ -1780,4 +1783,105 @@ fn a_turn_codex_ends_with_its_own_error_fails_with_it() {
         assert_eq!(callbacks.message_text(), reply, "{prompt}");
     }
     session.close().unwrap();
+}
+
+#[test]
+fn disposable_profiles_never_link_a_personal_login_or_probe_its_keyring() {
+    use factory_module_api::{ProviderLogins, testing::RecordingAuthEvents};
+    let f = Fixture::new();
+    fs::write(&f.user_file, "synthetic-cli-login").unwrap();
+    let context = |policy| {
+        ModuleContext::new(
+            f.ctx.module_id().clone(),
+            f.ctx.host().clone().with_provider_logins(policy),
+            f.ctx.services().clone(),
+        )
+    };
+    let isolated = context(ProviderLogins::Isolated);
+    assert!(f.agent.status(&isolated).unwrap().auth.is_signed_out());
+    assert!(f.agent.sign_out(&isolated).is_err());
+    assert!(f.fake.spawned().is_empty());
+
+    let private = context(ProviderLogins::Private);
+    let status = f.agent.status(&private).unwrap();
+    assert!(
+        status
+            .auth
+            .methods()
+            .iter()
+            .all(|m| m.id != login::USER_LOGIN)
+    );
+    assert!(
+        f.agent
+            .sign_in(
+                &private,
+                SignInRequest::new(login::USER_LOGIN),
+                &RecordingAuthEvents::new(),
+                &CancelToken::new()
+            )
+            .is_err()
+    );
+    assert!(!f.home.join("auth.json").is_symlink());
+    assert_eq!(
+        f.config()["cli_auth_credentials_store"].as_str(),
+        Some("file")
+    );
+    assert_eq!(
+        fs::read_to_string(&f.user_file).unwrap(),
+        "synthetic-cli-login"
+    );
+    #[cfg(unix)]
+    {
+        // Even a link that an older adapter replaced during refresh belongs to
+        // the external account. Neither form can be used by an isolated session.
+        login::use_user_login(&f.home, &f.user_file).unwrap();
+        assert!(f.agent.sign_out(&private).is_err());
+        let auth = f.home.join(login::AUTH_FILE);
+        assert!(auth.is_symlink());
+        fs::remove_file(&auth).unwrap();
+        fs::write(&auth, "synthetic-replacement").unwrap();
+        assert!(f.agent.sign_out(&private).is_err());
+        assert!(f.fake.received("logout").is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_profile_uses_the_external_cli_login_and_detaches_without_logging_out() {
+    use std::os::unix::fs::symlink;
+    let mut f = Fixture::new();
+    let parent = f
+        ._dir
+        .path()
+        .join("Release/modules/bruk.codex/data/codex-home");
+    fs::create_dir_all(&parent).unwrap();
+    let private = parent.join("auth.json");
+    fs::write(&private, "synthetic-parent").unwrap();
+    let alias = f._dir.path().join("alias");
+    symlink(&parent, &alias).unwrap();
+    fs::write(&f.user_file, "synthetic-external").unwrap();
+    f.agent.user_auth_files = Some(vec![
+        private.clone(),
+        alias.join("auth.json"),
+        f.user_file.clone(),
+    ]);
+    f.agent.status(&f.ctx).unwrap();
+    let link = f.home.join("auth.json");
+    assert_eq!(fs::read_link(&link).unwrap(), f.user_file);
+    let refresh = f.user_file.with_extension("new");
+    fs::write(&refresh, "synthetic-refresh").unwrap();
+    fs::rename(refresh, &f.user_file).unwrap();
+    let reopened = CodexAgent::new().with_user_auth_files([f.user_file.clone()]);
+    reopened.status(&f.ctx).unwrap();
+    assert_eq!(fs::read_to_string(&link).unwrap(), "synthetic-refresh");
+    reopened.forget_secrets(&f.ctx).unwrap();
+    assert!(!link.is_symlink());
+    reopened.status(&f.ctx).unwrap();
+    assert!(!link.is_symlink());
+    assert!(f.fake.received("logout").is_empty());
+    assert_eq!(
+        fs::read_to_string(&f.user_file).unwrap(),
+        "synthetic-refresh"
+    );
+    assert_eq!(fs::read_to_string(&private).unwrap(), "synthetic-parent");
 }

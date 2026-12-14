@@ -106,7 +106,7 @@ pub(crate) fn documentation_window() -> impl IntoElement {
         .parent(crate::store::MAIN_WINDOW_ID)
         .default_size(Size::new(px(1040.), px(740.)))
         .default_position(WindowPosition::ParentCenter)
-        .title("Documentation")
+        .title(factory_store::window_title("Documentation"))
         .attributes(attrs)
         .open(|| state().with(|s| s.open))
         .on_open_change(|change| {

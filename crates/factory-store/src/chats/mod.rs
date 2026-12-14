@@ -159,6 +159,22 @@ pub(crate) fn load_chat_sessions(
         log::error!(target: "bruk::storage", "db.list_chat_sessions_failed err={}", err.diagnostic());
     }).unwrap_or_default();
     for mut session in headers {
+        if let Some(profile) = guard.profile() {
+            // Keep foreign records on disk. A moved database can include absolute
+            // paths into the old owner's files, which git and pruning mustn't use.
+            let Some(dir) = chat_directory(profile.home(), &session.id) else {
+                log::warn!(target: "bruk::chat", "chat.invalid_directory");
+                continue;
+            };
+            if session
+                .worktree
+                .as_ref()
+                .is_some_and(|worktree| worktree.path != dir.join("worktree"))
+            {
+                log::warn!(target: "bruk::chat", "chat.foreign_worktree");
+                continue;
+            }
+        }
         if session.is_running() {
             match guard.load_chat_transcript(&session.id) {
                 Ok(entries) => session.load_transcript(entries.unwrap_or_default()),
@@ -1079,6 +1095,15 @@ pub(crate) struct DeletedChatFiles {
     chat_dir: Option<std::path::PathBuf>,
 }
 
+fn chat_directory(home: &factory_config::BrukHome, id: &str) -> Option<std::path::PathBuf> {
+    let dir = home.chat_dir(id);
+    (Path::new(id).file_name() == Some(std::ffi::OsStr::new(id))
+        && !dir.parent().is_some_and(Path::is_symlink)
+        && !dir.is_symlink()
+        && !dir.join("worktree").is_symlink())
+    .then_some(dir)
+}
+
 /// Removes a deleted chat's worktree through git (so the repository forgets it), then the
 /// chat's folder. When the worktree has to stay (it has submodules, or git and the fallback
 /// both failed), the chat's folder, which holds it, stays too, and the error says why.
@@ -1088,6 +1113,11 @@ pub(crate) fn remove_deleted_chat_files(
     worktree: Option<&Path>,
     chat_dir: Option<&Path>,
 ) -> Result<(), String> {
+    if chat_dir.is_some_and(|dir| dir.is_symlink() || dir.parent().is_some_and(Path::is_symlink))
+        || worktree.is_some_and(Path::is_symlink)
+    {
+        return Err("The chat folder is linked to another location.".into());
+    }
     if let Some(path) = worktree {
         match project_root {
             Some(root) => remove_worktree_for_chat(chat_id, root, path)?,

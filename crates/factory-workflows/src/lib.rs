@@ -45,7 +45,7 @@ pub use run_hold::{
 pub use run_status::{RunHold, RunStatusEvent, RunStatusRefused};
 pub use step_context::{
     StepContextBundle, StepContextError, SubagentContextSpec, compile_step_context,
-    default_step_runtime_dir, step_provider_and_model,
+    step_provider_and_model,
 };
 pub use workflow_run::{
     AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, LaneDiff, RunDetailTab,

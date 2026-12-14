@@ -399,7 +399,7 @@ fn module_request(
         project_env: BTreeMap::new(),
         command_path: factory_types::CommandPath::Bruk,
         ssh_auth_sock: None,
-        runtime_root: Some(runtime_root),
+        runtime_root,
         agent_modules,
         sandbox_network: SandboxNetworkPolicy::default(),
         access: RunAccess::new(),

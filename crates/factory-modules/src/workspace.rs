@@ -45,14 +45,6 @@ const OLD_EXCLUDE_HEADER: &str = "# Files Bruk's agent modules write into worktr
 /// How the comment above each file Bruk hides from git starts ([`exclude_comment`]).
 const EXCLUDE_COMMENT: &str = "# Added by Bruk: ";
 
-/// The folder of the system's temporary one that throwaway copies go in, each host's in a folder
-/// of its own ([`CopiesDir`]).
-pub(crate) const COPIES_DIR: &str = "bruk-copies";
-
-/// The folder of the system's temporary one that throwaway copies went in before each process had
-/// a folder of its own (BRUK-122). What's left there is swept at launch.
-const OLD_COPIES_DIR: &str = "bruk-subagent-copies";
-
 /// In a host's folder of copies: locked while the host runs, so that a sweep leaves the folder
 /// alone.
 pub(crate) const LOCK_FILE: &str = ".lock";
@@ -1119,12 +1111,8 @@ fn revert_named(path: &Path, before: &Kept) -> Result<(), String> {
     }
 }
 
-/// Where throwaway copies go ([`ThrowawayCopy`]): a folder in the system's temporary one
-/// ([`CopiesDir::system_dir`]), with a folder of each host's own in it, locked while the host
-/// runs (BRUK-150). The copies a host didn't get to remove, as Bruk crashed or quit before they
-/// were gone, are swept at the next launch with the entries git keeps for their worktrees
-/// ([`sweep_left_over_copies`]), and a sweep never takes the folder of a host that is still
-/// running, in this Bruk or another. Each host has its own, which tests point elsewhere.
+/// A profile's private throwaway copies. Each host holds a lock on its own
+/// directory so another host cannot sweep its live copies.
 #[derive(Debug)]
 pub(crate) struct CopiesDir {
     dir: PathBuf,
@@ -1148,22 +1136,21 @@ impl CopiesDir {
         }
     }
 
-    /// `bruk-copies` in the system's temporary folder, where Bruk's copies go.
-    pub(crate) fn system_dir() -> PathBuf {
-        std::env::temp_dir().join(COPIES_DIR)
-    }
-
     /// This host's folder, made and locked the first time it's needed.
     fn own(&self) -> Result<Arc<OwnFolder>, String> {
         let mut own = crate::lock(&self.own);
         if let Some(folder) = own.as_ref() {
             return Ok(Arc::clone(folder));
         }
+        if let Some(parent) = self.dir.parent() {
+            crate::storage::private_directory(parent).map_err(|err| err.to_string())?;
+        }
+        crate::storage::private_directory(&self.dir).map_err(|err| err.to_string())?;
         let unique = uuid::Uuid::new_v4().simple().to_string();
         let path = self
             .dir
             .join(format!("{}-{}", std::process::id(), &unique[..8]));
-        fs::create_dir_all(&path)
+        fs::create_dir(&path)
             .map_err(|err| format!("couldn't create {}: {err}", path.display()))?;
         let lock_path = path.join(LOCK_FILE);
         let file = fs::File::options()
@@ -1261,6 +1248,14 @@ impl CopiesDir {
     /// holds, once it's older than [`SWEEP_MIN_AGE`] at `now`, with the copies in it and the
     /// entries git keeps for their worktrees. Returns how many copies it removed.
     pub(crate) fn sweep(&self, now: SystemTime) -> usize {
+        if !self
+            .dir
+            .parent()
+            .is_some_and(|parent| fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir()))
+            || !fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir())
+        {
+            return 0;
+        }
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return 0;
         };
@@ -1277,17 +1272,10 @@ impl CopiesDir {
     }
 }
 
-/// Removes the throwaway copies in `copies` that hosts that have ended left behind (BRUK-150),
-/// and those of versions of Bruk that kept them all in one folder (BRUK-122), with the entries git
-/// keeps for their worktrees. For launch. Returns how many it removed.
+/// Sweep this profile only. Legacy global temporary folders have no reliable
+/// owner and may still belong to a running older build.
 pub(crate) fn sweep_left_over_copies(copies: &CopiesDir) -> usize {
-    let mut removed = copies.sweep(factory_types::system_time_now());
-    let old = std::env::temp_dir().join(OLD_COPIES_DIR);
-    if old.is_dir() {
-        removed += sweep_copies_in(&old);
-        let _ = fs::remove_dir(&old);
-    }
-    removed
+    copies.sweep(factory_types::system_time_now())
 }
 
 /// Whether `folder`, a host's folder of copies, was left by a host that has ended: nobody holds
@@ -1301,6 +1289,9 @@ fn left_over(folder: &Path, now: SystemTime) -> bool {
             .is_some_and(|age| age >= SWEEP_MIN_AGE)
     };
     let lock = folder.join(LOCK_FILE);
+    if fs::symlink_metadata(&lock).is_ok_and(|m| !m.is_file()) {
+        return false;
+    }
     match fs::File::open(&lock) {
         // Its host holds it until it ends, even one in this process, as each lock is its own.
         // Let go of again as `file` is dropped.
@@ -1324,7 +1315,11 @@ fn sweep_copies_in(folder: &Path) -> usize {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(copy) = name.strip_suffix(&suffix) {
-            names.insert(copy.to_owned());
+            if !matches!(copy, "" | "." | "..")
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                names.insert(copy.to_owned());
+            }
         } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             names.insert(name);
         }
@@ -1334,6 +1329,9 @@ fn sweep_copies_in(folder: &Path) -> usize {
     for name in &names {
         let copy = folder.join(name);
         let record = folder.join(format!("{name}{suffix}"));
+        if copy.is_symlink() || record.is_symlink() {
+            continue;
+        }
         let mut worktrees: Vec<PathBuf> = fs::read_to_string(&record)
             .unwrap_or_default()
             .lines()
@@ -1364,6 +1362,14 @@ fn sweep_copies_in(folder: &Path) -> usize {
 
 /// Whether `entry`, a git folder recording a worktree, records one inside one of `places`.
 fn records_worktree_in(entry: &Path, places: &[PathBuf]) -> bool {
+    if !entry
+        .parent()
+        .is_some_and(|parent| parent.ends_with("worktrees"))
+        || !fs::symlink_metadata(entry).is_ok_and(|m| m.is_dir())
+        || !fs::symlink_metadata(entry.join("gitdir")).is_ok_and(|m| m.is_file())
+    {
+        return false;
+    }
     let Ok(text) = fs::read_to_string(entry.join("gitdir")) else {
         return false;
     };
@@ -2603,6 +2609,28 @@ mod tests {
         )
         .unwrap();
         copy
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_profile_cannot_create_or_sweep_copies_through_an_alias_to_another() {
+        use std::os::unix::fs::symlink;
+
+        let place = tempfile::TempDir::new().unwrap();
+        let active = place.path().join("active");
+        let other = place.path().join("other");
+        fs::create_dir(&active).unwrap();
+        fs::create_dir(&other).unwrap();
+        let repo = repo();
+        let now = factory_types::system_time_now();
+        let left = left_over_folder(&other, repo.path(), "ended", now);
+        symlink(&other, active.join("copies")).unwrap();
+        let copies = CopiesDir::new(active.join("copies"));
+        assert!(copies.own().is_err());
+        assert_eq!(copies.sweep(now), 0);
+        assert!(left.exists());
+        assert_eq!(CopiesDir::new(other).sweep(now), 1);
+        assert!(!left.exists());
     }
 
     #[test]

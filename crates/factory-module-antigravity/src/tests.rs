@@ -119,8 +119,11 @@ impl Fixture {
 
     fn with(fake: FakeAcpAgent) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let host = TestHost::for_module(&AntigravityModule::new(), dir.path())
-            .with_host_info(HostInfo::new("0.0.0-test").with_os("macos"));
+        let host = TestHost::for_module(&AntigravityModule::new(), dir.path()).with_host_info(
+            HostInfo::new("0.0.0-test")
+                .with_provider_logins(factory_module_api::ProviderLogins::Shared)
+                .with_os("macos"),
+        );
         let fake = fake
             .with_capabilities(antigravity_capabilities())
             .with_auth_methods(antigravity_methods())
@@ -909,7 +912,12 @@ fn signing_in_opens_the_google_page_and_sessions_then_start_with_that_method() {
     assert!(matches!(before, AuthStatus::SignedOut { .. }), "{before:?}");
     assert_eq!(
         method_ids(&before),
-        [GOOGLE_LOGIN, ENTERPRISE_LOGIN, AGENT_PLATFORM]
+        [
+            GOOGLE_LOGIN,
+            ENTERPRISE_LOGIN,
+            AGENT_PLATFORM,
+            crate::agent::USE_CLI
+        ]
     );
     // The status check ran in Bruk's home, with nothing from any project.
     let probe = f.server_spec(0);
@@ -959,7 +967,12 @@ fn signing_in_opens_the_google_page_and_sessions_then_start_with_that_method() {
     );
     assert_eq!(
         method_ids(&after),
-        [GOOGLE_LOGIN, ENTERPRISE_LOGIN, AGENT_PLATFORM]
+        [
+            GOOGLE_LOGIN,
+            ENTERPRISE_LOGIN,
+            AGENT_PLATFORM,
+            crate::agent::USE_CLI
+        ]
     );
 
     // Signing out logs out (machine-wide) and forgets the method; the project stays.
@@ -1040,7 +1053,12 @@ fn a_session_that_finds_the_login_gone_says_to_sign_in_again_and_the_status_foll
     assert!(matches!(status, AuthStatus::SignedOut { .. }), "{status:?}");
     assert_eq!(
         method_ids(&status),
-        [GOOGLE_LOGIN, ENTERPRISE_LOGIN, AGENT_PLATFORM]
+        [
+            GOOGLE_LOGIN,
+            ENTERPRISE_LOGIN,
+            AGENT_PLATFORM,
+            crate::agent::USE_CLI
+        ]
     );
 
     // Until someone signs in again, sessions say it isn't signed in, and where to sign in.
@@ -1677,4 +1695,84 @@ fn real_cli_opens_opposite_policies_concurrently_and_resumes_a_chat() {
             .join("skills/system/run-workflow/SKILL.md")
             .exists()
     );
+}
+
+#[test]
+fn only_persistent_interactive_profiles_can_use_the_cli_account() {
+    use factory_module_api::ProviderLogins;
+    let f = Fixture::new();
+    f.install(VERSION);
+    f.fake.set_signed_in(true);
+    for policy in [ProviderLogins::Isolated, ProviderLogins::Private] {
+        let base = f.ctx();
+        let ctx = ModuleContext::new(
+            base.module_id().clone(),
+            base.host().clone().with_provider_logins(policy),
+            base.services().clone(),
+        );
+        let status = f.agent.status(&ctx).unwrap();
+        assert!(status.auth.is_signed_out());
+        assert!(status.auth.methods().is_empty());
+        assert!(
+            f.agent
+                .sign_in(
+                    &ctx,
+                    SignInRequest::new(GOOGLE_LOGIN),
+                    &RecordingAuthEvents::new(),
+                    &CancelToken::new()
+                )
+                .is_err()
+        );
+        assert!(f.agent.sign_out(&ctx).is_err());
+        assert!(
+            f.agent
+                .open_session(
+                    &ctx,
+                    f.request(SandboxMode::WorkspaceWrite),
+                    Arc::new(RecordingSessionCallbacks::new()),
+                    &CancelToken::new()
+                )
+                .is_err()
+        );
+        assert!(f.fake.spawned().is_empty());
+    }
+    let status = f
+        .agent
+        .sign_in(
+            &f.ctx(),
+            SignInRequest::new(crate::agent::USE_CLI),
+            &RecordingAuthEvents::new(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(matches!(status, AuthStatus::Unknown { .. }));
+    assert!(f.fake.received("authenticate").is_empty());
+    assert_eq!(read_json(f.settings_file())["auth"]["type"], GOOGLE_LOGIN);
+    let reopened = AntigravityAgent::new();
+    assert!(matches!(
+        reopened.status(&f.ctx()).unwrap().auth,
+        AuthStatus::Unknown { .. }
+    ));
+    let session = reopened
+        .open_session(
+            &f.ctx(),
+            f.request(SandboxMode::WorkspaceWrite),
+            Arc::new(RecordingSessionCallbacks::new()),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    session
+        .prompt(PromptRequest::text("hello"), &CancelToken::new())
+        .unwrap();
+    session.close().unwrap();
+    assert!(matches!(
+        reopened.status(&f.ctx()).unwrap().auth,
+        AuthStatus::SignedIn {
+            shared_machine_wide: true,
+            ..
+        }
+    ));
+    reopened.forget_secrets(&f.ctx()).unwrap();
+    assert!(f.fake.received("logout").is_empty());
+    assert!(reopened.status(&f.ctx()).unwrap().auth.is_signed_out());
 }

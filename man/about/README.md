@@ -2,6 +2,8 @@
 
 [Reading and searching the manual](documentation.md) explains how to find a topic offline and share a passage with an agent.
 
+[Bruk and Bruk Dev](bruk-dev.md) explains which app opens your work and how to keep separate profiles.
+
 ## Licenses
 
 Bruk includes fonts, Rust code and other works that other people made, each used under its

@@ -1,27 +1,51 @@
 #!/usr/bin/env bash
-# Packages the standalone macOS app bundle, .nsh/out/Bruk.app, with the nsh CLI that
-# scripts/nsh-cli.sh checks, then adds its Internet Access Policy, strips its executable and applies
-# its icon. A first argument of --open launches the bundle afterwards; any other arguments go to
-# `nsh package`.
-#
-#   bash scripts/package-app.sh          # pnpm package
-#   bash scripts/package-app.sh --open   # pnpm package:run
+# Build into a private output directory. Publish just the checked Dev bundle to .nsh/out.
 set -euo pipefail
-
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root"
-
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 open_app=false
 if [[ "${1-}" == --open ]]; then
   open_app=true
   shift
 fi
+for arg in "$@"; do
+  case "$arg" in
+    -v|--verbose|--arch|--arch=*|arm64|x86_64|universal) ;;
+    *) echo 'usage: pnpm package [--verbose] [--arch <arch>]' >&2; exit 2 ;;
+  esac
+done
+python3 scripts/channel.py validate dev
+inputs="$(python3 scripts/self-host.py inputs)"
+name="$(jq -r .dev.name channels.json)"
+mkdir -p .nsh/out
+scratch="$(mktemp -d .nsh/out/.package-XXXXXXXX)"
+trap 'rm -rf "$scratch"' EXIT
+bundle="$scratch/$name.app"
+output=".nsh/out/$name.app"
 
-bash scripts/nsh-cli.sh package --target macos "$@"
-# Before strip-macos-app.sh, which signs the bundle again with the policy in it.
-bash scripts/add-internet-access-policy.sh ".nsh/out/Bruk.app"
-bash scripts/strip-macos-app.sh ".nsh/out/Bruk.app"
-bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
+bash scripts/nsh-cli.sh package --target macos --out "$scratch" "$@"
+bash scripts/add-internet-access-policy.sh "$bundle"
+bash scripts/strip-macos-app.sh "$bundle"
+bash scripts/apply-macos-icon.sh "$bundle" "assets/${name// /}.icon"
+bash scripts/sign-dev.sh "$bundle"
+python3 scripts/channel.py verify dev "$bundle" >/dev/null
+
+# Don't replace a Release app even if someone renamed it to the Dev bundle's name.
+if [[ -e "$output" || -L "$output" ]]; then
+  if [[ -L "$output" || "$(plutil -extract CFBundleIdentifier raw "$output/Contents/Info.plist")" != "$(jq -r .dev.id channels.json)" ]]; then
+    echo "error: move the unrelated bundle at $output before rebuilding." >&2
+    exit 1
+  fi
+  mv "$output" "$scratch/previous.app"
+fi
+if ! mv "$bundle" "$output"; then
+  if [[ -d "$scratch/previous.app" ]]; then
+    mv "$scratch/previous.app" "$output"
+  fi
+  exit 1
+fi
+python3 scripts/self-host.py receipt "$inputs"
+echo "Packaged $output"
 if [[ "$open_app" == true ]]; then
-  open -n ".nsh/out/Bruk.app"
+  unset NSH_APP_DIR
+  open -n "$output"
 fi

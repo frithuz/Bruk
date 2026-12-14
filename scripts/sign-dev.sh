@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Sign only the local channel's executable or bundle. Both paths use the same Keychain identity.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+python3 "$root/scripts/channel.py" validate dev
+identifier="$(jq -r .dev.id "$root/channels.json")"
+identity="${BRUK_DEV_SIGN_IDENTITY:-}"
+if [[ -z "$identity" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Bruk Local Dev"'; then
+  identity="Bruk Local Dev"
+fi
+if [[ -z "$identity" ]]; then
+  echo 'note: signing Bruk Dev ad hoc. Run pnpm macos:setup-dev-cert for a stable local signature.' >&2
+  identity=-
+fi
+codesign --force --sign "$identity" --identifier "$identifier" --timestamp=none "$1"

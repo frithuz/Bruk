@@ -164,3 +164,15 @@ pub(crate) fn stop_runs(why: Interruption) -> usize {
         )
         .count()
 }
+
+/// Called after shutdown and the final flush. A busy session is left for a later
+/// launch to check under its own exclusive lock.
+pub fn close_idle_session() -> Option<factory_config::profile::Profile> {
+    let profile = crate::active_profile().filter(|p| p.is_fresh())?;
+    if !crate::work_in_flight().is_idle() || crate::reset::resetting_now() {
+        return None;
+    }
+    let db = core().with_untracked(|core| core.db.clone())?;
+    db.try_lock().ok()?.close_file().ok()?;
+    Some(profile)
+}

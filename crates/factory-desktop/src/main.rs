@@ -4,20 +4,15 @@
 fn main() -> impl std::process::Termination {
     use nsh_platform_macos as platform;
 
-    // Handle headless commands before opening the desktop or initializing logs.
-    if let Some(code) = factory_mcp::run_if_asked(|| env!("CARGO_PKG_VERSION").to_owned()) {
-        std::process::exit(code);
-    }
-    if let Some(code) = factory_licenses::run_if_asked() {
-        std::process::exit(code);
-    }
-    // Started by an agent as the relay to Bruk's own MCP server: relay, and never start the app.
-    if let Some(code) = factory_modules::McpRelay::run_if_asked() {
-        std::process::exit(code);
-    }
-
+    factory_app::startup::helpers(|| env!("CARGO_PKG_VERSION").to_owned());
+    let data_dir = factory_app::startup::prepare();
+    let channel = factory_app::Channel::current();
     factory_app::init_logging("cargo_main");
-    let root = factory_app::with_embedded_fonts(platform::Root::of::<factory_app::App>());
+    let root = factory_app::with_embedded_fonts(
+        platform::Root::of::<factory_app::App>()
+            .app_id(channel.identifier())
+            .main_window_json(r#"{"restoreBounds": false}"#),
+    );
     let icon = app_icon_path();
     factory_app::boot_log::event(
         "boot.run_app.enter",
@@ -26,7 +21,9 @@ fn main() -> impl std::process::Termination {
     platform::run_app(
         platform::AppSource::Rust(root),
         platform::AppOptions {
-            title: "Bruk".to_owned(),
+            title: channel.name().to_owned(),
+            app_id: channel.identifier().to_owned(),
+            data_dir,
             icon,
             size: (1360, 920),
             ..Default::default()
@@ -36,17 +33,10 @@ fn main() -> impl std::process::Termination {
 
 #[cfg(target_os = "macos")]
 fn app_icon_path() -> Option<std::path::PathBuf> {
-    let manifest_icon = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("assets")
-        .join("icon.png");
-    if manifest_icon.is_file() {
-        return Some(manifest_icon);
-    }
-
-    let cwd_icon = std::path::PathBuf::from("assets").join("icon.png");
-    cwd_icon.is_file().then_some(cwd_icon)
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(factory_app::Channel::current().icon());
+    path.is_file().then_some(path)
 }
 
 #[cfg(not(target_os = "macos"))]

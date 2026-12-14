@@ -22,7 +22,7 @@ pub(crate) const API_KEY_SECRET: &str = "anthropic-api-key";
 const API_KEY_LABEL: &str = "Claude API key";
 
 /// What removing Claude, or resetting Settings, deletes: the key, and only the key.
-pub(crate) const REMOVAL_NOTE: &str = "The API key Bruk keeps for Claude is deleted from the Keychain. Claude's own login stays until you sign out, and Claude Code's isn't touched.";
+pub(crate) const REMOVAL_NOTE: &str = "Bruk deletes Claude's API key from this profile's Keychain or session memory. Claude's own login stays until you sign out, and Claude Code's isn't touched.";
 
 /// The variables Claude reads its sign-in from.
 pub(crate) const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
@@ -37,6 +37,19 @@ pub(crate) const VERTEX_REGION_ENV: &str = "CLOUD_ML_REGION";
 /// Whether `method_id` is one of the sign-ins Bruk makes itself.
 pub(crate) fn is_own(method_id: &str) -> bool {
     matches!(method_id, API_KEY_LOGIN | BEDROCK_LOGIN | VERTEX_LOGIN)
+}
+
+pub(crate) fn shared(method_id: &str) -> bool {
+    matches!(method_id, BEDROCK_LOGIN | VERTEX_LOGIN)
+}
+
+fn check_access(ctx: &ModuleContext, method: &str) -> Result<(), ModuleError> {
+    if !ctx.host().provider_logins.allows_shared() && shared(method) {
+        return Err(ModuleError::denied(
+            "Open a named Bruk Dev profile to use an existing cloud login.",
+        ));
+    }
+    Ok(())
 }
 
 /// What Claude starts with for a sign-in.
@@ -63,6 +76,7 @@ impl Credentials {
         ctx: &ModuleContext,
         request: &SignInRequest,
     ) -> Result<Self, ModuleError> {
+        check_access(ctx, &request.method_id)?;
         match request.method_id.as_str() {
             API_KEY_LOGIN => request
                 .secret_input
@@ -95,6 +109,9 @@ impl Credentials {
         ctx: &ModuleContext,
         method_id: Option<&str>,
     ) -> Result<Option<Self>, ModuleError> {
+        if let Some(method) = method_id {
+            check_access(ctx, method)?;
+        }
         let not_set = |provider: &str, missing: &str| {
             ModuleError::from(AgentError::AuthRequired {
                 message: format!(

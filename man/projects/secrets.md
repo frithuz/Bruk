@@ -5,6 +5,10 @@ the secret manager you read them from, and never in `bruk.db` or a repository. `
 only what Bruk needs to list them: each secret's name, its kind, its last four characters and its
 expiry date.
 
+[Bruk Dev](../about/bruk-dev.md) uses a separate Keychain service for named profiles.
+A fresh Dev session keeps Bruk's own secrets in memory and forgets them on quit.
+Provider logins follow the [agent's sign-in rules](../agents/README.md).
+
 A secret is one of two things:
 
 - **An environment secret**: an environment variable for the agent and the workflow shell steps.

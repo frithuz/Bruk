@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
 # A small workspace that uses real crate names, so the script's domain, macOS-sensitive and
 # test-excluded lists apply to it:
 #   factory-types   domain, macOS-sensitive; nothing
-#   factory-config  domain; depends on factory-types
+#   factory-config  domain, macOS-sensitive; depends on factory-types
 #   factory-chat    domain, macOS-sensitive; depends on factory-config
 #   factory-flags   domain, no lib tests; dev-depends on factory-types
 #   factory-app     UI; depends on factory-chat, and on factory-flags on macOS only
@@ -195,8 +195,8 @@ expect_full_workspace() {
   expect domain_test_args "-p factory-chat -p factory-config -p factory-types"
   # macOS lints the UI crates and the macOS-sensitive domain crates, and never tests
   # factory-desktop.
-  expect macos_clippy_args "-p factory-app -p factory-chat -p factory-desktop -p factory-types"
-  expect macos_test_args "-p factory-app -p factory-chat -p factory-types"
+  expect macos_clippy_args "-p factory-app -p factory-chat -p factory-config -p factory-desktop -p factory-types"
+  expect macos_test_args "-p factory-app -p factory-chat -p factory-config -p factory-types"
   local name
   for name in run_domain_clippy run_domain_test run_macos_clippy run_macos_test; do
     expect "$name" true
@@ -293,12 +293,12 @@ EOF
   commit "dependency tables"
   plan_change crates/factory-config/src/lib.rs "// changed"
   expect domain_clippy_args "-p factory-chat -p factory-config"
-  expect macos_clippy_args "-p factory-app -p factory-chat -p factory-desktop"
+  expect macos_clippy_args "-p factory-app -p factory-chat -p factory-config -p factory-desktop"
 }
 
 @test "global trigger files run the whole workspace" {
   local path before
-  for path in Cargo.lock .cargo/config.toml .config/nextest.toml rust-toolchain.toml clippy.toml \
+  for path in Cargo.lock channels.json build-channel .cargo/config.toml .config/nextest.toml rust-toolchain.toml clippy.toml \
     scripts/ci-affected-crates.sh .github/actions/setup-rust/action.yml; do
     # Append, so the script still runs after a change to itself.
     before=""

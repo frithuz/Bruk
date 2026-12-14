@@ -49,7 +49,7 @@ pub(crate) fn recovery_request(
                 })
             })
         })
-        .ok_or("The original project is unavailable")?;
+        .ok_or("The original project is unavailable")??;
     request.resume =
         (!host.working_dir.as_os_str().is_empty()).then(|| factory_runner_api::resume_info(host));
     Ok((request, registry))
@@ -125,15 +125,7 @@ pub(super) fn prepare(launch: &RunLaunch, saved: Option<Journal>) -> Result<Laun
         }
         let point = journal.checkpoint();
         point.restore(&registry)?;
-        let host = point.host();
-        if !host.working_dir.as_os_str().is_empty() && !host.working_dir.is_dir()
-            || host
-                .lane_copies
-                .iter()
-                .any(|c| !c.dir.is_dir() || c.dir.is_symlink())
-        {
-            return Err("The saved workflow workspace is missing".into());
-        }
+        req.validate_workspace(point.host())?;
         point.frozen().clone()
     } else {
         let slot = crate::host::module_host_slot();

@@ -1,7 +1,8 @@
 # System logging
 
-In Console on your Mac, filter by the subsystem `dev.frithuz.bruk`. To narrow the search,
-choose a category.
+In Console on your Mac, filter by the subsystem `dev.frithuz.bruk` for Bruk or
+`dev.frithuz.bruk.dev` for [Bruk Dev](../about/bruk-dev.md). Use the same substitution
+in the Terminal commands below. Choose a category to narrow the search.
 
 | To investigate | Categories |
 |---|---|

@@ -43,7 +43,7 @@ pub(crate) fn check_update_satisfies(archive: &Path, requirement: &str) -> Resul
         .output()
         .map_err(|err| format!("could not check its signature: {err}"))?;
     if output.status.success() {
-        Ok(())
+        super::identity::validate_candidate(&new_app)
     } else {
         Err(format!(
             "it isn't signed by the developer who signed this copy of Bruk ({})",
@@ -180,6 +180,8 @@ pub(crate) mod test_apps {
         path::{Path, PathBuf},
     };
 
+    use factory_types::Channel;
+
     /// The Developer ID requirement for `team`, as the release workflow checks it.
     pub(crate) fn developer_id_requirement(team: &str) -> String {
         format!(
@@ -189,23 +191,76 @@ pub(crate) mod test_apps {
         )
     }
 
+    /// Sign a minimal native image carrying the same build marker as the real executable.
+    fn image(channel: &str) -> &'static [u8] {
+        use std::sync::OnceLock;
+        static RELEASE: OnceLock<Vec<u8>> = OnceLock::new();
+        static DEV: OnceLock<Vec<u8>> = OnceLock::new();
+        let cached = if channel == "dev" { &DEV } else { &RELEASE };
+        cached.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("main.c");
+            let output = dir.path().join("Bruk");
+            fs::write(
+                &source,
+                format!(
+                    r#"
+                #include <stdio.h>
+                const char channel[] = "BRUK-CHANNEL:{channel}!";
+                int main(void) {{ puts(channel); return 0; }}
+            "#
+                ),
+            )
+            .unwrap();
+            assert!(
+                std::process::Command::new("/usr/bin/cc")
+                    .arg(source)
+                    .arg("-o")
+                    .arg(&output)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            fs::read(output).unwrap()
+        })
+    }
+
     /// A `Bruk.app` in `dir` laid out as `nsh package` makes it, holding `config` as its
     /// `nsh-updater.json`, and `build` in its Info.plist so that apps of different builds have
     /// different signatures. Signed ad hoc when `signed`.
     pub(crate) fn bruk_app(dir: &Path, config: &[u8], build: &str, signed: bool) -> PathBuf {
-        let app = dir.join("Bruk.app");
+        app_with_channel(dir, config, build, signed, Channel::Release, "release")
+    }
+
+    pub(crate) fn app_with_channel(
+        dir: &Path,
+        config: &[u8],
+        build: &str,
+        signed: bool,
+        identity: Channel,
+        channel: &str,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let name = identity.name();
+        let id = identity.identifier();
+        let app = dir.join(format!("{name}.app"));
         let contents = app.join("Contents");
         let resources = contents.join("Resources").join("nsh");
         fs::create_dir_all(contents.join("MacOS")).unwrap();
         fs::create_dir_all(resources.join("assets")).unwrap();
-        fs::copy("/usr/bin/true", contents.join("MacOS").join("Bruk")).unwrap();
+        let exe = contents.join("MacOS/Bruk");
+        fs::write(&exe, image(channel)).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(
             contents.join("Info.plist"),
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Bruk</string>
-<key>CFBundleIdentifier</key><string>dev.frithuz.bruk</string>
+<key>CFBundleIdentifier</key><string>{id}</string>
+<key>CFBundleName</key><string>{name}</string>
+<key>CFBundleDisplayName</key><string>{name}</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>{build}</string>
 </dict></plist>"#
@@ -217,7 +272,13 @@ pub(crate) mod test_apps {
             config,
         )
         .unwrap();
-        fs::write(resources.join("app.json"), r#"{"id":"dev.frithuz.bruk"}"#).unwrap();
+        fs::write(
+            resources.join("app.json"),
+            serde_json::json!({"id":id, "name":name, "version":"0.1.0",
+                               "window":{"restoreBounds":identity == Channel::Release}})
+            .to_string(),
+        )
+        .unwrap();
         if signed {
             let output = std::process::Command::new(super::CODESIGN)
                 .args(["--force", "--sign", "-", "--timestamp=none"])
@@ -353,6 +414,24 @@ mod tests {
             err.starts_with("it isn't signed by the developer who signed this copy of Bruk"),
             "{err}"
         );
+        assert_eq!(left_beside(tmp.path()), Vec::<String>::new());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn even_a_correctly_signed_dev_image_in_a_release_bundle_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let swapped = app_with_channel(
+            tmp.path(),
+            b"{}",
+            "1",
+            true,
+            factory_types::Channel::Release,
+            "dev",
+        );
+        let archive = tar_gz(&swapped, &tmp.path().join("update.tar.gz"));
+        let err = check_update_signed_like(&archive, &swapped).unwrap_err();
+        assert!(err.contains("Cannot install Bruk Dev"), "{err}");
         assert_eq!(left_beside(tmp.path()), Vec::<String>::new());
     }
 

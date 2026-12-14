@@ -25,8 +25,11 @@ impl HostStorageService {
     }
 
     fn folder(&self, name: &str) -> Result<PathBuf, StorageError> {
+        let modules = self.root.parent().expect("module root has a parent");
+        private_directory(modules)?;
+        private_directory(&self.root)?;
         let dir = self.root.join(name);
-        fs::create_dir_all(&dir)?;
+        private_directory(&dir)?;
         Ok(dir.canonicalize()?)
     }
 
@@ -37,6 +40,23 @@ impl HostStorageService {
         let roots = [self.folder("data")?, self.folder("cache")?];
         let resolved = resolve_within(&roots, destination)?;
         Ok(resolved)
+    }
+}
+
+/// Create one directory at a time. An alias must fail before any child entry is created.
+pub(crate) fn private_directory(dir: &Path) -> Result<(), StorageError> {
+    if let Err(err) = fs::create_dir(dir)
+        && err.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(err.into());
+    }
+    if fs::symlink_metadata(dir)?.is_dir() {
+        Ok(())
+    } else {
+        Err(invalid(
+            dir,
+            "module storage must be a directory inside this profile",
+        ))
     }
 }
 
@@ -191,6 +211,21 @@ mod tests {
                 "{} was accepted",
                 outside.display()
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_aliased_module_cannot_discover_another_profiles_data() {
+        use std::os::unix::fs::symlink;
+        for dir in ["modules", "modules/bruk.codex", "modules/bruk.codex/data"] {
+            let home = tempfile::tempdir().unwrap();
+            let sibling = tempfile::tempdir().unwrap();
+            let alias = home.path().join(dir);
+            fs::create_dir_all(alias.parent().unwrap()).unwrap();
+            symlink(sibling.path(), alias).unwrap();
+            assert!(storage(home.path()).data_dir().is_err());
+            assert_eq!(sibling.path().read_dir().unwrap().count(), 0);
         }
     }
 

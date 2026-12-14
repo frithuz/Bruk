@@ -1,0 +1,40 @@
+//! Tripwires for the Dev self-host subprocess, including any work on other threads.
+//! They run before an open, so a read or a subsequently ignored error also fails the
+//! exercise. No desktop, helper or test parent installs them.
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
+static FIXTURE: OnceLock<OnceLock<PathBuf>> = OnceLock::new();
+
+/// Deny all access during profile selection. Bind exactly once to the selected session.
+#[cfg(bruk_dev)]
+pub fn begin() -> impl FnOnce(&Path) {
+    FIXTURE.set(OnceLock::new()).unwrap();
+    |root| FIXTURE.get().unwrap().set(root.to_owned()).unwrap()
+}
+
+pub fn database(path: &Path) {
+    check(path, "bruk.db");
+}
+
+pub fn modules(path: &Path) {
+    check(path, "modules");
+}
+
+fn check(path: &Path, name: &str) {
+    if let Some(profile) = FIXTURE.get()
+        && !profile.get().is_some_and(|root| path == root.join(name))
+    {
+        external(name);
+    }
+}
+
+pub fn external(service: &str) {
+    if FIXTURE.get().is_some() {
+        // Failing just one worker could leave the caller reporting success.
+        eprintln!("Bruk Dev self-host failed (unexpected {service} access)");
+        std::process::exit(1);
+    }
+}

@@ -3,6 +3,7 @@
   "packageManager": "pnpm@12.28.0",
   "scripts": {
     "dev": "bash scripts/run-signed-dev.sh",
+    "dev:profile": "bash scripts/run-signed-dev.sh --dev-profile",
     "dev:nsh": "bash scripts/nsh-cli.sh run --target macos",
     "build": "cargo build --workspace",
     "build:release": "cargo build --workspace --release",
@@ -12,6 +13,7 @@
     "test": "bash scripts/nextest.sh --workspace",
     "test:core": "bash scripts/nextest.sh $(bash scripts/ci-affected-crates.sh --full --print domain_test_args)",
     "test:ui": "bash scripts/nextest.sh -p factory-app --tests",
+    "test:self-host": "python3 scripts/self-host.py",
     "test:stress": "bash scripts/stress.sh",
     "test:scripts": "bats scripts/tests && python3 -m unittest discover -s scripts/tests -t scripts/tests $([ -n \"${VERBOSE:-}${DEBUG:-}\" ] && echo -v || echo -q)",
     "fmt": "cargo fmt --all",

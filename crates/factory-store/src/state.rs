@@ -7,9 +7,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use factory_config::{AppPreferences, BrukHome, HomeEnvironment};
+use factory_config::{
+    AppPreferences, BrukHome, HomeEnvironment,
+    profile::{Launch, Profile},
+};
 use factory_runner_api::Runner;
-use factory_secrets::{MemoryStore, SecretStore, default_secret_store};
+use factory_secrets::{MemoryStore, SecretStore, profile_secret_store};
 use factory_storage::ProjectDatabase;
 use factory_types::{AgentProviderId, CommandPath, ProjectId};
 use factory_workflows::FactoryState;
@@ -147,42 +150,21 @@ impl AppState {
             held: &mut self.held,
         }
     }
-
-    /// Opens the Bruk folder this machine is configured for, with the system's Keychain.
-    fn from_system() -> Self {
-        let _span = factory_logging::boot_log::span("boot.store.default_state");
-        let home_env = {
-            let _s = factory_logging::boot_log::span("boot.store.home_env_system");
-            HomeEnvironment::system()
-        };
-        if let Ok(environment) = &home_env {
-            remember_opening(OpenedFrom::Environment(environment.clone()));
-        }
-        let secret_store = {
-            let _s = factory_logging::boot_log::span("boot.store.secret_store_init");
-            default_secret_store()
-        };
-        Self::from_environment(home_env, PathLookup::SystemPath, secret_store)
-    }
 }
 
-/// How this Bruk finds the Bruk folder it opens, which a reset goes by to open it afresh.
+/// How this Bruk opened its folder. Keep the lease even while reset detaches the old database.
 #[derive(Debug, Clone)]
 pub(crate) enum OpenedFrom {
-    /// The machine's environment: `BRUK_HOME`, the folder chosen at first-launch setup, or
-    /// `~/Bruk`.
-    Environment(HomeEnvironment),
-    /// A database file it was given, as tests and tools open one.
+    Desktop(Launch),
+    /// A specific database outside desktop startup, for tests and tools.
     Database(PathBuf),
 }
 
 impl OpenedFrom {
-    /// Opens the Bruk folder, or waits for first-launch setup when there's none.
     pub(crate) fn open(self, path_lookup: PathLookup, store: Arc<dyn SecretStore>) -> AppState {
+        remember_opening(self.clone());
         match self {
-            Self::Environment(environment) => {
-                AppState::from_environment(Ok(environment), path_lookup, store)
-            }
+            Self::Desktop(launch) => AppState::from_launch(launch, path_lookup, store),
             Self::Database(path) => AppState::from_database_result_with_path(
                 ProjectDatabase::open(&path),
                 Some(BrukHome::with_database_path(path)),
@@ -192,29 +174,41 @@ impl OpenedFrom {
         }
     }
 
-    /// Whether the same Bruk folder opens again after a reset, with a new database: it was named
-    /// to Bruk, rather than chosen at first-launch setup.
     pub(crate) fn reopens_after_reset(&self) -> bool {
         match self {
-            Self::Environment(environment) => environment.env_override.is_some(),
+            Self::Desktop(launch) => launch
+                .release_environment()
+                .is_none_or(|env| env.env_override.is_some()),
             Self::Database(_) => true,
         }
     }
 
-    /// Opens what a reset leaves: first-launch setup, even when there's another Bruk folder where
-    /// Bruk looks for one by default, or the folder it was given with a new database.
     pub(crate) fn open_after_reset(
         self,
         path_lookup: PathLookup,
         store: Arc<dyn SecretStore>,
     ) -> AppState {
         match self {
-            Self::Environment(environment) if environment.env_override.is_none() => {
-                let suggested_root = environment.default_root.clone();
-                AppState::awaiting_home_setup(environment, &suggested_root, path_lookup, store)
-            }
-            given => given.open(path_lookup, store),
+            Self::Desktop(launch) => Self::Desktop(launch.after_reset()),
+            given => given,
         }
+        .open(path_lookup, store)
+    }
+}
+
+/// The desktop profile, if the surface has an open folder. Injected database files are
+/// independent test surfaces and never use a system profile.
+pub fn active_profile() -> Option<Profile> {
+    try_global::<Opening>()?.with_untracked(|opening| match &opening.0 {
+        Some(OpenedFrom::Desktop(launch)) => launch.profile().cloned(),
+        _ => None,
+    })
+}
+
+pub(crate) fn is_isolated() -> bool {
+    match opened_from() {
+        Some(OpenedFrom::Desktop(launch)) => launch.is_isolated(),
+        _ => true,
     }
 }
 
@@ -228,7 +222,7 @@ fn remember_opening(from: OpenedFrom) {
 
 /// How this Bruk was opened, unless the machine has no home folder to open one in.
 pub(crate) fn opened_from() -> Option<OpenedFrom> {
-    global::<Opening>().with_untracked(|opening| opening.0.clone())
+    try_global::<Opening>()?.with_untracked(|opening| opening.0.clone())
 }
 
 /// Every domain's state borrowed to change together ([`update_app_state`]), for what changes
@@ -353,11 +347,26 @@ fn install_runner(runner: impl Runner + 'static) {
     global::<Option<Arc<dyn Runner>>>().set(Some(Arc::new(runner)));
 }
 
-/// Initializes the per-surface store from the Bruk folder configured on this machine.
-pub fn init_default(runner: impl Runner + 'static) {
+/// Installs an already resolved desktop launch. No path or credential discovery happens
+/// before obtaining the ownership proof in `Launch`.
+pub fn init_default(launch: Launch, runner: impl Runner + 'static) {
     install_runner(runner);
     let init_span = factory_logging::boot_log::span("boot.store.init_default");
-    let loaded = AppState::from_system();
+    let store = if launch.is_isolated() {
+        isolated_secret_store()
+    } else {
+        profile_secret_store(
+            launch.channel(),
+            launch.profile().is_some_and(Profile::is_fresh),
+        )
+    };
+    let lookup = if launch.is_isolated() {
+        // Never consult the user's login shell in a desktop fixture.
+        PathLookup::ExplicitPath(OsString::new())
+    } else {
+        PathLookup::SystemPath
+    };
+    let loaded = OpenedFrom::Desktop(launch).open(lookup, store);
     let appearance = loaded.core.preferences.appearance.clone();
     set_app_state(loaded);
     {
@@ -402,12 +411,14 @@ pub fn init_with_home_environment(
     runner: impl Runner + 'static,
 ) {
     install_runner(runner);
-    open_from(OpenedFrom::Environment(environment), path_lookup);
+    match Launch::isolated_release(environment) {
+        Ok(launch) => open_from(OpenedFrom::Desktop(launch), path_lookup),
+        Err(err) => panic!("Could not open isolated Bruk test folder: {err}"),
+    }
 }
 
 /// Opens the Bruk folder `from` finds, with its secrets off the OS keychain.
 fn open_from(from: OpenedFrom, path_lookup: PathLookup) {
-    remember_opening(from.clone());
     install_state(from.open(path_lookup, isolated_secret_store()));
 }
 

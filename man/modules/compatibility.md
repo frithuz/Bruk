@@ -9,6 +9,17 @@
 - Every type that crosses the boundary is `Serialize + Deserialize`, and new fields have defaults,
   so the same API can later be offered to modules running in their own process.
 
+## Module API 0.6
+
+Check `ctx.host().provider_logins` before starting an agent or looking for an account.
+`ProviderLogins::Isolated` is the default in tests and when the field is absent. Use only
+fakes there. In `Private` sessions offer only independent sign-ins. In `Shared` sessions you
+can also offer a provider's supported external login. Keep settings and conversations in
+module storage in every profile. Mark a shared login with `machine_wide_login` on the
+provider and `shared_machine_wide` on its signed-in status. For a link you can detach locally,
+set `linked_login` instead. Removing a provider or resetting its settings must leave shared
+credentials alone.
+
 ## Module API 0.5
 
 [Issue sources](issue-sources.md) declare work kinds and offer filter qualifiers per kind.

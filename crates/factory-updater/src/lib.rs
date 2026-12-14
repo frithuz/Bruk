@@ -19,11 +19,8 @@
 //! The release job puts the key in `nsh.json` and refuses to build without one. A bundle without
 //! it would take any manifest, so it neither checks for updates nor installs them.
 //!
-//! Development runs (`cargo run`, `nsh run`, and headless UI tests) have no packaged `.app`
-//! bundle with `nsh-updater.json`, so update checks cleanly report `Unavailable` without
-//! touching disk or mutating anything. Locally packaged bundles (`task package`) do ship
-//! `nsh-updater.json`, but with the unstamped version `0.0.0`, so they report
-//! `Unavailable` the same way instead of always finding the latest release newer.
+//! Bruk Dev never reads that file, including in a locally packaged build. All entry
+//! points consult the channel compiled into the binary before doing any work.
 
 use std::{
     fs::{self, OpenOptions},
@@ -36,12 +33,30 @@ use std::{
     time::{Duration, Instant},
 };
 
+use factory_types::Channel;
 use nsh_updater::{
     Available, CONFIG_ASSET, Config, Download, SIGNATURE,
     install::{Installation, Staged},
 };
 
+mod identity;
 mod signer;
+
+pub use identity::validate_identity;
+
+pub const DEV_BUILD_REASON: &str = "Rebuild Bruk Dev from your checkout to update it.";
+
+pub const fn updates_enabled() -> bool {
+    Channel::current().updates_enabled()
+}
+
+fn require_release() -> Result<(), String> {
+    if updates_enabled() {
+        Ok(())
+    } else {
+        Err(DEV_BUILD_REASON.to_owned())
+    }
+}
 
 /// The hosts update checks and downloads reach when `nsh.json`'s `updater.github` names the
 /// release source, as it does for Bruk: `github.com` for `releases/latest/download/…`, and the
@@ -79,8 +94,6 @@ const HTTP_TIMEOUTS: HttpTimeouts = HttpTimeouts {
 /// the release workflow stamps a real version into it (`scripts/stamp-version.sh`), so a bundle
 /// packaged locally carries this version and every published release would look newer.
 const DEV_BUILD_VERSION: &str = "0.0.0";
-/// Reason shown when a check is skipped because the bundle is a development build.
-const DEV_BUILD_REASON: &str = "Update checks are off in development builds.";
 /// Reason shown when a check is skipped because the bundle has no key to check manifests with.
 const NO_PUBLIC_KEY_REASON: &str =
     "Update checks are off in builds that have no key to verify updates with.";
@@ -185,20 +198,27 @@ static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Returns the running Bruk version: the packaged `nsh-updater.json` version when running
 /// inside a packaged `.app` bundle, or `CARGO_PKG_VERSION` in dev/test builds.
 pub fn current_version() -> String {
-    load_shipped_config()
-        .ok()
-        .flatten()
-        .map(|shipped| shipped.config.version)
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+    // Rendering Settings should never run plutil or read the bundle on every redraw.
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            load_shipped_config()
+                .ok()
+                .flatten()
+                .map(|shipped| shipped.config.version)
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+        })
+        .clone()
 }
 
 /// Whether this process is running from a packaged `.app` bundle with an embedded
 /// `nsh-updater.json` configuration.
 pub fn has_packaged_updater_config() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| shipped_config_path_for_exe(&exe))
-        .is_some_and(|path| path.is_file())
+    updates_enabled()
+        && std::env::current_exe()
+            .ok()
+            .and_then(|exe| shipped_config_path_for_exe(&exe))
+            .is_some_and(|path| path.is_file())
 }
 
 /// Resolves `<Name>.app/Contents/Resources/nsh/assets/nsh-updater.json` from a bundle executable.
@@ -223,12 +243,16 @@ pub fn shipped_config_path_for_exe(exe: &Path) -> Option<PathBuf> {
 }
 
 fn load_shipped_config() -> Result<Option<ShippedConfig>, String> {
+    if !updates_enabled() {
+        return Ok(None);
+    }
     let Ok(exe) = std::env::current_exe() else {
         return Ok(None);
     };
     let Some(path) = shipped_config_path_for_exe(&exe) else {
         return Ok(None);
     };
+    validate_identity(&exe, Channel::current())?;
     let raw = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -240,6 +264,11 @@ fn load_shipped_config() -> Result<Option<ShippedConfig>, String> {
         }
     };
     let config = Config::parse(&raw).map_err(|err| format!("Invalid updater config: {err}"))?;
+    if config.id != Channel::current().identifier()
+        || config.name.as_deref() != Some(Channel::current().name())
+    {
+        return Err("The update configuration belongs to a different app.".into());
+    }
     Ok(Some(ShippedConfig { raw, config, exe }))
 }
 
@@ -263,6 +292,9 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Checks GitHub Releases (or any configured manifest source in `nsh-updater.json`) for a
 /// newer version of Bruk. Blocking; call from a background thread.
 pub fn check_for_update() -> Result<CheckOutcome, String> {
+    if !updates_enabled() {
+        return Ok(CheckOutcome::Unavailable(DEV_BUILD_REASON.to_owned()));
+    }
     let Some(shipped) = load_shipped_config()? else {
         return Ok(CheckOutcome::Unavailable(
             "Auto-updates are only available in packaged Bruk.app releases.".to_owned(),
@@ -434,6 +466,11 @@ pub fn download_update(
     update: &AvailableUpdate,
     on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
+    let shipped =
+        load_shipped_config()?.ok_or_else(|| "No Release update configuration.".to_owned())?;
+    if let Some(reason) = why_updates_are_off(&shipped.config) {
+        return Err(reason.to_owned());
+    }
     let dir = updates_cache_dir()?;
     download_update_into(http_client(), update, &dir, on_progress)
 }
@@ -441,10 +478,11 @@ pub fn download_update(
 /// Where update archives are downloaded to: in Bruk's folder in the platform's cache folder, which
 /// a reset deletes.
 pub fn updates_cache_dir() -> Result<PathBuf, String> {
+    require_release()?;
     let base = dirs::cache_dir()
         .or_else(|| Some(std::env::temp_dir()))
         .ok_or_else(|| "Could not resolve cache directory for update downloads.".to_owned())?;
-    Ok(base.join("dev.frithuz.bruk").join("updates"))
+    Ok(base.join(Channel::current().identifier()).join("updates"))
 }
 
 fn download_update_into(
@@ -560,11 +598,11 @@ fn install_shipped_update(
     let installation = Installation::of(&shipped.exe, &shipped.config.id, &shipped.raw)
         .ok_or_else(|| "Cannot locate the installed Bruk.app bundle.".to_owned())?;
 
-    // Drop any previously staged on-quit update before installing immediately.
-    clear_staged_update();
-
     check_update_signer(shipped, archive_path)
         .map_err(|err| format!("Could not install update: {err}"))?;
+
+    // A refused candidate must not discard an earlier, valid staged update.
+    clear_staged_update();
 
     // Capture the original bundle path BEFORE swapping directories, since renaming the running
     // `.app` causes `current_exe()` to point at the moved/deleted bundle.
@@ -590,6 +628,8 @@ fn renamed_bundle(old_exe: &Path, new_exe: &Path) -> Option<PathBuf> {
 /// renamed the app. nsh's own restart opens the bundle it remembered from before the update, and
 /// offers no way to name another, so it opens nothing once that one is gone.
 pub fn open_once_this_process_exits(bundle: &Path) -> Result<(), String> {
+    require_release()?;
+    identity::validate_candidate(bundle)?;
     run_once_process_exits(
         std::process::id(),
         Path::new("/usr/bin/open"),
@@ -649,8 +689,6 @@ fn stage_shipped_update(
     let installation = Installation::of(&shipped.exe, &shipped.config.id, &shipped.raw)
         .ok_or_else(|| "Cannot locate the installed Bruk.app bundle.".to_owned())?;
 
-    clear_staged_update();
-
     check_update_signer(shipped, &archive_path)
         .map_err(|err| format!("Could not stage update for quit: {err}"))?;
 
@@ -672,6 +710,9 @@ fn stage_shipped_update(
 
 /// Drops any pending staged-on-quit update (which removes its staging directory on drop).
 pub fn clear_staged_update() {
+    if !updates_enabled() {
+        return;
+    }
     let previous = STAGED_ON_QUIT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -684,6 +725,13 @@ pub fn clear_staged_update() {
 /// `install_downloaded_update` does. Safe to call unconditionally from
 /// `nsh_core::element::desktop::on_app_quit`.
 pub fn finish_staged_update_on_quit(before_swap: impl FnOnce()) -> Option<PathBuf> {
+    if !updates_enabled() {
+        return None;
+    }
+    finish_pending_update(before_swap)
+}
+
+fn finish_pending_update(before_swap: impl FnOnce()) -> Option<PathBuf> {
     let pending = STAGED_ON_QUIT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -695,6 +743,11 @@ pub fn finish_staged_update_on_quit(before_swap: impl FnOnce()) -> Option<PathBu
         archive_path,
     } = pending?;
 
+    // A different app might have been moved into the original location while we waited.
+    if let Err(err) = validate_identity(&exe, Channel::Release) {
+        log::error!(target: "bruk::app", "updater.install_failed on_quit=true err={err}");
+        return None;
+    }
     before_swap();
     let renamed = match staged.finish() {
         Ok(new_exe) => {
@@ -1107,34 +1160,51 @@ mod tests {
     }
 
     /// Serves one request: a `302` to `location`, sent after `pause`.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "stands in for a server slow to answer"
-    )]
-    fn start_slow_redirect(pause: Duration, location: String) -> (String, thread::JoinHandle<()>) {
+    fn start_slow_redirect(pause: Duration, location: String) -> SlowServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (release, released) = mpsc::channel::<()>();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            // A busy test process can time out before connecting. In that case
+            // the wake-up connection in SlowServer::drop is the only one.
+            if matches!(released.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                return;
+            }
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             loop {
                 let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
+                if reader.read_line(&mut line).is_err() {
+                    return;
+                }
                 if line.trim().is_empty() {
                     break;
                 }
             }
-            thread::sleep(pause);
+            if !matches!(
+                released.recv_timeout(pause),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                return;
+            }
             let head = format!(
                 "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
-            // The client may have given up waiting and closed the connection already, which
-            // fails the write with `BrokenPipe`, or on macOS sometimes another error.
             let _ = stream
                 .write_all(head.as_bytes())
                 .and_then(|()| stream.flush());
         });
-        (format!("http://{addr}"), handle)
+        SlowServer {
+            base: format!("http://{addr}"),
+            addr,
+            release: Some(release),
+            handle: Some(handle),
+        }
+    }
+
+    #[test]
+    fn a_redirect_fixture_stops_even_when_no_client_connects() {
+        drop(start_slow_redirect(Duration::from_secs(600), String::new()));
     }
 
     fn update_at(url: String, payload_sha256: String, size: u64) -> AvailableUpdate {
@@ -1241,7 +1311,8 @@ mod tests {
             .map(|_| (Duration::from_millis(50), b" ".to_vec()))
             .collect();
         let server = start_slow_server(100, parts);
-        let http = quick_client(Duration::from_secs(2), Duration::from_millis(400));
+        // Allow a busy test runner to establish the connection before this body timeout.
+        let http = quick_client(Duration::from_secs(4), Duration::from_secs(2));
         let config = Config::parse(
             &serde_json::to_vec(&serde_json::json!({
                 "id": "dev.frithuz.bruk",
@@ -1277,7 +1348,7 @@ mod tests {
             .map(|_| (Duration::from_millis(25), b" ".to_vec()))
             .collect();
         let file_server = start_slow_server(8, parts);
-        let (base, redirect_server) = start_slow_redirect(
+        let redirect_server = start_slow_redirect(
             Duration::from_millis(200),
             format!("{}/download/latest.json", file_server.base),
         );
@@ -1285,7 +1356,10 @@ mod tests {
 
         let err = http_get_bytes(
             &http,
-            &format!("{base}/releases/latest/download/latest.json"),
+            &format!(
+                "{}/releases/latest/download/latest.json",
+                redirect_server.base
+            ),
             MAX_MANIFEST_BYTES,
         )
         .unwrap_err();
@@ -1299,7 +1373,7 @@ mod tests {
             .contains(&err.as_str()),
             "{err}"
         );
-        redirect_server.join().unwrap();
+        drop(redirect_server);
     }
 
     #[test]
@@ -1694,6 +1768,93 @@ mod tests {
             .collect();
         assert_eq!(beside, ["Bruk.app"]);
         assert!(archive.is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dev_cannot_touch_a_staged_release_or_update_itself() {
+        use signer::test_apps::{app_with_channel, bruk_app, tar_gz};
+        use std::{os::unix::fs::MetadataExt as _, process::Command};
+        if updates_enabled() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let applications = tmp.path().join("Applications");
+        let raw = shipped_config_json("0.1.0", true);
+        let installed = bruk_app(&applications, &raw, "1", true);
+        // A stray copy of the real updater config must not activate Dev updates.
+        let dev = app_with_channel(&applications, &raw, "1", true, Channel::Dev, "dev");
+        let launch = |app: &Path| {
+            let output = Command::new(app.join("Contents/MacOS/Bruk"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            output.stdout
+        };
+        // Ad hoc signatures match by hash, so use inode changes to detect the replacement.
+        let inode = |app: &Path| fs::metadata(app.join("Contents/MacOS/Bruk")).unwrap().ino();
+        let original = inode(&installed);
+        let original_dev = inode(&dev);
+        let shipped = shipped_config(raw, installed.join("Contents/MacOS/Bruk"));
+        let archive = tar_gz(&installed, &tmp.path().join("update.tar.gz"));
+        stage_shipped_update(&shipped, "0.2.0".into(), archive.clone()).unwrap();
+
+        let swapped = tar_gz(&dev, &tmp.path().join("swapped.tar.gz"));
+        assert!(stage_shipped_update(&shipped, "0.3.0".into(), swapped.clone()).is_err());
+        assert!(install_shipped_update(&shipped, &swapped, || panic!("unexpected swap")).is_err());
+        assert_eq!(inode(&installed), original);
+        assert_eq!(launch(&dev), b"BRUK-CHANNEL:dev!\n");
+        assert!(!has_packaged_updater_config());
+        assert!(matches!(
+            check_for_update(),
+            Ok(CheckOutcome::Unavailable(_))
+        ));
+        assert!(updates_cache_dir().is_err());
+        assert!(
+            download_update(
+                &update_at("http://127.0.0.1:1".into(), "a".repeat(64), 1),
+                |_, _| panic!("attempted download")
+            )
+            .is_err()
+        );
+        assert!(stage_downloaded_update_for_quit("1.0.0".into(), archive.clone()).is_err());
+        assert!(install_downloaded_update(&archive, || panic!("unexpected swap")).is_err());
+        assert!(open_once_this_process_exits(&dev).is_err());
+        clear_staged_update();
+        assert_eq!(
+            finish_staged_update_on_quit(|| panic!("unexpected swap")),
+            None
+        );
+        assert!(archive.is_file());
+        let mut swapped = false;
+        assert_eq!(finish_pending_update(|| swapped = true), None);
+        assert!(swapped);
+        assert!(!archive.exists());
+        assert_eq!(inode(&dev), original_dev);
+        assert_ne!(inode(&installed), original);
+        assert_eq!(launch(&installed), b"BRUK-CHANNEL:release!\n");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn startup_requires_consistent_resources_and_identity_even_after_rename() {
+        use signer::test_apps::bruk_app;
+        let tmp = TempDir::new().unwrap();
+        let app = bruk_app(tmp.path(), b"{}", "1", true);
+        let renamed = tmp.path().join("Renamed.app");
+        fs::rename(app, &renamed).unwrap();
+        let exe = renamed.join("Contents/MacOS/Bruk");
+        validate_identity(&exe, Channel::Release).unwrap();
+        assert!(validate_identity(&exe, Channel::Dev).is_err());
+        let resource = renamed.join("Contents/Resources/nsh/app.json");
+        fs::write(
+            &resource,
+            r#"{"id":"dev.frithuz.bruk.dev","name":"Bruk Dev","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        assert!(validate_identity(&exe, Channel::Release).is_err());
+        fs::remove_file(resource).unwrap();
+        assert!(validate_identity(&exe, Channel::Release).is_err());
     }
 
     #[cfg(target_os = "macos")]

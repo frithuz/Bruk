@@ -84,7 +84,10 @@ pub fn add_chat_attachment_uris(uris: &[String]) {
 /// Attaches pasted bytes (a screenshot) by saving them to a file of their own first. Bytes
 /// larger than an attachment may be aren't saved at all.
 pub fn add_pasted_chat_attachment(name: &str, data: &[u8]) {
-    let dir = pasted_attachments_dir();
+    let Some(dir) = pasted_attachments_dir() else {
+        set_status_message("Open a Bruk folder to paste attachments.".to_owned());
+        return;
+    };
     let now = current_unix_seconds();
     let waiting: Vec<std::path::PathBuf> = chats().with_untracked(|s| {
         s.chat_pending_attachments
@@ -115,8 +118,10 @@ pub fn add_pasted_chat_attachment(name: &str, data: &[u8]) {
 }
 
 /// Where pasted bytes wait as files until the message they go with copies them into its chat.
-pub(crate) fn pasted_attachments_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("bruk-pasted")
+pub(crate) fn pasted_attachments_dir() -> Option<std::path::PathBuf> {
+    crate::home::home_root()
+        .map(|root| root.join(".pasted"))
+        .filter(|dir| !dir.is_symlink())
 }
 
 /// How long a pasted file no message took is kept: a paste left in the composer, or one from
@@ -124,9 +129,8 @@ pub(crate) fn pasted_attachments_dir() -> std::path::PathBuf {
 pub(crate) const PASTED_ATTACHMENT_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 
 /// Saves pasted bytes as `dir/<now>-<seq>/<name>` (a folder of its own keeps the file's name,
-/// which the chat shows), unless there are more of them than an attachment may have. Every Bruk
-/// on the machine shares `dir` and counts `seq` from 1, so when another has that folder already
-/// the bytes go in `dir/<now>-<seq>-<n>` instead, with the first `n` from 1 that is free.
+/// which the chat shows), unless there are more of them than an attachment may have.
+/// If a previous paste has that name already, add the first free numeric suffix.
 pub(crate) fn save_pasted_attachment(
     dir: &std::path::Path,
     name: &str,
@@ -182,7 +186,8 @@ const PASTED_ATTACHMENT_MAX_TAKEN_FOLDERS: u32 = 1000;
 /// Deletes a pasted file once nothing needs it (taken out of the composer, or copied into its
 /// chat), with the folder it was saved in. Files anywhere else are left alone.
 pub(crate) fn remove_pasted_attachment(dir: &std::path::Path, path: &std::path::Path) {
-    if let Some(folder) = path.parent()
+    if !dir.is_symlink()
+        && let Some(folder) = path.parent()
         && folder.parent() == Some(dir)
         && let Err(err) = std::fs::remove_dir_all(folder)
         && err.kind() != std::io::ErrorKind::NotFound
@@ -201,6 +206,9 @@ pub(crate) fn remove_stale_pasted_attachments(
     now: i64,
     waiting: &[std::path::PathBuf],
 ) {
+    if dir.is_symlink() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -220,7 +228,9 @@ pub(crate) fn remove_stale_pasted_attachments(
 
 pub fn remove_chat_attachment(path: &std::path::Path) {
     chats().update(|s| s.chat_pending_attachments.retain(|a| a.path != path));
-    remove_pasted_attachment(&pasted_attachments_dir(), path);
+    if let Some(dir) = pasted_attachments_dir() {
+        remove_pasted_attachment(&dir, path);
+    }
 }
 
 /// The local path of a `file:` URL (percent-decoded); `None` for other URLs.

@@ -46,6 +46,7 @@ impl BrukHome {
     /// returns it.
     pub fn delete_working_files(&self) -> Vec<LeftBehind> {
         let mut left = Vec::new();
+        delete(&self.root().join(".pasted"), &mut left);
         let modules = self.modules_dir();
         if is_folder(&modules) {
             // One by one, so one that can't be deleted doesn't keep the others.

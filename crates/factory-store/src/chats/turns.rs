@@ -147,8 +147,13 @@ impl Chats {
         let id = format!("chat-{now}-{seq}");
         // Before there's a chat: a file that can't go with the message leaves no empty chat behind,
         // and the new chat's choices as they are.
-        let uploads = plan_chat_attachments(&core.chat_runtime_dir(&id), attachment_sources)
-            .map_err(ChatSendRefusal::Attachment)?;
+        let uploads = plan_chat_attachments(
+            &core
+                .chat_runtime_dir(&id)
+                .map_err(ChatSendRefusal::NotStarted)?,
+            attachment_sources,
+        )
+        .map_err(ChatSendRefusal::Attachment)?;
         let agent = self.chat_new_agent.clone();
         let agent_name = agent.as_deref().and_then(|reference| {
             let catalog = workflows
@@ -205,8 +210,13 @@ impl Chats {
         if !self.load_chat_transcript(core, chat_id) {
             return Err(ChatSendRefusal::TranscriptUnreadable);
         }
-        let uploads = plan_chat_attachments(&core.chat_runtime_dir(chat_id), attachment_sources)
-            .map_err(ChatSendRefusal::Attachment)?;
+        let uploads = plan_chat_attachments(
+            &core
+                .chat_runtime_dir(chat_id)
+                .map_err(ChatSendRefusal::NotStarted)?,
+            attachment_sources,
+        )
+        .map_err(ChatSendRefusal::Attachment)?;
         self.record_turn(
             core, settings, workflows, secrets, chat_id, text, uploads, now,
         )
@@ -243,7 +253,10 @@ impl Chats {
         if session.workspace == ChatWorkspace::Worktree && session.worktree.is_none() {
             // Named after the first message; the first turn creates it.
             session.worktree = Some(ChatWorktree {
-                path: core.chat_runtime_dir(chat_id).join("worktree"),
+                path: core
+                    .chat_runtime_dir(chat_id)
+                    .map_err(ChatSendRefusal::NotStarted)?
+                    .join("worktree"),
                 branch: chat_worktree_branch(&branch_prefix, &session.title, chat_id),
                 pruned: false,
             });
@@ -305,11 +318,11 @@ fn no_such_chat() -> ChatSendRefusal {
 }
 
 impl Core {
-    fn chat_runtime_dir(&self, chat_id: &str) -> std::path::PathBuf {
+    fn chat_runtime_dir(&self, chat_id: &str) -> Result<std::path::PathBuf, String> {
         self.home
             .as_ref()
-            .map(|home| home.chat_dir(chat_id))
-            .unwrap_or_else(|| std::env::temp_dir().join("bruk-chats").join(chat_id))
+            .and_then(|home| super::chat_directory(home, chat_id))
+            .ok_or_else(|| "This chat needs a folder in the active Bruk profile.".to_owned())
     }
 }
 
@@ -371,7 +384,7 @@ impl Chats {
             attachments: Vec::new(),
             working_dir,
             worktree,
-            runtime_dir: core.chat_runtime_dir(chat_id),
+            runtime_dir: core.chat_runtime_dir(chat_id)?,
             catalog,
             project_model_override: settings
                 .as_ref()
@@ -592,7 +605,11 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
         .attachments
         .iter()
         .map(|upload| upload.source.clone())
-        .filter(|source| source.parent().and_then(Path::parent) == Some(pasted_dir.as_path()))
+        .filter(|source| {
+            pasted_dir
+                .as_deref()
+                .is_some_and(|dir| source.parent().and_then(Path::parent) == Some(dir))
+        })
         .collect();
     // The turn is in this Bruk's work in flight until its end has been applied.
     let name = chats().with_untracked(|chats| {
@@ -806,8 +823,10 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                     break;
                 }
             }
-            for source in &pasted {
-                remove_pasted_attachment(&pasted_dir, source);
+            if let Some(dir) = pasted_dir {
+                for source in &pasted {
+                    remove_pasted_attachment(&dir, source);
+                }
             }
             if let Ok(mut reg) = chat_registry().lock() {
                 if reg

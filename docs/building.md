@@ -13,6 +13,38 @@
   lock files, toolchain, pnpm setup or CI setup, test every domain and module crate on Linux and
   the whole workspace on macOS.
 
+## Build identity
+
+`channels.json` defines both identities. The checked-in `build-channel` selects Dev for Cargo
+and Native Shell, independently of optimization, version and `unreleased`. The release job
+stamps its disposable checkout before building Bruk, including official prereleases.
+Keep the checked-in Native Shell settings aligned with Dev. Its bundle has no update feed,
+doesn't restore window bounds and uses the Dev identifier for ad hoc signing or the optional
+**Bruk Local Dev** certificate. Use `pnpm macos:setup-dev-cert` for a stable local signature.
+The [manual](../man/about/bruk-dev.md) covers profiles, folder ownership and account sharing.
+
+## Testing Bruk from a workflow
+
+Use `pnpm test:self-host` from a shell step or fake agent in a prepared checkout. It builds
+on first use. Pass `--build` after changing sources or if a previous package is stale.
+A receipt ties the signed Dev bundle to this checkout and its inputs. Each launch runs a
+private copy against a temporary home, a separate Git repository, fake providers and in-memory
+secrets. The child mounts the desktop on a headless engine, starts a workflow and checks
+its saved result and history. The final JSON line reports the channel, temporary profile,
+PID and result. The path is diagnostic and goes away after shutdown.
+
+Use `--timeout 120` to change the default 90-second launch-through-exit limit. Packaging has
+a separate 30-minute limit. Stop the step to cancel it. For an interactive launch use
+`pnpm package:run`. A fresh session isolates cooperating copies. Use a disposable macOS user
+or VM for untrusted code and for testing Release. Quit older builds before opening any of their
+folders since they may ignore locks.
+
+Before shipping, the macOS checks exercise a packaged Dev child from both parent profiles.
+`pnpm exec bash scripts/check-release-channel.sh` checks an ad hoc prerelease fixture beside
+the local package without publishing. Also check Dock and menu identities, notification
+routing and window restoration side by side in a disposable account. The publishing job
+still requires Developer ID, notarization and the configured updater keys.
+
 ## Tools
 
 - Xcode Command Line Tools.
@@ -82,7 +114,7 @@ After the move, drop that setting.
 
 `assets/InternetAccessPolicy.plist` is the Internet Access Policy Little Snitch shows for Bruk's
 connections: why Bruk makes each one and what denying it costs. The packaging tasks and the release
-workflow copy it to `Bruk.app/Contents/Resources` before the bundle is signed
+workflow copy it to the bundle's `Contents/Resources` before the bundle is signed
 (`scripts/add-internet-access-policy.sh`). Little Snitch only reads the policy of an app with an
 Apple-issued signature, so a local build, signed ad hoc or with the self-signed "Bruk Local Dev"
 certificate, doesn't show it: check it on a prerelease or an Apple Development build.

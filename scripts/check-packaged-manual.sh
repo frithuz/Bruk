@@ -6,17 +6,19 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
-ditto "$root/.nsh/out/Bruk.app" "$scratch/Bruk.app"
+bundle="Bruk Dev.app"
+ditto "$root/.nsh/out/$bundle" "$scratch/$bundle"
+export BRUK_TEST_EXE="$(python3 "$root/scripts/channel.py" verify dev "$scratch/$bundle")"
 cd "$scratch"
 scratch="$(pwd -P)"
 mkdir desktop client
-app="$scratch/Bruk.app/Contents/MacOS/Bruk"
+app="$BRUK_TEST_EXE"
 export BRUK_TEST_ROOT="$root"
 # Deny IPv4 and IPv6, including loopback, but keep local macOS IPC.
 export BRUK_TEST_PROFILE='(version 1) (allow default) (deny network* (local ip) (remote ip))
     (deny file-read* (subpath (param "CHECKOUT")))'
 echo "Testing $app"
-echo "In setup, open Documentation, search intake settings and browse Modules › Agent providers."
+echo "Open Documentation, search intake settings and browse Modules › Agent providers."
 echo "Compare Retry Step and automatic retries. Copy the example and paste the section reference."
 echo "Close and reopen just Documentation, then quit this copy of Bruk to run the stdio checks."
 env -u BRUK_HOME HOME="$scratch/desktop" CFFIXED_USER_HOME="$scratch/desktop" \
@@ -27,7 +29,7 @@ cat > offline <<'SH'
 #!/bin/sh
 dir="$(dirname "$0")"
 exec env HOME="$dir/client" CFFIXED_USER_HOME="$dir/client" \
-    sandbox-exec -D "CHECKOUT=$BRUK_TEST_ROOT" -p "$BRUK_TEST_PROFILE" "$dir/Bruk.app/Contents/MacOS/Bruk" "$@"
+    sandbox-exec -D "CHECKOUT=$BRUK_TEST_ROOT" -p "$BRUK_TEST_PROFILE" "$BRUK_TEST_EXE" "$@"
 SH
 chmod +x offline
 python3 "$root/scripts/check-mcp.py" "$scratch/offline" "${1:-0.0.0}"

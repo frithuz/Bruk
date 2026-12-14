@@ -111,7 +111,6 @@ pub use secrets::{
 };
 pub use step_context::{
     StepContextBundle, StepContextError, SubagentContextSpec, compile_step_context,
-    default_step_runtime_dir,
 };
 pub use storage::{
     ChatUsageRecord, PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError,

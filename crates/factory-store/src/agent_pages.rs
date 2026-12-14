@@ -1509,6 +1509,7 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
             let result = host_answer(result);
             open_pages_waiting();
             let mut signed_in = false;
+            let mut check_again = false;
             update_page(provider, |page| {
                 page.sign_in = None;
                 let name = page.name(provider);
@@ -1521,6 +1522,14 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
                                     Some(account) => format!("Signed in to {name} as {account}."),
                                     None => format!("Signed in to {name}."),
                                 });
+                            }
+                            AuthStatus::Unknown { .. } => {
+                                // A provider can attach an existing CLI account without a new
+                                // sign-in. Check again to replace a previous signed-out result.
+                                check_again = true;
+                                page.feedback = Some(format!(
+                                    "{name} will check this login when you start a run or chat."
+                                ));
                             }
                             _ => {
                                 page.error = Some(format!(
@@ -1547,6 +1556,8 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
                 // Signed in again: a sign-out a step or chat found that the check couldn't
                 // settle goes (BRUK-157).
                 settle_kept_sign_out(provider);
+            }
+            if signed_in || check_again {
                 refresh_agent_module_status(provider);
             }
         },

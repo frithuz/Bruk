@@ -53,7 +53,9 @@ use factory_workflows::{
     step_context::{StepContextBundle, StepContextError, StepMcpScope, compile_step_context},
 };
 
-use crate::chat_attachment::{ChatAttachment, ChatAttachmentUpload, stage_chat_attachments};
+use crate::chat_attachment::{
+    ChatAttachment, ChatAttachmentUpload, check_chat_subdirectory, stage_chat_attachments,
+};
 
 /// Title shown for a chat before its first message names it.
 pub const UNTITLED_CHAT_TITLE: &str = "New chat";
@@ -1951,10 +1953,16 @@ fn run_chat_turn(
     if control.is_stopped() {
         return Ok((ChatSessionStatus::Stopped, None));
     }
-    if let Err(err) = stage_chat_attachments(&request.attachments) {
+    if let Err(err) = stage_chat_attachments(&request.runtime_dir, &request.attachments) {
         return Ok((ChatSessionStatus::Failed, Some(err)));
     }
     if let Some(setup) = request.worktree.as_ref() {
+        if setup.path != request.runtime_dir.join("worktree") || setup.path != request.working_dir {
+            return Ok((
+                ChatSessionStatus::Failed,
+                Some("This worktree is outside the chat's folder.".into()),
+            ));
+        }
         match ensure_chat_worktree(setup) {
             Ok(Some(branch)) => {
                 let _ = tx.send(ChatEvent::WorktreeReady {
@@ -2026,6 +2034,7 @@ pub fn chat_worktree_branch(prefix: &str, title: &str, chat_id: &str) -> String 
 /// Which names are taken comes from asking git for each branch, not from reading its error
 /// messages, which are in the user's language.
 fn ensure_chat_worktree(setup: &ChatWorktreeSetup) -> Result<Option<String>, String> {
+    check_chat_subdirectory(&setup.path)?;
     if setup.path.join(".git").exists() {
         return Ok(None);
     }
@@ -2089,6 +2098,7 @@ pub fn remove_worktree_for_chat(
 ) -> Result<(), String> {
     use crate::chat_git::git_failure_kind;
 
+    check_chat_subdirectory(path)?;
     let common_dir = worktrees::git_common_dir(project_root).ok();
     let locked = |args: &[&str], timeout| {
         let git = || worktrees::locked_git(project_root, args, timeout);
@@ -3046,6 +3056,20 @@ mod tests {
             .any(|listed| {
                 std::fs::canonicalize(listed).unwrap_or_else(|_| PathBuf::from(listed)) == path
             })
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_does_not_let_one_chat_use_or_remove_anothers_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, _, setup) = chat_repo(temp.path(), "one");
+        ensure_chat_worktree(&setup).unwrap();
+        let (_, _, alias) = chat_repo(temp.path(), "two");
+        std::os::unix::fs::symlink(&setup.path, &alias.path).unwrap();
+        assert!(ensure_chat_worktree(&alias).is_err());
+        assert!(remove_chat_worktree(&repo, &alias.path).is_err());
+        assert!(registered(&repo, &setup.path));
+        assert!(setup.path.join(".git").exists());
     }
 
     #[test]

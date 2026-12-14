@@ -7,6 +7,10 @@ sessions in a private Codex home in the module's data folder.
 
 ## Signing in
 
+Bruk and named Bruk Dev profiles can link to the same Codex CLI login. Each keeps its own
+settings, sessions and link. A login you created inside another Bruk profile stays there.
+In a fresh Bruk Dev session, sign in separately with ChatGPT or an OpenAI API key.
+
 When your Codex keeps its login in a file, Bruk links your existing Codex login into its private
 home (**Use your Codex login**). It looks for `auth.json` in `$CODEX_HOME`, when Bruk's own
 environment sets it, and then in `~/.codex`, and links the first it finds. Bruk opened from the
@@ -26,7 +30,8 @@ Codex keep sharing one file. An older Codex can replace the link with a file of 
 refreshes; Bruk still counts that file as your login. Bruk's **Sign Out** only removes the link, or
 that file: Codex's own logout would revoke your tokens, so you stay signed in to Codex everywhere
 else. Once you've signed out of it, Bruk links your login again only when you choose **Use your
-Codex login**.
+Codex login**. Removing Codex or resetting settings in this profile disconnects the link in
+the same way. A separate login made inside Bruk stays until you sign out or reset Bruk.
 
 A sign-in that doesn't finish (a device code left unentered, say) says that Codex didn't finish
 signing in, and nothing waits for it. When a step or chat reply finds Codex's tokens revoked or

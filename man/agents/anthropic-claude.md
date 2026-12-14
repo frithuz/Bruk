@@ -5,14 +5,16 @@ The Claude module (`bruk.claude`) runs the ACP Registry's `claude-acp` entry, th
 
 ## Signing in
 
-Claude runs with a private config folder in its module's data folder, so its login is its own,
-apart from Claude Code's. It signs in:
+Each profile has its own Claude config folder. Sign in separately in Bruk and each Bruk Dev
+profile. Claude Code's login and settings stay in Claude Code. Choose a method in Settings ›
+Providers › Claude.
 
-- with a Claude subscription or an Anthropic Console account, through Claude's own browser login;
-- with an Anthropic API key, kept in the Keychain;
-- through Amazon Bedrock or Google Vertex AI, with the region, AWS profile and Google Cloud project
-  on its settings page, once you've signed in with the AWS CLI or
-  `gcloud auth application-default login`.
+- Use a Claude subscription or Anthropic Console account through Claude's browser login.
+- Enter an Anthropic API key. Bruk saves it in the Keychain for this profile. A fresh Bruk Dev
+  session keeps it in memory until you quit.
+- In Bruk or a named Bruk Dev profile, use Amazon Bedrock or Google Vertex AI. After signing
+  in with the AWS CLI or `gcloud auth application-default login`, fill in the region, AWS profile
+  or Google Cloud project on Claude's settings page. Profiles can use the same cloud account.
 
 Each sign-in replaces the one before it, a kept key included. **Sign Out** signs Claude's own login
 out and deletes a kept key; your Claude Code, AWS and Google logins aren't touched. Removing Claude

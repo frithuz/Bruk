@@ -91,7 +91,7 @@ mod version;
 pub mod views;
 
 pub use cancel::{CancelRegistration, CancelToken};
-pub use context::{HostInfo, HostServices, ModuleContext};
+pub use context::{HostInfo, HostServices, ModuleContext, ProviderLogins};
 pub use error::ModuleError;
 pub use id::{
     AgentProviderId, CommandId, IdError, IssueSourceId, MAX_ID_LEN, ModuleId, StatusBarItemId,

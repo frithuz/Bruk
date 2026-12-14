@@ -102,6 +102,7 @@ pub fn confirm_database_moved() {
         })
     });
     if confirmed {
+        crate::host::start_module_host();
         finish_database_path_change_in_background(true);
     }
 }
@@ -152,6 +153,7 @@ pub fn confirm_database_cloned() {
         })
     });
     if confirmed {
+        crate::host::start_module_host();
         finish_database_path_change_in_background(false);
     }
 }

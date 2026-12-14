@@ -33,7 +33,7 @@ fn regular(file: &Path) -> Result<bool, Unavailable> {
 
 impl Saved {
     pub fn system() -> Self {
-        Self(factory_config::bruk_home::resolve_system_home().map(|h| h.database_path().to_owned()))
+        Self(factory_config::profile::existing_release_database().ok())
     }
 
     fn read<T>(
@@ -41,6 +41,7 @@ impl Saved {
         query: impl FnOnce(&Connection) -> Result<T, Unavailable>,
     ) -> Result<T, Unavailable> {
         let db = self.0.as_deref().ok_or(Unavailable)?;
+        factory_types::self_host::database(db);
         if !regular(db)? || regular(&db.with_extension("db-journal"))? {
             return Err(Unavailable);
         }

@@ -1,13 +1,10 @@
 {
-  "name": "Bruk",
-  "id": "dev.frithuz.bruk",
+  "name": "Bruk Dev",
+  "id": "dev.frithuz.bruk.dev",
   "version": "0.0.0",
   "build": 1,
-  "icon": "assets/icon.png",
+  "icon": "assets/icon-dev.png",
   "appearance": "system",
-  "updater": {
-    "github": "frithuz/Bruk"
-  },
   "rust": "crates/factory-app",
   "root": "App",
   "window": {
@@ -19,7 +16,7 @@
       "width": 960,
       "height": 640
     },
-    "restoreBounds": true
+    "restoreBounds": false
   },
   "macos": {
     "infoPlist": {

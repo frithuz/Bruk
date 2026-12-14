@@ -1,5 +1,6 @@
 //! Updating Bruk itself: checking for, downloading and installing a new version.
 
+use factory_updater::updates_enabled;
 use nsh_core::prelude::*;
 
 use crate::in_flight::work_in_flight;
@@ -8,6 +9,9 @@ use crate::shell::shell;
 use crate::state::core;
 
 pub fn check_bruk_update() {
+    if !updates_enabled() {
+        return;
+    }
     shell().update(|s| {
         s.status_message = Some(
             "Bruk 1.0.0 (data schema 8) is available in Software Update — install to resume syncing gpu-01."
@@ -67,13 +71,14 @@ fn updater() -> Signal<Updater> {
 /// Whether an update is being downloaded or installed, which a reset waits for: it deletes what
 /// was downloaded.
 pub(crate) fn update_under_way() -> bool {
-    updater().with_untracked(|u| {
-        matches!(
-            u.state,
-            factory_updater::UpdaterState::Downloading { .. }
-                | factory_updater::UpdaterState::Installing { .. }
-        )
-    })
+    updates_enabled()
+        && updater().with_untracked(|u| {
+            matches!(
+                u.state,
+                factory_updater::UpdaterState::Downloading { .. }
+                    | factory_updater::UpdaterState::Installing { .. }
+            )
+        })
 }
 
 /// Forgets the update found or downloaded, for a reset, which deletes what was downloaded.
@@ -82,11 +87,15 @@ pub(crate) fn forget_everything() {
 }
 
 pub fn updater_state() -> factory_updater::UpdaterState {
-    updater().with(|u| u.state.clone())
+    if updates_enabled() {
+        updater().with(|u| u.state.clone())
+    } else {
+        factory_updater::UpdaterState::Unavailable(factory_updater::DEV_BUILD_REASON.to_owned())
+    }
 }
 
 pub fn updater_banner_visible() -> bool {
-    updater().with(Updater::banner_visible)
+    updates_enabled() && updater().with(Updater::banner_visible)
 }
 
 pub fn dismiss_updater_banner() {
@@ -98,8 +107,8 @@ pub fn dismiss_updater_banner() {
 /// Checks GitHub Releases in the background on startup when auto-checks are enabled and Bruk
 /// is running from a packaged `.app` bundle. Never runs in dev builds, Demo Mode, or tests.
 pub(crate) fn maybe_check_for_updates_on_launch() {
-    let should_check = core()
-        .with_untracked(|s| !s.demo_mode && s.preferences.general.auto_check_updates)
+    let should_check = updates_enabled()
+        && core().with_untracked(|s| !s.demo_mode && s.preferences.general.auto_check_updates)
         && !updater().with_untracked(|u| u.state.is_busy());
     if !should_check || !factory_updater::has_packaged_updater_config() {
         return;
@@ -109,7 +118,9 @@ pub(crate) fn maybe_check_for_updates_on_launch() {
 
 /// Triggers an explicit user-initiated check for updates.
 pub fn check_for_updates() {
-    run_update_check(false);
+    if updates_enabled() {
+        run_update_check(false);
+    }
 }
 
 fn run_update_check(silent: bool) {
@@ -168,6 +179,9 @@ fn run_update_check(silent: bool) {
 
 /// Downloads and verifies the currently available release archive on a background thread.
 pub fn download_available_update() {
+    if !updates_enabled() {
+        return;
+    }
     let update = {
         let mut target = None;
         updater().update(|u| {
@@ -253,6 +267,9 @@ pub fn download_available_update() {
 
 /// Installs a downloaded update archive over the running `Bruk.app` and restarts the app.
 pub fn install_and_restart_update() {
+    if !updates_enabled() {
+        return;
+    }
     let pending = {
         let mut target = None;
         updater().update(|u| {
@@ -304,6 +321,9 @@ pub fn install_and_restart_update() {
 
 /// Unpacks and verifies the downloaded update now so it swaps in automatically when Bruk quits.
 pub fn stage_update_for_quit() {
+    if !updates_enabled() {
+        return;
+    }
     let pending = {
         let mut target = None;
         updater().update(|u| {
@@ -378,6 +398,9 @@ fn start_renamed_app(bundle: &std::path::Path) {
 /// Opens the release download URL in the user's default browser when in-place replacement is
 /// unavailable (e.g. App Translocation or read-only install directory).
 pub fn open_update_download_url() {
+    if !updates_enabled() {
+        return;
+    }
     let url = updater().with_untracked(|u| match &u.state {
         factory_updater::UpdaterState::Available(update) => Some(update.url.clone()),
         _ => None,
@@ -403,5 +426,57 @@ fn failure_kind(error: &str) -> &'static str {
         e if e.starts_with("Refusing insecure update URL:") => "insecure_url",
         e if e.starts_with("Could not stage update") => "staging",
         _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forced_actions_and_copied_states_do_nothing_in_dev() {
+        if updates_enabled() {
+            return;
+        }
+        let runtime = nsh_core::element::Runtime::default();
+        let _scope = runtime.enter();
+        // None of the entry points should start a worker, open a URL or schedule a restart.
+        for state in [
+            factory_updater::UpdaterState::Available(factory_updater::AvailableUpdate {
+                version: "1.0".into(),
+                notes: None,
+                url: "https://invalid.invalid".into(),
+                sha256: None,
+                size: None,
+                can_install: true,
+                install_blocked_reason: None,
+            }),
+            factory_updater::UpdaterState::ReadyToRestart {
+                version: "1.0".into(),
+                notes: None,
+                archive_path: "sentinel".into(),
+            },
+            factory_updater::UpdaterState::StagedOnQuit {
+                version: "1.0".into(),
+            },
+        ] {
+            updater().update(|u| u.state = state.clone());
+            assert!(!updater_banner_visible());
+            assert!(matches!(
+                updater_state(),
+                factory_updater::UpdaterState::Unavailable(_)
+            ));
+            check_for_updates();
+            download_available_update();
+            stage_update_for_quit();
+            install_and_restart_update();
+            restart_for_staged_update();
+            open_update_download_url();
+            finish_staged_update();
+            updater().with_untracked(|u| {
+                assert_eq!(u.state, state);
+                assert!(!u.restarting);
+            });
+        }
     }
 }

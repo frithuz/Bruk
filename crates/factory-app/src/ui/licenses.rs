@@ -141,7 +141,7 @@ pub(crate) fn licenses_window() -> impl IntoElement {
         .parent(store::MAIN_WINDOW_ID)
         .default_size(Size::new(px(880.0), px(660.0)))
         .default_position(WindowPosition::ParentCenter)
-        .title("Licenses")
+        .title(factory_store::window_title("Licenses"))
         .attributes(attrs)
         .open(|| state().with(|s| s.open))
         .on_open_change(|change| {

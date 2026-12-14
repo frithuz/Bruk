@@ -328,7 +328,7 @@ fn stop_and_delete(sign_out: bool) {
 
     let job = work_in_flight().start("resetting Bruk");
     let deletion = Deletion {
-        home: home.clone(),
+        home,
         db,
         store: Arc::clone(&store),
         host: slot.clone(),
@@ -350,7 +350,7 @@ fn stop_and_delete(sign_out: bool) {
                     "The reset stopped: {panicked}. Reset Bruk again to finish."
                 )))
             });
-            finish(deleted, home, opened, path_lookup, store);
+            finish(deleted, opened, path_lookup, store);
         },
     );
 }
@@ -359,7 +359,6 @@ fn stop_and_delete(sign_out: bool) {
 /// why it isn't.
 fn finish(
     deleted: Result<(), ResetFailure>,
-    home: BrukHome,
     opened: Option<OpenedFrom>,
     path_lookup: PathLookup,
     store: Arc<dyn SecretStore>,
@@ -375,7 +374,10 @@ fn finish(
             reset().set(Reset::default());
         }
         Err(failure) => {
-            install_state(AppState::from_home(home, path_lookup, store));
+            install_state(match opened {
+                Some(opened) => opened.open(path_lookup, store),
+                None => AppState::without_home(path_lookup, store),
+            });
             stopped(failure);
             open_preferences_tab(PreferencesTab::Advanced);
         }
@@ -433,6 +435,13 @@ impl Deletion {
         crate::chats::saves::flush();
         crate::runs::history::flush();
 
+        if let Some(OpenedFrom::Desktop(launch)) = &self.opened
+            && let Some(profile) = launch.profile()
+        {
+            profile
+                .validate()
+                .map_err(|err| ResetFailure::new(err.to_string()))?;
+        }
         if self.sign_out {
             self.sign_agents_out()?;
         }
@@ -474,12 +483,14 @@ impl Deletion {
     /// Deletes what Bruk keeps in files: the database once nothing else is left.
     fn delete_files(&self) -> Result<(), ResetFailure> {
         let environment = match &self.opened {
-            Some(OpenedFrom::Environment(environment)) => Some(environment),
+            Some(OpenedFrom::Desktop(launch)) => launch.release_environment(),
             // Given a database, Bruk has no remembered folder, and its caches are another's.
             Some(OpenedFrom::Database(_)) | None => None,
         };
         let mut left = self.home.delete_working_files();
-        if let Err(err) = crate::folder_icon::take_off(self.home.root()) {
+        if environment.is_some()
+            && let Err(err) = crate::folder_icon::take_off(self.home.root())
+        {
             // Not worth stopping for: it holds nothing, and Finder can take it off.
             log::warn!(target: "bruk::app", "reset.folder_icon_left err={err}");
         }
@@ -620,6 +631,10 @@ mod tests {
     /// What a reset deletes of the platform's cache folder is where updates are downloaded to.
     #[test]
     fn downloaded_updates_are_in_the_cache_folder_a_reset_deletes() {
+        if !factory_types::Channel::current().updates_enabled() {
+            assert!(factory_updater::updates_cache_dir().is_err());
+            return;
+        }
         let updates = factory_updater::updates_cache_dir().unwrap();
         let environment = HomeEnvironment::system().unwrap();
         assert!(

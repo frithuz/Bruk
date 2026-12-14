@@ -373,9 +373,19 @@ impl StorageError {
 pub struct ProjectDatabase {
     conn: Connection,
     path: Option<PathBuf>,
+    // Background saves may outlive the view. Retain ownership until SQLite closes.
+    profile: Option<factory_config::profile::Profile>,
 }
 
 impl ProjectDatabase {
+    /// Opens a desktop-owned database. All connections in one app share the same lease.
+    pub fn open_profile(profile: &factory_config::profile::Profile) -> Result<Self, StorageError> {
+        profile.validate()?;
+        let mut db = Self::open_home(profile.home())?;
+        db.profile = Some(profile.clone());
+        Ok(db)
+    }
+
     /// Opens (creating if needed) `bruk.db` in a Bruk folder, creating the folder layout too.
     pub fn open_home(home: &BrukHome) -> Result<Self, StorageError> {
         home.ensure_layout()?;
@@ -385,6 +395,7 @@ impl ProjectDatabase {
     /// Opens (creating parent directories and schema if needed) a SQLite database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref().to_path_buf();
+        factory_types::self_host::database(&path);
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -397,6 +408,7 @@ impl ProjectDatabase {
         let db = Self {
             conn,
             path: Some(path.clone()),
+            profile: None,
         };
         db.init_schema()?;
         db.ensure_unique_project_names()?;
@@ -408,7 +420,11 @@ impl ProjectDatabase {
     /// Opens an ephemeral in-memory SQLite database (useful for tests).
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        let db = Self { conn, path: None };
+        let db = Self {
+            conn,
+            path: None,
+            profile: None,
+        };
         db.init_schema()?;
         db.ensure_unique_project_names()?;
         db.retire_openrouter_secrets()?;
@@ -425,9 +441,41 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// The desktop owner until the connection is closed. In-memory databases and
+    /// explicit test paths have no desktop profile.
+    pub fn profile(&self) -> Option<&factory_config::profile::Profile> {
+        self.profile.as_ref()
+    }
+
     /// Returns the filesystem path of the SQLite database, if file-backed.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Check a retired session without migrating it, running recovery or opening secrets.
+    /// Unknown schemas, failed reads and any remaining work all mean retain the folder.
+    pub fn session_is_empty(profile: &factory_config::profile::Profile) -> bool {
+        factory_types::self_host::database(profile.home().database_path());
+        if !profile.is_fresh() || profile.validate().is_err() {
+            return false;
+        }
+        let path = profile.home().database_path();
+        if matches!(path.try_exists(), Ok(false)) {
+            return !["bruk.db-wal", "bruk.db-shm", "bruk.db-journal"]
+                .iter()
+                .any(|name| !matches!(profile.home().root().join(name).try_exists(), Ok(false)));
+        }
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM projects)
+                    AND NOT EXISTS (SELECT 1 FROM workflow_runs)
+                    AND NOT EXISTS (SELECT 1 FROM chat_sessions)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .unwrap_or(false)
     }
 
     /// Renames projects that share a name (older databases allowed it) to `name (2)`,
@@ -3659,6 +3707,60 @@ mod tests {
     }
 
     #[test]
+    fn dev_migrates_only_its_own_database_and_retains_ownership_until_close() {
+        use factory_config::profile::{Launch, MARKER_FILE};
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("Bruk Dev");
+        let old_home = temp.path().join("Bruk");
+        std::fs::create_dir(&old_home).unwrap();
+        let old = old_home.join("bruk.db");
+        let previous = Connection::open(&old).unwrap();
+        previous
+            .execute_batch(
+                "CREATE TABLE sentinel(id INTEGER PRIMARY KEY); INSERT INTO sentinel VALUES (123)",
+            )
+            .unwrap();
+        let before = std::fs::read(&old).unwrap();
+        let open = || Launch::isolated_dev(&base, Some("Test"));
+        let launch = open().unwrap();
+        let profile = launch.profile().unwrap();
+        let mut first = ProjectDatabase::open_profile(profile).unwrap();
+        let second = ProjectDatabase::open_profile(profile).unwrap();
+        let identity = first.ensure_db_instance_id().unwrap();
+        assert_eq!(second.ensure_db_instance_id().unwrap(), identity);
+        first
+            .register_project("one", "/fixture", "main", "")
+            .unwrap();
+        let marker = profile.home().root().join(MARKER_FILE);
+        let original = std::fs::read(&marker).unwrap();
+        std::fs::write(&marker, b"release\n").unwrap();
+        assert!(ProjectDatabase::open_profile(profile).is_err());
+        std::fs::write(&marker, original).unwrap();
+        drop(launch);
+        assert!(open().is_err());
+        first.close_file().unwrap();
+        assert!(open().is_err());
+        drop(second);
+        let launch = open().unwrap();
+        let reopened = ProjectDatabase::open_profile(launch.profile().unwrap()).unwrap();
+        assert_eq!(reopened.ensure_db_instance_id().unwrap(), identity);
+        assert_eq!(reopened.list_projects().unwrap()[0].name, "one");
+        assert_eq!(
+            previous
+                .query_row("SELECT id FROM sentinel", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            123
+        );
+        assert_eq!(
+            previous
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read(old).unwrap(), before);
+    }
+
+    #[test]
     fn opens_bruk_db_inside_home() {
         let temp = TempDir::new().unwrap();
         let home = BrukHome::at(temp.path().join("Bruk"));
@@ -4844,6 +4946,7 @@ mod tests {
         let db = ProjectDatabase {
             conn: Connection::open_in_memory().unwrap(),
             path: None,
+            profile: None,
         };
 
         assert!(

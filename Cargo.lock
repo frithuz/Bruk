@@ -1441,6 +1441,7 @@ dependencies = [
  "factory-updater",
  "factory-workflow-runtime",
  "factory-workflows",
+ "log",
  "nsh-base",
  "nsh-core",
  "nsh-engine",
@@ -1480,6 +1481,7 @@ dependencies = [
  "factory-module-api",
  "factory-secrets",
  "factory-types",
+ "libc",
  "log",
  "secrecy",
  "serde",
@@ -1487,6 +1489,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -1510,9 +1513,6 @@ name = "factory-desktop"
 version = "0.0.0"
 dependencies = [
  "factory-app",
- "factory-licenses",
- "factory-mcp",
- "factory-modules",
  "nsh-platform-macos",
 ]
 
@@ -1565,6 +1565,7 @@ dependencies = [
  "cc",
  "env_logger",
  "factory-flags",
+ "factory-types",
  "log",
 ]
 
@@ -1987,6 +1988,7 @@ name = "factory-updater"
 version = "0.0.0"
 dependencies = [
  "dirs",
+ "factory-types",
  "flate2",
  "log",
  "nsh-updater",

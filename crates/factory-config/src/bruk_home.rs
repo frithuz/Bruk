@@ -13,7 +13,8 @@
 //! External projects (clones that already exist elsewhere on disk) stay where they are;
 //! Bruk only records their path in `bruk.db`.
 //!
-//! The folder location resolves in this order:
+//! These paths are shared by all profiles. Desktop startup uses [`crate::profile::Launch`].
+//! Only Release consults a folder location, in this order:
 //! 1. The `BRUK_HOME` environment variable.
 //! 2. The location remembered from first-launch setup, stored as a single line in
 //!    `<platform config dir>/Bruk/location`. This file is only written when the user picks
@@ -58,6 +59,18 @@ const CACHE_DIR_NAME: &str = "dev.frithuz.bruk";
 /// Errors raised while resolving or preparing the Bruk folder.
 #[derive(Debug, Error)]
 pub enum HomeError {
+    #[error("Cannot open {profile} at '{path}': {reason}")]
+    Profile {
+        profile: String,
+        path: PathBuf,
+        reason: String,
+    },
+    #[error(
+        "A Dev profile name must be one name (letters, numbers, spaces, dots, underscores or dashes), without a leading dash or dot or surrounding whitespace."
+    )]
+    InvalidProfileName,
+    #[error("Bruk only accepts --dev-profile in a Bruk Dev build.")]
+    ReleaseProfile,
     #[error("could not determine your home folder")]
     HomeDirUnavailable,
     #[error("could not determine the application support folder")]
@@ -74,7 +87,7 @@ pub enum HomeError {
         #[source]
         source: io::Error,
     },
-    #[error("failed to remember the Bruk folder location in '{path}': {source}")]
+    #[error("Cannot access the Bruk folder location in '{path}': {source}")]
     Locator {
         path: PathBuf,
         #[source]
@@ -235,26 +248,60 @@ impl HomeEnvironment {
         })
     }
 
-    /// The folder remembered from a previous setup, if the locator file names one.
-    pub fn remembered_root(&self) -> Option<PathBuf> {
+    fn locator_error(&self, source: io::Error) -> HomeError {
+        HomeError::Locator {
+            path: self.locator_path.clone(),
+            source,
+        }
+    }
+
+    fn check_locator_file(&self) -> io::Result<()> {
+        factory_types::self_host::external("Release locator");
+        if let Some(parent) = self.locator_path.parent()
+            && parent.is_symlink()
+        {
+            return Err(io::Error::other("The location folder is a link."));
+        }
+        let meta = match self.locator_path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+            return Err(io::Error::other("The location file has other links."));
+        }
+        if !meta.is_file() {
+            return Err(io::Error::other("Expected a regular location file."));
+        }
+        Ok(())
+    }
+
+    /// Desktop startup and read-only lookup fail closed on ambiguous locations.
+    pub(crate) fn checked_locator(&self) -> Result<Option<PathBuf>, HomeError> {
+        self.check_locator_file()
+            .map_err(|err| self.locator_error(err))?;
         let raw = match fs::read_to_string(&self.locator_path) {
             Ok(raw) => raw,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(err) => {
-                log::warn!(target: "bruk::storage", "bruk_home.locator_read_failed err={err} fallback=default");
-                return None;
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(self.locator_error(err)),
         };
-        let path = raw
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(PathBuf::from);
-        if path.as_ref().is_some_and(|path| path.is_absolute()) {
-            return path;
+        let mut lines = raw.lines().map(str::trim).filter(|s| !s.is_empty());
+        let root = PathBuf::from(lines.next().unwrap_or_default());
+        if !root.is_absolute() || lines.next().is_some() {
+            return Err(
+                self.locator_error(io::Error::other("Expected a single absolute Bruk folder."))
+            );
         }
-        log::warn!(target: "bruk::storage", "bruk_home.locator_read_failed err=invalid_path fallback=default");
-        None
+        Ok(Some(root))
+    }
+
+    /// The folder remembered from a previous setup, if the locator file names one.
+    pub fn remembered_root(&self) -> Option<PathBuf> {
+        self.checked_locator().unwrap_or_else(|err| {
+            log::warn!(target: "bruk::storage", "bruk_home.locator_read_failed err={err} fallback=default");
+            None
+        })
     }
 
     /// Decides which folder to open, or that first-launch setup is needed.
@@ -288,8 +335,12 @@ impl HomeEnvironment {
         (resolution, source)
     }
 
-    /// Completes first-launch setup for the folder typed or picked by the user.
+    /// Completes setup without keeping the folder open, for tools and fixtures.
     pub fn set_up(&self, root_input: &str) -> Result<HomeSetup, HomeError> {
+        crate::profile::Launch::set_up(self, root_input, true).map(|(_, setup)| setup)
+    }
+
+    pub(crate) fn setup_root(&self, root_input: &str) -> Result<PathBuf, HomeError> {
         let trimmed = root_input.trim();
         if trimmed.is_empty() {
             return Err(HomeError::EmptyPath);
@@ -302,27 +353,18 @@ impl HomeEnvironment {
             return Err(HomeError::NotADirectory(root));
         }
 
-        let home = BrukHome::at(root.clone());
-        let adopted_existing = home.is_initialized();
-        home.ensure_layout()?;
-
-        self.remember_root(&root)?;
-        log::info!(
-            "bruk_home.set_up root={} adopted_existing={adopted_existing}",
-            root.display()
-        );
-        Ok(HomeSetup {
-            home,
-            adopted_existing,
-        })
+        Ok(root)
     }
 
     /// Remembers `root` as the folder to open, as first-launch setup does.
     pub fn remember_root(&self, root: &Path) -> Result<(), HomeError> {
-        let locator_error = |source| HomeError::Locator {
-            path: self.locator_path.clone(),
-            source,
-        };
+        let locator_error = |source| self.locator_error(source);
+        self.check_locator_file().map_err(locator_error)?;
+        if !root.is_absolute() || root.to_string_lossy().contains(['\n', '\r']) {
+            return Err(locator_error(io::Error::other(
+                "Expected a single absolute Bruk folder.",
+            )));
+        }
         if root == self.default_root {
             // The default folder is found without a locator; drop any stale one.
             return match fs::remove_file(&self.locator_path) {

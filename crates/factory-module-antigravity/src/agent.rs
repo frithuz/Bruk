@@ -13,8 +13,8 @@ use factory_module_api::{
     AgentProviderId, CancelToken, ModuleContext, ModuleError, ProgressSink,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
-        AgentSessionCallbacks, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
-        InstallStatus, PromptCapabilities, SessionStartRequest, SignInRequest,
+        AgentSessionCallbacks, AgentStatus, AuthEventSink, AuthMethod, AuthMethodKind, AuthStatus,
+        InstallRequest, InstallStatus, PromptCapabilities, SessionStartRequest, SignInRequest,
     },
     services::ProcessEnvMode,
     settings::{Notice, NoticeTone, SettingsSchema},
@@ -30,6 +30,32 @@ use crate::{
     session::AntigravitySession,
     settings,
 };
+
+/// The CLI stores its credential separately from the choice of method in GEMINI_HOME.
+/// Offer local attachment without authenticating or reading another profile's settings.
+pub(crate) const USE_CLI: &str = "bruk-use-cli-login";
+
+fn require_shared(ctx: &ModuleContext) -> Result<(), ModuleError> {
+    if ctx.host().provider_logins.allows_shared() {
+        Ok(())
+    } else {
+        Err(ModuleError::denied(
+            "Antigravity uses a shared CLI account. Open a named Bruk Dev profile to use it.",
+        ))
+    }
+}
+
+fn methods(connection: &AcpConnection) -> Vec<AuthMethod> {
+    let mut methods = sign_in::methods(connection.agent_info());
+    if methods
+        .iter()
+        .any(|method| method.id == sign_in::GOOGLE_LOGIN)
+    {
+        methods.push(AuthMethod::new(USE_CLI, "Use Antigravity CLI login", AuthMethodKind::Other)
+            .with_description("Try an existing Google login on this Mac. Sign Out also signs out other apps that share this login."));
+    }
+    methods
+}
 
 /// Size of the 1.5.27 Apple silicon archive, for the download preview.
 const ESTIMATED_DOWNLOAD_BYTES: u64 = 87 * 1024 * 1024;
@@ -139,7 +165,7 @@ impl AntigravityAgent {
         connection: &AcpConnection,
         cancel: &CancelToken,
     ) -> Result<AuthStatus, AgentError> {
-        let methods = sign_in::methods(connection.agent_info());
+        let methods = methods(connection);
         let method = home.auth_type();
         if connection.agent_info().auth_status
             && let Some(status) = connection.auth_status(AUTH_STATUS_WAIT, cancel)?
@@ -265,7 +291,8 @@ impl AgentProvider for AntigravityAgent {
                 "Ag",
             )
             .with_description("Google Antigravity CLI over the Agent Client Protocol (agy acp).")
-            .with_capabilities(capabilities),
+            .with_capabilities(capabilities)
+            .with_removal_note("Bruk forgets this profile’s Antigravity sign-in method. Apps sharing the CLI login stay signed in."),
             AgentDescriptor::with_caveat,
         )
     }
@@ -281,8 +308,13 @@ impl AgentProvider for AntigravityAgent {
     }
 
     fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        if let Err(err) = factory_acp::sign_in::require_live(ctx) {
+            return Ok(factory_acp::sign_in::unavailable(err.to_string()));
+        }
         let install = self.installer.status(ctx);
-        let auth = if install.usable_version().is_some() {
+        let auth = if let Err(err) = require_shared(ctx) {
+            AuthStatus::needs_sign_in(err.to_string(), [])
+        } else if install.usable_version().is_some() {
             self.auth_status(ctx)
                 .inspect_err(|err| {
                     ctx.log().warn(
@@ -313,6 +345,7 @@ impl AgentProvider for AntigravityAgent {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<InstallStatus, ModuleError> {
+        factory_acp::sign_in::require_live(ctx)?;
         self.installer
             .install_or_update(ctx, request, progress, cancel)
     }
@@ -339,9 +372,10 @@ impl AgentProvider for AntigravityAgent {
         events: &dyn AuthEventSink,
         cancel: &CancelToken,
     ) -> Result<AuthStatus, ModuleError> {
+        require_shared(ctx)?;
         let home = GeminiHome::prepare(ctx, cancel)?;
         let running = self.connect(ctx, &home, None, cancel)?;
-        let methods = sign_in::methods(running.connection.agent_info());
+        let methods = methods(&running.connection);
         if !methods.iter().any(|method| method.id == request.method_id) {
             return Err(ModuleError::unsupported(format!(
                 "signing in to Antigravity with `{}`",
@@ -349,6 +383,12 @@ impl AgentProvider for AntigravityAgent {
             )));
         }
         self.proof.renew();
+        if request.method_id == USE_CLI {
+            // Selecting the CLI's Google login is local. The CLI may not support auth/status,
+            // so never report success until the adapter confirms it or a turn succeeds.
+            home.lock(cancel)?.remember_sign_in(sign_in::GOOGLE_LOGIN)?;
+            return Ok(login::unproven(methods));
+        }
         let status = running.connection.sign_in(
             &request.method_id,
             SignInOptions::new(Some(request.timeout())),
@@ -371,6 +411,7 @@ impl AgentProvider for AntigravityAgent {
     /// ACP `logout`, which removes the login from the keychain (for every app that runs this
     /// server), then forgets the method.
     fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
+        require_shared(ctx)?;
         let cancel = CancelToken::new();
         let home = GeminiHome::prepare(ctx, &cancel)?;
         let running = self.connect(ctx, &home, None, &cancel)?;
@@ -381,9 +422,17 @@ impl AgentProvider for AntigravityAgent {
         );
         self.proof.renew();
         home.lock(&cancel)?.forget_sign_in()?;
-        Ok(AuthStatus::signed_out(sign_in::methods(
-            running.connection.agent_info(),
-        )))
+        Ok(AuthStatus::signed_out(methods(&running.connection)))
+    }
+
+    fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        if ctx.host().provider_logins.allows_shared() {
+            self.proof.renew();
+            GeminiHome::locate(ctx)?
+                .lock(&CancelToken::new())?
+                .forget_sign_in()?;
+        }
+        Ok(())
     }
 
     fn open_session(
@@ -393,6 +442,7 @@ impl AgentProvider for AntigravityAgent {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        require_shared(ctx)?;
         let launch = self.installer.launch(ctx)?;
         let home = GeminiHome::prepare(ctx, cancel)?;
         // A login it can't refresh makes it start a Google sign-in by itself: it gets no browser to

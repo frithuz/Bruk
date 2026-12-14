@@ -846,7 +846,7 @@ fn account_card(provider: &AgentProviderId, shown: &AccountShown, ui: AgentModul
             name,
             account_label.as_deref(),
             plan.as_deref(),
-            *shared_machine_wide,
+            *shared_machine_wide || capabilities.machine_wide_login,
             *linked_login,
             shown.signing_out,
             ui,
@@ -856,6 +856,9 @@ fn account_card(provider: &AgentProviderId, shown: &AccountShown, ui: AgentModul
             // What the login lacks, when the module says (a cloud sign-in missing a setting).
             if let Some(reason) = reason {
                 card = card.child(muted_row(reason));
+                if methods.is_empty() {
+                    return card;
+                }
             }
             sign_in_methods(provider, card, shown.installed, methods, name, ui)
         }
@@ -910,6 +913,16 @@ fn signed_in(
             .child(card_divider())
             .child(value_row("Plan", plan.to_owned(), false));
     }
+    let scope = if linked_login {
+        "Linked CLI login"
+    } else if shared_machine_wide {
+        "Shared across apps"
+    } else {
+        "This profile"
+    };
+    card = card
+        .child(card_divider())
+        .child(value_row("Sign-in scope", scope.to_owned(), false));
     let note = if linked_login {
         Some(format!(
             "Bruk uses your own {name} login, linked into its folder rather than copied."

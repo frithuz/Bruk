@@ -1,6 +1,9 @@
 # Projects and the Bruk folder
 
-Everything Bruk stores lives in one folder, `~/Bruk` by default:
+Bruk keeps projects and history in one folder, `~/Bruk` by default.
+[Bruk Dev](../about/bruk-dev.md) uses its own folder for each profile.
+
+A typical Bruk folder looks like this
 
 ```text
 ~/Bruk/

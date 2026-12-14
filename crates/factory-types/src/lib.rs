@@ -7,12 +7,15 @@
 
 pub mod agent_settings;
 pub mod appearance;
+mod channel;
+pub use channel::Channel;
 pub mod child_process;
 pub mod intake;
 pub mod model;
 pub mod outside;
 pub mod provider;
 pub mod secrets;
+pub mod self_host;
 pub mod subagents;
 pub mod util;
 pub mod work;

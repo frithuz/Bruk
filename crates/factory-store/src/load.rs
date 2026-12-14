@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use factory_config::profile::Launch;
 use factory_config::{
-    AppPreferences, BrukHome, HomeEnvironment, HomeError, HomeResolution, InboxFilter, InboxState,
-    PreferencesTab, ProjectSettings, ProjectSettingsTab, display_with_tilde,
+    AppPreferences, BrukHome, HomeEnvironment, InboxFilter, InboxState, PreferencesTab,
+    ProjectSettings, ProjectSettingsTab, display_with_tilde,
 };
 use factory_github::{ProjectWorkQueue, WorkQueueViewMode, detect_git_remote_info};
 use factory_machines::MachinesFleet;
@@ -58,44 +59,48 @@ fn read_db<T>(
 }
 
 impl AppState {
-    /// Opens the Bruk folder this machine is configured for, or waits for first-launch setup.
-    pub(crate) fn from_environment(
-        environment: Result<HomeEnvironment, HomeError>,
+    pub(crate) fn from_launch(
+        launch: Launch,
         path_lookup: PathLookup,
         secret_store: Arc<dyn SecretStore>,
     ) -> Self {
-        match environment {
-            Ok(environment) => {
-                let resolve_span = factory_logging::boot_log::span("boot.store.home_resolve");
-                let (resolution, source) = environment.resolve_with_source();
-                factory_logging::system_log::startup(source);
-                resolve_span.finish(match &resolution {
-                    HomeResolution::Ready(_) => "resolution=ready",
-                    HomeResolution::NeedsSetup { .. } => "resolution=needs_setup",
-                });
-                match resolution {
-                    HomeResolution::Ready(home) => Self::from_home(home, path_lookup, secret_store),
-                    HomeResolution::NeedsSetup { suggested_root } => Self::awaiting_home_setup(
-                        environment,
-                        &suggested_root,
-                        path_lookup,
-                        secret_store,
-                    ),
-                }
+        if let Some(profile) = launch.profile() {
+            factory_logging::system_log::startup(if profile.is_fresh() {
+                "session"
+            } else if profile.name().is_some() {
+                "profile"
+            } else {
+                "release"
+            });
+            let span = factory_logging::boot_log::span("boot.store.db_open");
+            let result = ProjectDatabase::open_profile(profile);
+            if result.is_ok() {
+                span.finish("ok=true");
+            } else {
+                span.finish_error("ok=false");
             }
-            Err(err) => {
-                factory_logging::system_log::startup("unavailable");
-                factory_logging::boot_log::error("boot.store.home_env_error", &format!("{err}"));
-                Self::from_database_result_with_path(
-                    Err(StorageError::Home(err)),
-                    None,
-                    path_lookup,
-                    secret_store,
-                )
-            }
+            Self::from_database_result_with_path(
+                result,
+                Some(profile.home().clone()),
+                path_lookup,
+                secret_store,
+            )
+        } else {
+            factory_logging::system_log::startup("setup");
+            Self::awaiting_home_setup(
+                launch
+                    .release_environment()
+                    .expect("only Release offers setup")
+                    .clone(),
+                launch.suggested_root().expect("waiting for a folder"),
+                path_lookup,
+                secret_store,
+            )
         }
     }
 
+    /// Opens a fixture outside desktop startup.
+    #[cfg(test)]
     pub(crate) fn from_home(
         home: BrukHome,
         path_lookup: PathLookup,

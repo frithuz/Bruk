@@ -26,7 +26,7 @@ use std::sync::OnceLock;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 /// macOS Unified Logging subsystem matching `nsh.json`'s bundle identifier.
-pub const SUBSYSTEM: &str = "dev.frithuz.bruk";
+pub const SUBSYSTEM: &str = factory_types::Channel::current().identifier();
 
 /// Maximum UTF-8 byte length sent in a single `os_log` message (macOS silently truncates near 1 KB).
 const MAX_OS_LOG_BYTES: usize = 960;

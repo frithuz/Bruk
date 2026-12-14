@@ -355,7 +355,7 @@ fn answer_inbox_permission(id: &str, answer: PermissionAnswer) {
     }))
     });
     if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -379,7 +379,7 @@ pub fn inbox_quick_allow(id: &str) {
         })
     });
     if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -403,7 +403,7 @@ pub fn inbox_quick_deny(id: &str) {
         })
     });
     if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -440,7 +440,7 @@ pub fn inbox_allow_once() {
         })
     });
     if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -477,7 +477,7 @@ pub fn inbox_allow_for_run() {
         })
     });
     if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -503,7 +503,7 @@ pub fn inbox_always_allow(scope: AlwaysAllowScope) {
         })
     });
     if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -532,7 +532,7 @@ pub fn inbox_deny_selected() {
         })
     });
     if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -559,7 +559,7 @@ pub fn inbox_answer_question() {
         })
     });
     if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -581,7 +581,7 @@ pub fn inbox_let_agent_decide() {
         })
     });
     if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -614,7 +614,7 @@ pub fn inbox_approve_review() {
                 note: note_for_runner.filter(|n| !n.trim().is_empty()),
             },
         );
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -647,7 +647,7 @@ pub fn inbox_request_changes() {
                 note: note_for_runner.filter(|n| !n.trim().is_empty()),
             },
         );
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -685,7 +685,7 @@ pub fn inbox_choose_review(choice: &str) {
                 note: note_for_runner.filter(|n| !n.trim().is_empty()),
             },
         );
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -714,7 +714,7 @@ pub fn inbox_grant_more_attempts() {
         })
     });
     if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 
@@ -740,7 +740,7 @@ pub fn inbox_stop_exhausted_run() {
         // Stop Run on an approval gate's item stops the run waiting there, rather than leaving
         // it waiting with nothing in the Inbox to decide it.
         resolve_runner_gate_by_id(&id, GateDecision::Stop);
-        nsh_core::element::close_notification(id);
+        crate::identity::close_notification(id);
     }
 }
 

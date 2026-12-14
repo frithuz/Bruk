@@ -1555,15 +1555,24 @@ fn worktree_chats_get_their_own_branch_and_folder() {
     let listed = git_in(&repo, &["worktree", "list"]);
     assert_eq!(listed.lines().count(), 1, "{listed}");
 
+    // A saved path from another profile must never be adopted by this chat.
+    let other = temp.path().join("other-worktree");
+    req.worktree.as_mut().unwrap().path = other.clone();
+    req.working_dir = other.clone();
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Failed);
+    assert!(finished(&events).1.unwrap().contains("outside the chat"));
+    assert!(!other.exists());
+
     // A project that isn't a git repository can't have one.
     let plain = temp.path().join("plain");
     fs::create_dir_all(&plain).unwrap();
     req.worktree = Some(ChatWorktreeSetup {
-        project_root: plain.clone(),
-        path: temp.path().join("other-worktree"),
+        project_root: plain,
+        path: worktree.clone(),
         branch: "agent/chat-x".to_owned(),
     });
-    req.working_dir = plain;
+    req.working_dir = worktree;
     let (status, events) = run(&req);
     assert_eq!(status, ChatSessionStatus::Failed);
     let (_, error) = finished(&events);

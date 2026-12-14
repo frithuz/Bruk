@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use factory_config::profile::Profile;
 use factory_module_api::{
     ModuleId,
     services::{SettingsScope, SettingsStore, StorageError},
@@ -71,11 +72,24 @@ fn db_error(err: rusqlite::Error) -> StorageError {
 pub struct SqliteSettings {
     /// `None` once closed ([`SettingsBackend::close`]).
     conn: Mutex<Option<Connection>>,
+    // A worker may retain the settings service after the host stops accepting calls.
+    // Drop the connection before the folder lock.
+    _profile: Option<Profile>,
 }
 
 impl SqliteSettings {
+    pub(crate) fn for_profile(profile: &Profile) -> Result<Self, StorageError> {
+        profile.validate().map_err(|error| StorageError::Denied {
+            reason: error.to_string(),
+        })?;
+        let mut settings = Self::open(profile.home().database_path())?;
+        settings._profile = Some(profile.clone());
+        Ok(settings)
+    }
+
     /// Opens `bruk.db` at `path`, creating the table if it is missing.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        factory_types::self_host::database(path.as_ref());
         let conn = Connection::open(path).map_err(db_error)?;
         Self::with_connection(conn)
     }
@@ -110,6 +124,7 @@ impl SqliteSettings {
         .map_err(db_error)?;
         Ok(Self {
             conn: Mutex::new(Some(conn)),
+            _profile: None,
         })
     }
 
@@ -283,6 +298,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn module_settings_validate_the_profile_and_hold_its_lock() {
+        use factory_config::profile::{Launch, MARKER_FILE};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let launch = || Launch::isolated_dev(dir.path(), Some("fixture"));
+        let first = launch().unwrap();
+        let profile = first.profile().unwrap();
+        let settings = SqliteSettings::for_profile(profile).unwrap();
+        drop(first);
+        assert!(launch().is_err());
+        drop(settings);
+        let next = launch().unwrap();
+        let profile = next.profile().unwrap();
+        std::fs::write(profile.home().root().join(MARKER_FILE), "invalid").unwrap();
+        assert!(matches!(
+            SqliteSettings::for_profile(profile),
+            Err(StorageError::Denied { .. })
+        ));
+    }
 
     fn values(pairs: &[(&str, serde_json::Value)]) -> SettingsMap {
         pairs

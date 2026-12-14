@@ -67,7 +67,7 @@ pub fn preferences_window() -> impl IntoElement {
         .parent(store::MAIN_WINDOW_ID)
         .default_size(Size::new(px(860.0), px(740.0)))
         .default_position(WindowPosition::ParentCenter)
-        .title(move || store::preferences_tab().label().to_owned())
+        .title(move || store::window_title(store::preferences_tab().label()))
         .attributes(attrs)
         .open(store::preferences_open)
         .on_open_change(|change| {
@@ -1132,6 +1132,15 @@ fn software_updates_card(auto_check_updates: bool) -> impl IntoElement {
     use factory_updater::{UpdaterState, format_bytes};
 
     let current_version = store::current_app_version();
+    if !factory_updater::updates_enabled() {
+        return grouped_card("Updates")
+            .child(card_divider())
+            .child(setting_row(
+                format!("Bruk Dev v{current_version}"),
+                factory_updater::DEV_BUILD_REASON,
+                view(),
+            ));
+    }
     let update_state = store::updater_state();
 
     let subtitle = match &update_state {
@@ -3369,7 +3378,7 @@ fn confirm_reset_bruk() -> impl IntoElement {
             view()
                 .gap(px(3.0))
                 .child(
-                    text("Reset Bruk? This can't be undone.")
+                    text(format!("Reset {}? This can't be undone.", store::profile_title()))
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
@@ -3402,19 +3411,26 @@ fn what_a_reset_does(places: &store::ResetPlaces) -> (Vec<String>, Vec<String>) 
         chats,
         reopens,
     } = places;
-    let goes = vec![
+    let profile = store::active_profile();
+    let mut goes = vec![
         format!("Bruk's database, with your projects, chats, runs and settings: {database}"),
-        "The secrets Bruk and its modules keep in the Keychain for this database".to_owned(),
+        if profile.as_ref().is_some_and(|profile| profile.is_fresh()) {
+            "Secrets Bruk and its modules keep in memory for this session".to_owned()
+        } else {
+            "The secrets Bruk and its modules keep in the Keychain for this database".to_owned()
+        },
         format!("Installed agents, and their logins that only Bruk has: {modules}"),
         format!(
             "Files of runs and chats that aren't worktrees, such as attachments: {runs} and {chats}"
         ),
-        if *reopens {
+    ];
+    if profile.as_ref().is_none_or(|p| p.name().is_none()) {
+        goes.push(if *reopens {
             "Downloaded updates".to_owned()
         } else {
             "Downloaded updates, and which folder Bruk keeps its data in".to_owned()
-        },
-    ];
+        });
+    }
     let stays = vec![
         format!(
             "Your repositories, where they are: linked ones, and those Bruk cloned, in {projects} or the folder you chose"

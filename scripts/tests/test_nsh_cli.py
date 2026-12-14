@@ -8,7 +8,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from support import SCRIPTS_DIR, TempDirTestCase
+from support import REPO_ROOT, SCRIPTS_DIR, TempDirTestCase
 
 CARGO_LOCK = """version = 4
 
@@ -57,7 +57,9 @@ class NshCliTests(TempDirTestCase):
         super().setUp()
         # Copies of the scripts in a repository of their own, since nsh.sh writes next to itself.
         (self.tmp / "scripts").mkdir()
-        for script in ("nsh-cli.sh", "nsh.sh"):
+        for name in ("build-channel", "channels.json", "nsh.json"):
+            shutil.copy2(REPO_ROOT / name, self.tmp / name)
+        for script in ("nsh-cli.sh", "nsh.sh", "channel.py"):
             shutil.copy2(SCRIPTS_DIR / script, self.tmp / "scripts" / script)
         (self.tmp / "Cargo.lock").write_text(CARGO_LOCK, encoding="utf-8")
         self.pin_nsh("0.6.1")
@@ -126,6 +128,14 @@ class NshCliTests(TempDirTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, "")
         self.assertFalse((self.tmp / ".nsh").exists())
+
+    def test_run_will_not_start_a_mismatched_dev_host(self) -> None:
+        self.install_nsh("nsh 0.6.1")
+        (self.tmp / "build-channel").write_text("release")
+        proc = self.run_nsh_cli("run")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("expected dev", proc.stderr)
+        self.assertNotIn("args:", proc.stdout)
 
     def test_check_fails_when_the_versions_disagree(self) -> None:
         self.pin_nsh("0.7.0")

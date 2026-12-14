@@ -34,7 +34,8 @@ pub use resolver::{
 #[cfg(target_os = "macos")]
 pub use store::MacOsKeychainStore;
 pub use store::{
-    BRUK_KEYCHAIN_SERVICE, MemoryStore, SecretError, SecretStore, StoreStatus, default_secret_store,
+    BRUK_KEYCHAIN_SERVICE, DEV_KEYCHAIN_SERVICE, MemoryStore, SecretError, SecretStore,
+    StoreStatus, default_secret_store, profile_secret_store,
 };
 
 pub use factory_types::{

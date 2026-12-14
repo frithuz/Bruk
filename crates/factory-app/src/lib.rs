@@ -6,6 +6,11 @@ pub(crate) use factory_store as store;
 pub(crate) use factory_updater as updater;
 
 mod commands;
+#[cfg(bruk_dev)]
+pub mod self_host;
+mod sessions;
+pub mod startup;
+pub use factory_types::Channel;
 mod menu;
 mod ui;
 
@@ -32,15 +37,7 @@ pub fn init_logging(entrypoint: &'static str) {
 /// notices and the private relay here, as in the development executable.
 #[native_module("software-factory/native")]
 fn native(registry: &mut Registry) {
-    if let Some(code) = factory_mcp::run_if_asked(updater::current_version) {
-        std::process::exit(code);
-    }
-    if let Some(code) = factory_licenses::run_if_asked() {
-        std::process::exit(code);
-    }
-    if let Some(code) = factory_modules::McpRelay::run_if_asked() {
-        std::process::exit(code);
-    }
+    startup::native();
     init_logging("nsh_native_module");
     let _span = boot_log::span("boot.native_module.register");
     registry.register::<App>().assets(fonts::FONT_ASSETS);
@@ -57,7 +54,9 @@ pub fn App() -> impl IntoElement {
     if let Some(age_ms) = boot_log::process_age_ms() {
         boot_log::event("boot.app.mount.enter", &format!("proc_age_ms={age_ms:.1}"));
     }
-    store::init_default(factory_runner::LocalRunner);
+    store::init_default(startup::take_launch(), factory_runner::LocalRunner);
+    #[cfg(bruk_dev)]
+    self_host::mounted();
     let surface = app_surface();
     boot_log::schedule_main_thread_ready(|cb| {
         drop(nsh_core::prelude::run_on_main_thread(cb));
@@ -70,6 +69,17 @@ pub fn App() -> impl IntoElement {
     mount_span.finish(&summary);
     boot_log::finish_sync_boot(&summary);
     surface
+}
+
+/// Inject a locked, isolated profile into the same startup path as the desktop.
+/// Each headless engine has its own root, so concurrent tests never share a pending launch.
+pub fn root_with_launch(launch: factory_config::profile::Launch) -> Root {
+    assert!(launch.is_isolated());
+    let launch = std::sync::Mutex::new(Some(launch));
+    Root::new::<App>(move || {
+        startup::inject(launch.lock().unwrap().take().expect("one mount per launch"));
+        Default::default()
+    })
 }
 
 /// Builds a Native Shell [`Root`] backed by a specific SQLite database file.
@@ -214,6 +224,9 @@ fn app_surface() -> impl IntoElement {
             // they're gone.
             factory_store::shut_down_for_quit();
             store::finish_staged_update();
+            if let Some(profile) = factory_store::close_idle_session() {
+                sessions::discard_if_empty(&profile);
+            }
             drop(open);
         }
     });
@@ -242,7 +255,7 @@ fn main_window() -> impl IntoElement {
 
     nsh_core::element::desktop::window()
         .id(store::MAIN_WINDOW_ID)
-        .title("Bruk")
+        .title(store::profile_title())
         .attributes(attrs)
         .on_open_change(|change| {
             if !change.open {

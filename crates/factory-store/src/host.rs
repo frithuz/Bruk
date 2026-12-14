@@ -30,6 +30,11 @@ struct HostSlot(ModuleHostSlot);
 /// thread. Work that needs the host waits for it from now on (BRUK-91). A host already running
 /// for another folder is shut down once the new one is up, and gets no new work meanwhile.
 pub(crate) fn start_module_host() {
+    // A copied database still has the source's Keychain namespace. Wait until
+    // the person opening it has confirmed whether it moved or was copied.
+    if secrets().with_untracked(|s| s.db_path_change_pending.is_some()) {
+        return;
+    }
     let Some((home, secret_store, resolver, db, tool_path, github_settings)) = core()
         .with_untracked(|core| {
             secrets().with_untracked(|secrets| {
@@ -55,8 +60,19 @@ pub(crate) fn start_module_host() {
     else {
         return;
     };
+    let profile = crate::state::active_profile();
+    let isolated = crate::state::is_isolated();
     let slot = module_host_slot();
     let start = slot.begin_start();
+    if let Some(profile) = &profile
+        && (profile.home() != &home || db.is_none())
+    {
+        slot.failed(
+            start,
+            "Cannot start modules without the active profile’s database.".to_owned(),
+        );
+        return;
+    }
     let starting = slot.clone();
     // Modules' requests to draw a view again come to this window's UI thread.
     let view_refreshes = crate::module_views::start_view_refreshes();
@@ -77,7 +93,12 @@ pub(crate) fn start_module_host() {
             let _here = loading.mark().enter();
             let _loading = loading;
             let slot = starting;
-            let mut config = match factory_modules::ModuleHostConfig::for_home(&home) {
+            let opened = match &profile {
+                Some(profile) => factory_modules::ModuleHostConfig::for_profile(profile),
+                None => factory_modules::ModuleHostConfig::for_home(&home),
+            };
+            let mut config = match opened {
+                Ok(config) if isolated => config.isolated(),
                 Ok(config) => config,
                 Err(err) => {
                     log::warn!(target: "bruk::modules", "host.start_failed error={err}");
@@ -93,6 +114,13 @@ pub(crate) fn start_module_host() {
                     .and_then(|db| db.ensure_db_instance_id().map_err(|err| err.to_string()))
             }) {
                 Some(Ok(namespace)) => config = config.with_secret_store(secret_store, namespace),
+                Some(Err(err)) if profile.is_some() => {
+                    slot.failed(
+                        start,
+                        format!("Cannot open this profile’s module secrets ({err})."),
+                    );
+                    return;
+                }
                 Some(Err(err)) => {
                     log::warn!(target: "bruk::modules", "host.secrets_in_memory error={err}");
                 }

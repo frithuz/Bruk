@@ -10,7 +10,7 @@ set -euo pipefail
 #
 # Usage: check-mcp-relay.sh [<binary>] [<seconds to wait, fractions allowed>]
 
-BINARY="${1:-.nsh/out/Bruk.app/Contents/MacOS/Bruk}"
+BINARY="${1:-$(python3 "$(dirname "${BASH_SOURCE[0]}")/channel.py" executable ".nsh/out/Bruk Dev.app")}"
 WAIT_SECONDS="${2:-30}"
 
 if [ ! -f "$BINARY" ] || [ ! -x "$BINARY" ]; then
@@ -28,7 +28,7 @@ socket="$TMP_DIR/missing.sock"
 # session of its own, whose process group it kills and reaps as a whole should the binary not
 # exit in time, and writes the binary's exit status, or "timeout", to the outcome file. The binary
 # gets a Bruk folder of its own, should it start the app after all.
-BRUK_HOME="$TMP_DIR/home" BRUK_MCP_TOKEN="release-check" \
+HOME="$TMP_DIR" CFFIXED_USER_HOME="$TMP_DIR" BRUK_HOME="$TMP_DIR/home" BRUK_MCP_TOKEN="release-check" \
   python3 - "$WAIT_SECONDS" "$TMP_DIR" "$BINARY" --bruk-mcp-relay "$socket" >"$TMP_DIR/outcome" <<'PY'
 import os
 import signal
