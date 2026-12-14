@@ -1,0 +1,227 @@
+use super::*;
+use serde_json::{Value, json};
+fn runtime() -> (Telemetry, Recording) {
+    let t = Telemetry::default();
+    let capture = Capture {
+        native: true,
+        ..Capture::default()
+    };
+    t.set_capture(capture);
+    let records = t.record_with(
+        "native",
+        Grant {
+            traces: true,
+            metrics: true,
+            capture,
+        },
+    );
+    (t, records)
+}
+fn post(launch: &NativeTrace, kind: &str, body: &[u8]) -> String {
+    let url = launch.endpoint.parse::<ureq::http::Uri>().unwrap();
+    let mut stream = TcpStream::connect(url.authority().unwrap().as_str()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        &mut stream,
+        "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
+        url.path(),
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(body).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+}
+fn json_batch(spans: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({"resourceSpans":[{"resource":{"attributes":[{"key":"private","value":{"stringValue":"canary"}}]},"scopeSpans":[{"spans":spans}]}]})).unwrap()
+}
+fn item(trace: &str, id: &str, parent: &str, name: &str) -> Value {
+    json!({"traceId":trace,"spanId":id,"parentSpanId":parent,"name":name,"status":{"code":0,"message":"canary"},
+        "startTimeUnixNano":"100","endTimeUnixNano":"200",
+        "attributes":[{"key":"query_source_safe","value":{"stringValue":"generate_session_title"}},
+        {"key":"gen_ai.response.model","value":{"stringValue":"canary"}},
+        {"key":"api_key","value":{"stringValue":"canary"}}]})
+}
+#[test]
+fn no_receiver_without_permissions_known_module_and_eligible_version() {
+    let t = Telemetry::default();
+    let mut turn = t.start(Operation::Turn);
+    assert!(turn.native_launch("bruk.claude", "claude").is_none());
+    let (t, _) = runtime();
+    let mut turn = t.start(Operation::Turn);
+    assert!(turn.native_launch("other.claude", "claude").is_none());
+    assert!(
+        turn.native_launch("bruk.antigravity", "antigravity")
+            .is_none()
+    );
+    let ticket = turn.native_launch("bruk.codex", "codex").unwrap();
+    assert!(ticket.start("2.15.0", "0.177.4", None).is_none());
+    assert!(lock(&t.0.receiver.hub).upgrade().is_none());
+    t.remove("native");
+    assert!(ticket.listen().is_none());
+}
+#[test]
+fn delayed_claude_batch_waits_for_real_ancestors_and_stops_on_reuse() {
+    let (t, recording) = runtime();
+    let no_native = t.record("host");
+    let mut turn = t.start(Operation::Turn);
+    let root = turn.context().context;
+    let ticket = turn.native_launch("bruk.claude", "claude").unwrap();
+    let launch = ticket.listen().unwrap();
+    assert!(ticket.listen().is_none());
+    assert_eq!(launch.traceparent, root.traceparent());
+    turn.finish(Outcome::Cancelled);
+    let send = |v| post(&launch, "application/json", &json_batch(v));
+    let interaction = "23d8c61ad8c9332a";
+    let request = item(
+        &root.trace_id,
+        "6c0374012494f9fa",
+        interaction,
+        "claude_code.llm_request",
+    );
+    assert!(send(json!([request, request])).contains("200 OK"));
+    assert_eq!(recording.spans().len(), 1);
+    // BRUK-550's concurrent build observed a batch 751 ms after exit.
+    thread::sleep(Duration::from_millis(751));
+    let ancestor = item(
+        &root.trace_id,
+        interaction,
+        &root.span_id,
+        "claude_code.interaction",
+    );
+    send(json!([ancestor]));
+    send(json!([ancestor]));
+    let spans = recording.spans();
+    assert_eq!(spans.len(), 3);
+    assert_eq!(spans[0].outcome, Outcome::Cancelled);
+    assert_eq!(spans[1].parent_id.as_ref(), Some(&root.span_id));
+    assert_eq!(spans[2].parent_id.as_deref(), Some(interaction));
+    assert_eq!(spans[2].operation, Operation::Title);
+    assert_eq!(no_native.spans().len(), 1);
+    assert!(
+        !serde_json::to_string(&recording.records())
+            .unwrap()
+            .contains("canary")
+    );
+    ticket.check_turn(&t.start(Operation::Turn).context().context);
+    assert!(!ticket.live());
+}
+fn field(n: u8, body: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![(n << 3) | 2];
+    prost::encoding::encode_varint(body.len() as u64, &mut bytes);
+    bytes.extend_from_slice(body);
+    bytes
+}
+fn binary(root: &SpanContext) -> Vec<u8> {
+    let decode = |s: &str| {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let attr = |key: &str, value: &str| {
+        field(
+            3,
+            &[
+                field(1, key.as_bytes()),
+                field(2, &field(1, value.as_bytes())),
+            ]
+            .concat(),
+        )
+    };
+    let time = |n: u8, ns: u64| [vec![(n << 3) | 1], ns.to_le_bytes().to_vec()].concat();
+    let event = |status: &str| {
+        field(
+            11,
+            &[
+                time(1, 150),
+                field(2, b"private message"),
+                attr("event.name", "codex.api_request"),
+                attr("status", status),
+            ]
+            .concat(),
+        )
+    };
+    let span = [
+        field(1, &decode(&root.trace_id)),
+        field(2, &[2; 8]),
+        field(4, &decode(&root.span_id)),
+        field(5, b"model_client.stream_responses_api"),
+        time(7, 100),
+        time(8, 200),
+        event("503"),
+        event("200"),
+    ]
+    .concat();
+    field(1, &field(2, &field(2, &span)))
+}
+#[test]
+fn delayed_codex_protobuf_excludes_other_profile_and_retains_attempts() {
+    let (t, recording) = runtime();
+    let mut turn = t.start(Operation::Turn);
+    let ticket = turn.native_launch("bruk.codex", "codex").unwrap();
+    let launch = ticket.listen().unwrap();
+    let root = turn.context().context;
+    turn.finish(Outcome::Interrupted);
+    // BRUK-551 cancellation and metadata probe offsets from ACP EOF.
+    thread::sleep(Duration::from_millis(20));
+    let send = |body: &[u8]| post(&launch, "application/x-protobuf", body);
+    assert!(send(&[0xff]).contains("400 Bad Request"));
+    let other = runtime().0.start(Operation::Turn).context().context;
+    send(&binary(&other));
+    assert_eq!(recording.spans().len(), 1);
+    thread::sleep(Duration::from_millis(8));
+    assert!(send(&binary(&root)).contains("200 OK"));
+    let spans = recording.spans();
+    assert_eq!(spans.len(), 2);
+    let s = &spans[1];
+    assert_eq!(s.context.trace_id, root.trace_id);
+    assert_eq!(s.parent_id.as_ref(), Some(&root.span_id));
+    assert_eq!(s.events.len(), 2);
+    assert_eq!(s.events[0].outcome, Outcome::Failure);
+    assert_eq!(s.events[1].outcome, Outcome::Success);
+    assert!(s.fields.usage.is_none() && s.fields.reported_model.is_none());
+    assert!(t.native_losses() >= 2);
+    t.remove("native");
+    assert!(!ticket.live());
+}
+#[test]
+fn conflicting_out_of_order_ids_are_quarantined_and_stalls_cannot_delay_the_turn() {
+    let (t, records) = runtime();
+    let mut turn = t.start(Operation::Turn);
+    let ticket = turn.native_launch("bruk.claude", "claude").unwrap();
+    let launch = ticket.listen().unwrap();
+    let root = turn.context().context;
+    let one = item(
+        &root.trace_id,
+        "1111111111111111",
+        &root.span_id,
+        "claude_code.interaction",
+    );
+    let mut two = one.clone();
+    two["endTimeUnixNano"] = json!(201);
+    let child = item(
+        &root.trace_id,
+        "2222222222222222",
+        "1111111111111111",
+        "claude_code.llm_request",
+    );
+    post(
+        &launch,
+        "application/json",
+        &json_batch(json!([one, child, two])),
+    );
+    assert!(records.spans().is_empty());
+    let url = launch.endpoint.parse::<ureq::http::Uri>().unwrap();
+    let mut open = TcpStream::connect(url.authority().unwrap().as_str()).unwrap();
+    open.write_all(b"POST /").unwrap();
+    let start = Instant::now();
+    turn.finish(Outcome::Success);
+    t.stop_delivery();
+    assert!(start.elapsed() < Duration::from_millis(300));
+    assert!(!ticket.live());
+    assert_eq!(records.spans().len(), 1);
+}

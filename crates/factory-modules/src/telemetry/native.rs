@@ -1,6 +1,8 @@
 //! A bounded, trace-only loopback endpoint shared by concurrent launches
 //! in a profile. The opaque listener path is stable while Codex sessions
 //! overlap. Only a walk to an active Bruk span establishes ownership.
+#[cfg(test)]
+mod tests;
 mod wire;
 use super::*;
 use factory_module_api::agent::NativeTrace;
@@ -157,7 +159,7 @@ impl Hub {
     fn serve(&self, listener: TcpListener, owner: Weak<Runtime>) {
         let mut graph = Graph::default();
         while let Some(runtime) = owner.upgrade() {
-            let sessions = {
+            {
                 let mut hub = lock(&runtime.receiver.hub);
                 let mut active = lock(&self.sessions);
                 active.retain(Launch::live);
@@ -169,16 +171,18 @@ impl Hub {
                         .fetch_add(graph.pending.len() as u64, Ordering::Relaxed);
                     break;
                 }
-                active.clone()
-            };
-            graph.prune(&sessions, &runtime.receiver);
+            }
+
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
                     let request = read(&mut stream, &self.path)
                         .and_then(|(kind, bytes)| Some((kind, wire::decode(kind, bytes)?)));
                     let response = if let Some((kind, spans)) = request {
-                        let losses = graph.accept(kind, spans, &sessions);
+                        // Include launches registered while the socket was blocked.
+                        let current = lock(&self.sessions).clone();
+                        graph.prune(&current, &runtime.receiver);
+                        let losses = graph.accept(kind, spans, &current);
                         runtime.receiver.lost.fetch_add(losses, Ordering::Relaxed);
                         match kind {
                             Kind::Claude => {

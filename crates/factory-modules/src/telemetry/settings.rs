@@ -142,6 +142,17 @@ impl ModuleHost {
         let mut host=SettingsSection::new("capture","OpenTelemetry")
             .with_description("External delivery starts off. Both Bruk and the destination must allow each source. Claude and Codex need a verified local build for request detail. Antigravity provides ACP events and optional local transcript usage. OpenRouter reports chat usage directly. Organization-managed traffic is separate.")
             .with_item(Field::new("enabled","Allow external delivery",FieldKind::Bool).with_default(false));
+        host.items.push(
+            InfoRow::new(
+                "native.health",
+                "Native trace losses",
+                format!(
+                    "{} dropped batches or spans this session",
+                    self.telemetry.native_losses()
+                ),
+            )
+            .into(),
+        );
         choices(&mut host, &mut values, "host", true);
         let mut schema = SettingsSchema::new().with_section(host);
         for (signal, id) in DIRECT {
