@@ -77,10 +77,22 @@
         "step_kinds": {"type": "array", "items": {"$ref": "#/$defs/text"}, "uniqueItems": true}
       }
     },
+    "exporter": {
+      "type": "object", "additionalProperties": false, "required": ["version", "traces", "metrics"],
+      "properties": {
+        "version": {"const": 1}, "traces": {"type": "boolean"},
+        "metrics": {"type": "boolean"}, "links": {"type": "boolean"}
+      },
+      "anyOf": [
+        {"properties": {"traces": {"const": true}}},
+        {"properties": {"metrics": {"const": true}, "links": {"const": false}}}
+      ]
+    },
     "contributions": {
       "type": "object",
       "properties": {
         "agent_providers": {"$ref": "#/$defs/ids"},
+        "exporter": {"$ref": "#/$defs/exporter"},
         "settings_pane": {"type": "boolean"},
         "step_types": {"$ref": "#/$defs/ids"},
         "issue_sources": {"$ref": "#/$defs/ids"},

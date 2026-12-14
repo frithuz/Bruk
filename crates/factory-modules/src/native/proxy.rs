@@ -103,6 +103,13 @@ impl Module for RemoteModuleProxy {
         self.step_handlers.clone()
     }
 
+    fn exporter(&self) -> Option<Arc<dyn factory_module_api::exporter::Exporter>> {
+        self.registration.exporter.map(|_| {
+            Arc::new(RemoteWindow(self.native.clone()))
+                as Arc<dyn factory_module_api::exporter::Exporter>
+        })
+    }
+
     fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
         self.registration
             .settings_pane
@@ -315,6 +322,41 @@ impl ViewProvider for RemoteWindow {
             &CancelToken::new(),
             ACTION_TIMEOUT,
         )
+    }
+}
+
+use factory_module_api::exporter::{Ack, Batch, Destination, Exporter, Link};
+impl Exporter for RemoteWindow {
+    fn destination(&self, _: &ModuleContext) -> Result<Option<Destination>, ModuleError> {
+        self.0.request("telemetry.destination", json!({}))
+    }
+    fn export(&self, _: &ModuleContext, batch: &Batch, cancel: &CancelToken) -> Ack {
+        self.0
+            .peer()
+            .request(
+                "telemetry.export",
+                json!(batch),
+                cancel,
+                Duration::from_secs(4),
+            )
+            .unwrap_or(Ack::Rejected {})
+    }
+    fn link(&self, _: &ModuleContext, target: &Link) -> Option<String> {
+        self.0
+            .request("telemetry.link", json!(target))
+            .ok()
+            .flatten()
+    }
+    fn flush(&self, cancel: &CancelToken) {
+        let _: Result<(), _> = self.0.peer().request(
+            "telemetry.flush",
+            json!({}),
+            cancel,
+            Duration::from_millis(200),
+        );
+    }
+    fn shutdown(&self) {
+        let _: Result<(), _> = self.0.request("telemetry.shutdown", json!({}));
     }
 }
 

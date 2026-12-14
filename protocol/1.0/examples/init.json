@@ -1,1 +1,1 @@
-{"jsonrpc":"2.0","id":2,"method":"module.init","params":{"protocol":{"major":1,"minor":0},"api_version":{"major":0,"minor":6},"features":[],"host":{"app_version":"1.0.0","api_version":{"major":0,"minor":6},"os":"macos","arch":"aarch64","provider_logins":"isolated"}}}
+{"jsonrpc":"2.0","id":2,"method":"module.init","params":{"protocol":{"major":1,"minor":0},"api_version":{"major":0,"minor":7},"features":[],"host":{"app_version":"1.0.0","api_version":{"major":0,"minor":7},"os":"macos","arch":"aarch64","provider_logins":"isolated"}}}

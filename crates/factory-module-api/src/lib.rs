@@ -73,6 +73,7 @@ pub mod commands;
 mod context;
 pub mod definitions;
 mod error;
+pub mod exporter;
 mod id;
 pub mod issues;
 mod manifest;

@@ -467,6 +467,7 @@ pub(crate) struct ModuleEntry {
 
 /// What a module that is on contributes besides its agents.
 pub(crate) struct Running {
+    pub(crate) exporter: Option<Arc<dyn factory_module_api::exporter::Exporter>>,
     settings: Option<Arc<dyn ModuleSettingsHandler>>,
     /// Its definitions (`definitions`), checked against its manifest; `None` when it has none.
     definitions: Option<DefinitionBundle>,
@@ -747,7 +748,14 @@ impl ModuleHost {
             activity: Arc::default(),
             running: Mutex::new(None),
         };
-        if disabled.contains(&id) {
+        if disabled.contains(&id)
+            || (entry.manifest.contributions.exporter.is_some()
+                && !self
+                    .shared
+                    .settings
+                    .explicitly_enabled(&id)
+                    .unwrap_or(false))
+        {
             log::info!(
                 target: "bruk::modules",
                 "module.off id={id} version={}",
@@ -778,9 +786,20 @@ impl ModuleHost {
                 Self::collect_step_types(entry)?,
                 Self::collect_command_handler(entry)?,
                 Self::collect_view_provider(entry)?,
+                {
+                    let exporter = guard("listing its exporter", || entry.module.exporter())?;
+                    if exporter.is_some() != manifest.contributions.exporter.is_some() {
+                        return Err(ModuleError::InvalidManifest {
+                            message: format!(
+                                "module `{id}` did not match its exporter declaration"
+                            ),
+                        });
+                    }
+                    exporter
+                },
             ))
         });
-        let (agents, settings, definitions, sources, step_types, commands, views) =
+        let (agents, settings, definitions, sources, step_types, commands, views, exporter) =
             match contributions {
                 Ok(contributions) => contributions,
                 Err(error) => {
@@ -829,6 +848,7 @@ impl ModuleHost {
             step_map.insert(step_type.uses().to_owned(), step_type);
         }
         *lock(&entry.running) = Some(Running {
+            exporter,
             settings,
             definitions,
             commands,
@@ -1344,6 +1364,7 @@ impl ModuleHost {
             });
             sources.retain(|_, source| source.info.module_id != *id);
             steps.retain(|_, step_type| step_type.module_id != *id);
+            self.telemetry.remove(id.as_str());
             running.take();
         }
         if let Err(err) =

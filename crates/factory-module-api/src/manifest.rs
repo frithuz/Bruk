@@ -330,6 +330,12 @@ impl ModuleManifest {
         self
     }
 
+    #[must_use]
+    pub fn with_exporter(mut self, contribution: crate::exporter::Contribution) -> Self {
+        self.contributions.exporter = Some(contribution);
+        self
+    }
+
     /// Whether the manifest's capabilities cover `request`.
     pub fn grants(&self, request: CapabilityRequest<'_>) -> bool {
         Capability::granted(&self.capabilities, request)
@@ -338,6 +344,13 @@ impl ModuleManifest {
     /// Checks what can be checked without loading the module. The host also checks
     /// [`ModuleManifest::api_version`] against its own with [`ApiVersion::check_supports`].
     pub fn validate(&self) -> Result<(), ManifestError> {
+        if let Some(decl) = self.contributions.exporter
+            && (!decl.valid() || self.api_version < ApiVersion::new(0, 7))
+        {
+            return Err(ManifestError::InvalidExporter {
+                module: self.id.clone(),
+            });
+        }
         if self.name.trim().is_empty() {
             return Err(ManifestError::MissingName {
                 module: self.id.clone(),
@@ -430,6 +443,8 @@ fn is_host_name(host: &str) -> bool {
 #[serde(default)]
 #[non_exhaustive]
 pub struct ContributionManifest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exporter: Option<crate::exporter::Contribution>,
     /// Ids of the [`AgentProvider`](crate::agent::AgentProvider)s the module returns from
     /// [`Module::agent_providers`](crate::Module::agent_providers).
     pub agent_providers: Vec<AgentProviderId>,
@@ -502,7 +517,8 @@ impl ContributionManifest {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.agent_providers.is_empty()
+        self.exporter.is_none()
+            && self.agent_providers.is_empty()
             && !self.settings_pane
             && self.definitions.is_empty()
             && self.issue_sources.is_empty()
@@ -561,6 +577,8 @@ setters!(ContributionManifest {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ManifestError {
+    #[error("module `{module}` has an invalid telemetry exporter declaration")]
+    InvalidExporter { module: ModuleId },
     #[error("module `{module}` has no name")]
     MissingName { module: ModuleId },
     #[error("module `{module}` has no version")]
@@ -654,7 +672,7 @@ mod tests {
         assert_eq!(json["id"], "bruk.codex");
         assert_eq!(
             json["api_version"],
-            serde_json::json!({ "major": 0, "minor": 6 })
+            serde_json::json!({ "major": 0, "minor": 7 })
         );
         assert_eq!(
             json["capabilities"][0],

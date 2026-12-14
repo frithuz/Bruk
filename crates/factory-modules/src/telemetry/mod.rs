@@ -1,5 +1,7 @@
 //! Explicit operation context. No process-wide subscriber, ambient parent,
 //! provider dependencies or exporter calls on the producing thread.
+mod exporters;
+pub use exporters::{Offer, endpoint_host};
 mod privacy;
 use crate::{clock::SharedClock, lock, log::ActiveRedactors};
 pub use factory_module_api::telemetry::*;

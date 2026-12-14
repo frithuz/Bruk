@@ -32,6 +32,10 @@ use serde_json::{Value, json};
 use crate::Reply;
 
 pub(crate) struct Handlers {
+    exporter: Option<(
+        factory_module_api::exporter::Contribution,
+        Arc<dyn factory_module_api::exporter::Exporter>,
+    )>,
     sessions: sessions::Sessions,
     agents: BTreeMap<AgentProviderId, Arc<dyn AgentProvider>>,
     sources: BTreeMap<IssueSourceId, Arc<dyn IssueSourceProvider>>,
@@ -52,7 +56,21 @@ impl Handlers {
         let agent_providers: Vec<_> = agents.iter().map(|a| a.descriptor()).collect();
         let sources = module.issue_sources();
         let issue_sources: Vec<_> = sources.iter().map(|s| s.descriptor()).collect();
+        let exporter = match (module.manifest().contributions.exporter, module.exporter()) {
+            (None, None) => None,
+            (Some(decl), Some(handler))
+                if decl.valid()
+                    && selected
+                        .features
+                        .iter()
+                        .any(|f| f == factory_module_api::exporter::FEATURE) =>
+            {
+                Some((decl, handler))
+            }
+            _ => return Err(RpcError::invalid()),
+        };
         let mut handlers = Self {
+            exporter,
             sessions: sessions::Sessions::default(),
             agents: agent_providers
                 .iter()
@@ -90,6 +108,7 @@ impl Handlers {
             }
         }
         let registration = Registration {
+            exporter: handlers.exporter.as_ref().map(|p| p.0),
             agent_providers,
             issue_sources,
             step_types: handlers
@@ -167,6 +186,31 @@ impl Handlers {
             || SettingsMap::deserialize(&params["values"]).map_err(|_| RpcError::invalid());
         let views = || self.views.as_ref().ok_or_else(RpcError::unknown);
         match method {
+            _ if method.starts_with("telemetry.") => {
+                let (decl, exporter) = self.exporter.as_ref().ok_or_else(RpcError::unknown)?;
+                match method {
+                    "telemetry.destination" => reply(exporter.destination(ctx)),
+                    "telemetry.export" => {
+                        let batch: factory_module_api::exporter::Batch = object(&params)?;
+                        if !batch.valid(*decl) {
+                            return Err(RpcError::invalid());
+                        }
+                        reply(Ok(exporter.export(ctx, &batch, cancel)))
+                    }
+                    "telemetry.link" if decl.links => {
+                        reply(Ok(exporter.link(ctx, &object(&params)?)))
+                    }
+                    "telemetry.flush" => {
+                        exporter.flush(cancel);
+                        Ok(Value::Null)
+                    }
+                    "telemetry.shutdown" => {
+                        exporter.shutdown();
+                        Ok(Value::Null)
+                    }
+                    _ => Err(RpcError::unknown()),
+                }
+            }
             "settings.settings_schema" => reply(pane()?.settings_schema(ctx)),
             "settings.validate_settings" => reply(pane()?.validate_settings(ctx, &values()?)),
             "settings.invoke_setting_action" => reply(pane()?.invoke_setting_action(

@@ -75,6 +75,11 @@ pub trait SettingsBackend: Send + Sync {
         })
     }
 
+    /// Telemetry subscribers need positive consent even on first launch.
+    fn explicitly_enabled(&self, _module: &ModuleId) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     /// Built-in modules are on until someone turns them off.
     fn disabled_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError>;
 
@@ -366,6 +371,16 @@ impl SettingsBackend for SqliteSettings {
         })
     }
 
+    fn explicitly_enabled(&self, module: &ModuleId) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM module_state WHERE module_id=?1 AND enabled=1)",
+                [module.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
+        })
+    }
     fn disabled_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError> {
         let ids = self.with_conn(|conn| {
             conn.prepare("SELECT module_id FROM module_state WHERE enabled = 0")
@@ -481,6 +496,7 @@ impl SettingsBackend for SqliteSettings {
 pub struct MemorySettings {
     values: Mutex<BTreeMap<(ModuleId, SettingsScope), SettingsMap>>,
     picks: Mutex<BTreeMap<(ModuleId, SettingsScope, String), String>>,
+    enabled: Mutex<BTreeSet<ModuleId>>,
     disabled: Mutex<BTreeSet<ModuleId>>,
     external: Mutex<BTreeMap<ModuleId, ExternalState>>,
 }
@@ -565,9 +581,17 @@ impl SettingsBackend for MemorySettings {
     fn disabled_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError> {
         Ok(lock(&self.disabled).clone())
     }
+    fn explicitly_enabled(&self, module: &ModuleId) -> Result<bool, StorageError> {
+        Ok(lock(&self.enabled).contains(module))
+    }
 
     fn set_module_enabled(&self, module: &ModuleId, enabled: bool) -> Result<(), StorageError> {
         let mut disabled = lock(&self.disabled);
+        if enabled {
+            lock(&self.enabled).insert(module.clone());
+        } else {
+            lock(&self.enabled).remove(module);
+        }
         if enabled {
             disabled.remove(module);
         } else {

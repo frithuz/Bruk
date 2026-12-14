@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Registration {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exporter: Option<factory_module_api::exporter::Contribution>,
     pub agent_providers: Vec<AgentDescriptor>,
     pub issue_sources: Vec<IssueSourceDescriptor>,
     pub step_types: Vec<StepTypeDescriptor>,
@@ -84,7 +86,15 @@ impl Registration {
     ) -> Result<(), crate::RpcError> {
         let c = &manifest.contributions;
         let verify = selected.features.iter().any(|f| f == crate::VERIFY);
-        if self.settings_pane != c.settings_pane
+        if self.exporter != c.exporter
+            || self.exporter.is_some_and(|decl| {
+                !decl.valid()
+                    || !selected
+                        .features
+                        .iter()
+                        .any(|f| f == factory_module_api::exporter::FEATURE)
+            })
+            || self.settings_pane != c.settings_pane
             || self.views == c.views.is_empty()
             || self.commands == c.commands.is_empty()
             || !self.agent_providers.iter().all(valid_agent)

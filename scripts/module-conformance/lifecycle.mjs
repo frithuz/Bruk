@@ -8,6 +8,7 @@ function declaration({ protocol, features = [], required_features = [], manifest
     settings_pane: false, agent_providers: [], step_types: [], issue_sources: [],
     ...manifest.contributions,
   };
+  if (contributions.exporter) contributions.exporter = { links: false, ...contributions.exporter };
   for (const [kind, defaults] of Object.entries({
     commands: { description: "", keywords: [], shortcut: null, when: null },
     views: { description: "" },
@@ -64,6 +65,10 @@ function registration(result, declared, features) {
     if ((result[field] ?? false) !== expected) {
       throw new Failure(`module.init: register ${field} exactly as declared`);
     }
+  }
+  if (!isDeepStrictEqual(result.exporter, declared.exporter) ||
+      (result.exporter && !features.includes("telemetry.export.v1"))) {
+    throw new Failure("module.init: negotiate telemetry.export.v1 and register the declared signals");
   }
   function ids(field, descriptors = [], expected) {
     const missing = new Set(expected);

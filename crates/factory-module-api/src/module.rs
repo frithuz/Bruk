@@ -39,6 +39,11 @@ use crate::{
 pub trait Module: Send + Sync {
     fn manifest(&self) -> ModuleManifest;
 
+    /// Since API 0.7. The manifest must declare exactly the supported signals.
+    fn exporter(&self) -> Option<Arc<dyn crate::exporter::Exporter>> {
+        None
+    }
+
     fn init(&self, _ctx: &ModuleContext) -> Result<(), ModuleError> {
         Ok(())
     }

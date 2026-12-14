@@ -41,7 +41,7 @@ impl Default for Offer {
         Self {
             protocol: PROTOCOL,
             api_version: API_VERSION,
-            features: vec![VERIFY.into()],
+            features: vec![VERIFY.into(), factory_module_api::exporter::FEATURE.into()],
         }
     }
 }
