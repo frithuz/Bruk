@@ -312,9 +312,9 @@ impl ModuleHost {
             .clone()
             .unwrap_or_else(|| Arc::new(request.environment.redactor()));
         let _redactor_lease = self.shared.redactors.register(redactor);
-        let env_lease = self
-            .shared
-            .sessions
+        let env_lease = loaded
+            .ctx
+            .environments
             .register(&loaded.module_id, request.environment);
         let mut exec = StepExecRequest::new(request.step_id.clone(), env_lease.token().clone())
             .with_run_id(request.run_id.clone())

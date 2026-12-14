@@ -9,9 +9,10 @@ use factory_module_api::{
     services::{
         DiffSnapshot, DownloadOutcome, DownloadRequest, EnvironmentService, HttpError, HttpRequest,
         HttpResponse, HttpService, LogLevel, LogService, Notification, NotificationService,
-        PipedProcess, ProcessError, ProcessOutput, ProcessService, ProcessSpec, ProjectSnapshot,
-        RunSnapshot, SecretsService, SessionEnvToken, SettingsScope, SettingsStore, StepOutput,
-        StepSnapshot, StorageError, StorageService, UiRefreshService, WorkspaceReadService,
+        PipedProcess, ProcessError, ProcessExit, ProcessOutput, ProcessService, ProcessSpec,
+        ProjectSnapshot, RunSnapshot, SecretsService, SessionEnvToken, SettingsScope,
+        SettingsStore, StepOutput, StepSnapshot, StorageError, StorageService, UiRefreshService,
+        WorkspaceReadService,
     },
     settings::SettingsMap,
 };
@@ -36,6 +37,10 @@ impl Gate {
             manifest: manifest.clone(),
             external,
         })
+    }
+
+    pub(crate) fn external(&self) -> bool {
+        self.external.is_some()
     }
 
     // The manifest describes this connection, even if a replacement is on
@@ -113,6 +118,18 @@ impl<T: ProcessService> ProcessService for Gated<T> {
             .check(CapabilityRequest::Process)
             .map_err(|reason| ProcessError::Denied { reason })?;
         self.inner.spawn_piped(spec, cancel)
+    }
+
+    fn spawn_piped_with_exit(
+        &self,
+        spec: ProcessSpec,
+        cancel: &CancelToken,
+        report: Box<dyn FnOnce(u32, Option<ProcessExit>) + Send>,
+    ) -> Result<Box<dyn PipedProcess>, ProcessError> {
+        self.gate
+            .check(CapabilityRequest::Process)
+            .map_err(|reason| ProcessError::Denied { reason })?;
+        self.inner.spawn_piped_with_exit(spec, cancel, report)
     }
 
     fn login_shell_path(&self) -> Result<Vec<PathBuf>, ProcessError> {

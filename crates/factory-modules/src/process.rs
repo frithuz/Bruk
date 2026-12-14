@@ -36,7 +36,7 @@ pub const INTERNAL_ENV_VARS: &[&str] = &["GH_TOKEN"];
 /// `OP_CONNECT_*`), removed from every module process.
 pub const INTERNAL_ENV_PREFIXES: &[&str] = &["OP_"];
 
-fn is_internal(name: &str) -> bool {
+pub(crate) fn is_internal(name: &str) -> bool {
     INTERNAL_ENV_VARS.contains(&name)
         || INTERNAL_ENV_PREFIXES
             .iter()
@@ -249,9 +249,7 @@ impl HostProcessService {
             ProcessEnvMode::Session(token) => {
                 let session = self.sessions.resolve(&self.module_id, token).ok_or_else(|| {
                     ProcessError::InvalidSpec {
-                        message: format!(
-                            "the session environment {token:?} isn't one Bruk gave this module, or its session has ended"
-                        ),
+                        message: "This environment wasn't issued to this module or its session has ended.".into(),
                     }
                 })?;
                 (Some(session), Some(token.clone()))
@@ -347,7 +345,20 @@ impl ProcessService for HostProcessService {
         let record = ProcessLog::start(&self.module_id, &spec, false);
         let output = self
             .command(&spec)
-            .and_then(|(command, _)| command.run_with_cancel(cancel).map_err(process_error))
+            .and_then(|(command, token)| {
+                let Some(token) = token else {
+                    return command.run_with_cancel(cancel).map_err(process_error);
+                };
+                let stop = CancelToken::new();
+                let on_cancel = stop.clone();
+                let _caller = cancel.on_cancel(move || on_cancel.cancel());
+                let on_retire = stop.clone();
+                let _session = self
+                    .sessions
+                    .retired(&self.module_id, &token)
+                    .on_cancel(move || on_retire.cancel());
+                command.run_with_cancel(&stop).map_err(process_error)
+            })
             .inspect_err(|err| record.failed(err))?;
         record.exited(None, output.status);
         Ok(ProcessOutput::new(
@@ -395,6 +406,14 @@ impl ProcessService for HostProcessService {
         let terminator = child.terminator();
         if let Some(token) = &token {
             self.tracker.track(token, terminator.clone());
+            let tracker = self.tracker.clone();
+            let session = token.clone();
+            self.sessions
+                .retired(&self.module_id, token)
+                .on_cancel(move || {
+                    tracker.stop_session(&session);
+                })
+                .keep();
         }
         let hook = cancel.on_cancel(move || terminator.terminate());
         Ok(Box::new(HostPipedProcess {

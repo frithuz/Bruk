@@ -6,6 +6,7 @@ publish.workspace = true
 description = "Serve a Bruk module in a standalone native executable."
 
 [dependencies]
+base64.workspace = true
 factory-module-api.workspace = true
 factory-module-protocol.workspace = true
 serde.workspace = true

@@ -2256,9 +2256,9 @@ impl ModuleHost {
             callbacks.emit(AgentEvent::warning(warning));
         }
 
-        let env_lease = self
-            .shared
-            .sessions
+        let env_lease = agent
+            .ctx
+            .environments
             .register(&agent.module_id, request.environment.clone());
         let token = env_lease.token().clone();
         let mut start = SessionStartRequest::new(

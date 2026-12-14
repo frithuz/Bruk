@@ -1,4 +1,6 @@
 //! Run the same module in-process and over the SDK's real stdio transport.
+mod process;
+
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -14,8 +16,8 @@ use factory_module_api::{
     secret::SecretString,
     services::{
         ActionTarget, DiffFile, DiffSnapshot, DownloadRequest, HttpError, HttpRequest,
-        Notification, NotificationAction, ProjectSnapshot, RunSnapshot, SettingsScope, StepOutput,
-        StepOutputEntry, StepSnapshot, StepState, StorageError,
+        Notification, NotificationAction, ProcessError, ProcessSpec, ProjectSnapshot, RunSnapshot,
+        SettingsScope, StepOutput, StepOutputEntry, StepSnapshot, StepState, StorageError,
     },
     settings::{Field, FieldKind, FieldProblem, SettingsMap, SettingsSchema, SettingsSection},
     testing::MemoryWorkspace,
@@ -35,30 +37,44 @@ const PROJECT: SettingsScope = SettingsScope::Project(7);
 const WAIT: Duration = Duration::from_secs(5);
 
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--fake-child") {
+        return process::fake_child();
+    }
     let executable = PathBuf::from(env::args_os().next().unwrap());
     match executable.file_stem().unwrap().to_str().unwrap() {
         "services-peer" => {
             eprintln!("wire-only {PICKED}");
             return factory_module_sdk::run(Services).unwrap();
         }
+        "process-peer" => return factory_module_sdk::run(process::Probe).unwrap(),
         "limited-peer" => return factory_module_sdk::run(Limited).unwrap(),
         _ => {}
     }
     // nextest discovers tests separately before launching each by name.
-    let name = "native_service_parity";
+    let tests: &[(&str, fn())] = &[
+        ("native_service_parity", service_parity),
+        ("native_process_parity", process::parity),
+        #[cfg(unix)]
+        ("native_process_cleanup", process::cleanup),
+    ];
     if env::args().any(|arg| arg == "--ignored") {
         return;
     }
     if env::args().any(|arg| arg == "--list") {
-        println!("{name}: test");
+        for (name, _) in tests {
+            println!("{name}: test");
+        }
         return;
     }
-    if let Some(filter) = env::args().nth(1)
-        && !filter.starts_with('-')
-        && !name.contains(&filter)
-    {
-        return;
+    let filter = env::args().skip(1).find(|arg| !arg.starts_with('-'));
+    for (name, run) in tests {
+        if filter.as_ref().is_none_or(|filter| name.contains(filter)) {
+            run();
+        }
     }
+}
+
+fn service_parity() {
     log::set_logger(&LOGS).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
     for profile in [None, Some("named")] {
@@ -431,6 +447,19 @@ impl Module for Limited {
             Err(ModuleError::Denied { .. })
         ));
         let cancel = CancelToken::new();
+        let spec = ProcessSpec::new(env::current_exe().unwrap()).with_arg("--fake-child");
+        assert!(matches!(
+            ctx.process().run(spec.clone(), &cancel),
+            Err(ProcessError::Denied { .. })
+        ));
+        assert!(matches!(
+            ctx.process().spawn_piped(spec, &cancel),
+            Err(ProcessError::Denied { .. })
+        ));
+        assert!(matches!(
+            ctx.process().login_shell_path(),
+            Err(ProcessError::Denied { .. })
+        ));
         let url = "https://example.invalid/denied";
         assert!(matches!(
             ctx.http().get(HttpRequest::get(url), &cancel),

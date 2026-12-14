@@ -3,6 +3,7 @@
 
 mod handlers;
 mod http;
+mod process;
 mod services;
 
 use std::{
@@ -215,7 +216,8 @@ impl Session {
                 }
                 let manifest = manifest.clone();
                 let services = services::install(peer, HostServices::unavailable(), None)
-                    .with_http(Arc::new(http::Http(peer.clone())));
+                    .with_http(Arc::new(http::Http(peer.clone())))
+                    .with_process(Arc::new(process::Process(peer.clone())));
                 let ctx = ModuleContext::new(manifest.id.clone(), init.host, services);
                 *phase = Phase::Initializing;
                 self.module.init(&ctx).map_err(|e| RpcError::typed(&e))?;

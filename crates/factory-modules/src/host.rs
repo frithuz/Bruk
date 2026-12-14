@@ -275,11 +275,12 @@ pub(crate) struct Shared {
 pub(crate) struct HostContext {
     pub(crate) base: ModuleContext,
     picks: Arc<PickerAccess>,
+    gate: Arc<Gate>,
+    pub(crate) environments: Arc<SessionEnvRegistry>,
     _project: Option<Arc<()>>,
 }
 
 struct PickerAccess {
-    gate: Arc<Gate>,
     settings: Arc<dyn SettingsBackend>,
     secrets: HostSecretsService,
 }
@@ -293,6 +294,14 @@ impl std::ops::Deref for HostContext {
 }
 
 impl HostContext {
+    pub(crate) fn check_process_access(
+        &self,
+    ) -> Result<(), factory_module_api::services::ProcessError> {
+        self.gate
+            .authorize(factory_module_api::CapabilityRequest::Process)
+            .map_err(|reason| factory_module_api::services::ProcessError::Denied { reason })
+    }
+
     pub(crate) fn for_project(&self, project: Option<u64>) -> Self {
         let Some(project) = project else {
             return self.clone();
@@ -303,12 +312,13 @@ impl HostContext {
             .secrets
             .clone()
             .with_bindings(self.picks.settings.clone(), SettingsScope::Project(project));
-        let scoped =
-            Gated::new(Arc::new(secrets), self.picks.gate.clone()).while_picking_for(&lease);
+        let scoped = Gated::new(Arc::new(secrets), self.gate.clone()).while_picking_for(&lease);
         let services = self.services().clone().with_secrets(Arc::new(scoped));
         Self {
             base: ModuleContext::new(self.module_id().clone(), self.host().clone(), services),
             picks: self.picks.clone(),
+            gate: self.gate.clone(),
+            environments: self.environments.clone(),
             _project: Some(lease),
         }
     }
@@ -320,9 +330,16 @@ impl Shared {
     fn context_for(&self, manifest: &ModuleManifest, gate: Arc<Gate>) -> HostContext {
         let id = manifest.id.clone();
         let storage = Arc::new(HostStorageService::new(&self.modules_dir, &id));
+        // A new process for the same module must never redeem tokens from
+        // its predecessor, even if an interrupted session is still closing.
+        let environments = if gate.external() {
+            SessionEnvRegistry::new()
+        } else {
+            self.sessions.clone()
+        };
         let process = HostProcessService::new(
             id.clone(),
-            Arc::clone(&self.sessions),
+            environments.clone(),
             Arc::clone(&self.processes),
         )
         .with_tool_path(self.tool_path.clone());
@@ -333,7 +350,7 @@ impl Shared {
             Arc::clone(&self.transport),
         );
         let settings = ModuleSettings::new(id.clone(), Arc::clone(&self.settings));
-        let environment = HostEnvironmentService::new(id.clone(), Arc::clone(&self.sessions));
+        let environment = HostEnvironmentService::new(id.clone(), environments.clone());
         let notifications = HostNotificationService::new(
             id.clone(),
             manifest
@@ -354,7 +371,6 @@ impl Shared {
         .with_picked(self.picked_secrets.clone())
         .with_bindings(self.settings.clone(), SettingsScope::Global);
         let picks = Arc::new(PickerAccess {
-            gate: gate.clone(),
             settings: self.settings.clone(),
             secrets: secrets.clone(),
         });
@@ -382,10 +398,12 @@ impl Shared {
             .with_notifications(Arc::new(Gated::new(Arc::new(notifications), gate.clone())))
             .with_secrets(Arc::new(Gated::new(Arc::new(secrets), gate.clone())))
             .with_workspace(Arc::new(Gated::new(Arc::new(workspace), gate.clone())))
-            .with_ui_refresh(Arc::new(Gated::new(Arc::new(ui_refresh), gate)));
+            .with_ui_refresh(Arc::new(Gated::new(Arc::new(ui_refresh), gate.clone())));
         HostContext {
             base: ModuleContext::new(id, self.host_info.clone(), services),
             picks,
+            gate,
+            environments,
             _project: None,
         }
     }

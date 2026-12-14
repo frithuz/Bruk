@@ -3,6 +3,7 @@
 
 mod child;
 mod http;
+mod process;
 mod proxy;
 mod registry;
 mod services;
@@ -189,15 +190,30 @@ impl ModuleHost {
     ) -> Result<NativeModule, String> {
         let started = Instant::now();
         let remaining = || STARTUP.saturating_sub(started.elapsed());
-        let context = Arc::new(OnceLock::<ModuleContext>::new());
+        let context = Arc::new(OnceLock::<crate::host::HostContext>::new());
+        let processes = Arc::new(process::Processes::default());
+        let cleanup = processes.clone();
         let services = context.clone();
         let child = NativeChild::spawn(&package, move |peer, method, params, cancel| {
             let context = services
                 .get()
                 .ok_or_else(|| RpcError::new(-32005, "Module has not negotiated access"))?;
+            if method.starts_with("host.process.") {
+                if peer.is_closed() {
+                    return Err(RpcError::disconnected());
+                }
+                if let Err(e) = context.check_process_access() {
+                    processes.shutdown();
+                    return Err(RpcError::typed(&e));
+                }
+                return processes.dispatch(context, peer, method, params, cancel);
+            }
             dispatch(context, peer, method, params, cancel)
         })?;
         let peer = &child.peer;
+        peer.disconnected()
+            .on_cancel(move || cleanup.shutdown())
+            .keep();
         let offer = Offer::default();
         let reply = peer
             .call("module.hello", json!(offer), stop, remaining())
@@ -215,7 +231,7 @@ impl ModuleHost {
             selected: selected.clone(),
             host: ctx.host().clone(),
         };
-        let _ = context.set(ctx.base.clone());
+        let _ = context.set(ctx.clone());
         let registration = peer
             .call("module.init", json!(init), stop, remaining())
             .map_err(|err| startup_error("module.init", &err))?;
@@ -370,4 +386,109 @@ fn the_connection_only_resolves_project_selections_for_a_live_host_call() {
     assert!(read(json!({"reference":"credential","context":lease.id()})).is_err());
     assert_eq!(picks.0.load(Ordering::Relaxed), 1);
     host.shutdown();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn session_environment_access_is_scoped_to_a_connection_module_and_lease() {
+    use crate::{ModuleHostConfig, SessionEnvironment};
+    use factory_module_api::{
+        Capability,
+        services::{ProcessEnvMode, ProcessSpec, SessionEnvToken},
+    };
+    use std::{fs, io};
+    let (read, write) = io::pipe().unwrap();
+    let peer = Peer::start(read, write, |_, _, _, _| Err(RpcError::unknown()));
+    for raw in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let host = ModuleHost::start(ModuleHostConfig::new(temp.path()), vec![]);
+        let example = host
+            .install_package(
+                std::path::Path::new("../../protocol/1.0/examples/acme.notes"),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let file = example.directory.join("module.json");
+        let mut saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let mut caps = vec![Capability::process()];
+        if raw {
+            caps.push(Capability::AgentEnvironment);
+        }
+        saved["manifest"]["capabilities"] = json!(caps);
+        fs::write(file, saved.to_string()).unwrap();
+        let review = host.review_package(example.id()).unwrap();
+        host.approve_package(&review).unwrap();
+        let connect = || {
+            host.external_host_context(&review.package, CancelToken::new())
+                .unwrap()
+        };
+        let ctx = connect();
+        let environment = SessionEnvironment::new()
+            .with_plain_var("REGION", "eu")
+            .with_plain_var("OP_TOKEN", "internal")
+            .with_secret("GH_TOKEN", "internal")
+            .with_secret("APP_KEY", "fake")
+            .with_secret("EXCLUDED", "hidden")
+            .with_stripped("EXCLUDED");
+        let lease = ctx.environments.register(example.id(), environment.clone());
+        let foreign = ctx
+            .environments
+            .register(&ModuleId::from_static("other.module"), environment);
+        let token = lease.token().clone();
+        let plain = "host.environment.project_plain_vars";
+        let read = |ctx: &ModuleContext, method: &str, handle: &SessionEnvToken| {
+            services::dispatch(ctx, method, json!({"token":handle}))
+        };
+        assert_eq!(read(&ctx, plain, &token).unwrap(), json!({"REGION":"eu"}));
+        let secrets = read(&ctx, "host.environment.agent_env", &token);
+        if raw {
+            assert_eq!(secrets.unwrap(), json!({"REGION":"eu","APP_KEY":"fake"}));
+        } else {
+            assert!(secrets.is_err());
+        }
+        let children = process::Processes::default();
+        let run = |ctx: &ModuleContext, handle: &SessionEnvToken| {
+            let mut spec=ProcessSpec::new("/bin/sh").with_args(["-c",r#"test "$REGION/$APP_KEY/$GH_TOKEN/$OP_TOKEN/$EXCLUDED" = "eu/fake///" && printf ok"#]);
+            spec.env_mode = ProcessEnvMode::Session(handle.clone());
+            children.dispatch(
+                ctx,
+                &peer,
+                "host.process.run",
+                json!({"spec":spec}),
+                &CancelToken::new(),
+            )
+        };
+        assert_eq!(run(&ctx, &token).unwrap()["stdout"], "ok");
+        let reject = |ctx: &ModuleContext, handle: &SessionEnvToken| {
+            for error in [
+                read(ctx, plain, handle).unwrap_err(),
+                run(ctx, handle).unwrap_err(),
+            ] {
+                assert!(!format!("{error:?}").contains(handle.as_str()));
+            }
+        };
+        reject(&connect(), &token);
+        reject(&ctx, foreign.token());
+        let (tx, rx) = mpsc::channel();
+        let mut spec = ProcessSpec::new("/bin/cat");
+        spec.env_mode = ProcessEnvMode::Session(token.clone());
+        let child = ctx
+            .process()
+            .spawn_piped_with_exit(
+                spec,
+                &CancelToken::new(),
+                Box::new(move |pid, _| {
+                    let _ = tx.send(pid);
+                }),
+            )
+            .unwrap();
+        drop(lease);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            child.pid()
+        );
+        reject(&ctx, &token);
+        host.shutdown();
+    }
+    peer.close();
 }

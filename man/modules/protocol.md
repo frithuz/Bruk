@@ -136,11 +136,23 @@ keeping an exit callback until child exit or teardown.
   preserving message and thought boundaries. For `session.request_permission` wait for Bruk's
   `#/$defs/permissionResult`. Treat cancellation or a missing answer as refusal. End the session
   with `session.close` and discard its callbacks and environment token.
-- Bruk owns piped children and returns handles for the child and each pipe. Use one reader or writer
-  per pipe. Read and write chunks of at most 65,536 decoded bytes using standard padded Base64
-  without line breaks. An empty read means EOF. Close pipes with `host.process.close`, terminate
-  an unwanted child, wait for exit and release the child handle. Values in ordinary API byte
-  arrays, such as HTTP bodies, remain JSON arrays of integers from 0 through 255.
+- Send a process `spec` to `host.process.run` for captured output or `host.process.spawn_piped`
+  for a `pid` and four handles (`child`, `stdin`, `stdout`, `stderr`). Pass an optional callback
+  handle as `exit` when spawning. Its `callback.exit` value includes `pid` and `status` (null when
+  unavailable). Be ready for the callback before the spawn reply. Use `host.process.login_shell_path`
+  with empty params for an array of search paths if approved.
+- Use one reader or writer per pipe. Send `handle` and `size` (1–65,536 bytes) to
+  `host.process.read` for a standard padded Base64 string without line breaks. An empty string
+  means EOF. Send `handle` and Base64 `data` to `host.process.write` for the number of bytes written.
+  Limit each write to 65,536 decoded bytes and await the reply before sending more. Ordinary API
+  byte arrays such as HTTP bodies remain JSON arrays of integers from 0 through 255.
+- Close each pipe with `host.process.close` and its `handle`. Use the child handle with
+  `host.process.try_wait` (null while running), `host.process.terminate` or `host.process.wait`.
+  Close the child handle last. This also stops a running child and releases its remaining pipes.
+- For a session process use `"env_mode":{"mode":"session","token":"…"}` in the spec.
+  `host.environment.project_plain_vars` and `host.environment.agent_env` take `token` and
+  return name-to-value maps. Only the latter includes secrets and requires `agent_environment`.
+  Tokens expire with the session or connection.
 - Stop accepting work, finish or cancel pending operations and close open resources. Bruk calls
   `module.shutdown` once, waits a bounded time and reaps the process even if it never replies.
   On EOF fail outstanding requests exactly once and invalidate every handle. A new process starts

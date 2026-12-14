@@ -293,25 +293,49 @@
         {
           "properties": {
             "method": {"enum": ["host.environment.agent_env", "host.environment.project_plain_vars"]},
-            "params": {"type": "object", "required": ["token"], "properties": {"token": {"type": "string"}}}
+            "params": {"type": "object", "required": ["token"], "properties": {"token": {"type": "string", "minLength": 1}}, "additionalProperties": false}
           }
         },
         {
           "properties": {
             "method": {"enum": ["host.process.run", "host.process.spawn_piped"]},
-            "params": {"type": "object", "required": ["spec"], "properties": {"spec": {"type": "object", "required": ["program"]}}}
+            "params": {
+              "type": "object", "required": ["spec"], "additionalProperties": false,
+              "properties": {
+                "spec": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string", "minLength": 1}}},
+                "exit": {"$ref": "#/$defs/id"}
+              }
+            }
+          },
+          "if": {"properties": {"method": {"const": "host.process.run"}}},
+          "then": {"properties": {"params": {"type": "object", "properties": {"exit": false}}}}
+        },
+        {
+          "properties": {
+            "method": {"enum": ["host.process.close", "host.process.wait", "host.process.try_wait", "host.process.terminate"]},
+            "params": {
+              "type": "object", "required": ["handle"], "additionalProperties": false,
+              "properties": {"handle": {"$ref": "#/$defs/id"}}
+            }
           }
         },
         {
           "properties": {
-            "method": {"enum": ["host.process.write", "host.process.read", "host.process.close", "host.process.wait", "host.process.try_wait", "host.process.terminate"]},
+            "method": {"const": "host.process.write"},
             "params": {
-              "type": "object", "required": ["handle"],
-              "properties": {"handle": {"$ref": "#/$defs/id"}, "data": {"$ref": "#/$defs/chunk"}, "size": {"type": "integer", "minimum": 1, "maximum": 65536}}
+              "type": "object", "required": ["handle", "data"], "additionalProperties": false,
+              "properties": {"handle": {"$ref": "#/$defs/id"}, "data": {"$ref": "#/$defs/chunk"}}
             }
-          },
-          "if": {"properties": {"method": {"const": "host.process.write"}}},
-          "then": {"properties": {"params": {"type": "object", "required": ["data"]}}}
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "host.process.read"},
+            "params": {
+              "type": "object", "required": ["handle", "size"], "additionalProperties": false,
+              "properties": {"handle": {"$ref": "#/$defs/id"}, "size": {"type": "integer", "minimum": 1, "maximum": 65536}}
+            }
+          }
         },
         {
           "properties": {

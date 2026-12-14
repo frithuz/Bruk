@@ -4,7 +4,7 @@
 use factory_module_api::{
     ModuleContext, ViewId,
     secret::SecretString,
-    services::{LogLevel, Notification, SettingsScope},
+    services::{LogLevel, Notification, SessionEnvToken, SettingsScope},
     settings::SettingsMap,
 };
 use factory_module_protocol::RpcError;
@@ -47,6 +47,14 @@ pub(super) fn dispatch(
         return Err(RpcError::invalid());
     }
     match method {
+        "host.environment.project_plain_vars" => {
+            args!(params,token:SessionEnvToken);
+            reply(ctx.environment().project_plain_vars(&token))
+        }
+        "host.environment.agent_env" => {
+            args!(params,token:SessionEnvToken);
+            reply(ctx.environment().agent_env(&token))
+        }
         "host.storage.data_dir" => {
             args!(params);
             reply(ctx.storage().data_dir())

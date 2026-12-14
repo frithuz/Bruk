@@ -13,3 +13,6 @@
 {"jsonrpc":"2.0","id":6,"method":"host.http.download_file","params":{"request":{"url":"https://example.org/"}}}
 {"jsonrpc":"2.0","id":7,"method":"host.secrets.get_picked","params":{"reference":"key","context":0}}
 {"jsonrpc":"2.0","id":8,"method":"host.workspace.step_output","params":{"step":-1}}
+{"jsonrpc":"2.0","id":12,"method":"host.process.read","params":{"handle":8}}
+{"jsonrpc":"2.0","id":13,"method":"host.process.read","params":{"handle":8,"size":65537}}
+{"jsonrpc":"2.0","id":14,"method":"host.process.spawn_piped","params":{"spec":{"program":"echo"},"exit":-1}}

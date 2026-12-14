@@ -29,7 +29,7 @@ impl SessionEnvToken {
 
 impl fmt::Debug for SessionEnvToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("SessionEnvToken").field(&self.0).finish()
+        f.write_str("SessionEnvToken([redacted])")
     }
 }
 

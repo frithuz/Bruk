@@ -23,7 +23,12 @@ verified before they land, secrets are removed from log lines.
 `ProcessEnvMode`. `Minimal` gives the child only `PATH`, `HOME`, `LANG` and `TMPDIR`, plus what
 the spec sets; use it for installs and probes. `Session(token)` gives it the session's
 environment: the project's variables, its "Agent and steps" secrets and `SSH_AUTH_SOCK`, with
-Bruk's own credentials removed. The module passes the token along and never sees the values.
+Bruk's own credentials removed. You can pass the token without reading any values. It works
+only for your module on the connection that received it. Ending the session invalidates the
+token and stops its processes. Use `project_plain_vars` to read plain project variables.
+Reading secrets with `agent_env` requires `AgentEnvironment`. Both calls exclude Bruk's internal
+credentials and variables the project keeps out of child processes.
+
 `with_required_env` sets a variable the process mustn't start without: when Bruk's rules would
 remove or change it (Bruk's own credentials, secrets the project excludes, or `HOME`, which is
 always the user's real home folder), the process doesn't start and `run` or `spawn_piped` fails

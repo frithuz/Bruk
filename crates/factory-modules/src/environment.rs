@@ -8,7 +8,7 @@ use std::{
 };
 
 use factory_module_api::{
-    ModuleError, ModuleId,
+    CancelToken, ModuleError, ModuleId,
     secret::SecretEnv,
     services::{EnvironmentService, SessionEnvToken},
 };
@@ -127,7 +127,9 @@ impl SessionEnvironment {
         self.plain_vars
             .iter()
             .chain(&self.secrets)
-            .filter(|(name, _)| !self.stripped.contains(*name))
+            .filter(|(name, _)| {
+                !self.stripped.contains(*name) && !crate::process::is_internal(name)
+            })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect()
     }
@@ -155,6 +157,7 @@ impl fmt::Debug for SessionEnvironment {
 }
 
 struct Registered {
+    retired: CancelToken,
     module_id: ModuleId,
     env: Arc<SessionEnvironment>,
 }
@@ -181,6 +184,7 @@ impl SessionEnvRegistry {
         lock(&self.entries).insert(
             token.clone(),
             Registered {
+                retired: CancelToken::new(),
                 module_id: module_id.clone(),
                 env: Arc::new(env),
             },
@@ -203,6 +207,19 @@ impl SessionEnvRegistry {
             .map(|entry| Arc::clone(&entry.env))
     }
 
+    /// A process may be starting while the step returns or a session closes.
+    /// A hook attached after retirement must still run immediately.
+    pub(crate) fn retired(&self, module: &ModuleId, token: &SessionEnvToken) -> CancelToken {
+        if let Some(entry) = lock(&self.entries).get(token.as_str())
+            && &entry.module_id == module
+        {
+            return entry.retired.clone();
+        }
+        let retired = CancelToken::new();
+        retired.cancel();
+        retired
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         lock(&self.entries).len()
@@ -223,7 +240,10 @@ impl SessionEnvLease {
 
 impl Drop for SessionEnvLease {
     fn drop(&mut self) {
-        lock(&self.registry.entries).remove(self.token.as_str());
+        let removed = lock(&self.registry.entries).remove(self.token.as_str());
+        if let Some(entry) = removed {
+            entry.retired.cancel();
+        }
     }
 }
 
@@ -244,7 +264,7 @@ impl HostEnvironmentService {
     fn resolve(&self, token: &SessionEnvToken) -> Result<Arc<SessionEnvironment>, ModuleError> {
         self.registry
             .resolve(&self.module_id, token)
-            .ok_or_else(|| ModuleError::not_found(format!("the session environment {token:?}")))
+            .ok_or_else(|| ModuleError::not_found("the session environment"))
     }
 }
 
@@ -257,7 +277,7 @@ impl EnvironmentService for HostEnvironmentService {
         Ok(env
             .plain_vars
             .iter()
-            .filter(|(name, _)| !env.stripped.contains(*name))
+            .filter(|(name, _)| !env.stripped.contains(*name) && !crate::process::is_internal(name))
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect())
     }

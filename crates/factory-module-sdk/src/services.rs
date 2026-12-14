@@ -1,15 +1,16 @@
 //! Host services for one native connection. Keep the peer on the context so
 //! retained services cannot follow the module into a later connection.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use factory_module_api::{
     CancelToken, HostServices, ModuleError, ViewId,
-    secret::SecretString,
+    secret::{SecretEnv, SecretString},
     services::{
-        DiffSnapshot, LogLevel, LogService, Notification, NotificationService, ProjectSnapshot,
-        RunSnapshot, SecretsService, SettingsScope, SettingsStore, StepOutput, StepSnapshot,
-        StorageError, StorageService, UiRefreshService, WorkspaceReadService,
+        DiffSnapshot, EnvironmentService, LogLevel, LogService, Notification, NotificationService,
+        ProjectSnapshot, RunSnapshot, SecretsService, SessionEnvToken, SettingsScope,
+        SettingsStore, StepOutput, StepSnapshot, StorageError, StorageService, UiRefreshService,
+        WorkspaceReadService,
     },
     settings::SettingsMap,
 };
@@ -32,6 +33,7 @@ pub(super) fn install(
     });
     services
         .with_storage(remote.clone())
+        .with_environment(remote.clone())
         .with_settings(remote.clone())
         .with_secrets(remote.clone())
         .with_log(remote.clone())
@@ -88,6 +90,22 @@ impl Remote {
                     .decode()
                     .unwrap_or_else(|| ModuleError::other(error.to_string()))
             })
+    }
+}
+
+impl EnvironmentService for Remote {
+    fn project_plain_vars(
+        &self,
+        token: &SessionEnvToken,
+    ) -> Result<BTreeMap<String, String>, ModuleError> {
+        self.call(
+            "host.environment.project_plain_vars",
+            json!({"token":token}),
+        )
+    }
+
+    fn agent_env(&self, token: &SessionEnvToken) -> Result<SecretEnv, ModuleError> {
+        self.call("host.environment.agent_env", json!({"token":token}))
     }
 }
 
@@ -213,6 +231,28 @@ mod tests {
         });
         let module = Peer::start(module_in, module_out, |_, _, _, _| Err(RpcError::unknown()));
         (host, module)
+    }
+
+    #[test]
+    fn session_environment_reads_forward_only_the_token() {
+        let (_host, peer) = connect(|method, params| {
+            assert_eq!(params, json!({"token":"opaque"}));
+            match method {
+                "host.environment.project_plain_vars" => Ok(json!({"region":"eu"})),
+                "host.environment.agent_env" => Ok(json!({"secret":"fixture"})),
+                _ => Err(RpcError::unknown()),
+            }
+        });
+        let services = install(&peer, HostServices::unavailable(), None);
+        let token = SessionEnvToken::new("opaque");
+        assert_eq!(
+            services.environment().project_plain_vars(&token).unwrap()["region"],
+            "eu"
+        );
+        let secrets = services.environment().agent_env(&token).unwrap();
+        assert_eq!(secrets.get("secret"), Some("fixture"));
+        assert!(!format!("{secrets:?} {token:?}").contains("fixture"));
+        assert!(!format!("{token:?}").contains("opaque"));
     }
 
     #[test]
