@@ -1,26 +1,21 @@
-//! Settings › Modules (BRUK-77): the modules Bruk loaded, as the module host reports them.
-//!
-//! The list on the left has every module, on or off, and those that didn't load. The selected
-//! module's details show what its manifest says (version, author, license, the capabilities it
-//! asks for and what it contributes), its switch, and, when it has one and is on, its settings
-//! pane (`settings.pane`), drawn from its schema by the shared [`SettingsForm`] as agent settings
-//! pages are. Nothing here knows which module it is showing.
-//!
-//! Test ids, with the dots of a module's id as dashes (`test-claude` for `test.claude`):
-//! `prefs-module-row-<id>` for a module's row, `prefs-module-failed-<n>` for one that didn't
-//! load, and `prefs-module-<id>-<part>` for the parts of its details (`switch`, `about`,
-//! `capabilities`, `contributes`, `off`, `error`, `feedback`); its settings pane's start with
-//! `prefs-module-<id>-setting`.
+//! Settings › Modules. Built-ins and local packages share a list and manifest details.
+//! A local package can be inspected, reviewed and removed before its first launch.
+//! Only running modules supply a settings pane, drawn by the shared [`SettingsForm`].
+
+mod packages;
 
 use factory_config::PreferencesTab;
 use factory_module_api::{Capability, ModuleManifest, definitions::DefinitionsManifest};
-use factory_store::{self as store, ModuleInfo, ModulePane, ModulesPage};
+use factory_store::{self as store, ModuleInfo, ModulePane, ModulesPage, PackageStatus};
 use factory_ui_common::controls::detail_tabs;
 use factory_ui_common::settings_form::{
     SettingsForm, SettingsFormState, card, card_divider, row_label, secondary_button, switch,
     value_row,
 };
-use factory_ui_kit::{long_text::TextInRow, palette};
+use factory_ui_kit::{
+    long_text::{TextInRow, wrapping_mono_block},
+    palette,
+};
 use nsh_core::prelude::*;
 
 /// A module's id as test ids carry it: its dots as dashes.
@@ -34,38 +29,61 @@ fn id(module: &str, part: &str) -> String {
 
 /// The Modules tab.
 pub fn modules_tab() -> impl IntoElement {
-    // Created once, outside anything drawn again, so typed text survives redraws.
-    let form = SettingsFormState::new();
+    let builtin_form = SettingsFormState::new();
     store::ensure_modules_page();
-    scroll().flex_1().bg(palette::canvas_bg()).child(
-        view()
-            .flex_1()
-            .p(px(22.0))
-            .gap(px(18.0))
-            .child(
-                view()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(18.0))
-                    .child(modules_rail())
-                    .child(
-                        view()
-                            .role(AccessibilityRole::TabPanel)
-                            .label("Module details")
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(14.0))
-                            .child(dynamic(move || detail(&store::modules_page(), form))),
-                    ),
+    // Start each review at its header, even when switching from a long settings pane.
+    // Ordinary form updates keep the same scroll position.
+    let selection = computed(|| {
+        let page = store::modules_page();
+        page.selected_module().map(|module| {
+            let id = &module.manifest.id;
+            (
+                id.clone(),
+                packages::find(&page, module).map(|p| p.revision),
             )
-            .child(
-                text(
-                    "Modules add to what Bruk can do. Each asks for the access it needs, and Bruk refuses it anything else.",
+        })
+    });
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .bg(palette::canvas_bg())
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex_row()
+                .gap(px(18.0))
+                .px(px(22.0))
+                .child(
+                    scroll().w(px(236.0)).flex_shrink_0().child(
+                        view()
+                            .py(px(18.0))
+                            .gap(px(10.0))
+                            .child(modules_rail())
+                            .child(dynamic(packages::invalid_packages)),
+                    ),
                 )
-                .text_size(px(12.0))
-                .text_color(palette::text_muted()),
-            ),
-    )
+                .child(
+                    view()
+                        .role(AccessibilityRole::TabPanel)
+                        .label("Module details")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(dynamic(move || {
+                            // A replacement may reuse a field ID for another purpose.
+                            let form = match selection.get() {
+                                Some((_, Some(_))) => SettingsFormState::new(),
+                                _ => builtin_form,
+                            };
+                            scroll().flex_1().child(
+                                view()
+                                    .py(px(18.0))
+                                    .child(dynamic(move || detail(&store::modules_page(), form))),
+                            )
+                        })),
+                ),
+        )
+        .child(dynamic(packages::toolbar))
 }
 
 // --- The list ---------------------------------------------------------------------------------
@@ -93,16 +111,28 @@ fn module_rows() -> Vec<ModuleRow> {
                 .panes
                 .get(manifest.id.as_str())
                 .is_some_and(|pane| pane.switching);
-            let state = match (switching, module.enabled) {
-                (true, true) => "Turning off…",
-                (true, false) => "Turning on…",
-                (false, true) => "On",
-                (false, false) => "Off",
+            let package = packages::find(&page, module);
+            let state = if switching {
+                if module.enabled {
+                    "Turning off…"
+                } else {
+                    "Turning on…"
+                }
+            } else if let Some(package) = package {
+                packages::status(package)
+            } else if module.enabled {
+                "On"
+            } else {
+                "Off"
             };
             ModuleRow {
                 id: manifest.id.as_str().to_owned(),
                 name: manifest.name.clone(),
-                subtitle: format!("v{} · {state}", manifest.version),
+                subtitle: if package.is_some() {
+                    format!("Local · {state}")
+                } else {
+                    format!("v{} · {state}", manifest.version)
+                },
                 selected: selected == Some(&manifest.id),
                 enabled: module.enabled,
             }
@@ -116,8 +146,6 @@ fn modules_rail() -> impl IntoElement {
     let rows = computed(module_rows);
     let empty = computed(move || rows.with(Vec::is_empty));
     view()
-        .w(px(236.0))
-        .flex_shrink_0()
         .test_id("prefs-modules-list")
         .rounded(px(10.0))
         .border_1()
@@ -291,12 +319,14 @@ fn module_label(row: ModuleRow) -> impl IntoElement {
                 .gap(px(1.5))
                 .child(
                     text(name)
+                        .shrink_and_truncate()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(title_color),
                 )
                 .child(
                     text(subtitle)
+                        .shrink_and_truncate()
                         .text_size(px(11.5))
                         .text_color(subtitle_color),
                 ),
@@ -324,26 +354,43 @@ fn detail(page: &ModulesPage, form: SettingsFormState) -> AnyElement {
         }
         return view().into_element();
     };
-    let module_id = module.manifest.id.as_str();
+    let package = packages::find(page, module);
+    // The text and the approval callback must come from the same snapshot.
+    let manifest = package.map_or(&module.manifest, |p| p.package.manifest());
+    let module_id = manifest.id.as_str();
     let pane = page.pane(module_id);
+    let busy = pane.switching || (package.is_some() && page.package_busy);
+    let running = module.enabled && package.is_none_or(|p| p.running);
     let mut column = view()
-        .gap(px(14.0))
-        .child(header(module, &pane))
-        .child(about_card(&module.manifest))
-        .child(capabilities_card(&module.manifest))
-        .child(contributes_card(module));
-    if !module.enabled {
+        .gap(px(12.0))
+        .child(header(manifest, module.enabled, package, busy));
+    if let Some(package) = package {
+        column = column.child(packages::status_message(package));
+    }
+    column = column
+        .child(about_card(manifest, package))
+        .child(contributes_card(manifest, running.then_some(module)))
+        .child(capabilities_card(
+            module_id,
+            "capabilities",
+            "Requested access",
+            &manifest.capabilities,
+        ));
+    if let Some(package) = package {
+        column = column.child(packages::management(package, busy));
+    } else if !module.enabled {
         column = column.child(
             text(format!(
-                "{} is off: what it contributes is unavailable until it\u{2019}s turned on again. Its settings are kept.",
-                module.manifest.name
+                "{} is off. Turn it on to use its contributions again. Bruk keeps its settings.",
+                manifest.name
             ))
             .test_id(&id(module_id, "off"))
             .text_size(px(12.0))
             .text_color(palette::text_muted()),
         );
-    } else if module.has_settings_pane() {
-        column = column.child(settings_pane(module_id, &pane, form));
+    }
+    if running && manifest.contributions.settings_pane {
+        column = column.child(settings_pane(module_id, &pane, form, busy));
     }
     if let Some(error) = &pane.error {
         column = column.child(
@@ -380,22 +427,21 @@ fn detail(page: &ModulesPage, form: SettingsFormState) -> AnyElement {
     column.into_element()
 }
 
-fn header(module: &ModuleInfo, pane: &ModulePane) -> impl IntoElement {
-    let manifest = &module.manifest;
-    let module_id = manifest.id.as_str().to_owned();
-    let enabled = module.enabled;
-    let description = if manifest.description.is_empty() {
-        "A module built into Bruk.".to_owned()
-    } else {
+fn header(
+    manifest: &ModuleManifest,
+    enabled: bool,
+    package: Option<&PackageStatus>,
+    busy: bool,
+) -> View {
+    let module_id = manifest.id.as_str();
+    let description = if !manifest.description.is_empty() {
         manifest.description.clone()
-    };
-    let label = if enabled {
-        format!("Turn {} off", manifest.name)
+    } else if package.is_some() {
+        "A local module in this profile.".to_owned()
     } else {
-        format!("Turn {} on", manifest.name)
+        "A module built into Bruk.".to_owned()
     };
-    let toggle = module_id.clone();
-    view()
+    let header = view()
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -416,42 +462,75 @@ fn header(module: &ModuleInfo, pane: &ModulePane) -> impl IntoElement {
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
-        )
+        );
+    let Some(enabled) = package.map_or(Some(enabled), packages::switch_state) else {
+        return header;
+    };
+    let label = format!(
+        "Turn {} {}",
+        manifest.name,
+        if enabled { "off" } else { "on" }
+    );
+    let toggle = module_id.to_owned();
+    header.child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                text(if enabled { "On" } else { "Off" })
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_secondary()),
+            )
+            .child(
+                switch(label, enabled, move || {
+                    store::set_module_enabled(&toggle, !enabled)
+                })
+                .test_id(&id(module_id, "switch"))
+                .disabled(busy),
+            ),
+    )
+}
+
+// Keep even a long, unbroken ID or version readable in the narrowest window.
+fn identity_row(label: &str, value: &str) -> View {
+    view()
+        .flex_row()
+        .items_start()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(9.0))
+        .child(row_label(label))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    text(if enabled { "On" } else { "Off" })
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_secondary()),
-                )
-                .child(
-                    switch(label, enabled, move || {
-                        store::set_module_enabled(&toggle, !enabled)
-                    })
-                    .test_id(&id(&module_id, "switch"))
-                    .disabled(pane.switching),
-                ),
+            view().flex_1().min_w(px(0.0)).child(wrapping_mono_block(
+                0.0,
+                [text(value.to_owned())
+                    .text_size(px(12.5))
+                    .text_color(palette::text_primary())],
+            )),
         )
 }
 
-fn about_card(manifest: &ModuleManifest) -> impl IntoElement {
+fn about_card(manifest: &ModuleManifest, package: Option<&PackageStatus>) -> impl IntoElement {
     let module_id = manifest.id.as_str();
     let mut card = card("About")
         .test_id(&id(module_id, "about"))
         .child(card_divider())
-        .child(value_row("Version", manifest.version.clone(), true))
+        .child(identity_row("Version", &manifest.version))
         .child(card_divider())
-        .child(value_row("Module ID", module_id.to_owned(), true))
+        .child(identity_row("Module ID", module_id))
         .child(card_divider())
         .child(value_row(
             "Module API",
             manifest.api_version.to_string(),
             true,
         ));
+    if let Some(package) = package {
+        card = card
+            .child(card_divider())
+            .child(packages::origin(package).test_id(&id(module_id, "origin")));
+    }
     if let Some(author) = &manifest.author {
         card = card
             .child(card_divider())
@@ -545,43 +624,53 @@ fn capability_text(capability: &Capability) -> (String, String) {
     (title.to_owned(), detail)
 }
 
-fn capabilities_card(manifest: &ModuleManifest) -> impl IntoElement {
-    let mut card = card("Asks for").test_id(&id(manifest.id.as_str(), "capabilities"));
-    if manifest.capabilities.is_empty() {
-        return card.child(card_divider()).child(muted_row(
-            "Nothing: it uses none of Bruk\u{2019}s services.",
-        ));
+fn capabilities_card(
+    module_id: &str,
+    part: &str,
+    title: &str,
+    capabilities: &[Capability],
+) -> View {
+    let mut card = card(title).test_id(&id(module_id, part));
+    if capabilities.is_empty() {
+        return card
+            .child(card_divider())
+            .child(muted_row("This module requests no Bruk services."));
     }
-    for capability in &manifest.capabilities {
+    for capability in capabilities {
         let (title, detail) = capability_text(capability);
+        let detail = text(detail)
+            .text_size(px(12.5))
+            .text_color(palette::text_primary());
+        let description = if matches!(capability, Capability::Network { hosts } if !hosts.is_empty())
+        {
+            wrapping_mono_block(0.0, [detail]).into_element()
+        } else {
+            detail.into_element()
+        };
         card = card.child(card_divider()).child(
             view()
                 .flex_row()
                 .items_start()
                 .gap(px(12.0))
                 .px(px(16.0))
-                .py(px(10.0))
+                .py(px(9.0))
                 .child(row_label(&title))
-                .child(
-                    view().flex_1().min_w(px(0.0)).child(
-                        text(detail)
-                            .text_size(px(12.5))
-                            .text_color(palette::text_primary()),
-                    ),
-                ),
+                .child(view().flex_1().min_w(px(0.0)).child(description)),
         );
     }
     card
 }
 
-fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
-    let manifest = &module.manifest;
+fn contributes_card(manifest: &ModuleManifest, running: Option<&ModuleInfo>) -> impl IntoElement {
     let mut card = card("Contributes").test_id(&id(manifest.id.as_str(), "contributes"));
     let agents: Vec<String> = manifest
         .contributions
         .agent_providers
         .iter()
         .map(|agent| {
+            let Some(module) = running else {
+                return agent.to_string();
+            };
             module
                 .agents
                 .iter()
@@ -623,7 +712,8 @@ fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
             .issue_sources
             .iter()
             .map(|id| {
-                store::issue_source(id.as_str())
+                running
+                    .and_then(|_| store::issue_source(id.as_str()))
                     .map_or_else(|| id.to_string(), |source| source.descriptor.name)
             })
             .collect();
@@ -645,11 +735,14 @@ fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
             .step_types
             .iter()
             .map(|id| {
-                store::module_step_type(&factory_module_api::steps::step_type_uses(
-                    &manifest.id,
-                    id,
-                ))
-                .map_or_else(|| id.to_string(), |step_type| step_type.descriptor.title)
+                running
+                    .and_then(|_| {
+                        store::module_step_type(&factory_module_api::steps::step_type_uses(
+                            &manifest.id,
+                            id,
+                        ))
+                    })
+                    .map_or_else(|| id.to_string(), |step_type| step_type.descriptor.title)
             })
             .collect();
         card = card.child(card_divider()).child(value_row(
@@ -672,7 +765,10 @@ fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
             .map(|command| {
                 let reference =
                     factory_module_api::commands::command_ref(&manifest.id, &command.id);
-                match store::module_command(&reference).and_then(|kept| kept.shortcut_label()) {
+                match running
+                    .and_then(|_| store::module_command(&reference))
+                    .and_then(|kept| kept.shortcut_label())
+                {
                     Some(shortcut) => format!("{} ({shortcut})", command.title),
                     None => command.title.clone(),
                 }
@@ -851,7 +947,12 @@ fn muted_row(message: &str) -> impl IntoElement {
     )
 }
 
-fn settings_pane(module_id: &str, pane: &ModulePane, form: SettingsFormState) -> AnyElement {
+fn settings_pane(
+    module_id: &str,
+    pane: &ModulePane,
+    form: SettingsFormState,
+    busy: bool,
+) -> AnyElement {
     let Some(schema) = pane.schema.clone().filter(|schema| !schema.is_empty()) else {
         if pane.loading {
             return text("Loading its settings\u{2026}")
@@ -867,7 +968,7 @@ fn settings_pane(module_id: &str, pane: &ModulePane, form: SettingsFormState) ->
     SettingsForm::new(id(module_id, "setting"), schema, pane.values.clone(), form)
         .problems(pane.problems.clone())
         .action_running(pane.action_running.clone())
-        .disabled(pane.switching)
+        .disabled(busy)
         .secret_choices(store::pickable_secrets())
         .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
         .on_change(move |field, value| store::set_module_setting(&change, field, value))

@@ -66,6 +66,7 @@ pub(crate) fn start_module_host() {
     let profile = crate::state::active_profile();
     let isolated = crate::state::is_isolated();
     let slot = module_host_slot();
+    crate::module_pages::forget_everything();
     let start = slot.begin_start();
     if let Some(profile) = &profile
         && (profile.home() != &home || db.is_none())
@@ -201,7 +202,7 @@ pub(crate) fn start_module_host() {
                         && !crate::state::is_isolated()
                         && crate::agent_pages::replaced_modules().is_none()
                     {
-                        rescan_native_modules();
+                        crate::module_pages::rescan_native_modules();
                     }
                 }
             });
@@ -223,18 +224,11 @@ pub(crate) fn is_current_host(host: &Arc<ModuleHost>) -> bool {
         && matches!(module_host_slot().state(), HostState::Ready(current) if Arc::ptr_eq(&current, host))
 }
 
-/// Scan the current profile's local packages after installation, removal or an access change.
-/// Call on the UI thread. Discovery and activation run on workers, and only the current host
-/// can refresh this window. A connection may report its exit long after the scan finished.
-pub fn rescan_native_modules() {
-    let HostState::Ready(host) = module_host_slot().state() else {
-        return;
-    };
-    if crate::reset::resetting_now() {
-        return;
-    }
+/// Bring registration and disconnect notifications to this window's UI thread. A connection
+/// may report its exit long after the package scan finished, even after a profile switch.
+pub(crate) fn package_changes(host: &Arc<ModuleHost>) -> impl Fn() + Send + Sync + 'static {
     let (tx, rx) = thread_channel("module package changes on their way to the window");
-    let owner = Arc::downgrade(&host);
+    let owner = Arc::downgrade(host);
     Owner::detached().run(|| {
         spawn(async move {
             while let Some((_, _landing)) = rx.next_batch().await {
@@ -246,15 +240,7 @@ pub fn rescan_native_modules() {
         });
     });
     let changes = PackageChanges(tx);
-    run_in_background(
-        "scanning local module packages",
-        move || host.rescan_native(move || changes.notify()),
-        |answer| {
-            if let Err(err) = answer {
-                log::warn!(target: "bruk::modules", "packages.scan_failed error={err}");
-            }
-        },
-    );
+    move || changes.notify()
 }
 
 /// The last connection from a scan dropping its callback also ends the window's listener.

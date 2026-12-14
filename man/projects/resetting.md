@@ -16,8 +16,11 @@ choice and any staged Bruk update in place. Shared provider logins stay signed i
   secrets.
 - Every Keychain item Bruk made for that database: app and project secrets, credentials, and those
   modules keep, such as Claude's API key.
-- `modules/` in the Bruk folder: installed agents, Bruk's Node.js and pnpm, and the agents' private
-  homes, with the logins in them. Agents only Bruk is signed in to are signed out first.
+- The profile's [local modules](../modules/managing.md), their approvals, settings, data and
+  caches. Reset leaves disabled modules off throughout cleanup. The original folder or ZIP you
+  selected outside the Bruk folder stays where it was.
+- Installed agents, Bruk's Node.js and pnpm, and the agents' private homes with their logins.
+  Bruk asks active providers and built-in modules to sign out Bruk-only accounts first.
 - Everything in `runs/` and `chats/` that isn't a worktree, such as step bundles and attachments.
 - In the official app, the saved folder choice and downloaded updates.
 - Bruk's icon on the Bruk folder. An icon you gave the folder yourself stays.

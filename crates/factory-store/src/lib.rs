@@ -30,6 +30,7 @@ mod main_window;
 mod manual_start;
 mod mcp;
 mod module_pages;
+mod module_picker;
 mod module_views;
 mod preferences;
 mod project_settings;
@@ -129,7 +130,7 @@ pub use home::{
     home_setup_error, home_setup_root_input, home_setup_target_has_database, needs_home_setup,
     project_is_managed, set_home_setup_root_input,
 };
-pub use host::{module_host, module_host_slot, rescan_native_modules};
+pub use host::{module_host, module_host_slot};
 pub use in_flight::{StillBusy, WorkInFlight, wait_outside, work_in_flight};
 pub use inbox::setup::{inbox_dismiss_setup_item, inbox_fix_setup_item};
 pub use inbox::{
@@ -166,10 +167,13 @@ pub use mcp::{
     McpServerError, ProjectMcpView, apply_mcp_fix, open_project_mcp_file, project_mcp_view,
 };
 pub use module_pages::{
-    ModuleInfo, ModulePane, ModulesPage, ensure_modules_page, load_modules_page, modules_page,
-    pickable_secrets, run_module_setting_action, select_module, set_module_enabled,
-    set_module_setting,
+    ModuleInfo, ModulePane, ModulesPage, PackageFailure, PackageStatus, approve_reviewed_package,
+    cancel_module_install, decline_reviewed_package, ensure_modules_page, install_module_package,
+    load_modules_page, modules_page, pickable_secrets, remove_failed_package,
+    rescan_native_modules, run_module_setting_action, select_module, set_module_enabled,
+    set_module_setting, uninstall_module_package,
 };
+pub use module_picker::choose_module_package;
 pub use module_views::{
     ModuleRunTab, ModuleView, ModuleViewPlace, hide_module_view, module_inspector_panels,
     module_run_tab_available, module_run_tabs, module_sidebar_section_folded,

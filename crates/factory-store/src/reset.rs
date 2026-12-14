@@ -302,6 +302,7 @@ fn stop_and_delete(sign_out: bool) {
     let runs = crate::quit::stop_runs(Interruption::Reset);
     let turns = crate::chats::turns::stop_chat_turns();
     crate::agent_pages::cancel_installs_and_sign_ins();
+    crate::module_pages::cancel_module_install();
     let sessions = slot.cancel_all_sessions();
     log::info!(
         target: "bruk::app",
@@ -541,7 +542,7 @@ fn files_left(left: Vec<LeftBehind>) -> ResetFailure {
     }
 }
 
-/// Signs out every agent whose login only Bruk has, those of modules that are turned off included.
+/// Signs out agents whose login only Bruk has, including those of disabled built-ins.
 /// Returns those it couldn't, each with why.
 fn sign_out_of_agents(host: &ModuleHost, home: &BrukHome) -> Vec<String> {
     let mut left = Vec::new();
@@ -673,6 +674,68 @@ mod tests {
         assert!(sign_out_of_agents(&host, &home).is_empty());
         assert!(!host.review_package(id).unwrap().state.unwrap().enabled);
         host.shutdown();
+    }
+
+    #[test]
+    fn reset_deletes_local_packages_and_grants_only_for_the_open_profile() {
+        use factory_modules::{ModuleHostConfig, SettingsBackend, SqliteSettings};
+        let root = TempDir::new().unwrap();
+        let setup = |name: &str| {
+            let home = BrukHome::at(root.path().join(name));
+            std::fs::create_dir_all(home.root()).unwrap();
+            let db = ProjectDatabase::open(home.database_path()).unwrap();
+            let store = Arc::new(factory_secrets::MemoryStore::new());
+            let settings = Arc::new(SqliteSettings::open(home.database_path()).unwrap());
+            let host = Arc::new(ModuleHost::start(
+                ModuleHostConfig::new(home.modules_dir()).with_settings(settings),
+                vec![],
+            ));
+            let package = host
+                .install_package(
+                    std::path::Path::new("../../protocol/1.0/examples/acme.notes"),
+                    &factory_module_api::CancelToken::new(),
+                )
+                .unwrap();
+            let id = package.id().clone();
+            host.approve_package(&host.review_package(&id).unwrap())
+                .unwrap();
+            (
+                Deletion {
+                    home,
+                    db: Arc::new(Mutex::new(db)),
+                    store,
+                    host: ModuleHostSlot::running(host.clone()),
+                    opened: None,
+                    sign_out: true,
+                },
+                host,
+                id,
+            )
+        };
+        let (active, host, id) = setup("active");
+        let (other, other_host, _) = setup("other");
+        host.set_package_enabled(&id, false).unwrap();
+        host.rescan_native(|| {});
+        let data = active.home.modules_dir().join(id.as_str()).join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        // Exercise the profile-specific reset steps without stopping other tests' children.
+        active.sign_agents_out().unwrap();
+        assert!(!host.review_package(&id).unwrap().state.unwrap().enabled);
+        active.host.shutdown();
+        active.delete_files().unwrap();
+        assert!(!active.home.modules_dir().exists());
+        assert!(!active.home.database_path().exists());
+        let reopened = SqliteSettings::open(active.home.database_path()).unwrap();
+        assert_eq!(reopened.external_state(&id).unwrap(), None);
+        assert!(other.home.database_path().is_file());
+        assert!(
+            other_host
+                .package_for_launch(&id)
+                .unwrap()
+                .executable
+                .is_file()
+        );
+        other.host.shutdown();
     }
 
     #[test]

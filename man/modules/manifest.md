@@ -22,7 +22,7 @@ runs, in tests as well.
 | `Capability::WorkspaceRead` | read what Bruk's window shows: the selected project, the open run, its steps, their output and its changes (since 0.3) | views that show a run; see [Reading what the window shows](views.md#reading-what-the-window-shows) |
 
 Ask for as little as you can. Settings › Modules shows people what each module asks for, under
-*Asks for*.
+*Requested access*.
 
 ## Native package layout
 

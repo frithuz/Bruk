@@ -19,20 +19,24 @@ use std::{
 use factory_module_api::settings::{
     FieldProblem, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema,
 };
-use factory_module_api::{ModuleManifest, services::SettingsScope};
+use factory_module_api::{AgentProviderId, CancelToken, ModuleManifest, services::SettingsScope};
 use factory_modules::{HostError, HostState, HostWaitError, ModuleHost};
-pub use factory_modules::{ModuleInfo, native::PackageStatus};
+pub use factory_modules::{ModuleInfo, native::PackageStatus, packages::PackageFailure};
 use factory_secrets::{CredentialKind, NaiveDate, SecretRecord, local_today};
 use factory_types::ProviderLabel;
 use nsh_core::prelude::*;
 
 use crate::{
-    host::{
-        SettingsSaves, is_current_host, module_host_slot, rescan_native_modules,
-        when_module_host_ready,
-    },
+    host::{SettingsSaves, is_current_host, module_host_slot, when_module_host_ready},
     jobs::{WorkerPanicked, run_in_background},
     secrets::secrets,
+};
+
+mod packages;
+pub(crate) use packages::package_picker_error;
+pub use packages::{
+    approve_reviewed_package, cancel_module_install, decline_reviewed_package,
+    install_module_package, remove_failed_package, rescan_native_modules, uninstall_module_package,
 };
 
 /// What Settings › Modules shows.
@@ -46,6 +50,13 @@ pub struct ModulesPage {
     pub modules: Vec<ModuleInfo>,
     /// Static package information and access decisions, including inactive packages.
     pub packages: Vec<PackageStatus>,
+    /// Malformed or incompatible entries have no trustworthy module identity.
+    pub invalid_packages: Vec<PackageFailure>,
+    /// One package change or scan at a time, including its inventory refresh.
+    pub package_busy: bool,
+    pub package_cancellable: bool,
+    pub package_error: Option<String>,
+    pub package_feedback: Option<String>,
     /// The modules that didn't load: their id, when they could say it, and why.
     pub failures: Vec<(Option<String>, String)>,
     /// The module whose details show; the first one when none was chosen.
@@ -89,7 +100,10 @@ pub struct ModulePane {
 }
 
 #[derive(Clone, Default)]
-struct Pages(ModulesPage);
+struct Pages {
+    page: ModulesPage,
+    install: Option<CancelToken>,
+}
 
 fn page_signal() -> Signal<Pages> {
     global::<Pages>()
@@ -97,16 +111,21 @@ fn page_signal() -> Signal<Pages> {
 
 /// Forgets Settings › Modules as it was read, for a reset.
 pub(crate) fn forget_everything() {
-    page_signal().set(Pages::default());
+    page_signal().update(|pages| {
+        if let Some(cancel) = pages.install.take() {
+            cancel.cancel();
+        }
+        pages.page = ModulesPage::default();
+    });
 }
 
 /// Settings › Modules as it stands, including updates from package discovery.
 pub fn modules_page() -> ModulesPage {
-    page_signal().with(|pages| pages.0.clone())
+    page_signal().with(|pages| pages.page.clone())
 }
 
 fn page_untracked() -> ModulesPage {
-    page_signal().with_untracked(|pages| pages.0.clone())
+    page_signal().with_untracked(|pages| pages.page.clone())
 }
 
 /// Changes the page, and draws it again only when something changed.
@@ -115,7 +134,7 @@ fn update_page(f: impl FnOnce(&mut ModulesPage)) {
     let before = page.clone();
     f(&mut page);
     if page != before {
-        page_signal().update(|pages| pages.0 = page);
+        page_signal().update(|pages| pages.page = page);
     }
 }
 
@@ -205,12 +224,20 @@ pub fn load_modules_page() {
 /// Called on the UI thread for discovery and each change to the running packages. Reading
 /// metadata alone must not ask an unselected package (or a built-in) to draw a settings pane.
 pub(crate) fn refresh_native_modules(host: &ModuleHost) {
-    refresh_list(host, false);
+    // The package job publishes its result and the new inventory together. Hold notifications
+    // until then so a row can't appear before its review or removal actions are available.
+    if !page_signal().with_untracked(|s| s.page.package_busy) {
+        refresh_list(host, false);
+    }
 }
 
 fn refresh_list(host: &ModuleHost, opening: bool) {
     let previous = page_untracked();
-    let packages = host.native_packages();
+    // A conflicting external ID must never lend package actions to a built-in's row.
+    let (packages, conflicts): (Vec<_>, _) = host
+        .native_packages()
+        .into_iter()
+        .partition(|status| host.is_native(status.package.id().as_str()));
     let modules = host.module_infos();
     // Include both sides of a change. Removed modules no longer appear in the host, and an
     // update can keep its id but drop a whole contribution.
@@ -235,19 +262,17 @@ fn refresh_list(host: &ModuleHost, opening: bool) {
             )
         })
         .chain(
-            host.package_failures()
+            conflicts
                 .into_iter()
-                .map(|failure| (None, failure.to_string())),
+                .filter_map(|status| Some((Some(status.package.id().to_string()), status.error?))),
         )
-        .chain(packages.iter().filter_map(|status| {
-            Some((Some(status.package.id().to_string()), status.error.clone()?))
-        }))
         .collect();
     update_page(|page| {
         page.loading = false;
         page.unavailable = None;
         page.modules = modules;
         page.packages = packages.clone();
+        page.invalid_packages = host.package_failures();
         page.failures = failures;
         // A module that went away (another Bruk folder's host) takes its pane with it.
         let ids: Vec<String> = page
@@ -261,7 +286,9 @@ fn refresh_list(host: &ModuleHost, opening: bool) {
         }
     });
     if let Some(module) = page_untracked().selected_module()
-        && (opening || previous.selected.as_deref().is_some_and(changed))
+        && (opening
+            || changed(module.manifest.id.as_str())
+            || previous.selected.as_deref().is_some_and(changed))
     {
         load_module_pane(module);
     }
@@ -349,7 +376,7 @@ fn pane_is_current(host: &Arc<ModuleHost>, id: &str) -> impl Fn() -> bool + use<
     let revision = move || {
         page_signal().with_untracked(|pages| {
             pages
-                .0
+                .page
                 .packages
                 .iter()
                 .find(|p| p.package.id().as_str() == id)
@@ -363,7 +390,15 @@ fn pane_is_current(host: &Arc<ModuleHost>, id: &str) -> impl Fn() -> bool + use<
 /// Reads `module`'s settings pane and what is saved on it, when it has one and is on.
 fn load_module_pane(module: &ModuleInfo) {
     let id = module.manifest.id.as_str().to_owned();
-    if !module.has_settings_pane() || !module.enabled {
+    if !module.has_settings_pane()
+        || !module.enabled
+        || page_signal().with_untracked(|s| {
+            s.page
+                .packages
+                .iter()
+                .any(|p| p.package.id().as_str() == id && !p.running)
+        })
+    {
         update_pane(&id, |pane| {
             pane.schema = None;
             pane.loading = false;
@@ -415,6 +450,15 @@ fn load_module_pane(module: &ModuleInfo) {
     );
 }
 
+/// An install queued in the store may not have reached the host yet.
+fn installing_agent(manifest: &ModuleManifest) -> Option<&AgentProviderId> {
+    manifest.contributions.agent_providers.iter().find(|agent| {
+        crate::agent_pages::agent_module_page(agent)
+            .install
+            .is_some()
+    })
+}
+
 /// Turns `module` on or off. The host refuses to turn a module off while one of its agents runs
 /// a workflow step or chat turn, installs or signs in; the page then says so.
 pub fn set_module_enabled(module: &str, enabled: bool) {
@@ -430,29 +474,21 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
     else {
         return;
     };
-    let native = host.is_native(module);
-    let switched_on = page
+    if let Some(package) = page
         .packages
         .iter()
         .find(|p| p.package.id().as_str() == module)
-        .and_then(|p| p.state.as_ref())
-        .map_or(info.enabled, |s| s.enabled);
-    if page.pane(module).switching || switched_on == enabled {
+    {
+        if package.state.as_ref().is_some_and(|s| s.enabled != enabled) {
+            packages::switch_package(&info.manifest.id, enabled);
+        }
+        return;
+    }
+    if page.pane(module).switching || info.enabled == enabled {
         return;
     }
     // An install the agent's page started runs in the store, not the host: wait for it.
-    if !enabled
-        && let Some(agent) = info
-            .manifest
-            .contributions
-            .agent_providers
-            .iter()
-            .find(|agent| {
-                crate::agent_pages::agent_module_page(agent)
-                    .install
-                    .is_some()
-            })
-    {
+    if !enabled && let Some(agent) = installing_agent(&info.manifest) {
         update_pane(module, |pane| {
             pane.error = Some(format!(
                 "{} is installing. Turn {} off once that has finished.",
@@ -471,17 +507,7 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
     let worker_host = Arc::clone(&host);
     run_in_background(
         "Settings › Modules: turning a module on or off",
-        move || {
-            if native {
-                worker_host
-                    .set_package_enabled(&id, enabled)
-                    .map_err(|err| err.to_string())
-            } else {
-                worker_host
-                    .set_module_enabled(id.as_str(), enabled)
-                    .map_err(|err| err.to_string())
-            }
-        },
+        move || worker_host.set_module_enabled(id.as_str(), enabled),
         {
             let module = module.to_owned();
             move |answer| {
@@ -489,14 +515,9 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
                     return;
                 }
                 let switched = host_answer(answer);
-                if native && switched.is_err() {
-                    // A settings write can fail after the host has stopped the process.
-                    refresh_native_modules(&host);
-                }
                 update_pane(&module, |pane| {
                     pane.switching = false;
                     match &switched {
-                        Ok(()) if native => {} // The scan reports the actual activation result.
                         Ok(()) => {
                             pane.feedback = Some(if enabled {
                                 format!("Turned {} on.", info.manifest.name)
@@ -510,12 +531,8 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
                 if switched.is_err() {
                     return;
                 }
-                if native {
-                    rescan_native_modules();
-                } else {
-                    load_modules_page();
-                    refresh_contributions(std::iter::once((&info.manifest, true)), enabled);
-                }
+                load_modules_page();
+                refresh_contributions(std::iter::once((&info.manifest, true)), enabled);
             }
         },
     );
@@ -779,9 +796,9 @@ mod tests {
         assert_eq!(page.packages[0].package.id(), id);
         assert!(!page.packages[0].running);
         assert!(
-            page.failures
+            page.invalid_packages
                 .iter()
-                .any(|(_, reason)| reason.contains("broken"))
+                .any(|failure| failure.path.ends_with("broken"))
         );
 
         host.approve_package(&host.review_package(id).unwrap())

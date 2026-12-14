@@ -310,7 +310,7 @@ fn a_reset_asks_first_then_leaves_a_new_install_and_everyones_work() {
         ),
         "The secrets Bruk and its modules keep in the Keychain for this database".to_owned(),
         format!(
-            "Installed agents, and their logins that only Bruk has: {}",
+            "Local modules, their data, installed agents and Bruk-only logins in {}",
             shown(&bruk.root.join("modules"))
         ),
         format!(
@@ -572,6 +572,15 @@ fn reset_reopens_only_the_active_dev_profile_under_its_original_lock() {
         other.profile().unwrap().home().root().join(".pasted/file"),
         "pending",
     );
+    let other_package = put(
+        other
+            .profile()
+            .unwrap()
+            .home()
+            .modules_dir()
+            .join("external/acme.notes/module.json"),
+        "other profile",
+    );
     for name in [Some("UI Testing"), None] {
         let launch = Launch::isolated_dev(&base, name).unwrap();
         let profile = launch.profile().unwrap();
@@ -580,6 +589,11 @@ fn reset_reopens_only_the_active_dev_profile_under_its_original_lock() {
         let marker = fs::read(root.join(MARKER_FILE)).unwrap();
         let clone = put(root.join("projects/mine/README"), "uncommitted");
         let scratch = put(root.join(".pasted/file"), "temporary");
+        let package = put(
+            root.join("modules/external/acme.notes/module.json"),
+            "invalid package",
+        );
+        let data = put(root.join("modules/acme.notes/data/notes"), "profile data");
         let db = ProjectDatabase::open_profile(profile).unwrap();
         db.register_project("mine", root.join("projects/mine"), "main", "")
             .unwrap();
@@ -618,6 +632,9 @@ fn reset_reopens_only_the_active_dev_profile_under_its_original_lock() {
                 .is_err()
         );
         assert!(!scratch.exists());
+        assert!(!package.exists());
+        assert!(!data.exists());
+        assert_eq!(fs::read_to_string(&other_package).unwrap(), "other profile");
         assert_eq!(fs::read_to_string(clone).unwrap(), "uncommitted");
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "pending");
         assert_eq!(fs::read_to_string(&release).unwrap(), "release");

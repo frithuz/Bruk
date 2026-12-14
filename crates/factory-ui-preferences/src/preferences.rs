@@ -3169,7 +3169,7 @@ fn what_a_reset_does(places: &store::ResetPlaces) -> (Vec<String>, Vec<String>) 
         } else {
             "The secrets Bruk and its modules keep in the Keychain for this database".to_owned()
         },
-        format!("Installed agents, and their logins that only Bruk has: {modules}"),
+        format!("Local modules, their data, installed agents and Bruk-only logins in {modules}"),
         format!(
             "Files of runs and chats that aren't worktrees, such as attachments: {runs} and {chats}"
         ),

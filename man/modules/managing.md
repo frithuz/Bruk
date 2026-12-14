@@ -3,9 +3,42 @@
 Settings › Modules (**Bruk › Modules…**, or the Modules tab of **Bruk › Settings…**) lists the
 modules Bruk loaded, and those that didn't load with the reason. Each shows its version, id, the
 module API it was built against, description, author, license and website, the capabilities it
-asks for (*Asks for*) and what it contributes: its agents, settings pane, definitions, issue
+asks for (*Requested access*) and what it contributes: its agents, settings pane, definitions, issue
 sources, step types, commands (with the shortcut Bruk kept for each), where its menu, toolbar and
 status bar items go, its views and where they show.
+
+## Installing a local module
+
+Choose **Install Module…** and select the folder containing `module.json` or a ZIP archive
+with that file at its root. Bruk validates a copy in the current profile. You can also place
+an unpacked folder named after the module ID in `modules/external/` inside that profile's
+Bruk folder, then choose **Rescan**. Installing an agent that a module provides is a separate step in
+[Settings › Providers](../agents/README.md).
+
+Bruk reads the package description without running the program. Check its ID, location,
+version, contributions, requested access and network hosts. Only approve programs you trust.
+**The executable runs with your privileges.** Bruk checks what it does through Bruk's own
+services. It can also read files, start programs and use the network directly.
+
+Approve the whole request to use the package, or decline to leave it inactive. Approval applies
+to all projects in this profile. If Bruk can't read an approval, it leaves the module inactive.
+A package that doesn't load shows a reason. You can remove it or install a compatible copy.
+
+## Updating and removing a module
+
+Choose **Replace…** on the module to select another folder or ZIP with the same ID. A failed
+copy or validation leaves the previous version in place. For a manual update, replace the
+package folder and rescan.
+
+**Bruk doesn't verify that the publisher is the same.** An update with the same ID inherits
+your approval and on/off choice, even when you replace the files yourself. Check the source
+before replacing a package. Bruk asks again if it needs more access, including extra network
+hosts or access to your login shell's PATH. Declining keeps the new version inactive. Approving
+an update leaves a module you turned off switched off.
+
+Finish active work before replacing or removing a module. **Uninstall…** removes the installed
+copy and its approval. Settings, data, caches and credentials stay in this profile. A later
+installation needs approval again. [Reset Bruk](../projects/resetting.md) clears the profile.
 
 ## Turning a module off
 
