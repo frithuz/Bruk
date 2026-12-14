@@ -103,6 +103,10 @@ jobs:
         if: contains(needs.plan.outputs.domain_test_args, 'factory-module-sdk')
         run: python3 scripts/test-native-sdk.py
 
+      - name: Check external modules offline with Python and the Rust SDK
+        if: contains(needs.plan.outputs.domain_test_args, 'factory-module-sdk')
+        run: python3 scripts/test-module-conformance.py
+
       - name: Check the headless help server
         if: contains(needs.plan.outputs.domain_test_args, 'factory-mcp')
         run: |

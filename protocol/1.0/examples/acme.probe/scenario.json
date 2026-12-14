@@ -1,0 +1,44 @@
+{
+  "features": ["operation.verify"],
+  "steps": [
+    {
+      "method": "command.run_command",
+      "params": {"request": {"command": "probe", "source": "palette", "context": {}}},
+      "callbacks": [{
+        "method": "host.http.get",
+        "params": {"request": {
+          "url": "https://probe.invalid/", "method": "GET", "headers": {},
+          "body": null, "max_bytes": null, "timeout_secs": null
+        }},
+        "cancel": true
+      }],
+      "error": -32800
+    },
+    {
+      "method": "command.run_command",
+      "params": {"request": {"command": "probe", "source": "palette", "context": {}}},
+      "callbacks": [{
+        "method": "host.http.get",
+        "params": {"request": {
+          "url": "https://probe.invalid/", "method": "GET", "headers": {},
+          "body": null, "max_bytes": null, "timeout_secs": null
+        }},
+        "error": {"code": -32002, "message": "Timed out"}
+      }],
+      "error": -32000
+    },
+    {
+      "method": "command.run_command",
+      "params": {"request": {"command": "probe", "source": "palette", "context": {}}},
+      "callbacks": [{
+        "method": "host.http.get",
+        "params": {"request": {
+          "url": "https://probe.invalid/", "method": "GET", "headers": {},
+          "body": null, "max_bytes": null, "timeout_secs": null
+        }},
+        "result": {"status": 202, "body": [], "final_url": "https://probe.invalid/"}
+      }],
+      "result": {"message": "HTTP 202"}
+    }
+  ]
+}

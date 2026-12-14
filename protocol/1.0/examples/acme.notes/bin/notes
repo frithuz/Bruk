@@ -8,15 +8,29 @@ package = Path(__file__).resolve().parents[1]
 hello = json.loads((package / "module.json").read_text(encoding="utf8"))
 del hello["entrypoint"]
 phase = "hello"
+last_id = 0
 limit = 8 * 1024 * 1024
 while line := sys.stdin.buffer.readline(limit + 1):
     if not line.endswith(b"\n"):
         sys.exit(1)
-    request = json.loads(line.decode("utf8"))
+    try:
+        request = json.loads(line.decode("utf8"))
+    except ValueError:
+        sys.exit(1)
+    if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
+            or not isinstance(request.get("params"), dict)
+            or not isinstance(request.get("method"), str)
+            or request.keys() - {"jsonrpc", "method", "params", "id"}):
+        sys.exit(1)
     method = request["method"]
-    if method == "$/cancelRequest":
-        continue
     params = request["params"]
+    if method == "$/cancelRequest":
+        if "id" in request or type(params.get("id")) is not int or not 1 <= params["id"] < 2**53:
+            sys.exit(1)
+        continue
+    if type(request.get("id")) is not int or not last_id < request["id"] < 2**53:
+        sys.exit(1)
+    last_id = request["id"]
     reply = {"jsonrpc": "2.0", "id": request["id"]}
     if method == "module.hello" and phase == "hello":
         api = params["api_version"]
@@ -24,14 +38,18 @@ while line := sys.stdin.buffer.readline(limit + 1):
             reply["error"] = {"code": -32602, "message": "Requires protocol 1 and API 0.6"}
         else:
             reply["result"] = hello
+            host_api = api
             phase = "init"
     elif method == "module.init" and phase == "init":
         if (params["protocol"] != hello["protocol"] or params["features"]
+                or params["host"]["api_version"] != host_api
                 or params["api_version"] != hello["manifest"]["api_version"]):
             reply["error"] = {"code": -32602, "message": "Unexpected selection"}
         else:
             phase = "ready"
             reply["result"] = {"settings_pane": True}
+    elif method in ("module.hello", "module.init"):
+        reply["error"] = {"code": -32602, "message": "Out of order handshake"}
     elif method == "settings.settings_schema" and phase == "ready":
         field = {"item": "field", "id": "note", "label": "Note",
                  "kind": {"type": "text", "multiline": True}}

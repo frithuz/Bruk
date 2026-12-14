@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""A single command that delegates HTTP to the host. No threads or SDK."""
+import json
+from pathlib import Path
+import sys
+
+hello = json.loads((Path(__file__).resolve().parents[1] / "module.json").read_text("utf8"))
+del hello["entrypoint"]
+api = hello["manifest"]["api_version"]
+url = "https://probe.invalid/"
+cancel = "$/cancelRequest"
+
+
+def send(**fields):
+    print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
+
+
+def fail(request_id, code, message, **details):
+    send(id=request_id, error={"code": code, "message": message, **details})
+
+
+def serve():
+    phase = "hello"
+    last_id = callback = 0
+    command = None
+    while line := sys.stdin.buffer.readline(8 * 1024 * 1024 + 1):
+        if not line.endswith(b"\n"):
+            sys.exit(1)
+        frame = json.loads(line.decode("utf8"))
+        method = frame.get("method")
+        params = frame.get("params", {})
+        ident = params["id"] if method == cancel else frame["id"]
+        if (frame["jsonrpc"] != "2.0" or type(ident) is not int
+                or not 1 <= ident < 2**53):
+            sys.exit(1)
+
+        # Leave the reader free to cancel a command while awaiting HTTP.
+        if method == cancel:
+            if ident == command:
+                send(method=cancel, params={"id": callback})
+                fail(command, -32800, "Cancelled")
+                command = None
+            continue
+        if method is None:
+            if command is not None and ident == callback:
+                if "error" in frame:
+                    code = frame["error"]["code"]
+                    error = {"kind": "io", "message": "HTTP request failed"}
+                    if code == -32002:
+                        error = {"kind": "timed_out", "url": url}
+                    elif code == -32800:
+                        error = {"kind": "cancelled"}
+                    fail(command, -32000, "Module operation failed",
+                         data={"kind": "http", "error": error})
+                else:
+                    send(id=command, result={"message": f"HTTP {frame['result']['status']}"})
+                command = None
+            continue  # Ignore late replies to cancelled requests.
+
+        if ident <= last_id:
+            sys.exit(1)
+        last_id = ident
+        if method == "module.hello" and phase == "hello":
+            offered = params["api_version"]
+            if (params["protocol"]["major"] != hello["protocol"]["major"]
+                    or offered["major"] != api["major"] or offered["minor"] < api["minor"]):
+                fail(ident, -32602, "Incompatible versions")
+                return
+            selected = [f for f in params["features"] if f in hello.get("features", [])]
+            if not set(hello.get("required_features", [])).issubset(selected):
+                fail(ident, -32602, "Missing required feature")
+                return
+            send(id=ident, result=hello)
+            phase = "init"
+        elif method == "module.init" and phase == "init":
+            if (params["protocol"] != hello["protocol"] or params["api_version"] != api
+                    or params["features"] != selected or params["host"]["api_version"] != offered):
+                fail(ident, -32602, "Unexpected selection")
+                return
+            send(id=ident, result={"commands": True})
+            phase = "ready"
+        elif method == "module.shutdown":
+            send(id=ident, result=None)
+            return
+        elif phase != "ready" or method in ("module.hello", "module.init"):
+            fail(ident, -32602, "Unexpected lifecycle call")
+        elif method == "command.run_command" and params["request"]["command"] == "probe":
+            if command is not None:
+                fail(ident, -32003, "Busy")
+                continue
+            command = ident
+            callback += 1
+            request = {"url": url, "method": "GET", "headers": {}, "body": None,
+                       "max_bytes": None, "timeout_secs": None}
+            send(id=callback, method="host.http.get", params={"request": request})
+        else:
+            fail(ident, -32601, "Unknown method")
+
+
+try:
+    serve()
+except (AttributeError, KeyError, TypeError, ValueError):
+    sys.exit(1)

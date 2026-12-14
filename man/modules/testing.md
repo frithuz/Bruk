@@ -1,5 +1,51 @@
 # Testing
 
+## Check a standalone program
+
+Run these commands in a Bruk checkout with Node.js 22 or later and the checkout's JavaScript
+dependencies installed. The checks work offline. The first command only checks the published schemas and
+examples. The others **execute the program** several times. Use trusted builds and fake data.
+A fresh temporary home directory keeps normal profile writes separate, but the executable
+still has your file and network privileges.
+
+```sh
+pnpm lint:protocol
+pnpm module:check protocol/1.0/examples/acme.notes
+pnpm module:check protocol/1.0/examples/acme.probe --scenario protocol/1.0/examples/acme.probe/scenario.json
+```
+
+The [Notes](../../protocol/1.0/examples/acme.notes/bin/notes) and
+[Probe](../../protocol/1.0/examples/acme.probe/bin/probe) programs use Python 3. You can test
+a module written in any language. Supply the directory containing your `module.json`. To check
+a development build before copying it to the declared entrypoint, add
+`--executable /path/to/program`. A pass covers the [protocol](protocol.md) checks, including
+whether the live manifest and registrations agree with the package. Check the directory name,
+resources and permissions separately when you assemble the package.
+
+A failure names the contract or method to check. For example, try
+`pnpm module:check protocol/1.0/examples/acme.notes --executable protocol/1.0/examples/broken.py`
+to see what happens when a program prints a banner on stdout. Keep diagnostics on stderr.
+The checker discards stderr and omits reply contents from its reports.
+
+### Exercise your contributions
+
+Copy the [Probe scenario](../../protocol/1.0/examples/acme.probe/scenario.json) and replace the
+steps with requests for your own contributions. The checker runs them after registration
+without opening Bruk. It doesn't invoke arbitrary commands or workflow steps just because you
+declare them.
+
+- List any features the scenario needs in `features`. Each step supplies a `method` and
+  `params` as in the [request examples](../../protocol/1.0/examples/requests.ndjson).
+  The checker supplies the envelope and request IDs.
+- Expect an exact JSON `result` or an integer `error` code. Use `callbacks` for requests your
+  module sends while the step runs. List them in order, including their parameters and a fake
+  result or error object. Probe simulates an HTTP response without contacting a server.
+- To test Stop, give the last callback `"cancel": true` and expect `"error": -32800` for
+  the step. The checker cancels the step while that callback is waiting. Your module must
+  propagate cancellation without waiting for the service to finish.
+
+## Test a Rust module with fake services
+
 `factory_module_api::testing::TestHost` gives a module real host services backed by fakes, so a
 module crate's tests need neither the app nor the network:
 

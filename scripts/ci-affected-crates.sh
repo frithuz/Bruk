@@ -90,6 +90,8 @@ GLOBAL_TRIGGER_PREFIXES=".github/actions/setup-rust/"
 EXTRA_PATH_TO_CRATES="protocol/:factory-module-protocol,factory-module-sdk
 examples/native-module/:factory-module-sdk
 scripts/test-native-sdk.py:factory-module-sdk
+scripts/module-conformance:factory-module-sdk
+scripts/test-module-conformance.py:factory-module-sdk
 man/:factory-manual scripts/check-mcp.py:factory-mcp
 scripts/xstate-graph.mjs:factory-mcp
 assets/:factory-app,factory-desktop deny.toml:factory-licenses
