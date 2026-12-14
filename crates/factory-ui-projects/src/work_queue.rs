@@ -1105,7 +1105,7 @@ impl ListRow {
         }
     }
 
-    fn cell(&self, column: u32) -> AnyElement {
+    fn cell(&self, column: &str) -> AnyElement {
         let item = &self.item;
         let id = format!("wq-list-row-{}", work_id(&item.work_key));
         let cell = view()
@@ -1115,7 +1115,7 @@ impl ListRow {
             .gap(px(5.0))
             .px(px(6.0));
         match column {
-            0 => cell
+            "Issue" => cell
                 .test_id(&id)
                 .child(icons::issue_open(palette::text_muted()))
                 .child(
@@ -1138,7 +1138,7 @@ impl ListRow {
                 )
                 .child(label_pill(&item.label))
                 .into_element(),
-            1 => {
+            "Workflow" => {
                 let cell = cell.test_id(&format!("{id}-workflow"));
                 if self.workflow.is_empty() {
                     return cell.into_element();
@@ -1152,7 +1152,7 @@ impl ListRow {
                     )
                     .into_element()
             }
-            2 => view()
+            "Status" => view()
                 .size_full()
                 .justify_center()
                 .px(px(6.0))
@@ -1162,7 +1162,7 @@ impl ListRow {
                     None => status_indicator(item.stage, &item.status_text).into_element(),
                 })
                 .into_element(),
-            _ => {
+            "Action" => {
                 let action = match item.stage {
                     WorkQueueStage::ReadyForAgents => store::start_work_queue_issue,
                     WorkQueueStage::NeedsYou => store::select_work_queue_issue,
@@ -1192,6 +1192,7 @@ impl ListRow {
                 )
                 .into_element()
             }
+            _ => view().into_element(),
         }
     }
 }
@@ -1206,6 +1207,39 @@ fn stage_table(
         stage,
         WorkQueueStage::ReadyForAgents | WorkQueueStage::NeedsYou
     );
+    let table = stage_grid(stage, rows, selection).columns(move || {
+        let room = width.get() - 314.0 - if actions { 94.0 } else { 0.0 };
+        let scale = (room / (LIST_WORKFLOW_WIDTH + LIST_STATUS_WIDTH)).clamp(0.32, 1.);
+        let column = |key: &'static str, width| {
+            let mut col = DataTableColumn::default();
+            col.key = key.into();
+            col.width = Some(px(width));
+            col
+        };
+        let mut issue = column("Issue", 314.);
+        issue.grow = Some(1.);
+        let mut columns = vec![
+            issue,
+            column("Workflow", LIST_WORKFLOW_WIDTH * scale),
+            column("Status", LIST_STATUS_WIDTH * scale),
+        ];
+        if actions {
+            let mut action = column("Action", 94.);
+            action.selectable = Some(false);
+            columns.push(action);
+        }
+        columns
+    });
+    view()
+        .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
+        .child(table)
+}
+
+fn stage_grid(
+    stage: WorkQueueStage,
+    rows: Memo<Vec<ListRow>>,
+    selection: Memo<Option<WorkKey>>,
+) -> nsh_base::DataTableElement {
     let select = move |index: u32| {
         if let Some(key) =
             rows.with_untracked(|rows| rows.get(index as usize).map(|r| r.item.work_key.clone()))
@@ -1213,35 +1247,12 @@ fn stage_table(
             store::select_work_queue_issue(&key);
         }
     };
-    let table = factory_ui_common::controls::data_table(stage.label())
+    factory_ui_common::controls::data_table(stage.label())
         .test_id(&format!("wq-table-{stage:?}"))
         .w_full()
         .h(move || px(28.0 + 52.0 * rows.with(Vec::len).min(12) as f32))
         .row_height(px(52.0))
         .header_height(px(28.0))
-        .columns(move || {
-            let room = width.get() - 314.0 - if actions { 94.0 } else { 0.0 };
-            let scale = (room / (LIST_WORKFLOW_WIDTH + LIST_STATUS_WIDTH)).clamp(0.32, 1.);
-            let column = |key: &'static str, width| {
-                let mut col = DataTableColumn::default();
-                col.key = key.into();
-                col.width = Some(px(width));
-                col
-            };
-            let mut issue = column("Issue", 314.);
-            issue.grow = Some(1.);
-            let mut columns = vec![
-                issue,
-                column("Workflow", LIST_WORKFLOW_WIDTH * scale),
-                column("Status", LIST_STATUS_WIDTH * scale),
-            ];
-            if actions {
-                let mut action = column("Action", 94.);
-                action.selectable = Some(false);
-                columns.push(action);
-            }
-            columns
-        })
         .data(move || {
             rows.with(|rows| {
                 DataTableRows::new(rows.len())
@@ -1273,7 +1284,7 @@ fn stage_table(
         .render_cell(move |cell: &DataTableCell| {
             rows.with(|rows| {
                 rows.get(cell.row as usize)
-                    .map_or_else(|| view().into_element(), |r| r.cell(cell.column))
+                    .map_or_else(|| view().into_element(), |r| r.cell(cell.key.as_str()))
             })
         })
         .selection(move || {
@@ -1299,10 +1310,7 @@ fn stage_table(
                 select(press.row);
             }
         })
-        .on_row_activate(move |index: &u32| select(*index));
-    view()
-        .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
-        .child(table)
+        .on_row_activate(move |index: &u32| select(*index))
 }
 
 // --- Unmatched Issues Footer Disclosure -------------------------------------------------
@@ -2154,4 +2162,57 @@ fn bullet_item(body: &str) -> impl IntoElement {
                 .text_size(px(12.0))
                 .text_color(palette::text_secondary()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[component]
+    fn ReorderedQueue() -> impl IntoElement {
+        let rows = computed(|| {
+            let key = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 331);
+            let queue = ProjectWorkQueue::sample_api_gateway();
+            let item = queue.work_item(&key).unwrap();
+            vec![ListRow {
+                workflow: item.workflow_name.clone(),
+                item: item.clone(),
+                label: None,
+                wait: None,
+            }]
+        });
+        let columns = ["Issue", "Status", "Workflow", "Unknown", "Action"].map(|key| {
+            let mut column = DataTableColumn::default();
+            column.key = key.into();
+            column
+        });
+        stage_grid(WorkQueueStage::ReadyForAgents, rows, computed(|| None))
+            .columns(columns.to_vec())
+    }
+
+    #[test]
+    fn reordered_columns_align_visible_and_accessible_cells_with_their_headers() {
+        let config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<ReorderedQueue>());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.set_viewport(Size::new(px(850.), px(240.))).unwrap();
+        app.wait_for("role:button[Start Now #331]").unwrap();
+        let screen = app.screen();
+        let bounds = |selector: &str| screen.layout(selector).unwrap().unwrap().bounds;
+        for (key, value) in [
+            ("Workflow", "Fix issue"),
+            ("Status", "Next in queue"),
+            ("Action", "Start Now"),
+        ] {
+            let cell = format!("role:cell[{value}]");
+            let header = bounds(&format!("role:columnheader[{key}]"));
+            assert!(header.size.width.0 > 0., "{key}");
+            assert_eq!(bounds(&cell).origin.x, header.origin.x, "{key}");
+            assert!(
+                screen.matches(&format!("{cell} >> text:{value}")).unwrap(),
+                "{key}"
+            );
+        }
+        // The unmapped column must not fall through to the action renderer.
+        assert_eq!(screen.count("role:button[Start Now #331]").unwrap(), 1);
+    }
 }

@@ -5,7 +5,6 @@ edition.workspace = true
 publish.workspace = true
 
 [lib]
-test = false
 doctest = false
 
 [dependencies]
@@ -21,3 +20,7 @@ factory-ui-kit.workspace = true
 factory-workflows.workspace = true
 nsh-base.workspace = true
 nsh-core.workspace = true
+
+[dev-dependencies]
+nsh-engine.workspace = true
+nsh-testing.workspace = true

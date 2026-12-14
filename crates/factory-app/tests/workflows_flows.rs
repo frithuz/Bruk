@@ -879,6 +879,42 @@ fn work_queue_keeps_a_single_issue_only_source_compact() {
 }
 
 #[test]
+fn work_queue_list_actions_apply_only_to_their_own_work_items() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press("role:button[List]").unwrap();
+    app.wait_for("id:wq-list-row-github-issue-331").unwrap();
+
+    app.wait_for("id:wq-table-InProgress >> role:cell[Dependency upgrade · run #44]")
+        .unwrap();
+    for selector in ["role:columnheader[Action]", "role:button"] {
+        assert!(
+            !app.screen()
+                .matches(&format!("id:wq-table-InProgress >> {selector}"))
+                .unwrap()
+        );
+    }
+
+    let press_action = |app: &mut App, stage: &str, action: &str| {
+        let header = format!("id:wq-table-{stage} >> role:columnheader[Action]");
+        let button = format!("id:wq-table-{stage} >> role:button[{action}]");
+        Layout::of(app.screen()).assert_within_sides(&button, &header);
+        app.press(&button).unwrap();
+    };
+    press_action(&mut app, "NeedsYou", "Review #318");
+    app.wait_for("acme/api-gateway #318").unwrap();
+    app.wait_for("id:wq-inspector-approve").unwrap();
+
+    press_action(&mut app, "ReadyForAgents", "Start Now #334");
+    app.wait_for("Started issue #334 as run #45").unwrap();
+    app.wait_for("id:wq-table-InProgress >> id:wq-list-row-github-issue-334")
+        .unwrap();
+    app.wait_for("id:wq-table-ReadyForAgents >> id:wq-list-row-github-issue-331")
+        .unwrap();
+}
+
+#[test]
 fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
