@@ -3271,7 +3271,28 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     assert!(app.screen().shows("Review a pull request"));
     assert!(app.screen().shows("Approve before posting findings"));
 
-    // Verify default right-hand inspector for Fix issue.
+    // Check the default selection separately from the table's Last run order.
+    let overview = factory_workflows::ProjectWorkflowsOverview::sample_api_gateway();
+    let selected = |app: &App| {
+        let rows = "id:wfo-table >> role:row";
+        let row = (0..app.screen().count(rows).unwrap())
+            .map(|n| format!("{rows} >> nth={n}"))
+            .find(|row| app.screen().selected(row).unwrap())?;
+        overview
+            .workflows
+            .iter()
+            .map(|workflow| format!("id:wfo-row-{}", workflow.id))
+            .find(|id| app.screen().matches(&format!("{row} >> {id}")).unwrap())
+    };
+    assert_eq!(
+        selected(&app),
+        overview
+            .default_selected_id()
+            .map(|id| format!("id:wfo-row-{id}"))
+    );
+
+    app.press("id:wfo-row-fix-issue").unwrap();
+    app.wait_for("id:wfo-inspector >> text:Fix issue").unwrap();
     assert!(app.screen().shows("Edit"));
     assert!(app.screen().shows("Run…"));
     assert!(!app.screen().shows("Ad-hoc Run..."));
@@ -3295,13 +3316,33 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     assert!(app.screen().shows("Issue #310 · 429 on burst"));
     assert!(app.screen().shows("Issue #301 · Header casing"));
 
-    // The grid remains focused as the inspector follows the selected row.
+    // The grid remains focused as the inspector follows the boundaries of Last run.
     app.wait_for("role:grid[Workflows]").unwrap();
     app.tab_to("id:wfo-table");
-    app.press_key("end").unwrap();
-    app.wait_for("Map auth & token paths").unwrap();
-    app.press_key("home").unwrap();
-    app.wait_for("Read issue & plan").unwrap();
+    let mut order: Vec<_> = overview.workflows.iter().collect();
+    order.sort_by_key(|workflow| workflow.last_run_order);
+    for (key, workflow) in [
+        ("end", order.last().unwrap()),
+        ("home", order.first().unwrap()),
+    ] {
+        app.press_key(key).unwrap();
+        assert_eq!(
+            selected(&app),
+            Some(format!("id:wfo-row-{}", workflow.id)),
+            "{key}"
+        );
+        app.wait_for(&format!("id:wfo-inspector >> text:{}", workflow.name))
+            .unwrap();
+        app.wait_for(&format!(
+            "id:wfo-inspector >> text:{}",
+            workflow.description
+        ))
+        .unwrap();
+        assert!(
+            app.has_focus_ring("id:wfo-table"),
+            "grid lost focus after {key}"
+        );
+    }
 
     // Selecting Security audit updates the right-hand inspector.
     app.press("id:wfo-row-security-audit").unwrap();
@@ -3326,6 +3367,15 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     // run takes its title.
     app.tab_to("id:wfo-table");
     app.press_key("home").unwrap();
+    app.move_to(
+        "Workflows",
+        "down",
+        "id:wfo-row-fix-issue",
+        order.len(),
+        selected,
+    )
+    .unwrap();
+    app.wait_for("id:wfo-inspector >> text:Fix issue").unwrap();
     app.wait_for("Fix until tests pass · max 5").unwrap();
     app.press("id:wfo-inspector-run").unwrap();
     app.wait_for("id:wfo-run-card").unwrap();
