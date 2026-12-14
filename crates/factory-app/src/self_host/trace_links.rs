@@ -1,5 +1,6 @@
 //! Exercise the real module's project settings and viewer links in the
-//! headless desktop. Acknowledgements stay local. No key or network access.
+//! headless desktop. Trace link checks acknowledge offline. The separate
+//! route fixture uses only a synthetic credential and loopback receiver.
 use super::*;
 use factory_config::ProjectSandboxMode;
 use factory_module_api::{
@@ -42,11 +43,14 @@ impl Exporter for Local {
 }
 
 pub(super) fn fixture() -> Arc<dyn Module> {
-    let exporter = factory_modules::offline_builtin_modules()
+    Arc::new(Local(shipped()))
+}
+
+pub(super) fn shipped() -> Arc<dyn Module> {
+    factory_modules::offline_builtin_modules()
         .into_iter()
         .find(|m| m.manifest().id.as_str() == ID)
-        .expect("missing shipped exporter");
-    Arc::new(Local(exporter))
+        .expect("missing shipped exporter")
 }
 
 pub(super) fn save_chat(db: &ProjectDatabase, project: u64) -> Check {
@@ -139,4 +143,235 @@ pub(super) fn verify(app: &mut Headless, host: &ModuleHost, db: &ProjectDatabase
     press(app, "id:wfo-recent-run-1")?;
     app.wait_for_gone(BUTTON, LIMIT)
         .map_err(|_| "disabled trace action")
+}
+
+/// Use the normal credential picker binding. Only the launcher knows the
+/// disposable server's actual secret. The sandboxed app only sees a canary.
+pub(super) fn routes(
+    app: &mut Headless,
+    host: &Arc<ModuleHost>,
+    db: &ProjectDatabase,
+    options: &str,
+) -> Check {
+    let port = options
+        .split_whitespace()
+        .nth(1)
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .ok_or("viewer port")?;
+    app.press_key("mod+,").map_err(|_| "settings")?;
+    press(app, "id:prefs-tab-secrets")?;
+    press(app, "id:prefs-secrets-add-credential-btn")?;
+    press(app, "id:prefs-secrets-credential-kind-api_key")?;
+    app.type_text("id:prefs-secrets-credential-name-input", "Trace fixture")
+        .map_err(|_| "credential name")?;
+    app.paste(
+        "id:prefs-secrets-credential-value-input",
+        &nsh_core::PasteEvent::new("VIEWER_CANARY"),
+    )
+    .map_err(|_| "credential value")?;
+    press(app, "id:prefs-secrets-credential-save")?;
+    app.wait_for_within("Saved API key 'Trace fixture' in Keychain.", LIMIT)
+        .map_err(|_| "credential save")?;
+    app.press_window_close("preferences")
+        .map_err(|_| "close secrets")?;
+    let reference = db
+        .list_secrets()
+        .map_err(|_| "secret lookup")?
+        .into_iter()
+        .find(|s| s.name == "Trace fixture")
+        .ok_or("missing fixture credential")?
+        .id;
+    host.set_module_enabled(ID, true)
+        .map_err(|_| "enable viewer")?;
+    let settings = serde_json::from_value(json!({
+        "region": "custom",
+        "origin": format!("http://127.0.0.1:{port}"),
+        "project": "bruk554",
+        "api_key": reference,
+    }))
+    .map_err(|_| "viewer values")?;
+    host.save_module_settings(ID, &settings)
+        .map_err(|_| "save viewer")?;
+    host.set_picked_secret(
+        &ModuleId::from_static(ID),
+        factory_module_api::services::SettingsScope::Global,
+        "settings/api_key",
+        Some(&reference),
+    )
+    .map_err(|_| "bind fixture secret")?;
+    host.invoke_module_setting_action(ID, "test", &settings)
+        .map_err(|_| "connection test")?;
+    subscribe(host)
+}
+
+fn subscribe(host: &ModuleHost) -> Check {
+    let offer = host
+        .exporter_offer(ID)
+        .ok()
+        .flatten()
+        .ok_or("viewer offer")?;
+    host.approve_exporter(
+        &offer,
+        Grant {
+            traces: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| "approve viewer")?;
+    if host.telemetry.route_ids().len() != 4 {
+        return Err("expected four routes");
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Poll loopback delivery under a bounded deadline without advancing the UI clock."
+)]
+fn until(message: &'static str, ready: impl Fn() -> bool) -> Check {
+    let start = std::time::Instant::now();
+    while !ready() {
+        if start.elapsed() > LIMIT {
+            return Err(message);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+pub(super) fn after(host: &Arc<ModuleHost>) -> Check {
+    let t = &host.telemetry;
+    until("chat receipt", || {
+        t.viewers("probe", true).iter().any(|v| v.available())
+    })?;
+    let link = t.viewers("probe", true).remove(0);
+    if !host.viewer_url(&link).is_some_and(|s| {
+        s.ends_with(&format!(
+            "/project/bruk554/sessions/{}",
+            t.opaque("chat", "probe")
+        ))
+    }) {
+        return Err("wrong delivered session");
+    }
+    scenario(host)?;
+    // The test receiver answers this operation with HTTP 429. Cancel the
+    // exporter while retrying. Keep the same run open on the other routes.
+    let interrupted = t.resume(
+        factory_module_api::telemetry::SpanContext {
+            trace_id: t.opaque("run", "interrupted"),
+            span_id: t.opaque("root", "interrupted")[..16].into(),
+        },
+        Operation::Run,
+        t.now_ns(),
+    );
+    interrupted
+        .child(Operation::Preflight)
+        .finish(Outcome::Success);
+    until("before interruption", || {
+        t.viewers("interrupted", false)
+            .iter()
+            .any(|v| v.available())
+    })?;
+    interrupted
+        .child(Operation::MachineWait)
+        .finish(Outcome::Held);
+    until("viewer retry", || {
+        t.health(ID).is_some_and(|h| h.retries > 0)
+    })?;
+    t.remove(ID);
+    host.set_module_enabled(ID, false).map_err(|_| "revoke")?;
+    if t.health(ID).is_some() || host.viewer_url(&link).is_some() || t.route_ids().len() != 3 {
+        return Err("viewer still active");
+    }
+    interrupted
+        .child(Operation::Resume)
+        .finish(Outcome::Success);
+    host.set_module_enabled(ID, true).map_err(|_| "re-enable")?;
+    let mut settings = host.module_settings(ID).map_err(|_| "read viewer")?;
+    settings.insert("project".into(), json!("second"));
+    host.save_module_settings(ID, &settings)
+        .map_err(|_| "change project")?;
+    subscribe(host)?;
+    subscribe(host)?;
+    if t.viewers("probe", true).iter().any(|v| v.available()) {
+        return Err("stale link");
+    }
+    interrupted.finish(Outcome::Success);
+    t.start(Operation::Recovery).finish(Outcome::Success);
+    until("new destination", || {
+        t.health(ID).is_some_and(|h| h.last_success_ns.is_some())
+    })?;
+    host.set_module_enabled(ID, false).map_err(|_| "disable")?;
+    t.start(Operation::Cleanup).finish(Outcome::Success);
+    Ok(())
+}
+
+fn scenario(host: &ModuleHost) -> Check {
+    use factory_module_api::{
+        agent::{UsageReport, UsageScope},
+        telemetry::{Role, Source, SpanContext},
+    };
+    let t = &host.telemetry;
+    let id = t.opaque("run", "viewer");
+    let context = SpanContext {
+        trace_id: id.clone(),
+        span_id: t.opaque("root", "viewer")[..16].into(),
+    };
+    let start = t.now_ns();
+    let mut run = t.resume(context.clone(), Operation::Run, start);
+    run.fields().run_id = Some(id.clone());
+    let routes = t.route_ids();
+    let mut step = run.child(Operation::Step);
+    step.fields().attempt = Some(1);
+    step.finish(Outcome::Failure);
+    run.child(Operation::Workflow).finish(Outcome::Held);
+    run.suspend();
+    until("held receipt", || {
+        t.viewers("viewer", false).iter().any(|v| v.available())
+    })?;
+    let mut run = t.resume(context, Operation::Run, start);
+    run.restrict_routes(routes);
+    run.fields().run_id = Some(id);
+    run.child(Operation::Resume).finish(Outcome::Success);
+    let mut step = run.child(Operation::Step);
+    step.fields().attempt = Some(2);
+    let mut lead = step.child(Operation::Turn);
+    lead.fields().provider = Some("antigravity".into());
+    lead.fields().source = Some(Source::Acp);
+    lead.fields().usage = Some(
+        UsageReport::new(UsageScope::Turn)
+            .with_input_tokens(300)
+            .with_output_tokens(52),
+    );
+    let delegation = lead.child(Operation::Delegation);
+    let mut child = delegation.child(Operation::Turn);
+    child.fields().role = Some(Role::Child);
+    child.fields().provider = Some("codex".into());
+    child.fields().source = Some(Source::Acp);
+    child.fields().usage = Some(
+        UsageReport::new(UsageScope::Turn)
+            .with_input_tokens(100)
+            .with_output_tokens(20),
+    );
+    child.child(Operation::Tool).finish(Outcome::Success);
+    child.finish(Outcome::Success);
+    delegation.finish(Outcome::Success);
+    lead.finish(Outcome::Success);
+    let mut model = step.child(Operation::ModelRequest);
+    model.fields().provider = Some("bruk.openrouter".into());
+    model.fields().reported_model = Some("gpt-5.5".into());
+    model.fields().source = Some(Source::Module);
+    model.fields().usage = Some(
+        UsageReport::new(UsageScope::Turn)
+            .with_input_tokens(100)
+            .with_output_tokens(20)
+            .with_cost_micros(12345),
+    );
+    model.child(Operation::HttpAttempt).finish(Outcome::Retry);
+    model.child(Operation::HttpAttempt).finish(Outcome::Success);
+    model.finish(Outcome::Success);
+    step.finish(Outcome::Success);
+    run.finish(Outcome::Success);
+    Ok(())
 }

@@ -170,7 +170,7 @@ impl Probe {
         match mode {
             "off" => return Ok(probe),
             "direct" | "slow" | "denied" | "busy" | "offline" | "cancel" | "reset" | "rotate" => (),
-            "relay" | "both" | "split" | "stop-relay" | "stop-direct" => {
+            "viewer" | "relay" | "both" | "split" | "stop-relay" | "stop-direct" => {
                 install(host, root, peer, probe.port)?
             }
             _ => return Err("probe mode"),
@@ -327,6 +327,9 @@ impl Probe {
             if total != 120 {
                 return Err("chat usage");
             }
+        }
+        if self.mode == "viewer" {
+            trace_links::after(host)?;
         }
         if !host.telemetry.viewers("probe", true).is_empty() {
             return Err("unexpected viewer");

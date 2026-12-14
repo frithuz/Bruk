@@ -198,16 +198,17 @@ def launch(exe, home, timeout, modules=False, links=False, probe=None):
                GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     deadline = time.monotonic() + timeout
     args = [str(exe), "--self-host", token] + (["--trace-links"] if links else [])
+    viewer = probe and probe.startswith("viewer ")
     if probe:
-        args.append("--telemetry")
+        args.append("--telemetry-viewer" if viewer else "--telemetry")
     with owned_process(args, cwd=home, env=env,
                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                        stderr=subprocess.DEVNULL) as child:
-        profile = event(child, deadline, token, "ready", home, links)
+        profile = event(child, deadline, token, "ready", home, links or viewer)
         ack = token + (" " + probe if probe else " modules" if modules else "")
         child.stdin.write((ack + "\n").encode())
         child.stdin.flush()
-        if event(child, deadline, token, "complete", home, links) != profile:
+        if event(child, deadline, token, "complete", home, links or viewer) != profile:
             raise ValueError("profile changed during run")
         if child.wait(timeout=max(0, deadline - time.monotonic())):
             raise ValueError("Dev shutdown failed")

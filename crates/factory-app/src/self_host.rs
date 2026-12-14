@@ -151,7 +151,8 @@ fn watch_launcher(token: &str) -> mpsc::Receiver<String> {
 
 fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     let links = option == Some(OsStr::new("--trace-links"));
-    let otel = option == Some(OsStr::new("--telemetry"));
+    let viewer = option == Some(OsStr::new("--telemetry-viewer"));
+    let otel = viewer || option == Some(OsStr::new("--telemetry"));
     let ack = watch_launcher(token);
     let restrict = factory_types::self_host::begin();
     let launch = Launch::isolated_dev(&dev_base().map_err(|_| "Dev location")?, None)
@@ -186,6 +187,8 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
         let mut modules: Vec<Arc<dyn Module>> = vec![Arc::new(Offline(otel))];
         if links {
             modules.push(trace_links::fixture());
+        } else if viewer {
+            modules.push(trace_links::shipped());
         }
         factory_store::replace_builtin_modules(modules);
         let _ = send.send((
@@ -209,7 +212,7 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
         .map(|m| m.id.as_str().to_owned())
         .collect();
     let mut expected = vec!["fixture.offline"];
-    if links {
+    if links || viewer {
         expected.push(trace_links::ID);
     }
     if !mounted.in_memory
@@ -231,6 +234,9 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     report("ready")?;
     let options = ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
     let check_modules = options == " modules";
+    if viewer != options.starts_with(" viewer ") {
+        return Err("wrong viewer mode");
+    }
     let probe = if otel {
         Some(telemetry::Probe::configure(
             &mut app, &host, root, &options,
@@ -242,6 +248,8 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     };
     if links {
         trace_links::enable(&host)?;
+    } else if viewer {
+        trace_links::routes(&mut app, &host, &db, &options)?;
     }
     for target in [
         "id:sidebar-workflows-1",
