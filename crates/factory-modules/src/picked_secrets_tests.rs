@@ -30,6 +30,7 @@ struct Fakes {
     store: MemoryStore,
     reads: Mutex<Vec<String>>,
     sent: Mutex<Vec<String>>,
+    traces: Mutex<Vec<Value>>,
 }
 
 impl Fakes {
@@ -63,6 +64,26 @@ impl HttpTransport for Fakes {
             "https://api.github.com/repos/acme/api/issues" => ("authorization", json!([])),
             "https://plan.example.com/api/me" => ("x-api-key", json!({"authenticated": true})),
             "https://plan.example.com/api/projects" => ("x-api-key", json!([])),
+            "https://us.cloud.langfuse.com/api/public/projects" => {
+                assert_eq!(_method, HttpMethod::Get);
+                assert!(request_body.is_none());
+                ("authorization", json!({"data":[{"id":"test-project"}]}))
+            }
+            "https://us.cloud.langfuse.com/api/public/otel/v1/traces" => {
+                assert_eq!(_method, HttpMethod::Post);
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("langfuse-project-id")
+                            && v == "test-project")
+                );
+                assert!(headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("x-langfuse-ingestion-version") && v == "4"
+                }));
+                let body: Value = serde_json::from_slice(request_body.unwrap()).unwrap();
+                lock(&self.traces).push(body);
+                ("authorization", json!({}))
+            }
             "https://openrouter.ai/api/v1/key" => ("authorization", json!({"data": {}})),
             "https://openrouter.ai/api/v1/chat/completions" => (
                 "authorization",
@@ -130,6 +151,7 @@ fn fixture() -> (tempfile::TempDir, ModuleHost, Arc<Fakes>) {
             Arc::new(github::GitHubModule::new()),
             Arc::new(plan::ItsAPlanModule::new()),
             Arc::new(router::OpenRouterModule::new()),
+            Arc::new(factory_module_langfuse::Langfuse),
         ],
     );
     assert!(host.failures().is_empty(), "{:?}", host.failures());
@@ -406,4 +428,111 @@ fn openrouter_records_only_completion_requests_under_their_own_step_attempts() {
         assert!(http.start_ns >= request.start_ns && http.end_ns <= request.end_ns);
     }
     assert!(!serde_json::to_string(&spans).unwrap().contains("private"));
+}
+
+#[test]
+fn langfuse_only_uses_the_selected_key_and_live_project_grant() {
+    use crate::telemetry::{Capture, Grant, Operation, Outcome};
+    use factory_module_langfuse::MODULE_ID as ID;
+    let (_home, host, fakes) = fixture();
+    let id = ModuleId::from_static(ID);
+    let t = &host.telemetry;
+    let other = t.record("independent");
+    fakes.put("selected", "sk-lf-original");
+    assert!(host.exporter_offer(ID).unwrap().is_none());
+    t.start(Operation::Chat).finish(Outcome::Success);
+    host.set_module_enabled(ID, true).unwrap();
+    let values = map(
+        json!({"region":"us","project":"test-project","environment":"test","api_key":"selected"}),
+    );
+    host.save_module_settings(ID, &values).unwrap();
+    denied(host.invoke_module_setting_action(ID, "test", &values));
+    host.set_picked_secret(
+        &id,
+        SettingsScope::Global,
+        "settings/api_key",
+        Some("selected"),
+    )
+    .unwrap();
+    let offer = host.exporter_offer(ID).unwrap().unwrap();
+    let mut grant = Grant {
+        traces: true,
+        capture: Capture {
+            chats: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(
+        host.approve_exporter(
+            &offer,
+            Grant {
+                metrics: true,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    fakes.check(&[], &[]);
+    host.invoke_module_setting_action(ID, "test", &values)
+        .unwrap();
+    fakes.check(&["selected"], &["Bearer sk-lf-original"]);
+    assert!(
+        host.module_settings_schema(ID)
+            .unwrap()
+            .items()
+            .any(|item| matches!(item, factory_module_api::settings::SettingsItem::InfoRow(_)))
+    );
+    host.approve_exporter(&offer, grant).unwrap();
+    t.start(Operation::Chat).finish(Outcome::Success);
+    let in_flight = t.start(Operation::Run);
+    host.set_module_enabled(ID, false).unwrap();
+    assert!(t.health(ID).is_none());
+    host.set_module_enabled(ID, true).unwrap();
+    host.approve_exporter(&offer, grant).unwrap();
+    in_flight.finish(Outcome::Success);
+    let mut changed = values.clone();
+    changed.insert("region".into(), json!("eu"));
+    host.save_module_settings(ID, &changed).unwrap();
+    assert!(host.approve_exporter(&offer, grant).is_err());
+    assert!(t.health(ID).is_none());
+    host.save_module_settings(ID, &values).unwrap();
+    fakes.put("selected", "sk-lf-rotated");
+    grant.capture.tools = false;
+    for _ in 0..2 {
+        host.approve_exporter(&offer, grant).unwrap();
+    }
+    t.start(Operation::Chat).finish(Outcome::Success);
+    let mut run = t.start(Operation::Run);
+    run.fields().content.prompt = Some("private-prompt".into());
+    run.child(Operation::Tool).finish(Outcome::Success);
+    run.finish(Outcome::Success);
+    t.shutdown();
+    fakes.check(
+        &["selected", "selected"],
+        &["Bearer sk-lf-original", "Bearer sk-lf-rotated"],
+    );
+    let traces = lock(&fakes.traces);
+    assert_eq!(traces.len(), 1);
+    assert_eq!(
+        traces[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let stored = host.module_settings(ID).unwrap();
+    let serialized = json!([stored, other.records(), *traces]).to_string();
+    assert!(!serialized.contains("sk-lf-") && !serialized.contains("private-prompt"));
+    assert_eq!(other.spans().len(), 6);
+    drop(traces);
+    host.set_picked_secret(&id, SettingsScope::Global, "settings/api_key", None)
+        .unwrap();
+    changed.remove("api_key");
+    host.save_module_settings(ID, &changed).unwrap();
+    assert!(host.exporter_offer(ID).unwrap().is_none());
+    let (_other_home, other_host, other_keys) = fixture();
+    assert!(other_host.exporter_offer(ID).unwrap().is_none());
+    assert!(other_host.module_settings(ID).unwrap().is_empty());
+    other_keys.check(&[], &[]);
 }

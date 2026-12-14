@@ -14,6 +14,7 @@ members = [
     "crates/factory-module-antigravity",
     "crates/factory-module-github",
     "crates/factory-module-openrouter",
+    "crates/factory-module-langfuse",
     "crates/factory-module-itsaplan",
     "crates/factory-modules",
     "crates/factory-machines",
@@ -75,6 +76,7 @@ factory-module-codex = { path = "crates/factory-module-codex" }
 factory-module-antigravity = { path = "crates/factory-module-antigravity" }
 factory-module-github = { path = "crates/factory-module-github" }
 factory-module-openrouter = { path = "crates/factory-module-openrouter" }
+factory-module-langfuse = { path = "crates/factory-module-langfuse" }
 factory-module-itsaplan = { path = "crates/factory-module-itsaplan" }
 factory-modules = { path = "crates/factory-modules" }
 factory-runner = { path = "crates/factory-runner" }

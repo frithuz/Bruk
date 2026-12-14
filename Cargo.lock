@@ -1672,6 +1672,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-module-langfuse"
+version = "0.0.0"
+dependencies = [
+ "factory-module-api",
+ "http",
+ "serde_json",
+]
+
+[[package]]
 name = "factory-module-openrouter"
 version = "0.0.0"
 dependencies = [
@@ -1717,6 +1726,7 @@ dependencies = [
  "factory-module-codex",
  "factory-module-github",
  "factory-module-itsaplan",
+ "factory-module-langfuse",
  "factory-module-openrouter",
  "factory-module-protocol",
  "factory-module-sdk",

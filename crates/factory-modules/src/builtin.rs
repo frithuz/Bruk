@@ -6,9 +6,9 @@ use factory_module_api::{Module, agent::AgentDescriptor};
 
 /// Bruk's built-in modules, in load order: the agent modules (`factory-module-claude`,
 /// `factory-module-codex`, `factory-module-antigravity`), the GitHub Issues and It's a Plan
-/// sources (`factory-module-github`, `factory-module-itsaplan`) and OpenRouter's model call step
-/// (`factory-module-openrouter`), each built against `factory-module-api` exactly as a module from
-/// outside Bruk would be.
+/// sources (`factory-module-github`, `factory-module-itsaplan`), OpenRouter's model call step
+/// (`factory-module-openrouter`) and the optional Langfuse exporter. Each is built against
+/// `factory-module-api` exactly as a module from outside Bruk would be.
 ///
 /// Built-in modules are trusted: they may ask for network access to any host. Everything else
 /// about them is checked the same way as for any module.
@@ -30,6 +30,7 @@ pub const BUILTIN_MODULE_IDS: &[&str] = &[
     factory_module_github::MODULE_ID,
     factory_module_itsaplan::MODULE_ID,
     factory_module_openrouter::MODULE_ID,
+    factory_module_langfuse::MODULE_ID,
 ];
 
 #[test]
@@ -45,13 +46,14 @@ fn shipped_ids_match_manifests() {
 
 /// The built-in modules that reach nothing until Bruk asks them to (GitHub Issues and It's a Plan
 /// sync only when a project does, and It's a Plan's pane asks its server only on Test Connection;
-/// OpenRouter calls a model only when a step or Test Connection does): the ones isolated tests can
-/// load without touching the network.
+/// OpenRouter calls a model only when a step or Test Connection does, and Langfuse is off by
+/// default). Isolated tests can load these modules without touching the network.
 pub fn offline_builtin_modules() -> Vec<Arc<dyn Module>> {
     vec![
         Arc::new(factory_module_github::GitHubModule::new()),
         Arc::new(factory_module_itsaplan::ItsAPlanModule::new()),
         Arc::new(factory_module_openrouter::OpenRouterModule::new()),
+        Arc::new(factory_module_langfuse::Langfuse),
     ]
 }
 
@@ -86,8 +88,7 @@ mod tests {
         assert_eq!(named, expected);
     }
 
-    /// The modules isolated tests load are GitHub Issues, It's a Plan (BRUK-195) and OpenRouter,
-    /// with It's a Plan's issue source among them.
+    /// Offline modules include both built-in issue sources and the optional trace exporter.
     #[test]
     fn the_offline_built_in_modules_include_its_a_plan() {
         let modules = offline_builtin_modules();
@@ -95,7 +96,15 @@ mod tests {
             .iter()
             .map(|module| module.manifest().id.as_str().to_owned())
             .collect();
-        assert_eq!(ids, ["bruk.github", "bruk.itsaplan", "bruk.openrouter"]);
+        assert_eq!(
+            ids,
+            [
+                "bruk.github",
+                "bruk.itsaplan",
+                "bruk.openrouter",
+                "bruk.langfuse"
+            ]
+        );
         let sources: Vec<String> = modules
             .iter()
             .flat_map(|module| module.issue_sources())
