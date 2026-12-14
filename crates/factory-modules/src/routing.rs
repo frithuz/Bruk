@@ -83,6 +83,15 @@ impl fmt::Display for NotProvided {
 }
 
 impl AgentModules {
+    /// Capture the open profile without waiting for agent discovery. Never
+    /// use a previous folder's host during a swap.
+    pub fn telemetry(&self) -> Option<crate::telemetry::Telemetry> {
+        match self.host.state() {
+            HostState::Ready(host) => Some(host.telemetry.clone()),
+            _ => None,
+        }
+    }
+
     /// No agents and no host.
     pub fn none() -> Self {
         Self::default()

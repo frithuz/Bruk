@@ -111,7 +111,7 @@ fn run_approval_gate(
         step.id,
     );
 
-    let decision = env.control.wait_for_gate();
+    let decision = env.wait_for_gate();
     // Another step held the run while the gate waited (BRUK-175): it stays open, a position the
     // run goes on from, with its Inbox item, and waits again as the same step once the run goes on.
     if decision == GateDecision::Stop && env.control.is_held() && !env.control.is_stopped() {

@@ -55,6 +55,8 @@ pub(crate) fn run_alone(
         let runner = scope.spawn(move || {
             let command_path = request.command_path.resolve();
             let mut env = StepEnv {
+                telemetry: None,
+                waited_ns: 0,
                 request,
                 command_path: &command_path,
                 control: control.clone(),

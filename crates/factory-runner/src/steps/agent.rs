@@ -1131,6 +1131,12 @@ fn session_request(
     .with_network_policy(env.request.sandbox_network.clone())
     .with_tool_policy(ToolPolicy::from(&bundle.tools))
     .with_permission_prompter(Arc::new(prompter));
+    if let Some(parent) = &env.telemetry {
+        request = request.with_telemetry(parent.clone());
+    }
+    if let Some(agent) = &bundle.agent {
+        request = request.with_agent_id(agent.canonical_id.clone());
+    }
     if env.is_isolated_worktree {
         request.project_root = Some(env.request.project_root.clone());
     }
@@ -1448,7 +1454,7 @@ fn wait_to_start_without(
         env.request.run_id,
         servers.len()
     );
-    let decision = env.control.wait_for_gate();
+    let decision = env.wait_for_gate();
     let left_out: Vec<String> = match decision {
         _ if env.control.is_stopped() => Vec::new(),
         GateDecision::Approve { .. } => servers.clone(),
@@ -1526,7 +1532,7 @@ fn wait_to_try_again(
         "workflow.step.open_timed_out run_id={} step_index={step_index} gate_id={gate_id} after_secs={after_secs:?}",
         env.request.run_id
     );
-    let decision = env.control.wait_for_gate();
+    let decision = env.wait_for_gate();
     let again = matches!(decision, GateDecision::Approve { .. }) && !env.control.is_stopped();
     log::info!(
         "workflow.step.open_timed_out_decided run_id={} step_index={step_index} gate_id={gate_id} try_again={again}",
@@ -1912,9 +1918,14 @@ fn run_through_module(
     )?;
     report_command_path_problem(env, step_index, node_path);
     let no_usage = StepUsage::default();
+    let mut availability = None;
     let host = modules.wait_for_host(
         &provider,
         || {
+            availability = env
+                .telemetry
+                .as_ref()
+                .map(|t| t.child(super::Op::Availability));
             let _ = env.tx.send(RunnerEvent::TranscriptAppended {
                 step_index,
                 node_path: node_path.clone(),
@@ -1924,6 +1935,14 @@ fn run_through_module(
             });
         },
         &|| env.control.is_stopped(),
+    );
+    env.waited(
+        availability,
+        match &host {
+            Ok(_) => super::End::Success,
+            Err(NoHost::Stopped) => super::End::Cancelled,
+            Err(_) => super::End::Failure,
+        },
     );
     let host = match host {
         Ok(host) => host,

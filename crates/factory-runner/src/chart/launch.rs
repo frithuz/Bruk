@@ -14,13 +14,19 @@ pub(super) fn spawn_with_control(
     control: RunControlHandle,
 ) -> (RunControlHandle, mpsc::Receiver<RunnerEvent>) {
     let worker = control.clone();
+    let mut trace = trace::Trace::start(&request);
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name(format!("run-{}", request.run_id.escape_debug()))
         .spawn(move || {
             let run_id = request.run_id.clone();
             let _run = factory_logging::Interval::run(&run_id);
-            if let Err(message) = execute(request, launch, worker.clone(), &tx) {
+            if let Err(message) = execute(request, launch, worker.clone(), &tx, &mut trace) {
+                trace.finish(if worker.is_interrupted() {
+                    End::Interrupted
+                } else {
+                    End::Failure
+                });
                 // The error may contain provider, command or checkout text.
                 log::error!(target: "bruk::workflow",
                     "workflow.run.unavailable run_id={} reason=runner_error interrupted={}",
@@ -82,6 +88,7 @@ fn execute(
     launch: Launch,
     control: RunControlHandle,
     live: &mpsc::Sender<RunnerEvent>,
+    trace: &mut trace::Trace,
 ) -> Result<(), String> {
     let lease = crate::recovery::worker_lease(&request)?;
     let Launch {
@@ -179,7 +186,16 @@ fn execute(
             .transpose()?
             .unwrap_or_default()
     } else {
-        match prepare_checkout(&request, &root, &control) {
+        let stage = trace.stage(Op::Checkout);
+        let checkout = prepare_checkout(&request, &root, &control);
+        if let Some(stage) = stage {
+            stage.finish(match &checkout {
+                Ok(_) => End::Success,
+                Err(RunnerError::Stopped) => End::Cancelled,
+                Err(_) => End::Failure,
+            });
+        }
+        match checkout {
             Ok(prepared) => {
                 host.checkout_attempts = None;
                 prepared
@@ -281,6 +297,8 @@ fn execute(
         cost_unreported: host.usage.cost_unreported,
     };
     let env = StepEnv {
+        telemetry: None,
+        waited_ns: 0,
         request: &request,
         control,
         tx: &tx,
@@ -304,6 +322,7 @@ fn execute(
     };
     lanes.acknowledged_after_recovery();
     let mut d = Driver {
+        trace,
         diagram,
         lanes,
         env,
@@ -329,6 +348,7 @@ fn execute(
             if request.pull_request.is_some() && request.resume.is_none() {
                 steps::emit_live_diffs(&d.env);
             }
+            d.trace.executing(resumed);
             d.drive()?;
         }
     }
@@ -451,18 +471,31 @@ impl Driver<'_> {
             "workflow.machine.end run_id={} phase={phase:?} reason={reason} hold={:?} retryable={} revision={}",
             self.env.request.run_id.escape_debug(), self.host.held_reason,
             self.session.retry_point().is_some(), self.journal.revision());
+        let outcome = match phase {
+            Phase::Stopped => End::Cancelled,
+            Phase::Interrupted => End::Interrupted,
+            Phase::Completed => End::Success,
+            Phase::Held => End::Held,
+            _ => End::Failure,
+        };
+        self.trace.executed(outcome);
         if phase == Phase::Completed
             || (matches!(phase, Phase::Failed | Phase::Stopped)
                 && !self.env.request.keep_failed_lane_copies
                 && self.session.retry_point().is_none())
         {
+            let stage = self.trace.stage(Op::Cleanup);
             self.lanes.cleanup();
+            if let Some(stage) = stage {
+                stage.finish(End::Success);
+            }
         }
         // A listener can resume a hold as soon as it receives RunFinished.
         // Finish both persistence and cleanup before releasing the lease.
         lease
             .unlock()
             .map_err(|_| "Cannot release workflow lease")?;
+        self.trace.finish(outcome);
         let _ = self.live.send(end);
         Ok(())
     }

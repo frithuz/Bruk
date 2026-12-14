@@ -16,7 +16,9 @@ use factory_workflows::{
 use serde_json::{Value, json};
 
 mod controls;
+mod trace;
 pub use controls::agents;
+use factory_modules::telemetry::{Operation as Op, Outcome as End};
 pub(super) mod history;
 mod launch;
 mod retry;
@@ -34,6 +36,8 @@ use factory_workflow_runtime::journal::{Journal, Phase, Store};
 pub(crate) mod tests;
 
 struct RunningWork {
+    trace: trace::Attempt,
+    timed_out: bool,
     _interval: factory_logging::Interval,
     index: usize,
     gate: bool,
@@ -48,6 +52,7 @@ struct Outcome<'a> {
 /// Only the coordinator mutates the interpreter. Workers have a forked
 /// environment, a copy of the bound arguments and one operation ID.
 struct Driver<'a> {
+    trace: &'a mut trace::Trace,
     diagram: factory_workflows::chart::diagram::Diagram,
     lanes: ChartLanes,
     env: StepEnv<'a>,
@@ -132,7 +137,11 @@ impl<'a> Driver<'a> {
                 })
             })
             .collect::<Vec<_>>();
+        let timed = matches!(event, Event::Time(_));
         let emitted = self.session.apply(event)?;
+        if timed {
+            self.expire_workers();
+        }
         for (index, id, gate) in waiting {
             if self.active(&id) {
                 continue;
@@ -150,7 +159,16 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
+    fn expire_workers(&mut self) {
+        for (id, job) in &mut self.running {
+            if !self.session.execution.pending().iter().any(|w| &w.id == id) {
+                job.timed_out = true;
+            }
+        }
+    }
+
     fn observe(&mut self, emitted: Vec<Value>) {
+        self.trace.sync(&self.session.execution, &self.running);
         for e in emitted {
             if let Some(event) = history::skipped(
                 &e,
@@ -158,6 +176,9 @@ impl<'a> Driver<'a> {
                 &mut self.host,
                 &self.env.request.catalog.charts.registry,
             ) {
+                if let RunnerEvent::StepSkipped { node_path, .. } = &event {
+                    self.trace.skipped(node_path);
+                }
                 let _ = self.env.tx.send(event);
             }
         }
@@ -274,6 +295,7 @@ impl<'a> Driver<'a> {
                 let idle = self.running.is_empty() && self.session.execution.pending().is_empty();
                 if idle != waiting {
                     waiting = idle;
+                    self.trace.waiting(idle);
                     log::debug!(target:"bruk::workflow",
                         "workflow.machine.wait run_id={} waiting={idle} deadline_ms={:?}",
                         self.env.request.run_id.escape_debug(), self.session.execution.next_deadline());
@@ -314,6 +336,7 @@ impl<'a> Driver<'a> {
                     && !self.env.control.is_stopped()
                 {
                     let emitted = self.session.apply(Event::Time(now))?;
+                    self.expire_workers();
                     self.observe(emitted);
                     if !self.active(&outcome.work.id) {
                         self.save(Phase::Running)?
@@ -399,16 +422,22 @@ impl<'a> Driver<'a> {
             work.id.run_id.escape_debug(), work.id.path.to_string().escape_debug(), work.src.escape_debug(),
             work.id.attempt.escape_debug(),
             lanes.as_ref().ok().and_then(|stack| stack.last()).map_or("-", |l| l.id.as_str()).escape_debug());
+        let trace = self
+            .trace
+            .attempt(&work, &desc.operation, &self.session.execution);
         if service {
-            return self.service(work, index);
+            return self.service(work, index, trace);
         }
         let mut env = self.env.fork(self.env.control.for_step(index));
+        env.telemetry = trace.context();
         if let Err(message) =
             lanes.and_then(|stack| self.lanes.prepare(stack, &work, index, &desc, &mut env))
         {
+            trace.finish(End::Failure);
             return self.reject_before_dispatch(index, work.id, "workspace", &message);
         }
         if let Some(hold) = self.check_access(&work, &env)? {
+            trace.finish(End::Held);
             self.env.control.end_step(index);
             self.lanes.stopped(&work.id);
             self.held = Some(hold);
@@ -420,6 +449,7 @@ impl<'a> Driver<'a> {
                 Ok(target) => target,
                 Err(message) => {
                     self.lanes.stopped(&work.id);
+                    trace.finish(End::Failure);
                     return self.reject_before_dispatch(index, work.id, "destination", &message);
                 }
             };
@@ -478,6 +508,8 @@ impl<'a> Driver<'a> {
         self.running.insert(
             id,
             RunningWork {
+                trace,
+                timed_out: false,
                 index,
                 gate,
                 _interval: interval,
@@ -486,7 +518,7 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    fn service(&mut self, work: Work, index: usize) -> Result<(), String> {
+    fn service(&mut self, work: Work, index: usize, trace: trace::Attempt) -> Result<(), String> {
         self.flush_events()?;
         self.snapshot_lanes()?;
         let dest = recovery::destination(self.env.request, &work)?;
@@ -500,6 +532,11 @@ impl<'a> Driver<'a> {
         )?;
         self.batch.clear();
         let result = self.lanes.service(&self.session.execution, &work);
+        trace.finish(match &result {
+            Ok(Some(_)) => End::Success,
+            Ok(None) => End::Held,
+            Err(_) => End::Failure,
+        });
         self.lanes.merged_settings(&mut self.host.pending_settings);
         if !matches!(result, Ok(None)) {
             let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
@@ -552,11 +589,17 @@ impl<'a> Driver<'a> {
             .lane
             .as_ref()
             .map(|scope| (scope.lane.clone(), env.working_dir.clone()));
+        let waited_ns = env.waited_ns;
         self.env.absorb(env);
         self.lanes.set_redactor(&self.env.redactor);
         if !self.active(&work.id) || self.env.control.is_stopped() {
             log::debug!(target:"bruk::workflow",
                 "workflow.machine.stale {} reason=withdrawn", work.id.log_fields());
+            job.trace.finish(if job.timed_out {
+                End::Timeout
+            } else {
+                End::Cancelled
+            });
             self.lanes.cancel(&work.id);
             self.lanes.stopped(&work.id);
             let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
@@ -582,6 +625,7 @@ impl<'a> Driver<'a> {
             self.host.pending_settings.push(change);
         }
         if matches!(result.outcome, Err(RunnerError::OperationInterrupted)) {
+            job.trace.finish(End::Interrupted);
             self.uncertain = true;
             log::warn!(target: "bruk::workflow",
                 "workflow.machine.interrupted {} reason=missing_reply", work.id.log_fields());
@@ -592,16 +636,23 @@ impl<'a> Driver<'a> {
         }
         let raw = match result.outcome {
             Err(RunnerError::Stopped) => {
+                job.trace.finish(End::Cancelled);
                 self.env.control.stop();
                 return Ok(());
             }
             Err(RunnerError::Held(mut hold)) => {
+                job.trace.finish(if hold.quiet.is_some() {
+                    End::Timeout
+                } else {
+                    End::Held
+                });
                 hold.ahead = controls::agents(self.env.request, &self.session)?;
                 self.held.get_or_insert(hold);
                 self.journal.undispatched(&work.id);
                 return self.save(Phase::Running);
             }
             Err(RunnerError::HeldAtGate) => {
+                job.trace.finish(End::Held);
                 self.journal.undispatched(&work.id);
                 return self.save(Phase::Running);
             }
@@ -632,6 +683,7 @@ impl<'a> Driver<'a> {
                     Err(issue) => {
                         if let Some(moved) = issue.moved {
                             let mut hold = self.workspace_hold(&work, issue.message)?;
+                            job.trace.finish(End::Held);
                             hold.moved = Some(moved);
                             self.held.get_or_insert(hold);
                             self.journal.undispatched(&work.id);
@@ -648,6 +700,7 @@ impl<'a> Driver<'a> {
                 }
             },
         };
+        job.trace.completed(&raw, &desc.operation, waited_ns);
         if self.env.control.is_paused() || self.blocked() {
             self.journal.undispatched(&work.id);
             self.host.buffered.push((work.id,raw.map_err(|message|json!({"message":self.env.redactor.redact(&message),"code":"execution"}))));

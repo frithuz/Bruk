@@ -46,6 +46,8 @@ fn controlled(
     let (tx, events) = mpsc::channel();
     let (live, rx) = mpsc::channel();
     let env = StepEnv {
+        telemetry: None,
+        waited_ns: 0,
         request: &request,
         command_path: &command_path,
         control: RunControlHandle::new(),
@@ -64,7 +66,10 @@ fn controlled(
     let host = HostState::default();
     let store = Memory::default();
     let journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    let mut trace = trace::Trace::start(&request);
+    trace.executing(false);
     let mut d = Driver {
+        trace: &mut trace,
         diagram: history::diagram(&session, &registry).unwrap(),
         lanes: ChartLanes::new(request.runtime_root(), request.project_root.clone()),
         env,
@@ -346,6 +351,14 @@ fn launch_for(dir: &Path, yaml: &str, store: &Arc<Memory>) -> (WorkflowRunReques
         input_keys: vec![],
     };
     (request, launch)
+}
+
+fn record(request: &mut WorkflowRunRequest) -> factory_modules::telemetry::Recording {
+    let config = factory_modules::ModuleHostConfig::new(request.runtime_root.join("modules"));
+    let host = Arc::new(factory_modules::ModuleHost::start(config, vec![]));
+    let sink = host.telemetry.record("test");
+    request.agent_modules = AgentModules::new(factory_modules::ModuleHostSlot::running(host), []);
+    sink
 }
 
 fn launch_events(request: WorkflowRunRequest, launch: Launch) -> Vec<RunnerEvent> {
@@ -667,17 +680,24 @@ states:
         &store,
     );
     req.run_id = "log-parallel".into();
+    let recording = record(&mut req);
     let records = capture_logs(|| {
+        let mut gates = vec![];
         let (control, rx) = spawn(req, launch);
         loop {
             match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
                 RunnerEvent::ApprovalRequested { gate_id, .. } => {
-                    assert!(control.resolve_gate(
-                        &gate_id,
-                        GateDecision::Approve {
-                            note: Some("private-review-note".into())
+                    gates.push(gate_id);
+                    if gates.len() == 2 {
+                        for id in gates.iter().rev() {
+                            assert!(control.resolve_gate(
+                                id,
+                                GateDecision::Approve {
+                                    note: Some("private-review-note".into())
+                                }
+                            ));
                         }
-                    ));
+                    }
                 }
                 RunnerEvent::RunFinished { status, .. } => {
                     assert_eq!(status, RunExecutionState::Succeeded);
@@ -730,6 +750,47 @@ states:
         .snapshot
         .history();
     assert_eq!(visits.len(), 4);
+    let spans = recording.spans();
+    let selected = |op| {
+        spans
+            .iter()
+            .filter(move |s| s.operation == op)
+            .collect::<Vec<_>>()
+    };
+    let root = selected(Op::Run)[0];
+    assert_eq!(root.outcome, End::Success);
+    let (skipped, executed): (Vec<_>, Vec<_>) = selected(Op::Step)
+        .into_iter()
+        .partition(|s| s.outcome == End::Skipped);
+    assert_eq!(skipped.len(), 2);
+    assert_eq!(executed.len(), visits.len());
+    let attempts = selected(Op::Shell);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].outcome, End::Failure);
+    assert_eq!(attempts[0].fields.exit_code, Some(7));
+    assert_eq!(attempts[1].outcome, End::Success);
+    assert_eq!(attempts[0].fields.step_id, attempts[1].fields.step_id);
+    assert_ne!(attempts[0].context.span_id, attempts[1].context.span_id);
+    assert_eq!(executed[1].fields.attempt, Some(2));
+    let wait = selected(Op::MachineWait)[0];
+    assert!(wait.end_ns > wait.start_ns);
+    let lanes = selected(Op::Lane);
+    assert_eq!(lanes.len(), 2);
+    assert!(lanes[0].end_ns >= lanes[1].start_ns);
+    assert_eq!(selected(Op::Approval).len(), 2);
+    assert!(selected(Op::Gate).iter().all(|gate| {
+        gate.fields
+            .active_ns
+            .is_some_and(|active| active < gate.end_ns - gate.start_ns)
+    }));
+    for span in &spans {
+        assert_eq!(span.context.trace_id, root.context.trace_id);
+        if let Some(id) = &span.parent_id {
+            let parent = spans.iter().find(|s| s.context.span_id == *id).unwrap();
+            assert!(parent.start_ns <= span.start_ns && span.end_ns <= parent.end_ns);
+        }
+    }
+    assert!(!serde_json::to_string(&spans).unwrap().contains("private-"));
     assert_ne!(visits[0].work.id.attempt, visits[1].work.id.attempt);
     for visit in visits {
         let attempt = format!("attempt={}", visit.work.id.attempt);
@@ -743,4 +804,98 @@ states:
             );
         }
     }
+}
+
+#[test]
+fn telemetry_keeps_gate_decisions_separate_from_terminal_status() {
+    for expected in [End::Denied, End::Timeout, End::Cancelled] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Memory::default());
+        let (mut request, launch) = launch_for(
+            dir.path(),
+            r#"
+id: test
+initial: ask
+states:
+  ask:
+    invoke:
+      id: review
+      src: bruk.gate
+      timeout: 300ms
+      onTimeout: {target: done}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+            &store,
+        );
+        let recording = record(&mut request);
+        let (control, rx) = spawn(request, launch);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                RunnerEvent::ApprovalRequested { gate_id, .. } => match expected {
+                    End::Denied => assert!(control.resolve_gate(
+                        &gate_id,
+                        GateDecision::RequestChanges {
+                            note: Some("private-approval".into())
+                        }
+                    )),
+                    End::Cancelled => control.stop(),
+                    _ => {}
+                },
+                RunnerEvent::RunFinished { .. } => break,
+                _ => {}
+            }
+        }
+        let spans = recording.spans();
+        let outcome = |op| spans.iter().find(|s| s.operation == op).unwrap().outcome;
+        assert_eq!(outcome(Op::Gate), expected);
+        assert_eq!(outcome(Op::Step), expected);
+        assert_eq!(
+            outcome(Op::Run),
+            if expected == End::Cancelled {
+                End::Cancelled
+            } else {
+                End::Success
+            }
+        );
+        assert!(
+            !serde_json::to_string(&spans)
+                .unwrap()
+                .contains("private-approval")
+        );
+    }
+}
+
+#[test]
+fn telemetry_records_failure_before_the_first_machine_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Memory::default());
+    let (mut request, launch) = launch_for(
+        dir.path(),
+        "id: test\ninitial: done\nstates: {done: {type: final}}",
+        &store,
+    );
+    let recording = record(&mut request);
+    request.work_key = Some(factory_types::WorkKey::new(
+        factory_types::ProjectSourceId::new("fixture"),
+        factory_types::WorkKind::PullRequest,
+        3,
+    ));
+    let events = launch_events(request, launch);
+    assert!(matches!(
+        events.last(),
+        Some(RunnerEvent::RunFinished {
+            status: RunExecutionState::Failed,
+            ..
+        })
+    ));
+    let spans = recording.spans();
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.operation == Op::Checkout && s.outcome == End::Failure)
+    );
+    assert!(!spans.iter().any(|s| s.operation == Op::Step));
+    assert_eq!(spans.last().unwrap().operation, Op::Run);
+    assert_eq!(spans.last().unwrap().outcome, End::Failure);
 }

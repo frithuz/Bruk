@@ -68,6 +68,7 @@ pub(crate) fn standalone(
             launch::spawn_with_control(request, launch, control)
         }
         Err(message) => {
+            trace::Trace::start(&request).finish(End::Failure);
             let (tx, rx) = mpsc::channel();
             let _ = tx.send(RunnerEvent::RunFinished {
                 workflow_started: false,

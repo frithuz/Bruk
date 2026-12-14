@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
 use secrecy::{ExposeSecret, SecretString};
 
 use factory_module_api::agent::UsageReport;
+use factory_modules::telemetry::{Context, Operation as Op, Outcome as End, Span};
 use factory_secrets::{ResolvedSecrets, RunSecretsCache, SecretProblem, SecretRedactor};
 use factory_types::ResolvedCommandPath;
 use factory_workflows::{
@@ -38,6 +39,8 @@ pub(crate) trait Step {
 /// What every step of a run runs with.
 pub(crate) struct StepEnv<'a> {
     pub(crate) request: &'a WorkflowRunRequest,
+    pub(crate) telemetry: Option<Context>,
+    pub(crate) waited_ns: u64,
     /// The `PATH` the run's shell steps, agents and module steps get, read once
     /// when the run started (BRUK-225).
     pub(crate) command_path: &'a ResolvedCommandPath,
@@ -72,11 +75,39 @@ pub(crate) struct StepEnv<'a> {
 }
 
 impl<'a> StepEnv<'a> {
+    fn waited(&mut self, span: Option<Span>, end: End) {
+        if let Some(span) = span {
+            let now = span.context().telemetry().now_ns();
+            self.waited_ns = self
+                .waited_ns
+                .saturating_add(now.saturating_sub(span.start_ns()));
+            span.finish(end);
+        }
+    }
+
+    fn wait_for_gate(&mut self) -> crate::GateDecision {
+        use crate::GateDecision;
+        let span = self.telemetry.as_ref().map(|t| t.child(Op::Approval));
+        let decision = self.control.wait_for_gate();
+        self.waited(
+            span,
+            match &decision {
+                GateDecision::Stop if self.control.is_held() => End::Held,
+                GateDecision::Stop => End::Cancelled,
+                GateDecision::RequestChanges { .. } => End::Denied,
+                _ => End::Success,
+            },
+        );
+        decision
+    }
+
     /// A copy of this environment for a step that runs on its own thread, maybe beside others
     /// (BRUK-175), with `control` its own: it starts with the run's secrets and redactor, and
     /// counts what it uses from nothing. [`Self::absorb`] takes back what it found.
     pub(crate) fn fork(&self, control: RunControlHandle) -> StepEnv<'a> {
         StepEnv {
+            telemetry: None,
+            waited_ns: 0,
             request: self.request,
             command_path: self.command_path,
             control,
