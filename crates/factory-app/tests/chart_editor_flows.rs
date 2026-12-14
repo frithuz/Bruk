@@ -319,6 +319,71 @@ states:
 "#;
 
 #[test]
+fn export_uses_the_current_buffer_without_saving_or_applying_the_draft() {
+    let fixture = Fixture::new(ANNOTATED);
+    let mut app = fixture.start();
+    let path = fixture.db.with_file_name("workflow.json");
+    let field = "id:wfe-field/meta/bruk/name";
+    app.type_text(field, "Private edit").unwrap();
+    Layout::of(app.screen()).assert_inside("id:wfe-header-export", "id:wfe-header");
+    app.on_pick_save_path(None).unwrap();
+    app.press("id:wfe-header-export").unwrap();
+    app.wait_for("id:wfe-export-full").unwrap();
+    Layout::of(app.screen()).assert_wraps("text:/Check for secrets/");
+    app.press("id:wfe-export-full").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(!path.exists());
+    assert!(app.screen().matches("id:wfe-apply").unwrap());
+
+    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.press("id:wfe-header-export").unwrap();
+    app.press("id:wfe-export-full").unwrap();
+    app.wait_for("Exported workflow JSON").unwrap();
+    let full: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(full["meta"]["bruk"]["name"], "Private edit");
+    assert_eq!(
+        full["states"]["ask"]["invoke"]["description"],
+        "Ask a human"
+    );
+    assert!(app.screen().matches("id:wfe-apply").unwrap());
+    assert_eq!(fixture.read().source(), ANNOTATED);
+
+    app.press("id:wfe-toggle-source").unwrap();
+    app.wait_for("id:wfe-yaml").unwrap();
+    app.clear("id:wfe-yaml").unwrap();
+    app.type_text(
+        "id:wfe-yaml",
+        &ANNOTATED.replace("target: ask", "target: done"),
+    )
+    .unwrap();
+    app.press("id:wfe-header-export").unwrap();
+    app.press("id:wfe-export-xstate").unwrap();
+    app.wait_until_idle().unwrap();
+    let diagram: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(diagram["states"]["s1"]["on"]["after_1"]["target"], "#s3");
+    assert!(!diagram.to_string().contains("Ready to deploy?"));
+    assert!(app.screen().shows("Unsaved changes"));
+    assert_eq!(fixture.read().source(), ANNOTATED);
+}
+
+#[test]
+fn broken_yaml_cannot_export_the_previous_chart() {
+    let fixture = Fixture::new(ANNOTATED);
+    let mut app = fixture.start();
+    let path = fixture.db.with_file_name("untouched.json");
+    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.press("id:wfe-toggle-source").unwrap();
+    app.clear("id:wfe-yaml").unwrap();
+    app.type_text("id:wfe-yaml", "states: [").unwrap();
+    app.press("id:wfe-header-export").unwrap();
+    app.press("id:wfe-export-xstate").unwrap();
+    app.wait_for("id:wfe-message").unwrap();
+    assert!(app.screen().file_requests().is_empty());
+    assert!(!path.exists());
+    assert_eq!(fixture.read().source(), ANNOTATED);
+}
+
+#[test]
 fn a_visual_delay_edit_changes_one_token_and_an_external_comment_stays_visible() {
     let fixture = Fixture::new(ANNOTATED);
     let mut app = fixture.start();

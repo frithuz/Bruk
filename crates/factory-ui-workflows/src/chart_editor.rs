@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use factory_module_api::steps::StepValueType as Type;
 use factory_store::{self as store, chart_editor as model};
-use factory_ui_common::controls::{button, checkbox, input};
+use factory_ui_common::controls::{button, checkbox, form_sheet, input};
 use factory_ui_common::{
     held_back::{held_back_banner, notice_banner},
     run_form::run_form_card,
@@ -13,7 +13,7 @@ use factory_ui_common::{
 use factory_ui_kit::{long_text::TextInRow, palette};
 use factory_workflows::{
     NodePath,
-    chart::{Diagnostic, child, editor::Editor},
+    chart::{Diagnostic, ExportFormat, child, editor::Editor},
     projection::StateKind,
     registry::{Kind, Operation, sites},
 };
@@ -28,6 +28,7 @@ mod regions;
 mod transitions;
 
 pub fn workflow_editor_header() -> impl IntoElement {
+    let exporting = signal(false);
     // Leave toolbar items mounted as the selection changes and undo/redo become available.
     #[derive(Clone, Copy, PartialEq)]
     struct Actions {
@@ -160,6 +161,9 @@ pub fn workflow_editor_header() -> impl IntoElement {
                                     .disabled(move || !actions.get().is_some_and(|s| s.redo)),
                             )
                             .child(action("wfe-header-validate", "Validate", model::validate))
+                            .child(action("wfe-header-export", "Export JSON…", move || {
+                                exporting.set(true)
+                            }))
                             .child(action("wfe-header-save", "Save", model::save))
                             .child(
                                 action("wfe-header-run", "Run…", || {
@@ -175,6 +179,43 @@ pub fn workflow_editor_header() -> impl IntoElement {
                     },
                 )),
         )
+        .child(export_sheet(exporting))
+}
+
+fn export_sheet(open: Signal<bool>) -> impl IntoElement {
+    let dismiss = move || open.set(false);
+    let export = move |format| {
+        dismiss();
+        model::export_json(format);
+    };
+    let body = crate::workflows::sheet_body(
+        "Export workflow JSON",
+        "Save a copy of the current workflow, including unsaved edits.",
+    )
+    .items_start()
+    .child(title("XState diagram"))
+    .child(label(
+        "Explore routes with manual events in XState. The diagram uses numbered states \
+         and leaves out commands, prompts and run data.",
+    ))
+    .child(action(
+        "wfe-export-xstate",
+        "Export XState diagram…",
+        move || export(ExportFormat::XState),
+    ))
+    .child(title("Full definition"))
+    .child(label(
+        "Includes the original state names, commands, prompts, descriptions and defaults. \
+         Check for secrets before sharing this file.",
+    ))
+    .child(action(
+        "wfe-export-full",
+        "Export full definition…",
+        move || export(ExportFormat::Full),
+    ))
+    .child(action("wfe-export-cancel", "Cancel", dismiss));
+    form_sheet("Export workflow JSON", move || open.get(), dismiss)
+        .child(scroll().flex_1().min_h(px(0.)).child(body))
 }
 
 pub fn workflow_editor_view() -> impl IntoElement {

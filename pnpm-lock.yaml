@@ -187,6 +187,9 @@ importers:
 
   .:
     devDependencies:
+      '@statelyai/graph':
+        specifier: 2.7.1
+        version: 2.7.1(xstate@6.0.0-beta.12)
       bats:
         specifier: 1.13.0
         version: 1.13.0
@@ -211,11 +214,64 @@ importers:
       sccache:
         specifier: gh-release:mozilla/sccache@0.20.1
         version: gh-release:mozilla/sccache@0.20.1
+      xstate:
+        specifier: 6.0.0-beta.12
+        version: 6.0.0-beta.12
       zizmor:
         specifier: gh-release:zizmorcore/zizmor@1.33.1
         version: gh-release:zizmorcore/zizmor@1.33.1
 
 packages:
+
+  '@statelyai/graph@2.7.1':
+    resolution: {integrity: sha512-jQxVJBdigQievTjFShsYzNjHoEm9EIJziM+kRGzQX4rE0/kOOzuwvjnhwSvIDtXOm2uthBWqhlvWXStznTqxQQ==}
+    peerDependencies:
+      '@dagrejs/dagre': ^3.0.0 || ^4.0.0
+      '@hpcc-js/wasm-graphviz': ^1.0.0
+      cytoscape: ^3.0.0
+      d3-force: ^3.0.0
+      d3-hierarchy: ^3.0.0
+      dotparser: ^1.0.0
+      elkjs: ^0.9.0 || ^0.10.0 || ^0.11.0 || ^0.12.0
+      fast-xml-parser: ^5.0.0
+      fflate: 0.8.3
+      graphology: ^0.26.0
+      graphology-layout-forceatlas2: ^0.10.0
+      n3: ^2.13.12
+      webcola: ^3.4.0
+      xstate: ^5.19.0 || ^6.0.0-alpha.70
+      zod: ^4.0.0
+    peerDependenciesMeta:
+      '@dagrejs/dagre':
+        optional: true
+      '@hpcc-js/wasm-graphviz':
+        optional: true
+      cytoscape:
+        optional: true
+      d3-force:
+        optional: true
+      d3-hierarchy:
+        optional: true
+      dotparser:
+        optional: true
+      elkjs:
+        optional: true
+      fast-xml-parser:
+        optional: true
+      fflate:
+        optional: true
+      graphology:
+        optional: true
+      graphology-layout-forceatlas2:
+        optional: true
+      n3:
+        optional: true
+      webcola:
+        optional: true
+      xstate:
+        optional: true
+      zod:
+        optional: true
 
   bats@1.13.0:
     resolution: {integrity: sha512-giSYKGTOcPZyJDbfbTtzAedLcNWdjCLbXYU3/MwPnjyvDXzu6Dgw8d2M+8jHhZXSmsCMSQqCp+YBsJ603UO4vQ==}
@@ -624,6 +680,10 @@ packages:
     version: 0.20.1
     hasBin: true
 
+  xstate@6.0.0-beta.12:
+    resolution: {integrity: sha512-ivs4Ke/Fs5bGKrSumv1xkWj9RY83sMehvDYKl6DsperkGuT0o5mqiu9PK4vaKBYThdEeqLWQbTW1zWVJnCwxNg==}
+    hasBin: true
+
   zizmor@gh-release:zizmorcore/zizmor@1.33.1:
     resolution:
       type: variations
@@ -683,6 +743,10 @@ packages:
 
 snapshots:
 
+  '@statelyai/graph@2.7.1(xstate@6.0.0-beta.12)':
+    optionalDependencies:
+      xstate: 6.0.0-beta.12
+
   bats@1.13.0: {}
 
   cargo-about@gh-release:EmbarkStudios/cargo-about@0.9.3: {}
@@ -698,5 +762,7 @@ snapshots:
   nsh@gh-release:longbridge/nsh@0.9.0: {}
 
   sccache@gh-release:mozilla/sccache@0.20.1: {}
+
+  xstate@6.0.0-beta.12: {}
 
   zizmor@gh-release:zizmorcore/zizmor@1.33.1: {}

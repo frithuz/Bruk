@@ -4,6 +4,7 @@
 pub mod diagram;
 mod edit;
 pub mod editor;
+mod export;
 mod history;
 mod notes;
 #[cfg(test)]
@@ -18,6 +19,7 @@ use std::ops::Range;
 use thiserror::Error;
 
 use crate::machine;
+pub use export::ExportFormat;
 pub use history::History;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

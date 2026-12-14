@@ -26,9 +26,11 @@
     "release:preview": "bash scripts/release-preview.sh",
     "macos:setup-dev-cert": "bash scripts/setup-dev-cert.sh",
     "db:path": "bash scripts/db-path.sh",
+    "workflow:graph": "node scripts/xstate-graph.mjs",
     "clean": "cargo clean && rm -rf .nsh"
   },
   "devDependencies": {
+    "@statelyai/graph": "2.7.1",
     "bats": "1.13.0",
     "cargo-about": "gh-release:EmbarkStudios/cargo-about@0.9.3",
     "cargo-deny": "gh-release:EmbarkStudios/cargo-deny@0.22.3",
@@ -37,6 +39,7 @@
     "jq": "gh-release:jqlang/jq@jq-1.8.2",
     "nsh": "gh-release:longbridge/nsh@0.9.0",
     "sccache": "gh-release:mozilla/sccache@0.20.1",
+    "xstate": "6.0.0-beta.12",
     "zizmor": "gh-release:zizmorcore/zizmor@1.33.1"
   }
 }

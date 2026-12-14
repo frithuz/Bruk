@@ -153,6 +153,15 @@ selected by a short name. Qualified IDs identify alternatives. The project wins 
 local packs, which win over built-ins. Installed module definitions may be unavailable.
 Use `next_offset` as `offset` to continue.
 
+Call `export_workflow_json` with `{"id":"builtin/fix-issue"}` for an inert
+[XState diagram](../workflows/statecharts.md#exporting-json). The result is the JSON object
+itself. Pass a short ID to select the effective workflow or a qualified ID for a specific layer.
+
+For the full definition, use `{"id":"builtin/fix-issue","full":true}`. Granting checkout access
+lets the client request the complete contents of workflow definitions, including private
+commands, prompts, descriptions and defaults. Only grant access to a client you trust with
+that information. The tool reads the saved definition and leaves the checkout untouched.
+
 Use `describe_intakes` with `{"project_id":1}` and `--app-data` to review Project Settings ›
 Issues & intake in evaluation order. The first eligible enabled match wins even if it has
 no assigned workflow. The server shows filter counts and automatic-start settings without

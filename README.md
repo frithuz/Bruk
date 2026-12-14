@@ -110,6 +110,7 @@ work from before the split.
 | Create or reopen a profile | `pnpm dev:profile "UI Testing"` or `pnpm dev --dev-profile "UI Testing"` |
 | Package a local app | `pnpm package` produces `.nsh/out/Bruk Dev.app` |
 | Run a [self-hosted workflow test](docs/building.md#testing-bruk-from-a-workflow) | `pnpm test:self-host --build` |
+| Explore an [exported XState diagram](man/workflows/statecharts.md#exporting-json) with the pinned graph tools | `pnpm --silent workflow:graph workflow.xstate.json` |
 
 To print an existing database path, use `pnpm --silent db:path --release`,
 `pnpm --silent db:path --dev-profile "UI Testing"` or

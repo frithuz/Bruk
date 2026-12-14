@@ -86,6 +86,7 @@ GLOBAL_TRIGGER_PREFIXES=".github/actions/setup-rust/"
 # Paths outside the crates that feed specific crates, as <prefix>:<crate>,<crate>: a folder, or a
 # file (deny.toml's allowed licenses have to match factory-licenses' own, which its tests check).
 EXTRA_PATH_TO_CRATES="man/:factory-manual scripts/check-mcp.py:factory-mcp
+scripts/xstate-graph.mjs:factory-mcp
 assets/:factory-app,factory-desktop deny.toml:factory-licenses
 scripts/channel.py:factory-app scripts/self-host.py:factory-app
 scripts/check-channel-startup.py:factory-app

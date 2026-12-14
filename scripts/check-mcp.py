@@ -494,6 +494,52 @@ class Protocol(unittest.TestCase):
         db.commit()
         client.rejects("describe_project", project_id=1)
 
+    def test_export_workflow_json(self):
+        root = self.client.cwd
+        folder = root / ".agents/bruk/workflows"
+        folder.mkdir(parents=True)
+        source = """id: fix-issue
+description: PRIVATE
+initial: build
+states:
+  build:
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: PRIVATE}
+      onDone: {target: done}
+  done: {type: final}
+"""
+        (folder / "override.yaml").write_text(source)
+        (folder / "reviews.yaml").write_text(self.client.chart("reviews"))
+        (folder / "invalid.yaml").write_text("id: BAD PRIVATE\nstates: [")
+        (root / "outside.yaml").write_text("id: outside\ninitial: end\nstates: {end: {type: final}}")
+        (folder / "link.yaml").symlink_to(root / "outside.yaml")
+        tool = "export_workflow_json"
+        self.client.rejects(tool, id="fix-issue", full=True)
+        client = self.connect(root, "--checkout", str(root))
+        full = client.call(tool, id="fix-issue", full=True)
+        self.assertEqual(full, client.call(tool, id="project/fix-issue", full=True))
+        self.assertEqual(full["description"], "PRIVATE")
+        self.assertEqual(full["states"]["build"]["invoke"]["input"]["command"], "PRIVATE")
+        self.assertNotIn("PRIVATE", str(client.call(tool, id="fix-issue")))
+        for ref in ["invalid", "outside", "../outside.yaml", "missing"]:
+            client.rejects(tool, id=ref, full=True)
+        client.rejects(tool, id="fix-issue", root=str(root))
+
+        # Load actual exports in the two pinned tools. Neither tool gets a
+        # provider, credential or expression evaluator.
+        for ref, count in [("builtin/fix-issue", 10), ("reviews", 5)]:
+            machine = client.call(tool, id=ref)
+            graph = json.loads(subprocess.check_output(
+                ["node", Path(__file__).with_name("xstate-graph.mjs").resolve(), "-"],
+                input=json.dumps(machine).encode(), cwd=root, timeout=10))
+            self.assertEqual(len(graph["nodes"]), count)
+            if ref == "reviews":
+                self.assertEqual(len(graph["edges"]), 5)
+                self.assertTrue(all(e["label"].startswith("done_") for e in graph["edges"]))
+        self.assertEqual((folder / "override.yaml").read_text(), source)
+
     def test_list_workflows(self):
         root = self.client.cwd
         folder = root / ".agents/bruk/workflows"
@@ -634,7 +680,7 @@ class Protocol(unittest.TestCase):
             return {p: p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
         before = snapshot()
         app = {"list_projects", "describe_project", "describe_intakes", "explain_run"}
-        checkout = {"list_workflows"}
+        checkout = {"list_workflows", "export_workflow_json"}
         both = {"diagnose_project"}
         defaults = {t["name"] for t in self.tools}
         self.assertEqual(len(defaults), 18)

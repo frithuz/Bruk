@@ -8,7 +8,7 @@ use factory_module_api::definitions::DefinitionKind;
 use factory_workflows::{
     AgentModels, ClaudeBrukDenials, ClaudeRepositoryHooks, DefinitionOrigin, DiagnosticSeverity,
     NodePath,
-    chart::{Diagnostic, diagram::Diagram, editor::Editor},
+    chart::{Diagnostic, ExportFormat, diagram::Diagram, editor::Editor},
     claude_bruk_denial_warning, claude_hook_warning,
     run_hold::visit_agent_steps,
 };
@@ -190,24 +190,98 @@ fn commit(session: &mut Session, key: &Key) -> bool {
     if !global::<Fields>().with_untracked(|s| s.0.contains_key(key)) {
         return true;
     }
-    let result = global::<Fields>().with_untracked(|s| {
-        if let Some(fields) = s.0.get(key) {
-            let mut editor = session.editor.clone();
-            for field in fields.values() {
-                (field.apply)(&mut editor, &field.value)?;
-            }
-            session.editor = editor;
-        }
-        Ok::<_, Diagnostic>(())
-    });
-    if let Err(e) = result {
+    let mut editor = session.editor.clone();
+    if let Err(e) = apply_fields(&mut editor, key) {
         session.message = Some(e.to_string());
         return false;
     }
+    session.editor = editor;
     global::<Fields>().update(|s| {
         s.0.remove(key);
     });
     true
+}
+
+fn apply_fields(editor: &mut Editor, key: &Key) -> Result<(), Diagnostic> {
+    global::<Fields>().with_untracked(|s| {
+        if let Some(fields) = s.0.get(key) {
+            for field in fields.values() {
+                (field.apply)(editor, &field.value)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Export a copy so even cancelling the dialog leaves the buffer and undo stack alone.
+pub fn export_json(format: ExportFormat) {
+    use nsh_core::file_dialog::{FileFilter, SaveDialog};
+    let Some(mut session) = active() else { return };
+    let key = key();
+    let result =
+        apply_fields(&mut session.editor, &key).and_then(|()| session.editor.export_json(format));
+    let report = move |message: String| {
+        global::<Sessions>().update(|s| {
+            if let Some(session) = s.sessions.get_mut(&key) {
+                session.message = Some(message);
+            }
+        });
+    };
+    let value = match result {
+        Ok(value) => value,
+        Err(err) => return report(format!("Cannot export workflow. {err}")),
+    };
+    let name = match format {
+        ExportFormat::XState => "workflow.xstate.json".to_owned(),
+        ExportFormat::Full => {
+            let id = session.editor.document().id();
+            if factory_workflows::validate_identifier(id).is_ok() {
+                format!("{id}.json")
+            } else {
+                "workflow.json".to_owned()
+            }
+        }
+    };
+    let answer = pick_save_path(
+        SaveDialog::new()
+            .file_name(name)
+            .filter(FileFilter::new("JSON", ["json"]))
+            .button_label("Export"),
+    );
+    spawn(async move {
+        let path = match answer.await {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(err) => return report(format!("Cannot choose an export file. {err}")),
+        };
+        crate::jobs::run_in_background(
+            "exporting workflow JSON",
+            move || write_export(&path, &value),
+            move |result| {
+                report(match crate::jobs::flatten_worker_result(result) {
+                    Ok(()) => "Exported workflow JSON".to_owned(),
+                    Err(err) => format!("Cannot export workflow. {err}"),
+                })
+            },
+        );
+    });
+}
+
+fn write_export(path: &std::path::Path, value: &serde_json::Value) -> std::io::Result<()> {
+    use std::io::Write;
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        return Err(std::io::Error::other("Choose a .json file"));
+    }
+    // Replace the chosen file atomically, without following a link or exposing
+    // a partial definition. NamedTempFile is private to the user on macOS.
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    serde_json::to_writer_pretty(&mut file, value)?;
+    writeln!(file)?;
+    file.persist(path)?;
+    Ok(())
 }
 
 pub fn edit(f: impl FnOnce(&mut Editor) -> Result<(), Diagnostic>) {

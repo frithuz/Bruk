@@ -59,6 +59,29 @@ changes and reapply your edit. A run uses the definition saved at launch, includ
   history entry. The result under `steps` is the latest for that ID. A composite has its own IDs
   and data, so its internal names can be reused in the parent.
 
+## Exporting JSON
+
+Open a workflow and choose **Export JSON…** in the editor. Pick a format, then choose where
+to save the file. The copy includes unsaved edits. Exporting leaves the YAML and the run
+history alone. Bruk never uploads the file.
+
+- **XState diagram** produces a local, data-only MachineJSON file. It replaces names with
+  `s0` for the root and `s1`, `s2` and so on in YAML order, visiting children before the next
+  sibling. It keeps groups, parallel lanes, initial states and destinations. The shape and
+  order remain visible. Names, inputs, commands, prompts, notes and results stay private.
+- **Full definition** keeps the authored fields, including descriptions, guards, actions,
+  commands, prompts and input defaults. Check for secrets before sharing it. YAML comments
+  and formatting have no JSON equivalent. References to composites stay references.
+  A tool that runs this definition needs Bruk’s implementations.
+
+To inspect the diagram with XState 6.0.0-beta.12, run `xstate inspect workflow.xstate.json`
+with that version installed. Each route has a manual event such as `done_1`, `error_2` or
+`after_3`. The number identifies the route in chart order. Send an event to explore a branch.
+The diagram skips work, conditions and real waits. A single unconditional group completion
+uses the internal `xstate.done.state` event. Let the machine generate it when the group finishes.
+Do not send it yourself. Use the diagram to see possible routes, and
+[simulate outcomes](../agents/bruk-help.md#trying-hypothetical-outcomes) to test Bruk’s decisions.
+
 ## Approval and waiting cycles
 
 Here the state is `review` and its invocation is `frontend_review`. Request Changes completes the

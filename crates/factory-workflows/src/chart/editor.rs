@@ -15,7 +15,7 @@ use crate::{
     registry::Registry,
 };
 
-use super::{Diagnostic, Document, History};
+use super::{Diagnostic, Document, ExportFormat, History};
 
 mod regions;
 mod states;
@@ -92,6 +92,15 @@ impl Editor {
         self.unparsed
             .as_ref()
             .map_or_else(|| self.document().source(), |s| s.0.as_str())
+    }
+
+    /// A broken YAML buffer leaves the previous document available to the
+    /// canvas. Never export that stale revision in place of the current text.
+    pub fn export_json(&self, format: ExportFormat) -> Result<Value, Diagnostic> {
+        if let Some((_, error)) = &self.unparsed {
+            return Err(error.clone());
+        }
+        self.document().export_json(format)
     }
 
     pub fn dirty(&self) -> bool {

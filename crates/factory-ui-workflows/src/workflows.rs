@@ -493,7 +493,7 @@ fn import_workflow_sheet() -> impl IntoElement {
     .child(scroll().flex_1().min_h(px(0.0)).child(fields))
 }
 
-fn sheet_body(title: &'static str, description: &'static str) -> View {
+pub(crate) fn sheet_body(title: &'static str, description: &'static str) -> View {
     view()
         .p(px(20.0))
         .gap(px(14.0))

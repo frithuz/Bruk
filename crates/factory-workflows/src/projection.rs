@@ -11,7 +11,7 @@ use crate::{
     NodePath,
     chart::{Diagnostic, Document},
     machine::invocation_paths,
-    registry::{Kind, Registry, sites},
+    registry::{Kind, Registry, Site, sites},
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -94,6 +94,11 @@ impl Projection {
         self.index.get(path).map(|i| &self.states[*i])
     }
 
+    /// Document-order index of a path already resolved by this projection.
+    pub(crate) fn ordinal(&self, path: &NodePath) -> usize {
+        self.index[path]
+    }
+
     /// Maps both explicit and generated runtime state IDs to diagram nodes.
     pub fn path(&self, runtime_id: &str) -> Option<&NodePath> {
         self.ids.get(runtime_id)
@@ -107,12 +112,20 @@ impl Projection {
 
     /// Used inside the compiler, so every launch runs the same ownership checks.
     pub(crate) fn inspect(doc: &Document, registry: &Registry) -> Self {
+        let declarations = sites(doc.machine());
+        let mut view = Self::structure(doc, &declarations);
+        view.check(doc, registry, &declarations);
+        view.check_cycles(doc);
+        view
+    }
+
+    /// Resolve paths without requiring installed operations or a runnable workflow.
+    pub(crate) fn structure(doc: &Document, declarations: &[Site<'_>]) -> Self {
         let mut view = Self {
             invocations: invocation_paths(doc.machine()).unwrap_or_default(),
             errors: doc.diagnostics().to_vec(),
             ..Self::default()
         };
-        let declarations = sites(doc.machine());
         for site in declarations.iter().filter(|s| s.kind == Kind::State) {
             let path = &site.state;
             let id = site.value["id"].as_str().map(str::to_owned);
@@ -132,7 +145,7 @@ impl Projection {
                 id,
             });
         }
-        for site in &declarations {
+        for site in declarations {
             let source = &site.state;
             let value = site.value;
             match &site.kind {
@@ -166,8 +179,6 @@ impl Projection {
                 _ => {}
             }
         }
-        view.check(doc, registry, &declarations);
-        view.check_cycles(doc);
         view
     }
 
