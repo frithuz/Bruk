@@ -99,6 +99,10 @@ jobs:
           read -r -a cargo_args <<< "$CARGO_ARGS"
           cargo nextest run "${cargo_args[@]}" --locked --no-fail-fast --no-tests=pass
 
+      - name: Exercise the standalone Rust module over stdio
+        if: contains(needs.plan.outputs.domain_test_args, 'factory-module-sdk')
+        run: python3 scripts/test-native-sdk.py
+
       - name: Check the headless help server
         if: contains(needs.plan.outputs.domain_test_args, 'factory-mcp')
         run: |

@@ -1,0 +1,11 @@
+[package]
+name = "notes"
+version = "1.2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+factory-module-sdk = { path = "../../crates/factory-module-sdk" }
+
+# This executable resolves its own dependencies and lockfile, like a separate project.
+[workspace]

@@ -70,3 +70,40 @@ fn the_complete_contribution_map_is_valid_in_the_module_api() {
     .unwrap();
     manifest.validate().unwrap();
 }
+
+#[test]
+fn registration_and_typed_errors_round_trip_without_logging_the_payload() {
+    use factory_module_api::ModuleError;
+    use factory_module_protocol::{Registration, RpcError};
+    let frame: Value = serde_json::from_str(include_str!(
+        "../../../protocol/1.0/examples/init-result.json"
+    ))
+    .unwrap();
+    let registration: Registration = serde_json::from_value(frame["result"].clone()).unwrap();
+    assert_eq!(serde_json::to_value(registration).unwrap(), frame["result"]);
+    let original = ModuleError::other("private diagnostic");
+    let wire = RpcError::typed(&original);
+    assert_eq!(wire.decode::<ModuleError>().unwrap(), original);
+    assert!(!format!("{wire:?} {wire}").contains("private diagnostic"));
+}
+
+#[test]
+fn a_module_cannot_advertise_unregistered_callbacks_or_extra_handlers() {
+    use factory_module_api::StepTypeId;
+    use factory_module_protocol::Registration;
+    let frame: Value = serde_json::from_str(include_str!(
+        "../../../protocol/1.0/examples/hello-result.json"
+    ))
+    .unwrap();
+    let hello: Hello = serde_json::from_value(frame["result"].clone()).unwrap();
+    let selected = Offer::default().negotiate(&hello).unwrap();
+    let mut registration = Registration::default();
+    assert!(registration.check(&hello.manifest, &selected).is_err());
+    registration.settings_pane = true;
+    registration.check(&hello.manifest, &selected).unwrap();
+    registration.commands = true;
+    assert!(registration.check(&hello.manifest, &selected).is_err());
+    registration.commands = false;
+    registration.step_verifiers = vec![StepTypeId::from_static("undeclared")];
+    assert!(registration.check(&hello.manifest, &selected).is_err());
+}

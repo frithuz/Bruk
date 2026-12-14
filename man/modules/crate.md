@@ -1,6 +1,34 @@
 # The crate
 
-A module is a library crate named `factory-module-<name>`:
+## Standalone executable
+
+Add the SDK from a Bruk checkout to your executable's dependencies. Keep the checkout
+at a single revision so the SDK, wire contract and module API stay compatible.
+
+```toml
+[dependencies]
+factory-module-sdk = { path = "../Bruk/crates/factory-module-sdk" }
+```
+
+The SDK re-exports its matching module API as `factory_module_sdk::api`. Implement
+`api::Module` and pass the instance to `run`. An existing module can keep its direct
+dependency on the same checkout's `crates/factory-module-api`.
+
+```rust
+fn main() -> Result<(), factory_module_sdk::RpcError> {
+    factory_module_sdk::run(Notes)
+}
+```
+
+See the [standalone Notes example](../../examples/native-module/src/main.rs) and its
+[package manifest](../../examples/native-module/module.json). Run
+`python3 scripts/test-native-sdk.py` in a Bruk checkout with dependencies installed
+to build it offline and exercise the [handshake](protocol.md#before-registration).
+Use stderr for diagnostics. The SDK owns stdin and stdout until shutdown.
+
+## Built-in module library
+
+A built-in module is a library crate named `factory-module-<name>`.
 
 ```toml
 [package]

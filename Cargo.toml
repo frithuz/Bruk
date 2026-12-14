@@ -7,6 +7,7 @@ members = [
     "crates/factory-flags",
     "crates/factory-module-api",
     "crates/factory-module-protocol",
+    "crates/factory-module-sdk",
     "crates/factory-acp",
     "crates/factory-module-claude",
     "crates/factory-module-codex",

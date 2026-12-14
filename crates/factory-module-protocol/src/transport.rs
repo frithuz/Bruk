@@ -13,6 +13,7 @@ use std::{
 };
 
 use factory_module_api::CancelToken;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{Frame, MAX_FRAME, MAX_ID, MAX_PENDING, RpcError};
@@ -30,6 +31,7 @@ pub struct Peer(Arc<Connection>);
 
 struct Connection {
     handler: Box<Handler>,
+    pub(crate) callbacks: crate::Callbacks,
     disconnected: CancelToken,
     next_id: Mutex<u64>,
     state: Mutex<State>,
@@ -38,12 +40,17 @@ struct Connection {
 struct State {
     writer: Option<SyncSender<Vec<u8>>>,
     queued: usize,
+    draining: bool,
     pending: HashMap<u64, SyncSender<Option<Reply>>>,
     last_request: u64,
     running: HashMap<u64, CancelToken>,
 }
 
 impl State {
+    fn drained(&self) -> bool {
+        self.draining && self.running.is_empty() && self.queued == 0
+    }
+
     fn enqueue(&mut self, bytes: Vec<u8>) -> Result<(), RpcError> {
         let writer = self.writer.as_ref().ok_or_else(RpcError::disconnected)?;
         let total = self.queued + bytes.len();
@@ -70,11 +77,13 @@ impl Peer {
         let (tx, rx) = mpsc::sync_channel(MAX_PENDING);
         let peer = Self(Arc::new(Connection {
             handler: Box::new(handler),
+            callbacks: Default::default(),
             disconnected: CancelToken::new(),
             next_id: Mutex::new(1),
             state: Mutex::new(State {
                 writer: Some(tx),
                 queued: 0,
+                draining: false,
                 pending: HashMap::new(),
                 last_request: 0,
                 running: HashMap::new(),
@@ -134,6 +143,9 @@ impl Peer {
             if start.elapsed() >= timeout {
                 return Err(RpcError::timeout());
             }
+            if state.draining {
+                return Err(RpcError::disconnected());
+            }
             if state.pending.len() >= MAX_PENDING {
                 return Err(RpcError::busy());
             }
@@ -159,6 +171,36 @@ impl Peer {
             self.close();
         }
         Err(error)
+    }
+
+    /// Decode a successful reply as the result type for this method.
+    /// Preserve the peer's typed error if the request failed.
+    pub fn request<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &CancelToken,
+        timeout: Duration,
+    ) -> Result<T, RpcError> {
+        let result = self.call(method, params, cancel, timeout)?;
+        serde_json::from_value(result).map_err(|_| RpcError::protocol())
+    }
+
+    /// Callbacks owned by this connection.
+    pub fn callbacks(&self) -> &crate::Callbacks {
+        &self.0.callbacks
+    }
+
+    /// Stop taking new requests and disconnect after flushing the replies
+    /// to all accepted requests, including the handler calling this method.
+    /// The owner can still call [Self::close] if the peer stops reading.
+    pub fn close_after_replies(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.draining = true;
+        if state.drained() {
+            drop(state);
+            self.close();
+        }
     }
 
     /// Stop accepting work, wake all callers and cancel running handlers.
@@ -203,6 +245,9 @@ impl Peer {
                     let mut state = self.0.state.lock().unwrap();
                     if state.writer.is_none() {
                         return Err(RpcError::disconnected());
+                    }
+                    if state.draining {
+                        return Ok(());
                     }
                     if id <= state.last_request {
                         return Err(RpcError::protocol());
@@ -280,6 +325,7 @@ impl Connection {
             )
         };
         // Never run user cancellation hooks under a transport lock.
+        self.callbacks.clear();
         for waiter in pending.into_values() {
             let _ = waiter.try_send(Some(Err(reason.clone())));
         }
@@ -328,6 +374,12 @@ fn write_loop(connection: Weak<Connection>, mut writer: impl Write, queue: Recei
             peer.close();
             return;
         }
-        peer.0.state.lock().unwrap().queued -= bytes.len();
+        let mut state = peer.0.state.lock().unwrap();
+        state.queued -= bytes.len();
+        if state.drained() {
+            drop(state);
+            peer.close();
+            return;
+        }
     }
 }

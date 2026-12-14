@@ -56,6 +56,20 @@ impl RpcError {
         }
     }
 
+    /// Preserve the method's error type across a round trip without
+    /// embedding its potentially sensitive text in transport diagnostics.
+    pub fn typed(error: &impl Serialize) -> Self {
+        let mut wire = Self::new(-32000, "Module operation failed");
+        wire.data = serde_json::to_value(error).ok();
+        wire
+    }
+
+    pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
+        (self.code == -32000)
+            .then(|| serde_json::from_value(self.data.clone()?).ok())
+            .flatten()
+    }
+
     pub fn disconnected() -> Self {
         Self::new(-32001, "Disconnected")
     }

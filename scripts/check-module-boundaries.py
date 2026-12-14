@@ -2,6 +2,7 @@
 """Check that module crates are built the way an external module would be.
 
 - `factory-module-api` depends on no other `factory-*` crate.
+- The native SDK depends on the API and protocol. The protocol only depends on the API.
 - Shared module libraries (`factory-acp`) depend on no `factory-*` crate but
   `factory-module-api`.
 - Module crates (`factory-module-<name>`) depend on no `factory-*` crate but
@@ -164,6 +165,10 @@ def allowed_internal(crate: str) -> frozenset[str] | None:
     """The factory-* crates `crate` may depend on, or None when it isn't checked."""
     if crate == MODULE_API:
         return frozenset()
+    if crate == "factory-module-sdk":
+        return frozenset({MODULE_API, "factory-module-protocol"})
+    if crate == "factory-module-protocol":
+        return frozenset({MODULE_API})
     if crate in SHARED_MODULE_LIBRARIES:
         return frozenset({MODULE_API})
     if crate.startswith(MODULE_PREFIX):
