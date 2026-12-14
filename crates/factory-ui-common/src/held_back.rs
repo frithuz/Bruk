@@ -1,7 +1,7 @@
 //! How a workflow held back from new runs (BRUK-106) shows: frozen, or needing sign-in, naming the
 //! step that can't run and what lets it, as a run held for the same reason does.
 
-use nsh_base::button;
+use crate::controls::button;
 use nsh_core::prelude::*;
 
 use factory_store as store;

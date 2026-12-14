@@ -9,7 +9,7 @@ use factory_types::{
     AgentProviderId, AppearanceMode, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY,
     FontPreference,
 };
-use nsh_base::{button, input};
+use factory_ui_common::controls::{button, input};
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
     element::desktop::{current_window, window},
@@ -161,7 +161,7 @@ fn toolbar_tab_button(tab: PreferencesTab) -> impl IntoElement {
     let is_active = move || store::preferences_tab() == tab;
     let tint = move || {
         if is_active() {
-            palette::nav_active_bg()
+            palette::accent_text()
         } else {
             palette::text_secondary()
         }
@@ -180,6 +180,7 @@ fn toolbar_tab_button(tab: PreferencesTab) -> impl IntoElement {
     button()
         .test_id(test_id)
         .accessibility_label(tab.label())
+        .selected(is_active)
         .on_press(move || store::set_preferences_tab(tab))
         .min_w(px(74.0))
         .px(px(10.0))
@@ -200,11 +201,11 @@ fn toolbar_tab_button(tab: PreferencesTab) -> impl IntoElement {
         .child(tab_icon(tab, tint))
         .child(
             text(tab.label())
-                .text_size(px(11.5))
+                .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if is_active() {
-                        palette::nav_active_bg()
+                        palette::accent_text()
                     } else {
                         palette::text_muted()
                     }
@@ -522,6 +523,7 @@ fn provider_list_row(
 
     button()
         .accessibility_label(title)
+        .selected(selected)
         .on_press(move || {
             add_menu_open.set(false);
             active_editor.set(None);
@@ -958,6 +960,7 @@ fn detail_badge(provider: &AgentProviderId) -> impl IntoElement {
 }
 
 fn inline_single_field_editor(
+    label: &'static str,
     value: Signal<String>,
     placeholder: &'static str,
     monospace: bool,
@@ -966,7 +969,7 @@ fn inline_single_field_editor(
     on_cancel: impl Fn() + 'static,
 ) -> impl IntoElement {
     let on_submit = on_save.clone();
-    let mut field = input()
+    let mut field = input(label)
         .test_id("prefs-inline-input")
         .value(move || value.get())
         .on_change(move |v: &str| value.set(v.to_owned()))
@@ -976,7 +979,7 @@ fn inline_single_field_editor(
         .px(px(10.0))
         .py(px(6.5))
         .border_1()
-        .border_color(palette::border_color())
+        .border_color(palette::field_border())
         .bg(palette::card_inset_bg())
         .rounded(px(7.0))
         .text_color(palette::text_primary());
@@ -1046,7 +1049,7 @@ fn general_tab() -> impl IntoElement {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
-                                        input()
+                                        input("Default projects folder")
                                             .test_id("prefs-default-projects-dir")
                                             .value(move || projects_dir_draft.get())
                                             .on_change(move |v: &str| {
@@ -1502,20 +1505,24 @@ fn custom_font_row(
     draft: Signal<String>,
     on_apply: fn(FontPreference),
 ) -> impl IntoElement {
-    let mut field = input()
-        .test_id(input_test_id)
-        .value(move || draft.get())
-        .on_change(move |v: &str| draft.set(v.to_owned()))
-        .on_submit(move |v: &str| on_apply(FontPreference::Custom(v.trim().to_owned())))
-        .placeholder(placeholder)
-        .flex_1()
-        .px(px(10.0))
-        .py(px(6.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_inset_bg())
-        .rounded(px(7.0))
-        .text_color(palette::text_primary());
+    let mut field = input(if monospace {
+        "Custom monospace font"
+    } else {
+        "Custom UI font"
+    })
+    .test_id(input_test_id)
+    .value(move || draft.get())
+    .on_change(move |v: &str| draft.set(v.to_owned()))
+    .on_submit(move |v: &str| on_apply(FontPreference::Custom(v.trim().to_owned())))
+    .placeholder(placeholder)
+    .flex_1()
+    .px(px(10.0))
+    .py(px(6.0))
+    .border_1()
+    .border_color(palette::field_border())
+    .bg(palette::card_inset_bg())
+    .rounded(px(7.0))
+    .text_color(palette::text_primary());
     if monospace {
         field = field.app_class("font-mono");
     }
@@ -1785,7 +1792,7 @@ fn add_machine_prefs_card(
                     .gap(px(12.0))
                     .child(form_field(
                         "Machine name",
-                        input()
+                        input("Machine name")
                             .test_id("prefs-new-machine-name")
                             .value(move || draft_name.get())
                             .on_change(move |v: &str| draft_name.set(v.to_owned()))
@@ -1794,7 +1801,7 @@ fn add_machine_prefs_card(
                             .px(px(10.0))
                             .py(px(7.0))
                             .border_1()
-                            .border_color(palette::border_color())
+                            .border_color(palette::field_border())
                             .bg(palette::card_inset_bg())
                             .rounded(px(7.0))
                             .text_color(palette::text_primary()),
@@ -1806,7 +1813,7 @@ fn add_machine_prefs_card(
                             .child(
                                 view().flex_1().child(form_field(
                                     "IPv4 or hostname",
-                                    input()
+                                    input("IPv4 address")
                                         .test_id("prefs-new-machine-ipv4")
                                         .value(move || draft_ipv4.get())
                                         .on_change(move |v: &str| draft_ipv4.set(v.to_owned()))
@@ -1815,7 +1822,7 @@ fn add_machine_prefs_card(
                                         .px(px(10.0))
                                         .py(px(7.0))
                                         .border_1()
-                                        .border_color(palette::border_color())
+                                        .border_color(palette::field_border())
                                         .bg(palette::card_inset_bg())
                                         .rounded(px(7.0))
                                         .text_color(palette::text_primary()),
@@ -1824,7 +1831,7 @@ fn add_machine_prefs_card(
                             .child(
                                 view().w(px(96.0)).child(form_field(
                                     "Port",
-                                    input()
+                                    input("SSH port")
                                         .test_id("prefs-new-machine-port")
                                         .value(move || draft_port.get())
                                         .on_change(move |v: &str| draft_port.set(v.to_owned()))
@@ -1833,7 +1840,7 @@ fn add_machine_prefs_card(
                                         .px(px(10.0))
                                         .py(px(7.0))
                                         .border_1()
-                                        .border_color(palette::border_color())
+                                        .border_color(palette::field_border())
                                         .bg(palette::card_inset_bg())
                                         .rounded(px(7.0))
                                         .text_color(palette::text_primary()),
@@ -1842,7 +1849,7 @@ fn add_machine_prefs_card(
                             .child(
                                 view().flex_1().child(form_field(
                                     "SSH user",
-                                    input()
+                                    input("SSH user")
                                         .test_id("prefs-new-machine-user")
                                         .value(move || draft_user.get())
                                         .on_change(move |v: &str| draft_user.set(v.to_owned()))
@@ -1851,7 +1858,7 @@ fn add_machine_prefs_card(
                                         .px(px(10.0))
                                         .py(px(7.0))
                                         .border_1()
-                                        .border_color(palette::border_color())
+                                        .border_color(palette::field_border())
                                         .bg(palette::card_inset_bg())
                                         .rounded(px(7.0))
                                         .text_color(palette::text_primary()),
@@ -2098,6 +2105,7 @@ fn machine_prefs_detail_pane(
             move || is_changing_user,
             move || {
                 inline_single_field_editor(
+                    "SSH username",
                     draft_text,
                     "SSH username",
                     true,
@@ -2164,6 +2172,7 @@ fn machine_prefs_detail_pane(
             move || is_editing_jump_host,
             move || {
                 inline_single_field_editor(
+                    "Jump host",
                     draft_text,
                     "bastion.example.com (blank for None)",
                     true,
@@ -2865,6 +2874,7 @@ fn ssh_key_picker_editor(
         .gap(px(8.0))
         .child(chips)
         .child(inline_single_field_editor(
+            "SSH key label",
             draft_key,
             "SSH key label in macOS Keychain",
             true,
@@ -3053,6 +3063,7 @@ fn sessions_limit_editor(
         .gap(px(8.0))
         .child(chips)
         .child(inline_single_field_editor(
+            "Maximum sessions",
             draft_sessions,
             "1 to 32",
             true,
@@ -3572,7 +3583,7 @@ fn ssh_agent_card(draft: Signal<String>, apply: impl Fn(&str) + Copy + 'static) 
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    input()
+                    input("SSH agent socket")
                         .test_id("prefs-ssh-auth-sock")
                         .value(move || draft.get())
                         .on_change(move |v: &str| draft.set(v.to_owned()))
@@ -3583,7 +3594,7 @@ fn ssh_agent_card(draft: Signal<String>, apply: impl Fn(&str) + Copy + 'static) 
                         .px(px(9.0))
                         .py(px(6.0))
                         .border_1()
-                        .border_color(palette::border_color())
+                        .border_color(palette::field_border())
                         .bg(palette::card_inset_bg())
                         .rounded(px(7.0))
                         .text_color(palette::text_primary()),
@@ -3779,35 +3790,8 @@ fn toggle_row(
     setting_row(
         label,
         subtitle,
-        macos_switch(a11y_label, checked, on_toggle),
+        factory_ui_common::controls::switch(a11y_label, checked, on_toggle),
     )
-}
-
-fn macos_switch(label: String, checked: bool, on_toggle: impl Fn() + 'static) -> impl IntoElement {
-    button()
-        .accessibility_label(label)
-        .on_press(on_toggle)
-        .w(px(38.0))
-        .h(px(22.0))
-        .p(px(2.0))
-        .rounded_full()
-        .flex_row()
-        .items_center()
-        .justify_start()
-        .bg(if checked {
-            palette::nav_active_bg()
-        } else {
-            palette::switch_off_bg()
-        })
-        .active(|s| s.opacity(0.85))
-        .child(
-            view()
-                .w(px(18.0))
-                .h(px(18.0))
-                .rounded_full()
-                .bg(palette::nav_active_fg())
-                .ml(if checked { px(16.0) } else { px(0.0) }),
-        )
 }
 
 fn segment_button(
@@ -3816,6 +3800,7 @@ fn segment_button(
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
     button()
+        .selected(active)
         .on_press(on_press)
         .px(px(11.0))
         .py(px(5.0))
@@ -3829,9 +3814,13 @@ fn segment_button(
         .child(
             text(label.into())
                 .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
                 .text_color(if active {
-                    palette::text_primary()
+                    palette::accent_text()
                 } else {
                     palette::text_muted()
                 }),

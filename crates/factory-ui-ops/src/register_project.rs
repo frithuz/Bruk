@@ -2,7 +2,7 @@
 
 use factory_config::display_with_tilde;
 use factory_types::ProjectId;
-use nsh_base::{button, input, theme};
+use factory_ui_common::controls::{button, checkbox, input};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
 
 use factory_store as store;
@@ -44,14 +44,15 @@ pub fn register_project_view() -> impl IntoElement {
                             .gap(px(2.0))
                             .child(
                                 text("Add a project")
-                                    .text_size(px(16.0))
+                                    .role(AccessibilityRole::Header)
+                                    .text_size(px(20.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette::text_primary()),
                             )
                             .child(
                                 text("Clone a repository, create a new local repository, or link a clone you already have.")
                                     .test_id("register-header-subtitle")
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.5))
                                     .text_color(palette::text_muted()),
                             ),
                     )
@@ -72,7 +73,7 @@ pub fn register_project_view() -> impl IntoElement {
                                 .active(|s| s.opacity(0.75))
                                 .child(
                                     text("Open Workspace")
-                                        .text_size(px(12.5))
+                                        .text_size(px(13.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette::text_primary()),
                                 )
@@ -125,12 +126,13 @@ fn mode_button(
     button()
         .test_id(id)
         .accessibility_label(label)
+        .selected(move || mode.get() == value)
         .on_press(move || {
             mode.set(value);
             store::clear_registration_error();
         })
         .px(px(12.0))
-        .py(px(5.5))
+        .py(px(7.0))
         .rounded(px(7.0))
         .bg(move || {
             if mode.get() == value {
@@ -142,11 +144,11 @@ fn mode_button(
         .active(|s| s.opacity(0.8))
         .child(
             text(label)
-                .text_size(px(12.5))
+                .text_size(px(13.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if mode.get() == value {
-                        palette::text_primary()
+                        palette::accent_text()
                     } else {
                         palette::text_secondary()
                     }
@@ -166,7 +168,7 @@ fn form_card() -> View {
 
 fn field_label(label: &'static str) -> impl IntoElement {
     text(label)
-        .text_size(px(12.5))
+        .text_size(px(13.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette::text_primary())
 }
@@ -176,25 +178,29 @@ fn registration_error_text() -> impl IntoElement {
         || store::registration_error().is_some(),
         || {
             text(move || store::registration_error().unwrap_or_default())
+                .role(AccessibilityRole::Alert)
+                .accessibility_live_region(|| nsh_core::LiveRegion::Assertive)
                 .text_size(px(12.0))
-                .text_color(move || theme().destructive)
+                .text_color(palette::destructive_text())
         },
     )
 }
 
 fn primary_button_label(label: impl Fn() -> String + 'static) -> impl IntoElement {
     text(label)
-        .text_size(px(12.5))
+        .text_size(px(13.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette::nav_active_fg())
 }
 
-fn text_input() -> Input {
-    input()
+fn text_input(label: &'static str) -> Input {
+    input(label)
+        .text_size(px(14.0))
+        .min_w(px(0.0))
         .px(px(11.0))
         .py(px(8.0))
         .border_1()
-        .border_color(palette::border_color())
+        .border_color(palette::field_border())
         .bg(palette::card_inset_bg())
         .rounded(px(8.0))
         .text_color(palette::text_primary())
@@ -204,7 +210,7 @@ fn clone_card() -> impl IntoElement {
     form_card()
         .child(
             view().gap(px(6.0)).child(field_label("Repository")).child(
-                text_input()
+                text_input("Repository")
                     .test_id("register-clone-source")
                     .value(store::clone_source_input)
                     .on_change(store::set_clone_source_input)
@@ -217,7 +223,7 @@ fn clone_card() -> impl IntoElement {
                 .gap(px(6.0))
                 .child(field_label("Project Name"))
                 .child(
-                    text_input()
+                    text_input("Project Name")
                         .test_id("register-clone-name")
                         .value(store::clone_name_input)
                         .on_change(store::set_clone_name_input)
@@ -225,7 +231,7 @@ fn clone_card() -> impl IntoElement {
                 )
                 .child(
                     text(store::clone_destination_caption)
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .text_color(palette::text_muted()),
                 ),
         )
@@ -234,6 +240,7 @@ fn clone_card() -> impl IntoElement {
             view().flex_row().items_center().justify_end().child(
                 button()
                     .accessibility_label("Clone Repository")
+                    .busy(store::clone_in_progress)
                     .disabled(|| {
                         store::clone_in_progress() || store::clone_source_input().trim().is_empty()
                     })
@@ -276,7 +283,7 @@ fn create_card() -> impl IntoElement {
     form_card()
         .child(
             view().gap(px(6.0)).child(field_label("Project Name")).child(
-                text_input()
+                text_input("Project Name")
                     .test_id("register-create-name")
                     .value(store::create_name_input)
                     .on_change(store::set_create_name_input)
@@ -294,7 +301,7 @@ fn create_card() -> impl IntoElement {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            text_input()
+                            text_input("Location")
                                 .test_id("register-create-location")
                                 .value(store::create_location_input)
                                 .on_change(store::set_create_location_input)
@@ -316,7 +323,7 @@ fn create_card() -> impl IntoElement {
                                 .active(|s| s.opacity(0.75))
                                 .child(
                                     text("Browse...")
-                                        .text_size(px(12.5))
+                                        .text_size(px(13.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette::text_primary()),
                                 ),
@@ -324,7 +331,7 @@ fn create_card() -> impl IntoElement {
                 )
                 .child(
                     text(store::create_destination_caption)
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .text_color(palette::text_muted()),
                 ),
         )
@@ -333,7 +340,7 @@ fn create_card() -> impl IntoElement {
                 .gap(px(6.0))
                 .child(field_label("Default Branch"))
                 .child(
-                    text_input()
+                    text_input("Default Branch")
                         .test_id("register-create-branch")
                         .value(store::create_branch_input)
                         .on_change(store::set_create_branch_input)
@@ -342,10 +349,9 @@ fn create_card() -> impl IntoElement {
                 ),
         )
         .child(
-            button()
+            checkbox(store::create_readme, store::toggle_create_readme)
                 .test_id("register-create-readme")
                 .accessibility_label("Create a starter README.md")
-                .on_press(store::toggle_create_readme)
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
@@ -356,42 +362,18 @@ fn create_card() -> impl IntoElement {
                 .bg(palette::card_inset_bg())
                 .child(
                     view()
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .flex_shrink_0()
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .items_center()
-                        .justify_center()
-                        .bg(move || {
-                            if store::create_readme() {
-                                palette::nav_active_bg()
-                            } else {
-                                palette::control_bg()
-                            }
-                        })
-                        .child(when(store::create_readme, || {
-                            text("✓")
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette::nav_active_fg())
-                        })),
-                )
-                .child(
-                    view()
                         .flex_1()
                         .min_w(px(0.0))
                         .gap(px(2.0))
                         .child(
                             text("Create a starter README.md")
-                                .text_size(px(12.5))
+                                .text_size(px(13.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_primary()),
                         )
                         .child(
                             text("Includes README.md in the initial commit so git worktrees are ready immediately.")
-                                .text_size(px(11.5))
+                                .text_size(px(12.5))
                                 .text_color(palette::text_muted()),
                         ),
                 ),
@@ -402,6 +384,7 @@ fn create_card() -> impl IntoElement {
                 button()
                     .test_id("register-create-submit")
                     .accessibility_label("Create Repository")
+                    .busy(store::create_in_progress)
                     .disabled(|| {
                         store::create_in_progress()
                             || store::create_name_input().trim().is_empty()
@@ -465,7 +448,7 @@ fn link_card() -> impl IntoElement {
                 .gap(px(6.0))
                 .child(field_label("Project Name"))
                 .child(
-                    text_input()
+                    text_input("Project Name")
                         .value(move || project_name.get())
                         .on_change(move |value: &str| project_name.set(value.to_owned()))
                         .placeholder("Project name"),
@@ -481,7 +464,7 @@ fn link_card() -> impl IntoElement {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            text_input()
+                            text_input("Repository Path")
                                 .value(move || repo_path.get())
                                 .on_change(move |value: &str| repo_path.set(value.to_owned()))
                                 .on_submit(move |_: &str| submit())
@@ -501,7 +484,7 @@ fn link_card() -> impl IntoElement {
                                 .active(|s| s.opacity(0.75))
                                 .child(
                                     text("Browse...")
-                                        .text_size(px(12.5))
+                                        .text_size(px(13.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette::text_primary()),
                                 ),
@@ -509,7 +492,7 @@ fn link_card() -> impl IntoElement {
                 )
                 .child(
                     text("The clone stays where it is. Bruk only records its path.")
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .text_color(palette::text_muted()),
                 ),
         )
@@ -678,13 +661,13 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                         .py(px(5.0))
                         .rounded(px(7.0))
                         .border_1()
-                        .border_color(move || theme().destructive)
+                        .border_color(palette::destructive_text())
                         .active(|s| s.opacity(0.75))
                         .child(
                             text("Remove")
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().destructive),
+                                .text_color(palette::destructive_text()),
                         ),
                 ),
         )

@@ -8,6 +8,20 @@ use tempfile::TempDir;
 #[allow(unused_imports)]
 use common::*;
 
+fn assert_intake_enabled(app: &App, name: &str, enabled: bool) {
+    let switch = format!("role:switch[Intake for {name}]");
+    let expected = if enabled {
+        nsh_core::Checked::True
+    } else {
+        nsh_core::Checked::False
+    };
+    assert_eq!(
+        app.screen().accessibility_state(&switch).unwrap().checked,
+        Some(expected),
+        "{name}"
+    );
+}
+
 #[test]
 fn untrusted_author_requires_confirmation_for_each_manual_start() {
     use factory_github::{ProjectWorkQueue, WorkQueueStage};
@@ -949,7 +963,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     assert!(app.screen().matches("id:ps-source-edit-github").unwrap());
 
     // Switch to another project's Work queue and verify "Edit intake rules" opens that project's settings.
-    app.press("role:button[marketing-site]").unwrap();
+    app.press("role:treeitem[marketing-site]").unwrap();
     app.wait_for("id:sidebar-work-queue-2").unwrap();
     app.press("id:sidebar-work-queue-2").unwrap();
     app.wait_for("marketing-site · GitHub · acme/marketing-site")
@@ -2277,9 +2291,17 @@ fn intake_dialog_opts_in_to_repeating_completed_work_and_history_separately() {
     assert!(!app.screen().matches("id:ps-intake-delete").unwrap());
     assert!(!app.screen().matches(history).unwrap());
     let off = app.screen().view_style(done).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(done).unwrap().checked,
+        Some(nsh_core::Checked::False)
+    );
     app.press(done).unwrap();
     app.wait_for("Matching completed work may run on every sync, even when nothing changes.")
         .unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(done).unwrap().checked,
+        Some(nsh_core::Checked::True)
+    );
     assert_eq!(app.screen().view_style(history).unwrap(), off);
     app.press("id:ps-rule-save").unwrap();
     let first = saved();
@@ -2589,8 +2611,8 @@ fn turning_off_the_last_intake_only_clears_waiting_work_for_its_source_and_kind(
     let before = load();
     assert!(before.work_item(&key(0, 1)).is_some());
     assert_eq!(before.unmatched_issues[0].work_key, key(0, 2));
-    app.press("role:button[Turn off intake Bugs]").unwrap();
-    app.wait_for("role:button[Turn on intake Bugs]").unwrap();
+    app.press("role:switch[Intake for Bugs]").unwrap();
+    assert_intake_enabled(&app, "Bugs", false);
     let saved = db.load_project_settings(project).unwrap().unwrap();
     assert!(!saved.intakes.discovers(&github, WorkKind::Issue));
     let after = load();
@@ -2601,8 +2623,8 @@ fn turning_off_the_last_intake_only_clears_waiting_work_for_its_source_and_kind(
         assert_eq!(item.intake_id, Some(rows[index].id));
         assert_eq!(item.stage, factory_github::WorkQueueStage::ReadyForAgents);
     }
-    app.press("role:button[Turn on intake Bugs]").unwrap();
-    app.wait_for("role:button[Turn off intake Bugs]").unwrap();
+    app.press("role:switch[Intake for Bugs]").unwrap();
+    assert_intake_enabled(&app, "Bugs", true);
     assert!(
         db.load_project_settings(project)
             .unwrap()
@@ -3762,7 +3784,7 @@ mod its_a_plan {
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
-    use super::wait_until;
+    use super::{assert_intake_enabled, wait_until};
     use crate::common::*;
 
     const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -4340,7 +4362,7 @@ mod its_a_plan {
         app.type_text("id:ps-new-rule-label", "ready").unwrap();
         app.press("id:ps-rule-save").unwrap();
         app.press("role:button[Move intake Review up]").unwrap();
-        app.press("role:button[Turn off intake Launch]").unwrap();
+        app.press("role:switch[Intake for Launch]").unwrap();
         drop(app);
 
         let check_sources = |app: &mut App| {
@@ -4368,8 +4390,8 @@ mod its_a_plan {
         };
         let mut app = start();
         open(&mut app);
-        app.wait_for("role:button[Turn on intake Launch]").unwrap();
-        app.wait_for("role:button[Turn off intake Review]").unwrap();
+        assert_intake_enabled(&app, "Launch", false);
+        assert_intake_enabled(&app, "Review", true);
         for (id, position, source) in [
             (prs.id, 1, "GitHub · Pull requests"),
             (issues.id, 2, "It's a Plan · Issues"),
@@ -4393,7 +4415,7 @@ mod its_a_plan {
 
         let mut app = start();
         open(&mut app);
-        app.wait_for("role:button[Turn off intake Review]").unwrap();
+        assert_intake_enabled(&app, "Review", true);
         assert!(
             !app.screen()
                 .matches(&format!("id:ps-intake-{}", issues.id))

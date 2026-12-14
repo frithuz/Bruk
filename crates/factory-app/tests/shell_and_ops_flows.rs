@@ -70,6 +70,169 @@ fn a_wait_that_fails_after_a_press_whose_view_stays_says_nothing_of_the_press() 
 }
 
 #[test]
+fn the_sidebar_toggle_works_from_the_keyboard_and_reports_its_state() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    let toggle = "role:button[Toggle Sidebar]";
+    let expanded = |app: &App| app.screen().accessibility_state(toggle).unwrap().expanded;
+    assert_eq!(expanded(&app), Some(true));
+    assert!(app.screen().selected("id:sidebar-dashboard-btn").unwrap());
+    app.press_key("tab").unwrap();
+    app.press_key("space").unwrap();
+    assert_eq!(expanded(&app), Some(false));
+    assert!(!app.screen().matches("id:sidebar").unwrap());
+    app.press_key("space").unwrap();
+    assert_eq!(expanded(&app), Some(true));
+    app.press("id:sidebar-inbox-btn").unwrap();
+    assert!(app.screen().selected("id:sidebar-inbox-btn").unwrap());
+    assert!(!app.screen().selected("id:sidebar-dashboard-btn").unwrap());
+}
+
+#[test]
+fn the_project_tree_is_one_tab_stop_between_register_and_the_dashboard() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    assert!(app.screen().matches("role:tree[Projects]").unwrap());
+    // Toggle a project twice to focus its disclosure, with all its children showing.
+    app.press("role:treeitem[api-gateway]").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("role:treeitem[Work queue]").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("Show chart").unwrap();
+
+    // Back through the tree, and one more stop to the independent Register button.
+    app.press_key("shift+tab").unwrap();
+    app.press_key("home").unwrap();
+    app.press_key("left").unwrap();
+    assert!(!app.screen().matches("role:treeitem[Work queue]").unwrap());
+    app.press_key("shift+tab").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("Add a project").unwrap();
+}
+
+#[test]
+fn project_tree_arrows_browse_visible_rows_and_return_opens_the_destination() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    let project = "role:treeitem[api-gateway]";
+    let workspace = "role:treeitem[Workspace]";
+    let queue = "role:treeitem[Work queue]";
+    let expanded = |app: &App| app.screen().accessibility_state(project).unwrap().expanded;
+    assert_eq!(app.screen().accessibility_level(project).unwrap(), Some(1));
+    assert_eq!(app.screen().accessibility_level(queue).unwrap(), Some(2));
+    assert_eq!(expanded(&app), Some(true));
+    app.press(project).unwrap();
+    assert_eq!(expanded(&app), Some(false));
+    assert!(!app.screen().matches(queue).unwrap());
+    app.press_key("down").unwrap();
+    assert!(
+        app.screen()
+            .selected("role:treeitem[marketing-site]")
+            .unwrap()
+    );
+    app.press_key("up").unwrap();
+    app.press_key("right").unwrap();
+    assert!(app.screen().selected(project).unwrap());
+    assert_eq!(expanded(&app), Some(true));
+    app.press_key("right").unwrap();
+    assert!(app.screen().selected(workspace).unwrap());
+    app.press_key("down").unwrap();
+    assert!(app.screen().selected(queue).unwrap());
+    assert!(app.screen().selected("id:sidebar-dashboard-btn").unwrap());
+    app.press_key("enter").unwrap();
+    app.wait_for("Agent slots").unwrap();
+    assert!(!app.screen().selected("id:sidebar-dashboard-btn").unwrap());
+    app.press_key("left").unwrap();
+    assert!(app.screen().selected(project).unwrap());
+    app.press_key("space").unwrap();
+    assert_eq!(expanded(&app), Some(false));
+    app.press_key("end").unwrap();
+    assert!(app.screen().selected("role:treeitem[mobile-app]").unwrap());
+    app.press_key("home").unwrap();
+    assert!(app.screen().selected(project).unwrap());
+}
+
+#[test]
+fn the_project_tree_keeps_workspaces_and_workflows_keyboard_accessible() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("id:sidebar-workflow-1-release-prep").unwrap();
+    assert!(
+        app.screen()
+            .selected("role:treeitem[Release prep]")
+            .unwrap()
+    );
+    app.press_key("left").unwrap();
+    app.press_key("right").unwrap();
+    assert!(app.screen().selected("role:treeitem[Workspace]").unwrap());
+    app.press_key("enter").unwrap();
+    app.wait_for("id:workspace-project-settings").unwrap();
+    app.press_key("r").unwrap();
+    app.press_key("e").unwrap();
+    assert!(
+        app.screen()
+            .selected("role:treeitem[Release prep]")
+            .unwrap()
+    );
+    app.press_key("enter").unwrap();
+    app.wait_for("id:wf-header-stop").unwrap();
+}
+
+#[test]
+fn the_welcome_page_opens_demo_mode_with_accessible_chart_and_table_data() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    assert!(!app.screen().matches("id:dashboard-project-filter").unwrap());
+    assert!(!app.screen().matches("role:tree[Projects]").unwrap());
+    app.press("id:dashboard-empty-demo").unwrap();
+    app.wait_for("id:dashboard-activity").unwrap();
+    assert!(app.screen().matches("id:dashboard-project-filter").unwrap());
+    assert!(app.screen().matches(
+        "role:image[Mon, 2850000 tokens, api-gateway 1900000, marketing-site 550000, mobile-app 400000]"
+    ).unwrap());
+    app.press("role:button[Show table]").unwrap();
+    let table = "role:table[Token usage by period and project]";
+    assert!(app.screen().matches(table).unwrap());
+    assert_eq!(
+        app.screen().count(&format!("{table} >> role:row")).unwrap(),
+        8
+    );
+    assert!(
+        app.screen()
+            .matches(&format!("{table} >> role:cell[Mon]"))
+            .unwrap()
+    );
+    app.press("role:button[Show chart]").unwrap();
+    assert!(!app.screen().matches(table).unwrap());
+}
+
+#[test]
+fn the_dashboard_stacks_cards_in_a_narrow_window_and_unstacks_when_resized() {
+    use nsh_core::prelude::{Size, px};
+
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.set_viewport(Size::new(px(960.0), px(640.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    let activity = layout.edges("id:dashboard-activity");
+    let usage = layout.edges("id:dashboard-usage");
+    assert!(usage.top >= activity.bottom);
+    for card in ["id:dashboard-tokens-per-day", "id:dashboard-projects"] {
+        assert_eq!(layout.edges(card).width(), activity.width(), "{card}");
+        layout.assert_within_sides(card, "id:dashboard");
+    }
+    layout.assert_within_sides("id:dashboard-project-0-cost", "id:dashboard-projects");
+
+    app.set_viewport(Size::new(px(1440.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    let activity = layout.edges("id:dashboard-activity");
+    let usage = layout.edges("id:dashboard-usage");
+    assert!(usage.left >= activity.right);
+    assert!(layout.edges("id:dashboard-projects").width() < usage.right - activity.left);
+}
+
+#[test]
 fn dashboard_landing_page_renders_reference_metrics_and_interactive_controls() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -120,8 +283,11 @@ fn dashboard_landing_page_renders_reference_metrics_and_interactive_controls() {
             .shows("All projects · Mon Nov 2 – Sun Nov 8, 2026")
     );
 
+    assert!(app.screen().selected("role:button[Week]").unwrap());
     app.press("role:button[Month]").unwrap();
     app.wait_for("November 2026").unwrap();
+    assert!(app.screen().selected("role:button[Month]").unwrap());
+    assert!(!app.screen().selected("role:button[Week]").unwrap());
     assert!(
         app.screen()
             .shows("All projects · Sun Nov 1 – Mon Nov 30, 2026")
@@ -251,7 +417,7 @@ fn registers_project_in_sqlite_and_reloads_on_restart() {
     // Reopen the app against the same SQLite DB and verify persistence in the sidebar.
     let mut reopened = start_with_db(db_path);
     reopened.wait_for("billing-api").unwrap();
-    reopened.press("billing-api >> nth=0").unwrap();
+    reopened.press("id:sidebar-project-1").unwrap();
     // A project opens on its Workspace page.
     reopened.wait_for("/workspace/billing-api").unwrap();
     assert!(reopened.screen().shows("Fix issue"));
@@ -1077,8 +1243,9 @@ fn fresh_launch_without_demo_mode_shows_proper_empty_states_across_views() {
     assert!(app.screen().shows("Register a Project"));
     assert!(app.screen().shows("Configure Providers…"));
     assert!(
-        app.screen()
-            .shows("Want to preview visuals with sample data? Enable Demo Mode in the Bruk menu.")
+        app.screen().shows(
+            "Explore sample projects and runs. You can turn off Demo Mode from the Bruk menu."
+        )
     );
     assert!(app.screen().shows("No projects yet"));
     assert!(!app.screen().shows("None connected"));

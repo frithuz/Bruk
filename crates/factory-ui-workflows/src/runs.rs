@@ -2,11 +2,9 @@
 //! time, narrowed by status, workflow and search. Pressing a run opens it in the run view.
 
 use factory_types::current_unix_seconds;
+use factory_ui_common::controls::{button, input, select};
 use factory_ui_common::run_status::run_status_color;
-use nsh_base::{
-    PaginationItemKind, PaginationItemState, SelectItem, SelectValue, button, input, pagination,
-    select,
-};
+use nsh_base::{PaginationItemKind, PaginationItemState, SelectItem, SelectValue, pagination};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -94,7 +92,7 @@ fn filters_bar(page: Memo<store::RunsPage>) -> impl IntoElement {
                 .gap(px(6.5))
                 .child(icons::search(palette::text_muted()))
                 .child(
-                    input()
+                    input("Search runs")
                         .test_id("runs-search")
                         .value(store::runs_search)
                         .on_change(|next: &str| store::set_runs_search(next))
@@ -131,6 +129,7 @@ fn status_filter_button(
     button()
         .test_id(&format!("runs-filter-{}", status.value()))
         .accessibility_label(status.label())
+        .selected(is_set)
         .on_press(move || store::set_runs_status_filter(status))
         .h(px(28.0))
         .px(px(10.0))

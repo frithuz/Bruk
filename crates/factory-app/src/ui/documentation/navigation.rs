@@ -1,7 +1,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use factory_manual::{Link, Page};
-use nsh_base::button;
+use factory_ui_common::controls::button;
 use nsh_core::prelude::*;
 
 use super::{Documentation, Location, palette, state};

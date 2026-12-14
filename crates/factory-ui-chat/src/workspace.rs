@@ -5,7 +5,7 @@
 
 use factory_chat::ChatSessionSummary;
 use factory_types::current_unix_seconds;
-use nsh_base::button;
+use factory_ui_common::controls::button;
 use nsh_core::prelude::*;
 
 use factory_store as store;

@@ -6,7 +6,7 @@ use factory_machines::{
     MachineCatchUpSummary, MachineConnectionStatus, MachinePlatform, MachineRecord, MachineSession,
     MachinesFleet, NewMachineDraft, SchemaCompatibility, SessionNowTone,
 };
-use nsh_base::{button, input};
+use factory_ui_common::controls::{button, input};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -1507,7 +1507,7 @@ fn add_machine_drawer(
                                 .bg(palette::control_bg())
                                 .justify_center()
                                 .child(
-                                    input()
+                                    input("Machine name")
                                         .test_id("machines-add-name")
                                         .value(move || draft_name.get())
                                         .on_change(move |v: &str| {
@@ -1541,7 +1541,7 @@ fn add_machine_drawer(
                                 .bg(palette::control_bg())
                                 .justify_center()
                                 .child(
-                                    input()
+                                    input("SSH destination")
                                         .test_id("machines-add-ssh")
                                         .value(move || draft_ssh.get())
                                         .on_change(move |v: &str| {
@@ -1575,7 +1575,7 @@ fn add_machine_drawer(
                                 .bg(palette::control_bg())
                                 .justify_center()
                                 .child(
-                                    input()
+                                    input("Machine address")
                                         .test_id("machines-add-address")
                                         .value(move || draft_address.get())
                                         .on_change(move |v: &str| {

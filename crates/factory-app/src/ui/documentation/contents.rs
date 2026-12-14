@@ -1,8 +1,9 @@
 //! The root index lists Managing modules among everyday tasks. Promote
 //! just that page out of the API guide, keeping the index's link order.
 use factory_manual::{Link, Page, page};
+use factory_ui_common::controls::{button, select};
 use factory_ui_kit::long_text::TextInRow;
-use nsh_base::{SelectItem, SelectValue, button, select};
+use nsh_base::{SelectItem, SelectValue};
 use nsh_core::{RevealOptions, ScrollAlignment, prelude::*};
 
 use super::{Documentation, Location, navigate, palette, state};

@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use factory_module_api::steps::StepValueType as Type;
 use factory_store::{self as store, chart_editor as model};
+use factory_ui_common::controls::{button, input};
 use factory_ui_common::{
     held_back::{held_back_banner, notice_banner},
     run_form::run_form_card,
@@ -16,7 +17,7 @@ use factory_workflows::{
     projection::StateKind,
     registry::{Kind, Operation, sites},
 };
-use nsh_base::{ButtonElement, button, input};
+use nsh_base::ButtonElement;
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
@@ -411,9 +412,8 @@ fn label(caption: impl Into<String>) -> AnyElement {
 }
 
 fn draft(id: &str, hint: &'static str, value: Signal<String>) -> AnyElement {
-    input()
+    input(hint)
         .test_id(id)
-        .label(hint)
         .placeholder(hint)
         .on_change(move |v: &str| value.set(v.into()))
         .value(move || value.get())
@@ -436,9 +436,8 @@ fn editor_input(
     let shown = initial.clone();
     let change_id = key.clone();
     let apply = Rc::new(apply);
-    let field = input()
+    let field = input(caption.to_owned())
         .test_id(id)
-        .label(caption.to_owned())
         .value(move || model::field(&key, &shown))
         .on_change(move |next: &str| model::stage(&change_id, &initial, next, apply.clone()))
         .multiline(multiline)

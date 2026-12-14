@@ -3,10 +3,11 @@
 //! footer bar, which run a command or open one of the module's views in a popover above them
 //! (BRUK-83). Each carries the module's badge, and its tooltip names the module.
 
+use crate::controls::button;
 use factory_module_api::{agent::IconRef, commands::CommandSource};
 use factory_store::{self as store, ModuleStatusItem, ModuleToolbarAction, ModuleToolbarItem};
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
-use nsh_base::{button, popover};
+use nsh_base::popover;
 use nsh_core::{
     element::{
         ImageSrc, Interactive,

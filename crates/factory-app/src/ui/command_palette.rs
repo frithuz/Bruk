@@ -8,8 +8,8 @@
 use std::rc::Rc;
 
 use factory_module_api::commands::CommandSource;
+use factory_ui_common::controls::{button, input};
 use factory_workflows::RunDetailTab;
-use nsh_base::{button, input};
 use nsh_core::{
     element::{KeyOptions, on_key_with},
     keymap::When,
@@ -155,7 +155,7 @@ pub(crate) fn command_palette() -> impl IntoElement {
                 .gap(px(8.0))
                 .child(icons::search(palette::text_muted()))
                 .child(
-                    input()
+                    input("Search commands")
                         .test_id("command-palette-input")
                         .auto_focus(true)
                         .value(move || query.get())
@@ -309,6 +309,7 @@ fn palette_row(
     let chosen = test_id.clone();
     button()
         .test_id(&test_id)
+        .selected(move || highlighted.get())
         .accessibility_label(move || {
             Some(SharedString::from(shown.with(
                 |row| match &row.module_name {

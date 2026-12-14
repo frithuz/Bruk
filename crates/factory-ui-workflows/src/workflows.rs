@@ -2,12 +2,13 @@
 //! strip, starter template cards, inline create/import drawers, and right-hand workflow inspector
 //! matching `12 Workflows.png`.
 
+use factory_ui_common::controls::{button, input, segment, select};
 use factory_workflows::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, UnloadedDefinition, WorkflowNowTone,
     WorkflowOverviewEntry, WorkflowRecentRun, WorkflowStepGroup, WorkflowStepPreview,
     WorkflowTemplateKind, WorkflowsFilter, WorkflowsSort,
 };
-use nsh_base::{SelectItem, SelectValue, button, input, select};
+use nsh_base::{SelectItem, SelectValue};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -66,7 +67,7 @@ pub fn workflows_header_controls() -> impl IntoElement {
                 .gap(px(6.5))
                 .child(icons::search(palette::text_muted()))
                 .child(
-                    input()
+                    input("Filter workflows")
                         .test_id("wfo-header-filter")
                         .value(store::workflows_search)
                         .on_change(|next: &str| store::set_workflows_search(next))
@@ -309,35 +310,10 @@ fn filter_segmented_control() -> impl IntoElement {
 fn filter_segment(filter: WorkflowsFilter) -> impl IntoElement {
     let is_active = move || store::workflows_filter() == filter;
 
-    button()
+    segment(filter.label(), is_active)
         .test_id(filter.test_id())
         .accessibility_label(filter.label())
         .on_press(move || store::set_workflows_filter(filter))
-        .px(px(11.0))
-        .h_full()
-        .rounded(px(6.0))
-        .items_center()
-        .justify_center()
-        .bg(move || {
-            if is_active() {
-                palette::control_bg()
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .active(|s| s.opacity(0.8))
-        .child(
-            text(filter.label())
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if is_active() {
-                        palette::text_primary()
-                    } else {
-                        palette::text_muted()
-                    }
-                }),
-        )
 }
 
 fn sort_dropdown() -> impl IntoElement {
@@ -605,7 +581,7 @@ fn labeled_input(
                 .text_color(palette::text_muted()),
         )
         .child(
-            input()
+            input(label)
                 .test_id(test_id)
                 .value(move || value.get())
                 .on_change(move |next: &str| value.set(next.to_owned()))
@@ -614,7 +590,7 @@ fn labeled_input(
                 .py(px(6.0))
                 .rounded(px(7.0))
                 .border_1()
-                .border_color(palette::border_color())
+                .border_color(palette::field_border())
                 .bg(palette::control_bg())
                 .text_size(px(12.0))
                 .text_color(palette::text_primary()),
@@ -978,6 +954,7 @@ fn workflow_table_row(
     button()
         .test_id(&row_test_id)
         .accessibility_label(format!("Select workflow {name_for_a11y}"))
+        .selected(is_selected)
         .on_press(move || store::select_workflow_overview(&row_id))
         .hover(move |s| {
             if is_selected {

@@ -4,10 +4,10 @@
 
 use std::rc::Rc;
 
+use crate::controls::button;
 use factory_config::display_with_tilde;
 use factory_config::mcp::{McpProblem, McpServerDef, ProjectMcpFile, ProjectMcpState};
 use factory_types::current_unix_seconds;
-use nsh_base::button;
 use nsh_core::prelude::*;
 
 use factory_store::{self as store, McpServerError};

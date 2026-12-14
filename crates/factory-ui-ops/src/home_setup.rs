@@ -2,11 +2,11 @@
 
 use std::path::Path;
 
-use nsh_base::{button, input, theme};
+use factory_ui_common::controls::{button, input};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
 
 use factory_store as store;
-use factory_ui_kit::palette;
+use factory_ui_kit::{icons, palette};
 
 /// Full-window first-launch screen shown until a Bruk folder is chosen.
 pub fn home_setup_view() -> impl IntoElement {
@@ -22,6 +22,7 @@ pub fn home_setup_view() -> impl IntoElement {
                 view()
                     .flex_1()
                     .items_center()
+                    .justify_center()
                     .px(px(24.0))
                     .py(px(32.0))
                     .child(setup_card()),
@@ -58,36 +59,53 @@ pub fn resetting_view() -> impl IntoElement {
         )
 }
 
-fn setup_card() -> impl IntoElement {
+/// The same welcome and Bruk mark carry through to the first empty dashboard.
+pub(crate) fn welcome_header(description: &'static str) -> impl IntoElement {
     view()
-        .w(px(580.0))
-        .p(px(26.0))
-        .rounded(px(14.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_bg())
+        .flex_row()
+        .items_center()
         .gap(px(18.0))
+        .pb(px(12.0))
+        .child(icons::bruk_mark())
         .child(
             view()
-                .gap(px(6.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(5.0))
                 .child(
                     text("Welcome to Bruk")
-                        .text_size(px(20.0))
+                        .role(AccessibilityRole::Header)
+                        .text_size(px(26.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
                 )
                 .child(
-                    text("Choose where Bruk keeps your data. Your preferences, database, and the projects Bruk clones all live in this one folder, so it's easy to find, back up, or inspect.")
-                        .text_size(px(13.0))
+                    text(description)
+                        .text_size(px(14.0))
                         .text_color(palette::text_secondary()),
                 ),
         )
+}
+
+fn setup_card() -> impl IntoElement {
+    view()
+        .w_full()
+        .max_w(px(580.0))
+        .p(px(28.0))
+        .rounded(px(16.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .gap(px(18.0))
+        .child(welcome_header(
+            "Choose where Bruk will keep your preferences, database and cloned projects.",
+        ))
         .child(
             view()
                 .gap(px(6.0))
                 .child(
                     text("Bruk folder")
-                        .text_size(px(12.5))
+                        .text_size(px(13.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::text_primary()),
                 )
@@ -97,23 +115,26 @@ fn setup_card() -> impl IntoElement {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            input()
+                            input("Bruk folder")
                                 .value(store::home_setup_root_input)
                                 .on_change(store::set_home_setup_root_input)
                                 .on_submit(|_: &str| store::complete_home_setup())
                                 .placeholder("~/Bruk")
                                 .test_id("home-setup-root")
+                                .min_w(px(0.0))
+                                .text_size(px(14.0))
                                 .flex_1()
                                 .px(px(11.0))
                                 .py(px(8.0))
                                 .border_1()
-                                .border_color(palette::border_color())
+                                .border_color(palette::field_border())
                                 .bg(palette::card_inset_bg())
                                 .rounded(px(8.0))
                                 .text_color(palette::text_primary()),
                         )
                         .child(
                             button()
+                                .accessibility_label("Choose Bruk folder")
                                 .on_press(choose_folder)
                                 .px(px(12.0))
                                 .py(px(8.0))
@@ -125,7 +146,7 @@ fn setup_card() -> impl IntoElement {
                                 .active(|s| s.opacity(0.75))
                                 .child(
                                     text("Choose…")
-                                        .text_size(px(12.5))
+                                        .text_size(px(13.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette::text_primary()),
                                 ),
@@ -137,11 +158,11 @@ fn setup_card() -> impl IntoElement {
                             "This folder already has a Bruk database. Bruk will use it as it is."
                                 .to_owned()
                         } else {
-                            "Bruk creates bruk.db, projects/, runs/, and cache/ here. Repositories you already have can stay where they are and be linked later."
+                            "Bruk creates bruk.db, projects/, runs/ and cache/ here. You can link existing repositories later without moving them."
                                 .to_owned()
                         }
                     })
-                    .text_size(px(11.5))
+                    .text_size(px(13.0))
                     .text_color(palette::text_muted()),
                 ),
         )
@@ -149,8 +170,10 @@ fn setup_card() -> impl IntoElement {
             || store::home_setup_error().is_some(),
             || {
                 text(move || store::home_setup_error().unwrap_or_default())
-                    .text_size(px(12.0))
-                    .text_color(move || theme().destructive)
+                    .role(AccessibilityRole::Alert)
+                    .accessibility_live_region(|| nsh_core::LiveRegion::Assertive)
+                    .text_size(px(13.0))
+                    .text_color(palette::destructive_text())
             },
         ))
         .child(

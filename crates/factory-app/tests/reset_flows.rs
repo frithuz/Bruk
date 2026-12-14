@@ -294,7 +294,7 @@ fn a_reset_asks_first_then_leaves_a_new_install_and_everyones_work() {
     assert!(app.shows("Reset Bruk…"));
     // Bruk's icon on its folder goes too.
     if cfg!(target_os = "macos") {
-        app.press("role:button[Bruk icon in Finder]").unwrap();
+        app.press("role:switch[Bruk icon in Finder]").unwrap();
         app.wait_until_idle().unwrap();
         assert!(folder_icon_file(&bruk.root).exists());
     }

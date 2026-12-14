@@ -5,11 +5,9 @@ use factory_config::ProjectSettingsTab;
 use factory_github::{
     ProjectWorkQueue, UnmatchedIssue, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
 };
-use nsh_base::{
-    button,
-    text_view::{
-        Inline, MarkdownPlugin, MarkdownPlugins, ParseContext, TextViewPart, TextViewParts, mdast,
-    },
+use factory_ui_common::controls::button;
+use nsh_base::text_view::{
+    Inline, MarkdownPlugin, MarkdownPlugins, ParseContext, TextViewPart, TextViewParts, mdast,
 };
 use nsh_core::{LineHeight, prelude::*};
 

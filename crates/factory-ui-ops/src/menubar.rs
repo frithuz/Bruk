@@ -2,7 +2,7 @@
 //! listener, and floating "Waiting on you" popover window (`10 AttentionSurfaces.png`).
 
 use factory_config::AttentionRequest;
-use nsh_base::button;
+use factory_ui_common::controls::button;
 use nsh_core::{
     desktop::{
         MenuItem as DesktopMenuItem, MenuRole, TrayTitlePlacement, TrayTitleRun, WindowAttributes,

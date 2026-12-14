@@ -179,7 +179,7 @@ mod tests {
         view()
             .flex_1()
             .child(
-                nsh_base::button()
+                factory_ui_common::controls::button()
                     .test_id("jump")
                     .h(px(32.))
                     .on_press(move || section.set("notes-and-payloads"))

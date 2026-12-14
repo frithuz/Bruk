@@ -1,77 +1,86 @@
-//! Adaptive light/dark color tokens matching the macOS Software Factory dashboard aesthetic.
+//! Adaptive colors for Bruk's light and dark appearances.
 
 use factory_types::ProjectColor;
 use nsh_core::prelude::{AdaptiveColor, rgb, rgba};
 
 pub fn canvas_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFAFAFB), rgb(0x111317))
+    AdaptiveColor::new(rgb(0xF6F8F7), rgb(0x101615))
 }
 
 pub fn header_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF6F7F9), rgb(0x16181D))
+    AdaptiveColor::new(rgb(0xFCFDFC), rgb(0x171F1D))
 }
 
 pub fn sidebar_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF2F3F6), rgb(0x16181D))
+    AdaptiveColor::new(rgb(0xEAF0ED), rgb(0x141D1B))
 }
 
 pub fn sidebar_hover_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xE8EAEF), rgb(0x22262E))
+    AdaptiveColor::new(rgb(0xDCE7E2), rgb(0x25332F))
 }
 
 pub fn card_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFFFFFF), rgb(0x1B1E24))
+    AdaptiveColor::new(rgb(0xFFFFFF), rgb(0x1A2321))
 }
 
 pub fn card_inset_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFCFCFD), rgb(0x20242C))
+    AdaptiveColor::new(rgb(0xF8FAF9), rgb(0x1F2A27))
 }
 
 pub fn subtle_surface_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF2F3F6), rgb(0x232730))
+    AdaptiveColor::new(rgb(0xEEF3F1), rgb(0x23302C))
 }
 
 pub fn segmented_track_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xEAECEF), rgb(0x232730))
+    AdaptiveColor::new(rgb(0xE4EBE8), rgb(0x283430))
 }
 
 pub fn control_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFFFFFF), rgb(0x1E222A))
+    AdaptiveColor::new(rgb(0xFFFFFF), rgb(0x202B28))
+}
+
+/// Use for fields whose outline is needed to locate the control.
+pub fn field_border() -> AdaptiveColor {
+    AdaptiveColor::new(rgb(0x75867F), rgb(0x81958E))
+}
+
+/// Active icons and text on neutral surfaces, including selected settings tabs.
+pub fn accent_text() -> AdaptiveColor {
+    AdaptiveColor::new(rgb(0x105D47), rgb(0x85DEC0))
 }
 
 pub fn border_color() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xE5E7EB), rgb(0x2C313B))
+    AdaptiveColor::new(rgb(0xD3DEDA), rgb(0x354440))
 }
 
 pub fn divider_color() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xEFF0F3), rgb(0x252A33))
+    AdaptiveColor::new(rgb(0xE3EAE7), rgb(0x2E3B37))
 }
 
 pub fn gridline_color() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF0F1F4), rgb(0x252A33))
+    AdaptiveColor::new(rgb(0xDFE7E4), rgb(0x34423E))
 }
 
 pub fn text_primary() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x111827), rgb(0xF3F4F6))
+    AdaptiveColor::new(rgb(0x14251F), rgb(0xF3F8F6))
 }
 
 pub fn text_secondary() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x374151), rgb(0xCBD5E1))
+    AdaptiveColor::new(rgb(0x30473F), rgb(0xD4E1DC))
 }
 
 pub fn text_muted() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x6B7280), rgb(0x8B93A1))
+    AdaptiveColor::new(rgb(0x50645C), rgb(0xADBFBA))
 }
 
 /// Secondary text that must stay readable at small sizes: at least 6.3:1 on every surface
 /// the chat context panel uses (panel, card, table header, badge, hover), in both modes.
-/// `text_muted` sits right at 4.5:1 and drops below it on hover surfaces.
 pub fn text_subdued() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x4B5563), rgb(0xA3ADBB))
+    AdaptiveColor::new(rgb(0x364E45), rgb(0xC0D0CB))
 }
 
 pub fn nav_active_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x0B66D6), rgb(0x1C75E8))
+    AdaptiveColor::new(rgb(0x125E4B), rgb(0x116C57))
 }
 
 pub fn nav_active_fg() -> AdaptiveColor {
@@ -79,11 +88,11 @@ pub fn nav_active_fg() -> AdaptiveColor {
 }
 
 pub fn badge_orange_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xDC5B24), rgb(0xE66A35))
+    AdaptiveColor::new(rgb(0xB74718), rgb(0xBD4618))
 }
 
 pub fn warning_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xB4532A), rgb(0xE88454))
+    AdaptiveColor::new(rgb(0x9D421A), rgb(0xFFAE7D))
 }
 
 pub fn warning_icon() -> AdaptiveColor {
@@ -91,19 +100,19 @@ pub fn warning_icon() -> AdaptiveColor {
 }
 
 pub fn success_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x128A60), rgb(0x34D399))
+    AdaptiveColor::new(rgb(0x086745), rgb(0x67DEA9))
 }
 
 pub fn provider_bar_fill() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x8A909A), rgb(0x6F7785))
+    AdaptiveColor::new(rgb(0x6A7F77), rgb(0x839A91))
 }
 
 pub fn rank_badge_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xECEEF2), rgb(0x2B303A))
+    AdaptiveColor::new(rgb(0xEAF0ED), rgb(0x2B3834))
 }
 
 pub fn prefs_tab_active_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xE6E8EC), rgb(0x262B35))
+    AdaptiveColor::new(rgb(0xDDEAE4), rgb(0x253C34))
 }
 
 pub fn provider_badge_bg() -> AdaptiveColor {
@@ -115,12 +124,11 @@ pub fn provider_badge_selected_bg() -> AdaptiveColor {
 }
 
 pub fn destructive_text() -> AdaptiveColor {
-    // At least 5:1 on light surfaces (the lighter 0xD93025 fell below 4.5:1 on them).
-    AdaptiveColor::new(rgb(0xC5221F), rgb(0xF87171))
+    AdaptiveColor::new(rgb(0xB52322), rgb(0xFF918B))
 }
 
 pub fn switch_off_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xD1D5DB), rgb(0x3B4252))
+    AdaptiveColor::new(rgb(0x727E79), rgb(0x76837E))
 }
 
 pub fn intake_banner_bg() -> AdaptiveColor {
@@ -132,19 +140,19 @@ pub fn intake_banner_border() -> AdaptiveColor {
 }
 
 pub fn lane_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF2F3F6), rgb(0x171A20))
+    AdaptiveColor::new(rgb(0xEAF0ED), rgb(0x141D1B))
 }
 
 pub fn card_selected_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xEAF2FD), rgb(0x18273E))
+    AdaptiveColor::new(rgb(0xE4F3ED), rgb(0x16372E))
 }
 
 pub fn card_selected_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x1668D6), rgb(0x3B82F6))
+    AdaptiveColor::new(rgb(0x1D725B), rgb(0x64C6AC))
 }
 
 pub fn link_blue() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x0B66D6), rgb(0x58A6FF))
+    AdaptiveColor::new(rgb(0x0D54AD), rgb(0x83BEFF))
 }
 
 pub fn tag_pill_bg() -> AdaptiveColor {
@@ -152,7 +160,7 @@ pub fn tag_pill_bg() -> AdaptiveColor {
 }
 
 pub fn review_amber() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x9A6700), rgb(0xE3B341))
+    AdaptiveColor::new(rgb(0x805500), rgb(0xF0BF5A))
 }
 
 pub fn queue_badge_bg() -> AdaptiveColor {
@@ -232,7 +240,7 @@ pub fn run_dot_empty_border() -> AdaptiveColor {
 }
 
 pub fn workflow_now_amber() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xC45B13), rgb(0xF09A49))
+    AdaptiveColor::new(rgb(0xA94B09), rgb(0xF7A157))
 }
 
 pub fn editor_unsaved_bg() -> AdaptiveColor {
@@ -244,7 +252,7 @@ pub fn editor_unsaved_border() -> AdaptiveColor {
 }
 
 pub fn editor_unsaved_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xB46312), rgb(0xF0A84B))
+    AdaptiveColor::new(rgb(0x924809), rgb(0xFFB966))
 }
 
 pub fn editor_loop_bg() -> AdaptiveColor {
@@ -312,15 +320,15 @@ pub fn pill_error_text() -> AdaptiveColor {
 }
 
 pub fn table_header_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF8F9FB), rgb(0x1E222A))
+    AdaptiveColor::new(rgb(0xF4F7F6), rgb(0x1F2A27))
 }
 
 pub fn popover_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFFFFFF), rgb(0x1E222A))
+    AdaptiveColor::new(rgb(0xFFFFFF), rgb(0x1F2A27))
 }
 
 pub fn popover_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xD8DCE3), rgb(0x343A46))
+    AdaptiveColor::new(rgb(0xCCD9D3), rgb(0x42554E))
 }
 
 pub fn menubar_overdue_dot() -> AdaptiveColor {
@@ -389,4 +397,9 @@ pub fn context_slice_color(slice: crate::icons::ContextSlice) -> AdaptiveColor {
         ContextSlice::CacheRead => project_color(ProjectColor::Purple),
         ContextSlice::CacheWrite => project_color(ProjectColor::Orange),
     }
+}
+
+/// A distinct accent for focus, separate from the current selection.
+pub fn focus_ring() -> AdaptiveColor {
+    AdaptiveColor::new(rgb(0x1657BD), rgb(0x8CCBFF))
 }

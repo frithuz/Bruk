@@ -1,7 +1,7 @@
 //! Run…: the form a run of a workflow starts from, built from the workflow's inputs, on the
 //! Workflows page, in the workflow editor and on the project Workspace page.
 
-use nsh_base::{button, input};
+use crate::controls::{button, input};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -145,7 +145,7 @@ fn text_input(prefix: &'static str, spec: &WorkflowInputSpec) -> impl IntoElemen
     let name_value = spec.name.clone();
     let name_change = spec.name.clone();
     view().gap(px(4.0)).child(input_label(spec, "")).child(
-        input()
+        input(spec.name.clone())
             .test_id(&format!("{prefix}-run-input-{}", spec.name))
             .value(move || store::run_form_value(&name_value))
             .on_change(move |next: &str| store::set_run_form_value(&name_change, next))
@@ -154,7 +154,7 @@ fn text_input(prefix: &'static str, spec: &WorkflowInputSpec) -> impl IntoElemen
             .py(px(6.0))
             .rounded(px(7.0))
             .border_1()
-            .border_color(palette::border_color())
+            .border_color(palette::field_border())
             .bg(palette::control_bg())
             .text_size(px(12.0))
             .text_color(palette::text_primary()),
@@ -179,7 +179,7 @@ fn issue_input(
         .gap(px(4.0))
         .child(input_label(spec, spec.type_label()))
         .child(
-            input()
+            input(format!("Search {plural} for {}", spec.name))
                 .test_id(&format!("{prefix}-run-issue-search-{}", spec.name))
                 .value(move || store::run_form_issue_search(&search_value))
                 .on_change(move |next: &str| store::set_run_form_issue_search(&search_change, next))
@@ -188,7 +188,7 @@ fn issue_input(
                 .py(px(6.0))
                 .rounded(px(7.0))
                 .border_1()
-                .border_color(palette::border_color())
+                .border_color(palette::field_border())
                 .bg(palette::control_bg())
                 .text_size(px(12.0))
                 .text_color(palette::text_primary()),

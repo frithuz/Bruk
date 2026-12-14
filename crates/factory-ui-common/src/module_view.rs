@@ -14,6 +14,7 @@
 
 use std::rc::Rc;
 
+use crate::controls::button;
 use factory_module_api::views::{
     Axis, Badge, Button, ButtonStyle, Callout, CodeBlock, ColumnAlign, KeyValueList, Markdown,
     Metrics, ProgressBar, Select, Stack, Table, Text, TextStyle, Toggle, Tone, ViewActionValue,
@@ -25,7 +26,6 @@ use factory_ui_kit::{
     long_text::{TextInRow, label_value_row, mono_block},
     palette,
 };
-use nsh_base::button;
 use nsh_core::{
     element::desktop::{MenuItem, popup_menu},
     prelude::*,

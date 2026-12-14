@@ -1,6 +1,7 @@
 //! Secrets management UI: Settings › Secrets tab (App Env secrets, credentials of every kind,
 //! command secret managers) and the shared `secret_problem_banner`.
 
+use crate::controls::{button, input};
 use factory_config::display_with_tilde;
 use factory_secrets::{
     CommandManagerConfig, CredentialKind, ExpiryState, SecretRecord, StoreStatus,
@@ -9,8 +10,7 @@ use factory_secrets::{
 };
 use factory_types::{Exposure, SecretProblem, SecretSource, SecretState, Sharing};
 use nsh_base::{
-    CalendarEntry, CalendarItemKind, DatePickerValue, DateTime, PickedDate, button, date_picker,
-    input,
+    CalendarEntry, CalendarItemKind, DatePickerValue, DateTime, PickedDate, date_picker,
 };
 use nsh_core::prelude::*;
 
@@ -420,25 +420,29 @@ fn app_env_secrets_card(
             );
         }
 
-        let mut value_input = input()
-            .test_id("prefs-secrets-app-value-input")
-            .value(move || draft_value.get())
-            .on_change(move |v: &str| draft_value.set(v.to_owned()))
-            .placeholder(if is_keychain {
-                "Secret value (masked)"
-            } else {
-                "Secret reference"
-            })
-            .app_class("font-mono")
-            .flex_1()
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_inset_bg())
-            .text_size(px(12.5))
-            .text_color(palette::text_primary());
+        let mut value_input = input(if is_keychain {
+            "Secret value"
+        } else {
+            "Secret reference"
+        })
+        .test_id("prefs-secrets-app-value-input")
+        .value(move || draft_value.get())
+        .on_change(move |v: &str| draft_value.set(v.to_owned()))
+        .placeholder(if is_keychain {
+            "Secret value (masked)"
+        } else {
+            "Secret reference"
+        })
+        .app_class("font-mono")
+        .flex_1()
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_inset_bg())
+        .text_size(px(12.5))
+        .text_color(palette::text_primary());
         if is_keychain {
             value_input = value_input.masked(true);
         }
@@ -476,7 +480,7 @@ fn app_env_secrets_card(
                                     .text_color(palette::text_muted()),
                             )
                             .child(
-                                input()
+                                input("Secret name")
                                     .test_id("prefs-secrets-app-name-input")
                                     .value(move || draft_name.get())
                                     .on_change(move |v: &str| draft_name.set(v.to_owned()))
@@ -486,7 +490,7 @@ fn app_env_secrets_card(
                                     .py(px(6.0))
                                     .rounded(px(7.0))
                                     .border_1()
-                                    .border_color(palette::border_color())
+                                    .border_color(palette::field_border())
                                     .bg(palette::card_bg())
                                     .text_size(px(12.5))
                                     .text_color(palette::text_primary()),
@@ -999,7 +1003,7 @@ fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View
                 .child(field(
                     "Name",
                     view().child(
-                        input()
+                        input("Credential name")
                             .test_id("prefs-secrets-credential-name-input")
                             .value(move || drafts.name.get())
                             .on_change(move |v: &str| drafts.name.set(v.to_owned()))
@@ -1021,7 +1025,7 @@ fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View
                 .child(field(
                     "Value",
                     view().child(
-                        input()
+                        input("Credential value")
                             .test_id("prefs-secrets-credential-value-input")
                             .masked(true)
                             .value(move || drafts.value.get())
@@ -1200,7 +1204,7 @@ fn secret_managers_card(
                         .flex_row()
                         .gap(px(8.0))
                         .child(
-                            input()
+                            input("Secret manager ID")
                                 .test_id("prefs-secrets-mgr-id")
                                 .flex_1()
                                 .value(move || draft_mgr_id.get())
@@ -1211,13 +1215,13 @@ fn secret_managers_card(
                                 .py(px(5.5))
                                 .rounded(px(6.5))
                                 .border_1()
-                                .border_color(palette::border_color())
+                                .border_color(palette::field_border())
                                 .bg(palette::card_bg())
                                 .text_size(px(12.0))
                                 .text_color(palette::text_primary()),
                         )
                         .child(
-                            input()
+                            input("Secret manager display name")
                                 .test_id("prefs-secrets-mgr-name")
                                 .flex_1()
                                 .value(move || draft_mgr_name.get())
@@ -1227,7 +1231,7 @@ fn secret_managers_card(
                                 .py(px(5.5))
                                 .rounded(px(6.5))
                                 .border_1()
-                                .border_color(palette::border_color())
+                                .border_color(palette::field_border())
                                 .bg(palette::card_bg())
                                 .text_size(px(12.0))
                                 .text_color(palette::text_primary()),
@@ -1238,7 +1242,7 @@ fn secret_managers_card(
                         .flex_row()
                         .gap(px(8.0))
                         .child(
-                            input()
+                            input("Secret manager program")
                                 .test_id("prefs-secrets-mgr-program")
                                 .flex_1()
                                 .value(move || draft_mgr_program.get())
@@ -1249,13 +1253,13 @@ fn secret_managers_card(
                                 .py(px(5.5))
                                 .rounded(px(6.5))
                                 .border_1()
-                                .border_color(palette::border_color())
+                                .border_color(palette::field_border())
                                 .bg(palette::card_bg())
                                 .text_size(px(12.0))
                                 .text_color(palette::text_primary()),
                         )
                         .child(
-                            input()
+                            input("Secret manager timeout")
                                 .test_id("prefs-secrets-mgr-timeout")
                                 .w(px(84.0))
                                 .value(move || draft_mgr_timeout.get())
@@ -1266,14 +1270,14 @@ fn secret_managers_card(
                                 .py(px(5.5))
                                 .rounded(px(6.5))
                                 .border_1()
-                                .border_color(palette::border_color())
+                                .border_color(palette::field_border())
                                 .bg(palette::card_bg())
                                 .text_size(px(12.0))
                                 .text_color(palette::text_primary()),
                         ),
                 )
                 .child(
-                    input()
+                    input("Secret manager arguments")
                         .test_id("prefs-secrets-mgr-args")
                         .multiline(true)
                         .h(px(64.0))
@@ -1285,7 +1289,7 @@ fn secret_managers_card(
                         .py(px(5.5))
                         .rounded(px(6.5))
                         .border_1()
-                        .border_color(palette::border_color())
+                        .border_color(palette::field_border())
                         .bg(palette::card_bg())
                         .text_size(px(12.0))
                         .text_color(palette::text_primary()),
@@ -1422,7 +1426,7 @@ pub fn update_secret_form(
             "Leave the reference empty to change only the expiry date.",
         ),
     };
-    let mut value_input = input()
+    let mut value_input = input(placeholder.clone())
         .test_id(&format!("{prefix}-input"))
         .flex_1()
         .value(move || drafts.value.get())
@@ -1433,7 +1437,7 @@ pub fn update_secret_form(
         .py(px(5.5))
         .rounded(px(6.5))
         .border_1()
-        .border_color(palette::border_color())
+        .border_color(palette::field_border())
         .bg(palette::card_inset_bg())
         .text_size(px(12.0))
         .text_color(palette::text_primary());
@@ -1800,6 +1804,7 @@ fn pill_toggle(
 ) -> nsh_base::ButtonElement {
     button()
         .test_id(test_id)
+        .selected(active)
         .on_press(on_press)
         .px(px(8.5))
         .py(px(4.0))

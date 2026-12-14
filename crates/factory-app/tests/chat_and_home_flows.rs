@@ -23,6 +23,12 @@ fn first_launch_sets_up_custom_bruk_folder_and_remembers_it() {
         app.clear("id:home-setup-root").unwrap();
         app.type_text("id:home-setup-root", &custom_root.display().to_string())
             .unwrap();
+        let folder = app
+            .screen()
+            .accessibility(Some("id:home-setup-root"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(folder.label.as_deref(), Some("Bruk folder"));
         app.press("id:home-setup-continue").unwrap();
         app.wait_for(&format!(
             "Bruk folder ready at {}",
@@ -130,7 +136,7 @@ fn the_bruk_folder_has_bruks_icon_by_default_or_when_asked() {
         app.press("id:prefs-tab-advanced").unwrap();
         app.wait_for("Bruk icon in Finder").unwrap();
         for on in [!by_default, by_default] {
-            app.press("role:button[Bruk icon in Finder]").unwrap();
+            app.press("role:switch[Bruk icon in Finder]").unwrap();
             app.wait_until_idle().unwrap();
             assert_eq!(icon.exists(), on, "{}", root.display());
         }
@@ -379,7 +385,16 @@ fn creates_new_local_repository_in_bruk_folder_and_custom_location() {
         factory_core::display_with_tilde(&custom_repo)
     ))
     .unwrap();
-    app.press("id:register-create-readme").unwrap();
+    let readme = "role:checkbox[Create a starter README.md]";
+    assert_eq!(
+        app.screen().accessibility_state(readme).unwrap().checked,
+        Some(nsh_core::Checked::True)
+    );
+    app.press(readme).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(readme).unwrap().checked,
+        Some(nsh_core::Checked::False)
+    );
     app.press("id:register-create-submit").unwrap();
     app.wait_for("Registered project 'scratch-pad'").unwrap();
     assert!(custom_repo.join(".git").is_dir());

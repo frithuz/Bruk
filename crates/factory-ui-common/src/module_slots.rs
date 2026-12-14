@@ -11,9 +11,9 @@
 //! (`module-view-<module>-<view>-…`). A run tab's content and an inspector panel are the view's
 //! card, `module-view-<module>-<view>`.
 
+use crate::controls::button;
 use factory_store::{self as store, ModuleViewPlace};
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
-use nsh_base::button;
 use nsh_core::prelude::*;
 
 use crate::{

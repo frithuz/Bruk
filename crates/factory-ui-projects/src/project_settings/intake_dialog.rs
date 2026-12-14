@@ -6,8 +6,9 @@ use factory_store as store;
 use factory_types::{
     IntakeError, IntakeId, IssueSourceKind, ProjectIntake, ProjectSourceId, WorkKind,
 };
+use factory_ui_common::controls::{button, input, select};
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
-use nsh_base::{SelectItem, SelectValue, button, input, select};
+use nsh_base::{SelectItem, SelectValue};
 use nsh_core::prelude::*;
 
 use super::{primary_button, secondary_button};
@@ -400,16 +401,15 @@ fn draft_input(
                 .text_color(palette::text_secondary()),
         )
         .child(
-            input()
+            input(accessible_label)
                 .test_id(id)
-                .label(accessible_label)
                 .value(move || value.get())
                 .on_change(move |v: &str| value.set(v.to_owned()))
                 .px(px(10.0))
                 .py(px(6.0))
                 .rounded(px(7.0))
                 .border_1()
-                .border_color(palette::border_color())
+                .border_color(palette::field_border())
                 .bg(palette::card_inset_bg())
                 .text_size(px(13.0))
                 .text_color(palette::text_primary()),
@@ -715,11 +715,8 @@ impl Routing {
             row = row.child(secondary_toggle(&test_id("negate"), filters, index));
         }
         row.child(
-            input()
+            input(qualifier.map_or_else(|| "Filter value".to_owned(), |q| q.field_label.clone()))
                 .test_id(&test_id("label"))
-                .label(
-                    qualifier.map_or_else(|| "Filter value".to_owned(), |q| q.field_label.clone()),
-                )
                 .value(move || {
                     filters
                         .with(|rows| rows.get(index).map(|r| r.value.clone()).unwrap_or_default())

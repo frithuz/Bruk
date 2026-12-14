@@ -9,6 +9,11 @@ fn icon_svg(markup: &'static str, size_px: f32) -> Svg {
         .flex_shrink_0()
 }
 
+/// Decorative alongside the welcome heading.
+pub fn bruk_mark() -> impl IntoElement {
+    icon_svg(include_str!("../../../assets/icon.svg"), 68.0).accessibility_elements_hidden(true)
+}
+
 /// 2x2 rounded grid icon for the Dashboard sidebar item.
 pub fn dashboard(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     icon_svg(

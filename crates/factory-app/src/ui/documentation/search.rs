@@ -1,6 +1,6 @@
 //! Window-local search of the same passages the help tools return.
 use factory_manual::Hit;
-use nsh_base::{button, input};
+use factory_ui_common::controls::{button, input};
 use nsh_core::{
     element::{KeyOptions, on_key_with},
     keymap::When,
@@ -136,9 +136,8 @@ fn search_field(
             .focus_within(|s| s.border_color(palette::link_blue()))
             .child(icons::search(palette::text_muted()))
             .child(
-                input()
+                input("Search the manual")
                     .test_id("docs-search")
-                    .label("Search the manual")
                     .element_ref(&field)
                     .placeholder("Search the manual")
                     .flex_1()

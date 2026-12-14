@@ -13,7 +13,7 @@ use factory_config::{
 };
 use factory_module_api::settings::Notice;
 use factory_types::AgentProviderId;
-use nsh_base::{button, input};
+use factory_ui_common::controls::{button, input, segment};
 use nsh_core::{
     element::{KeyOptions, on_key_with},
     keymap::When,
@@ -108,39 +108,16 @@ fn inbox_filter_segment(filter: InboxFilter) -> impl IntoElement {
         InboxFilter::Setup => "inbox-filter-setup",
     };
 
-    button()
-        .test_id(test_id)
-        .accessibility_label(filter.label())
-        .on_press(move || store::set_inbox_filter(filter))
-        .px(px(11.0))
-        .h_full()
-        .rounded(px(6.0))
-        .items_center()
-        .justify_center()
-        .bg(move || {
-            if is_active() {
-                palette::control_bg()
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .active(|s| s.opacity(0.8))
-        .child(
-            text(move || match filter {
-                InboxFilter::All => format!("All {}", store::pending_inbox_count()),
-                other => other.label().to_owned(),
-            })
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .tabular_nums()
-            .text_color(move || {
-                if is_active() {
-                    palette::text_primary()
-                } else {
-                    palette::text_muted()
-                }
-            }),
-        )
+    segment(
+        move || match filter {
+            InboxFilter::All => format!("All {}", store::pending_inbox_count()),
+            other => other.label().to_owned(),
+        },
+        is_active,
+    )
+    .test_id(test_id)
+    .accessibility_label(filter.label())
+    .on_press(move || store::set_inbox_filter(filter))
 }
 
 fn pause_all_agents_button() -> impl IntoElement {
@@ -286,6 +263,7 @@ fn inbox_master_list() -> impl IntoElement {
                     view().pt(px(8.0)).gap(px(4.0)).child(
                         button()
                             .test_id("inbox-answered-toggle")
+                            .expanded(Some(answered_expanded))
                             .accessibility_label("Toggle Answered today")
                             .on_press(store::toggle_inbox_answered_expanded)
                             .px(px(6.0))
@@ -436,6 +414,7 @@ fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement 
     button()
         .test_id(&test_id)
         .accessibility_label(format!("Select {}", req.inbox_title))
+        .selected(selected)
         .on_press(move || store::inbox_select_request(&id))
         .w_full()
         .px(px(10.0))
@@ -478,6 +457,7 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
     button()
         .test_id(&test_id)
         .accessibility_label(format!("View answered request {}", item.title))
+        .selected(selected)
         .on_press(move || store::inbox_select_request(&id))
         .w_full()
         .px(px(10.0))
@@ -1028,7 +1008,7 @@ fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) 
                 .p(px(14.0))
                 .gap(px(12.0))
                 .child(if editing {
-                    input()
+                    input("Command to run")
                         .test_id("inbox-command-input")
                         .value(edited_command)
                         .on_change(|value: &str| store::set_inbox_edited_command(value.to_owned()))
@@ -1179,7 +1159,7 @@ fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) 
     if always_allow_open {
         rule_box = rule_box
             .child(
-                input()
+                input("Rule pattern")
                     .test_id("inbox-rule-pattern-input")
                     .value(always_allow_pattern)
                     .on_change(|v: &str| store::set_inbox_always_allow_pattern(v.to_owned()))
@@ -1187,7 +1167,7 @@ fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) 
                     .px(px(10.0))
                     .rounded(px(7.0))
                     .border_1()
-                    .border_color(palette::border_color())
+                    .border_color(palette::field_border())
                     .bg(palette::control_bg())
                     .app_class("font-mono")
                     .text_size(px(12.5))
@@ -2335,7 +2315,7 @@ fn note_to_agent_section(hint: &str, placeholder: &str, value: String) -> impl I
                 ),
         )
         .child(
-            input()
+            input("Note to the agent")
                 .test_id("inbox-note-input")
                 .placeholder(placeholder.to_owned())
                 .value(value)
@@ -2344,7 +2324,7 @@ fn note_to_agent_section(hint: &str, placeholder: &str, value: String) -> impl I
                 .px(px(12.0))
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(palette::border_color())
+                .border_color(palette::field_border())
                 .bg(palette::control_bg())
                 .text_size(px(13.0))
                 .text_color(palette::text_primary()),

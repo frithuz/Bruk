@@ -6,16 +6,16 @@ mod intake_dialog;
 use factory_config::{PreferencesTab, ProjectIntake, ProjectSettingsTab, SandboxRequestAnswer};
 use factory_module_api::issues::DEFAULT_TRUSTED_AUTHORS;
 use factory_types::{AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode};
+use factory_ui_common::controls::{button, checkbox, input};
 use factory_ui_common::{
     held_back::state_pill,
     secrets::{SecretUpdateDrafts, update_secret_button, update_secret_form},
     settings_form::{SettingsForm, SettingsFormState},
 };
-use nsh_base::{button, input};
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, long_text::TextInRow, palette};
+use factory_ui_kit::{long_text::TextInRow, palette};
 
 /// Main-panel Project Settings split view: section rail on the left, settings content on the right.
 pub fn project_settings_view() -> impl IntoElement {
@@ -116,6 +116,7 @@ fn sidebar_tab_item(tab: ProjectSettingsTab) -> impl IntoElement {
     button()
         .test_id(test_id)
         .accessibility_label(tab.label())
+        .selected(is_active)
         .on_press(move || store::set_project_settings_tab(tab))
         .w_full()
         .rounded(px(7.0))
@@ -596,7 +597,7 @@ fn pull_request_rows(
                 .py(px(10.0))
                 .child(form_row_label("Repository"))
                 .child(
-                    input()
+                    input("GitHub repository")
                         .test_id("ps-github-repo")
                         .flex_1()
                         .value(|| store::active_project_settings().github_repo)
@@ -607,7 +608,7 @@ fn pull_request_rows(
                         .py(px(6.5))
                         .rounded(px(7.0))
                         .border_1()
-                        .border_color(palette::border_color())
+                        .border_color(palette::field_border())
                         .bg(palette::card_inset_bg())
                         .text_size(px(12.5))
                         .text_color(palette::text_primary()),
@@ -795,7 +796,7 @@ fn pull_request_rows(
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
-                                    input()
+                                    input("GitHub token")
                                         .test_id("ps-token-input")
                                         .masked(true)
                                         .flex_1()
@@ -807,7 +808,7 @@ fn pull_request_rows(
                                         .py(px(6.0))
                                         .rounded(px(7.0))
                                         .border_1()
-                                        .border_color(palette::border_color())
+                                        .border_color(palette::field_border())
                                         .bg(palette::card_inset_bg())
                                         .text_size(px(12.5))
                                         .text_color(palette::text_primary()),
@@ -1091,11 +1092,7 @@ fn intake_rule_row(
                 .child(order.controls(index, rule))
                 .child(macos_switch(
                     Some(format!("ps-intake-switch-{rule_id}")),
-                    format!(
-                        "Turn {} intake {}",
-                        if rule.enabled { "off" } else { "on" },
-                        rule.name
-                    ),
+                    format!("Intake for {}", rule.name),
                     rule.enabled,
                     move || store::toggle_project_intake(rule_id),
                 ))
@@ -1348,7 +1345,7 @@ fn general_tab() -> impl IntoElement {
                                     .py(px(10.0))
                                     .child(form_row_label("Default branch"))
                                     .child(
-                                        input()
+                                        input("Default branch")
                                             .test_id("ps-general-branch")
                                             .flex_1()
                                             .value(settings.default_branch.clone())
@@ -1358,7 +1355,7 @@ fn general_tab() -> impl IntoElement {
                                             .py(px(6.0))
                                             .rounded(px(7.0))
                                             .border_1()
-                                            .border_color(palette::border_color())
+                                            .border_color(palette::field_border())
                                             .bg(palette::card_inset_bg())
                                             .text_size(px(12.5))
                                             .text_color(palette::text_primary()),
@@ -1377,7 +1374,7 @@ fn general_tab() -> impl IntoElement {
                                     .py(px(10.0))
                                     .child(form_row_label("Branch prefix"))
                                     .child(
-                                        input()
+                                        input("Branch prefix")
                                             .test_id("ps-general-prefix")
                                             .flex_1()
                                             .value(settings.branch_prefix.clone())
@@ -1387,7 +1384,7 @@ fn general_tab() -> impl IntoElement {
                                             .py(px(6.0))
                                             .rounded(px(7.0))
                                             .border_1()
-                                            .border_color(palette::border_color())
+                                            .border_color(palette::field_border())
                                             .bg(palette::card_inset_bg())
                                             .text_size(px(12.5))
                                             .text_color(palette::text_primary()),
@@ -1522,7 +1519,7 @@ fn providers_tab() -> impl IntoElement {
                                     .py(px(10.0))
                                     .child(form_row_label("Model override"))
                                     .child(
-                                        input()
+                                        input("Model override")
                                             .test_id("ps-providers-model")
                                             .flex_1()
                                             .value(settings.model_override.clone())
@@ -2027,7 +2024,7 @@ fn environment_tab() -> impl IntoElement {
                         }
                     };
 
-                    let mut val_input = input()
+                    let mut val_input = input(if is_secret && !is_keychain { "Secret reference" } else { "Environment variable value" })
                         .test_id("ps-env-value-input")
                         .value(move || draft_value.get())
                         .on_change(move |v: &str| draft_value.set(v.to_owned()))
@@ -2071,7 +2068,7 @@ fn environment_tab() -> impl IntoElement {
                                                 .text_color(palette::text_muted()),
                                         )
                                         .child(
-                                            input()
+                                            input("Environment variable name")
                                                 .test_id("ps-env-key-input")
                                                 .value(move || draft_key.get())
                                                 .on_change(move |v: &str| draft_key.set(v.to_owned()))
@@ -2081,7 +2078,7 @@ fn environment_tab() -> impl IntoElement {
                                                 .py(px(6.0))
                                                 .rounded(px(7.0))
                                                 .border_1()
-                                                .border_color(palette::border_color())
+                                                .border_color(palette::field_border())
                                                 .bg(palette::card_inset_bg())
                                                 .text_size(px(12.5))
                                                 .text_color(palette::text_primary()),
@@ -2781,7 +2778,7 @@ fn sandbox_network_card(
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    input()
+                    input("Trusted host")
                         .test_id("ps-trusted-host-input")
                         .value(move || host_draft.get())
                         .on_change(move |v: &str| host_draft.set(v.to_owned()))
@@ -2792,7 +2789,7 @@ fn sandbox_network_card(
                         .py(px(6.0))
                         .rounded(px(7.0))
                         .border_1()
-                        .border_color(palette::border_color())
+                        .border_color(palette::field_border())
                         .bg(palette::card_inset_bg())
                         .text_size(px(12.5))
                         .text_color(palette::text_primary()),
@@ -2966,35 +2963,11 @@ fn macos_switch(
     checked: bool,
     on_toggle: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let switch = button();
-    let switch = match test_id {
+    let switch = factory_ui_common::controls::switch(label, checked, on_toggle);
+    match test_id {
         Some(test_id) => switch.test_id(&test_id),
         None => switch,
-    };
-    switch
-        .accessibility_label(label)
-        .on_press(on_toggle)
-        .w(px(38.0))
-        .h(px(22.0))
-        .p(px(2.0))
-        .rounded_full()
-        .flex_row()
-        .items_center()
-        .justify_start()
-        .bg(if checked {
-            palette::nav_active_bg()
-        } else {
-            palette::switch_off_bg()
-        })
-        .active(|s| s.opacity(0.85))
-        .child(
-            view()
-                .w(px(18.0))
-                .h(px(18.0))
-                .rounded_full()
-                .bg(palette::nav_active_fg())
-                .ml(if checked { px(16.0) } else { px(0.0) }),
-        )
+    }
 }
 
 fn macos_checkbox(
@@ -3003,32 +2976,14 @@ fn macos_checkbox(
     checked: bool,
     on_toggle: impl Fn() + 'static,
 ) -> impl IntoElement {
-    button()
+    checkbox(move || checked, on_toggle)
         .test_id(test_id)
         .accessibility_label(label.into())
-        .on_press(on_toggle)
-        .w(px(17.0))
-        .h(px(17.0))
-        .rounded(px(4.5))
-        .flex_shrink_0()
+        .size(px(24.0))
         .items_center()
         .justify_center()
-        .border_1()
-        .border_color(if checked {
-            palette::nav_active_bg()
-        } else {
-            palette::border_color()
-        })
-        .bg(if checked {
-            palette::nav_active_bg()
-        } else {
-            palette::card_inset_bg()
-        })
-        .active(|s| s.opacity(0.8))
-        .child(when(
-            move || checked,
-            || icons::check(palette::nav_active_fg()),
-        ))
+        .rounded(px(5.0))
+        .flex_shrink_0()
 }
 
 fn checkbox_line(
@@ -3037,39 +2992,14 @@ fn checkbox_line(
     checked: bool,
     on_toggle: impl Fn() + 'static,
 ) -> impl IntoElement {
-    button()
+    checkbox(move || checked, on_toggle)
         .test_id(test_id)
         .accessibility_label(label.to_owned())
-        .on_press(on_toggle)
         .w_full()
+        .min_h(px(24.0))
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .active(|s| s.opacity(0.85))
-        .child(
-            view()
-                .w(px(17.0))
-                .h(px(17.0))
-                .rounded(px(4.5))
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .border_color(if checked {
-                    palette::nav_active_bg()
-                } else {
-                    palette::border_color()
-                })
-                .bg(if checked {
-                    palette::nav_active_bg()
-                } else {
-                    palette::card_inset_bg()
-                })
-                .child(when(
-                    move || checked,
-                    || icons::check(palette::nav_active_fg()),
-                )),
-        )
         .child(
             text(label.to_owned())
                 .text_size(px(13.0))
@@ -3083,6 +3013,7 @@ fn segment_button(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
+        .selected(active)
         .on_press(on_press)
         .px(px(11.0))
         .py(px(5.0))
@@ -3096,9 +3027,13 @@ fn segment_button(
         .child(
             text(label.into())
                 .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
                 .text_color(if active {
-                    palette::text_primary()
+                    palette::accent_text()
                 } else {
                     palette::text_muted()
                 }),

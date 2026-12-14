@@ -14,8 +14,8 @@
 use factory_licenses::{
     Embedded, FONTS, LicenseGroup, LicenseText, Notice, STANDARD_TEXT_NOTE, STD_TITLE,
 };
+use factory_ui_common::controls::button;
 use factory_ui_kit::long_text::{paragraphs, wrapping_mono_block};
-use nsh_base::button;
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
     element::desktop::{current_window, window},

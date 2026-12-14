@@ -28,6 +28,7 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
+use crate::controls::{button, input};
 use factory_module_api::settings::{
     Field, FieldKind, FieldProblem, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
     SettingsItem, SettingsMap, SettingsSchema, SettingsSection,
@@ -37,7 +38,6 @@ use factory_ui_kit::{
     long_text::{TextInRow, label_value_row},
     palette,
 };
-use nsh_base::{button, input};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
 use serde_json::Value;
 
@@ -571,21 +571,24 @@ impl SettingsForm {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                text_box(self.id(&format!("{}-custom", field.id)))
-                                    .value(move || {
-                                        drafts
-                                            .with(|d| d.get(&value_key).cloned())
-                                            .unwrap_or_else(|| initial.clone())
+                                text_box(
+                                    self.id(&format!("{}-custom", field.id)),
+                                    format!("Custom {}", field.label),
+                                )
+                                .value(move || {
+                                    drafts
+                                        .with(|d| d.get(&value_key).cloned())
+                                        .unwrap_or_else(|| initial.clone())
+                                })
+                                .on_change(move |text: &str| {
+                                    drafts.update(|d| {
+                                        d.insert(change_key.clone(), text.to_owned());
                                     })
-                                    .on_change(move |text: &str| {
-                                        drafts.update(|d| {
-                                            d.insert(change_key.clone(), text.to_owned());
-                                        })
-                                    })
-                                    .on_submit(move |_: &str| submit())
-                                    .placeholder("Another value")
-                                    .app_class("font-mono")
-                                    .flex_1(),
+                                })
+                                .on_submit(move |_: &str| submit())
+                                .placeholder("Another value")
+                                .app_class("font-mono")
+                                .flex_1(),
                             )
                             .child(
                                 secondary_button("Use".to_owned(), move || use_value())
@@ -636,11 +639,14 @@ impl SettingsForm {
         view()
             .child(
                 view().px(px(12.0)).pt(px(8.0)).pb(px(4.0)).child(
-                    text_box(self.id(&format!("{}-filter", field.id)))
-                        .value(move || filter.get())
-                        .on_change(move |typed: &str| filter.set(typed.to_owned()))
-                        .placeholder("Filter")
-                        .auto_focus(true),
+                    text_box(
+                        self.id(&format!("{}-filter", field.id)),
+                        format!("Filter {}", field.label),
+                    )
+                    .value(move || filter.get())
+                    .on_change(move |typed: &str| filter.set(typed.to_owned()))
+                    .placeholder("Filter")
+                    .auto_focus(true),
                 ),
             )
             .child(dynamic(move || {
@@ -908,7 +914,7 @@ impl SettingsForm {
                 .map(|default| text_of(&field.kind, Some(default)))
                 .unwrap_or_default(),
         };
-        let mut box_ = text_box(self.id(&field.id))
+        let mut box_ = text_box(self.id(&field.id), field.label.clone())
             .value(move || {
                 drafts
                     .with(|d| d.get(&value_key).cloned())
@@ -1001,7 +1007,7 @@ impl SettingsForm {
             _ => None,
         };
         let test_id = self.id(&format!("{}-save", field.id));
-        let mut box_ = text_box(self.id(&field.id))
+        let mut box_ = text_box(self.id(&field.id), field.label.clone())
             .multiline(true)
             .value(move || {
                 drafts
@@ -1351,52 +1357,27 @@ fn local_error(errors: Signal<BTreeMap<String, String>>, key: String) -> impl In
             let key = shown_key.clone();
             text(move || errors.with(|e| e.get(&key).cloned()).unwrap_or_default())
                 .text_size(px(12.0))
+                .role(AccessibilityRole::Alert)
+                .accessibility_live_region(|| nsh_core::LiveRegion::Assertive)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::destructive_text())
         },
     )
 }
 
-fn text_box(test_id: String) -> nsh_core::element::Input {
-    input()
+fn text_box(test_id: String, label: String) -> nsh_core::element::Input {
+    input(label)
         .test_id(&test_id)
         .px(px(9.0))
         .py(px(6.0))
         .border_1()
-        .border_color(palette::border_color())
+        .border_color(palette::field_border())
         .bg(palette::card_inset_bg())
         .rounded(px(7.0))
         .text_color(palette::text_primary())
 }
 
-/// A macOS-style switch, labelled for VoiceOver and UI tests.
-pub fn switch(label: String, on: bool, on_toggle: impl Fn() + 'static) -> nsh_base::ButtonElement {
-    button()
-        .accessibility_label(label)
-        .on_press(on_toggle)
-        .w(px(38.0))
-        .h(px(22.0))
-        .p(px(2.0))
-        .rounded_full()
-        .flex_row()
-        .items_center()
-        .justify_start()
-        .bg(if on {
-            palette::nav_active_bg()
-        } else {
-            palette::switch_off_bg()
-        })
-        .active(|s| s.opacity(0.85))
-        .disabled_style(|s| s.opacity(0.5))
-        .child(
-            view()
-                .w(px(18.0))
-                .h(px(18.0))
-                .rounded_full()
-                .bg(palette::nav_active_fg())
-                .ml(if on { px(16.0) } else { px(0.0) }),
-        )
-}
+pub use crate::controls::switch;
 
 pub fn secondary_button(label: String, on_press: impl Fn() + 'static) -> nsh_base::ButtonElement {
     button()

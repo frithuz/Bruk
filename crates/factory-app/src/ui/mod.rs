@@ -3,6 +3,7 @@
 mod command_palette;
 pub(crate) mod documentation;
 pub(crate) mod licenses;
+mod project_tree;
 
 pub(crate) use factory_ui_chat::{chat, workspace};
 pub(crate) use factory_ui_kit::{icons, palette};
@@ -19,11 +20,11 @@ use factory_config::PreferencesTab;
 use factory_github::WorkQueueViewMode;
 use factory_module_api::commands::CommandSource;
 use factory_storage::DashboardGranularity;
-use factory_types::{ProjectColor, ProjectId};
+use factory_ui_common::controls::{button, segment, select};
 use factory_ui_common::module_chrome;
 use factory_ui_kit::long_text::TextInRow;
 use factory_workflows::RunExecutionState;
-use nsh_base::{SelectItem, SelectValue, button, select};
+use nsh_base::{SelectItem, SelectValue};
 use nsh_core::prelude::*;
 
 use crate::store::{self, ActiveView};
@@ -32,10 +33,6 @@ const ALL_PROJECTS_VALUE: &str = "__all_projects__";
 /// The widest the Dashboard's project filter grows: a longer project name is cut with an ellipsis
 /// (BRUK-237).
 const PROJECT_FILTER_MAX_WIDTH: f32 = 220.0;
-/// The least a workflow's row in the sidebar leaves its icon and name beside a long badge, such as
-/// Agent settings changed, which is cut with an ellipsis instead (BRUK-237).
-const SIDEBAR_WORKFLOW_NAME_MIN_WIDTH: f32 = 80.0;
-
 /// Top-level macOS shell matching the reference Dashboard layout.
 pub(crate) fn shell() -> impl IntoElement {
     static FIRST_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -145,9 +142,9 @@ fn top_header_bar() -> impl IntoElement {
                     view().window_drag(false).child(
                         button()
                             .accessibility_label("Toggle Sidebar")
+                            .expanded(|| Some(store::sidebar_visible()))
                             .on_press(store::toggle_sidebar)
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .size(px(30.0))
                             .rounded(px(6.0))
                             .items_center()
                             .justify_center()
@@ -180,7 +177,12 @@ fn top_header_bar() -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .child(when(
-                    || store::active_view() == ActiveView::Dashboard,
+                    // The welcome page has no data to filter. Keep the filters out of its tab order.
+                    || {
+                        store::active_view() == ActiveView::Dashboard
+                            && (!store::project_ids().is_empty()
+                                || !store::dashboard_snapshot().is_empty())
+                    },
                     dashboard_header_controls,
                 ))
                 .child(when(
@@ -236,8 +238,9 @@ fn header_title_block() -> impl IntoElement {
                 ActiveView::RunHistory => "Run history".to_owned(),
             })
             .test_id("app-header-title")
+            .role(AccessibilityRole::Header)
             .shrink_and_truncate()
-            .text_size(px(14.5))
+            .text_size(px(16.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette::text_primary()),
         )
@@ -310,9 +313,7 @@ fn header_title_block() -> impl IntoElement {
                         )
                     }
                 }
-                ActiveView::RegisterProject => {
-                    "Clone into your Bruk folder or link an existing clone".to_owned()
-                }
+                ActiveView::RegisterProject => "Clone, create or link a repository".to_owned(),
                 ActiveView::Chat => match store::selected_project() {
                     Some(project) => format!("{} · Chats", project.name),
                     None => "No project selected".to_owned(),
@@ -330,7 +331,7 @@ fn header_title_block() -> impl IntoElement {
             })
             .test_id("app-header-subtitle")
             .shrink_and_truncate()
-            .text_size(px(11.5))
+            .text_size(px(12.5))
             .text_color(palette::text_muted()),
         )
 }
@@ -358,6 +359,7 @@ fn workflow_run_pause_button() -> impl IntoElement {
         .on_press(store::toggle_pause_workflow_run)
         .w(px(32.0))
         .h_full()
+        .rounded(px(7.0))
         .items_center()
         .justify_center()
         .border_r_1()
@@ -435,7 +437,6 @@ fn workflow_run_header_controls() -> impl IntoElement {
                 .border_1()
                 .border_color(palette::border_color())
                 .bg(palette::control_bg())
-                .overflow_hidden()
                 .child(when(factory_flags::run_pause, workflow_run_pause_button))
                 .child(
                     button()
@@ -445,6 +446,7 @@ fn workflow_run_header_controls() -> impl IntoElement {
                         .on_press(store::stop_workflow_run)
                         .w(px(32.0))
                         .h_full()
+                        .rounded(px(7.0))
                         .items_center()
                         .justify_center()
                         .hover(|s| s.bg(palette::subtle_surface_bg()))
@@ -538,33 +540,7 @@ fn work_queue_mode_segmented_control() -> impl IntoElement {
 fn work_queue_mode_segment(mode: WorkQueueViewMode) -> impl IntoElement {
     let is_active = move || store::work_queue_view_mode() == mode;
 
-    button()
-        .on_press(move || store::set_work_queue_view_mode(mode))
-        .px(px(11.0))
-        .h_full()
-        .rounded(px(6.0))
-        .items_center()
-        .justify_center()
-        .bg(move || {
-            if is_active() {
-                palette::control_bg()
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .active(|s| s.opacity(0.8))
-        .child(
-            text(mode.label())
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if is_active() {
-                        palette::text_primary()
-                    } else {
-                        palette::text_muted()
-                    }
-                }),
-        )
+    segment(mode.label(), is_active).on_press(move || store::set_work_queue_view_mode(mode))
 }
 
 fn dashboard_header_controls() -> impl IntoElement {
@@ -587,7 +563,6 @@ fn period_navigator() -> impl IntoElement {
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::control_bg())
-        .overflow_hidden()
         .child(
             button()
                 .accessibility_label("Previous period")
@@ -595,6 +570,7 @@ fn period_navigator() -> impl IntoElement {
                 .on_press(|| store::step_dashboard_period(-1))
                 .w(px(28.0))
                 .h_full()
+                .rounded(px(7.0))
                 .items_center()
                 .justify_center()
                 .border_r_1()
@@ -624,6 +600,7 @@ fn period_navigator() -> impl IntoElement {
                 .on_press(|| store::step_dashboard_period(1))
                 .w(px(28.0))
                 .h_full()
+                .rounded(px(7.0))
                 .items_center()
                 .justify_center()
                 .border_l_1()
@@ -651,33 +628,8 @@ fn granularity_segmented_control() -> impl IntoElement {
 fn granularity_segment(granularity: DashboardGranularity) -> impl IntoElement {
     let is_active = move || store::dashboard_granularity() == granularity;
 
-    button()
+    segment(granularity.label(), is_active)
         .on_press(move || store::set_dashboard_granularity(granularity))
-        .px(px(11.0))
-        .h_full()
-        .rounded(px(6.0))
-        .items_center()
-        .justify_center()
-        .bg(move || {
-            if is_active() {
-                palette::control_bg()
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .active(|s| s.opacity(0.8))
-        .child(
-            text(granularity.label())
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if is_active() {
-                        palette::text_primary()
-                    } else {
-                        palette::text_muted()
-                    }
-                }),
-        )
 }
 
 /// The Dashboard's project filter. Its button grows with the project's name up to
@@ -742,6 +694,8 @@ fn project_filter_dropdown() -> impl IntoElement {
 fn sidebar() -> impl IntoElement {
     view()
         .test_id("sidebar")
+        .role(AccessibilityRole::Navigation)
+        .label("Main navigation")
         .w(move || {
             if store::preferences().appearance.compact_sidebar {
                 px(188.0)
@@ -755,114 +709,100 @@ fn sidebar() -> impl IntoElement {
         .border_color(palette::border_color())
         .px(px(10.0))
         .py(px(12.0))
-        .gap(px(16.0))
+        .gap(px(12.0))
         .child(
             view()
-                .gap(px(2.0))
+                .gap(px(4.0))
                 .child(sidebar_dashboard_item())
                 .child(sidebar_inbox_item())
                 .child(when(factory_flags::machines, sidebar_machines_item)),
         )
         .child(
-            scroll().flex_1().child(
-                view()
-                    .gap(px(4.0))
-                    .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(8.0))
+                        .pb(px(2.0))
+                        .child(
+                            text("Projects")
+                                .role(AccessibilityRole::Header)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_muted()),
+                        )
+                        .child(
+                            button()
+                                .accessibility_label("Register Project")
+                                .selected(|| store::active_view() == ActiveView::RegisterProject)
+                                .on_press(store::open_register_project)
+                                .size(px(28.0))
+                                .rounded(px(6.0))
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(palette::sidebar_hover_bg()))
+                                .selected_style(|s| s.bg(palette::nav_active_bg()))
+                                .active(|s| s.opacity(0.75))
+                                .child(icons::plus(move || {
+                                    if store::active_view() == ActiveView::RegisterProject {
+                                        palette::nav_active_fg()
+                                    } else {
+                                        palette::text_muted()
+                                    }
+                                })),
+                        ),
+                )
+                .child(when(
+                    || store::project_ids().is_empty(),
+                    || {
                         view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
                             .px(px(8.0))
-                            .pb(px(2.0))
+                            .gap(px(8.0))
                             .child(
-                                text("Projects")
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                text("No projects yet")
+                                    .text_size(px(12.5))
                                     .text_color(palette::text_muted()),
                             )
                             .child(
                                 button()
-                                    .accessibility_label("Register Project")
+                                    .test_id("sidebar-empty-register-project")
+                                    .accessibility_label("Register a Project")
                                     .on_press(store::open_register_project)
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(6.0))
+                                    .py(px(7.0))
+                                    .rounded(px(7.0))
+                                    .border_1()
+                                    .border_color(palette::border_color())
+                                    .bg(palette::control_bg())
                                     .items_center()
-                                    .justify_center()
-                                    .bg(move || {
-                                        if store::active_view() == ActiveView::RegisterProject {
-                                            palette::nav_active_bg()
-                                        } else {
-                                            AdaptiveColor::TRANSPARENT
-                                        }
-                                    })
-                                    .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                                    .active(|s| s.opacity(0.75))
-                                    .child(icons::plus(move || {
-                                        if store::active_view() == ActiveView::RegisterProject {
-                                            palette::nav_active_fg()
-                                        } else {
-                                            palette::text_muted()
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(when(
-                        || store::project_ids().is_empty(),
-                        || {
-                            view()
-                                .mx(px(4.0))
-                                .mt(px(4.0))
-                                .p(px(10.0))
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(palette::divider_color())
-                                .bg(palette::card_bg())
-                                .gap(px(6.0))
-                                .child(
-                                    text("No projects yet")
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette::text_secondary()),
-                                )
-                                .child(
-                                    text("Register a local repository to get started.")
-                                        .text_size(px(11.0))
-                                        .text_color(palette::text_muted()),
-                                )
-                                .child(
-                                    button()
-                                        .test_id("sidebar-empty-register-project")
-                                        .accessibility_label("Register a Project")
-                                        .on_press(store::open_register_project)
-                                        .mt(px(2.0))
-                                        .px(px(8.0))
-                                        .py(px(4.5))
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(palette::border_color())
-                                        .bg(palette::control_bg())
-                                        .items_center()
-                                        .justify_center()
-                                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                        .active(|s| s.opacity(0.8))
-                                        .child(
-                                            text("Register Project")
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette::text_primary()),
-                                        ),
-                                )
-                        },
-                    ))
-                    .child(each(
-                        store::project_ids,
-                        |id: &ProjectId| *id,
-                        |id, _| sidebar_project_row(id.get_untracked()),
-                    ))
-                    // The modules' sections for the selected project (`sidebar.section`)
-                    .child(factory_ui_common::module_slots::module_sidebar_sections()),
-            ),
+                                    .hover(|s| s.bg(palette::subtle_surface_bg()))
+                                    .active(|s| s.opacity(0.8))
+                                    .child(
+                                        text("Register Project")
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette::accent_text()),
+                                    ),
+                            )
+                    },
+                ))
+                .child(when(
+                    || !store::project_ids().is_empty(),
+                    project_tree::projects,
+                ))
+                // Module views have their own controls and tab order outside the tree.
+                .child(when(
+                    || !store::module_sidebar_sections().is_empty(),
+                    || {
+                        scroll()
+                            .max_h(relative(0.45))
+                            .child(factory_ui_common::module_slots::module_sidebar_sections())
+                    },
+                )),
         )
         .child(when(
             || store::active_view() == ActiveView::WorkQueue,
@@ -894,824 +834,126 @@ fn sidebar_agent_slots_summary() -> impl IntoElement {
         )
 }
 
-fn sidebar_dashboard_item() -> impl IntoElement {
-    let is_active = || store::active_view() == ActiveView::Dashboard;
+fn sidebar_item(
+    destination: ActiveView,
+    title: &'static str,
+    icon: impl IntoElement,
+) -> nsh_base::ButtonElement {
+    let selected = move || store::active_view() == destination;
     button()
-        .test_id("sidebar-dashboard-btn")
-        .accessibility_label("Dashboard")
-        .on_press(store::open_dashboard)
-        .rounded(px(7.0))
+        .selected(selected)
+        .rounded(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(9.0))
+        .px(px(10.0))
+        .h(px(35.0))
         .hover(|s| s.bg(palette::sidebar_hover_bg()))
+        .selected_style(|s| s.bg(palette::nav_active_bg()))
         .active(|s| s.opacity(0.85))
+        .child(icon)
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(9.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(7.0))
-                .bg(move || {
-                    if is_active() {
-                        palette::nav_active_bg()
-                    } else {
-                        AdaptiveColor::TRANSPARENT
-                    }
-                })
-                .child(icons::dashboard(move || {
-                    if is_active() {
+            text(title)
+                .flex_1()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::MEDIUM)
+                .style_when(selected, |s| s.font_weight(FontWeight::SEMIBOLD))
+                .text_color(move || {
+                    if selected() {
                         palette::nav_active_fg()
                     } else {
-                        palette::text_secondary()
+                        palette::text_primary()
                     }
-                }))
-                .child(
-                    text("Dashboard")
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if is_active() {
-                                palette::nav_active_fg()
-                            } else {
-                                palette::text_primary()
-                            }
-                        }),
-                ),
+                }),
         )
+}
+
+fn sidebar_tint(destination: ActiveView) -> AdaptiveColor {
+    if store::active_view() == destination {
+        palette::nav_active_fg()
+    } else {
+        palette::text_secondary()
+    }
+}
+
+fn sidebar_dashboard_item() -> impl IntoElement {
+    sidebar_item(
+        ActiveView::Dashboard,
+        "Dashboard",
+        icons::dashboard(|| sidebar_tint(ActiveView::Dashboard)),
+    )
+    .test_id("sidebar-dashboard-btn")
+    .accessibility_label("Dashboard")
+    .on_press(store::open_dashboard)
 }
 
 fn sidebar_inbox_item() -> impl IntoElement {
-    let is_active = || store::active_view() == ActiveView::Inbox;
-    button()
-        .test_id("sidebar-inbox-btn")
-        .on_press(store::open_inbox)
-        .rounded(px(7.0))
-        .hover(|s| s.bg(palette::sidebar_hover_bg()))
-        .active(|s| s.opacity(0.85))
-        .child(
+    sidebar_item(
+        ActiveView::Inbox,
+        "Inbox",
+        icons::inbox(|| sidebar_tint(ActiveView::Inbox)),
+    )
+    .test_id("sidebar-inbox-btn")
+    .accessibility_label(|| {
+        Some(SharedString::from(format!(
+            "Inbox, {} pending",
+            store::pending_inbox_count()
+        )))
+    })
+    .on_press(store::open_inbox)
+    .child(when(
+        || store::pending_inbox_count() > 0,
+        || {
+            let selected = || store::active_view() == ActiveView::Inbox;
             view()
-                .flex_row()
+                .min_w(px(22.0))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded_full()
                 .items_center()
-                .justify_between()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(7.0))
                 .bg(move || {
-                    if is_active() {
-                        palette::nav_active_bg()
+                    if selected() {
+                        palette::nav_active_fg()
                     } else {
-                        AdaptiveColor::TRANSPARENT
+                        palette::badge_orange_bg()
                     }
                 })
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.0))
-                        .child(icons::inbox(move || {
-                            if is_active() {
-                                palette::nav_active_fg()
+                    text(|| store::pending_inbox_count().to_string())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .tabular_nums()
+                        .text_color(move || {
+                            if selected() {
+                                palette::nav_active_bg()
                             } else {
-                                palette::text_secondary()
+                                palette::nav_active_fg()
                             }
-                        }))
-                        .child(
-                            text("Inbox")
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || {
-                                    if is_active() {
-                                        palette::nav_active_fg()
-                                    } else {
-                                        palette::text_primary()
-                                    }
-                                }),
-                        ),
+                        }),
                 )
-                .child(when(
-                    || store::pending_inbox_count() > 0,
-                    move || {
-                        view()
-                            .min_w(px(22.0))
-                            .px(px(7.0))
-                            .py(px(1.5))
-                            .rounded_full()
-                            .items_center()
-                            .justify_center()
-                            .bg(move || {
-                                if is_active() {
-                                    AdaptiveColor::new(rgba(0xFFFFFF38), rgba(0xFFFFFF38))
-                                } else {
-                                    palette::badge_orange_bg()
-                                }
-                            })
-                            .child(
-                                text(move || store::pending_inbox_count().to_string())
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .tabular_nums()
-                                    .text_color(palette::nav_active_fg()),
-                            )
-                    },
-                )),
-        )
+        },
+    ))
 }
 
 fn sidebar_machines_item() -> impl IntoElement {
-    let is_active = || store::active_view() == ActiveView::Machines;
-    button()
-        .test_id("sidebar-machines-btn")
-        .accessibility_label(move || {
-            let count = store::machines().len();
-            Some(SharedString::from(format!("Machines, {count} registered")))
-        })
-        .on_press(store::open_machines)
-        .rounded(px(7.0))
-        .hover(|s| s.bg(palette::sidebar_hover_bg()))
-        .active(|s| s.opacity(0.85))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(7.0))
-                .bg(move || {
-                    if is_active() {
-                        palette::nav_active_bg()
-                    } else {
-                        AdaptiveColor::TRANSPARENT
-                    }
-                })
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.0))
-                        .child(icons::machines(move || {
-                            if is_active() {
-                                palette::nav_active_fg()
-                            } else {
-                                palette::text_secondary()
-                            }
-                        }))
-                        .child(
-                            text("Machines")
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || {
-                                    if is_active() {
-                                        palette::nav_active_fg()
-                                    } else {
-                                        palette::text_primary()
-                                    }
-                                }),
-                        ),
-                )
-                .child(
-                    text(move || store::machines().len().to_string())
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .tabular_nums()
-                        .text_color(move || {
-                            if is_active() {
-                                palette::nav_active_fg()
-                            } else {
-                                palette::text_muted()
-                            }
-                        }),
-                ),
-        )
-}
-
-fn sidebar_project_row(id: ProjectId) -> impl IntoElement {
-    let is_selected = move || {
-        store::active_view() == ActiveView::Workspace && store::selected_project_id() == Some(id)
-    };
-    let is_expanded = move || store::is_project_expanded(id);
-
-    view()
-        .gap(px(2.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .child(
-                    button()
-                        .accessibility_label(move || {
-                            let name = store::project_by_id(id).map(|p| p.name).unwrap_or_default();
-                            Some(SharedString::from(if is_expanded() {
-                                format!("Collapse {name}")
-                            } else {
-                                format!("Expand {name}")
-                            }))
-                        })
-                        .on_press(move || store::toggle_project_expanded(id))
-                        .w(px(20.0))
-                        .h(px(24.0))
-                        .rounded(px(5.0))
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                        .child(dynamic(move || {
-                            if is_expanded() {
-                                icons::chevron_down(palette::text_muted()).into_element()
-                            } else {
-                                icons::chevron_right(palette::text_muted()).into_element()
-                            }
-                        })),
-                )
-                .child(
-                    button()
-                        .test_id(&format!("sidebar-project-{id}"))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .on_press(move || store::select_project(id))
-                        .rounded(px(7.0))
-                        .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                        .active(|s| s.opacity(0.8))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.5))
-                                .px(px(6.0))
-                                .py(px(5.5))
-                                .rounded(px(7.0))
-                                .bg(move || {
-                                    if is_selected() {
-                                        palette::nav_active_bg()
-                                    } else {
-                                        AdaptiveColor::TRANSPARENT
-                                    }
-                                })
-                                .child(icons::folder(move || {
-                                    if is_selected() {
-                                        palette::nav_active_fg()
-                                    } else {
-                                        let color = store::project_by_id(id)
-                                            .map(|p| ProjectColor::for_project_name(&p.name))
-                                            .unwrap_or(ProjectColor::Blue);
-                                        palette::project_color(color)
-                                    }
-                                }))
-                                // A long name is cut with an ellipsis at the sidebar's edge
-                                // (BRUK-237).
-                                .child(
-                                    text(move || {
-                                        store::project_by_id(id).map(|p| p.name).unwrap_or_default()
-                                    })
-                                    .shrink_and_truncate()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || {
-                                        if is_selected() {
-                                            palette::nav_active_fg()
-                                        } else {
-                                            palette::text_primary()
-                                        }
-                                    }),
-                                ),
-                        ),
-                ),
-        )
-        .child(when(is_expanded, move || sidebar_project_children(id)))
-}
-
-fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
-    let is_work_queue_active = move || {
-        store::active_view() == ActiveView::WorkQueue && store::selected_project_id() == Some(id)
-    };
-
-    let work_queue_test_id = format!("sidebar-work-queue-{id}");
-
-    view()
-        .pl(px(10.0))
-        .pb(px(4.0))
-        .gap(px(3.0))
-        .child(
-            button()
-                .test_id(&work_queue_test_id)
-                .accessibility_label(move || {
-                    let name = store::project_by_id(id).map(|p| p.name).unwrap_or_default();
-                    Some(SharedString::from(format!("Work queue for {name}")))
-                })
-                .on_press(move || store::open_work_queue_for_project(id))
-                .rounded(px(7.0))
-                .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                .active(|s| s.opacity(0.85))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .px(px(9.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(move || {
-                            if is_work_queue_active() {
-                                palette::nav_active_bg()
-                            } else {
-                                AdaptiveColor::TRANSPARENT
-                            }
-                        })
-                        .child(
-                            view()
-                                .flex_shrink_0()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(icons::work_queue(move || {
-                                    if is_work_queue_active() {
-                                        palette::nav_active_fg()
-                                    } else {
-                                        palette::text_secondary()
-                                    }
-                                }))
-                                .child(
-                                    text("Work queue")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || {
-                                            if is_work_queue_active() {
-                                                palette::nav_active_fg()
-                                            } else {
-                                                palette::text_primary()
-                                            }
-                                        }),
-                                ),
-                        )
-                        // The issue tracker and how many issues are queued. Too long for the
-                        // row, it's cut in its middle, so the count at its end still shows
-                        // (BRUK-237).
-                        .child(
-                            text(move || {
-                                let q = store::work_queue_for_project(id);
-                                let tracker = q.tracker_short_label();
-                                if tracker.is_empty() || q.source_rules.len() > 1 {
-                                    q.active_queue_count().to_string()
-                                } else {
-                                    format!("{tracker} · {}", q.active_queue_count())
-                                }
-                            })
-                            .test_id(&format!("sidebar-work-queue-{id}-badge"))
-                            .shrink_and_truncate_middle()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .tabular_nums()
-                            .text_color(move || {
-                                if is_work_queue_active() {
-                                    palette::nav_active_fg()
-                                } else {
-                                    palette::text_muted()
-                                }
-                            }),
-                        ),
-                ),
-        )
-        .child({
-            let is_workflows_active = move || {
-                store::active_view() == ActiveView::Workflows
-                    && store::selected_project_id() == Some(id)
-            };
-            let workflows_test_id = format!("sidebar-workflows-{id}");
-
-            button()
-                .test_id(&workflows_test_id)
-                .accessibility_label(move || {
-                    let name = store::project_by_id(id).map(|p| p.name).unwrap_or_default();
-                    Some(SharedString::from(format!("Workflows for {name}")))
-                })
-                .on_press(move || store::open_workflows_for_project(id))
-                .rounded(px(7.0))
-                .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                .active(|s| s.opacity(0.85))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .px(px(9.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(move || {
-                            if is_workflows_active() {
-                                palette::nav_active_bg()
-                            } else {
-                                AdaptiveColor::TRANSPARENT
-                            }
-                        })
-                        .child(
-                            view()
-                                .flex_shrink_0()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(icons::workflow_branch(14.0, move || {
-                                    if is_workflows_active() {
-                                        palette::nav_active_fg()
-                                    } else {
-                                        palette::text_secondary()
-                                    }
-                                }))
-                                .child(
-                                    text("Workflows")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || {
-                                            if is_workflows_active() {
-                                                palette::nav_active_fg()
-                                            } else {
-                                                palette::text_primary()
-                                            }
-                                        }),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_shrink(1.0)
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                // Runs held before a step (BRUK-105), as visibly as they are
-                                // anywhere else, cut with an ellipsis before the count when it's
-                                // too long for the row (BRUK-237).
-                                .child(dynamic(move || {
-                                    let Some((state, count)) = store::held_runs_for_project(id)
-                                    else {
-                                        return view().into_element();
-                                    };
-                                    text(format!("{count} {}", state.label().to_lowercase()))
-                                        .test_id(&format!("sidebar-workflows-{id}-held"))
-                                        .shrink_and_truncate()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .tabular_nums()
-                                        .text_color(if is_workflows_active() {
-                                            palette::nav_active_fg()
-                                        } else {
-                                            palette::pill_warning_text()
-                                        })
-                                        .into_element()
-                                }))
-                                .child(
-                                    text(move || {
-                                        store::workflows_overview_for_project(id)
-                                            .workflows
-                                            .len()
-                                            .to_string()
-                                    })
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .tabular_nums()
-                                    .text_color(move || {
-                                        if is_workflows_active() {
-                                            palette::nav_active_fg()
-                                        } else {
-                                            palette::text_muted()
-                                        }
-                                    }),
-                                ),
-                        ),
-                )
-        })
-        .child(dynamic(move || {
-            let queue = store::work_queue_for_project(id);
-            let active_view = store::active_view();
-            let active_key = store::active_workflow_run_key();
-            let active_run = store::active_workflow_run();
-            let mut list = view().gap(px(1.5));
-            for wf in &queue.workflows {
-                let wf_name = wf.name.clone();
-                let wf_click = wf_name.clone();
-                let slug = wf_name
-                    .to_ascii_lowercase()
-                    .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
-                let wf_test_id = format!("sidebar-workflow-{id}-{slug}");
-                let is_active = active_view == ActiveView::WorkflowRun
-                    && active_key.0 == queue.project_name
-                    && active_key.1 == wf_name;
-                let running = queue.running_count_for_workflow(&wf.name);
-                let show_running_ring = is_active
-                    && matches!(
-                        active_run.execution_state,
-                        RunExecutionState::Running | RunExecutionState::Paused
-                    );
-
-                let held = store::held_runs_for_workflow(id, &wf.name);
-                let trailing: AnyElement = if show_running_ring {
-                    icons::status_running(palette::nav_active_fg()).into_element()
-                } else if let Some((state, count)) = held {
-                    // Runs held before a step (BRUK-105), as visibly as a failed one.
-                    text(if count == 1 {
-                        state.label().to_owned()
-                    } else {
-                        format!("{count} {}", state.label().to_lowercase())
-                    })
-                    .test_id(&format!("{wf_test_id}-held"))
-                    // Cut with an ellipsis rather than leave the workflow's name no room
-                    // (BRUK-237).
-                    .shrink_and_truncate()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_active {
-                        palette::nav_active_fg()
-                    } else {
-                        palette::pill_warning_text()
-                    })
-                    .into_element()
-                } else if wf.has_failed_run {
-                    text("Failed")
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_active {
-                            palette::nav_active_fg()
-                        } else {
-                            palette::destructive_text()
-                        })
-                        .into_element()
-                } else if running > 0 {
-                    text(format!("{running} running"))
-                        .text_size(px(10.5))
-                        .tabular_nums()
-                        .text_color(if is_active {
-                            palette::nav_active_fg()
-                        } else {
-                            palette::text_muted()
-                        })
-                        .into_element()
-                } else {
-                    view().into_element()
-                };
-
-                list = list.child(
-                    button()
-                        .test_id(&wf_test_id)
-                        .accessibility_label(format!("Workflow {wf_name}"))
-                        .on_press(move || store::open_project_workflow(id, &wf_click))
-                        .rounded(px(6.5))
-                        .hover(move |s| {
-                            if is_active {
-                                s
-                            } else {
-                                s.bg(palette::sidebar_hover_bg())
-                            }
-                        })
-                        .active(|s| s.opacity(0.85))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(6.5))
-                                .bg(if is_active {
-                                    palette::nav_active_bg()
-                                } else {
-                                    AdaptiveColor::TRANSPARENT
-                                })
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(SIDEBAR_WORKFLOW_NAME_MIN_WIDTH))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(7.0))
-                                        .child(icons::workflow_branch(
-                                            12.5,
-                                            if is_active {
-                                                palette::nav_active_fg()
-                                            } else {
-                                                palette::text_muted()
-                                            },
-                                        ))
-                                        .child(
-                                            text(wf_name)
-                                                .flex_1()
-                                                .shrink_and_truncate()
-                                                .text_size(px(12.0))
-                                                .font_weight(if is_active {
-                                                    FontWeight::MEDIUM
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .text_color(if is_active {
-                                                    palette::nav_active_fg()
-                                                } else {
-                                                    palette::text_primary()
-                                                }),
-                                        ),
-                                )
-                                .child(trailing),
-                        ),
-                );
-            }
-            list
-        }))
-        .child({
-            let is_chats_active = move || {
-                store::active_view() == ActiveView::Chat && store::selected_project_id() == Some(id)
-            };
-            let chats_test_id = format!("sidebar-chats-{id}");
-            button()
-                .test_id(&chats_test_id)
-                .accessibility_label(move || {
-                    let name = store::project_by_id(id).map(|p| p.name).unwrap_or_default();
-                    Some(SharedString::from(format!("Chats for {name}")))
-                })
-                .on_press(move || store::open_chats_for_project(id))
-                .rounded(px(7.0))
-                .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                .active(|s| s.opacity(0.85))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .px(px(9.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(move || {
-                            if is_chats_active() {
-                                palette::nav_active_bg()
-                            } else {
-                                AdaptiveColor::TRANSPARENT
-                            }
-                        })
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(icons::chat_bubbles(14.0, move || {
-                                    if is_chats_active() {
-                                        palette::nav_active_fg()
-                                    } else {
-                                        palette::text_secondary()
-                                    }
-                                }))
-                                .child(
-                                    text("Chats")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || {
-                                            if is_chats_active() {
-                                                palette::nav_active_fg()
-                                            } else {
-                                                palette::text_primary()
-                                            }
-                                        }),
-                                ),
-                        )
-                        .child(dynamic(move || {
-                            let (total, running) = store::chat_counts_for_project(id);
-                            let color = if is_chats_active() {
-                                palette::nav_active_fg()
-                            } else {
-                                palette::text_muted()
-                            };
-                            if running > 0 {
-                                icons::status_running(if is_chats_active() {
-                                    palette::nav_active_fg()
-                                } else {
-                                    palette::link_blue()
-                                })
-                                .into_element()
-                            } else {
-                                text(total.to_string())
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .tabular_nums()
-                                    .text_color(color)
-                                    .into_element()
-                            }
-                        })),
-                )
-        })
-        .child({
-            let is_run_history_active = move || {
-                store::active_view() == ActiveView::RunHistory
-                    && store::selected_project_id() == Some(id)
-            };
-            let run_history_test_id = format!("sidebar-run-history-{id}");
-            button()
-                .test_id(&run_history_test_id)
-                .accessibility_label(move || {
-                    let name = store::project_by_id(id).map(|p| p.name).unwrap_or_default();
-                    Some(SharedString::from(format!("Run history for {name}")))
-                })
-                .on_press(move || store::open_run_history_for_project(id))
-                .rounded(px(6.5))
-                .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                .active(|s| s.opacity(0.8))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .px(px(9.0))
-                        .py(px(5.0))
-                        .rounded(px(6.5))
-                        .bg(move || {
-                            if is_run_history_active() {
-                                palette::nav_active_bg()
-                            } else {
-                                AdaptiveColor::TRANSPARENT
-                            }
-                        })
-                        .child(
-                            view()
-                                .flex_shrink_0()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(icons::clock_progress(12.5, move || {
-                                    if is_run_history_active() {
-                                        palette::nav_active_fg()
-                                    } else {
-                                        palette::text_muted()
-                                    }
-                                }))
-                                .child(text("Run history").text_size(px(12.0)).text_color(
-                                    move || {
-                                        if is_run_history_active() {
-                                            palette::nav_active_fg()
-                                        } else {
-                                            palette::text_primary()
-                                        }
-                                    },
-                                )),
-                        )
-                        .child(
-                            view()
-                                .flex_shrink(1.0)
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                // Runs held before a step (BRUK-105), as the Workflows row marks
-                                // them.
-                                .child(dynamic(move || {
-                                    let Some((state, count)) = store::held_runs_for_project(id)
-                                    else {
-                                        return view().into_element();
-                                    };
-                                    text(format!("{count} {}", state.label().to_lowercase()))
-                                        .test_id(&format!("sidebar-run-history-{id}-held"))
-                                        .shrink_and_truncate()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .tabular_nums()
-                                        .text_color(if is_run_history_active() {
-                                            palette::nav_active_fg()
-                                        } else {
-                                            palette::pill_warning_text()
-                                        })
-                                        .into_element()
-                                }))
-                                // Runs going, or waiting for approval, as the Chats row marks
-                                // chats running; else how many runs the project has had.
-                                .child(dynamic(move || {
-                                    let counts = store::run_counts_for_project(id);
-                                    if counts.running + counts.needs_approval > 0 {
-                                        return view()
-                                            .test_id(&format!("sidebar-run-history-{id}-running"))
-                                            .child(icons::status_running(
-                                                if is_run_history_active() {
-                                                    palette::nav_active_fg()
-                                                } else {
-                                                    palette::link_blue()
-                                                },
-                                            ))
-                                            .into_element();
-                                    }
-                                    text(
-                                        store::work_queue_for_project(id)
-                                            .total_run_count()
-                                            .to_string(),
-                                    )
-                                    .text_size(px(11.0))
-                                    .tabular_nums()
-                                    .text_color(if is_run_history_active() {
-                                        palette::nav_active_fg()
-                                    } else {
-                                        palette::text_muted()
-                                    })
-                                    .into_element()
-                                })),
-                        ),
-                )
-        })
+    sidebar_item(
+        ActiveView::Machines,
+        "Machines",
+        icons::machines(|| sidebar_tint(ActiveView::Machines)),
+    )
+    .test_id("sidebar-machines-btn")
+    .accessibility_label(|| {
+        let count = store::machines().len();
+        Some(SharedString::from(format!("Machines, {count} registered")))
+    })
+    .on_press(store::open_machines)
+    .child(
+        text(|| store::machines().len().to_string())
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .tabular_nums()
+            .text_color(|| sidebar_tint(ActiveView::Machines)),
+    )
 }
 
 // --- Content Router ---------------------------------------------------------------------
@@ -1896,6 +1138,7 @@ fn status_banner() -> impl IntoElement {
         .child(
             text(move || store::status_message().unwrap_or_default())
                 .test_id("status-line-text")
+                .accessibility_live_region(|| nsh_core::LiveRegion::Polite)
                 .shrink_and_wrap()
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),

@@ -15,12 +15,12 @@
 use factory_config::PreferencesTab;
 use factory_module_api::{Capability, ModuleManifest, definitions::DefinitionsManifest};
 use factory_store::{self as store, ModuleInfo, ModulePane, ModulesPage};
+use factory_ui_common::controls::button;
 use factory_ui_common::settings_form::{
     SettingsForm, SettingsFormState, card, card_divider, row_label, secondary_button, switch,
     value_row,
 };
 use factory_ui_kit::{long_text::TextInRow, palette};
-use nsh_base::button;
 use nsh_core::prelude::*;
 
 /// A module's id as test ids carry it: its dots as dashes.

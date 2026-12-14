@@ -18,9 +18,9 @@ use factory_types::{
     AgentProviderId, DiffFileChange, DiffLineKind, ProjectSandboxMode, SubagentStatus,
     SubagentWait, current_unix_seconds, format_cost_cents,
 };
+use factory_ui_common::controls::{button, input, select};
 use nsh_base::{
-    SelectEvent, SelectItem, SelectValue, TextViewPart, TextViewParts, button, input, select,
-    text_view,
+    SelectEvent, SelectItem, SelectValue, TextViewPart, TextViewParts, text_view,
     text_view::{MarkdownOptions, TextViewLinks},
     tooltip,
 };
@@ -398,6 +398,7 @@ fn chat_list_row(
 
     button()
         .test_id(&format!("chat-row-{id}"))
+        .selected(is_active.clone())
         .accessibility_label(move || Some(SharedString::from(chat.get().title)))
         .on_press(move || store::select_chat(&id))
         .rounded(px(8.0))
@@ -3864,8 +3865,9 @@ fn chat_composer(
                         .py(px(7.0))
                         .child(attach_button())
                         .child(
-                            input()
+                            input("Chat message")
                                 .test_id("chat-composer-input")
+                                .accessibility_description("Return sends the message. Shift-Return starts a new line.")
                                 .multiline(true)
                                 .submit_behavior(SubmitBehavior::Submit)
                                 .auto_focus(true)

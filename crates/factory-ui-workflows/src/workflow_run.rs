@@ -8,13 +8,13 @@ use std::collections::BTreeSet;
 use factory_types::{
     DiffFileChange, DiffLineKind, GateChoice, SubagentStatus, SubagentWait, format_cost_micros,
 };
+use factory_ui_common::controls::{button, input};
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_workflows::{
     NodePath, RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus, StepTranscriptEntry,
     TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
     workflow_run::StepSubagentRun,
 };
-use nsh_base::{button, input};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -2550,7 +2550,7 @@ fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
                 .border_color(palette::border_color())
                 .bg(palette::card_bg())
                 .child(
-                    input()
+                    input("Steer this step")
                         .test_id("wf-run-steer-input")
                         .value(move || steer_draft.get())
                         .on_change(move |value: &str| steer_draft.set(value.to_owned()))

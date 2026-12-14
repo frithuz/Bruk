@@ -1,9 +1,9 @@
 //! One card per authored state, in a scrollable containment tree. Transition
 //! destinations are navigable links. A cycle can never expand another card.
 
+use factory_ui_common::controls::button;
 use factory_ui_kit::{long_text::TextInRow, palette};
 use factory_workflows::{NodePath, chart::diagram::Diagram};
-use nsh_base::button;
 use nsh_core::{
     element::{KeyOptions, on_key_with},
     keymap::When,

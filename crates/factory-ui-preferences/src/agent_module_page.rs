@@ -20,12 +20,12 @@ use factory_module_api::{
 };
 use factory_store::{self as store, AgentModulePage, InstallActivity, SignInActivity};
 use factory_types::AgentProviderId;
+use factory_ui_common::controls::{button, input};
 use factory_ui_common::settings_form::{
     SettingsForm, SettingsFormState, card, card_divider, notice_banner, primary_button,
     secondary_button, value_row,
 };
 use factory_ui_kit::{long_text::TextInRow, palette};
-use nsh_base::{button, input};
 use nsh_core::prelude::*;
 
 /// What the page keeps between redraws: text being typed and confirmations waiting. Create it
@@ -1093,7 +1093,7 @@ fn sign_in_method(
             .items_center()
             .gap(px(8.0))
             .child(
-                input()
+                input(format!("API key for {}", method.label))
                     .test_id(&id(provider, &format!("api-key-{}", method.id)))
                     .masked(true)
                     .value(move || {

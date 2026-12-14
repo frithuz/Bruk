@@ -2,8 +2,9 @@
 //! outgoing links. Duplicating work leaves consumers of the original alone.
 
 use super::*;
+use factory_ui_common::controls::select;
 use factory_workflows::{projection::Transition, registry::Site};
-use nsh_base::{SelectItem, SelectValue, select};
+use nsh_base::{SelectItem, SelectValue};
 
 fn destination(editor: &Editor, target: &str) -> Result<NodePath, Diagnostic> {
     let path = if target == "/" {

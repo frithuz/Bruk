@@ -1341,11 +1341,11 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
     // Switches save at once, and fields shown only when another is set appear.
     press_for(
         &mut app,
-        "role:button[Use a gateway]",
+        "role:switch[Use a gateway]",
         "id:prefs-claude-setting-gateway",
     );
     wait_for_saved(&mut app, &fake, "advanced", json!(true));
-    app.press("role:button[Fast mode]").unwrap();
+    app.press("role:switch[Fast mode]").unwrap();
     wait_for_saved(&mut app, &fake, "fast", json!(true));
 
     // Typed values are checked against the field before they're saved.
@@ -1405,7 +1405,7 @@ fn a_saved_value_the_agent_no_longer_offers_doesnt_stop_the_page_saving() {
     app.wait_for_within(HINT, WAIT).unwrap();
 
     // Another field saves, and the level stays.
-    app.press("role:button[Fast mode]").unwrap();
+    app.press("role:switch[Fast mode]").unwrap();
     wait_for_saved(&mut app, &fake, "fast", json!(true));
     assert_eq!(fake.saved().get("effort"), Some(&json!("extra_high")));
     assert!(app.shows(HINT));
@@ -1669,7 +1669,7 @@ fn checking_again_says_what_the_module_found_and_saves_it() {
 
     // Changing a setting asks the module again.
     let before = fake.state().status_calls;
-    app.press("role:button[Fast mode]").unwrap();
+    app.press("role:switch[Fast mode]").unwrap();
     wait_for_saved(&mut app, &fake, "fast", json!(true));
     wait_until(&mut app, "checking after the setting changed", || {
         fake.state().status_calls > before

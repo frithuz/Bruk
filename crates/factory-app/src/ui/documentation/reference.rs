@@ -1,5 +1,5 @@
 use factory_manual::{Link, citation, page};
-use nsh_base::button;
+use factory_ui_common::controls::button;
 use nsh_core::{
     element::{ClipboardWrite, set_clipboard_text, set_timeout},
     prelude::*,
