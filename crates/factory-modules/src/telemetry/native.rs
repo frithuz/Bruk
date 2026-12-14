@@ -226,6 +226,9 @@ impl Hub {
     }
 }
 fn read(stream: &mut TcpStream, path: &str) -> Option<(Kind, Vec<u8>)> {
+    // On macOS the peer inherits O_NONBLOCK from the listener. Deadlines
+    // only govern blocking reads, including a split header or body.
+    stream.set_nonblocking(false).ok()?;
     let end = Instant::now() + Duration::from_millis(500);
     let mut head = [0u8; 8192];
     let mut used = 0;

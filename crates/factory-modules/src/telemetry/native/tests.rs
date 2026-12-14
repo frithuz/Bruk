@@ -286,3 +286,29 @@ fn codex_keeps_only_relevant_ancestors_and_separates_title_threads() {
     assert_eq!(spans[4].operation, Operation::Title);
     assert!(spans.iter().all(|s| s.fields.session_id.is_none()));
 }
+
+#[test]
+fn split_native_request_respects_the_read_deadline_after_nonblocking_accept() {
+    use std::sync::mpsc;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    // macOS inherits the listener's mode. Reproduce that on every OS.
+    peer.set_nonblocking(true).unwrap();
+    client
+        .write_all(
+            b"POST /trace HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{",
+        )
+        .unwrap();
+    let (send, recv) = mpsc::channel();
+    let reader = thread::spawn(move || send.send(read(&mut peer, "/trace")).unwrap());
+    assert_eq!(
+        recv.recv_timeout(Duration::from_millis(20)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    client.write_all(b"}").unwrap();
+    let (kind, body) = recv.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    assert_eq!(kind, Kind::Claude);
+    assert_eq!(body, b"{}");
+    reader.join().unwrap();
+}
