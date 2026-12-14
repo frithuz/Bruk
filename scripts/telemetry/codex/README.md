@@ -36,3 +36,20 @@ and failed SSE after 200 failed the Bruk turn. Command exit 7 allowed a follow-u
 The test server's response model did not establish a served model or billed cost.
 These observations cover the stated local launch only. Enterprise enforcement,
 cloud accounts, live billing and other builds remain unverified.
+
+## Follow-up after the socket read fix
+
+We repeated the mixed series with the receiver from `b56b05f`, which applies
+the read deadline to accepted sockets on macOS. The same fixture and decoder
+produced 471 unique direct spans. Of 39 HTTP attempts, 23 primary or follow-up
+attempts and 13 titles reached their expected Bruk turn. Both repository
+override paths were present. The cancelled main request was the only
+unfinished path. Both disabled controls omitted trace context.
+
+The model fixture saw the repository document in all four override and
+disabled requests. The competing receiver stayed empty. No prompt, answer,
+tool result, error, repository or header canary appeared in the direct
+capture. The raw harness log did contain a synthetic error and must stay
+private. All four direct queues reported zero drops and retries. The native
+receiver counted 153 losses across the four groups, including rejected or
+unmatched records. These counters measure different stages of delivery.
