@@ -23,6 +23,11 @@ impl Subscription {
         use Operation::*;
         let f = &span.fields;
         let op = span.operation;
+        // The provider emits a second view of ACP tools and interactions.
+        // Only its model requests have no corresponding host operation.
+        if f.source == Some(Source::Native) && !matches!(op, ModelRequest | Title) {
+            return;
+        }
         let status = span.outcome;
         let provider = self.labels.bounded(&f.provider);
         let model = self.labels.bounded(&f.reported_model);

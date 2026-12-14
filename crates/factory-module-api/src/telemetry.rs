@@ -54,7 +54,7 @@ vocabulary!(Operation {
     MachineWait=>"wait.machine", Chat=>"chat.turn", Steering=>"chat.steer",
     Turn=>"agent.turn", Session=>"agent.session", Prompt=>"agent.prompt", Tool=>"agent.tool",
     Delegation=>"agent.child", Queue=>"wait.queue", ChildWait=>"wait.child",
-    Interaction=>"agent.interaction", ModelRequest=>"model.request", HttpAttempt=>"http.attempt",
+    Interaction=>"agent.interaction", ProviderDetail=>"agent.provider_detail", ModelRequest=>"model.request", HttpAttempt=>"http.attempt",
     Title=>"model.title", Usage=>"agent.usage", Recovery=>"workflow.recovery",
 });
 vocabulary!(Outcome { Success=>"success", Failure=>"failure", Cancelled=>"cancelled", Timeout=>"timeout",

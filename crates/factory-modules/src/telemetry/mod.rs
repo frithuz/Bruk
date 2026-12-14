@@ -4,6 +4,7 @@ mod delivery;
 pub use delivery::{DIRECT_METRICS, DIRECT_TRACES, Health, valid_endpoint};
 mod exporters;
 mod metrics;
+pub(crate) mod native;
 mod otlp;
 pub use exporters::{Offer, endpoint_host};
 mod settings;
@@ -31,6 +32,7 @@ struct Runtime {
     resource: Resource,
     routes: Mutex<Routes>,
     settings: Mutex<()>,
+    receiver: native::Receiver,
     redactors: Arc<ActiveRedactors>,
 }
 #[derive(Default)]
@@ -108,6 +110,7 @@ impl Telemetry {
             },
             routes: Mutex::default(),
             settings: Mutex::default(),
+            receiver: native::Receiver::default(),
         }))
     }
     pub fn resource(&self) -> &Resource {
@@ -250,6 +253,7 @@ impl Context {
                     + 1
             });
         Span {
+            launch: None,
             concurrency,
             parent: self,
             data: Some(Box::new(data)),
@@ -309,6 +313,7 @@ impl Subscription {
 /// another guard. An unexpected drop reports interruption, including unwind.
 #[derive(Debug)]
 pub struct Span {
+    launch: Option<native::Launch>,
     concurrency: Option<u64>,
     parent: Context,
     data: Option<Box<SpanData>>,
@@ -375,6 +380,9 @@ impl Span {
 }
 impl Drop for Span {
     fn drop(&mut self) {
+        if let Some(launch) = &self.launch {
+            launch.drain();
+        }
         if self.concurrency.is_some() {
             self.parent
                 .active_children

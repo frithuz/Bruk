@@ -403,10 +403,30 @@ impl AgentEvent {
     }
 }
 
+/// Host-owned parent and local OTLP trace receiver for one managed
+/// provider launch. Never put collector credentials or baggage here.
+pub struct NativeTrace {
+    pub endpoint: String,
+    pub traceparent: String,
+    pub tracestate: String,
+    pub resource: String,
+}
+
 /// How a session reports to the host. The host passes these to
 /// [`AgentProvider::open_session`](super::AgentProvider::open_session); every call can come from
 /// any thread.
 pub trait AgentSessionCallbacks: Send + Sync {
+    /// Request only after checking effective policy and launch isolation.
+    /// Pass the installed build versions. A refusal means host spans only.
+    fn native_trace(
+        &self,
+        _adapter: &str,
+        _runtime: &str,
+        _sdk: Option<&str>,
+    ) -> Option<NativeTrace> {
+        None
+    }
+
     /// Local correlation key for diagnostics, available before the agent assigns a session id.
     fn session_key(&self) -> Option<u64> {
         None

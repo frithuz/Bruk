@@ -704,6 +704,7 @@ struct CallbackState {
 /// What the module's session reports to: redacts events before they reach the sink, and answers
 /// permission requests from the session's mode.
 pub(crate) struct HostCallbacks {
+    native: Option<crate::telemetry::native::Launch>,
     sink: Arc<dyn SessionEventSink>,
     policy: PolicyContext,
     label: String,
@@ -902,6 +903,15 @@ impl HostCallbacks {
 }
 
 impl AgentSessionCallbacks for HostCallbacks {
+    fn native_trace(
+        &self,
+        adapter: &str,
+        runtime: &str,
+        sdk: Option<&str>,
+    ) -> Option<factory_module_api::agent::NativeTrace> {
+        self.native.as_ref()?.start(adapter, runtime, sdk)
+    }
+
     fn on_acp_stop(&self, reason: StopReason) {
         lock(&self.state).acp.stop = Some(reason);
     }
@@ -1781,6 +1791,9 @@ impl HostSession {
     ) -> Result<TurnOutcome, TurnError> {
         let inner = &self.inner;
         let mut operation = inner.trace.turn();
+        if let Some(launch) = &inner.callbacks.native {
+            launch.check_turn(&operation.context().context);
+        }
         let result = self.prompt_turn(request, cancel, &mut operation);
         observation::complete(operation, &result, self.went_quiet().is_some());
         result
@@ -2404,6 +2417,7 @@ impl ModuleHost {
         // clones of it are.
         request.activity.adopt(&self.clock);
         let callbacks = Arc::new(HostCallbacks {
+            native: turn.native_launch(agent.module_id.as_str(), descriptor.id.as_str()),
             sink,
             policy: PolicyContext::new(request.sandbox_mode, &request.working_dir)
                 .with_network_policy(request.network_policy.clone())
