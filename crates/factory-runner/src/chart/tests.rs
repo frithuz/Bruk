@@ -871,6 +871,13 @@ states:
     assert_eq!(attempts[0].outcome, End::Failure);
     assert_eq!(attempts[0].fields.exit_code, Some(7));
     assert_eq!(attempts[1].outcome, End::Success);
+    assert_eq!(attempts[1].fields.step_attempt, Some(2));
+    assert_eq!(attempts[1].fields.step_execution_id, attempts[1].parent_id);
+    assert!(root.fields.workflow_version.is_some());
+    assert_eq!(
+        attempts[1].fields.workflow_version,
+        root.fields.workflow_version
+    );
     assert_eq!(attempts[0].fields.step_id, attempts[1].fields.step_id);
     assert_ne!(attempts[0].context.span_id, attempts[1].context.span_id);
     assert_eq!(executed[1].fields.attempt, Some(2));

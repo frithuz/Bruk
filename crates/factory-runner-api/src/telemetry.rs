@@ -5,7 +5,7 @@ use factory_workflow_runtime::{checkpoint::RunTrace, journal::Journal};
 
 /// The durable run ID already distinguishes a rerun from a retry. Derive the
 /// same local identity even if a receiver has never acknowledged a single span.
-pub fn root(t: &Telemetry, run_id: &str, state: &RunTrace) -> Span {
+pub fn root(t: &Telemetry, run_id: &str, state: &RunTrace, source: &str) -> Span {
     let id = t.opaque("run", run_id);
     let mut span = t.resume(
         SpanContext {
@@ -18,12 +18,18 @@ pub fn root(t: &Telemetry, run_id: &str, state: &RunTrace) -> Span {
     span.restrict_routes(state.routes.clone());
     span.fields().run_id = Some(id);
     span.fields().workflow_id = Some(state.workflow_id.clone());
+    span.fields().workflow_version = Some(t.opaque("workflow.version", source));
     span
 }
 
 fn saved(t: &Telemetry, journal: &Journal) -> Option<Span> {
     let host = journal.checkpoint().host();
-    let mut span = root(t, journal.run_id(), host.trace.as_ref()?);
+    let mut span = root(
+        t,
+        journal.run_id(),
+        host.trace.as_ref()?,
+        &journal.checkpoint().frozen().workflow.source,
+    );
     span.fields().active_ns = Some(host.elapsed_ms.saturating_mul(1_000_000));
     Some(span)
 }

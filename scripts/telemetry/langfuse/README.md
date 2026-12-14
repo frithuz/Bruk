@@ -92,3 +92,39 @@ See the [v4 mapping](https://langfuse.com/integrations/native/opentelemetry/migr
 and [signal limits](https://langfuse.com/faq/all/opentelemetry-logs-metrics-span-links).
 The optional module needs only traces. Its display and pricing rules belong
 in the module, independent of host accounting and other destinations.
+
+## Production mapping
+
+Run `python3 verify_module.py` to compile the exporter and print the
+serialized metadata-only fixture. Add `--port 34554` for the same
+disposable project as above. The test sends children before roots and
+checks IDs, parents, levels, observation types, total tokens and prices
+through the observations API. The fixture uses synthetic clock offsets,
+models and IDs. No agent or model request runs.
+
+On 14 December 2026 Langfuse 4.98.0 accepted all 31 distinct observations.
+The signed-in viewer and the API agreed on the following results.
+
+| Trace | Viewer |
+| --- | --- |
+| Claude | One second, 240 tokens. The first step showed Error under a successful run. Its retry included a title, two foreground requests and one tool after duplicate suppression. |
+| Codex | 480 tokens. The lead accounted for 360 and the child for 120. Both HTTP attempts appeared and the retry showed Warning. |
+| Antigravity | 352 tokens on the turn. Two response events contributed no extra usage. Its session with the Codex turn showed 832 tokens. |
+| OpenRouter | The direct request showed 120 tokens and $0.012345. The unresolved request with a missing parent showed Warning and contributed no reported cost. |
+
+The production policy uses the accounting owner described in
+[Reconciling usage](../usage.md). A native request can arrive late or
+never reach the collector. For managed agents, `agent.turn` carries
+`usage_kind=turn_summary` and contributes once, even if the viewer also
+shows individual generations. Native request details, transcript events
+and background titles are informational. A direct module request owns
+its own generation report. The first replay's pricing control remains
+a separate experiment.
+
+The second replay tested the filters `level=ERROR` (one workflow step),
+`metadata.outcome=retry` (one HTTP attempt) and `model=bruk-synthetic`
+(one direct generation). Use observation metadata for reported and
+requested model names where the price is estimated or unknown. The
+receiver derives latency from the root's start and end timestamps.
+Use `step_execution_id`, `step_attempt` and `workflow_version` to compare
+executions, including a handled failure under a successful root.

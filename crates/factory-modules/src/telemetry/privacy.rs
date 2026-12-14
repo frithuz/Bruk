@@ -181,6 +181,8 @@ impl Telemetry {
                 for id in [
                     &mut f.run_id,
                     &mut f.workflow_id,
+                    &mut f.workflow_version,
+                    &mut f.step_execution_id,
                     &mut f.step_id,
                     &mut f.session_id,
                     &mut f.turn_id,

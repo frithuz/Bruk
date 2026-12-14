@@ -1,5 +1,7 @@
 //! An optional destination for traces already approved by the host. All
 //! connection state, credentials and HTTP requests stay in the module context.
+#[cfg(test)]
+mod fixtures;
 mod pane;
 mod wire;
 
@@ -218,6 +220,13 @@ impl Exporter for Langfuse {
         }
         let request = HttpRequest::post(&batch.destination.endpoint)
             .with_json(&wire::encode(batch, &connection.environment));
+        if request
+            .body
+            .as_ref()
+            .is_some_and(|v| v.len() > factory_module_api::exporter::MAX_BYTES)
+        {
+            return Ack::Rejected {};
+        }
         let Ok(request) = connection.authorize(ctx, request) else {
             return Ack::Unauthorized {};
         };

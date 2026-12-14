@@ -12,3 +12,4 @@ doctest = false
 factory-module-api.workspace = true
 http = "1"
 serde_json.workspace = true
+sha2.workspace = true

@@ -31,6 +31,7 @@ struct Fakes {
     reads: Mutex<Vec<String>>,
     sent: Mutex<Vec<String>>,
     traces: Mutex<Vec<Value>>,
+    direct: Mutex<Vec<Value>>,
 }
 
 impl Fakes {
@@ -64,6 +65,20 @@ impl HttpTransport for Fakes {
             "https://api.github.com/repos/acme/api/issues" => ("authorization", json!([])),
             "https://plan.example.com/api/me" => ("x-api-key", json!({"authenticated": true})),
             "https://plan.example.com/api/projects" => ("x-api-key", json!([])),
+            "http://127.0.0.1:4318/v1/traces" => {
+                assert!(
+                    headers
+                        .keys()
+                        .all(|k| !k.to_ascii_lowercase().contains("langfuse")
+                            && !k.eq_ignore_ascii_case("authorization"))
+                );
+                lock(&self.direct).push(serde_json::from_slice(request_body.unwrap()).unwrap());
+                return Ok(TransportResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: Box::new(Cursor::new("{}")),
+                });
+            }
             "https://us.cloud.langfuse.com/api/public/projects" => {
                 assert_eq!(_method, HttpMethod::Get);
                 assert!(request_body.is_none());
@@ -437,7 +452,23 @@ fn langfuse_only_uses_the_selected_key_and_live_project_grant() {
     let (_home, host, fakes) = fixture();
     let id = ModuleId::from_static(ID);
     let t = &host.telemetry;
+    let full = Capture {
+        prompts: true,
+        ..Default::default()
+    };
+    t.set_capture(full);
     let other = t.record("independent");
+    host.direct_otlp(
+        "http://127.0.0.1:4318/v1/traces",
+        "",
+        Grant {
+            traces: true,
+            capture: full,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
     fakes.put("selected", "sk-lf-original");
     assert!(host.exporter_offer(ID).unwrap().is_none());
     t.start(Operation::Chat).finish(Outcome::Success);
@@ -522,6 +553,18 @@ fn langfuse_only_uses_the_selected_key_and_live_project_grant() {
         1
     );
     let stored = host.module_settings(ID).unwrap();
+    let direct = lock(&fakes.direct);
+    let json = json!([other.records(), *direct]).to_string();
+    assert!(json.contains("private-prompt"));
+    assert!(!json.contains("langfuse") && !json.contains("sk-lf-"));
+    let root_id = &traces[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["spanId"];
+    assert!(direct.iter().any(|d| {
+        d["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| &s["spanId"] == root_id)
+    }));
     let serialized = json!([stored, other.records(), *traces]).to_string();
     assert!(!serialized.contains("sk-lf-") && !serialized.contains("private-prompt"));
     assert_eq!(other.spans().len(), 6);

@@ -143,7 +143,7 @@ def otlp(spans):
     return {"resourceSpans": [{"resource": resource, "scopeSpans": [scope]}]}
 
 
-def replay(port, traces, conversation):
+def client(port):
     # Never inherit a developer's Langfuse settings, follow redirects or use an HTTP proxy.
     secret = getpass.getpass("Disposable bruk554 project secret: ")
     headers = {
@@ -165,6 +165,11 @@ def replay(port, traces, conversation):
 
     if [p["id"] for p in api("projects")["data"]] != ["bruk554"]:
         sys.exit("Expected a key scoped to the disposable bruk554 project")
+    return api
+
+
+def replay(port, traces, conversation):
+    api = client(port)
     for index, spans in enumerate(batches(traces)):
         if index in (1, 4, 5):
             time.sleep(3)

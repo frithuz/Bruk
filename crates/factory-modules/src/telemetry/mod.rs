@@ -328,6 +328,9 @@ impl Span {
         context.inherited = Some(Arc::new(Fields {
             run_id: f.run_id.clone(),
             workflow_id: f.workflow_id.clone(),
+            workflow_version: f.workflow_version.clone(),
+            step_execution_id: f.step_execution_id.clone(),
+            step_attempt: f.step_attempt,
             step_id: f.step_id.clone(),
             session_id: f.session_id.clone(),
             turn_id: f.turn_id.clone(),

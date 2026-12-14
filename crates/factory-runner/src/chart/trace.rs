@@ -49,6 +49,9 @@ impl Trace {
                 workflow_id: String::new(),
                 routes: vec![],
             }),
+            previous.map_or(&request.workflow.source, |saved| {
+                &saved.checkpoint().frozen().workflow.source
+            }),
         );
         Self {
             state,
@@ -189,7 +192,10 @@ impl Trace {
                 .iter()
                 .filter(|visit| visit.work.id.path == work.id.path)
                 .count();
-            span.fields().attempt = Some(count.try_into().unwrap_or(u32::MAX));
+            let attempt = Some(count.try_into().unwrap_or(u32::MAX));
+            span.fields().attempt = attempt;
+            span.fields().step_attempt = attempt;
+            span.fields().step_execution_id = Some(span.context().context.span_id);
         }
         let action = step.as_ref().and_then(|s| {
             Some(s.child(match operation {
