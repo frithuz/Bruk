@@ -3,6 +3,7 @@
 mod delivery;
 pub use delivery::{DIRECT_METRICS, DIRECT_TRACES, Health, valid_endpoint};
 mod exporters;
+mod metrics;
 mod otlp;
 pub use exporters::{Offer, endpoint_host};
 mod privacy;
@@ -39,6 +40,7 @@ struct Routes {
 struct Subscription {
     generation: u64,
     grant: Grant,
+    labels: metrics::Labels,
     fingerprint: String,
     sink: Sink,
 }
@@ -146,6 +148,7 @@ impl Telemetry {
                 Subscription {
                     generation,
                     grant,
+                    labels: Default::default(),
                     fingerprint: self.opaque("sink", name),
                     sink: Sink::Recording(sink.clone()),
                 },
@@ -181,6 +184,7 @@ impl Telemetry {
             context,
             telemetry: self.clone(),
             area,
+            active_children: Arc::default(),
             inherited: None,
             restricted: None,
             generation,
@@ -197,6 +201,7 @@ pub struct Context {
     pub context: SpanContext,
     telemetry: Telemetry,
     area: Area,
+    active_children: Arc<std::sync::atomic::AtomicU64>,
     inherited: Option<Arc<Fields>>,
     restricted: Option<Arc<Vec<String>>>,
     generation: u64,
@@ -234,14 +239,16 @@ impl Context {
             fields: self.inherited.as_deref().cloned().unwrap_or_default(),
             events: vec![],
         };
+        let concurrency = (operation == Operation::Turn && data.fields.role == Some(Role::Child))
+            .then(|| {
+                self.active_children
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1
+            });
         Span {
+            concurrency,
             parent: self,
             data: Some(Box::new(data)),
-        }
-    }
-    pub fn metric(&self, metric: Metric) {
-        if metric.value.is_finite() && metric.end_ns >= metric.start_ns {
-            self.emit(Record::Metric(metric));
         }
     }
     fn permits(&self, s: &Subscription) -> bool {
@@ -251,7 +258,7 @@ impl Context {
                 .as_ref()
                 .is_none_or(|ids| ids.contains(&s.fingerprint))
     }
-    fn emit(&self, record: Record) {
+    fn emit(&self, record: Record, concurrency: Option<u64>) {
         let routes = lock(&self.telemetry.0.routes);
         for subscription in routes.sinks.values() {
             if !self.permits(subscription) {
@@ -259,12 +266,37 @@ impl Context {
             }
             let mut grant = subscription.grant;
             grant.capture = grant.capture.intersect(routes.capture);
+            if !grant.traces && !grant.metrics {
+                continue;
+            }
+            let traces = grant.traces;
+            // A metric-only grant inspects approved metadata inside the
+            // host. No trace or content reaches its queue.
+            if !traces {
+                grant.capture.prompts = false;
+                grant.capture.replies = false;
+                grant.capture.tool_inputs = false;
+                grant.capture.tool_outputs = false;
+                grant.traces = true;
+            }
             if let Some(approved) = self.telemetry.approved(self.area, &record, grant) {
-                match &subscription.sink {
-                    Sink::Recording(r) => lock(&r.0).push(approved),
-                    Sink::Queue(queue) => queue.send(approved),
+                if grant.metrics
+                    && let Record::Trace(data) = &approved
+                {
+                    subscription.measure(data, concurrency);
+                }
+                if traces {
+                    subscription.send(approved)
                 }
             }
+        }
+    }
+}
+impl Subscription {
+    fn send(&self, record: Record) {
+        match &self.sink {
+            Sink::Recording(r) => lock(&r.0).push(record),
+            Sink::Queue(queue) => queue.send(record),
         }
     }
 }
@@ -273,6 +305,7 @@ impl Context {
 /// another guard. An unexpected drop reports interruption, including unwind.
 #[derive(Debug)]
 pub struct Span {
+    concurrency: Option<u64>,
     parent: Context,
     data: Option<Box<SpanData>>,
 }
@@ -332,12 +365,17 @@ impl Span {
             data.end_ns = end_ns
                 .min(self.parent.telemetry.now_ns())
                 .max(data.start_ns);
-            self.parent.emit(Record::Trace(data));
+            self.parent.emit(Record::Trace(data), self.concurrency);
         }
     }
 }
 impl Drop for Span {
     fn drop(&mut self) {
+        if self.concurrency.is_some() {
+            self.parent
+                .active_children
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.close(Outcome::Interrupted)
     }
 }

@@ -409,6 +409,7 @@ impl ModuleHost {
         r.sinks.insert(
             id.into(),
             Subscription {
+                labels: Default::default(),
                 grant,
                 generation,
                 fingerprint,

@@ -101,6 +101,16 @@ impl Telemetry {
                     | "bruk.codex"
                     | "bruk.antigravity"
                     | "bruk.openrouter"
+                    | "claude-haiku-5-5"
+                    | "claude-sonnet-4-6"
+                    | "claude-opus-4-6"
+                    | "gpt-5.5"
+                    | "gpt-6.2-sol"
+                    | "gpt-6.2-astra"
+                    | "gpt-6.1-terra"
+                    | "gemini-3.8-flash"
+                    | "gemini-3.6-flash"
+                    | "gemini-4-neon"
             );
             // Model aliases and third-party IDs may include project names, URLs
             // and even API keys. Keep equality within a profile, never the text.
@@ -212,20 +222,6 @@ impl Telemetry {
                     host_content && c.tools && c.tool_outputs,
                 );
                 Some(Record::Trace(s))
-            }
-            Record::Metric(m) if grant.metrics && c.permits(area, m.operation) => {
-                if !c.native
-                    && matches!(
-                        m.operation,
-                        Operation::Interaction | Operation::HttpAttempt | Operation::Title
-                    )
-                {
-                    return None;
-                }
-                let mut m = m.clone();
-                self.label(&mut m.provider, "provider");
-                self.label(&mut m.model, "model");
-                Some(Record::Metric(m))
             }
             _ => None,
         }
