@@ -875,9 +875,29 @@ impl StepLogEntry {
     }
 }
 
+/// An in-process measurement scoped to one step execution. The host owns
+/// the parent, clock and export policy. Complete the HTTP operation as soon
+/// as the transport returns and the generation before validating step output.
+pub trait ModelRequest {
+    fn response(&mut self, status: Option<u16>, outcome: crate::telemetry::Outcome);
+    fn finish(
+        self: Box<Self>,
+        outcome: crate::telemetry::Outcome,
+        reported_model: Option<&str>,
+        usage: Option<UsageReport>,
+        incomplete: bool,
+    );
+}
+
 /// Where a running step's log lines go. Bruk redacts each line on its own, so don't split a
 /// value across lines. Closures `Fn(StepLogEntry)` are sinks too.
 pub trait StepLogSink: Send + Sync {
+    /// Start only for an actual model invocation. Ordinary log sinks and
+    /// calls without an approved operation context remain uninstrumented.
+    fn model_request(&self, _requested_model: &str) -> Option<Box<dyn ModelRequest + '_>> {
+        None
+    }
+
     fn log(&self, entry: StepLogEntry);
 
     fn info(&self, message: &str) {

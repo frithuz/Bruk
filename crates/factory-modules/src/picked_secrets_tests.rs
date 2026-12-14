@@ -56,7 +56,7 @@ impl HttpTransport for Fakes {
         _method: HttpMethod,
         url: &str,
         headers: &BTreeMap<String, String>,
-        _body: Option<&[u8]>,
+        request_body: Option<&[u8]>,
         _timeout: Option<Duration>,
     ) -> Result<TransportResponse, HttpError> {
         let (header, body) = match url.split('?').next().unwrap() {
@@ -75,10 +75,46 @@ impl HttpTransport for Fakes {
             .find(|(key, _)| key.eq_ignore_ascii_case(header))
             .unwrap();
         lock(&self.sent).push(credential.clone());
+        let (status, body) = if url.ends_with("/chat/completions") {
+            let request: Value = serde_json::from_slice(request_body.unwrap()).unwrap();
+            let usage = json!({"usage":{"prompt_tokens":12, "completion_tokens":5, "cost":0.000123,
+                "prompt_tokens_details":{"cached_tokens":2},"completion_tokens_details":{"reasoning_tokens":1}}});
+            let chunk =
+                json!({"model":"acme/served","choices":[{"delta":{"content":"private answer"}}]});
+            match request["model"].as_str().unwrap() {
+                "acme/stream" => (
+                    200,
+                    format!("data: {chunk}\n\ndata: {usage}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
+                ),
+                "acme/json" => (
+                    200,
+                    json!({"choices":[{"message":{"content":"Hi"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":4,"completion_tokens":2}})
+                    .to_string(),
+                ),
+                "acme/partial" => (
+                    200,
+                    format!("data: {chunk}\n\ndata: {usage}\n\ndata: broken\n\n"),
+                ),
+                "acme/refused" => (
+                    403,
+                    json!({"error":{"message":"private reason"}}).to_string(),
+                ),
+                "acme/cancelled" => return Err(HttpError::Cancelled),
+                "acme/timeout" => {
+                    return Err(HttpError::TimedOut {
+                        url: url.to_owned(),
+                    });
+                }
+                _ => (200, body.to_string()),
+            }
+        } else {
+            (200, body.to_string())
+        };
         Ok(TransportResponse {
-            status: 200,
+            status,
             headers: BTreeMap::new(),
-            body: Box::new(Cursor::new(body.to_string())),
+            body: Box::new(Cursor::new(body)),
         })
     }
 }
@@ -262,4 +298,112 @@ fn openrouter_workflow_inputs_cannot_choose_an_unapproved_key() {
             "Bearer openrouter-step",
         ],
     );
+}
+
+#[test]
+fn openrouter_records_only_completion_requests_under_their_own_step_attempts() {
+    use crate::telemetry::{Operation as Op, Outcome as End};
+    let (home, host, fakes) = fixture();
+    fakes.put("pane", "private-token");
+    let id = ModuleId::from_static(router::MODULE_ID);
+    let values = map(json!({"api_key": "pane", "default_model": router::DEFAULT_MODEL}));
+    host.save_module_settings(router::MODULE_ID, &values)
+        .unwrap();
+    host.set_picked_secret(&id, SettingsScope::Global, "settings/api_key", Some("pane"))
+        .unwrap();
+    let sink = host.telemetry.record("test");
+    host.invoke_module_setting_action(
+        router::MODULE_ID,
+        router::settings::TEST_CONNECTION,
+        &values,
+    )
+    .unwrap();
+    assert!(sink.spans().is_empty());
+
+    let run = host.telemetry.start(Op::Run);
+    let call = |model: &str, format: &str| {
+        let parent = run.child(Op::Module);
+        let request = StepRunRequest::new("ask", home.path())
+            .with_telemetry(parent.context())
+            .with_inputs(map(
+                json!({"model":model, "prompt":"private prompt", "output_format":format}),
+            ));
+        let outcome = host.run_step(
+            "bruk.openrouter/model_call",
+            request,
+            &|_| {},
+            &CancelToken::new(),
+        );
+        let id = parent.context().context.span_id;
+        parent.finish(if outcome.as_ref().is_ok_and(|o| o.is_success()) {
+            End::Success
+        } else {
+            End::Failure
+        });
+        (id, outcome)
+    };
+    let ((stream, outcome), (plain, json)) = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| call("acme/stream", "json"));
+        let plain = call("acme/json", "text");
+        (handle.join().unwrap(), plain)
+    });
+    let invalid = outcome.unwrap();
+    assert!(!invalid.is_success()); // The completed generation wasn't valid JSON.
+    assert_eq!(invalid.usage.unwrap().cost_micros, Some(123));
+    assert_eq!(json.unwrap().summary, "Hi");
+    let partial = call("acme/partial", "text").0;
+    let refused = call("acme/refused", "text").0;
+    let timeout = call("acme/timeout", "text").0;
+    let cancelled = call("acme/cancelled", "text").0;
+    run.finish(End::Success);
+    let spans = sink.spans();
+    let generations = spans
+        .iter()
+        .filter(|s| s.operation == Op::ModelRequest)
+        .collect::<Vec<_>>();
+    assert_eq!(generations.len(), 6);
+    let generation = |parent: &str| {
+        *generations
+            .iter()
+            .find(|s| s.parent_id.as_deref() == Some(parent))
+            .unwrap()
+    };
+    let streamed = generation(&stream);
+    assert_eq!(streamed.outcome, End::Success);
+    assert_eq!(
+        streamed.fields.requested_model,
+        Some(host.telemetry.opaque("model", "acme/stream"))
+    );
+    assert_eq!(
+        streamed.fields.reported_model,
+        Some(host.telemetry.opaque("model", "acme/served"))
+    );
+    let usage = streamed.fields.usage.as_ref().unwrap();
+    assert_eq!((usage.total_tokens(), usage.cost_micros), (17, Some(123)));
+    assert_eq!(generation(&plain).fields.reported_model, None);
+    assert_eq!(
+        generation(&plain)
+            .fields
+            .usage
+            .as_ref()
+            .unwrap()
+            .cost_micros,
+        None
+    );
+    assert!(generation(&partial).fields.incomplete);
+    assert_eq!(generation(&partial).outcome, End::Failure);
+    assert_eq!(generation(&refused).fields.http_status, Some(403));
+    assert_eq!(generation(&refused).outcome, End::Refused);
+    assert_eq!(generation(&timeout).outcome, End::Timeout);
+    assert_eq!(generation(&cancelled).outcome, End::Cancelled);
+    for request in generations {
+        let http = spans
+            .iter()
+            .find(|s| s.parent_id.as_ref() == Some(&request.context.span_id))
+            .unwrap();
+        assert_eq!(http.operation, Op::HttpAttempt);
+        assert!(http.fields.usage.is_none());
+        assert!(http.start_ns >= request.start_ns && http.end_ns <= request.end_ns);
+    }
+    assert!(!serde_json::to_string(&spans).unwrap().contains("private"));
 }

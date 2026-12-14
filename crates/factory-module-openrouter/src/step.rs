@@ -129,7 +129,7 @@ impl WorkflowStepHandler for ModelCall {
         };
 
         log.info(&format!("Asking {} through OpenRouter", call.model));
-        match api::complete(ctx, &key, &call, &request, cancel) {
+        match api::complete(ctx, &key, &call, &request, log, cancel) {
             Ok(completion) => {
                 notices::key_works(ctx, reference);
                 Ok(outcome(&call, completion, log))

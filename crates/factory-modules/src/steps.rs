@@ -16,8 +16,8 @@ use factory_module_api::{
     CancelToken, ModuleError, ModuleId, StepTypeId,
     settings::{SettingsMap, SettingsSchema},
     steps::{
-        StepExecOutcome, StepExecRequest, StepLogEntry, StepLogSink, StepTypeDescriptor,
-        WorkflowStepHandler, step_type_uses,
+        ModelRequest, StepExecOutcome, StepExecRequest, StepLogEntry, StepLogSink,
+        StepTypeDescriptor, WorkflowStepHandler, step_type_uses,
     },
     verification::{Evidence, OperationId, OperationVerifier},
 };
@@ -27,6 +27,7 @@ use crate::{
     HostError, ModuleHost, SessionEnvironment,
     host::{Busy, ModuleActivity, guard},
     log::ActiveRedactors,
+    telemetry::{Context, Operation, Outcome, Source, Span},
 };
 
 /// A step type a module that is on contributes, as the Workflow Editor offers it.
@@ -79,6 +80,7 @@ impl LoadedStepType {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct StepRunRequest {
+    telemetry: Option<Context>,
     /// The same durable key is used when recovering a lost result.
     pub operation_id: Option<OperationId>,
     pub run_id: String,
@@ -102,6 +104,7 @@ pub struct StepRunRequest {
 impl StepRunRequest {
     pub fn new(step_id: impl Into<String>, working_dir: impl Into<PathBuf>) -> Self {
         Self {
+            telemetry: None,
             operation_id: None,
             run_id: String::new(),
             step_id: step_id.into(),
@@ -115,6 +118,12 @@ impl StepRunRequest {
             environment: SessionEnvironment::new(),
             redactor: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_telemetry(mut self, parent: Context) -> Self {
+        self.telemetry = Some(parent);
+        self
     }
 
     #[must_use]
@@ -175,11 +184,57 @@ impl StepRunRequest {
 
 /// Passes a step's log lines on with every live secret removed.
 struct RedactingLog<'a> {
+    telemetry: Option<&'a Context>,
+    provider: &'a str,
     sink: &'a dyn StepLogSink,
     redactors: &'a ActiveRedactors,
 }
 
+struct Generation {
+    request: Span,
+    http: Option<Span>,
+}
+
+impl ModelRequest for Generation {
+    fn response(&mut self, status: Option<u16>, outcome: Outcome) {
+        if let Some(mut http) = self.http.take() {
+            self.request.fields().http_status = status;
+            http.fields().http_status = status;
+            http.finish(outcome);
+        }
+    }
+
+    fn finish(
+        mut self: Box<Self>,
+        outcome: Outcome,
+        reported_model: Option<&str>,
+        usage: Option<factory_module_api::agent::UsageReport>,
+        incomplete: bool,
+    ) {
+        let fields = self.request.fields();
+        fields.reported_model = reported_model.map(str::to_owned);
+        fields.usage = usage;
+        fields.incomplete = incomplete;
+        fields.provider_outcome = Some(outcome);
+        self.request.finish(outcome);
+    }
+}
+
 impl StepLogSink for RedactingLog<'_> {
+    fn model_request(&self, model: &str) -> Option<Box<dyn ModelRequest + '_>> {
+        let mut request = self.telemetry?.child(Operation::ModelRequest);
+        let fields = request.fields();
+        fields.provider = Some(self.provider.to_owned());
+        fields.requested_model = Some(model.to_owned());
+        fields.source = Some(Source::Module);
+        let mut http = request.child(Operation::HttpAttempt);
+        http.fields().source = Some(Source::Module);
+        Some(Box::new(Generation {
+            request,
+            http: Some(http),
+        }))
+    }
+
     fn log(&self, mut entry: StepLogEntry) {
         entry.message = self.redactors.redact(&entry.message);
         self.sink.log(entry);
@@ -335,6 +390,11 @@ impl ModuleHost {
             exec = exec.with_attempt(attempt);
         }
         let redacting = RedactingLog {
+            telemetry: request
+                .telemetry
+                .as_ref()
+                .filter(|c| c.belongs_to(&self.telemetry)),
+            provider: loaded.module_id.as_str(),
             sink: log,
             redactors: &self.shared.redactors,
         };

@@ -207,6 +207,10 @@ fn run_module_step(
         Some((_, dispatch)) => request.with_operation_id(dispatch.id),
         None => request,
     };
+    let request = match &env.telemetry {
+        Some(parent) => request.with_telemetry(parent.clone()),
+        None => request,
+    };
     let outcome = host.run_step(&uses, request, &log, env.control.agent_cancel());
     let lines = std::mem::take(
         &mut *lines

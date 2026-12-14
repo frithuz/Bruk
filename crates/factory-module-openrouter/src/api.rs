@@ -5,7 +5,8 @@ use factory_module_api::{
     agent::UsageReport,
     secret::SecretString,
     services::{HttpError, HttpRequest, HttpResponse, LogLevel, diagnostic_id},
-    steps::StepExecRequest,
+    steps::{StepExecRequest, StepLogSink},
+    telemetry::Outcome,
 };
 use serde_json::{Value, json};
 
@@ -273,6 +274,7 @@ pub(crate) fn complete(
     key: &SecretString,
     request: &ChatRequest,
     step: &StepExecRequest,
+    log: &dyn StepLogSink,
     cancel: &CancelToken,
 ) -> Result<Completion, ApiError> {
     let http = authorized(
@@ -283,7 +285,26 @@ pub(crate) fn complete(
     .with_timeout_secs(CALL_TIMEOUT_SECS)
     .with_max_bytes(MAX_REPLY_BYTES);
     let start = std::time::Instant::now();
+    let mut observation = log.model_request(&request.model);
     let response = ctx.http().send(http, cancel);
+    // The host returns a buffered body. Its arrival measures the full
+    // transfer. Parsing SSE chunks here cannot measure first-token latency.
+    let code = match &response {
+        Ok(r) => Some(r.status),
+        Err(HttpError::Status { status, .. }) => Some(*status),
+        _ => None,
+    };
+    let transport = match &response {
+        Ok(r) if r.is_success() => Outcome::Success,
+        Err(HttpError::Cancelled) => Outcome::Cancelled,
+        Err(HttpError::TimedOut { .. }) => Outcome::Timeout,
+        _ if matches!(code, Some(408 | 504)) => Outcome::Timeout,
+        _ if matches!(code, Some(401 | 402 | 403 | 429)) => Outcome::Refused,
+        _ => Outcome::Failure,
+    };
+    if let Some(span) = &mut observation {
+        span.response(code, transport);
+    }
     let status = match &response {
         Ok(response) => response.status.to_string(),
         Err(HttpError::Status { status, .. }) => status.to_string(),
@@ -291,15 +312,35 @@ pub(crate) fn complete(
         Err(HttpError::TimedOut { .. }) => "timeout".to_owned(),
         Err(_) => "no_response".to_owned(),
     };
-    let result = response.map_err(ApiError::Http).and_then(|response| {
+    let mut completion = Completion::default();
+    let parsed = response.map_err(ApiError::Http).and_then(|response| {
         if !response.is_success() {
             return Err(status_error(&response));
         }
         let text = response.text().map_err(|err| ApiError::Decode {
             message: err.to_string(),
         })?;
-        parse_completion(text)
+        read_completion(text, &mut completion)
     });
+    if let Some(span) = observation {
+        let result = match (&parsed, completion.finish_reason.as_deref()) {
+            (Err(_), _) if transport != Outcome::Success => transport,
+            (Err(_), _) | (_, Some("error")) => Outcome::Failure,
+            (_, Some("content_filter" | "refusal")) => Outcome::Refused,
+            (Ok(false), _) => Outcome::Unknown,
+            (Ok(true), _) => Outcome::Success,
+        };
+        span.finish(
+            result,
+            (!completion.model.is_empty()).then_some(completion.model.as_str()),
+            completion
+                .usage
+                .as_ref()
+                .map(|u| u.report(&completion.model)),
+            !matches!(parsed, Ok(true)) || completion.finish_reason.as_deref() == Some("length"),
+        );
+    }
+    let result = parsed.map(|_| completion);
     let usage = result
         .as_ref()
         .ok()
@@ -390,19 +431,28 @@ fn error_message(value: &Value) -> Option<String> {
 }
 
 /// Reads a reply: a stream of server-sent events, as asked for, or a whole JSON answer.
+#[cfg(test)]
 pub(crate) fn parse_completion(text: &str) -> Result<Completion, ApiError> {
-    let trimmed = text.trim_start();
     let mut completion = Completion::default();
+    read_completion(text, &mut completion)?;
+    Ok(completion)
+}
+
+/// Keep the last known usage even if a later event is malformed. The return
+/// value distinguishes a complete stream from one that ended mid-answer.
+fn read_completion(text: &str, completion: &mut Completion) -> Result<bool, ApiError> {
+    let trimmed = text.trim_start();
     if trimmed.starts_with('{') {
         let value: Value = serde_json::from_str(trimmed).map_err(|err| ApiError::Decode {
             message: err.to_string(),
         })?;
-        apply_chunk(&mut completion, &value)?;
-        return Ok(completion);
+        apply_chunk(completion, &value)?;
+        return Ok(true);
     }
 
     let mut data = String::new();
     let mut events = 0;
+    let mut done = false;
     // A blank line ends an event; the extra one ends the last if the stream doesn't.
     for line in text.lines().chain(std::iter::once("")) {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -412,13 +462,14 @@ pub(crate) fn parse_completion(text: &str) -> Result<Completion, ApiError> {
             }
             let event = std::mem::take(&mut data);
             if event.trim() == "[DONE]" {
+                done = true;
                 break;
             }
             events += 1;
             let value: Value = serde_json::from_str(&event).map_err(|err| ApiError::Decode {
                 message: format!("an event isn't JSON: {err}"),
             })?;
-            apply_chunk(&mut completion, &value)?;
+            apply_chunk(completion, &value)?;
             continue;
         }
         // Comments (`: OPENROUTER PROCESSING`) keep the connection alive; other fields aren't
@@ -435,7 +486,7 @@ pub(crate) fn parse_completion(text: &str) -> Result<Completion, ApiError> {
             message: "it has no reply in it".to_owned(),
         });
     }
-    Ok(completion)
+    Ok(done || completion.finish_reason.is_some())
 }
 
 /// Adds one event of a stream (or a whole answer) to `completion`: the first choice's text and
