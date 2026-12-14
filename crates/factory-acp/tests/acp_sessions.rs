@@ -569,8 +569,10 @@ fn after_turn_usage(
 #[test]
 fn a_cost_reported_after_the_answer_is_reported_on_its_own() {
     let agent = FakeAcpAgent::new().on_prompt(|turn| {
-        if turn.prompt_text() == "costly" {
-            turn.add_cost(0.5, 10, 100);
+        match turn.prompt_text().as_str() {
+            "costly" => turn.add_cost(0.5, 10, 100),
+            "free" => turn.add_cost(0.0, 20, 100),
+            _ => (),
         }
         FakeTurnEnd::end_turn()
     });
@@ -599,7 +601,9 @@ fn a_cost_reported_after_the_answer_is_reported_on_its_own() {
     assert_eq!(after.total_tokens(), 0);
     assert_eq!(session.cost_total_micros(), Some(750_000));
 
-    // Not counted again by the next turn, nor by one that has no cost of its own.
+    // Silence leaves the charge unknown. A fresh unchanged cumulative
+    // report establishes zero. Neither turn can inherit the late charge.
+    assert_eq!(cost("unreported"), None);
     assert_eq!(cost("free"), Some(0));
     assert_eq!(cost("costly"), Some(500_000));
     assert_eq!(after_turn_usage(&callbacks).len(), 1);
