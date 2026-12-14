@@ -166,6 +166,7 @@ fn fixture() -> (tempfile::TempDir, ModuleHost, Arc<Fakes>) {
             Arc::new(github::GitHubModule::new()),
             Arc::new(plan::ItsAPlanModule::new()),
             Arc::new(router::OpenRouterModule::new()),
+            #[cfg(feature = "langfuse")]
             Arc::new(factory_module_langfuse::Langfuse),
         ],
     );
@@ -445,6 +446,7 @@ fn openrouter_records_only_completion_requests_under_their_own_step_attempts() {
     assert!(!serde_json::to_string(&spans).unwrap().contains("private"));
 }
 
+#[cfg(feature = "langfuse")]
 #[test]
 fn langfuse_only_uses_the_selected_key_and_live_project_grant() {
     use crate::telemetry::{Capture, Grant, Operation, Outcome};

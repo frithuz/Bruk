@@ -162,6 +162,10 @@ jobs:
           read -r -a cargo_args <<< "$CARGO_ARGS"
           cargo nextest run "${cargo_args[@]}" --locked --no-fail-fast --no-tests=pass
 
+      - name: Test core telemetry without linking the optional exporter
+        if: contains(needs.plan.outputs.macos_test_args, 'factory-modules') || contains(needs.plan.outputs.macos_test_args, '--workspace')
+        run: cargo test --locked -p factory-modules --no-default-features --lib telemetry::
+
       - name: Check the desktop help server
         if: contains(needs.plan.outputs.macos_test_args, 'factory-app') || contains(needs.plan.outputs.macos_test_args, '--workspace')
         run: |

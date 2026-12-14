@@ -30,6 +30,7 @@ pub const BUILTIN_MODULE_IDS: &[&str] = &[
     factory_module_github::MODULE_ID,
     factory_module_itsaplan::MODULE_ID,
     factory_module_openrouter::MODULE_ID,
+    #[cfg(feature = "langfuse")]
     factory_module_langfuse::MODULE_ID,
 ];
 
@@ -53,6 +54,7 @@ pub fn offline_builtin_modules() -> Vec<Arc<dyn Module>> {
         Arc::new(factory_module_github::GitHubModule::new()),
         Arc::new(factory_module_itsaplan::ItsAPlanModule::new()),
         Arc::new(factory_module_openrouter::OpenRouterModule::new()),
+        #[cfg(feature = "langfuse")]
         Arc::new(factory_module_langfuse::Langfuse),
     ]
 }
@@ -102,6 +104,7 @@ mod tests {
                 "bruk.github",
                 "bruk.itsaplan",
                 "bruk.openrouter",
+                #[cfg(feature = "langfuse")]
                 "bruk.langfuse"
             ]
         );

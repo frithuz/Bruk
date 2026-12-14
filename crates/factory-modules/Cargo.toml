@@ -9,6 +9,10 @@ description = "The module host: loads Bruk's built-in modules, gives them host s
 doctest = false
 
 [features]
+# Exercise core telemetry without linking the optional exporter. The desktop
+# ships it in the module catalog with delivery disabled until approval.
+default = ["langfuse"]
+langfuse = ["dep:factory-module-langfuse"]
 # `factory_modules::testing`: Bruk's own agent modules with the fake ACP agent standing in for the
 # agents they install, for the end-to-end tests of the runner, chats and the app.
 testing = ["dep:factory-acp"]
@@ -34,7 +38,7 @@ factory-module-antigravity.workspace = true
 factory-module-github.workspace = true
 factory-module-itsaplan.workspace = true
 factory-module-openrouter.workspace = true
-factory-module-langfuse.workspace = true
+factory-module-langfuse = { workspace = true, optional = true }
 factory-module-protocol.workspace = true
 factory-secrets.workspace = true
 factory-types.workspace = true
