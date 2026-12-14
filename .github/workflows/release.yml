@@ -436,21 +436,11 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           keychain_path="${RUNNER_TEMP}/signing.keychain-db"
-          dmg_stage="${RUNNER_TEMP}/dmg-stage"
           dmg="dist/Bruk-${RELEASE_TAG}-macos-arm64.dmg"
 
-          rm -rf "$dmg_stage"
-          rm -f "$dmg"
-          mkdir -p "$dmg_stage" dist
-          ditto ".nsh/out/Bruk.app" "$dmg_stage/Bruk.app"
-          ln -s /Applications "$dmg_stage/Applications"
-          bash scripts/make-dmg-volume-icon.sh "assets/icon.png" "$dmg_stage/.VolumeIcon.icns"
-
-          # diskutil copies the staging folder's Finder flags to the volume root. Set the
-          # custom icon before creating the checksummed, read-only DMG to avoid a writable mount.
-          xcrun SetFile -a C "$dmg_stage"
-          xcrun SetFile -a V "$dmg_stage/.VolumeIcon.icns"
-          diskutil image create from --format UDZO --volumeName Bruk "$dmg_stage" "$dmg"
+          # The checksummed, read-only DMG with its Finder layout and volume icon, built
+          # without a writable mount, which this runner can't attach.
+          bash scripts/make-dmg.sh ".nsh/out/Bruk.app" "$dmg"
 
           codesign --force --timestamp \
             --sign "$SIGNING_IDENTITY" \
@@ -547,7 +537,6 @@ jobs:
         if: always()
         run: |
           security delete-keychain "${RUNNER_TEMP}/signing.keychain-db" 2>/dev/null || true
-          rm -rf "${RUNNER_TEMP}/dmg-stage"
           rm -f \
             "${RUNNER_TEMP}/cert.p12" \
             "${RUNNER_TEMP}/AuthKey.p8" \

@@ -131,6 +131,24 @@ an entry in the policy, and a host they drop needs its entry removed. `pnpm exec
 factory-app --test internet_access_policy` fails until the two agree. The agents, git and gh run as
 programs of their own, so their connections aren't Bruk's and the policy doesn't list them.
 
+## Disk image
+
+The release workflow builds the DMG with `scripts/make-dmg.sh`, which works on a local build too:
+`bash scripts/make-dmg.sh ".nsh/out/Bruk Dev.app" dist/Bruk.dmg` after `pnpm package`. Its window
+follows the app icon: Applications sits at the top as the icon's light, the icon's chevrons point
+up to it, and Bruk.app stands below as the trunk. `scripts/make-dmg-background.sh` draws the
+background, `scripts/make-dmg-layout.py` writes the `.DS_Store` that gives Finder the window's
+size, background and icon positions, and `make-dmg.sh` holds the layout both follow. Finder draws
+icon labels in black over a background picture, in Dark Mode too, so the picture stays light under
+them. Finder's path bar and status bar, which some people show in every window, cover the bottom of
+the window, so Bruk.app's label and the caption stay clear of it.
+
+The release runner can't attach a disk image, so the script mounts nothing. `hdiutil create
+-srcfolder` copies the staging folder into a raw HFS+ image, `.DS_Store` included, which `diskutil
+image create from` leaves out. It doesn't copy the folder's own custom icon flag, which the volume
+icon needs, so `scripts/set-dmg-volume-icon-flag.py` sets it on the image's root folder before
+diskutil compresses the image.
+
 ## Licenses
 
 `factory-licenses`' build script makes the notices Bruk › Licenses… shows and `<binary> license`
