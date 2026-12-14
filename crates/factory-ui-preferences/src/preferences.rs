@@ -2887,6 +2887,8 @@ fn slugify(value: &str) -> String {
 
 // --- Advanced Tab -----------------------------------------------------------------------
 
+mod telemetry;
+
 fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
     let ssh_sock_draft = signal(store::preferences().advanced.ssh_auth_sock);
     let apply_ssh_sock = move |value: &str| {
@@ -2977,6 +2979,7 @@ fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
                         ).suffix(text("days").pr(px(4.0)).text_size(px(11.5)).text_color(palette::text_muted())),
                     ))
             })
+            .child(telemetry::card())
             // The message, such as what Reset deleted, wraps in the room Reset leaves it,
             // and Reset stays whole beside it.
             .child(

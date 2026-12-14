@@ -44,6 +44,7 @@ mod secrets;
 mod shell;
 mod state;
 mod step_types;
+pub mod telemetry;
 mod updater;
 mod work_queue;
 mod workflow_editor;

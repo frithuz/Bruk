@@ -1,0 +1,639 @@
+//! The host owns the form and the saved grants. Neither the settings pane
+//! of an exporter nor its executable can approve itself.
+use super::*;
+use crate::{HostError, ModuleHost, secrets::HostSecretsService};
+use factory_module_api::{
+    ModuleError, ModuleId,
+    secret::SecretString,
+    services::{HttpMethod, SecretsService, SettingsScope},
+    settings::*,
+};
+use serde_json::{Value, json};
+
+const DIRECT: [(&str, &str); 2] = [("traces", DIRECT_TRACES), ("metrics", DIRECT_METRICS)];
+fn owner() -> ModuleId {
+    ModuleId::from_static("bruk.telemetry")
+}
+fn invalid(message: &str) -> HostError {
+    ModuleError::invalid_input(message).into()
+}
+fn on(map: &SettingsMap, key: &str) -> bool {
+    map.get(key).and_then(Value::as_bool) == Some(true)
+}
+fn text<'a>(map: &'a SettingsMap, key: &str) -> &'a str {
+    map.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+}
+
+#[derive(Clone, Default)]
+pub struct SettingsPage {
+    pub schema: SettingsSchema,
+    pub values: SettingsMap,
+    offers: Vec<Offer>,
+    profile: String,
+}
+
+fn choices(section: &mut SettingsSection, values: &mut SettingsMap, prefix: &str, rich: bool) {
+    for (key, label) in [
+        ("workflows", "Workflows"),
+        ("chats", "Chats"),
+        ("tools", "Tool activity"),
+        ("native", "Verified native spans"),
+        (
+            "transcript",
+            "Antigravity response usage from local transcripts",
+        ),
+        ("prompts", "Prompt text"),
+        ("replies", "Reply text"),
+        ("tool_inputs", "Tool inputs"),
+        ("tool_outputs", "Tool outputs"),
+    ] {
+        if !rich && !matches!(key, "workflows" | "chats" | "tools" | "native") {
+            continue;
+        }
+        let id = format!("{prefix}.{key}");
+        let default = matches!(key, "workflows" | "chats" | "tools");
+        section.items.push(
+            Field::new(&id, label, FieldKind::Bool)
+                .with_default(default)
+                .into(),
+        );
+        values.entry(id).or_insert(json!(default));
+    }
+}
+fn capture(map: &SettingsMap, prefix: &str) -> Capture {
+    let enabled = |key: &str| on(map, &format!("{prefix}.{key}"));
+    Capture {
+        workflows: enabled("workflows"),
+        chats: enabled("chats"),
+        tools: enabled("tools"),
+        native: enabled("native"),
+        transcript: enabled("transcript"),
+        prompts: enabled("prompts"),
+        replies: enabled("replies"),
+        tool_inputs: enabled("tool_inputs"),
+        tool_outputs: enabled("tool_outputs"),
+    }
+}
+fn grant(map: &SettingsMap, prefix: &str) -> Grant {
+    Grant {
+        traces: on(map, &format!("{prefix}.traces")),
+        metrics: on(map, &format!("{prefix}.metrics")),
+        capture: capture(map, prefix),
+    }
+}
+fn status(t: &Telemetry, id: &str) -> String {
+    match t.health(id) {
+        None => "Off".into(),
+        Some(h) => format!(
+            "{} · {} dropped · {} retries",
+            h.error.unwrap_or(if h.last_success_ns.is_some() {
+                "Delivered"
+            } else {
+                "Waiting for data"
+            }),
+            h.dropped,
+            h.retries
+        ),
+    }
+}
+
+impl ModuleHost {
+    fn telemetry_secrets(&self) -> HostSecretsService {
+        HostSecretsService::new(
+            owner(),
+            self.shared.secret_store.clone(),
+            &self.shared.secret_namespace,
+            self.shared.redactors.clone(),
+        )
+    }
+    fn telemetry_values(&self) -> Result<SettingsMap, HostError> {
+        let map = self.shared.settings.load(&owner(), SettingsScope::Global)?;
+        Ok(if text(&map, "profile") == self.binding() {
+            map
+        } else {
+            SettingsMap::new()
+        })
+    }
+    // A copied database, failed update or new endpoint must never point to
+    // an unrelated header. Only the random revision is stored in SQLite.
+    fn account(&self, map: &SettingsMap, signal: &str) -> Option<String> {
+        let revision = text(map, &format!("{signal}.key"));
+        let endpoint = text(map, &format!("{signal}.endpoint"));
+        (!revision.is_empty()).then(|| {
+            self.telemetry
+                .opaque(signal, &json!([endpoint, revision]).to_string())
+        })
+    }
+    fn binding(&self) -> String {
+        self.telemetry
+            .opaque("profile", &self.shared.secret_namespace)
+    }
+    fn offer_binding(&self, offer: &Offer) -> String {
+        self.telemetry.opaque(
+            &offer.module,
+            &json!([offer.destination, offer.signals]).to_string(),
+        )
+    }
+    pub fn telemetry_page(&self) -> Result<SettingsPage, HostError> {
+        let mut values = self.telemetry_values()?;
+        let mut host=SettingsSection::new("capture","OpenTelemetry")
+            .with_description("External delivery starts off. Both Bruk and the destination must allow each source. Claude and Codex need a verified local build for request detail. Antigravity provides ACP events and optional local transcript usage. OpenRouter reports chat usage directly. Organization-managed traffic is separate.")
+            .with_item(Field::new("enabled","Allow external delivery",FieldKind::Bool).with_default(false));
+        choices(&mut host, &mut values, "host", true);
+        let mut schema = SettingsSchema::new().with_section(host);
+        for (signal, id) in DIRECT {
+            let mut section=SettingsSection::new(signal,format!("OTLP/HTTP {signal}"))
+                .with_description(format!("Use HTTPS or a numeric loopback address ending in /v1/{signal}. Changing the endpoint clears its saved Authorization header."))
+                .with_item(Field::new(format!("{signal}.{signal}"),format!("Send {signal}"),FieldKind::Bool).with_default(false))
+                .with_item(Field::new(format!("{signal}.endpoint"),"Endpoint",FieldKind::text()))
+                .with_item(Field::new(format!("{signal}.environment"),"Environment",FieldKind::text()))
+                .with_item(InfoRow::new(format!("{signal}.health"),"Delivery",status(&self.telemetry,id)));
+            choices(&mut section, &mut values, signal, signal == "traces");
+            if self.account(&values, signal).is_some() {
+                section.items.push(
+                    Field::new(
+                        format!("{signal}.forget"),
+                        "Remove saved Authorization header",
+                        FieldKind::Bool,
+                    )
+                    .into(),
+                );
+            }
+            section.items.push(
+                SettingAction::new(
+                    format!("test-{signal}"),
+                    format!("Test {signal} with an empty batch"),
+                )
+                .into(),
+            );
+            schema.sections.push(section);
+        }
+        let mut offers = vec![];
+        for entry in self
+            .entries()
+            .into_iter()
+            .filter(|e| e.is_on() && e.manifest.contributions.exporter.is_some())
+        {
+            let id = entry.manifest.id.as_str();
+            let prefix = format!("module.{id}");
+            let mut section = SettingsSection::new(&prefix, &entry.manifest.name);
+            if let Ok(Some(offer)) = self.exporter_offer(id) {
+                let binding = self.offer_binding(&offer);
+                if text(&values, &format!("{prefix}.approved")) != binding {
+                    values.retain(|key, _| !key.starts_with(&format!("{prefix}.")));
+                }
+                section.description = Some(format!(
+                    "{} · {}",
+                    offer.destination.project, offer.destination.endpoint
+                ));
+                section.items.push(
+                    InfoRow::new(
+                        format!("{prefix}.health"),
+                        "Delivery",
+                        status(&self.telemetry, id),
+                    )
+                    .into(),
+                );
+                for (signal, supported) in [
+                    ("traces", offer.signals.traces),
+                    ("metrics", offer.signals.metrics),
+                ] {
+                    if supported {
+                        section.items.push(
+                            Field::new(
+                                format!("{prefix}.{signal}"),
+                                format!("Approve {signal}"),
+                                FieldKind::Bool,
+                            )
+                            .with_default(false)
+                            .into(),
+                        );
+                    }
+                }
+                choices(&mut section, &mut values, &prefix, offer.signals.traces);
+                offers.push(offer)
+            } else {
+                section.items.push(
+                    InfoRow::new(
+                        format!("{prefix}.missing"),
+                        "Off",
+                        "Set up this destination in Settings › Modules.",
+                    )
+                    .into(),
+                );
+            }
+            schema.sections.push(section)
+        }
+        Ok(SettingsPage {
+            schema,
+            values,
+            offers,
+            profile: self.binding(),
+        })
+    }
+
+    pub fn save_telemetry(
+        &self,
+        page: &SettingsPage,
+        keys: [SecretString; 2],
+    ) -> Result<(), HostError> {
+        let _guard = lock(&self.telemetry.0.settings);
+        if page.profile != self.binding() {
+            return Err(invalid("The active folder changed. Reopen OpenTelemetry."));
+        }
+        let previous = self.telemetry_values()?;
+        let mut next = page.schema.resolve(&page.values);
+        next.retain(|key, _| page.schema.field(key).is_some());
+        if !page.schema.check_values(&next).is_empty() {
+            return Err(invalid("Check the OpenTelemetry fields."));
+        }
+        let mut endpoints = std::collections::BTreeSet::new();
+        for (signal, _) in DIRECT {
+            let endpoint = text(&next, &format!("{signal}.endpoint"));
+            let enabled = on(&next, &format!("{signal}.{signal}"));
+            let env = text(&next, &format!("{signal}.environment"));
+            if (enabled || !endpoint.is_empty()) && !valid_endpoint(endpoint, signal == "traces") {
+                return Err(invalid("Check the OTLP address and its signal path."));
+            }
+            if env.len() > 64
+                || !env
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(invalid(
+                    "Use a short environment name with letters, digits, dots, underscores or hyphens.",
+                ));
+            }
+            if enabled {
+                endpoints.insert(endpoint.to_owned());
+            }
+        }
+        for offer in &page.offers {
+            let prefix = format!("module.{}", offer.module);
+            let access = grant(&next, &prefix);
+            if access.traces || access.metrics {
+                if !offer.allows(access)
+                    || self.exporter_offer(&offer.module)?.as_ref() != Some(offer)
+                {
+                    return Err(invalid(
+                        "The exporter changed. Refresh its details before approving.",
+                    ));
+                }
+                if !endpoints.insert(offer.destination.endpoint.clone()) {
+                    return Err(invalid("This address already receives telemetry."));
+                }
+                next.insert(
+                    format!("{prefix}.approved"),
+                    json!(self.offer_binding(offer)),
+                );
+            }
+        }
+        next.insert("profile".into(), json!(self.binding()));
+        for ((signal, _), key) in DIRECT.into_iter().zip(&keys) {
+            let field = format!("{signal}.endpoint");
+            let saved = format!("{signal}.key");
+            let forget = next.remove(&format!("{signal}.forget")) == Some(json!(true));
+            if !key.is_empty() {
+                if key.expose().contains(char::is_control)
+                    || key.expose().len() > 4096
+                    || text(&next, &field).is_empty()
+                {
+                    return Err(invalid("Check the Authorization header and endpoint."));
+                }
+                next.insert(saved, json!(Uuid::new_v4().simple().to_string()));
+            } else if !forget
+                && text(&next, &field) == text(&previous, &field)
+                && let Some(revision) = previous.get(&saved)
+            {
+                next.insert(saved, revision.clone());
+            }
+        }
+        let secrets = self.telemetry_secrets();
+        let mut created = Vec::new();
+        let save = || -> Result<(), HostError> {
+            for ((signal, _), key) in DIRECT.into_iter().zip(keys) {
+                if !key.is_empty()
+                    && let Some(id) = self.account(&next, signal)
+                {
+                    secrets.set(&id, "OpenTelemetry Authorization", &key)?;
+                    created.push(id);
+                }
+            }
+            self.shared
+                .settings
+                .save(&owner(), SettingsScope::Global, &next)?;
+            Ok(())
+        };
+        if let Err(error) = save() {
+            for id in created {
+                let _ = secrets.delete(&id);
+            }
+            return Err(error);
+        }
+        let applied = self.apply_delivery(&next, &previous);
+        for (signal, _) in DIRECT {
+            if let Some(old) = self.account(&previous, signal)
+                && self.account(&next, signal).as_ref() != Some(&old)
+            {
+                secrets.delete(&old)?;
+            }
+        }
+        applied
+    }
+
+    fn apply_delivery(&self, map: &SettingsMap, previous: &SettingsMap) -> Result<(), HostError> {
+        self.telemetry.set_capture(capture(map, "host"));
+        if !on(map, "enabled") || text(map, "profile") != self.binding() {
+            self.telemetry.stop_delivery();
+            return Ok(());
+        }
+        let mut failed = false;
+        for (signal, id) in DIRECT {
+            let access = grant(map, signal);
+            if !access.traces && !access.metrics {
+                self.telemetry.remove(id);
+                continue;
+            }
+            let env = format!("{signal}.environment");
+            let field = format!("{signal}.endpoint");
+            if self.telemetry.health(id).is_some()
+                && text(map, &env) == text(previous, &env)
+                && text(map, &field) == text(previous, &field)
+                && self.account(map, signal) == self.account(previous, signal)
+                && access == grant(previous, signal)
+            {
+                continue;
+            }
+            self.telemetry.remove(id);
+            let key = if let Some(account) = self.account(map, signal) {
+                match self.telemetry_secrets().get(&account) {
+                    Ok(Some(v)) => Some(v),
+                    _ => {
+                        failed = true;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            failed |= self
+                .direct_otlp(
+                    text(map, &format!("{signal}.endpoint")),
+                    text(map, &env),
+                    access,
+                    key,
+                )
+                .is_err();
+        }
+        for entry in self
+            .entries()
+            .into_iter()
+            .filter(|e| e.manifest.contributions.exporter.is_some())
+        {
+            let id = entry.manifest.id.as_str();
+            let prefix = format!("module.{id}");
+            let approval = format!("{prefix}.approved");
+            if grant(map, &prefix) != grant(previous, &prefix)
+                || text(map, &approval) != text(previous, &approval)
+            {
+                self.telemetry.remove(id)
+            }
+            if self.telemetry.health(id).is_none() {
+                failed |= self.activate_exporter(id, map).is_err();
+            }
+        }
+        if failed {
+            return Err(invalid(
+                "One or more destinations could not start. Check access and credentials.",
+            ));
+        }
+        Ok(())
+    }
+    fn activate_exporter(&self, id: &str, map: &SettingsMap) -> Result<(), HostError> {
+        let prefix = format!("module.{id}");
+        let access = grant(map, &prefix);
+        if on(map, "enabled")
+            && text(map, "profile") == self.binding()
+            && (access.traces || access.metrics)
+            && let Some(offer) = self.exporter_offer(id)?
+            && self.offer_binding(&offer) == text(map, &format!("{prefix}.approved"))
+        {
+            self.approve_exporter(&offer, access)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn restore_telemetry(&self) {
+        if let Ok(map) = self.telemetry_values()
+            && !map.is_empty()
+        {
+            let _ = self.apply_delivery(&map, &SettingsMap::new());
+        }
+    }
+    pub(crate) fn restore_exporter(&self, id: &str) {
+        if let Ok(map) = self.telemetry_values() {
+            let _ = self.activate_exporter(id, &map);
+        }
+    }
+    pub fn stop_telemetry(&self, reset: bool) -> Result<(), HostError> {
+        self.telemetry.stop_delivery();
+        let _guard = lock(&self.telemetry.0.settings);
+        self.telemetry.stop_delivery();
+        let previous = self.telemetry_values()?;
+        let mut map = if reset {
+            SettingsMap::new()
+        } else {
+            previous.clone()
+        };
+        map.insert("enabled".into(), json!(false));
+        self.shared
+            .settings
+            .save(&owner(), SettingsScope::Global, &map)?;
+        if reset {
+            self.telemetry.set_capture(Capture::default());
+            for (signal, _) in DIRECT {
+                if let Some(account) = self.account(&previous, signal) {
+                    self.telemetry_secrets().delete(&account)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn test_otlp(
+        &self,
+        page: &SettingsPage,
+        signal: &str,
+        key: SecretString,
+    ) -> Result<(), HostError> {
+        let field = format!("{signal}.endpoint");
+        let endpoint = text(&page.values, &field);
+        if page.profile != self.binding()
+            || key.expose().contains(char::is_control)
+            || key.expose().len() > 4096
+            || !matches!(signal, "metrics" | "traces")
+            || !valid_endpoint(endpoint, signal == "traces")
+        {
+            return Err(invalid("Check the endpoint and signal path."));
+        }
+        let mut headers = BTreeMap::from([("content-type".into(), "application/json".into())]);
+        let previous = self.telemetry_values()?;
+        if !key.is_empty() {
+            headers.insert("authorization".into(), key.into_inner());
+        } else if let Some(account) = self.account(&previous, signal)
+            && endpoint == text(&previous, &field)
+            && !on(&page.values, &format!("{signal}.forget"))
+        {
+            let value = self
+                .telemetry_secrets()
+                .get(&account)?
+                .ok_or_else(|| invalid("Re-enter the Authorization header."))?;
+            headers.insert("authorization".into(), value.into_inner());
+        }
+        let result = self.shared.transport.send(
+            HttpMethod::Post,
+            endpoint,
+            &headers,
+            Some(b"{}"),
+            Some(std::time::Duration::from_secs(4)),
+        );
+        match result.map(|r| r.status) {
+            Ok(200..=299) => Ok(()),
+            Ok(401 | 403) => Err(invalid("The receiver denied access. Check credentials.")),
+            Ok(_) => Err(invalid(
+                "The receiver rejected the empty batch. Check the endpoint.",
+            )),
+            Err(_) => Err(invalid(
+                "Cannot reach the receiver. Check the address and network.",
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MemorySettings, ModuleHostConfig};
+    use factory_secrets::MemoryStore;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    fn headers(auth: &str) -> [SecretString; 2] {
+        [SecretString::new(auth), SecretString::new("")]
+    }
+
+    #[test]
+    fn routes_survive_restart_but_never_move_headers_between_endpoints_or_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(MemorySettings::new());
+        let secrets = Arc::new(MemoryStore::new());
+        let open = |profile: &str| {
+            ModuleHost::start(
+                ModuleHostConfig::new(dir.path())
+                    .with_settings(settings.clone())
+                    .with_secret_store(secrets.clone(), profile),
+                vec![],
+            )
+        };
+        let host = open("a");
+        assert!(host.telemetry.route_ids().is_empty());
+        let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", receiver.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut conn, _) = receiver.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                let mut reader = BufReader::new(&conn);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                let head = head.to_lowercase();
+                let size = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .unwrap();
+                tx.send((head, serde_json::from_slice::<Value>(&body).unwrap()))
+                    .unwrap();
+            }
+        });
+        let received = || rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        let mut page = host.telemetry_page().unwrap();
+        let mut set = |k: &str, v: Value| {
+            page.values.insert(k.into(), v);
+        };
+        set("enabled", json!(true));
+        set("traces.traces", json!(true));
+        set("traces.endpoint", json!(format!("{base}/v1/metrics")));
+        assert!(host.save_telemetry(&page, headers("canary")).is_err());
+        page.values
+            .insert("traces.endpoint".into(), json!(format!("{base}/v1/traces")));
+        host.save_telemetry(&page, headers("Bearer canary"))
+            .unwrap();
+        assert_eq!(host.telemetry.route_ids().len(), 1);
+        let page = host.telemetry_page().unwrap();
+        assert!(!format!("{:?}", page.values).contains("canary"));
+        host.test_otlp(&page, "traces", SecretString::new(""))
+            .unwrap();
+        let (head, body) = received();
+        assert!(head.contains("authorization: bearer canary"));
+        assert_eq!(body, json!({}));
+        host.telemetry.stop_delivery();
+        let other = open("b");
+        assert!(other.telemetry.route_ids().is_empty());
+        assert!(other.save_telemetry(&page, headers("")).is_err());
+
+        let host = open("a");
+        assert_eq!(host.telemetry.route_ids().len(), 1);
+        let mut page = host.telemetry_page().unwrap();
+        page.values.insert("metrics.metrics".into(), json!(true));
+        page.values.insert(
+            "metrics.endpoint".into(),
+            json!(format!("{base}/v1/metrics")),
+        );
+        host.save_telemetry(&page, headers("")).unwrap();
+        assert_eq!(host.telemetry.route_ids().len(), 2);
+        let span = host.telemetry.start(Operation::Run);
+        let id = span.context().context.trace_id.clone();
+        span.finish(Outcome::Success);
+        let mut both = [received(), received()];
+        both.sort_by_key(|(head, _)| head.contains("/v1/traces"));
+        assert!(!both[0].0.contains("authorization"));
+        assert!(both[0].1.to_string().contains("bruk.operation.completed"));
+        assert!(both[1].0.contains("authorization: bearer canary"));
+        assert!(both[1].1.to_string().contains(&id));
+        page.values.insert(
+            "traces.endpoint".into(),
+            json!(format!("{base}/new/v1/traces")),
+        );
+        host.save_telemetry(&page, headers("")).unwrap();
+        host.test_otlp(&page, "traces", SecretString::new(""))
+            .unwrap();
+        let (head, _) = received();
+        assert!(head.starts_with("post /new/") && !head.contains("authorization"));
+        page.values.insert("traces.traces".into(), json!(false));
+        host.save_telemetry(&page, headers("")).unwrap();
+        assert_eq!(host.telemetry.route_ids().len(), 1);
+        host.telemetry
+            .start(Operation::Run)
+            .finish(Outcome::Success);
+        assert!(received().0.contains("/v1/metrics"));
+        host.stop_telemetry(false).unwrap();
+        assert!(host.telemetry.route_ids().is_empty());
+        assert!(open("a").telemetry.route_ids().is_empty());
+        server.join().unwrap();
+    }
+}

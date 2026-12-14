@@ -394,6 +394,9 @@ impl ModuleHost {
                 log::info!(target: "bruk::modules", "module.restarted id={}", self.shared.redactors.redact(id.as_str()));
             }
             drop(guard);
+            if native.package().manifest().contributions.exporter.is_some() {
+                self.restore_exporter(id.as_str());
+            }
             let host = Arc::downgrade(self);
             let module = Arc::downgrade(&native);
             let notify = changed.clone();

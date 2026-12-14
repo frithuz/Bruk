@@ -558,6 +558,7 @@ pub fn step_max_parallel_steps(delta: i32) {
 /// modules put it. A module that is turned off, or hasn't loaded yet, deletes what it keeps once
 /// it loads, before its agents show (BRUK-157), and the message says so.
 pub fn reset_preferences_to_defaults() {
+    crate::telemetry::perform(crate::telemetry::Action::Reset);
     let mut unreferenced: Vec<SecretId> = Vec::new();
     let agents = crate::agent_pages::agents_to_forget();
     let later = crate::agent_pages::agents_to_forget_later();

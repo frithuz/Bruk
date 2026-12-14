@@ -6,6 +6,8 @@ mod exporters;
 mod metrics;
 mod otlp;
 pub use exporters::{Offer, endpoint_host};
+mod settings;
+pub use settings::SettingsPage;
 mod privacy;
 use crate::{clock::SharedClock, lock, log::ActiveRedactors};
 pub use factory_module_api::telemetry::*;
@@ -28,6 +30,7 @@ struct Runtime {
     profile: [u8; 32],
     resource: Resource,
     routes: Mutex<Routes>,
+    settings: Mutex<()>,
     redactors: Arc<ActiveRedactors>,
 }
 #[derive(Default)]
@@ -104,6 +107,7 @@ impl Telemetry {
                 environment: None,
             },
             routes: Mutex::default(),
+            settings: Mutex::default(),
         }))
     }
     pub fn resource(&self) -> &Resource {

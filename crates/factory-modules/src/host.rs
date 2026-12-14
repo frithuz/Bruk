@@ -257,8 +257,8 @@ pub(crate) struct Shared {
     pub(crate) redactors: Arc<ActiveRedactors>,
     pub(crate) notifications: Arc<NotificationCenter>,
     pub(crate) settings: Arc<dyn SettingsBackend>,
-    secret_store: Arc<dyn SecretStore>,
-    secret_namespace: String,
+    pub(crate) secret_store: Arc<dyn SecretStore>,
+    pub(crate) secret_namespace: String,
     /// Permission questions waiting for people, across sessions.
     pub(crate) permissions: Arc<PermissionBroker>,
     pub(crate) transport: Arc<dyn HttpTransport>,
@@ -709,6 +709,7 @@ impl ModuleHost {
                 host.failures.push(failure);
             }
         }
+        host.restore_telemetry();
         host
     }
 
@@ -1329,6 +1330,9 @@ impl ModuleHost {
             }
             return Err(err);
         }
+        if enabled && entry.manifest.contributions.exporter.is_some() {
+            self.restore_exporter(module);
+        }
         log::info!(target: "bruk::modules", "module.switched id={id} on={enabled}");
         Ok(())
     }
@@ -1565,6 +1569,15 @@ impl ModuleHost {
         }
         let id = pane.ctx.module_id();
         let stored = self.shared.settings.load(id, SettingsScope::Global)?;
+        if self
+            .entry(module)?
+            .manifest
+            .contributions
+            .exporter
+            .is_some()
+        {
+            self.telemetry.remove(module);
+        }
         self.save_settings_fields(id, SettingsScope::Global, &schema, stored, own)
     }
 

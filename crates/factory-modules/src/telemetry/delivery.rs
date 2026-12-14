@@ -541,6 +541,35 @@ mod tests {
         }
     }
     #[test]
+    fn approve_one_module_without_configuring_direct_export() {
+        let (tx, rx) = mpsc::channel();
+        let dir = tempfile::tempdir().unwrap();
+        let host = ModuleHost::start(
+            ModuleHostConfig::new(dir.path()),
+            vec![Arc::new(TestModule("test.fast", tx))],
+        );
+        host.set_module_enabled("test.fast", true).unwrap();
+        let mut page = host.telemetry_page().unwrap();
+        page.values.insert("enabled".into(), json!(true));
+        page.values
+            .insert("module.test.fast.traces".into(), json!(true));
+        page.values
+            .insert("module.test.fast.chats".into(), json!(false));
+        host.save_telemetry(&page, [SecretString::new(""), SecretString::new("")])
+            .unwrap();
+        assert_eq!(host.telemetry.route_ids().len(), 1);
+        host.telemetry
+            .start(Operation::Chat)
+            .finish(Outcome::Success);
+        let run = host.telemetry.start(Operation::Run);
+        let id = run.context().context.trace_id;
+        run.finish(Outcome::Success);
+        assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), id);
+        host.set_module_enabled("test.fast", false).unwrap();
+        assert!(host.telemetry.route_ids().is_empty());
+        assert!(host.telemetry.capture().chats);
+    }
+    #[test]
     fn slow_module_does_not_block_retry_or_another_subscriber() {
         let (tx, rx) = mpsc::channel();
         let (slow_tx, slow) = mpsc::channel();
