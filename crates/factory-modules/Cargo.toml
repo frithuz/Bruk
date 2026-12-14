@@ -43,11 +43,15 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 uuid.workspace = true
+zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 # The fake ACP agent and each agent's sandbox mapping, for the permission policy's end-to-end tests.
 factory-acp.workspace = true
-tempfile.workspace = true

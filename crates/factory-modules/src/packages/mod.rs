@@ -16,6 +16,8 @@ use serde::Deserialize;
 use crate::BUILTIN_MODULE_IDS;
 
 mod access;
+mod copy;
+mod install;
 #[cfg(test)]
 mod tests;
 
@@ -140,7 +142,7 @@ pub fn inspect(directory: &Path) -> Result<Package, PackageFailure> {
     read_package(directory).map_err(|reason| PackageFailure::new(directory, reason))
 }
 
-fn read_package(directory: &Path) -> Result<Package, String> {
+fn read_package_file<T: serde::de::DeserializeOwned>(directory: &Path) -> Result<T, String> {
     check_directory(directory).map_err(|err| err.to_string())?;
     let path = directory.join("module.json");
     let file_error = |err| format!("Cannot read module.json: {err}");
@@ -148,7 +150,7 @@ fn read_package(directory: &Path) -> Result<Package, String> {
         return Err("module.json must be a regular file inside the package".into());
     }
     let mut bytes = Vec::new();
-    fs::File::open(path)
+    copy::open_regular(&path)
         .map_err(file_error)?
         .take(MAX_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -156,8 +158,11 @@ fn read_package(directory: &Path) -> Result<Package, String> {
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err("module.json exceeds the 8 MiB protocol frame limit".into());
     }
-    let PackageFile { hello, entrypoint } =
-        serde_json::from_slice(&bytes).map_err(|err| format!("Invalid module.json: {err}"))?;
+    serde_json::from_slice(&bytes).map_err(|err| format!("Invalid module.json: {err}"))
+}
+
+fn read_package(directory: &Path) -> Result<Package, String> {
+    let PackageFile { hello, entrypoint } = read_package_file(directory)?;
     let manifest = &hello.manifest;
     let id = manifest.id.as_str();
     if id == EXTERNAL_DIR || BUILTIN_MODULE_IDS.contains(&id) {

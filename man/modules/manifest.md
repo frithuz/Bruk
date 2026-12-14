@@ -41,3 +41,13 @@ Bruk reads packages from `<Bruk home>/modules/external/<module-id>/`. Inspection
 doesn't start the executable. A package that fails inspection has its own error
 and leaves other packages available. Keep writable files in the module's
 [storage](host-services.md) outside this folder so they survive replacement.
+
+For a ZIP, place `module.json` and its files at the archive root or inside one
+top-level folder. Use a ZIP tool that preserves Unix executable permissions.
+Include only regular files and directories. Bruk checks a staged copy before
+switching versions. It never runs an installer script.
+
+An update with the same ID can inherit trust even when it came from another
+author. Bruk doesn't verify publisher identity. Asking for more access, including
+another network host or the login shell's PATH, requires a new review. Removing
+a package removes its approval. Saved settings and data remain in the profile.
