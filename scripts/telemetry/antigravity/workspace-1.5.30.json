@@ -1,0 +1,40 @@
+{"version": "1.5.30", "workspaceHooks": {"cases": {
+  "broken": {"modelAttempts": 1, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [null], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "Stop", "hasError": true, "promptMarker": true, "reason": "ERROR", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]}
+  ]},
+  "cancel": {"modelAttempts": 1, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["cancelled"], "acpUsage": [null], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}]}
+  ]},
+  "fail": {"modelAttempts": 1, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [null], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "Stop", "hasError": true, "promptMarker": true, "reason": "ERROR", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]}
+  ]},
+  "lead": {"modelAttempts": 4, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [360], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "PreToolUse"}, {"name": "PostToolUse"}, {"name": "PostInvocation", "invocationNum": 0}, {"name": "PreInvocation", "invocationNum": 1}, {"name": "PreToolUse"}, {"name": "PostToolUse"}, {"name": "PostInvocation", "invocationNum": 1}, {"name": "PreInvocation", "invocationNum": 2}, {"name": "PostInvocation", "invocationNum": 2}, {"name": "Stop", "hasError": false, "promptMarker": true, "reason": "NO_TOOL_CALL", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]},
+    {"alias": "s2", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [120], "hooks": []}
+  ]},
+  "parallel": {"modelAttempts": 2, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [120], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "PostInvocation", "invocationNum": 0}, {"name": "Stop", "hasError": false, "promptMarker": true, "reason": "NO_TOOL_CALL", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]},
+    {"alias": "s2", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [120], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "PostInvocation", "invocationNum": 0}, {"name": "Stop", "hasError": false, "promptMarker": true, "reason": "NO_TOOL_CALL", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]}
+  ]},
+  "quota": {"modelAttempts": 9, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [null], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "Stop", "hasError": true, "promptMarker": true, "reason": "ERROR", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]}
+  ]},
+  "quote": {"modelAttempts": 1, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [120], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "PostInvocation", "invocationNum": 0}, {"name": "Stop", "hasError": false, "promptMarker": true, "reason": "NO_TOOL_CALL", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]}
+  ]},
+  "readonly": {"modelAttempts": 1, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [120], "hooks": []}
+  ]},
+  "reopen": {"modelAttempts": 2, "sessions": [
+    {"alias": "s1", "open": ["session/new", "session/resume"], "stop": ["end_turn", "end_turn"], "acpUsage": [120, 120], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "PostInvocation", "invocationNum": 0}, {"name": "Stop", "hasError": false, "promptMarker": true, "reason": "NO_TOOL_CALL", "executionNum": 0, "fullyIdle": true, "continuationActive": false}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "PostInvocation", "invocationNum": 0}, {"name": "Stop", "hasError": false, "promptMarker": true, "reason": "NO_TOOL_CALL", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]}
+  ]},
+  "retry": {"modelAttempts": 2, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [120], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "PostInvocation", "invocationNum": 0}, {"name": "Stop", "hasError": false, "promptMarker": true, "reason": "NO_TOOL_CALL", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]}
+  ]},
+  "tool": {"modelAttempts": 2, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [352], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "PreToolUse"}, {"name": "PostToolUse"}, {"name": "PostInvocation", "invocationNum": 0}, {"name": "PreInvocation", "invocationNum": 1}, {"name": "PostInvocation", "invocationNum": 1}, {"name": "Stop", "hasError": false, "promptMarker": true, "reason": "NO_TOOL_CALL", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]}
+  ]},
+  "toolcut": {"modelAttempts": 2, "sessions": [
+    {"alias": "s1", "open": ["session/new"], "stop": ["end_turn"], "acpUsage": [120], "hooks": [{"name": "SessionStart"}, {"name": "PreInvocation", "invocationNum": 0}, {"name": "PreToolUse"}, {"name": "PostToolUse"}, {"name": "PostInvocation", "invocationNum": 0}, {"name": "PreInvocation", "invocationNum": 1}, {"name": "Stop", "hasError": true, "promptMarker": true, "reason": "ERROR", "executionNum": 0, "fullyIdle": true, "continuationActive": false}]}
+  ]}
+}}}
