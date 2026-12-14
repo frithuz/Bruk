@@ -66,7 +66,8 @@ impl SessionTrace {
 }
 
 pub(super) fn capture_prompt(span: &mut Span, request: &PromptRequest, callbacks: &HostCallbacks) {
-    if span.context().captures(|c| c.prompts)
+    if request.content.len() == 1
+        && span.context().captures(|c| c.prompts)
         && let Some(PromptContent::Text { text }) = request.content.first()
     {
         // Attachments, copied files and system instructions are never prompt text.

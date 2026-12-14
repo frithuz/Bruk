@@ -94,6 +94,7 @@ pub struct Fields {
     pub workflow_id: Option<String>,
     pub step_id: Option<String>,
     pub session_id: Option<String>,
+    pub resume_requested: Option<bool>,
     pub turn_id: Option<String>,
     pub child_id: Option<String>,
     pub tool_id: Option<String>,

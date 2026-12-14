@@ -70,6 +70,7 @@ use factory_module_api::{
         ToolPolicy, UsageReport, UsageScope,
     },
 };
+use factory_modules::telemetry::{Operation, Outcome, Source, Span};
 use factory_modules::{
     ChildChange, ChildModels, ChildOutcome, ChildSignal, ChildSignedOut, HostError, HostSession,
     ModuleHost, NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent,
@@ -1178,11 +1179,14 @@ fn steer_running_turn(
     control: &ChatTurnControl,
     session: &HostSession,
     transcript: &mut TurnTranscript<'_>,
+    trace: &Span,
 ) -> bool {
     let mut messages = control.drain_messages().into_iter();
     while let Some(message) = messages.next() {
+        let steering = trace.child(Operation::Steering);
         match session.steer(&message) {
             Ok(()) => {
+                steering.finish(Outcome::Success);
                 log::info!(target: "bruk::chat", "chat.turn.steered chat_id={} chars={}", transcript.chat_id, message.chars().count());
                 transcript.close_blocks();
                 transcript.send(ChatEvent::Steered {
@@ -1190,6 +1194,7 @@ fn steer_running_turn(
                 });
             }
             Err(_) => {
+                steering.finish(Outcome::Refused);
                 log::info!(target: "bruk::chat", "chat.turn.message_queued chat_id={} reason=steering_rejected", transcript.chat_id);
                 let mut rest = vec![message];
                 rest.extend(messages);
@@ -1238,6 +1243,7 @@ pub(crate) fn run_module_turn(
     request: &ChatTurnRequest,
     control: &ChatTurnControl,
     tx: &mpsc::Sender<ChatEvent>,
+    trace: &mut Option<Span>,
 ) -> TurnResult {
     let provider = &request.provider;
     let chat_id = &request.session_id;
@@ -1258,6 +1264,15 @@ pub(crate) fn run_module_turn(
         Err(NoHost::Unavailable(reason)) => return Ok(failed(&reason)),
         Err(NoHost::NotProvided(why)) => return Ok(failed(&why.to_string())),
     };
+    // The host may just have become ready, or have changed while waiting.
+    if trace
+        .as_ref()
+        .is_some_and(|s| !s.context().belongs_to(&host.telemetry))
+        && let Some(previous) = trace.take()
+    {
+        previous.suspend();
+    }
+    let trace = trace.get_or_insert_with(|| crate::chat::chat_trace(request, &host.telemetry));
     let Some(agent) = host.agent(provider.as_str()) else {
         return Ok(failed(&format!("No agent module for {label} is loaded.")));
     };
@@ -1331,6 +1346,8 @@ pub(crate) fn run_module_turn(
     .with_redactor(Arc::clone(&redactor))
     .with_project_id(request.project_id)
     .with_chat_id(chat_id)
+    .with_telemetry(trace.context())
+    .with_agent_id(request.agent.as_deref().unwrap_or(provider.as_str()))
     .with_replay_history(false)
     .with_network_policy(request.sandbox_network.clone())
     .with_tool_policy(ToolPolicy::from(&bundle.tools))
@@ -1577,7 +1594,7 @@ pub(crate) fn run_module_turn(
             }
             if steering_open {
                 steering_open =
-                    steer_running_turn(control, &session, &mut transcript) || !turn_heard;
+                    steer_running_turn(control, &session, &mut transcript, trace) || !turn_heard;
             }
         }
         // Waits for whatever comes next, for as long as it takes, until the turn is being ended:
@@ -1759,6 +1776,14 @@ pub(crate) fn run_module_turn(
         )),
         (None, None) => failure,
     };
+    // These deltas belong to this closed session. The agent turn already
+    // owns the final main usage and each child owns its own usage.
+    for delta in &transcript.after_turn {
+        let mut usage = trace.child(Operation::Usage);
+        usage.fields().source = Some(Source::Module);
+        usage.fields().usage = Some(delta.clone());
+        usage.finish(Outcome::Success);
+    }
     transcript.turn_usage(usage.as_ref());
     let after_turn_cost = transcript.after_turn.iter().fold(0u64, |sum, usage| {
         sum.saturating_add(usage.cost_micros.unwrap_or(0))

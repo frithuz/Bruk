@@ -1900,6 +1900,24 @@ impl Drop for TurnEnded {
     }
 }
 
+/// A provider may rotate its own conversation ID on every reopen. Only
+/// Bruk's persisted ID groups these traces, within this profile.
+pub(crate) fn chat_trace(
+    request: &ChatTurnRequest,
+    host: &factory_modules::telemetry::Telemetry,
+) -> factory_modules::telemetry::Span {
+    use factory_modules::telemetry::{Operation, Role};
+    let mut root = host.start(Operation::Chat);
+    let fields = root.fields();
+    fields.session_id = Some(host.opaque("chat", &request.session_id));
+    fields.resume_requested = Some(request.resume_session_id.is_some());
+    fields.agent_id = request.agent.as_ref().map(|id| host.opaque("agent", id));
+    fields.provider = Some(request.provider.as_str().into());
+    fields.requested_model = request.model.clone();
+    fields.role = Some(Role::Lead);
+    root
+}
+
 /// Runs one chat turn on this thread, sending its events to `tx` from `TurnStarted` to
 /// `TurnFinished`, and returns how it ended.
 pub fn execute_chat_turn_blocking(
@@ -1922,10 +1940,27 @@ pub fn execute_chat_turn_blocking(
         request.worktree.is_some(),
     );
     let _ = tx.send(ChatEvent::TurnStarted);
-    let (status, error) = match run_chat_turn(request, control, tx) {
+    let mut trace = request
+        .agent_modules
+        .telemetry()
+        .map(|host| chat_trace(request, &host));
+    let (status, error) = match run_chat_turn(request, control, tx, &mut trace) {
         Ok(outcome) => outcome,
         Err(err) => (ChatSessionStatus::Failed, Some(err.to_string())),
     };
+    if let Some(root) = trace {
+        use factory_modules::telemetry::{Operation, Outcome};
+        if !lock(&control.shared.messages).is_empty() {
+            // Only the next actual send can start another trace.
+            root.child(Operation::Steering).finish(Outcome::Skipped);
+        }
+        root.finish(match status {
+            ChatSessionStatus::Idle => Outcome::Success,
+            ChatSessionStatus::Stopped => Outcome::Cancelled,
+            ChatSessionStatus::Failed => Outcome::Failure,
+            ChatSessionStatus::Running => Outcome::Interrupted,
+        });
+    }
     let elapsed_ms = started.elapsed().as_millis();
     // Error text is for the transcript. It can contain the agent's last stderr lines.
     let level = if status == ChatSessionStatus::Failed {
@@ -1946,6 +1981,7 @@ fn run_chat_turn(
     request: &ChatTurnRequest,
     control: &ChatTurnControl,
     tx: &mpsc::Sender<ChatEvent>,
+    trace: &mut Option<factory_modules::telemetry::Span>,
 ) -> Result<(ChatSessionStatus, Option<String>), ChatTurnError> {
     if request.prompt.trim().is_empty() && request.attachments.is_empty() {
         return Err(ChatTurnError::EmptyMessage);
@@ -1984,7 +2020,7 @@ fn run_chat_turn(
             return Ok((ChatSessionStatus::Stopped, None));
         }
     }
-    crate::chat_module::run_module_turn(request, control, tx)
+    crate::chat_module::run_module_turn(request, control, tx, trace)
 }
 
 /// Reports a server the agent failed to start: as a problem, and as the server's last error.

@@ -2159,6 +2159,7 @@ impl ModuleHost {
         let trace = SessionTrace::new(&self.telemetry, &request);
         let mut turn = trace.start(request.telemetry.as_ref());
         let mut startup = turn.child(Operation::Session);
+        startup.fields().resume_requested = request.resume_session_id.is_some().into();
         match self.open_session_inner(request, sink, cancel, trace, &mut turn) {
             Ok(session) => {
                 startup.fields().configured_model = turn.fields().configured_model.clone();

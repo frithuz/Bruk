@@ -24,6 +24,7 @@ use factory_module_api::{
         ToolKind, UsageReport, UsageScope, WorkspaceSideEffects,
     },
 };
+use factory_modules::telemetry::{Capture, Operation, Outcome};
 use factory_modules::{
     AgentModules, FakeClock, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer,
     PermissionPrompt, PromptSettled, STARTING_AGENTS, SubagentSettings,
@@ -973,6 +974,7 @@ fn messages_sent_while_it_works_reach_an_agent_that_can_be_steered() {
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
     let (host, rec) = fake_host(temp.path(), caps().with_steering(true), script);
+    let sink = host.telemetry.record("test");
     let req = request(temp.path(), modules(&host));
     let mut pushed = false;
     let (control, events) = run_spawned(req, |control, event| {
@@ -987,6 +989,20 @@ fn messages_sent_while_it_works_reach_an_agent_that_can_be_steered() {
     });
     assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
     assert_eq!(*lock(&rec.steered), ["check the tests too"]);
+    let spans = sink.spans();
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.operation == Operation::Steering && s.outcome == Outcome::Success)
+    );
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|s| s.operation == Operation::Prompt)
+            .count(),
+        1
+    );
+    assert!(!spans.iter().any(|s| s.operation == Operation::ModelRequest));
     assert!(control.take_messages().is_empty());
     assert_eq!(lock(&rec.prompts).len(), 1, "steered, not prompted again");
 
@@ -1023,6 +1039,7 @@ fn messages_an_agent_cant_take_mid_turn_wait_for_the_next_turn() {
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
     let (host, rec) = fake_host(temp.path(), caps(), script);
+    let sink = host.telemetry.record("test");
     let req = request(temp.path(), modules(&host));
     let release = Arc::clone(&rec);
     let (control, events) = run_spawned(req, |control, event| {
@@ -1033,6 +1050,11 @@ fn messages_an_agent_cant_take_mid_turn_wait_for_the_next_turn() {
     });
     assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
     assert!(lock(&rec.steered).is_empty());
+    assert!(
+        sink.spans()
+            .iter()
+            .any(|s| s.operation == Operation::Steering && s.outcome == Outcome::Skipped)
+    );
     assert!(
         !events
             .iter()
@@ -1107,6 +1129,7 @@ fn stop_cancels_the_turn_and_closes_the_session() {
         }
     });
     let (host, rec) = fake_host(temp.path(), caps(), script);
+    let sink = host.telemetry.record("test");
     let req = request(temp.path(), modules(&host));
     let started = Instant::now();
     let (_, events) = run_spawned(req, |control, event| {
@@ -1115,6 +1138,11 @@ fn stop_cancels_the_turn_and_closes_the_session() {
         }
     });
     assert_eq!(finished(&events), (ChatSessionStatus::Stopped, None));
+    assert!(
+        sink.spans()
+            .iter()
+            .any(|s| s.operation == Operation::Chat && s.outcome == Outcome::Cancelled)
+    );
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(rec.cancels.load(Ordering::SeqCst) >= 1);
     assert_eq!(rec.closes.load(Ordering::SeqCst), 1);
@@ -1276,10 +1304,32 @@ fn a_cost_reported_after_the_reply_counts_toward_the_chat() {
         ))
     });
     let (host, rec) = fake_host(temp.path(), caps(), script);
+    let sink = host.telemetry.record("test");
     let (status, events) = run(&request(temp.path(), modules(&host)));
     assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
     assert_eq!(rec.closes.load(Ordering::SeqCst), 1);
     assert_eq!(usage(&events), [(120, 12_500, true, false)]);
+    let spans = sink.spans();
+    let root = spans
+        .iter()
+        .find(|s| s.operation == Operation::Chat)
+        .unwrap();
+    let late = spans
+        .iter()
+        .find(|s| s.operation == Operation::Usage)
+        .unwrap();
+    assert_eq!(late.parent_id.as_ref(), Some(&root.context.span_id));
+    assert_eq!(
+        late.fields.usage.as_ref().unwrap().scope,
+        UsageScope::AfterTurn
+    );
+    assert_eq!(
+        spans
+            .iter()
+            .filter_map(|s| s.fields.usage.as_ref()?.cost_micros)
+            .sum::<u64>(),
+        12_500
+    );
     assert!(
         !notices(&events).iter().any(|note| note.contains("no cost")),
         "{events:#?}"
@@ -2579,4 +2629,112 @@ fn a_turn_that_changes_the_agents_settings_leaves_the_chat_a_change_to_settle() 
             .iter()
             .any(|event| matches!(event, ChatEvent::AgentSettingsChanged(_)))
     );
+}
+
+#[test]
+fn chat_traces_group_a_failed_reopen_and_retry_across_host_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn| {
+        turn.send(AgentEvent::message("private reply"));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, _) = fake_host(dir.path(), caps(), script.clone());
+    let prior = host.telemetry.record("first");
+    let req = request(dir.path(), modules(&host));
+    assert_eq!(run(&req).0, ChatSessionStatus::Idle);
+    let id = host.telemetry.opaque("chat", &req.session_id);
+    drop(req);
+    drop(host);
+    let check: Arc<OpenCheck> = Arc::new(|start| {
+        start
+            .resume_session_id
+            .as_deref()
+            .filter(|s| *s == "missing")
+            .map(|_| AgentError::other("stale"))
+    });
+    let (host, _) = fake_host_opening(dir.path(), caps(), script.clone(), Some(check));
+    let sink = host.telemetry.record("reopen");
+    let mut req = request(dir.path(), modules(&host));
+    req.resume_via_module = true;
+    req.resume_session_id = Some("missing".into());
+    assert_eq!(run(&req).0, ChatSessionStatus::Failed);
+    req.resume_session_id = Some("replaced".into());
+    assert_eq!(run(&req).0, ChatSessionStatus::Idle);
+    let spans: Vec<_> = prior.spans().into_iter().chain(sink.spans()).collect();
+    let roots: Vec<_> = spans
+        .iter()
+        .filter(|s| s.operation == Operation::Chat)
+        .collect();
+    assert_eq!(roots.len(), 3);
+    assert_eq!(roots[1].outcome, Outcome::Failure);
+    assert_ne!(roots[0].context.trace_id, roots[1].context.trace_id);
+    assert_ne!(roots[1].context.trace_id, roots[2].context.trace_id);
+    assert!(
+        spans
+            .iter()
+            .all(|s| s.fields.session_id.as_ref() == Some(&id))
+    );
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|s| s.operation == Operation::Prompt)
+            .count(),
+        2
+    );
+    let json = serde_json::to_string(&spans).unwrap();
+    for text in [
+        "chat-1",
+        "Explain the README",
+        "private reply",
+        "missing",
+        "replaced",
+    ] {
+        assert!(!json.contains(text), "{text}");
+    }
+    let other = tempfile::tempdir().unwrap();
+    let (second, _) = fake_host(other.path(), caps(), script);
+    assert_ne!(second.telemetry.opaque("chat", &req.session_id), id);
+}
+
+#[test]
+fn chat_traces_isolate_conversations_and_respect_chat_opt_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _) = fake_host(
+        dir.path(),
+        caps(),
+        Arc::new(|_| Ok(PromptOutcome::new(StopReason::EndTurn))),
+    );
+    let sink = host.telemetry.record("chat");
+    let first = request(dir.path(), modules(&host));
+    let mut second = request(dir.path(), modules(&host));
+    second.session_id = "chat-2".into();
+    std::thread::scope(|scope| {
+        for turn in [&first, &second] {
+            scope.spawn(move || assert_eq!(run(turn).0, ChatSessionStatus::Idle));
+        }
+    });
+    let spans = sink.spans();
+    let chats: Vec<_> = spans
+        .iter()
+        .filter(|s| s.operation == Operation::Chat)
+        .collect();
+    assert_eq!(chats.len(), 2);
+    assert_ne!(chats[0].fields.session_id, chats[1].fields.session_id);
+    for root in chats {
+        assert!(
+            spans
+                .iter()
+                .filter(|s| s.context.trace_id == root.context.trace_id)
+                .all(|s| s.fields.session_id == root.fields.session_id)
+        );
+    }
+    host.telemetry.set_capture(Capture {
+        chats: false,
+        ..Capture::default()
+    });
+    assert_eq!(run(&first).0, ChatSessionStatus::Idle);
+    host.telemetry
+        .start(Operation::Run)
+        .finish(Outcome::Success);
+    assert_eq!(sink.spans().len(), spans.len() + 1);
 }
