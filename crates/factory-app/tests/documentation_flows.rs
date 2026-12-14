@@ -299,20 +299,26 @@ fn outline_jumps_and_the_sidebar_fits_at_minimum_size() {
     app.press("id:docs-toggle-workflows").unwrap();
     app.press("id:docs-topic-workflows/statecharts").unwrap();
     app.press("id:docs-outline").unwrap();
-    app.wait_for("Approval and waiting cycles").unwrap();
-    app.press_key("down").unwrap();
-    app.press_key("down").unwrap();
+    app.wait_for("role:option[Approval and waiting cycles]")
+        .unwrap();
+    // The outline skips the page title. New sections can move the target down the list.
+    let page = factory_manual::page("workflows/statecharts").unwrap();
+    let index = page.headings[1..]
+        .iter()
+        .position(|heading| heading.id == "approval-and-waiting-cycles")
+        .expect("approval section in the workflow outline");
+    app.press_key("home").unwrap();
+    for _ in 0..index {
+        app.press_key("down").unwrap();
+    }
     app.press_key("enter").unwrap();
     app.settle();
-    let layout = Layout::of(app.screen());
-    let top = layout
-        .edges("id:docs-heading-approval-and-waiting-cycles")
-        .top;
-    let article = layout.edges("id:docs-article");
-    assert!(
-        (article.top..article.bottom).contains(&top),
-        "{top} {article:?}"
+    check_reference(
+        &mut app,
+        "bruk://manual/workflows/statecharts#approval-and-waiting-cycles",
     );
+    let layout = Layout::of(app.screen());
+    let article = layout.edges("id:docs-article");
     assert!(article.right <= 760.);
     layout.assert_within_sides("id:docs-outline", "id:docs-article");
 }
