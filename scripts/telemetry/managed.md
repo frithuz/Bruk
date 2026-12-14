@@ -1,10 +1,10 @@
 # Organization-managed traces
 
 **Claude Code and Codex enterprise trace parentage is unverified.**
-No authorized, disposable organization environment was available for
-[BRUK-608](https://plan.frithuz.dev/garbee/issue/BRUK-608). Neither provider
+[BRUK-608](https://plan.frithuz.dev/garbee/issue/BRUK-608) was canceled
+because no managed enterprise environment was available. Neither provider
 has demonstrated a combined Bruk and provider trace under enforced policy.
-Keep this claim open until the backend evidence below is available.
+Use the checklist below when a managed setup becomes available.
 
 The local runs on Apple silicon macOS used synthetic turns and loopback
 receivers. Here, a Bruk-managed launch means Bruk started the adapter.
@@ -45,8 +45,8 @@ administrator. Repeat each check for each provider and each policy.
    Record which spans remain visible, any missing parent and the
    independent Bruk outcome. Report a combined tree only for a verified
    path. Leave unsupported combinations unverified.
-5. Attach a redacted hierarchy and fallback record per provider to
-   BRUK-608. Use consistent aliases for IDs after checking the original
+5. Record a redacted hierarchy and fallback for each provider in the
+   test report. Use consistent aliases for IDs after checking the original
    values in the tenant. Include receipt counts for both streams and
    the competing receiver. Omit raw captures, prompts, endpoint URLs,
    tenant names, headers, keys and certificate material. Update the
