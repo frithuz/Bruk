@@ -218,16 +218,20 @@ fn licenses_are_one_stop_with_the_selected_notice_beside_them() {
     assert!(app.screen().selected(&last).unwrap());
 }
 
-fn selected_topic(app: &App, id: &str) -> bool {
-    let title = factory_manual::page(id).unwrap().title;
+fn selected_title(app: &App) -> Option<String> {
     let tree = app
         .screen()
         .accessibility(Some("role:tree[Contents]"))
         .unwrap()
         .unwrap();
     tree.children
-        .iter()
-        .any(|row| row.selected && row.name == title)
+        .into_iter()
+        .find(|row| row.selected)
+        .map(|row| row.name)
+}
+
+fn selected_topic(app: &App, id: &str) -> bool {
+    selected_title(app).as_deref() == Some(factory_manual::page(id).unwrap().title)
 }
 
 fn reader(tmp: &TempDir) -> App {
@@ -246,9 +250,18 @@ fn contents_are_one_tab_stop_and_arrows_select_and_disclose_nested_pages() {
         .unwrap();
     app.press_key("mod+f").unwrap();
     app.press_key("tab").unwrap();
-    app.press_key("down").unwrap();
-    assert!(selected_topic(&app, "projects"));
-    let projects = "role:treeitem[Projects and the Bruk folder]";
+    assert!(selected_topic(&app, "index"));
+    let page = factory_manual::page("projects").unwrap();
+    app.move_to(
+        "Contents",
+        "down",
+        page.title,
+        factory_manual::PAGES.len(),
+        selected_title,
+    )
+    .unwrap();
+    let projects = &format!("role:treeitem[{}]", page.title);
+    assert!(app.screen().selected(projects).unwrap());
     assert_eq!(
         app.screen().accessibility_state(projects).unwrap().expanded,
         Some(false)
@@ -258,14 +271,18 @@ fn contents_are_one_tab_stop_and_arrows_select_and_disclose_nested_pages() {
         app.screen().accessibility_state(projects).unwrap().expanded,
         Some(true)
     );
+    assert!(selected_topic(&app, page.id));
     app.press_key("right").unwrap();
-    let first = factory_manual::page("projects")
-        .unwrap()
-        .children()
-        .next()
-        .unwrap();
+    let first = page.children().next().unwrap();
     assert!(selected_topic(&app, first.id));
+    Layout::of(app.screen())
+        .assert_inside(&format!("id:docs-topic-{}", first.id), "id:docs-contents");
     app.press_key("left").unwrap();
+    assert!(selected_topic(&app, page.id));
+    assert_eq!(
+        app.screen().accessibility_state(projects).unwrap().expanded,
+        Some(true)
+    );
     app.press_key("left").unwrap();
     assert!(selected_topic(&app, "projects"));
     assert_eq!(
@@ -283,6 +300,27 @@ fn contents_reach_every_page_once_and_indexes_open_separately() {
     let mut app = reader(&tmp);
     assert!(app.shows("Managing modules"));
     assert!(app.shows("Building on Bruk"));
+    // Managing modules is promoted to the position of its link in the
+    // everyday topics, even though the catalog lists it under the API guide.
+    let index = factory_manual::page("index").unwrap();
+    let managing = factory_manual::page("modules/managing").unwrap();
+    let mut topics: Vec<_> = index.children().chain([managing]).collect();
+    topics.sort_by_cached_key(|p| {
+        index.links.iter().position(|link| {
+            matches!(index.resolve(link), factory_manual::Link::Manual(target, _) if target.id == p.id)
+        }).expect("top-level topic in the manual index")
+    });
+    let expected: Vec<_> = std::iter::once(index)
+        .chain(topics)
+        .map(|p| p.title)
+        .collect();
+    let tree = app
+        .screen()
+        .accessibility(Some("role:tree[Contents]"))
+        .unwrap()
+        .unwrap();
+    let actual: Vec<_> = tree.children.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(actual, expected);
     app.press("id:docs-topic-modules").unwrap();
     app.wait_for("id:docs-heading-writing-a-module").unwrap();
     assert!(

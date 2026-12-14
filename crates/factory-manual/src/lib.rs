@@ -112,8 +112,23 @@ mod tests {
     use super::*;
     #[test]
     fn catalog() {
+        use pulldown_cmark::{Event, Options, Parser, Tag};
+
         let index = page("index").unwrap();
-        assert_eq!(index.children().next().unwrap().id, "projects");
+        // Read the first link to each top-level page from the Markdown,
+        // independently of the generated catalog's traversal order.
+        let mut direct = Vec::new();
+        for event in Parser::new_ext(index.markdown, Options::ENABLE_TABLES) {
+            if let Event::Start(Tag::Link { dest_url, .. }) = event
+                && let Link::Manual(target, _) = index.resolve(&dest_url)
+                && target.id != index.id
+                && !target.id.contains('/')
+                && !direct.contains(&target.id)
+            {
+                direct.push(target.id);
+            }
+        }
+        assert_eq!(index.children().map(|p| p.id).collect::<Vec<_>>(), direct);
         assert_eq!(
             page("modules/agent-providers").unwrap().children().count(),
             4
