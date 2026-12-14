@@ -275,6 +275,18 @@ class Protocol(unittest.TestCase):
         self.assert_before(self.directory("workflows/statecharts"),
                            ("heading", "outline-fixture"), ("heading", "approval-and-waiting-cycles"))
 
+    def fixture_earlier_page(self):
+        hits = self.client.call("search_docs", query="How do I retry a failed check?", limit=8)["matches"]
+        heading = "retry-step-on-a-failed-run"
+        self.assert_before([(hit["page_id"], hit["section_id"]) for hit in hits],
+                           ("projects", heading), ("workflows", heading))
+
+    def fixture_repeated_headings(self):
+        for section, marker in [("repeat", "First."), ("other-repeat", "Second.")]:
+            passage = self.client.call("read_docs", page_id="about/fixture", section_id=section)
+            self.assertEqual(passage["context"][-1], "Repeat")
+            self.assertEqual(passage["markdown"].partition("\n")[2].strip(), marker, section)
+
     def fixture_earlier_example(self):
         matches = self.client.call("list_examples", topic="retry-check")["examples"]
         ids = [e["id"] for e in matches]
