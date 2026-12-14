@@ -1,12 +1,12 @@
 //! Machines view: SSH worker fleet master-detail split, schema compatibility pills,
-//! catch-up event banners, machine metadata cards, live sessions table, and inline
-//! Update Cores / Add Machine / Machine settings drawers matching `21 Machines.png`.
+//! catch-up event banners, machine metadata cards, live sessions table, and
+//! Update Cores / Add Machine / Machine settings sheets matching `21 Machines.png`.
 
 use factory_machines::{
     MachineCatchUpSummary, MachineConnectionStatus, MachinePlatform, MachineRecord, MachineSession,
     MachinesFleet, NewMachineDraft, SchemaCompatibility, SessionNowTone,
 };
-use factory_ui_common::controls::{button, input};
+use factory_ui_common::controls::{button, form_sheet, input};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -26,10 +26,7 @@ pub fn machines_header_controls() -> impl IntoElement {
                 .test_id("machines-header-update-cores")
                 .accessibility_label("Update Cores...")
                 .disabled(|| store::machines().is_empty())
-                .on_press(|| {
-                    let open = store::machines_update_cores_open();
-                    store::set_machines_update_cores_open(!open);
-                })
+                .on_press(|| store::set_machines_update_cores_open(true))
                 .h(px(30.0))
                 .px(px(11.0))
                 .rounded(px(8.0))
@@ -54,10 +51,7 @@ pub fn machines_header_controls() -> impl IntoElement {
             button()
                 .test_id("machines-header-add")
                 .accessibility_label("Add Machine...")
-                .on_press(|| {
-                    let open = store::machines_add_drawer_open();
-                    store::set_machines_add_drawer_open(!open);
-                })
+                .on_press(|| store::set_machines_add_drawer_open(true))
                 .h(px(30.0))
                 .px(px(12.0))
                 .rounded(px(8.0))
@@ -78,12 +72,18 @@ pub fn machines_header_controls() -> impl IntoElement {
 
 /// Master-detail Machines canvas: scrollable machine list on the left, selected machine detail on the right.
 pub fn machines_view() -> impl IntoElement {
-    let draft_name = signal(String::new());
-    let draft_platform = signal(MachinePlatform::Linux);
-    let draft_ssh = signal(String::new());
-    let draft_address = signal(String::new());
-    let draft_error = signal(Option::<String>::None);
-
+    let successor = element_ref();
+    // Escape and backdrop dismissal hide the form. The draft belongs to
+    // this page and is only cleared after a successful connection.
+    let add = add_machine_form(
+        signal(String::new()),
+        signal(MachinePlatform::Linux),
+        signal(String::new()),
+        signal(String::new()),
+        signal(None),
+    );
+    let fleet = computed(store::machines_fleet);
+    let settings = computed(|| store::selected_machine().map(|m| (m.id, m.name, m.is_local)));
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -91,13 +91,48 @@ pub fn machines_view() -> impl IntoElement {
         .flex_row()
         .bg(palette::canvas_bg())
         .child(machine_list_pane())
-        .child(machine_detail_pane(
-            draft_name,
-            draft_platform,
-            draft_ssh,
-            draft_address,
-            draft_error,
-        ))
+        .child(machine_detail_pane(successor))
+        .child(
+            form_sheet(
+                "Update Bruk Cores",
+                store::machines_update_cores_open,
+                || store::set_machines_update_cores_open(false),
+            )
+            .child(sheet_body(dynamic(move || update_cores_form(&fleet.get())))),
+        )
+        .child(
+            form_sheet("Add SSH Machine", store::machines_add_drawer_open, || {
+                store::set_machines_add_drawer_open(false)
+            })
+            .child(sheet_body(add)),
+        )
+        .child(
+            form_sheet(
+                "Machine settings",
+                store::machines_settings_open,
+                close_settings,
+            )
+            // Access changes and removal can replace the original trigger.
+            .on_close(move || successor.focus())
+            .child(sheet_body(dynamic(move || {
+                settings
+                    .get()
+                    .map(|(id, name, local)| machine_settings_form(id, name, local))
+            }))),
+        )
+}
+
+fn close_settings() {
+    if store::machines_settings_open() {
+        store::toggle_machines_settings_open();
+    }
+}
+
+fn sheet_body(content: impl IntoElement) -> impl IntoElement {
+    scroll()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(view().p(px(20.0)).child(content))
 }
 
 // --- Left Machine List Pane -------------------------------------------------------------
@@ -349,19 +384,10 @@ fn machine_list_card(
 
 // --- Right Machine Detail Pane ----------------------------------------------------------
 
-fn machine_detail_pane(
-    draft_name: Signal<String>,
-    draft_platform: Signal<MachinePlatform>,
-    draft_ssh: Signal<String>,
-    draft_address: Signal<String>,
-    draft_error: Signal<Option<String>>,
-) -> impl IntoElement {
+fn machine_detail_pane(successor: ElementRef) -> impl IntoElement {
     // Expanding the changes must leave the disclosure button focused.
     let fleet = computed(store::machines_fleet);
     let selected = computed(store::selected_machine);
-    let update = computed(store::machines_update_cores_open);
-    let add = computed(store::machines_add_drawer_open);
-    let settings = computed(store::machines_settings_open);
     scroll()
         .test_id("machines-detail-pane")
         .flex_1()
@@ -370,26 +396,8 @@ fn machine_detail_pane(
         .bg(palette::card_bg())
         .child(dynamic(move || {
             let fleet = fleet.get();
-            let update_cores_open = update.get();
-            let add_open = add.get();
             let selected = selected.get();
-            let settings_open = settings.get();
-
             let mut container = view().flex_1().px(px(28.0)).py(px(22.0)).gap(px(18.0));
-
-            if update_cores_open {
-                container = container.child(update_cores_drawer(&fleet));
-            }
-
-            if add_open {
-                container = container.child(add_machine_drawer(
-                    draft_name,
-                    draft_platform,
-                    draft_ssh,
-                    draft_address,
-                    draft_error,
-                ));
-            }
 
             if let Some(machine) = selected {
                 container = container.child(machine_detail_header(&machine));
@@ -403,12 +411,8 @@ fn machine_detail_pane(
                 container = container
                     .child(machine_info_cards_row(&machine, fleet.bruk_schema))
                     .child(machine_sessions_section(&machine))
-                    .child(machine_footer_row(&machine, settings_open));
-
-                if settings_open {
-                    container = container.child(machine_settings_drawer(&machine));
-                }
-            } else if !add_open {
+                    .child(machine_footer_row(&machine, successor));
+            } else {
                 container = container.child(
                     view()
                         .test_id("machines-empty-state")
@@ -447,7 +451,7 @@ fn machine_detail_pane(
                         )
                         .child(
                             button()
-                                .test_id("machines-empty-add")
+                                .test_id("machines-empty-add").element_ref(&successor)
                                 .accessibility_label("Add Machine")
                                 .on_press(|| store::set_machines_add_drawer_open(true))
                                 .mt(px(4.0))
@@ -1231,7 +1235,7 @@ fn session_table_row(session: &MachineSession, top_divider: bool) -> impl IntoEl
 
 /// Machine settings, and the projects that can run on the machine beside it. A long list of
 /// projects wraps, and the button stays whole and level with its first line.
-fn machine_footer_row(machine: &MachineRecord, settings_open: bool) -> impl IntoElement {
+fn machine_footer_row(machine: &MachineRecord, successor: ElementRef) -> impl IntoElement {
     view()
         .test_id("machine-footer")
         .flex_row()
@@ -1240,12 +1244,9 @@ fn machine_footer_row(machine: &MachineRecord, settings_open: bool) -> impl Into
         .child(
             button()
                 .test_id("machine-settings-toggle")
+                .element_ref(&successor)
                 .flex_shrink_0()
-                .accessibility_label(if settings_open {
-                    "Close machine settings"
-                } else {
-                    "Machine settings..."
-                })
+                .accessibility_label("Machine settings...")
                 .on_press(store::toggle_machines_settings_open)
                 .hover(|s| s.opacity(0.75))
                 .active(|s| s.opacity(0.6))
@@ -1254,14 +1255,10 @@ fn machine_footer_row(machine: &MachineRecord, settings_open: bool) -> impl Into
                         .border_b_1()
                         .border_color(palette::link_blue())
                         .child(
-                            text(if settings_open {
-                                "Close settings"
-                            } else {
-                                "Machine settings..."
-                            })
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::link_blue()),
+                            text("Machine settings...")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::link_blue()),
                         ),
                 ),
         )
@@ -1277,9 +1274,9 @@ fn machine_footer_row(machine: &MachineRecord, settings_open: bool) -> impl Into
         )
 }
 
-// --- Inline Drawers ---------------------------------------------------------------------
+// --- Machine Sheets ---------------------------------------------------------------------
 
-fn update_cores_drawer(fleet: &MachinesFleet) -> impl IntoElement {
+fn update_cores_form(fleet: &MachinesFleet) -> impl IntoElement + use<> {
     let outdated: Vec<&MachineRecord> = fleet
         .machines
         .iter()
@@ -1449,16 +1446,23 @@ fn update_cores_drawer(fleet: &MachinesFleet) -> impl IntoElement {
     card
 }
 
-fn add_machine_drawer(
+// Desktop text inputs handle Escape before the surrounding sheet sees it.
+fn machine_input(label: &'static str) -> Input {
+    input(label).on_key_press(|key: &str| {
+        if key == "Escape" {
+            store::set_machines_add_drawer_open(false);
+        }
+    })
+}
+
+fn add_machine_form(
     draft_name: Signal<String>,
     draft_platform: Signal<MachinePlatform>,
     draft_ssh: Signal<String>,
     draft_address: Signal<String>,
     draft_error: Signal<Option<String>>,
 ) -> impl IntoElement {
-    let error = draft_error.get();
-
-    let mut card = view()
+    view().test_id("machines-add-form")
         .rounded(px(11.0))
         .border_1()
         .border_color(palette::card_selected_border())
@@ -1472,6 +1476,7 @@ fn add_machine_drawer(
                 .justify_between()
                 .child(
                     view()
+                        .flex_1().min_w(px(0.))
                         .gap(px(2.0))
                         .child(
                             text("Add SSH Machine")
@@ -1501,7 +1506,6 @@ fn add_machine_drawer(
         )
         .child(
             view()
-                .flex_row()
                 .gap(px(10.0))
                 .child(
                     view()
@@ -1523,7 +1527,7 @@ fn add_machine_drawer(
                                 .bg(palette::control_bg())
                                 .justify_center()
                                 .child(
-                                    input("Machine name")
+                                    machine_input("Machine name")
                                         .test_id("machines-add-name")
                                         .value(move || draft_name.get())
                                         .on_change(move |v: &str| {
@@ -1557,7 +1561,7 @@ fn add_machine_drawer(
                                 .bg(palette::control_bg())
                                 .justify_center()
                                 .child(
-                                    input("SSH destination")
+                                    machine_input("SSH destination")
                                         .test_id("machines-add-ssh")
                                         .value(move || draft_ssh.get())
                                         .on_change(move |v: &str| {
@@ -1591,7 +1595,7 @@ fn add_machine_drawer(
                                 .bg(palette::control_bg())
                                 .justify_center()
                                 .child(
-                                    input("Machine address")
+                                    machine_input("Machine address")
                                         .test_id("machines-add-address")
                                         .value(move || draft_address.get())
                                         .on_change(move |v: &str| {
@@ -1607,13 +1611,11 @@ fn add_machine_drawer(
         )
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
+                .items_start()
+                .gap(px(14.0))
                 .child(
                     nsh_base::radio_group().accessibility_label("Platform")
-                        .flex_row()
+                        .flex_row().flex_wrap()
                         .items_center()
                         .gap(px(6.0))
                         .child(
@@ -1645,6 +1647,7 @@ fn add_machine_drawer(
                                     draft_name.set(String::new());
                                     draft_ssh.set(String::new());
                                     draft_address.set(String::new());
+                                    draft_platform.set(MachinePlatform::Linux);
                                     draft_error.set(None);
                                 }
                                 Err(err) => draft_error.set(Some(err)),
@@ -1664,17 +1667,15 @@ fn add_machine_drawer(
                                 .text_color(palette::nav_active_fg()),
                         ),
                 ),
-        );
-
-    if let Some(err) = error {
-        card = card.child(
-            text(err)
+        )
+        .child(dynamic(move || {
+            draft_error.get().map(|err| text(err)
+                .test_id("machines-add-error")
+                .role(AccessibilityRole::Alert)
+                .accessibility_live_region(|| nsh_core::LiveRegion::Assertive)
                 .text_size(px(11.5))
-                .text_color(palette::destructive_text()),
-        );
-    }
-
-    card
+                .text_color(palette::destructive_text()))
+        }))
 }
 
 fn platform_chip(
@@ -1722,12 +1723,11 @@ fn platform_chip(
         )
 }
 
-fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
-    let id = machine.id;
+fn machine_settings_form(id: u64, name: String, is_local: bool) -> impl IntoElement {
     let available_projects = store::available_machine_project_names();
 
     // The chips go on to more lines when they don't fit, and a project's name too long for the
-    // drawer is cut with an ellipsis.
+    // sheet is cut with an ellipsis.
     let mut chips = view()
         .test_id("machine-settings-projects")
         .flex_row()
@@ -1742,13 +1742,18 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
         );
     }
     for project in available_projects {
-        let allowed = machine.allowed_projects.iter().any(|p| p == &project);
+        let project_name = project.clone();
+        let allowed = computed(move || {
+            store::selected_machine().is_some_and(|machine| {
+                machine.id == id && machine.allowed_projects.contains(&project_name)
+            })
+        });
         let slug = slugify(&project);
         let project_label = project.clone();
         let project_owned = project;
         chips = chips.child(
             factory_ui_common::controls::checkbox(
-                move || allowed,
+                move || allowed.get(),
                 move || store::toggle_machine_project_access(id, &project_owned),
             )
             .test_id(&format!("machine-setting-project-{slug}"))
@@ -1760,15 +1765,19 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
             .px(px(10.0))
             .rounded(px(7.0))
             .border_1()
-            .border_color(if allowed {
-                palette::card_selected_border()
-            } else {
-                palette::border_color()
+            .border_color(move || {
+                if allowed.get() {
+                    palette::card_selected_border()
+                } else {
+                    palette::border_color()
+                }
             })
-            .bg(if allowed {
-                palette::card_selected_bg()
-            } else {
-                palette::control_bg()
+            .bg(move || {
+                if allowed.get() {
+                    palette::card_selected_bg()
+                } else {
+                    palette::control_bg()
+                }
             })
             .flex_row()
             .items_center()
@@ -1778,10 +1787,12 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
                     .shrink_and_truncate()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if allowed {
-                        palette::link_blue()
-                    } else {
-                        palette::text_secondary()
+                    .text_color(move || {
+                        if allowed.get() {
+                            palette::link_blue()
+                        } else {
+                            palette::text_secondary()
+                        }
                     }),
             ),
         );
@@ -1803,7 +1814,7 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
                 .justify_between()
                 .gap(px(10.0))
                 .child(
-                    text(format!("Machine settings · {}", machine.name))
+                    text(format!("Machine settings · {name}"))
                         .test_id("machine-settings-title")
                         .shrink_and_truncate()
                         .text_size(px(13.0))
@@ -1814,7 +1825,7 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
                     button()
                         .test_id("machine-settings-close")
                         .accessibility_label("Close Machine Settings")
-                        .on_press(store::toggle_machines_settings_open)
+                        .on_press(close_settings)
                         .flex_shrink_0()
                         .w(px(24.0))
                         .h(px(24.0))
@@ -1834,10 +1845,15 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::text_secondary()),
                 )
+                .child(
+                    text("Changes to project access take effect immediately.")
+                        .text_size(px(11.5))
+                        .text_color(palette::text_muted()),
+                )
                 .child(chips),
         );
 
-    if !machine.is_local {
+    if !is_local {
         card = card.child(
             view()
                 .pt(px(8.0))
@@ -1848,6 +1864,7 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
                 .justify_between()
                 .child(
                     text("Remove this remote host from Bruk's fleet list.")
+                        .shrink_and_wrap()
                         .text_size(px(11.5))
                         .text_color(palette::text_muted()),
                 )
@@ -1855,7 +1872,21 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
                     button()
                         .test_id("machine-settings-remove")
                         .accessibility_label("Remove Machine")
-                        .on_press(move || store::remove_machine(id))
+                        .flex_shrink_0()
+                        .on_press(move || {
+                            factory_ui_common::confirmation::confirm_destructive(
+                                format!("Remove {name}?"),
+                                "Bruk will remove the remote host from this fleet.",
+                                "Remove Machine",
+                                move || {
+                                    if store::selected_machine()
+                                        .is_some_and(|m| m.id == id && !m.is_local)
+                                    {
+                                        store::remove_machine(id);
+                                    }
+                                },
+                            );
+                        })
                         .h(px(28.0))
                         .px(px(11.0))
                         .rounded(px(7.0))

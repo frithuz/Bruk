@@ -214,14 +214,12 @@ fn issues_and_intake_tab() -> impl IntoElement {
 struct SourceEditor {
     // A module can contribute at most one connection per project.
     open: Signal<Option<(String, String)>>,
-    removing: Signal<bool>,
     form: SettingsFormState,
 }
 
 impl SourceEditor {
     fn toggle(self, project: &str, module: &str) {
         let key = (project.to_owned(), module.to_owned());
-        self.removing.set(false);
         self.form.reset();
         self.open.update(|open| {
             *open = (open.as_ref() != Some(&key)).then_some(key);
@@ -232,7 +230,6 @@ impl SourceEditor {
 fn sources_section() -> impl IntoElement {
     let editor = SourceEditor {
         open: signal(None),
-        removing: signal(false),
         form: SettingsFormState::new(),
     };
     view()
@@ -377,95 +374,63 @@ fn source_removal(
     source: &factory_config::ProjectSource,
     title: &str,
 ) -> impl IntoElement {
-    use factory_ui_common::settings_form::{action_button, secondary_button};
+    use factory_ui_common::{
+        confirmation::{blocked, confirm_destructive},
+        settings_form::secondary_button,
+    };
 
-    let id = source.id.as_str();
-    let mut panel = view().gap(px(8.0)).items_start();
-    if !editor.removing.get() {
-        return panel.child(
-            secondary_button("Remove source…".into(), move || editor.removing.set(true))
-                .test_id(&format!("ps-source-remove-{id}"))
-                .accessibility_label(format!("Remove {title}")),
-        );
-    }
-    panel = panel
-        .test_id(&format!("ps-source-removal-{id}"))
-        .p(px(12.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .rounded(px(10.0))
-        .child(
-            text(format!("Remove {title} from this project?"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM),
-        );
-    let mut actions = view().flex_row().gap(px(8.0)).child(
-        secondary_button("Cancel".into(), move || editor.removing.set(false))
-            .test_id(&format!("ps-source-remove-cancel-{id}")),
-    );
-    match store::project_source_blocking_runs(&source.id) {
-        Err(error) => {
-            panel = panel.child(
-                text(format!("Could not check for runs. {error}"))
-                    .text_size(px(12.5))
-                    .text_color(palette::destructive_text()),
-            );
-        }
+    let id = source.id.clone();
+    let test_id = format!("ps-source-remove-{}", id.as_str());
+    let label = format!("Remove {title}");
+    let title = format!("Remove {title} from this project?");
+    let names = settings
+        .intakes
+        .iter()
+        .filter(|row| row.source_id == id)
+        .map(|row| format!("“{}”", row.name))
+        .collect::<Vec<_>>();
+    let impact = match names.as_slice() {
+        [] => "No intakes use this source.".to_owned(),
+        [name] => format!("Bruk will delete the {name} intake."),
+        _ => format!("Bruk will delete these intakes — {}.", names.join(", ")),
+    };
+    // Check when asked. The store rechecks during the transaction.
+    let ask = move || match store::project_source_blocking_runs(&id) {
+        Err(error) => blocked(title.clone(), format!("Could not check for runs. {error}")),
         Ok(runs) if !runs.is_empty() => {
-            panel = panel.child(
-                text("Finish or stop these runs before removing this source.")
-                    .text_size(px(12.5))
-                    .text_color(palette::warning_text()),
-            );
+            let mut message = "Finish or stop these runs before removing this source.".to_owned();
             for run in runs {
                 let state = if run.kind == store::ProjectRunKind::Held {
                     "held"
                 } else {
                     "active"
                 };
-                panel = panel.child(
-                    text(format!(
-                        "#{} {} ({state})",
-                        run.run_number, run.workflow_name
-                    ))
-                    .text_size(px(12.5)),
-                );
+                message.push_str(&format!(
+                    "\n#{} {} ({state})",
+                    run.run_number, run.workflow_name
+                ));
             }
+            blocked(title.clone(), message);
         }
         Ok(_) => {
-            let names = settings
-                .intakes
-                .iter()
-                .filter(|row| row.source_id == source.id)
-                .map(|row| format!("“{}”", row.name))
-                .collect::<Vec<_>>();
-            let impact = match names.as_slice() {
-                [] => "No intakes use this source.".to_owned(),
-                [name] => format!("Bruk will delete the {name} intake."),
-                _ => format!("Bruk will delete these intakes — {}.", names.join(", ")),
-            };
-            panel = panel
-                .child(text(impact).text_size(px(12.5)))
-                .child(
-                    text("Bruk will stop checking this source and clear its waiting and unmatched work. Run history and work on the tracker will stay intact.")
-                        .text_size(px(12.5))
-                        .text_color(palette::text_muted()),
-                );
-            let source_id = source.id.clone();
-            actions = actions.child(
-                action_button("Remove source".into(), true, move || {
-                    if store::remove_project_source(&source_id) {
-                        editor.open.set(None);
-                        editor.removing.set(false);
-                        editor.form.reset();
-                    }
-                })
-                .test_id(&format!("ps-source-remove-confirm-{id}"))
-                .accessibility_label(format!("Confirm removal of {title}")),
+            let id = id.clone();
+            let warning = format!(
+                "{impact}\nBruk will stop checking this source and clear its waiting and unmatched work. \
+                Run history and work on the tracker will stay intact."
             );
+            confirm_destructive(title.clone(), warning, "Remove source", move || {
+                if store::remove_project_source(&id) {
+                    editor.open.set(None);
+                    editor.form.reset();
+                }
+            });
         }
-    }
-    panel.child(actions)
+    };
+    view().items_start().child(
+        secondary_button("Remove source…".into(), ask)
+            .test_id(&test_id)
+            .accessibility_label(label),
+    )
 }
 
 fn source_status_card(

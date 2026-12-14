@@ -9,6 +9,7 @@ use factory_types::{
     AgentProviderId, AppearanceMode, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY,
     FontPreference,
 };
+use factory_ui_common::confirmation::confirm_destructive;
 use factory_ui_common::controls::{
     button, focus_ring, input, integer_setting, number_input, radio_option, radio_row,
 };
@@ -23,12 +24,6 @@ use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 use crate::agent_module_page::{AgentModulePageUi, agent_module_page, readiness};
 
-/// Active inline editor inside the Providers detail pane.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProviderEditor {
-    ConfirmRemove(AgentProviderId),
-}
-
 /// Active inline editor or disclosure panel inside the Machines detail pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MachinePrefsEditor {
@@ -38,10 +33,8 @@ enum MachinePrefsEditor {
     ShowHostKey(u64),
     ChangeSshKey(u64),
     ChangeCoreUpdates(u64),
-    ConfirmAgentSignOut(u64, MachineAgentKind),
     ChangeSessionsAtOnce(u64),
     EditProjects(u64),
-    ConfirmRemove(u64),
 }
 
 /// Declarative secondary macOS window hosting application Preferences.
@@ -58,7 +51,6 @@ pub fn preferences_window() -> impl IntoElement {
     attrs.title_bar = Some(title_bar);
     attrs.resizable = Some(true);
     attrs.min_size = Some(Some(Size::new(px(760.0), px(620.0))));
-    attrs.close_on_escape = Some(true);
     attrs.minimizable = Some(false);
     attrs.maximizable = Some(false);
     attrs.taskbar = Some(false);
@@ -70,7 +62,12 @@ pub fn preferences_window() -> impl IntoElement {
         .default_size(Size::new(px(860.0), px(740.0)))
         .default_position(WindowPosition::ParentCenter)
         .title(move || store::window_title(store::preferences_tab().label()))
-        .attributes(attrs)
+        .attributes(move || {
+            // Escape belongs to the reset dialog while it is open.
+            let mut attrs = attrs.clone();
+            attrs.close_on_escape = Some(!store::reset_confirming());
+            attrs
+        })
         .open(store::preferences_open)
         .on_open_change(|change| {
             if !change.open {
@@ -85,8 +82,10 @@ fn preferences_surface() -> impl IntoElement {
     store::set_preferences_focused(true);
     current_window().on_focus_change(store::set_preferences_focused);
 
+    let surface = signal(Size::new(px(860.0), px(740.0)));
     view()
         .test_id("prefs-surface")
+        .on_layout(move |bounds: &Bounds<Points>| surface.set(bounds.size))
         .flex_1()
         .min_h(px(0.0))
         .bg(palette::canvas_bg())
@@ -122,7 +121,7 @@ fn preferences_surface() -> impl IntoElement {
                 ))
                 .child(when(
                     || store::preferences_tab() == PreferencesTab::Advanced,
-                    advanced_tab,
+                    move || advanced_tab(surface),
                 )),
         )
 }
@@ -148,16 +147,19 @@ fn preferences_header() -> impl IntoElement {
         .bg(palette::header_bg())
         .border_b_1()
         .border_color(palette::border_color())
-        .window_drag(true)
         .child(
-            view().h(px(36.0)).items_center().justify_center().child(
-                text(move || store::preferences_tab().label().to_owned())
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text_primary()),
-            ),
+            nsh_base::title_bar()
+                .test_id("preferences-title-bar")
+                .h(px(38.0))
+                .justify_center()
+                .child(
+                    text(move || store::preferences_tab().label().to_owned())
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                ),
         )
-        .child(view().window_drag(false).child(tab_strip))
+        .child(tab_strip)
 }
 
 fn toolbar_tab_button(tab: PreferencesTab) -> impl IntoElement {
@@ -232,7 +234,7 @@ fn tab_icon(tab: PreferencesTab, color: impl IntoReactive<AdaptiveColor> + 'stat
 // --- Providers Tab (matching 17 Preferences.png) ----------------------------------------
 
 fn providers_tab() -> impl IntoElement {
-    let active_editor: Signal<Option<ProviderEditor>> = signal(None);
+    let add_account = element_ref();
     let module_ui = AgentModulePageUi::new();
 
     scroll().flex_1().bg(palette::canvas_bg()).child(
@@ -245,8 +247,8 @@ fn providers_tab() -> impl IntoElement {
                     .flex_row()
                     .items_start()
                     .gap(px(18.0))
-                    .child(providers_left_rail(active_editor))
-                    .child(providers_detail_column(active_editor, module_ui)),
+                    .child(providers_left_rail(add_account))
+                    .child(providers_detail_column(add_account, module_ui)),
             )
             .child(
                 text(|| agents_footer(&store::offered_agents()))
@@ -256,7 +258,7 @@ fn providers_tab() -> impl IntoElement {
     )
 }
 
-fn providers_left_rail(active_editor: Signal<Option<ProviderEditor>>) -> impl IntoElement {
+fn providers_left_rail(add_account: ElementRef) -> impl IntoElement {
     let rows = computed(agent_rows);
     let listed = computed(move || rows.with(|rows| !rows.is_empty()));
     view()
@@ -303,16 +305,17 @@ fn providers_left_rail(active_editor: Signal<Option<ProviderEditor>>) -> impl In
                 move |row, _| {
                     [
                         provider_group_header(&row.get_untracked().provider).into_element(),
-                        provider_list_row(row, active_editor).into_element(),
+                        provider_list_row(row).into_element(),
                     ]
                 },
             ))
         }))
-        .child(view().items_start().child(add_account_menu(active_editor)))
+        .child(view().items_start().child(add_account_menu(add_account)))
 }
 
-fn add_account_menu(active_editor: Signal<Option<ProviderEditor>>) -> impl IntoElement {
+fn add_account_menu(add_account: ElementRef) -> impl IntoElement {
     let trigger = view()
+        .element_ref(&add_account)
         .accessible(true)
         .role(AccessibilityRole::Button)
         .label("Add Account")
@@ -369,7 +372,6 @@ fn add_account_menu(active_editor: Signal<Option<ProviderEditor>>) -> impl IntoE
                     nsh_base::menu_item()
                         .accessibility_label(label.clone())
                         .on_select(move || {
-                            active_editor.set(None);
                             if added {
                                 store::select_provider(provider.as_str().to_owned());
                             } else {
@@ -508,10 +510,7 @@ fn provider_group_header(kind: &AgentProviderId) -> impl IntoElement {
         )
 }
 
-fn provider_list_row(
-    row: ReadSignal<AgentRow>,
-    active_editor: Signal<Option<ProviderEditor>>,
-) -> impl IntoElement {
+fn provider_list_row(row: ReadSignal<AgentRow>) -> impl IntoElement {
     let AgentRow {
         id,
         provider,
@@ -532,7 +531,6 @@ fn provider_list_row(
         .accessibility_label(title)
         .selected(selected)
         .on_press(move || {
-            active_editor.set(None);
             store::select_provider(id.clone());
         })
         .w_full()
@@ -611,7 +609,7 @@ fn provider_list_row(
 }
 
 fn providers_detail_column(
-    active_editor: Signal<Option<ProviderEditor>>,
+    add_account: ElementRef,
     module_ui: AgentModulePageUi,
 ) -> impl IntoElement {
     // Drawn again only when another agent's page shows: what a check finds or a setting saved
@@ -622,7 +620,7 @@ fn providers_detail_column(
         .min_w(px(0.0))
         .gap(px(14.0))
         .child(dynamic(move || match shown.get() {
-            Some(provider) => agent_detail_pane(provider, active_editor, module_ui),
+            Some(provider) => agent_detail_pane(provider, add_account, module_ui),
             None => agents_empty_pane().into_element(),
         }))
 }
@@ -659,7 +657,7 @@ fn agents_empty_pane() -> impl IntoElement {
 /// use it, and a way to take it off the list.
 fn agent_detail_pane(
     provider: AgentProviderId,
-    active_editor: Signal<Option<ProviderEditor>>,
+    add_account: ElementRef,
     module_ui: AgentModulePageUi,
 ) -> AnyElement {
     let used_by = computed({
@@ -670,10 +668,6 @@ fn agent_detail_pane(
                 .map(|account| account.used_by_projects.clone())
                 .unwrap_or_default()
         }
-    });
-    let confirming_remove = computed({
-        let provider = provider.clone();
-        move || active_editor.get() == Some(ProviderEditor::ConfirmRemove(provider.clone()))
     });
     view()
         .gap(px(14.0))
@@ -693,22 +687,13 @@ fn agent_detail_pane(
                 })),
         )
         .child(preferences_error_banner())
-        .child(dynamic(move || {
-            if confirming_remove.get() {
-                confirm_remove_agent(&provider, active_editor).into_element()
-            } else {
-                remove_agent_button(&provider, active_editor).into_element()
-            }
-        }))
+        .child(remove_agent_button(&provider, add_account))
         .child(preferences_feedback_caption())
         .into_element()
 }
 
 /// Remove..., which asks first.
-fn remove_agent_button(
-    provider: &AgentProviderId,
-    active_editor: Signal<Option<ProviderEditor>>,
-) -> impl IntoElement {
+fn remove_agent_button(provider: &AgentProviderId, add_account: ElementRef) -> impl IntoElement {
     view().flex_row().items_center().child(
         button()
             .test_id(&format!("prefs-{}-remove", provider.as_str()))
@@ -716,7 +701,25 @@ fn remove_agent_button(
                 let provider = provider.clone();
                 move || {
                     store::clear_preferences_messages();
-                    active_editor.set(Some(ProviderEditor::ConfirmRemove(provider.clone())));
+                    let provider = provider.clone();
+                    let note = store::agent_module_page(&provider)
+                        .descriptor
+                        .map(|descriptor| descriptor.removal_note)
+                        .filter(|note| !note.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            "Installed files stay available if you add this agent again.".into()
+                        });
+                    confirm_destructive(
+                        format!("Remove {} from Bruk?", store::agent_label(&provider)),
+                        note,
+                        "Remove",
+                        move || {
+                            store::remove_agent_account(&provider);
+                            if store::preferences().agent_account_for(&provider).is_none() {
+                                add_account.focus();
+                            }
+                        },
+                    );
                 }
             })
             .px(px(12.0))
@@ -734,85 +737,6 @@ fn remove_agent_button(
                     .text_color(palette::destructive_text()),
             ),
     )
-}
-
-/// Asks whether to remove the agent, saying what removing it deletes, as its module says it
-/// (Claude's API key).
-fn confirm_remove_agent(
-    provider: &AgentProviderId,
-    active_editor: Signal<Option<ProviderEditor>>,
-) -> impl IntoElement {
-    let provider_slug = provider.as_str();
-    let removal_note = {
-        let provider = provider.clone();
-        computed(move || {
-            store::agent_module_page(&provider)
-                .descriptor
-                .map(|descriptor| descriptor.removal_note)
-                .filter(|note| !note.trim().is_empty())
-        })
-    };
-    let question = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .gap(px(4.0))
-        .child(
-            text({
-                let provider = provider.clone();
-                move || format!("Remove {} from Bruk?", store::agent_label(&provider))
-            })
-            .text_size(px(12.5))
-            .text_color(palette::text_primary()),
-        )
-        .child(dynamic(move || {
-            removal_note.get().map(|note| {
-                text(note)
-                    .text_size(px(12.0))
-                    .text_color(palette::text_muted())
-            })
-        }));
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .p(px(12.0))
-        .rounded(px(9.0))
-        .border_1()
-        .border_color(palette::destructive_text())
-        .bg(palette::card_bg())
-        .child(question)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(secondary_button("Cancel", move || {
-                    active_editor.set(None);
-                }))
-                .child(
-                    button()
-                        .test_id(&format!("prefs-{provider_slug}-confirm-remove"))
-                        .on_press({
-                            let provider = provider.clone();
-                            move || {
-                                store::remove_agent_account(&provider);
-                                active_editor.set(None);
-                            }
-                        })
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(palette::destructive_text())
-                        .active(|s| s.opacity(0.8))
-                        .child(
-                            text("Remove")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
-                        ),
-                ),
-        )
 }
 
 /// The agent's name and what it is, whether it's ready, and Check Again. Each is drawn again only
@@ -1965,19 +1889,8 @@ fn machine_prefs_detail_pane(
     let is_showing_host_key = editor == Some(MachinePrefsEditor::ShowHostKey(id));
     let is_changing_ssh_key = editor == Some(MachinePrefsEditor::ChangeSshKey(id));
     let is_changing_core_updates = editor == Some(MachinePrefsEditor::ChangeCoreUpdates(id));
-    let is_confirming_claude_signout = editor
-        == Some(MachinePrefsEditor::ConfirmAgentSignOut(
-            id,
-            MachineAgentKind::ClaudeCode,
-        ));
-    let is_confirming_codex_signout = editor
-        == Some(MachinePrefsEditor::ConfirmAgentSignOut(
-            id,
-            MachineAgentKind::Codex,
-        ));
     let is_changing_sessions = editor == Some(MachinePrefsEditor::ChangeSessionsAtOnce(id));
     let is_editing_projects = editor == Some(MachinePrefsEditor::EditProjects(id));
-    let is_confirming_remove = editor == Some(MachinePrefsEditor::ConfirmRemove(id));
 
     let status_color = match machine.status {
         MachineConnectionStatus::Connected => palette::success_text(),
@@ -2434,131 +2347,99 @@ fn machine_prefs_detail_pane(
         );
 
     // --- Agents on this machine card ---
-    let claude_row = view()
-        .gap(px(8.0))
-        .px(px(16.0))
-        .py(px(10.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(row_label("Claude Code"))
-                        .child(
-                            view().flex_1().min_w(px(0.0)).child(
-                                text(machine.claude_status_summary())
-                                    .text_size(px(12.5))
-                                    .text_color(palette::text_primary()),
-                            ),
+    let claude_row = view().gap(px(8.0)).px(px(16.0)).py(px(10.0)).child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(row_label("Claude Code"))
+                    .child(
+                        view().flex_1().min_w(px(0.0)).child(
+                            text(machine.claude_status_summary())
+                                .text_size(px(12.5))
+                                .text_color(palette::text_primary()),
                         ),
-                )
-                .child(secondary_button_id(
-                    "prefs-machine-claude-auth",
+                    ),
+            )
+            .child(secondary_button_id(
+                "prefs-machine-claude-auth",
+                if claude_signed_in {
+                    "Sign Out..."
+                } else {
+                    "Sign In..."
+                },
+                move || {
                     if claude_signed_in {
-                        "Sign Out..."
+                        confirm_machine_signout(
+                            id,
+                            MachineAgentKind::ClaudeCode,
+                            &machine_name_for_claude,
+                            active_editor,
+                        );
                     } else {
-                        "Sign In..."
-                    },
-                    move || {
-                        store::clear_preferences_messages();
-                        if claude_signed_in {
-                            active_editor.set(Some(MachinePrefsEditor::ConfirmAgentSignOut(
-                                id,
-                                MachineAgentKind::ClaudeCode,
-                            )));
-                        } else {
-                            active_editor.set(None);
-                            store::set_prefs_machine_agent_signed_in(
-                                id,
-                                MachineAgentKind::ClaudeCode,
-                                true,
-                            );
-                        }
-                    },
-                )),
-        )
-        .child(when(
-            move || is_confirming_claude_signout,
-            move || {
-                agent_signout_confirm_banner(
-                    id,
-                    MachineAgentKind::ClaudeCode,
-                    machine_name_for_claude.clone(),
-                    active_editor,
-                )
-            },
-        ));
+                        active_editor.set(None);
+                        store::set_prefs_machine_agent_signed_in(
+                            id,
+                            MachineAgentKind::ClaudeCode,
+                            true,
+                        );
+                    }
+                },
+            )),
+    );
 
-    let codex_row = view()
-        .gap(px(8.0))
-        .px(px(16.0))
-        .py(px(10.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(row_label("Codex"))
-                        .child(
-                            view().flex_1().min_w(px(0.0)).child(
-                                text(machine.codex_status_summary())
-                                    .text_size(px(12.5))
-                                    .text_color(palette::text_primary()),
-                            ),
+    let codex_row = view().gap(px(8.0)).px(px(16.0)).py(px(10.0)).child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(row_label("Codex"))
+                    .child(
+                        view().flex_1().min_w(px(0.0)).child(
+                            text(machine.codex_status_summary())
+                                .text_size(px(12.5))
+                                .text_color(palette::text_primary()),
                         ),
-                )
-                .child(secondary_button_id(
-                    "prefs-machine-codex-auth",
+                    ),
+            )
+            .child(secondary_button_id(
+                "prefs-machine-codex-auth",
+                if codex_signed_in {
+                    "Sign Out..."
+                } else {
+                    "Sign In..."
+                },
+                move || {
                     if codex_signed_in {
-                        "Sign Out..."
+                        confirm_machine_signout(
+                            id,
+                            MachineAgentKind::Codex,
+                            &machine_name_for_codex,
+                            active_editor,
+                        );
                     } else {
-                        "Sign In..."
-                    },
-                    move || {
-                        store::clear_preferences_messages();
-                        if codex_signed_in {
-                            active_editor.set(Some(MachinePrefsEditor::ConfirmAgentSignOut(
-                                id,
-                                MachineAgentKind::Codex,
-                            )));
-                        } else {
-                            active_editor.set(None);
-                            store::set_prefs_machine_agent_signed_in(
-                                id,
-                                MachineAgentKind::Codex,
-                                true,
-                            );
-                        }
-                    },
-                )),
-        )
-        .child(when(
-            move || is_confirming_codex_signout,
-            move || {
-                agent_signout_confirm_banner(
-                    id,
-                    MachineAgentKind::Codex,
-                    machine_name_for_codex.clone(),
-                    active_editor,
-                )
-            },
-        ));
+                        active_editor.set(None);
+                        store::set_prefs_machine_agent_signed_in(id, MachineAgentKind::Codex, true);
+                    }
+                },
+            )),
+    );
 
     let agents_card = grouped_card("Agents on this machine")
         .child(card_divider())
@@ -2722,92 +2603,39 @@ fn machine_prefs_detail_pane(
         .child(work_card);
 
     if !is_local {
-        container = container
-            .child(
-                view().items_start().child(
-                    button()
-                        .test_id("prefs-machine-remove")
-                        .accessibility_label("Remove Machine...")
-                        .on_press(move || {
-                            store::clear_preferences_messages();
-                            active_editor.set(Some(MachinePrefsEditor::ConfirmRemove(id)));
-                        })
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.8))
-                        .child(
-                            text("Remove Machine...")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::destructive_text()),
-                        ),
-                ),
-            )
-            // The question wraps beside Cancel and Remove Machine, which stay whole.
-            .child(when(
-                move || is_confirming_remove,
-                move || {
-                    view()
-                        .test_id("prefs-machine-remove-confirmation")
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .p(px(12.0))
-                        .rounded(px(9.0))
-                        .border_1()
-                        .border_color(palette::destructive_text())
-                        .bg(palette::card_bg())
-                        .child(
-                            text(format!(
-                                "Remove '{}' from Bruk? Sessions on the host will keep running.",
-                                machine_name_for_remove
-                            ))
-                            .test_id("prefs-machine-remove-question")
-                            .shrink_and_wrap()
+        container = container.child(
+            view().items_start().child(
+                button()
+                    .test_id("prefs-machine-remove")
+                    .accessibility_label("Remove Machine...")
+                    .on_press(move || {
+                        confirm_destructive(
+                            format!("Remove '{machine_name_for_remove}' from Bruk?"),
+                            "Sessions on the host will keep running.",
+                            "Remove Machine",
+                            move || {
+                                if store::remove_prefs_machine(id) {
+                                    active_editor.set(None);
+                                }
+                            },
+                        );
+                    })
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(palette::border_color())
+                    .bg(palette::control_bg())
+                    .hover(|s| s.bg(palette::subtle_surface_bg()))
+                    .active(|s| s.opacity(0.8))
+                    .child(
+                        text("Remove Machine...")
                             .text_size(px(12.5))
-                            .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            view()
-                                .flex_shrink_0()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    secondary_button("Cancel", move || {
-                                        active_editor.set(None);
-                                    })
-                                    .test_id("prefs-machine-remove-cancel"),
-                                )
-                                .child(
-                                    button()
-                                        .test_id("prefs-machine-remove-confirm")
-                                        .on_press(move || {
-                                            if store::remove_prefs_machine(id) {
-                                                active_editor.set(None);
-                                            }
-                                        })
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(7.0))
-                                        .bg(palette::destructive_text())
-                                        .active(|s| s.opacity(0.8))
-                                        .child(
-                                            text("Remove Machine")
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette::nav_active_fg()),
-                                        ),
-                                ),
-                        )
-                },
-            ));
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::destructive_text()),
+                    ),
+            ),
+        );
     } else {
         container = container.child(
             text("This Mac is the local machine and cannot be removed.")
@@ -2941,72 +2769,21 @@ fn core_update_policy_picker(machine_id: u64) -> impl IntoElement {
     options
 }
 
-/// Asks whether to sign the agent out on the machine. The question wraps beside Cancel and Sign
-/// Out, which stay whole.
-fn agent_signout_confirm_banner(
+fn confirm_machine_signout(
     machine_id: u64,
     agent: MachineAgentKind,
-    machine_name: String,
+    machine_name: &str,
     active_editor: Signal<Option<MachinePrefsEditor>>,
-) -> impl IntoElement {
-    let id = match agent {
-        MachineAgentKind::ClaudeCode => "prefs-machine-claude-signout",
-        MachineAgentKind::Codex => "prefs-machine-codex-signout",
-    };
-    view()
-        .test_id(&format!("{id}-confirmation"))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .p(px(10.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_inset_bg())
-        .child(
-            text(format!(
-                "Sign out of {} in Bruk's isolated config on {}?",
-                agent.label(),
-                machine_name
-            ))
-            .test_id(&format!("{id}-question"))
-            .shrink_and_wrap()
-            .text_size(px(12.0))
-            .text_color(palette::text_primary()),
-        )
-        .child(
-            view()
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    secondary_button("Cancel", move || {
-                        active_editor.set(None);
-                    })
-                    .test_id(&format!("{id}-cancel")),
-                )
-                .child(
-                    button()
-                        .test_id(&format!("{id}-confirm"))
-                        .on_press(move || {
-                            store::set_prefs_machine_agent_signed_in(machine_id, agent, false);
-                            active_editor.set(None);
-                        })
-                        .px(px(11.0))
-                        .py(px(5.5))
-                        .rounded(px(7.0))
-                        .bg(palette::destructive_text())
-                        .active(|s| s.opacity(0.8))
-                        .child(
-                            text("Sign Out")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
-                        ),
-                ),
-        )
+) {
+    confirm_destructive(
+        format!("Sign out of {} on {machine_name}?", agent.label()),
+        "This signs out only Bruk's isolated configuration on this machine.",
+        "Sign Out",
+        move || {
+            store::set_prefs_machine_agent_signed_in(machine_id, agent, false);
+            active_editor.set(None);
+        },
+    );
 }
 
 fn sessions_limit_editor(
@@ -3120,7 +2897,7 @@ fn slugify(value: &str) -> String {
 
 // --- Advanced Tab -----------------------------------------------------------------------
 
-fn advanced_tab() -> impl IntoElement {
+fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
     let ssh_sock_draft = signal(store::preferences().advanced.ssh_auth_sock);
     let apply_ssh_sock = move |value: &str| {
         store::set_ssh_auth_sock(value);
@@ -3246,32 +3023,30 @@ fn advanced_tab() -> impl IntoElement {
                             ),
                     ),
             )
-            .child(reset_bruk_card()),
+            .child(reset_bruk_card(surface)),
     )
 }
 
 /// Resetting all of Bruk, in a card of its own so it isn't taken for Reset Settings to Defaults
 /// above it: the button, or once it's pressed, what goes and what stays, and whether to.
-fn reset_bruk_card() -> impl IntoElement {
-    let confirming = computed(store::reset_confirming);
+fn reset_bruk_card(surface: Signal<Size<Points>>) -> impl IntoElement {
+    let trigger = element_ref();
     grouped_card("Start Over")
         .child(card_divider())
-        .child(dynamic(move || {
-            if confirming.get() {
-                confirm_reset_bruk().into_element()
-            } else {
-                reset_bruk_row().into_element()
-            }
+        .child(reset_bruk_row(trigger))
+        .child(when(store::reset_confirming, move || {
+            confirm_reset_bruk(trigger, surface)
         }))
 }
 
-fn reset_bruk_row() -> impl IntoElement {
+fn reset_bruk_row(trigger: ElementRef) -> impl IntoElement {
     view()
         .child(setting_row(
             "Reset Bruk",
             "Deletes everything Bruk keeps: projects, chats, runs, settings, secrets and installed agents. Your repositories and worktrees stay. Bruk asks first.",
             button()
                 .test_id("prefs-reset-bruk")
+                .element_ref(&trigger)
                 .flex_shrink_0()
                 .disabled(|| store::reset_unavailable().is_some())
                 .on_press(store::ask_to_reset)
@@ -3305,16 +3080,14 @@ fn reset_bruk_row() -> impl IntoElement {
 }
 
 /// Asks whether to reset Bruk, saying what goes, what stays and where.
-fn confirm_reset_bruk() -> impl IntoElement {
-    // The panel opens at the end of the tab, and after a reset that stopped, with Settings itself:
-    // scrolled to once it's laid out, and again once it says why, it can't be missed.
-    let panel = element_ref();
-    let shown_with = signal(None::<Option<store::ResetFailure>>);
-    let scroll_to_panel = move |_: &Bounds<Points>| {
-        let failure = untracked(store::reset_failure);
-        if shown_with.get_untracked().as_ref() != Some(&failure) {
-            shown_with.set(Some(failure));
-            panel.reveal(RevealOptions::default());
+fn confirm_reset_bruk(trigger: ElementRef, surface: Signal<Size<Points>>) -> impl IntoElement {
+    let cancel = element_ref();
+    let opened = signal(false);
+    let title = format!("Reset {}? This can't be undone.", store::profile_title());
+    let close = move || {
+        if !store::reset_checking() {
+            store::cancel_reset();
+            trigger.focus();
         }
     };
     let places = store::reset_places();
@@ -3324,37 +3097,71 @@ fn confirm_reset_bruk() -> impl IntoElement {
     } else {
         "Runs, chats and agents still going are stopped first. Afterwards Bruk asks where to keep its data, as on a new install."
     };
-    view()
-        .test_id("prefs-reset-bruk-panel")
-        .element_ref(&panel)
-        .on_layout(scroll_to_panel)
-        .px(px(16.0))
-        .py(px(14.0))
+    let scroller = element_ref();
+    let details = view()
         .gap(px(12.0))
-        .child(
-            view()
-                .gap(px(3.0))
-                .child(
-                    text(format!("Reset {}? This can't be undone.", store::profile_title()))
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    text(afterwards)
-                        .text_size(px(12.0))
-                        .text_color(palette::text_secondary()),
-                ),
-        )
-        .child(dynamic(|| store::reset_failure().map(reset_failure_notice)))
+        .child(dynamic(move || store::reset_failure().map(|failure| reset_failure_notice(failure, scroller))))
         .child(reset_list("Deleted", "prefs-reset-bruk-goes", goes))
         .child(reset_list("Kept", "prefs-reset-bruk-stays", stays))
         .child(
             text("If you add a project again, the worktrees its runs left are cleaned up as usual, after the days set in Log retention.")
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
+        );
+    let panel = view()
+        .test_id("prefs-reset-bruk-panel")
+        .w_full()
+        .max_w(px(600.0))
+        .flex_shrink(1.0)
+        .rounded(px(12.0))
+        .bg(palette::card_bg())
+        .p(px(18.0))
+        .gap(px(12.0))
+        .child(
+            text(title.clone())
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
         )
-        .child(reset_bruk_buttons())
+        .child(
+            text(afterwards)
+                .text_size(px(12.0))
+                .text_color(palette::text_secondary()),
+        )
+        .child(
+            scroll()
+                .element_ref(&scroller)
+                .flex_shrink(1.0)
+                .min_h(px(0.0))
+                .child(details),
+        )
+        .child(reset_bruk_buttons(cancel, close));
+    nsh_base::dialog()
+        .label(title)
+        .accessibility_description(afterwards)
+        .animation(nsh_core::ModalAnimation::None)
+        .close_on_escape(false)
+        .on_cancel(close)
+        .child(
+            // NSH lays the dialog layer out at the main window size.
+            // Constrain its contents to the Settings window that owns it.
+            view()
+                .style_with(move |s| {
+                    let size = surface.get();
+                    s.w(size.width).h(size.height)
+                })
+                .p(px(20.0))
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000055))
+                .child(panel),
+        )
+        .on_layout(move |_: &Bounds<Points>| {
+            if !opened.get_untracked() {
+                opened.set(true);
+                cancel.focus();
+            }
+        })
 }
 
 /// What a reset deletes and what it keeps, each with where it is.
@@ -3435,8 +3242,9 @@ fn reset_list_item(item: String) -> impl IntoElement {
 }
 
 /// Why the reset stopped, and what is left.
-fn reset_failure_notice(failure: store::ResetFailure) -> impl IntoElement {
+fn reset_failure_notice(failure: store::ResetFailure, scroller: ElementRef) -> impl IntoElement {
     let mut notice = view()
+        .on_layout(move |_: &Bounds<Points>| scroller.scroll_to(Point::default(), false))
         .p(px(12.0))
         .gap(px(6.0))
         .rounded(px(8.0))
@@ -3445,6 +3253,8 @@ fn reset_failure_notice(failure: store::ResetFailure) -> impl IntoElement {
         .child(
             text(failure.message)
                 .test_id("prefs-reset-bruk-failure")
+                .role(AccessibilityRole::Alert)
+                .accessibility_live_region(|| nsh_core::LiveRegion::Assertive)
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::destructive_text()),
@@ -3455,7 +3265,7 @@ fn reset_failure_notice(failure: store::ResetFailure) -> impl IntoElement {
     notice
 }
 
-fn reset_bruk_buttons() -> impl IntoElement {
+fn reset_bruk_buttons(cancel: ElementRef, close: impl Fn() + 'static) -> impl IntoElement {
     view()
         .flex_row()
         .flex_wrap()
@@ -3463,7 +3273,8 @@ fn reset_bruk_buttons() -> impl IntoElement {
         .justify_end()
         .gap(px(8.0))
         .child(
-            secondary_button("Cancel", store::cancel_reset)
+            secondary_button("Cancel", close)
+                .element_ref(&cancel)
                 .test_id("prefs-reset-bruk-cancel")
                 .disabled(store::reset_checking)
                 .disabled_style(|s| s.opacity(0.45)),

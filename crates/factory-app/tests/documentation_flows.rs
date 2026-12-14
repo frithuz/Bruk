@@ -127,8 +127,10 @@ fn help_during_setup_opens_one_reader_and_leaves_setup_alone() {
 fn palette_refocuses_the_reader_and_close_tracks_the_front_window() {
     let tmp = TempDir::new().unwrap();
     let mut app = start_with_db(tmp.path().join("empty.db"));
+    let draggable = watch_title_bar(&mut app, "help-title-bar");
     palette(&mut app, "manual", "documentation");
     app.wait_for("id:docs-article").unwrap();
+    draggable();
     app.press_key("mod+,").unwrap();
     app.wait_for("No agents yet").unwrap();
     assert!(app.window_state("preferences").unwrap().unwrap().focused);

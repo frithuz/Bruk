@@ -647,9 +647,11 @@ fn preferences_opens_centred_on_the_main_window_and_escape_closes_it() {
     // (BRUK-205), and still opens over the middle of it and closes on Escape.
     let temp = TempDir::new().unwrap();
     let mut app = start_with_db(temp.path().join("factory.db"));
+    let draggable = watch_title_bar(&mut app, "preferences-title-bar");
     app.press_key("mod+,").unwrap();
     app.wait_for("No agents yet").unwrap();
 
+    draggable();
     let main = app.window_state("main").unwrap().unwrap().bounds;
     let prefs = app.window_state("preferences").unwrap().unwrap().bounds;
     let centre = |b: nsh_core::geometry::Bounds<nsh_core::geometry::Points>| {
@@ -755,6 +757,7 @@ fn licenses_window_shows_what_bruk_ships_and_its_licenses() {
     let mut app = start_with_db(temp.path().join("factory.db"));
     assert!(app.window_state("licenses").unwrap().is_none());
 
+    let draggable = watch_title_bar(&mut app, "licenses-title-bar");
     // Bruk › Licenses…, which the command palette offers too, as it does the menus' commands.
     app.press_key("mod+k").unwrap();
     app.wait_for("label:Search commands").unwrap();
@@ -766,6 +769,7 @@ fn licenses_window_shows_what_bruk_ships_and_its_licenses() {
         .unwrap();
     assert!(app.window_state("licenses").unwrap().is_some());
 
+    draggable();
     // The fonts come first, with their license whole: their copyright and Reserved Font Names.
     assert_shows_license(&app, factory_licenses::FONTS.text);
 
@@ -2134,4 +2138,152 @@ fn inbox_arrows_browse_filters_and_select_a_draft_without_sending() {
     app.press_key("up").unwrap();
     assert!(app.screen().selected(first).unwrap());
     assert!(app.screen().matches("id:inbox-send-answer").unwrap());
+}
+
+#[test]
+fn main_title_bar_tracks_system_controls_in_and_out_of_full_screen() {
+    use nsh_core::{EventKind, EventPayload, desktop::WindowEvent, geometry::Edges, prelude::px};
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    let toggle = "role:button[Toggle Sidebar]";
+    let controls = "id:app-header-controls";
+    let root = window_holding(&app, "id:app-header");
+    for (left, right) in [(84.0, 0.0), (0.0, 0.0), (0.0, 140.0), (84.0, 0.0)] {
+        app.engine().control().dispatch_event(
+            root,
+            EventKind::Window,
+            EventPayload::Window(Box::new(WindowEvent::TitleBar(Edges {
+                top: px(54.0),
+                left: px(left),
+                right: px(right),
+                ..Default::default()
+            }))),
+        );
+        app.settle();
+        let layout = Layout::of(app.screen());
+        let bar = layout.edges("id:app-header");
+        assert_eq!(layout.edges(toggle).left, bar.left + left + 14.0);
+        assert_eq!(layout.edges(controls).right, bar.right - right - 18.0);
+    }
+    // The workflow editor supplies the same window's other title bar.
+    let editor_bar = watch_title_bar(&mut app, "wfe-header");
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-header-back").unwrap();
+    editor_bar();
+    app.tab_to("id:wfe-header-back");
+    let main_bar = watch_title_bar(&mut app, "app-header");
+    app.press_key("enter").unwrap();
+    app.wait_for(toggle).unwrap();
+    main_bar();
+    app.tab_to(toggle);
+    app.press_key("space").unwrap();
+    assert!(!app.screen().matches("id:sidebar").unwrap());
+}
+
+#[test]
+fn inbox_split_supports_drag_and_keyboard_limits_without_stealing_navigation() {
+    use nsh_core::{geometry::point, prelude::px};
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press_key("mod+i").unwrap();
+    let width = |app: &App| Layout::of(app.screen()).edges("id:inbox-list").width();
+    assert_eq!(width(&app), 326.0);
+    assert_eq!(app.screen().count("role:adjustable").unwrap(), 1);
+    let handle = app
+        .screen()
+        .id("role:adjustable[Inbox list width]")
+        .unwrap();
+    app.engine().control().dispatch_event(
+        handle,
+        nsh_core::EventKind::AccessibilityAction,
+        nsh_core::EventPayload::Map(vec![(
+            "actionName",
+            nsh_core::PayloadValue::Str("increment".to_owned()),
+        )]),
+    );
+    app.settle();
+    assert_eq!(width(&app), 336.0);
+    app.drag(
+        "role:adjustable[Inbox list width]",
+        point(px(20.0), px(0.0)),
+    )
+    .unwrap();
+    assert_eq!(width(&app), 356.0);
+    assert!(
+        app.screen()
+            .matches("role:group[Inbox list width keyboard controls]")
+            .unwrap()
+    );
+    app.tab_to("id:split-Inbox list width");
+    app.press_key("left").unwrap();
+    assert_eq!(width(&app), 346.0);
+    app.press_keys(&["home", "left"]).unwrap();
+    assert_eq!(width(&app), 226.0);
+    app.press_keys(&["end", "right"]).unwrap();
+    assert_eq!(
+        Layout::of(app.screen())
+            .edges("id:inbox-detail-pane")
+            .width(),
+        370.0
+    );
+    let detail = "id:inbox-detail-pane";
+    let layout = Layout::of(app.screen());
+    for action in [
+        "id:inbox-allow-once",
+        "id:inbox-allow-run",
+        "id:inbox-always-allow-btn",
+        "id:inbox-deny-btn",
+    ] {
+        layout.assert_within_sides(action, detail);
+    }
+    let final_width = width(&app);
+    app.press_keys(&["tab", "left"]).unwrap();
+    assert_eq!(width(&app), final_width);
+}
+
+#[test]
+fn chat_split_and_work_queue_inspector_keep_their_sizes_while_open() {
+    use nsh_core::prelude::{Size, px};
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    let width = |app: &App, id: &str| Layout::of(app.screen()).edges(id).width();
+    app.press("id:sidebar-chats-1").unwrap();
+    assert!(
+        app.screen()
+            .matches("role:adjustable[Chat history width]")
+            .unwrap()
+    );
+    app.tab_to("id:split-Chat history width");
+    app.press_key("home").unwrap();
+    assert_eq!(width(&app, "id:chat-history"), 196.0);
+    app.press_key("end").unwrap();
+    assert_eq!(width(&app, "id:chat-drop-zone"), 400.0);
+    let layout = Layout::of(app.screen());
+    for action in [
+        "id:chat-attach-btn",
+        "id:chat-composer-input",
+        "id:chat-send-btn",
+    ] {
+        layout.assert_inside(action, "id:chat-drop-zone");
+    }
+
+    app.press("id:sidebar-work-queue-1").unwrap();
+    let inspector = "id:wq-inspector-panel";
+    assert_eq!(width(&app, inspector), 294.0);
+    app.tab_to("id:split-Work Queue inspector divider");
+    app.press_key("left").unwrap();
+    assert_eq!(width(&app, inspector), 304.0);
+    app.press_key("alt+mod+i").unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:adjustable[Work Queue inspector divider]")
+            .unwrap()
+    );
+    app.press_key("alt+mod+i").unwrap();
+    assert_eq!(width(&app, inspector), 304.0);
+    app.set_viewport(Size::new(px(960.0), px(740.0))).unwrap();
+    assert!(width(&app, inspector) < 304.0);
+    app.set_viewport(Size::new(px(1280.0), px(740.0))).unwrap();
+    assert_eq!(width(&app, inspector), 304.0);
 }

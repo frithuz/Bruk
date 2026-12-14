@@ -199,6 +199,24 @@ macro_rules! steps {
 }
 
 impl App {
+    /// Take control of native dialogs before pressing the button. Otherwise
+    /// Headless dismisses them as soon as they are presented.
+    #[track_caller]
+    pub fn open_alert(&mut self, selector: &str) -> nsh_core::AlertDialogRequest {
+        self.answer_dialogs_myself();
+        self.wait_for(selector).unwrap();
+        self.press(selector).unwrap();
+        self.pending_dialog()
+            .expect("expected a native alert")
+            .clone()
+    }
+
+    #[track_caller]
+    pub fn choose_alert(&mut self, label: &str) {
+        self.answer_dialog(nsh_testing::DialogAnswer::Press(label.to_owned()))
+            .unwrap();
+    }
+
     /// Reach a control by its NSH focus outline. A headless tap invokes a
     /// button without giving it keyboard focus. Screen only exposes a view's
     /// background and opacity, so read the outline in the mount batches.

@@ -2464,10 +2464,10 @@ fn intake_dialog_confirms_rerouting_then_cleanup_for_the_last_enabled_intake() {
     app.press("role:button[Edit intake First]").unwrap();
     app.clear("id:ps-intake-name").unwrap();
     app.type_text("id:ps-intake-name", "Second").unwrap();
-    app.press("id:ps-intake-delete").unwrap();
-    app.wait_for("Delete “First”?").unwrap();
-    app.wait_for("Waiting work goes to the first remaining intake it matches. Work with no match goes to Unmatched.").unwrap();
-    app.press("id:ps-intake-delete-cancel").unwrap();
+    let alert = app.open_alert("id:ps-intake-delete");
+    assert_eq!(alert.title.as_deref(), Some("Delete “First”?"));
+    assert!(alert.message.unwrap().contains("Waiting work goes to the first remaining intake it matches. Work with no match goes to Unmatched."));
+    app.choose_alert("Cancel");
     assert_eq!(
         app.screen().input_text("id:ps-intake-name").unwrap(),
         Some("Second")
@@ -2476,16 +2476,16 @@ fn intake_dialog_confirms_rerouting_then_cleanup_for_the_last_enabled_intake() {
         saved().0.work_item(&key).unwrap().intake_id,
         Some(rows[0].id)
     );
-    app.press("id:ps-intake-delete").unwrap();
-    app.press("id:ps-intake-delete-confirm").unwrap();
+    app.open_alert("id:ps-intake-delete");
+    app.choose_alert("Delete Intake");
     assert_eq!(
         saved().0.work_item(&key).unwrap().intake_id,
         Some(rows[1].id)
     );
     app.press("role:button[Edit intake Second]").unwrap();
-    app.press("id:ps-intake-delete").unwrap();
-    app.wait_for("This is the last enabled intake for GitHub issues. Bruk will stop checking for them and clear waiting and unmatched issues from this source.").unwrap();
-    app.press("id:ps-intake-delete-confirm").unwrap();
+    let alert = app.open_alert("id:ps-intake-delete");
+    assert!(alert.message.unwrap().contains("This is the last enabled intake for GitHub issues. Bruk will stop checking for them and clear waiting and unmatched issues from this source."));
+    app.choose_alert("Delete Intake");
     let (queue, intakes) = saved();
     assert!(queue.work_item(&key).is_none());
     assert_eq!(intakes.iter().collect::<Vec<_>>(), [&rows[2]]);
@@ -2974,6 +2974,119 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
 }
 
 #[test]
+fn workflow_sheet_validates_traps_and_restores_focus_and_retains_cancelled_edits() {
+    const DIALOG: &str = "role:dialog[New Workflow]";
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.tab_to("id:wfo-header-new");
+    app.press_key("enter").unwrap();
+    app.wait_for(DIALOG).unwrap();
+    // The first field takes focus automatically. Enter validates in place.
+    app.press_key("enter").unwrap();
+    app.wait_for("role:alert[workflow name cannot be empty]")
+        .unwrap();
+    let invalid = |app: &App| {
+        app.screen()
+            .accessibility_state("id:wfo-new-name")
+            .unwrap()
+            .invalid
+    };
+    assert!(invalid(&app));
+    assert_eq!(
+        app.screen()
+            .accessibility_description("id:wfo-new-name")
+            .unwrap()
+            .as_deref(),
+        Some("workflow name cannot be empty")
+    );
+    // Shift-Tab wraps from the first field to Create, then to Cancel.
+    app.press_key("shift+tab").unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for_gone(DIALOG, TIMEOUT).unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for(DIALOG).unwrap();
+    assert!(!invalid(&app));
+    let draft = |app: &App| {
+        app.screen()
+            .accessibility_state("id:wfo-new-draft-toggle")
+            .unwrap()
+            .checked
+    };
+    app.press("id:wfo-new-draft-toggle").unwrap();
+    app.type_text("id:wfo-new-name", "Nightly review").unwrap();
+    assert!(!invalid(&app));
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(DIALOG, TIMEOUT).unwrap();
+
+    // Escape returns to the opener. Cancel leaves the same draft for later.
+    app.press_key("enter").unwrap();
+    app.wait_for(DIALOG).unwrap();
+    assert_eq!(
+        app.screen().input_text("id:wfo-new-name").unwrap(),
+        Some("Nightly review")
+    );
+    assert_eq!(draft(&app), Some(nsh_core::Checked::False));
+    app.press("role:dialog[New Workflow] >> role:button[Cancel]")
+        .unwrap();
+    app.wait_for_gone(DIALOG, TIMEOUT).unwrap();
+    app.press("id:wfo-header-new").unwrap();
+    app.wait_for(DIALOG).unwrap();
+    app.submit("id:wfo-new-desc").unwrap();
+    app.wait_for_gone(DIALOG, TIMEOUT).unwrap();
+    app.wait_for("Nightly review").unwrap();
+    app.press("id:wfo-header-new").unwrap();
+    app.wait_for(DIALOG).unwrap();
+    assert_eq!(
+        app.screen().input_text("id:wfo-new-name").unwrap(),
+        Some("")
+    );
+    assert_eq!(draft(&app), Some(nsh_core::Checked::True));
+}
+
+#[test]
+fn workflow_inspectors_resize_with_the_keyboard_and_keep_their_width_when_hidden() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    for (page, label, panel, default) in [
+        (
+            "id:sidebar-workflows-1",
+            "Workflow inspector divider",
+            "id:wfo-inspector",
+            300.0,
+        ),
+        (
+            "id:sidebar-workflow-1-release-prep",
+            "Step inspector divider",
+            "id:wf-inspector-panel",
+            286.0,
+        ),
+    ] {
+        app.press(page).unwrap();
+        app.wait_for(panel).unwrap();
+        let width = |app: &App| Layout::of(app.screen()).edges(panel).width();
+        assert_eq!(width(&app), default);
+        let handle = format!("role:adjustable[{label}]");
+        assert!(app.screen().matches(&handle).unwrap());
+        app.tab_to(&format!("id:split-{label}"));
+        app.press_key("left").unwrap();
+        assert_eq!(width(&app), default + 10.0);
+        // Once focus moves, arrow keys no longer adjust the divider.
+        app.press_key("tab").unwrap();
+        app.press_key("right").unwrap();
+        assert_eq!(width(&app), default + 10.0);
+        app.press_key("alt+mod+i").unwrap();
+        assert!(!app.screen().matches(panel).unwrap());
+        assert!(!app.screen().matches(&handle).unwrap());
+        app.press_key("alt+mod+i").unwrap();
+        app.wait_for(panel).unwrap();
+        assert_eq!(width(&app), default + 10.0);
+    }
+}
+
+#[test]
 fn workflow_filter_arrows_and_menu_navigation_leave_actions_pending_until_activation() {
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
@@ -3181,7 +3294,7 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     app.wait_for("Review changes").unwrap();
     assert!(app.screen().shows("api-gateway · 7 workflows · 3 running"));
 
-    // Create a custom workflow via the header + New Workflow drawer.
+    // Create a custom workflow via the New Workflow sheet.
     app.press("id:wfo-header-new").unwrap();
     app.wait_for("Create a new workflow").unwrap();
     app.tab_to("id:wfo-new-draft-toggle");
@@ -3200,6 +3313,11 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     app.type_text("id:wfo-new-desc", "Runs staging smoke suite every night")
         .unwrap();
     app.press("id:wfo-new-submit").unwrap();
+    app.wait_for_gone(
+        "role:dialog[New Workflow]",
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
     app.wait_for("Nightly smoke tests").unwrap();
     assert!(app.screen().shows("api-gateway · 8 workflows · 3 running"));
 
@@ -4589,8 +4707,8 @@ mod its_a_plan {
         assert_eq!(saved().intakes.iter().collect::<Vec<_>>(), [prs, &launch]);
         check_sources(&mut app);
         app.press("role:button[Edit intake Launch]").unwrap();
-        app.press("id:ps-intake-delete").unwrap();
-        app.press("id:ps-intake-delete-confirm").unwrap();
+        app.open_alert("id:ps-intake-delete");
+        app.choose_alert("Delete Intake");
         drop(app);
 
         let mut app = start();

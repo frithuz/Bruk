@@ -926,19 +926,14 @@ fn a_module_steps_settings_form_stays_inside_the_workflow_editors_inspector() {
     .unwrap();
     Layout::of(app.screen()).assert_inside(&control("profile"), card);
 
-    // The destructive button's question and its buttons go on to more lines inside the card.
-    app.press(&control("action-forget")).unwrap();
-    app.wait_for(&control("action-forget-confirm")).unwrap();
-    let layout = Layout::of(app.screen());
-    let confirmation = control("action-forget-confirmation");
-    layout.assert_inside(&confirmation, card);
-    layout.assert_inside(&control("action-forget-confirm"), &confirmation);
-    layout.assert_inside(
-        &format!("{confirmation} >> text:Remove Saved API Key? This can't be undone."),
-        &confirmation,
+    // Asking to forget the key leaves the inspector and the draft intact.
+    let alert = app.open_alert(&control("action-forget"));
+    assert_eq!(alert.title.as_deref(), Some("Remove Saved API Key?"));
+    assert_eq!(alert.message.as_deref(), Some("This can't be undone."));
+    app.choose_alert("Cancel");
+    assert_eq!(
+        app.screen().input_text(&control("profile")).unwrap(),
+        Some(PROFILE_ARN)
     );
-    layout.assert_one_line(&format!(
-        "{} >> text:Remove Saved API Key",
-        control("action-forget-confirm")
-    ));
+    Layout::of(app.screen()).assert_inside(&control("action-forget"), card);
 }

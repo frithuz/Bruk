@@ -43,14 +43,14 @@ pub fn inbox_view() -> impl IntoElement {
         .min_h(px(0.0))
         .bg(palette::canvas_bg())
         .text_color(palette::text_primary())
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex_row()
-                .child(inbox_master_list())
-                .child(inbox_detail_pane()),
-        )
+        .child(factory_ui_common::split::with_list(
+            "Inbox list width",
+            inbox_master_list(),
+            inbox_detail_pane(),
+            326.0,
+            226.0,
+            370.0,
+        ))
         .child(inbox_shortcut_footer())
 }
 
@@ -191,11 +191,11 @@ fn inbox_master_list() -> impl IntoElement {
     let selected_id = computed(store::inbox_selected_id);
     let answered_expanded = computed(store::inbox_answered_expanded);
     view()
-        .w(px(326.0))
-        .flex_shrink_0()
+        .test_id("inbox-list")
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
         .bg(palette::sidebar_bg())
-        .border_r_1()
-        .border_color(palette::border_color())
         .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(move || {
             let inbox = inbox.get();
             let filter = filter.get();
@@ -1043,12 +1043,15 @@ fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) 
 
     let actions_row = view()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(10.0))
         .child(
             view()
                 .flex_row()
+                .max_w(relative(1.0))
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
@@ -1182,6 +1185,7 @@ fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) 
                 view()
                     .pt(px(2.0))
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
                     .child(always_allow_scope_button(AlwaysAllowScope::Workflow))
@@ -1482,12 +1486,15 @@ fn question_detail_section(req: &AttentionRequest, detail: &QuestionDetail) -> i
 
     let actions = view()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(10.0))
         .child(
             view()
                 .flex_row()
+                .max_w(relative(1.0))
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
@@ -1820,7 +1827,7 @@ fn mcp_problem_detail_section(
     req: &AttentionRequest,
     detail: &factory_config::inbox::McpProblemDetail,
 ) -> impl IntoElement {
-    let mut actions = view().flex_row().items_center().gap(px(10.0));
+    let mut actions = view().flex_row().flex_wrap().items_center().gap(px(10.0));
     if let Some(label) = detail.problem.fix.button_label() {
         actions = actions.child(
             button()
@@ -1972,7 +1979,7 @@ fn module_notice_detail_section(detail: &factory_config::ModuleNoticeDetail) -> 
         notification.title.clone(),
         notification.body.clone(),
     );
-    let mut actions = view().flex_row().items_center().gap(px(10.0));
+    let mut actions = view().flex_row().flex_wrap().items_center().gap(px(10.0));
     if let Some(action) = &notification.action {
         actions = actions.child(
             button()
@@ -2098,7 +2105,7 @@ fn secret_problem_detail_section(
     req: &AttentionRequest,
     detail: &factory_config::SecretProblemDetail,
 ) -> impl IntoElement {
-    let mut actions = view().flex_row().items_center().gap(px(10.0));
+    let mut actions = view().flex_row().flex_wrap().items_center().gap(px(10.0));
     if let Some(label) = detail.problem.fix.button_label() {
         actions = actions.child(
             button()

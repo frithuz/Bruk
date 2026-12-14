@@ -127,15 +127,13 @@ fn surface() -> impl IntoElement {
         .bg(palette::canvas_bg())
         .text_color(palette::text_primary())
         .child(
-            view()
+            nsh_base::title_bar()
+                .test_id("help-title-bar")
                 .h(px(38.))
-                .flex_shrink_0()
-                .items_center()
                 .justify_center()
                 .bg(palette::header_bg())
                 .border_b_1()
                 .border_color(palette::border_color())
-                .window_drag(true)
                 .child(
                     text("Documentation")
                         .text_size(px(13.5))

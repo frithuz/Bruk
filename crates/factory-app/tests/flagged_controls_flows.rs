@@ -141,10 +141,22 @@ fn workflows_overview_imports_exports_drafts_and_duplicates_workflows() {
     assert!(app.screen().shows("Import from file..."));
     assert!(app.screen().shows("A .bruk-workflow file"));
 
-    // Import a .bruk-workflow file via the Import... drawer.
+    // Validate the file path inside the sheet, then import a workflow.
     app.press("id:wfo-header-import").unwrap();
-    app.wait_for("Import workflow from file").unwrap();
+    app.wait_for("role:dialog[Import Workflow] >> text:Import workflow from file")
+        .unwrap();
+    app.clear("id:wfo-import-path").unwrap();
+    app.submit("id:wfo-import-path").unwrap();
+    app.wait_for("role:alert[file path cannot be empty]")
+        .unwrap();
+    app.type_text("id:wfo-import-path", "canary-deploy.bruk-workflow")
+        .unwrap();
     app.press("id:wfo-import-submit").unwrap();
+    app.wait_for_gone(
+        "role:dialog[Import Workflow]",
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
     app.wait_for("Canary deploy").unwrap();
     assert!(app.screen().shows("api-gateway · 7 workflows · 2 running"));
 

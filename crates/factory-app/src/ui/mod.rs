@@ -110,105 +110,97 @@ fn module_shortcuts() -> impl IntoElement {
 /// gives up room and cuts the title and subtitle with an ellipsis, so the controls stay whole and
 /// in the window (BRUK-237).
 fn top_header_bar() -> impl IntoElement {
-    view()
+    nsh_base::title_bar()
         .test_id("app-header")
         .h(px(54.0))
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .pl(move || {
-            let inset = nsh_core::element::desktop::title_bar().left.0;
-            if inset > 0.0 {
-                px(inset + 10.0)
-            } else {
-                px(14.0)
-            }
-        })
-        .pr(px(18.0))
         .bg(palette::header_bg())
         .border_b_1()
         .border_color(palette::border_color())
-        .window_drag(true)
         .child(
             view()
-                .flex_shrink(1.0)
+                .flex_1()
                 .min_w(px(0.0))
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
+                .justify_between()
+                .gap(px(12.0))
+                .pl(px(14.0))
+                .pr(px(18.0))
                 .child(
-                    view().window_drag(false).child(
-                        button()
-                            .accessibility_label("Toggle Sidebar")
-                            .expanded(|| Some(store::sidebar_visible()))
-                            .on_press(store::toggle_sidebar)
-                            .size(px(30.0))
-                            .rounded(px(6.0))
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                            .active(|s| s.opacity(0.75))
-                            .child(icons::sidebar_toggle(palette::text_secondary())),
-                    ),
+                    view()
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            button()
+                                .accessibility_label("Toggle Sidebar")
+                                .expanded(|| Some(store::sidebar_visible()))
+                                .on_press(store::toggle_sidebar)
+                                .size(px(30.0))
+                                .rounded(px(6.0))
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(palette::sidebar_hover_bg()))
+                                .active(|s| s.opacity(0.75))
+                                .child(icons::sidebar_toggle(palette::text_secondary())),
+                        )
+                        .child(when(
+                            || {
+                                store::active_profile()
+                                    .is_some_and(|p| p.channel() == factory_types::Channel::Dev)
+                            },
+                            || {
+                                text(store::profile_title())
+                                    .test_id("app-dev-profile")
+                                    .max_w(px(190.0))
+                                    .shrink_and_truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_secondary())
+                            },
+                        ))
+                        .child(header_title_block()),
                 )
-                .child(when(
-                    || {
-                        store::active_profile()
-                            .is_some_and(|p| p.channel() == factory_types::Channel::Dev)
-                    },
-                    || {
-                        text(store::profile_title())
-                            .test_id("app-dev-profile")
-                            .max_w(px(190.0))
-                            .shrink_and_truncate()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_secondary())
-                    },
-                ))
-                .child(header_title_block()),
-        )
-        .child(
-            view().window_drag(false).child(
-                nsh_base::toolbar()
-                    .accessibility_label("View controls")
-                    .test_id("app-header-controls")
-                    .flex_shrink_0()
-                    .flex_row()
-                    .items_center()
-                    .child(when(
-                        // The welcome page has no data to filter. Keep the filters out of its tab order.
-                        || {
-                            store::active_view() == ActiveView::Dashboard
-                                && (!store::project_ids().is_empty()
-                                    || !store::dashboard_snapshot().is_empty())
-                        },
-                        dashboard_header_controls,
-                    ))
-                    .child(when(
-                        || store::active_view() == ActiveView::Inbox,
-                        inbox::inbox_header_controls,
-                    ))
-                    .child(when(
-                        || store::active_view() == ActiveView::Machines,
-                        machines::machines_header_controls,
-                    ))
-                    .child(when(
-                        || store::active_view() == ActiveView::WorkQueue,
-                        work_queue_header_controls,
-                    ))
-                    .child(when(
-                        || store::active_view() == ActiveView::Workflows,
-                        workflows::workflows_header_controls,
-                    ))
-                    .child(when(
-                        || store::active_view() == ActiveView::WorkflowRun,
-                        workflow_run_header_controls,
-                    ))
-                    .child(module_chrome::module_toolbar_items()),
-            ),
+                .child(
+                    nsh_base::toolbar()
+                        .accessibility_label("View controls")
+                        .test_id("app-header-controls")
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .child(when(
+                            // The welcome page has no data to filter. Keep the filters out of its tab order.
+                            || {
+                                store::active_view() == ActiveView::Dashboard
+                                    && (!store::project_ids().is_empty()
+                                        || !store::dashboard_snapshot().is_empty())
+                            },
+                            dashboard_header_controls,
+                        ))
+                        .child(when(
+                            || store::active_view() == ActiveView::Inbox,
+                            inbox::inbox_header_controls,
+                        ))
+                        .child(when(
+                            || store::active_view() == ActiveView::Machines,
+                            machines::machines_header_controls,
+                        ))
+                        .child(when(
+                            || store::active_view() == ActiveView::WorkQueue,
+                            work_queue_header_controls,
+                        ))
+                        .child(when(
+                            || store::active_view() == ActiveView::Workflows,
+                            workflows::workflows_header_controls,
+                        ))
+                        .child(when(
+                            || store::active_view() == ActiveView::WorkflowRun,
+                            workflow_run_header_controls,
+                        ))
+                        .child(module_chrome::module_toolbar_items()),
+                ),
         )
 }
 

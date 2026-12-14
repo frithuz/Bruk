@@ -1505,16 +1505,15 @@ fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
     assert!(
         app.shows("Bruk uses your own Claude login, linked into its folder rather than copied.")
     );
-    press_for(
-        &mut app,
-        "id:prefs-claude-module-sign-out",
-        "id:prefs-claude-module-sign-out-confirm",
-    );
-    assert!(app.shows(
-        "Signing out only unlinks your Claude login from Bruk. You stay signed in to Claude itself."
-    ));
-    app.press("id:prefs-claude-module-sign-out-confirm")
+    let warning = app
+        .open_alert("id:prefs-claude-module-sign-out")
+        .message
         .unwrap();
+    assert_eq!(
+        warning,
+        "Signing out only unlinks your Claude login from Bruk. You stay signed in to Claude itself."
+    );
+    app.choose_alert("Sign Out");
     app.wait_for_within("Signed out of Claude.", WAIT).unwrap();
     fake.state().linked_login = false;
 
@@ -1546,16 +1545,16 @@ fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_
     // user's own copy of it.
     assert!(app.shows("Shared across apps"));
     assert!(app.shows("Other apps on this Mac that run the same Claude server share this login."));
-    press_for(
-        &mut app,
-        "id:prefs-claude-module-sign-out",
-        "id:prefs-claude-module-sign-out-confirm",
-    );
-    assert!(app.shows(
+    let warning = app
+        .open_alert("id:prefs-claude-module-sign-out")
+        .message
+        .unwrap();
+    assert_eq!(
+        warning,
         "Other apps on this Mac that run the same Claude server share this login, so signing out here signs them out too."
-    ));
-    assert!(!app.shows("your own copy"));
-    app.press("role:button[Cancel]").unwrap();
+    );
+    assert!(!warning.contains("your own copy"));
+    app.choose_alert("Cancel");
 
     // The agent can't say whether it is still signed in: the page says so and why, and offers
     // signing in again as well as signing out, which still signs the other apps out too.
@@ -1568,17 +1567,18 @@ fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_
     app.wait_for_within("Sign-in unknown", WAIT).unwrap();
     app.wait_for_within("id:prefs-claude-module-sign-in-browser", WAIT)
         .unwrap();
-    press_for(
-        &mut app,
-        "id:prefs-claude-module-sign-out",
-        "id:prefs-claude-module-sign-out-confirm",
-    );
-    assert!(app.shows(
-        "Other apps on this Mac that run the same Claude server share its login, so signing out here signs them out too."
-    ));
-    assert!(!app.shows("Bruk\u{2019}s Claude will need to sign in again before it can run."));
-    app.press("id:prefs-claude-module-sign-out-confirm")
+    let warning = app
+        .open_alert("id:prefs-claude-module-sign-out")
+        .message
         .unwrap();
+    assert_eq!(
+        warning,
+        "Other apps on this Mac that run the same Claude server share its login, so signing out here signs them out too."
+    );
+    assert!(
+        !warning.contains("Bruk\u{2019}s Claude will need to sign in again before it can run.")
+    );
+    app.choose_alert("Sign Out");
     app.wait_for_within("Signed out of Claude.", WAIT).unwrap();
     app.wait_for_within("Not signed in", WAIT).unwrap();
     assert!(fake.state().account.is_none());
@@ -1658,14 +1658,13 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
     app.wait_for_within("Claude 1.3.0 is installed.", WAIT)
         .unwrap();
 
-    press_for(
-        &mut app,
-        "id:prefs-claude-module-rollback",
-        "id:prefs-claude-module-rollback-confirm",
+    let rollback = app.open_alert("id:prefs-claude-module-rollback");
+    assert_eq!(rollback.title.as_deref(), Some("Go back to Claude 1.2.0?"));
+    assert_eq!(
+        rollback.message.as_deref(),
+        Some("Bruk keeps Claude there until you let it update.")
     );
-    assert!(app.shows("Go back to Claude 1.2.0? Bruk keeps Claude there until you let it update."));
-    app.press("id:prefs-claude-module-rollback-confirm")
-        .unwrap();
+    app.choose_alert("Go Back to 1.2.0");
     app.wait_for_within("1.2.0 (kept at this version)", WAIT)
         .unwrap();
 }
@@ -1845,13 +1844,8 @@ fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
 
     assert!(app.shows("This profile"));
     let calls = fake.state().status_calls;
-    press_for(
-        &mut app,
-        "id:prefs-claude-module-sign-out",
-        "id:prefs-claude-module-sign-out-confirm",
-    );
-    app.press("id:prefs-claude-module-sign-out-confirm")
-        .unwrap();
+    app.open_alert("id:prefs-claude-module-sign-out");
+    app.choose_alert("Sign Out");
     app.wait_for_within("Signed out of Claude.", WAIT).unwrap();
     wait_until(&mut app, "checking again after signing out", || {
         fake.state().status_calls > calls && saved_check(&db_path) == Some(signed_out.clone())
@@ -1898,15 +1892,11 @@ fn removing_an_agent_deletes_the_key_its_module_keeps_so_added_again_it_isnt_sig
     let mut app = open_module_page(temp.path().join("factory.db"));
     sign_in_with_key(&mut app, &fake);
 
-    press_for(
-        &mut app,
-        "id:prefs-claude-remove",
-        "id:prefs-claude-confirm-remove",
-    );
-    assert!(app.shows("Remove Claude from Bruk?"));
-    assert!(app.shows(REMOVAL_NOTE));
+    let alert = app.open_alert("id:prefs-claude-remove");
+    assert_eq!(alert.title.as_deref(), Some("Remove Claude from Bruk?"));
+    assert_eq!(alert.message.as_deref(), Some(REMOVAL_NOTE));
     assert_eq!(fake.kept_key().as_deref(), Some("sk-test-123"));
-    app.press("id:prefs-claude-confirm-remove").unwrap();
+    app.choose_alert("Remove");
     app.wait_for_within("No agents yet", WAIT).unwrap();
     wait_until(&mut app, "the module deleting the key", || {
         fake.kept_key().is_none()
@@ -3079,6 +3069,15 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
         app.press("id:sidebar-chats-1").unwrap();
         app.wait_for("Reply to: Show me the tests").unwrap();
 
+        assert_eq!(
+            app.screen()
+                .span_style("id:chat-drop-zone >> text:Reply to: Show me the tests")
+                .unwrap()
+                .font_size
+                .0,
+            13.0
+        );
+
         // A new chat leaves the first one in the list.
         app.press("id:chat-new-btn").unwrap();
         app.wait_for("Chat with an agent in chat-repo").unwrap();
@@ -3138,8 +3137,8 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
         .press("role:button[Where is auth handled]")
         .unwrap();
     reopened.wait_for("Reply to: Show me the tests").unwrap();
-    reopened.press("id:chat-delete-btn").unwrap();
-    reopened.press("id:chat-delete-confirm").unwrap();
+    reopened.open_alert("id:chat-delete-btn");
+    reopened.choose_alert("Delete");
     reopened
         .wait_for("Deleted chat 'Where is auth handled'")
         .unwrap();
@@ -3421,10 +3420,16 @@ fn worktree_chats_work_on_their_own_branch_and_leave_the_checkout_alone() {
     );
 
     // Deleting the chat removes its worktree; the branch stays.
-    app.press("id:chat-delete-btn").unwrap();
-    app.wait_for("Delete the chat and its worktree? Uncommitted changes there are lost.")
-        .unwrap();
-    app.press("id:chat-delete-confirm").unwrap();
+    let alert = app.open_alert("id:chat-delete-btn");
+    assert_eq!(
+        alert.title.as_deref(),
+        Some("Delete the chat and its worktree?")
+    );
+    assert_eq!(
+        alert.message.as_deref(),
+        Some("Add release notes\nUncommitted changes in its worktree are lost.")
+    );
+    app.choose_alert("Delete");
     app.wait_for("Deleted chat 'Add release notes' and its worktree. Branch agent/chat-add-release-notes is kept.")
         .unwrap();
     wait_until(&mut app, "removing the worktree", || {
@@ -3477,9 +3482,8 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
     assert!(worktree.is_dir());
 
     // Deleting the chat stops the reply; its worktree stays until the turn has ended.
-    app.press("id:chat-delete-btn").unwrap();
-    app.wait_for("id:chat-delete-confirm").unwrap();
-    app.press("id:chat-delete-confirm").unwrap();
+    app.open_alert("id:chat-delete-btn");
+    app.choose_alert("Delete");
     app.wait_for("Deleted chat 'Add release notes' and its worktree. Branch agent/chat-add-release-notes is kept.")
         .unwrap();
     factory_store::flush_chat_saves();
@@ -4997,13 +5001,8 @@ fn sign_claude_out(app: &mut App, db_path: &Path) {
     app.press_key("mod+,").unwrap();
     app.wait_for_within("id:prefs-claude-module-sign-out", WAIT)
         .unwrap();
-    press_for(
-        app,
-        "id:prefs-claude-module-sign-out",
-        "id:prefs-claude-module-sign-out-confirm",
-    );
-    app.press("id:prefs-claude-module-sign-out-confirm")
-        .unwrap();
+    app.open_alert("id:prefs-claude-module-sign-out");
+    app.choose_alert("Sign Out");
     app.wait_for_within("Signed out of Claude.", WAIT).unwrap();
     wait_until(app, "saving the check after signing out", || {
         matches!(
@@ -5090,12 +5089,8 @@ fn a_chat_freezes_while_its_agent_is_removed_and_goes_on_once_its_added_again() 
 
     app.press_key("mod+,").unwrap();
     app.wait_for_within("id:prefs-claude-remove", WAIT).unwrap();
-    press_for(
-        &mut app,
-        "id:prefs-claude-remove",
-        "id:prefs-claude-confirm-remove",
-    );
-    app.press("id:prefs-claude-confirm-remove").unwrap();
+    app.open_alert("id:prefs-claude-remove");
+    app.choose_alert("Remove");
     app.wait_for_within("No agents yet", WAIT).unwrap();
     app.press_window_close("preferences").unwrap();
     wait_locked(
@@ -6946,16 +6941,12 @@ fn sync_with_unavailable_board(disabled: bool) {
         app.wait_for_within(&format!("id:ps-intake-unavailable-{board_intake}"), WAIT)
             .unwrap();
         app.press("id:ps-source-edit-local-board").unwrap();
-        app.press("id:ps-source-remove-local-board").unwrap();
-        app.wait_for("Bruk will delete the “Board” intake.")
-            .unwrap();
-        assert!(app.screen().shows("Bruk will stop checking this source and clear its waiting and unmatched work. Run history and work on the tracker will stay intact."));
-        app.press("id:ps-source-remove-cancel-local-board").unwrap();
-        assert!(
-            !app.screen()
-                .matches("id:ps-source-remove-confirm-local-board")
-                .unwrap()
-        );
+        let alert = app.open_alert("id:ps-source-remove-local-board");
+        let warning = alert.message.unwrap();
+        assert!(warning.contains("Bruk will delete the “Board” intake."));
+        assert!(warning.contains("Bruk will stop checking this source and clear its waiting and unmatched work. Run history and work on the tracker will stay intact."));
+        app.choose_alert("Cancel");
+        assert!(app.pending_dialog().is_none());
         assert_eq!(db.load_project_settings(project).unwrap().unwrap(), saved);
         assert!(
             db.load_project_work_queue(project)
@@ -6965,9 +6956,8 @@ fn sync_with_unavailable_board(disabled: bool) {
                 .is_some()
         );
 
-        app.press("id:ps-source-remove-local-board").unwrap();
-        app.press("id:ps-source-remove-confirm-local-board")
-            .unwrap();
+        app.open_alert("id:ps-source-remove-local-board");
+        app.choose_alert("Remove source");
         app.wait_for_gone("id:ps-source-status-local-board", WAIT)
             .unwrap();
         assert!(
@@ -7013,15 +7003,16 @@ fn source_removal_identifies_active_and_held_runs() {
         app.wait_for_within("id:ps-source-edit-test-issues", WAIT)
             .unwrap();
         app.press("id:ps-source-edit-test-issues").unwrap();
-        app.press("id:ps-source-remove-test-issues").unwrap();
-        app.wait_for_within(&format!("#1 review-it ({state})"), WAIT)
-            .unwrap();
+        let alert = app.open_alert("id:ps-source-remove-test-issues");
+        assert_eq!(alert.buttons.len(), 1);
+        assert_eq!(alert.buttons[0].style, nsh_core::DialogButtonStyle::Cancel);
         assert!(
-            !app.screen()
-                .matches("id:ps-source-remove-confirm-test-issues")
+            alert
+                .message
                 .unwrap()
+                .contains(&format!("#1 review-it ({state})"))
         );
-        app.press("id:ps-source-remove-cancel-test-issues").unwrap();
+        app.choose_alert("Close");
         assert!(
             db.load_project_settings(project)
                 .unwrap()
@@ -8845,12 +8836,9 @@ fn open_saved_chat(app: &mut App, id: &str, title: &str) {
         .unwrap();
 }
 
-/// A frozen worktree chat's header keeps every control whole and on screen in a window 1100 points
-/// wide: its long branch name gives up its room first, down to the button's icon and an ellipsis,
-/// and then its long title, cut with an ellipsis. In a wider window the title keeps the room the
-/// branch name gave up, and a short title and branch show whole, as they did. While a delete waits
-/// for confirmation, its question takes the title's room, and wraps beside Delete and Cancel,
-/// which stay whole, in the narrowest window (BRUK-239).
+/// A frozen worktree chat gives up space for the branch before shortening
+/// its title. The controls stay inside the narrowest pane, and the delete
+/// prompt always names the full chat (BRUK-239).
 #[test]
 fn a_frozen_worktree_chats_header_keeps_its_controls_in_a_narrow_window() {
     use nsh_core::{
@@ -8939,27 +8927,35 @@ fn a_frozen_worktree_chats_header_keeps_its_controls_in_a_narrow_window() {
     layout.assert_one_line("id:chat-locked-pill >> text:Frozen");
     layout.assert_one_line("id:chat-access >> text:Workspace write");
 
-    // A delete's question takes the title's room; in the narrowest window it wraps beside Delete
-    // and Cancel.
-    app.press("id:chat-delete-btn").unwrap();
-    let question = "id:chat-delete-question";
-    app.wait_for(question).unwrap();
-    let (delete, cancel) = ("id:chat-delete-confirm", "id:chat-delete-cancel");
-    let layout = Layout::of(app.screen());
-    layout.assert_truncated(&title, EllipsizeMode::Tail);
-    for inside in [question, delete, cancel] {
-        layout.assert_inside(inside, header);
-    }
+    // At minimum width the system alert still names the full chat.
     app.set_viewport(Size::new(px(960.0), px(920.0))).unwrap();
+    let alert = app.open_alert("id:chat-delete-btn");
+    assert_eq!(
+        alert.title.as_deref(),
+        Some("Delete the chat and its worktree?")
+    );
+    assert!(alert.message.unwrap().contains(LONG_CHAT_TITLE));
+    app.choose_alert("Cancel");
     let layout = Layout::of(app.screen());
     assert_eq!(layout.edges(header).right, 960.0);
-    layout.assert_wraps(question);
-    for inside in [question, delete, cancel] {
-        layout.assert_inside(inside, header);
+    layout.assert_truncated(&title, EllipsizeMode::Tail);
+    layout.assert_inside("id:chat-delete-btn", header);
+
+    app.tab_to("id:split-Chat history width");
+    app.press_key("end").unwrap();
+    let layout = Layout::of(app.screen());
+    assert_eq!(layout.edges(header).width(), 400.0);
+    for control in [
+        "id:chat-locked-pill",
+        button,
+        "id:chat-changes-btn",
+        "id:chat-context-btn",
+        "id:chat-access",
+        "id:chat-archive-btn",
+        "id:chat-delete-btn",
+    ] {
+        layout.assert_inside(control, header);
     }
-    layout.assert_one_line(&format!("{delete} >> text:Delete"));
-    layout.assert_one_line(&format!("{cancel} >> text:Cancel"));
-    assert!(layout.edges(question).right <= layout.edges(delete).left);
 }
 
 /// With the Changes panel open, a subagent's line with a long name and status cuts both with an
@@ -9116,6 +9112,25 @@ fn a_long_subagent_line_stays_inside_the_transcript_beside_the_changes_panel() {
     layout.assert_scrolls_sideways_to(output, &hash);
     assert!(layout.edges(&hash).right > layout.edges(output).right);
     layout.assert_inside(output, "id:chat-tool-2-details");
+
+    // With the history at its widest, keep the transcript and the
+    // open panel reachable by stacking them inside the conversation.
+    app.tab_to("id:split-Chat history width");
+    app.press_key("end").unwrap();
+    let conversation = "id:chat-drop-zone";
+    let layout = Layout::of(app.screen());
+    assert_eq!(layout.edges(conversation).width(), 400.0);
+    layout.assert_inside(panel, conversation);
+    layout.assert_inside("id:chat-changes-close", panel);
+    assert_eq!(
+        layout.edges(panel).width(),
+        layout.edges(conversation).width()
+    );
+    app.press("id:chat-context-btn").unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_inside("id:chat-context-panel", conversation);
+    layout.assert_inside("id:chat-context-close", "id:chat-context-panel");
+    assert_eq!(layout.edges("id:chat-context-panel").width(), 400.0);
 }
 
 /// Agents with names too long for their tiles in a new chat's setup: each name is cut with an
@@ -9403,8 +9418,8 @@ fn wait_for_readings(app: &mut App, readings: &[(&str, &str)]) {
 
 /// Settings opened before the module host has started shows an agent with the name and badge Bruk
 /// takes from its id, over its row, in it and at the top of its page, and asking whether to remove
-/// it. Each changes to the name and badge the agent's module gives once it names the agent, while
-/// Settings stays open (BRUK-251).
+/// it. Once the module names the agent, Settings and the next removal prompt use that name
+/// without reopening Settings (BRUK-251).
 #[test]
 fn settings_shows_the_name_and_badge_a_module_gives_its_agent_once_it_names_it() {
     let fake = Fake::starting_as("acme-sentinel", "Sentinel");
@@ -9423,6 +9438,7 @@ fn settings_shows_the_name_and_badge_a_module_gives_its_agent_once_it_names_it()
         "id:prefs-acme-sentinel-remove",
     );
     app.wait_for_within(remove, WAIT).unwrap();
+    app.answer_dialogs_myself();
     app.press_now(remove).unwrap();
     wait_for_readings(
         &mut app,
@@ -9432,16 +9448,22 @@ fn settings_shows_the_name_and_badge_a_module_gives_its_agent_once_it_names_it()
             (page_badge, "Ac"),
         ],
     );
-    app.wait_for_within(&text_reading("Remove Acme-sentinel from Bruk?"), WAIT)
-        .unwrap();
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("Remove Acme-sentinel from Bruk?")
+    );
+    app.choose_alert("Cancel");
 
     fake.finish_starting();
     wait_for_readings(
         &mut app,
         &[(header, "Sentinel"), (row_badge, "Se"), (page_badge, "Se")],
     );
-    app.wait_for_within(&text_reading("Remove Sentinel from Bruk?"), WAIT)
-        .unwrap();
+    assert_eq!(
+        app.open_alert(remove).title.as_deref(),
+        Some("Remove Sentinel from Bruk?")
+    );
+    app.choose_alert("Cancel");
 }
 
 /// While a test's fake holds Bruk's modules starting, the module host starting is parked, as the

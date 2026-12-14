@@ -87,7 +87,7 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
     let history = signal(row.accept_done && row.include_already_completed);
     let retries = signal(row.checkout_retries.to_string());
     let delay = signal(row.checkout_retry_delay_seconds.to_string());
-    let confirming = signal(false);
+    let question = format!("Delete “{}”?", row.name);
     let error = signal(None::<String>);
     let impact = deletion_impact(&row, &settings.intakes, &initial);
     let saved = stored((settings.project_name, settings.intakes));
@@ -96,7 +96,6 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
         if deleted {
             editor.0.set(None);
         } else {
-            confirming.set(false);
             error.set(store::project_settings_error());
         }
     };
@@ -305,47 +304,17 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
                 .text_color(palette::text_primary()),
         )
         .child(scroll().flex_shrink(1.0).child(fields))
-        .child(dynamic(move || {
+        .child({
             let mut actions = view().flex_row().items_center().justify_end().gap(px(8.0));
-            if confirming.get() {
-                return saved.with(|(_, rows)| {
-                    let row = rows.get(id).expect("editing an existing intake");
-                    view()
-                        .gap(px(8.0))
-                        .child(
-                            text(format!("Delete “{}”?", row.name))
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(
-                            text(impact.clone())
-                                .text_size(px(13.0))
-                                .text_color(palette::text_secondary()),
-                        )
-                        .child(
-                            text("Active runs continue and run history stays intact.")
-                                .text_size(px(12.0))
-                                .text_color(palette::text_muted()),
-                        )
-                        .child(
-                            actions
-                                .child(secondary_button(
-                                    "ps-intake-delete-cancel",
-                                    "Cancel",
-                                    move || confirming.set(false),
-                                ))
-                                .child(delete_button(
-                                    "ps-intake-delete-confirm",
-                                    "Delete Intake",
-                                    delete,
-                                )),
-                        )
-                });
-            }
             if editing {
                 actions = actions
                     .child(delete_button("ps-intake-delete", "Delete…", move || {
-                        confirming.set(true)
+                        factory_ui_common::confirmation::confirm_destructive(
+                            question.clone(),
+                            format!("{impact}\nActive runs continue and run history stays intact."),
+                            "Delete Intake",
+                            delete,
+                        );
                     }))
                     .child(view().flex_1());
             }
@@ -353,21 +322,15 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
                 .child(secondary_button(
                     "ps-intake-preview",
                     "Preview",
-                    preview_rule.clone(),
+                    preview_rule,
                 ))
                 .child(secondary_button("ps-rule-cancel", "Cancel", cancel))
-                .child(primary_button("ps-rule-save", "Save", save_rule.clone()))
-        }));
+                .child(primary_button("ps-rule-save", "Save", save_rule))
+        });
     nsh_base::dialog()
         .label(title)
         .animation(nsh_core::ModalAnimation::None)
-        .on_cancel(move || {
-            if confirming.get_untracked() {
-                confirming.set(false);
-            } else {
-                cancel();
-            }
-        })
+        .on_cancel(cancel)
         .child(
             view()
                 .flex_1()

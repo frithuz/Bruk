@@ -15,6 +15,28 @@ pub fn button() -> ButtonElement {
     nsh_base::button().focus_visible(focus_ring)
 }
 
+/// Keep this sheet mounted alongside its trigger. NSH manages the modal
+/// focus scope and restores focus as the slide-out transition finishes.
+pub fn form_sheet(
+    title: &'static str,
+    open: impl Fn() -> bool + 'static,
+    dismiss: impl Fn() + 'static,
+) -> nsh_base::SheetElement {
+    nsh_base::sheet()
+        .side(Placement::Right)
+        .accessibility_label(title)
+        .open(move || Some(open()))
+        .on_open_change(move |_: &nsh_base::SheetEvent| dismiss())
+        .backdrop_style(|s| s.bg(rgba(0x00000055)))
+        .popup_style(|s| {
+            s.w(px(520.0))
+                .max_w(relative(1.0))
+                .bg(palette::card_bg())
+                .border_l_1()
+                .border_color(palette::border_color())
+        })
+}
+
 /// Bruk's record lists use row selection. Commands within a cell remain
 /// independent of moving the selection, including when using arrow keys.
 pub fn data_table(label: impl Into<SharedString>) -> nsh_base::DataTableElement {

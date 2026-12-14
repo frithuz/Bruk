@@ -16,7 +16,7 @@ pub fn home_setup_view() -> impl IntoElement {
     view()
         .flex_1()
         .bg(palette::canvas_bg())
-        .child(view().h(px(54.0)).flex_shrink_0().window_drag(true))
+        .child(nsh_base::title_bar().h(px(54.0)))
         .child(
             scroll().flex_1().child(
                 view()
@@ -37,7 +37,7 @@ pub fn resetting_view() -> impl IntoElement {
         .test_id("resetting")
         .flex_1()
         .bg(palette::canvas_bg())
-        .child(view().h(px(54.0)).flex_shrink_0().window_drag(true))
+        .child(nsh_base::title_bar().h(px(54.0)))
         .child(
             view()
                 .flex_1()

@@ -192,20 +192,47 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
         let mut reopened = start_with_db(db_path.clone());
         reopened.press_key("mod+,").unwrap();
         select_provider(&mut reopened, "role:button[Codex]", "id:prefs-codex-remove");
-        reopened.press("id:prefs-codex-remove").unwrap();
-        reopened.wait_for("Remove Codex from Bruk?").unwrap();
-        reopened.press("id:prefs-codex-confirm-remove").unwrap();
+        // Tab to the trigger. The native alert must offer a safe default
+        // and dismiss without consuming the trigger's keyboard focus.
+        reopened.answer_dialogs_myself();
+        reopened.tab_to("id:prefs-codex-remove");
+        reopened.press_key("space").unwrap();
+        let alert = reopened.pending_dialog().unwrap();
+        assert_eq!(alert.title.as_deref(), Some("Remove Codex from Bruk?"));
+        assert!(alert.cancelable);
+        assert_eq!(alert.buttons.len(), 2);
+        assert_eq!(alert.buttons[0].style, nsh_core::DialogButtonStyle::Cancel);
+        assert_eq!(
+            alert.buttons[1].style,
+            nsh_core::DialogButtonStyle::Destructive
+        );
+        reopened
+            .answer_dialog(nsh_testing::DialogAnswer::Dismiss)
+            .unwrap();
+        assert!(saved_preferences(&db_path).agent_account("codex").is_some());
+        reopened.press_key("space").unwrap();
+        reopened.choose_alert("Cancel");
+        assert!(saved_preferences(&db_path).agent_account("codex").is_some());
+        reopened.press_key("space").unwrap();
+        reopened.choose_alert("Remove");
         reopened.wait_for("Removed Codex.").unwrap();
         assert!(!reopened.screen().matches("role:button[Codex]").unwrap());
+        // The original trigger went away. Focus returns to Add Account.
+        reopened.press_key("down").unwrap();
+        reopened.wait_for("role:menuitem[Add Codex]").unwrap();
+        reopened.press_key("escape").unwrap();
+        reopened
+            .wait_for_gone("role:menuitem[Add Codex]", WAIT)
+            .unwrap();
 
         select_provider(
             &mut reopened,
             "role:button[Claude]",
             "id:prefs-claude-remove",
         );
-        reopened.press("id:prefs-claude-remove").unwrap();
-        reopened.wait_for("Remove Claude from Bruk?").unwrap();
-        reopened.press("id:prefs-claude-confirm-remove").unwrap();
+        let alert = reopened.open_alert("id:prefs-claude-remove");
+        assert_eq!(alert.title.as_deref(), Some("Remove Claude from Bruk?"));
+        reopened.choose_alert("Remove");
         reopened.wait_for("Removed Claude.").unwrap();
         assert!(!reopened.screen().matches("role:button[Claude]").unwrap());
         assert!(
@@ -236,13 +263,12 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
             .unwrap()
     );
     assert!(!after_remove.screen().matches("role:button[Codex]").unwrap());
-    after_remove.press("id:prefs-antigravity-remove").unwrap();
-    after_remove
-        .wait_for("Remove Antigravity from Bruk?")
-        .unwrap();
-    after_remove
-        .press("id:prefs-antigravity-confirm-remove")
-        .unwrap();
+    let alert = after_remove.open_alert("id:prefs-antigravity-remove");
+    assert_eq!(
+        alert.title.as_deref(),
+        Some("Remove Antigravity from Bruk?")
+    );
+    after_remove.choose_alert("Remove");
     after_remove.wait_for("No agents yet").unwrap();
     assert!(saved_preferences(&db_path).agent_accounts().is_empty());
 }

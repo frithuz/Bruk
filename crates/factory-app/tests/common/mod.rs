@@ -280,19 +280,33 @@ impl EnginePanics {
     }
 }
 
-/// Lays out the window of the app's own that holds the view `selector` names at `size`, as when
-/// the user resizes it: the platform gives the app the window's new size. The headless model of the
-/// windows has no step for that, so the window's state (`Headless::window_state`) keeps the size it
-/// opened at, and a change the model reports later (a move of the focus) lays it out at that size
-/// again.
-pub fn resize_window_holding(app: &mut App, selector: &str, size: Size<Points>) {
+/// Headless has no desktop window manager. Check the drag region sent
+/// to the platform as the native title bar mounts.
+pub fn watch_title_bar(app: &mut App, bar: &'static str) -> impl Fn() + use<> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let seen = Arc::new(AtomicBool::new(false));
+    let observed = seen.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::ViewProps { props, .. } = item
+                && props.test_id.as_deref() == Some(bar)
+            {
+                observed.store(props.window_drag == Some(true), Ordering::Relaxed);
+            }
+        }
+    });
+    move || assert!(seen.load(Ordering::Relaxed), "{bar} should drag the window")
+}
+
+/// The native window root for reporting a platform event to a particular window.
+pub fn window_holding(app: &App, selector: &str) -> nsh_core::NodeId {
     let screen = app.screen();
     let nodes = screen.layout_nodes();
     let mut id = screen
         .id(selector)
         .unwrap_or_else(|err| panic!("{selector}: {err}"));
     // The window's root, which the core makes a modal's.
-    let root = loop {
+    loop {
         let node = nodes
             .iter()
             .find(|node| node.id == id)
@@ -301,7 +315,16 @@ pub fn resize_window_holding(app: &mut App, selector: &str, size: Size<Points>) 
             break node.id;
         }
         id = node.parent;
-    };
+    }
+}
+
+/// Lays out the window of the app's own that holds the view `selector` names at `size`, as when
+/// the user resizes it: the platform gives the app the window's new size. The headless model of the
+/// windows has no step for that, so the window's state (`Headless::window_state`) keeps the size it
+/// opened at, and a change the model reports later (a move of the focus) lays it out at that size
+/// again.
+pub fn resize_window_holding(app: &mut App, selector: &str, size: Size<Points>) {
+    let root = window_holding(app, selector);
     app.engine()
         .control()
         .set_root_size(root, size, Default::default());

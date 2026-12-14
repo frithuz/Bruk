@@ -125,7 +125,7 @@ For a tracker, override `IssueSourceProvider::comment_for_operation` to send the
   through `invoke.onDone` once. Bruk does not post again. A verified execution error follows
   `invoke.onError`. An operation proven never executed can run on continuation.
 - **Uncertain post.** Inspect the provider and assess the impact of a duplicate. If repeating
-  the action is acceptable, choose **Confirm Retry** for that operation. Bruk records the
-  decision and gives the replacement a fresh identity. Resolve each uncertain operation,
-  including those in other lanes, before choosing **Continue**. Choose **Stop Run** if a
-  duplicate is unacceptable. Stopping does not undo work already accepted by the service.
+  the action is acceptable, choose **Retry…** for that operation and then **Confirm Retry**.
+  Bruk records the decision and gives the replacement a fresh identity. Resolve each uncertain
+  operation, including those in other lanes, before choosing **Continue**. Choose **Stop Run**
+  if a duplicate is unacceptable. Stopping does not undo work already accepted by the service.

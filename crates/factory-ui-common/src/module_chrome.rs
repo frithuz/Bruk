@@ -137,11 +137,7 @@ fn module_tooltip(module_name: &str, says: &str) -> AnyElement {
 pub fn module_toolbar_items() -> impl IntoElement {
     dynamic(|| {
         let items = store::module_toolbar_items();
-        let mut row = view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .window_drag(false);
+        let mut row = view().flex_row().items_center().gap(px(8.0));
         if !items.is_empty() {
             row = row.ml(px(10.0));
         }

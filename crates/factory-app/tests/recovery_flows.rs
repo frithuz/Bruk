@@ -306,7 +306,7 @@ fn exact_receipts_result_in_one_post_and_one_timeline_after_recovery() {
                 .texts()
                 .into_iter()
                 .find(|text| text.contains("Outcome unknown"))
-                .map(|summary| format!("label:Confirm Retry for {summary}"))
+                .map(|summary| format!("label:Retry {summary}"))
                 .unwrap();
             assert_eq!(
                 app.screen().id(&label).unwrap(),
@@ -317,7 +317,14 @@ fn exact_receipts_result_in_one_post_and_one_timeline_after_recovery() {
             assert!(!app.screen().matches("id:wf-recovery-continue").unwrap());
             assert_eq!(tracker.ids("requests"), [op.to_string()]);
             if mode == "unrelated" {
-                app.press(&format!("id:wf-recovery-retry-{op}")).unwrap();
+                let retry = format!("id:wf-recovery-retry-{op}");
+                app.open_alert(&retry);
+                app.choose_alert("Cancel");
+                app.wait_for(&retry).unwrap();
+                assert!(!app.screen().matches("id:wf-recovery-continue").unwrap());
+                assert_eq!(tracker.ids("requests"), [op.to_string()]);
+                app.open_alert(&retry);
+                app.choose_alert("Confirm Retry");
                 app.wait_for("id:wf-recovery-continue").unwrap();
                 drop(app);
                 app = open_interrupted(&path);

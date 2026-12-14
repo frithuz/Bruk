@@ -179,15 +179,13 @@ fn licenses_surface() -> impl IntoElement {
 }
 
 fn header() -> impl IntoElement {
-    view()
-        .flex_shrink_0()
+    nsh_base::title_bar()
+        .test_id("licenses-title-bar")
         .h(px(38.0))
-        .items_center()
         .justify_center()
         .bg(palette::header_bg())
         .border_b_1()
         .border_color(palette::border_color())
-        .window_drag(true)
         .child(
             text("Licenses")
                 .text_size(px(13.5))

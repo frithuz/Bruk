@@ -1,10 +1,10 @@
 //! Project Workflows overview view: filter/sort toolbar, workflows table with 10-run outcome
-//! strip, starter template cards, inline create/import drawers, and right-hand workflow inspector
+//! strip, starter template cards, creation and import sheets, and right-hand workflow inspector
 //! matching `12 Workflows.png`.
 
 use super::table::{column, selection};
 use factory_ui_common::controls::{
-    button, checkbox, data_table, focus_ring, input, segment, select,
+    button, checkbox, data_table, focus_ring, form_sheet, input, segment, select,
 };
 use factory_workflows::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, UnloadedDefinition, WorkflowNowTone,
@@ -15,12 +15,13 @@ use nsh_base::{
     DataTableCell, DataTableColumn, DataTableHeaderCell, DataTablePress, DataTableRows,
     DataTableSelection, SelectItem, SelectValue,
 };
-use nsh_core::prelude::*;
+use nsh_core::{element::Input, prelude::*};
 
 use factory_store as store;
 use factory_ui_common::{
     held_back::{held_back_banner, held_back_pill, notice_banner, state_pill},
     run_form::run_form_card,
+    split::with_inspector,
 };
 use factory_ui_kit::{
     icons,
@@ -170,54 +171,51 @@ fn header_import_button() -> impl IntoElement {
 
 /// Main Workflows overview split canvas (table & templates on left, workflow inspector on right).
 pub fn workflows_view() -> impl IntoElement {
-    let new_name = signal(String::new());
-    let new_desc = signal(String::new());
-    let new_is_draft = signal(true);
-    let import_path = signal("canary-deploy.bruk-workflow".to_owned());
-
     let edit_name = signal(String::new());
     let edit_desc = signal(String::new());
     let edit_is_draft = signal(false);
+
+    let content = scroll().flex_1().min_w(px(0.0)).child(
+        // Keep the controls mounted when filtering redraws the table.
+        view()
+            .flex_1()
+            .p(px(18.0))
+            .gap(px(14.0))
+            .child(dynamic(|| {
+                let unloaded = store::active_project_unloaded_definitions();
+                (!unloaded.is_empty()).then(|| unloaded_banner(&unloaded))
+            }))
+            .child(filter_and_sort_bar())
+            .child(workflows_table_card())
+            .child(when(
+                || !store::active_workflows_overview().workflows.is_empty(),
+                run_outcome_legend,
+            ))
+            .child(templates_section()),
+    );
+    let inspector = when(store::workflows_inspector_visible, move || {
+        inspector_panel(edit_name, edit_desc, edit_is_draft)
+    });
 
     view()
         .flex_1()
         .min_h(px(0.0))
         .min_w(px(0.0))
-        .flex_row()
         .bg(palette::canvas_bg())
-        .child(
-            scroll().flex_1().min_w(px(0.0)).child(
-                // Keep the controls mounted when filtering redraws the table.
-                view()
-                    .flex_1()
-                    .p(px(18.0))
-                    .gap(px(14.0))
-                    .child(dynamic(|| {
-                        let unloaded = store::active_project_unloaded_definitions();
-                        (!unloaded.is_empty()).then(|| unloaded_banner(&unloaded))
-                    }))
-                    .child(filter_and_sort_bar())
-                    .child(when(store::workflows_new_drawer_open, move || {
-                        new_workflow_drawer(new_name, new_desc, new_is_draft)
-                    }))
-                    .child(when(
-                        || {
-                            factory_flags::workflow_overview_actions()
-                                && store::workflows_import_drawer_open()
-                        },
-                        move || import_workflow_drawer(import_path),
-                    ))
-                    .child(workflows_table_card())
-                    .child(when(
-                        || !store::active_workflows_overview().workflows.is_empty(),
-                        run_outcome_legend,
-                    ))
-                    .child(templates_section()),
-            ),
-        )
-        .child(when(store::workflows_inspector_visible, move || {
-            inspector_panel(edit_name, edit_desc, edit_is_draft)
-        }))
+        .child(with_inspector(
+            "Workflow inspector divider",
+            content,
+            inspector,
+            INSPECTOR_WIDTH,
+            552.0,
+            264.0,
+            store::workflows_inspector_visible,
+        ))
+        .child(new_workflow_sheet())
+        .child(when(
+            factory_flags::workflow_overview_actions,
+            import_workflow_sheet,
+        ))
 }
 
 /// Names each of the project's definitions that didn't load, and why (BRUK-142): they're left out
@@ -371,7 +369,7 @@ fn sort_dropdown() -> impl IntoElement {
         )
 }
 
-// --- Inline Create & Import Drawers -----------------------------------------------------
+// --- Create & Import Sheets -----------------------------------------------------
 
 fn draft_checkbox(id: &'static str, draft: Signal<bool>) -> impl IntoElement {
     checkbox(
@@ -392,179 +390,216 @@ fn draft_checkbox(id: &'static str, draft: Signal<bool>) -> impl IntoElement {
     )
 }
 
-fn new_workflow_drawer(
-    name: Signal<String>,
-    desc: Signal<String>,
-    is_draft: Signal<bool>,
-) -> impl IntoElement {
+/// Keep drafts outside the sheet body so Escape, Cancel and a backdrop
+/// press have the same behavior. Only a successful submission clears them.
+fn new_workflow_sheet() -> impl IntoElement {
+    let name = signal(String::new());
+    let description = signal(String::new());
+    let draft = signal(true);
+    let validation = SheetValidation::new();
+    let dismiss = move || {
+        validation.error.set(None);
+        store::set_workflows_new_drawer_open(false);
+    };
     let submit = move || {
-        let n = name.get_untracked();
-        let d = desc.get_untracked();
-        let draft = is_draft.get_untracked();
-        if store::create_overview_workflow(&n, &d, draft) {
+        if store::create_overview_workflow(
+            &name.get_untracked(),
+            &description.get_untracked(),
+            draft.get_untracked(),
+        ) {
+            validation.error.set(None);
             name.set(String::new());
-            desc.set(String::new());
-            is_draft.set(true);
+            description.set(String::new());
+            draft.set(true);
+        } else {
+            validation.reject();
         }
     };
+    let fields = sheet_body(
+        "Create a new workflow",
+        "Choose a name and describe the task. Leave Draft checked to start with the workflow switched off.",
+    )
+    .child(sheet_input(
+        "wfo-new-name",
+        "Workflow name",
+        "e.g. Nightly smoke tests",
+        name,
+        Some(validation),
+        submit,
+        dismiss,
+    ))
+    .child(sheet_input(
+        "wfo-new-desc",
+        "Short description",
+        "What this workflow automates",
+        description,
+        None,
+        submit,
+        dismiss,
+    ))
+    .child(draft_checkbox("wfo-new-draft-toggle", draft))
+    .child(sheet_actions(
+        "wfo-new-submit",
+        "Create Workflow",
+        dismiss,
+        submit,
+    ));
 
+    form_sheet("New Workflow", store::workflows_new_drawer_open, dismiss)
+        .child(scroll().flex_1().min_h(px(0.0)).child(fields))
+}
+
+fn import_workflow_sheet() -> impl IntoElement {
+    const EXAMPLE: &str = "canary-deploy.bruk-workflow";
+    let path = signal(EXAMPLE.to_owned());
+    let validation = SheetValidation::new();
+    let dismiss = move || {
+        validation.error.set(None);
+        store::set_workflows_import_drawer_open(false);
+    };
+    let submit = move || {
+        if store::import_overview_workflow(&path.get_untracked()) {
+            validation.error.set(None);
+            path.set(EXAMPLE.to_owned());
+        } else {
+            validation.reject();
+        }
+    };
+    let fields = sheet_body(
+        "Import workflow from file",
+        "Enter the path to a .bruk-workflow file to add a draft to this overview.",
+    )
+    .child(sheet_input(
+        "wfo-import-path",
+        "Workflow file (.bruk-workflow)",
+        "path/to/workflow.bruk-workflow",
+        path,
+        Some(validation),
+        submit,
+        dismiss,
+    ))
+    .child(sheet_actions(
+        "wfo-import-submit",
+        "Import Workflow",
+        dismiss,
+        submit,
+    ));
+
+    form_sheet(
+        "Import Workflow",
+        store::workflows_import_drawer_open,
+        dismiss,
+    )
+    .child(scroll().flex_1().min_h(px(0.0)).child(fields))
+}
+
+fn sheet_body(title: &'static str, description: &'static str) -> View {
     view()
-        .p(px(14.0))
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(palette::card_selected_border())
-        .bg(palette::card_bg())
-        .gap(px(10.0))
+        .p(px(20.0))
+        .gap(px(14.0))
         .child(
-            text("Create a new workflow")
-                .text_size(px(13.0))
+            text(title)
+                .text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         )
         .child(
-            view()
-                .flex_row()
-                .gap(px(10.0))
-                .child(labeled_input(
-                    "wfo-new-name",
-                    "Workflow name",
-                    "e.g. Nightly smoke tests",
-                    name,
-                ))
-                .child(labeled_input(
-                    "wfo-new-desc",
-                    "Short description",
-                    "What this workflow automates",
-                    desc,
-                )),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(draft_checkbox("wfo-new-draft-toggle", is_draft))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            button()
-                                .on_press(|| store::set_workflows_new_drawer_open(false))
-                                .px(px(11.0))
-                                .py(px(5.5))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::control_bg())
-                                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                .child(
-                                    text("Cancel")
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette::text_primary()),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .test_id("wfo-new-submit")
-                                .accessibility_label("Create Workflow")
-                                .on_press(submit)
-                                .px(px(12.0))
-                                .py(px(5.5))
-                                .rounded(px(7.0))
-                                .bg(palette::nav_active_bg())
-                                .active(|s| s.opacity(0.85))
-                                .child(
-                                    text("Create Workflow")
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::nav_active_fg()),
-                                ),
-                        ),
-                ),
+            text(description)
+                .text_size(px(12.5))
+                .text_color(palette::text_secondary()),
         )
 }
 
-fn import_workflow_drawer(import_path: Signal<String>) -> impl IntoElement {
-    let submit = move || {
-        let path = import_path.get_untracked();
-        if store::import_overview_workflow(&path) {
-            import_path.set("canary-deploy.bruk-workflow".to_owned());
-        }
-    };
-
+fn sheet_actions(
+    id: &'static str,
+    label: &'static str,
+    dismiss: impl Fn() + 'static,
+    submit: impl Fn() + 'static,
+) -> View {
     view()
-        .p(px(14.0))
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(palette::card_selected_border())
-        .bg(palette::card_bg())
-        .gap(px(10.0))
-        .child(
-            text("Import workflow from file")
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::text_primary()),
-        )
-        .child(labeled_input(
-            "wfo-import-path",
-            "Workflow file (.bruk-workflow)",
-            "path/to/workflow.bruk-workflow",
-            import_path,
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(factory_ui_common::settings_form::secondary_button(
+            "Cancel".to_owned(),
+            dismiss,
         ))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    button()
-                        .on_press(|| store::set_workflows_import_drawer_open(false))
-                        .px(px(11.0))
-                        .py(px(5.5))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(
-                            text("Cancel")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .child(
-                    button()
-                        .test_id("wfo-import-submit")
-                        .accessibility_label("Import Workflow")
-                        .on_press(submit)
-                        .px(px(12.0))
-                        .py(px(5.5))
-                        .rounded(px(7.0))
-                        .bg(palette::nav_active_bg())
-                        .active(|s| s.opacity(0.85))
-                        .child(
-                            text("Import Workflow")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
-                        ),
-                ),
+            factory_ui_common::settings_form::primary_button(label.to_owned(), submit)
+                .test_id(id)
+                .accessibility_label(label),
         )
 }
 
-fn labeled_input(
-    test_id: &'static str,
+/// Report the store's validation or write error inside the modal, where
+/// assistive technology can reach it, and focus the field to correct it.
+#[derive(Clone, Copy)]
+struct SheetValidation {
+    error: Signal<Option<String>>,
+    field: ElementRef,
+}
+
+impl SheetValidation {
+    fn new() -> Self {
+        Self {
+            error: signal(None),
+            field: element_ref(),
+        }
+    }
+
+    fn reject(self) {
+        self.error.set(store::status_message());
+        self.field.focus();
+    }
+
+    fn required_input(self, label: &'static str, field: Input) -> View {
+        let field = field
+            .element_ref(&self.field)
+            .optional_accessibility_description(move || self.error.get().map(SharedString::from))
+            .accessibility_state(move || nsh_core::AccessibilityState {
+                invalid: self.error.with(Option::is_some),
+                ..Default::default()
+            });
+        labeled_input(label, field).child(dynamic(move || {
+            self.error.get().map(|error| {
+                text(error)
+                    .role(AccessibilityRole::Alert)
+                    .accessibility_live_region(|| nsh_core::LiveRegion::Assertive)
+                    .text_size(px(12.0))
+                    .text_color(palette::destructive_text())
+            })
+        }))
+    }
+}
+
+fn sheet_input(
+    id: &'static str,
     label: &'static str,
     placeholder: &'static str,
     value: Signal<String>,
-) -> impl IntoElement {
+    validation: Option<SheetValidation>,
+    submit: impl Fn() + 'static,
+    dismiss: impl Fn() + 'static,
+) -> View {
+    let field = workflow_input(id, label, placeholder, value, validation)
+        .submit_behavior(SubmitBehavior::Submit)
+        .on_submit(move |_: &str| submit())
+        // On desktop the input consumes Escape to leave editing.
+        .on_key_press(move |key: &str| {
+            if key == "Escape" {
+                dismiss();
+            }
+        });
+    match validation {
+        Some(validation) => validation.required_input(label, field),
+        None => labeled_input(label, field),
+    }
+}
+
+fn labeled_input(label: &'static str, field: Input) -> View {
     view()
-        .flex_1()
         .min_w(px(0.0))
         .gap(px(4.0))
         .child(
@@ -573,21 +608,34 @@ fn labeled_input(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_muted()),
         )
-        .child(
-            input(label)
-                .test_id(test_id)
-                .value(move || value.get())
-                .on_change(move |next: &str| value.set(next.to_owned()))
-                .placeholder(placeholder)
-                .px(px(9.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(palette::field_border())
-                .bg(palette::control_bg())
-                .text_size(px(12.0))
-                .text_color(palette::text_primary()),
-        )
+        .child(field)
+}
+
+fn workflow_input(
+    test_id: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    value: Signal<String>,
+    validation: Option<SheetValidation>,
+) -> Input {
+    input(label)
+        .test_id(test_id)
+        .value(move || value.get())
+        .on_change(move |next: &str| {
+            value.set(next.to_owned());
+            if let Some(validation) = validation {
+                validation.error.set(None);
+            }
+        })
+        .placeholder(placeholder)
+        .px(px(9.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(palette::field_border())
+        .bg(palette::control_bg())
+        .text_size(px(12.0))
+        .text_color(palette::text_primary())
 }
 
 // --- Workflows Table Card ---------------------------------------------------------------
@@ -1186,11 +1234,9 @@ fn inspector_panel(
 ) -> impl IntoElement {
     view()
         .test_id("wfo-inspector")
-        .w(px(INSPECTOR_WIDTH))
-        .flex_shrink_0()
+        .flex_1()
+        .min_w(px(0.0))
         .bg(palette::card_bg())
-        .border_l_1()
-        .border_color(palette::border_color())
         .child(scroll().flex_1().child(dynamic(move || {
             let overview = store::active_workflows_overview();
             let selected = resolve_selected_workflow(&overview);
@@ -1435,16 +1481,18 @@ fn inspector_edit_card(
                 .text_color(palette::text_primary()),
         )
         .child(labeled_input(
-            "wfo-edit-name",
             "Name",
-            "Workflow name",
-            edit_name,
+            workflow_input("wfo-edit-name", "Name", "Workflow name", edit_name, None),
         ))
         .child(labeled_input(
-            "wfo-edit-desc",
             "Description",
-            "Short summary",
-            edit_desc,
+            workflow_input(
+                "wfo-edit-desc",
+                "Description",
+                "Short summary",
+                edit_desc,
+                None,
+            ),
         ))
         .child(
             view()

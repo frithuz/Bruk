@@ -39,131 +39,148 @@ pub fn work_queue_view() -> impl IntoElement {
     let filters = signal(QueueFilter::default());
     let project = computed(store::selected_project_id);
 
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .min_w(px(0.0))
-        .flex_row()
-        .bg(palette::canvas_bg())
-        .child(scroll().flex_1().min_w(px(0.0)).child(dynamic(move || {
-            if project.get().is_none() {
-                return view()
-                    .test_id("wq-no-project-empty")
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .py(px(72.0))
-                    .px(px(24.0))
-                    .gap(px(10.0))
-                    .child(
-                        text("No project selected")
-                            .text_size(px(17.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_primary()),
-                    )
-                    .child(
-                        text("Register a local repository to manage its issue intake and work queue.")
-                            .text_size(px(13.0))
-                            .text_color(palette::text_muted()),
-                    )
-                    .child(
-                        button()
-                            .on_press(store::open_register_project)
-                            .mt(px(4.0))
-                            .h(px(34.0))
-                            .px(px(15.0))
-                            .rounded(px(8.0))
-                            .bg(palette::nav_active_bg())
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                text("Register a Project")
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::nav_active_fg()),
-                            ),
-                    )
-                    .into_element();
-            }
+    let queue = scroll().flex_1().min_w(px(0.0)).child(dynamic(move || {
+        if project.get().is_none() {
+            return view()
+                .test_id("wq-no-project-empty")
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .py(px(72.0))
+                .px(px(24.0))
+                .gap(px(10.0))
+                .child(
+                    text("No project selected")
+                        .text_size(px(17.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text("Register a local repository to manage its issue intake and work queue.")
+                        .text_size(px(13.0))
+                        .text_color(palette::text_muted()),
+                )
+                .child(
+                    button()
+                        .on_press(store::open_register_project)
+                        .mt(px(4.0))
+                        .h(px(34.0))
+                        .px(px(15.0))
+                        .rounded(px(8.0))
+                        .bg(palette::nav_active_bg())
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text("Register a Project")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::nav_active_fg()),
+                        ),
+                )
+                .into_element();
+        }
 
-            let labels = computed(|| QueueLabels::new(
+        let labels = computed(|| {
+            QueueLabels::new(
                 &store::active_project_settings(),
                 &store::active_work_queue(),
-            ));
-            let filter = computed(move || filters.get().for_project(&store::active_project_settings()));
+            )
+        });
+        let filter = computed(move || filters.get().for_project(&store::active_project_settings()));
 
-            // Keep the table mounted when the inspector selection or live rows change.
-            let active = computed(store::active_work_queue);
-            let mode = computed(store::work_queue_view_mode);
-            let empty = computed(move || active.with(|queue| queue.items.is_empty()
-                        && queue.unmatched_issues.is_empty()
-                        && queue.repo_slug.is_empty())
-                        && labels.with(|labels| labels.names.len() <= 1));
-            let visible = computed(move || {
-                let mut queue = active.get();
+        // Keep the table mounted when the inspector selection or live rows change.
+        let active = computed(store::active_work_queue);
+        let mode = computed(store::work_queue_view_mode);
+        let empty = computed(move || {
+            active.with(|queue| {
+                queue.items.is_empty()
+                    && queue.unmatched_issues.is_empty()
+                    && queue.repo_slug.is_empty()
+            }) && labels.with(|labels| labels.names.len() <= 1)
+        });
+        let visible = computed(move || {
+            let mut queue = active.get();
+            let filter = filter.get();
+            // Only narrow the view's copy. Starts, slots and queue positions stay project-wide.
+            queue.items.retain(|item| filter.matches(&item.work_key));
+            queue
+                .unmatched_issues
+                .retain(|item| filter.matches(&item.work_key));
+            queue
+        });
+        let selection = computed(move || visible.with(|queue| filter.get().selection(queue)));
+
+        let has_filters = computed(move || {
+            labels.with(|labels| labels.names.len() > 1 || labels.kinds.len() > 1)
+                || filter.with(|filter| filter.kind.is_some())
+        });
+        // Keep the filter groups in place when a choice updates the results.
+        view()
+            .flex_1()
+            .p(px(18.0))
+            .gap(px(14.0))
+            .child(intake_banner())
+            .child(dynamic(move || {
+                let labels = labels.get();
+                if has_filters.get() {
+                    Some(QueueFilter::controls(&labels, filters, filter))
+                } else {
+                    None
+                }
+            }))
+            .child(dynamic(move || {
+                let labels = labels.get();
+                let settings = store::active_project_settings();
                 let filter = filter.get();
-                // Only narrow the view's copy. Starts, slots and queue positions stay project-wide.
-                queue.items.retain(|item| filter.matches(&item.work_key));
-                queue.unmatched_issues.retain(|item| filter.matches(&item.work_key));
-                queue
-            });
-            let selection = computed(move || visible.with(|queue| filter.get().selection(queue)));
-
-            let has_filters = computed(move || {
-                labels.with(|labels| labels.names.len() > 1 || labels.kinds.len() > 1)
-                    || filter.with(|filter| filter.kind.is_some())
-            });
-            // Keep the filter groups in place when a choice updates the results.
-            view().flex_1().p(px(18.0)).gap(px(14.0))
-                .child(intake_banner())
-                .child(dynamic(move || {
-                    let labels = labels.get();
-                    if has_filters.get() {
-                        Some(QueueFilter::controls(&labels, filters, filter))
-                    } else {
-                        None
-                    }
-                }))
-                .child(dynamic(move || {
-                    let labels = labels.get();
-                    let settings = store::active_project_settings();
-                    let filter = filter.get();
-                    let errors = settings
-                        .sources
-                        .iter()
-                        .filter(|s| filter.source.as_ref().is_none_or(|id| id == &s.id))
-                        .filter_map(|s| {
-                            let error = s.settings.last_error.as_deref()?.trim();
-                            if error.is_empty() {
-                                return None;
-                            }
-                            Some(if labels.names.len() > 1 {
-                                format!("{} · {error}", labels.names[&s.id])
-                            } else {
-                                error.to_owned()
-                            })
+                let errors = settings
+                    .sources
+                    .iter()
+                    .filter(|s| filter.source.as_ref().is_none_or(|id| id == &s.id))
+                    .filter_map(|s| {
+                        let error = s.settings.last_error.as_deref()?.trim();
+                        if error.is_empty() {
+                            return None;
+                        }
+                        Some(if labels.names.len() > 1 {
+                            format!("{} · {error}", labels.names[&s.id])
+                        } else {
+                            error.to_owned()
                         })
-                        .collect::<Vec<_>>();
-                    (!errors.is_empty()).then(|| sync_error_banner(errors.join("\n")))
-                }))
-                .child(dynamic(move || {
-                    if empty.get() {
-                        return work_queue_empty_card().into_element();
+                    })
+                    .collect::<Vec<_>>();
+                (!errors.is_empty()).then(|| sync_error_banner(errors.join("\n")))
+            }))
+            .child(dynamic(move || {
+                if empty.get() {
+                    return work_queue_empty_card().into_element();
+                }
+                match mode.get() {
+                    WorkQueueViewMode::Board => {
+                        board_view(&visible.get(), &labels.get(), selection.get().as_ref())
+                            .into_element()
                     }
-                    match mode.get() {
-                        WorkQueueViewMode::Board => board_view(&visible.get(), &labels.get(), selection.get().as_ref()).into_element(),
-                        WorkQueueViewMode::List => list_view(visible, labels, selection).into_element(),
-                    }
-                }))
-                .child(dynamic(move || {
-                    let queue = visible.get();
-                    (!queue.unmatched_issues.is_empty()).then(|| unmatched_issues_footer(&queue, &labels.get()))
-                }))
-                .into_element()
-        })))
-        .child(when(store::work_queue_inspector_visible, move || {
+                    WorkQueueViewMode::List => list_view(visible, labels, selection).into_element(),
+                }
+            }))
+            .child(dynamic(move || {
+                let queue = visible.get();
+                (!queue.unmatched_issues.is_empty())
+                    .then(|| unmatched_issues_footer(&queue, &labels.get()))
+            }))
+            .into_element()
+    }));
+    factory_ui_common::split::with_inspector(
+        "Work Queue inspector divider",
+        queue,
+        when(store::work_queue_inspector_visible, move || {
             inspector_panel(filters)
-        }))
+        }),
+        INSPECTOR_WIDTH,
+        480.0,
+        252.0,
+        store::work_queue_inspector_visible,
+    )
+    .bg(palette::canvas_bg())
 }
 
 // --- Intake Banner ----------------------------------------------------------------------
@@ -1480,10 +1497,9 @@ fn unmatched_issue_row(
 fn inspector_panel(filters: Signal<QueueFilter>) -> impl IntoElement {
     view()
         .test_id("wq-inspector-panel")
-        .w(px(INSPECTOR_WIDTH))
-        .flex_shrink_0()
-        .border_l_1()
-        .border_color(palette::border_color())
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .bg(palette::card_bg())
         .child(scroll().flex_1().child(dynamic(move || {
             let queue = store::active_work_queue();
@@ -1756,14 +1772,22 @@ fn inspector_content(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl Int
 /// breaks. Whoever can edit the issue at the source wrote it, so it is untrusted Markdown, like a
 /// module's.
 fn issue_description(description: &str) -> impl IntoElement {
-    let description = SharedString::from(description.to_owned());
-    // A region of its own, so what it provides reaches this text view and nothing else in the
-    // inspector.
-    dynamic(move || {
-        provide_context(description_parts());
-        provide_context(MarkdownPlugins::new().with(LineBreaks));
-        untrusted_markdown(description.clone())
-    })
+    issue_body().description(description.to_owned())
+}
+
+// Give the Markdown its own component scope. The lazy resizable panel
+// places its children in the group's context, so a dynamic region alone
+// cannot keep the description's typography and line breaks local to it.
+#[derive(Debug, Clone, PartialEq, Props)]
+struct IssueBodyProps {
+    description: Prop<SharedString>,
+}
+
+#[component]
+fn IssueBody(props: IssueBodyProps, _: Scope<NoEvent>) -> impl IntoElement {
+    provide_context(description_parts());
+    provide_context(MarkdownPlugins::new().with(LineBreaks));
+    untrusted_markdown(props.description.get_untracked())
 }
 
 /// A description's typography in the sidebar: its text is the inspector's own, as a plain
@@ -2023,6 +2047,7 @@ fn inspector_actions(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl Int
             ),
         WorkQueueStage::NeedsSetup => view()
             .flex_row()
+            .flex_wrap()
             .gap(px(8.0))
             .child(
                 button()

@@ -363,20 +363,24 @@ fn a_reset_asks_first_then_leaves_a_new_install_and_everyones_work() {
     bruk.assert_peoples_work_stays();
 }
 
-/// The confirmation opens at the end of a long tab, so Settings scrolls to it, and it fits the
-/// Settings window at its narrowest.
+/// Cancel gets first focus. Both Cancel and Escape restore the button
+/// that opened the dialog without touching the database.
 #[test]
-fn the_confirmation_is_scrolled_to_and_fits_the_narrowest_window() {
+fn the_reset_dialog_returns_focus_and_fits_the_narrowest_window() {
     let bruk = UsedBruk::new();
     let mut app = bruk.start();
     open_advanced(&mut app);
-    app.wait_until_idle().unwrap();
-    app.clear_commands();
-    app.press("id:prefs-reset-bruk").unwrap();
-    app.wait_for("id:prefs-reset-bruk-panel").unwrap();
-    app.wait_until_idle().unwrap();
-    assert!(scrolled(&app), "Settings didn't scroll to the confirmation");
+    app.tab_to("id:prefs-reset-bruk");
+    app.press_key("space").unwrap();
+    app.wait_for("role:dialog[Reset Bruk? This can't be undone.]")
+        .unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for_gone("id:prefs-reset-bruk-panel", WAIT)
+        .unwrap();
+    bruk.assert_all_there();
 
+    app.press_key("space").unwrap();
+    app.wait_for("id:prefs-reset-bruk-panel").unwrap();
     resize_settings(&mut app, 760.0);
     let layout = Layout::of(app.screen());
     let panel = "id:prefs-reset-bruk-panel";
@@ -390,6 +394,12 @@ fn the_confirmation_is_scrolled_to_and_fits_the_narrowest_window() {
         layout.assert_inside(inner, panel);
     }
     layout.assert_one_line("id:prefs-reset-bruk-confirm >> text:Reset Bruk");
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(panel, WAIT).unwrap();
+    bruk.assert_all_there();
+    app.press_key("space").unwrap();
+    app.wait_for(panel).unwrap();
+    app.press_key("escape").unwrap();
 }
 
 #[test]

@@ -90,8 +90,8 @@ states:
     app.press("id:wf-recovery-check").unwrap();
     app.wait_for("id:wf-recovery-warning").unwrap();
     assert!(fake.prompt_texts().is_empty());
-    app.press(&format!("id:wf-recovery-retry-{request}"))
-        .unwrap();
+    app.open_alert(&format!("id:wf-recovery-retry-{request}"));
+    app.choose_alert("Confirm Retry");
     app.wait_for("id:wf-recovery-continue").unwrap();
     assert!(fake.prompt_texts().is_empty());
     app.press("id:wf-recovery-continue").unwrap();

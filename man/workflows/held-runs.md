@@ -324,6 +324,7 @@ an external effect, such as posting a second comment.
 
 For example, if a provider receipt identifies the exact original post and supplies its full
 result, **Continue** passes that result to the saved workflow once. If the lookup cannot tell,
-check the destination yourself before choosing **Confirm Retry**. If the effect is already there,
+check the destination yourself. To allow another attempt, choose **Retry…** and review the
+operation before choosing **Confirm Retry**. If the effect is already there,
 stop and reconcile it before starting fresh. A fresh run uses current files and can repeat work
 from the beginning. See [verification by a module](../modules/verification.md).

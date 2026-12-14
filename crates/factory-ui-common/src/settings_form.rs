@@ -42,14 +42,12 @@ use nsh_base::{SelectEntry, SelectItem};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
 use serde_json::Value;
 
-/// What a settings form keeps between redraws: drafts, errors and the destructive button
-/// waiting for confirmation. Create it
-/// once, outside anything drawn again.
+/// A settings form keeps drafts and errors between redraws. Create it once
+/// outside anything drawn again.
 #[derive(Clone, Copy)]
 pub struct SettingsFormState {
     drafts: Signal<BTreeMap<String, String>>,
     errors: Signal<BTreeMap<String, String>>,
-    confirming: Signal<Option<String>>,
 }
 
 impl SettingsFormState {
@@ -57,14 +55,12 @@ impl SettingsFormState {
     pub fn reset(self) {
         self.drafts.set(BTreeMap::new());
         self.errors.set(BTreeMap::new());
-        self.confirming.set(None);
     }
 
     pub fn new() -> Self {
         Self {
             drafts: signal(BTreeMap::new()),
             errors: signal(BTreeMap::new()),
-            confirming: signal(None),
         }
     }
 }
@@ -296,8 +292,6 @@ impl SettingsForm {
         let id = action.id.clone();
         let busy = self.action_running.as_deref() == Some(action.id.as_str());
         let any_busy = self.action_running.is_some();
-        let confirming = self.state.confirming;
-        let key = self.key(&format!("action:{id}"));
         let label = if busy {
             format!("{}\u{2026}", action.label)
         } else {
@@ -305,11 +299,18 @@ impl SettingsForm {
         };
         let on_action = self.on_action.clone();
         let destructive = action.destructive;
-        let press_key = key.clone();
         let press_id = id.clone();
+        let confirm_label = action.label.clone();
         let press = move || {
             if destructive {
-                confirming.set(Some(press_key.clone()));
+                let id = press_id.clone();
+                let run = on_action.clone();
+                crate::confirmation::confirm_destructive(
+                    format!("{confirm_label}?"),
+                    "This can't be undone.",
+                    confirm_label.clone(),
+                    move || run(&id),
+                );
             } else {
                 on_action(&press_id);
             }
@@ -322,12 +323,6 @@ impl SettingsForm {
                     .text_color(palette::text_muted()),
             );
         }
-        let confirm_key = key.clone();
-        let confirm_id = id.clone();
-        let on_confirm = self.on_action.clone();
-        let confirm_label = action.label.clone();
-        let confirm_test = self.id(&format!("action-{id}-confirm"));
-        let confirm_row_test = self.id(&format!("action-{id}-confirmation"));
         view()
             .px(px(16.0))
             .py(px(10.0))
@@ -346,38 +341,6 @@ impl SettingsForm {
                             .disabled(self.disabled || any_busy),
                     ),
             )
-            // The question and the buttons go on to more lines when they don't fit beside each
-            // other: the question wraps, and the buttons stay whole.
-            .child(when(
-                move || confirming.get().as_deref() == Some(confirm_key.as_str()),
-                move || {
-                    let on_confirm = on_confirm.clone();
-                    let confirm_id = confirm_id.clone();
-                    view()
-                        .test_id(&confirm_row_test)
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(
-                            text(format!("{confirm_label}? This can't be undone."))
-                                .shrink_and_wrap()
-                                .text_size(px(12.0))
-                                .text_color(palette::text_secondary()),
-                        )
-                        .child(secondary_button("Cancel".to_owned(), move || {
-                            confirming.set(None)
-                        }))
-                        .child(
-                            action_button(confirm_label.clone(), true, move || {
-                                confirming.set(None);
-                                on_confirm(&confirm_id);
-                            })
-                            .test_id(&confirm_test),
-                        )
-                },
-            ))
             .into_element()
     }
 

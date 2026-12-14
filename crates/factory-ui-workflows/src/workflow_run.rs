@@ -9,6 +9,7 @@ use factory_types::{DiffFileChange, GateChoice, SubagentStatus, SubagentWait, fo
 use factory_ui_common::controls::{button, input, select};
 use factory_ui_common::diff::diff_file_card;
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
+use factory_ui_common::split::with_inspector;
 use factory_workflows::{
     NodePath, RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus, StepTranscriptEntry,
     TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
@@ -65,54 +66,51 @@ pub fn workflow_run_view() -> impl IntoElement {
         _ => None,
     });
 
-    view()
+    let content = view()
         .flex_1()
-        .min_h(px(0.0))
         .min_w(px(0.0))
-        .flex_row()
-        .bg(palette::canvas_bg())
+        .min_h(px(0.0))
         .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .child(
-                    scroll().flex_1().min_h(px(0.0)).child(
-                        view()
-                            .flex_1()
-                            .child(when(
-                                move || empty.get(),
-                                move || {
-                                    dynamic(move || workflow_run_empty_state(&workflow_name.get()))
-                                },
-                            ))
-                            .child(when(move || !empty.get(), move || run_canvas(run, tab, ui)))
-                            // The Output and Diff tabs end 2 points further down the canvas than a
-                            // module's tab, whose card under the canvas has room of its own.
-                            .child(when(
-                                move || !empty.get() && module_tab.with(Option::is_none),
-                                || view().h(px(2.0)),
-                            ))
-                            .child(when(
-                                move || module_tab.get().is_some(),
-                                move || module_tab_content(module_tab),
-                            )),
-                    ),
-                )
-                .child(when(
-                    // A run held before a step has no step to steer.
-                    || {
-                        !store::active_workflow_run_state().is_held()
-                            && store::active_workflow_run_state() != RunExecutionState::Interrupted
-                            && !store::active_workflow_run().is_empty()
-                    },
-                    move || steering_composer_bar(steer_draft),
-                )),
+            scroll().flex_1().min_h(px(0.0)).child(
+                view()
+                    .flex_1()
+                    .child(when(
+                        move || empty.get(),
+                        move || dynamic(move || workflow_run_empty_state(&workflow_name.get())),
+                    ))
+                    .child(when(move || !empty.get(), move || run_canvas(run, tab, ui)))
+                    // The Output and Diff tabs end 2 points further down the canvas than a
+                    // module's tab, whose card under the canvas has room of its own.
+                    .child(when(
+                        move || !empty.get() && module_tab.with(Option::is_none),
+                        || view().h(px(2.0)),
+                    ))
+                    .child(when(
+                        move || module_tab.get().is_some(),
+                        move || module_tab_content(module_tab),
+                    )),
+            ),
         )
         .child(when(
-            || store::workflow_run_inspector_visible() && !store::active_workflow_run().is_empty(),
-            step_inspector_panel,
-        ))
+            // A run held before a step has no step to steer.
+            || {
+                !store::active_workflow_run_state().is_held()
+                    && store::active_workflow_run_state() != RunExecutionState::Interrupted
+                    && !store::active_workflow_run().is_empty()
+            },
+            move || steering_composer_bar(steer_draft),
+        ));
+    let visible = move || store::workflow_run_inspector_visible() && !empty.get();
+    with_inspector(
+        "Step inspector divider",
+        content,
+        when(visible, step_inspector_panel),
+        INSPECTOR_WIDTH,
+        480.0,
+        250.0,
+        visible,
+    )
+    .bg(palette::canvas_bg())
 }
 
 /// The run's canvas (`wf-run-canvas`): its header, why it's held or why it failed, its diagram,
@@ -381,25 +379,40 @@ fn recovery_banner(banner: store::RecoveryBanner) -> impl IntoElement {
         );
     let mut details = view().gap(px(8.0));
     for operation in banner.operations {
-        let name = format!("Confirm Retry for {}", operation.summary);
+        let name = format!("Retry {}", operation.summary);
         details = details.child(
-            text(operation.summary)
+            text(operation.summary.clone())
                 .selectable(true)
                 .text_size(px(12.0))
                 .text_color(palette::text_primary()),
         );
         if let Some(id) = operation.retry {
             let run = banner.run_id.clone();
-            let warning = text(
-                "This action may already have taken effect. Retrying it can duplicate the result.",
-            )
-            .test_id("wf-recovery-warning")
-            .text_size(px(12.5))
-            .text_color(palette::destructive_text());
+            let risk =
+                "This action may already have taken effect. Retrying it can duplicate the result.";
+            let warning = text(risk)
+                .test_id("wf-recovery-warning")
+                .text_size(px(12.5))
+                .text_color(palette::destructive_text());
             let confirm = held_banner_button(
                 &format!("wf-recovery-retry-{id}"),
-                "Confirm Retry".into(),
-                move || store::confirm_uncertain_retry(&run, id),
+                "Retry…".into(),
+                move || {
+                    let run = run.clone();
+                    factory_ui_common::confirmation::confirm_destructive(
+                        "Allow this operation to run again?",
+                        format!("{}\n\n{risk}", operation.summary),
+                        "Confirm Retry",
+                        move || {
+                            if store::active_recovery_banner().is_some_and(|banner| {
+                                banner.run_id == run
+                                    && banner.operations.iter().any(|op| op.retry == Some(id))
+                            }) {
+                                store::confirm_uncertain_retry(&run, id);
+                            }
+                        },
+                    );
+                },
             )
             .accessibility_label(name);
             details = details.child(
@@ -2567,10 +2580,8 @@ fn step_inspector_panel() -> impl IntoElement {
     });
     view()
         .test_id("wf-inspector-panel")
-        .w(px(INSPECTOR_WIDTH))
-        .flex_shrink_0()
-        .border_l_1()
-        .border_color(palette::border_color())
+        .flex_1()
+        .min_w(px(0.0))
         .bg(palette::card_bg())
         .child(
             scroll().flex_1().child(

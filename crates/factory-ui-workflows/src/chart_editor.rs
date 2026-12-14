@@ -50,16 +50,9 @@ pub fn workflow_editor_header() -> impl IntoElement {
                 && !store::workflow_switched_off(editor.document().id()),
         })
     });
-    view()
+    nsh_base::title_bar()
         .test_id("wfe-header")
         .h(px(54.))
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .pl(move || px(14. + nsh_core::element::desktop::title_bar().left.0))
-        .pr(px(14.))
-        .gap(px(8.))
-        .window_drag(true)
         .bg(palette::header_bg())
         .border_b_1()
         .border_color(palette::border_color())
@@ -67,6 +60,7 @@ pub fn workflow_editor_header() -> impl IntoElement {
             nsh_base::toolbar()
                 .flex_1()
                 .min_w(px(0.))
+                .px(px(14.))
                 .items_center()
                 .gap(px(8.))
                 .accessibility_label("Workflow editor")
@@ -84,7 +78,6 @@ pub fn workflow_editor_header() -> impl IntoElement {
                     let pending = model::pending();
                     let mut row = view()
                         .flex_row()
-                        .window_drag(false)
                         .flex_1()
                         .items_center()
                         .gap(px(6.))
@@ -141,46 +134,44 @@ pub fn workflow_editor_header() -> impl IntoElement {
                 .child(when(
                     move || actions.get().is_some(),
                     move || {
-                        view().window_drag(false).child(
-                            nsh_base::toolbar_group()
-                                .accessibility_label("Edit workflow")
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(editor_action(
-                                    "wfe-toggle-source",
-                                    move || {
-                                        if actions.get().is_some_and(|s| s.yaml) {
-                                            "Canvas"
-                                        } else {
-                                            "YAML"
-                                        }
-                                        .to_owned()
-                                    },
-                                    model::toggle_source,
-                                ))
-                                .child(
-                                    action("wfe-undo", "Undo", model::undo)
-                                        .disabled(move || !actions.get().is_some_and(|s| s.undo)),
-                                )
-                                .child(
-                                    action("wfe-redo", "Redo", model::redo)
-                                        .disabled(move || !actions.get().is_some_and(|s| s.redo)),
-                                )
-                                .child(action("wfe-header-validate", "Validate", model::validate))
-                                .child(action("wfe-header-save", "Save", model::save))
-                                .child(
-                                    action("wfe-header-run", "Run…", || {
-                                        if store::workflow_editor_run_open() {
-                                            store::close_workflow_editor_run_form();
-                                        } else {
-                                            store::open_workflow_editor_run_form();
-                                        }
-                                    })
-                                    .disabled(move || !actions.get().is_some_and(|s| s.run))
-                                    .bg(palette::card_selected_bg()),
-                                ),
-                        )
+                        nsh_base::toolbar_group()
+                            .accessibility_label("Edit workflow")
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(editor_action(
+                                "wfe-toggle-source",
+                                move || {
+                                    if actions.get().is_some_and(|s| s.yaml) {
+                                        "Canvas"
+                                    } else {
+                                        "YAML"
+                                    }
+                                    .to_owned()
+                                },
+                                model::toggle_source,
+                            ))
+                            .child(
+                                action("wfe-undo", "Undo", model::undo)
+                                    .disabled(move || !actions.get().is_some_and(|s| s.undo)),
+                            )
+                            .child(
+                                action("wfe-redo", "Redo", model::redo)
+                                    .disabled(move || !actions.get().is_some_and(|s| s.redo)),
+                            )
+                            .child(action("wfe-header-validate", "Validate", model::validate))
+                            .child(action("wfe-header-save", "Save", model::save))
+                            .child(
+                                action("wfe-header-run", "Run…", || {
+                                    if store::workflow_editor_run_open() {
+                                        store::close_workflow_editor_run_form();
+                                    } else {
+                                        store::open_workflow_editor_run_form();
+                                    }
+                                })
+                                .disabled(move || !actions.get().is_some_and(|s| s.run))
+                                .bg(palette::card_selected_bg()),
+                            )
                     },
                 )),
         )

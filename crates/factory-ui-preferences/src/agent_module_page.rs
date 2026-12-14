@@ -20,7 +20,8 @@ use factory_module_api::{
 };
 use factory_store::{self as store, AgentModulePage, InstallActivity, SignInActivity};
 use factory_types::AgentProviderId;
-use factory_ui_common::controls::{button, input};
+use factory_ui_common::confirmation::confirm_destructive;
+use factory_ui_common::controls::input;
 use factory_ui_common::settings_form::{
     SettingsForm, SettingsFormState, card, card_divider, notice_banner, primary_button,
     secondary_button, value_row,
@@ -28,19 +29,12 @@ use factory_ui_common::settings_form::{
 use factory_ui_kit::{long_text::TextInRow, palette};
 use nsh_core::prelude::*;
 
-/// What the page keeps between redraws: text being typed and confirmations waiting. Create it
+/// What the page keeps between redraws: text being typed. Create it
 /// once, outside anything drawn again.
 #[derive(Clone, Copy)]
 pub struct AgentModulePageUi {
     form: SettingsFormState,
     api_keys: Signal<BTreeMap<String, String>>,
-    confirming: Signal<Option<Confirm>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Confirm {
-    SignOut(AgentProviderId),
-    Rollback(AgentProviderId),
 }
 
 impl AgentModulePageUi {
@@ -48,7 +42,6 @@ impl AgentModulePageUi {
         Self {
             form: SettingsFormState::new(),
             api_keys: signal(BTreeMap::new()),
-            confirming: signal(None),
         }
     }
 }
@@ -215,7 +208,7 @@ fn page_body(provider: &AgentProviderId, ui: AgentModulePageUi) -> AnyElement {
         }))
         .child(dynamic({
             let provider = provider.clone();
-            move || install.with(|shown| install_card(&provider, shown, ui))
+            move || install.with(|shown| install_card(&provider, shown))
         }))
         .child(dynamic({
             let provider = provider.clone();
@@ -360,7 +353,7 @@ impl InstallShown {
     }
 }
 
-fn install_card(provider: &AgentProviderId, shown: &InstallShown, ui: AgentModulePageUi) -> View {
+fn install_card(provider: &AgentProviderId, shown: &InstallShown) -> View {
     let (capabilities, name) = (&shown.capabilities, shown.name.as_str());
     let card = card("Installation")
         .test_id(&id(provider, "install"))
@@ -429,7 +422,6 @@ fn install_card(provider: &AgentProviderId, shown: &InstallShown, ui: AgentModul
                 available_update.as_deref(),
                 pinned_version.as_deref(),
                 rollback_version.as_deref(),
-                ui,
             ))
         }
         InstallStatus::Error {
@@ -664,7 +656,6 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn installed_actions(
     provider: &AgentProviderId,
     capabilities: &AgentCapabilities,
@@ -673,7 +664,6 @@ fn installed_actions(
     available_update: Option<&str>,
     pinned_version: Option<&str>,
     rollback_version: Option<&str>,
-    ui: AgentModulePageUi,
 ) -> AnyElement {
     let mut column = view().px(px(16.0)).py(px(11.0)).gap(px(8.0));
     let pinned = pinned_version.is_some();
@@ -734,38 +724,23 @@ fn installed_actions(
     if capabilities.supports_rollback
         && let Some(previous) = rollback_version
     {
-        let confirming = ui.confirming;
+        let previous = previous.to_owned();
+        let name = name.to_owned();
         buttons = buttons.child(
-            secondary_button(format!("Go Back to {previous}\u{2026}"), {
+            secondary_button(format!("Go Back to {previous}…"), {
                 let provider = provider.clone();
-                move || confirming.set(Some(Confirm::Rollback(provider.clone())))
+                move || {
+                    let provider = provider.clone();
+                    confirm_destructive(
+                        format!("Go back to {name} {previous}?"),
+                        format!("Bruk keeps {name} there until you let it update."),
+                        format!("Go Back to {previous}"),
+                        move || store::rollback_agent_module_version(&provider),
+                    );
+                }
             })
             .test_id(&id(provider, "rollback")),
         );
-        let previous = previous.to_owned();
-        let name = name.to_owned();
-        column = column.child(buttons).child(when(
-            {
-                let provider = provider.clone();
-                move || confirming.get() == Some(Confirm::Rollback(provider.clone()))
-            },
-            {
-                let provider = provider.clone();
-                move || {
-                    confirm_banner(
-                        format!("Go back to {name} {previous}? Bruk keeps {name} there until you let it update."),
-                        format!("Go Back to {previous}"),
-                        id(&provider, "rollback-confirm"),
-                        confirming,
-                        {
-                            let provider = provider.clone();
-                            move || store::rollback_agent_module_version(&provider)
-                        },
-                    )
-                }
-            },
-        ));
-        return column.into_element();
     }
     column.child(buttons).into_element()
 }
@@ -841,7 +816,6 @@ fn account_card(provider: &AgentProviderId, shown: &AccountShown, ui: AgentModul
             *shared_machine_wide || capabilities.machine_wide_login,
             *linked_login,
             shown.signing_out,
-            ui,
         ),
         AuthStatus::SignedOut { methods, reason } => {
             let mut card = card.child(value_row("Account", "Not signed in".to_owned(), false));
@@ -870,7 +844,6 @@ fn account_card(provider: &AgentProviderId, shown: &AccountShown, ui: AgentModul
                     provider,
                     warning,
                     shown.signing_out,
-                    ui,
                 ));
             }
             if methods.is_empty() {
@@ -893,7 +866,6 @@ fn signed_in(
     shared_machine_wide: bool,
     linked_login: bool,
     signing_out: bool,
-    ui: AgentModulePageUi,
 ) -> View {
     card = card.child(value_row(
         "Account",
@@ -944,59 +916,36 @@ fn signed_in(
         format!("Bruk\u{2019}s {name} will need to sign in again before it can run.")
     };
     card.child(card_divider())
-        .child(sign_out_control(provider, warning, signing_out, ui))
+        .child(sign_out_control(provider, warning, signing_out))
 }
 
-/// The Sign Out button, and the banner that asks first, saying `warning`.
-fn sign_out_control(
-    provider: &AgentProviderId,
-    warning: String,
-    signing_out: bool,
-    ui: AgentModulePageUi,
-) -> View {
-    let confirming = ui.confirming;
-    view()
-        .px(px(16.0))
-        .py(px(11.0))
-        .gap(px(8.0))
-        .child(
-            view().flex_row().child(
-                secondary_button(
-                    if signing_out {
-                        "Signing Out\u{2026}".to_owned()
-                    } else {
-                        "Sign Out\u{2026}".to_owned()
-                    },
-                    {
+/// The Sign Out button explains the login scope before proceeding.
+fn sign_out_control(provider: &AgentProviderId, warning: String, signing_out: bool) -> View {
+    view().px(px(16.0)).py(px(11.0)).gap(px(8.0)).child(
+        view().flex_row().child(
+            secondary_button(
+                if signing_out {
+                    "Signing Out\u{2026}".to_owned()
+                } else {
+                    "Sign Out\u{2026}".to_owned()
+                },
+                {
+                    let provider = provider.clone();
+                    move || {
                         let provider = provider.clone();
-                        move || confirming.set(Some(Confirm::SignOut(provider.clone())))
-                    },
-                )
-                .test_id(&id(provider, "sign-out"))
-                .disabled(signing_out),
-            ),
-        )
-        .child(when(
-            {
-                let provider = provider.clone();
-                move || confirming.get() == Some(Confirm::SignOut(provider.clone()))
-            },
-            {
-                let provider = provider.clone();
-                move || {
-                    confirm_banner(
-                        warning.clone(),
-                        "Sign Out".to_owned(),
-                        id(&provider, "sign-out-confirm"),
-                        confirming,
-                        {
-                            let provider = provider.clone();
-                            move || store::sign_out_agent_module(&provider)
-                        },
-                    )
-                }
-            },
-        ))
+                        confirm_destructive(
+                            format!("Sign out of {}?", store::agent_label(&provider)),
+                            warning.clone(),
+                            "Sign Out",
+                            move || store::sign_out_agent_module(&provider),
+                        );
+                    }
+                },
+            )
+            .test_id(&id(provider, "sign-out"))
+            .disabled(signing_out),
+        ),
+    )
 }
 
 fn sign_in_methods(
@@ -1312,58 +1261,4 @@ fn button_row() -> View {
         .gap(px(8.0))
         .px(px(16.0))
         .py(px(11.0))
-}
-
-fn confirm_banner(
-    message: String,
-    confirm_label: String,
-    confirm_id: String,
-    confirming: Signal<Option<Confirm>>,
-    on_confirm: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .p(px(12.0))
-        .rounded(px(9.0))
-        .border_1()
-        .border_color(palette::destructive_text())
-        .bg(palette::card_inset_bg())
-        .child(
-            view().flex_1().min_w(px(0.0)).child(
-                text(message)
-                    .text_size(px(12.5))
-                    .text_color(palette::text_primary()),
-            ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(secondary_button("Cancel".to_owned(), move || {
-                    confirming.set(None)
-                }))
-                .child(
-                    button()
-                        .test_id(&confirm_id)
-                        .on_press(move || {
-                            confirming.set(None);
-                            on_confirm();
-                        })
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(palette::destructive_text())
-                        .active(|s| s.opacity(0.8))
-                        .child(
-                            text(confirm_label)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
-                        ),
-                ),
-        )
 }

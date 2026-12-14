@@ -18,6 +18,7 @@ use factory_types::{
     AgentProviderId, ProjectSandboxMode, SubagentStatus, SubagentWait, current_unix_seconds,
     format_cost_cents,
 };
+use factory_ui_common::confirmation::confirm_destructive;
 use factory_ui_common::controls::{activity_progress, button, focus_ring, input, select};
 use factory_ui_common::diff::diff_file_card;
 use nsh_base::{
@@ -67,48 +68,47 @@ pub fn chat_view() -> impl IntoElement {
     // A file drag is over the conversation.
     let dragging = signal(false);
 
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .min_w(px(0.0))
-        .flex_row()
-        .bg(palette::canvas_bg())
-        .child(chat_list_panel(active_id))
-        .child(
-            view()
-                .test_id("chat-drop-zone")
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .on_file_drag_enter(move || {
-                    dragging.set(store::selected_project_id().is_some());
-                })
-                .on_file_drag_leave(move || dragging.set(false))
-                .on_file_drop(move |event: &FileDropEvent| {
-                    dragging.set(false);
-                    if store::selected_project_id().is_some() {
-                        store::add_chat_attachment_uris(&event.uris);
-                    }
-                })
-                .child(dynamic(move || match active_id.get() {
-                    Some(_) => chat_conversation(draft).into_element(),
-                    None => {
-                        // The Model picker's list is open: the composer opens it too, to pick
-                        // another model for one the agent doesn't offer (BRUK-266).
-                        let picking_model = signal(false);
-                        view()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .child(new_chat_intro(picking_model))
-                            .child(when(
-                                || store::selected_project_id().is_some(),
-                                move || chat_composer(draft, move || picking_model.set(true)),
-                            ))
-                            .into_element()
-                    }
-                }))
-                .child(when(move || dragging.get(), drop_overlay)),
-        )
+    factory_ui_common::split::with_list(
+        "Chat history width",
+        chat_list_panel(active_id),
+        view()
+            .test_id("chat-drop-zone")
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .on_file_drag_enter(move || {
+                dragging.set(store::selected_project_id().is_some());
+            })
+            .on_file_drag_leave(move || dragging.set(false))
+            .on_file_drop(move |event: &FileDropEvent| {
+                dragging.set(false);
+                if store::selected_project_id().is_some() {
+                    store::add_chat_attachment_uris(&event.uris);
+                }
+            })
+            .child(dynamic(move || match active_id.get() {
+                Some(_) => chat_conversation(draft).into_element(),
+                None => {
+                    // The Model picker's list is open: the composer opens it too, to pick
+                    // another model for one the agent doesn't offer (BRUK-266).
+                    let picking_model = signal(false);
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(new_chat_intro(picking_model))
+                        .child(when(
+                            || store::selected_project_id().is_some(),
+                            move || chat_composer(draft, move || picking_model.set(true)),
+                        ))
+                        .into_element()
+                }
+            }))
+            .child(when(move || dragging.get(), drop_overlay)),
+        LIST_WIDTH,
+        196.0,
+        400.0,
+    )
+    .bg(palette::canvas_bg())
 }
 
 /// Covers the conversation while files are dragged over it.
@@ -163,11 +163,10 @@ fn chat_list_panel(active_id: Memo<Option<String>>) -> impl IntoElement {
     });
 
     view()
-        .w(px(LIST_WIDTH))
-        .flex_shrink_0()
+        .test_id("chat-history")
+        .flex_1()
         .min_h(px(0.0))
-        .border_r_1()
-        .border_color(palette::border_color())
+        .min_w(px(0.0))
         .bg(palette::header_bg())
         .child(
             view()
@@ -1201,6 +1200,7 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
     let left_out_mcp = computed(store::active_chat_left_out_mcp);
     let scroller = element_ref();
     let following = signal(true);
+    let stacked = signal(false);
 
     // Keep the newest text in view while the user is at the end of the transcript.
     effect(move || {
@@ -1224,7 +1224,18 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
             view()
                 .flex_1()
                 .min_h(px(0.0))
-                .flex_row()
+                // Keep at least 220 points of transcript beside Changes.
+                // Switching axis preserves focus, draft and scroll positions.
+                .on_layout(move |b: &nsh_core::geometry::Bounds<Points>| {
+                    stacked.set(b.size.width.0 < CHANGES_PANEL_WIDTH + 220.0);
+                })
+                .style_with(move |s| {
+                    if stacked.get() {
+                        s.flex_col()
+                    } else {
+                        s.flex_row()
+                    }
+                })
                 // The composer sits under the transcript, so it stays centered on it when the
                 // context panel is open.
                 .child(
@@ -1275,9 +1286,28 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
                             move || archived_chat_banner(meta),
                         )),
                 )
-                .child(when(store::chat_context_open, context_panel))
-                .child(when(store::chat_changes_open, changes_panel)),
+                .child(when(store::chat_context_open, move || {
+                    context_panel(stacked)
+                }))
+                .child(when(store::chat_changes_open, move || {
+                    changes_panel(stacked)
+                })),
         )
+}
+
+fn conversation_panel(stacked: Signal<bool>, width: f32) -> View {
+    view()
+        .style_with(move |s| {
+            if stacked.get() {
+                s.h(relative(0.45)).border_t_1()
+            } else {
+                s.w(px(width)).border_l_1()
+            }
+        })
+        .flex_shrink_0()
+        .min_h(px(0.0))
+        .border_color(palette::divider_color())
+        .bg(palette::header_bg())
 }
 
 fn transcript(
@@ -1361,19 +1391,21 @@ fn transcript(
 /// The open chat's title and meta line at the left, its controls at the right. In a header too
 /// narrow for all of them, the worktree's branch name gives up room first, down to the button's
 /// icon, then the title and the meta line, cut with an ellipsis, so the controls stay whole and on
-/// screen (BRUK-239). While a delete waits for confirmation, its question takes the room: the
-/// title gives way first, then the question wraps.
+/// screen (BRUK-239).
 fn chat_header(
     meta: Memo<Option<ActiveChatMeta>>,
     lock: Memo<Option<store::ChatLock>>,
 ) -> impl IntoElement {
-    let confirming_delete = signal(false);
-    let controls_shown =
-        move || !confirming_delete.get() && meta.get().is_some_and(|m| m.archived_at.is_none());
+    let controls_shown = move || meta.get().is_some_and(|m| m.archived_at.is_none());
 
+    // At minimum width even an icon-only branch and an empty title
+    // leave too little room for the actions. Let them wrap within the pane.
+    let narrow = signal(false);
     nsh_base::toolbar()
         .accessibility_label("Chat actions")
         .test_id("chat-header")
+        .on_layout(move |bounds: &Bounds<Points>| narrow.set(bounds.size.width < px(560.0)))
+        .style_when(narrow, |s| s.flex_wrap().justify_start())
         .flex_row()
         .items_center()
         .justify_between()
@@ -1386,13 +1418,7 @@ fn chat_header(
             view()
                 // As wide as its text, and the room the controls leave it.
                 .flex_grow(1.0)
-                .flex_shrink(move || {
-                    if confirming_delete.get() {
-                        GIVES_WAY_FIRST
-                    } else {
-                        1.0
-                    }
-                })
+                .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .mr(px(4.0))
                 .gap(px(2.0))
@@ -1411,12 +1437,11 @@ fn chat_header(
                 ),
         )
         .child(when(
-            move || !confirming_delete.get() && meta.get().is_some_and(|m| m.archived_at.is_some()),
+            move || meta.get().is_some_and(|m| m.archived_at.is_some()),
             archived_pill,
         ))
         // The header's own children (a region adds no view), so the worktree button gives up its
-        // room before the title does. While a delete waits for confirmation, its question takes
-        // their room.
+        // room before the title does.
         .child(when(controls_shown, move || {
             [
                 dynamic(move || {
@@ -1442,96 +1467,54 @@ fn chat_header(
                 .into_element(),
             ]
         }))
-        .child(dynamic(move || {
-            if confirming_delete.get() {
-                let has_worktree = meta.get_untracked().is_some_and(|m| {
-                    m.workspace == ChatWorkspace::Worktree && m.worktree.is_some()
-                });
-                view()
-                    // Gives up room once the title has: its question wraps, beside Delete and
-                    // Cancel, which stay whole.
-                    .flex_shrink(1.0)
-                    .min_w(px(0.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        text(if has_worktree {
-                            "Delete the chat and its worktree? Uncommitted changes there are lost."
-                        } else {
-                            "Delete this chat?"
+        .child(
+            nsh_base::toolbar_group()
+                .accessibility_label("Manage conversation")
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(when(
+                    move || meta.get().is_some_and(|m| m.archived_at.is_none()),
+                    move || archive_button(meta),
+                ))
+                .child(
+                    button()
+                        .test_id("chat-delete-btn")
+                        .accessibility_label("Delete chat")
+                        .on_press(move || {
+                            let Some(chat) = meta.get_untracked() else {
+                                return;
+                            };
+                            let worktree = chat.workspace == ChatWorkspace::Worktree
+                                && chat.worktree.is_some();
+                            let description = if worktree {
+                                format!(
+                                    "{}\nUncommitted changes in its worktree are lost.",
+                                    chat.title
+                                )
+                            } else {
+                                chat.title
+                            };
+                            confirm_destructive(
+                                if worktree {
+                                    "Delete the chat and its worktree?"
+                                } else {
+                                    "Delete this chat?"
+                                },
+                                description,
+                                "Delete",
+                                move || store::delete_chat(&chat.id),
+                            );
                         })
-                        .test_id("chat-delete-question")
-                        .shrink_and_wrap()
-                        .text_size(px(11.5))
-                        .text_color(palette::text_secondary()),
-                    )
-                    .child(
-                        button()
-                            .test_id("chat-delete-confirm")
-                            .accessibility_label("Delete")
-                            .on_press(move || {
-                                confirming_delete.set(false);
-                                if let Some(meta) = meta.get_untracked() {
-                                    store::delete_chat(&meta.id);
-                                }
-                            })
-                            .px(px(9.0))
-                            .py(px(4.5))
-                            .rounded(px(6.0))
-                            .bg(palette::pill_error_bg())
-                            .border_1()
-                            .border_color(palette::pill_error_border())
-                            .active(|s| s.opacity(0.8))
-                            .child(
-                                text("Delete")
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::pill_error_text()),
-                            ),
-                    )
-                    .child(
-                        button()
-                            .test_id("chat-delete-cancel")
-                            .accessibility_label("Cancel")
-                            .on_press(move || confirming_delete.set(false))
-                            .px(px(9.0))
-                            .py(px(4.5))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(palette::subtle_surface_bg()))
-                            .child(
-                                text("Cancel")
-                                    .text_size(px(11.5))
-                                    .text_color(palette::text_secondary()),
-                            ),
-                    )
-                    .into_element()
-            } else {
-                nsh_base::toolbar_group()
-                    .accessibility_label("Manage conversation")
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(when(
-                        move || meta.get().is_some_and(|m| m.archived_at.is_none()),
-                        move || archive_button(meta),
-                    ))
-                    .child(
-                        button()
-                            .test_id("chat-delete-btn")
-                            .accessibility_label("Delete chat")
-                            .on_press(move || confirming_delete.set(true))
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(7.0))
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(palette::subtle_surface_bg()))
-                            .child(icons::close_x(palette::text_muted())),
-                    )
-                    .into_element()
-            }
-        }))
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(7.0))
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(palette::subtle_surface_bg()))
+                        .child(icons::close_x(palette::text_muted())),
+                ),
+        )
 }
 
 fn archived_pill() -> impl IntoElement {
@@ -2092,16 +2075,11 @@ fn window_share(tokens: u64, window: u64) -> String {
 
 // --- Context window ---------------------------------------------------------------------
 
-fn context_panel() -> impl IntoElement {
+fn context_panel(stacked: Signal<bool>) -> impl IntoElement {
     let context = computed(store::active_chat_context);
 
-    view()
-        .w(px(CONTEXT_PANEL_WIDTH))
-        .flex_shrink_0()
-        .min_h(px(0.0))
-        .border_l_1()
-        .border_color(palette::divider_color())
-        .bg(palette::header_bg())
+    conversation_panel(stacked, CONTEXT_PANEL_WIDTH)
+        .test_id("chat-context-panel")
         .child(
             view()
                 .flex_row()
@@ -4289,7 +4267,7 @@ fn changes_button(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
         }))
 }
 
-fn changes_panel() -> impl IntoElement {
+fn changes_panel(stacked: Signal<bool>) -> impl IntoElement {
     let changes = computed(store::active_chat_changes);
     // Loading, actions and feedback can change while the same files are in
     // view. Keep their disclosure buttons and scroll positions mounted.
@@ -4299,14 +4277,8 @@ fn changes_panel() -> impl IntoElement {
 
     let refresh_disabled = move || changes.get().is_some_and(|c| c.loading || c.busy);
 
-    view()
+    conversation_panel(stacked, CHANGES_PANEL_WIDTH)
         .test_id("chat-changes-panel")
-        .w(px(CHANGES_PANEL_WIDTH))
-        .flex_shrink_0()
-        .min_h(px(0.0))
-        .border_l_1()
-        .border_color(palette::divider_color())
-        .bg(palette::header_bg())
         .child(
             nsh_base::toolbar()
                 .accessibility_label("Changes panel")

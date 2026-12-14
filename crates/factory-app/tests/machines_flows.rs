@@ -6,12 +6,114 @@
 mod common;
 
 use factory_flags::Flag;
+use std::time::Duration;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
 use common::*;
 
 const DEMO_FLEET_SUBTITLE: &str = "5 machines · 10 sessions · Bruk 0.9.0 (data schema 7) · 1 core update suggested · 1 machine needs a newer Bruk";
+
+fn sheet_closed(app: &mut App) {
+    app.wait_for_gone("role:dialog", Duration::from_secs(2))
+        .unwrap();
+}
+
+#[test]
+fn machine_sheets_trap_and_restore_focus_and_keep_unsubmitted_edits() {
+    factory_flags::testing::enable(Flag::Machines);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("Machines").unwrap();
+    app.tab_to("id:machines-header-update-cores");
+    app.press_key("enter").unwrap();
+    app.wait_for("role:dialog[Update Bruk Cores]").unwrap();
+    app.press_key("escape").unwrap();
+    sheet_closed(&mut app);
+    app.wait_for(DEMO_FLEET_SUBTITLE).unwrap();
+
+    // Focus returns to the invoking toolbar button. Right reaches Add.
+    app.press_key("right").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("role:dialog[Add SSH Machine] >> id:machines-add-name")
+        .unwrap();
+    // From Close, Shift-Tab wraps to Connect Machine without leaving the dialog.
+    app.press_key("shift+tab").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("role:alert[machine name cannot be empty]")
+        .unwrap();
+    app.type_text("id:machines-add-name", "retained-draft")
+        .unwrap();
+    app.press("id:machines-add-submit").unwrap();
+    app.wait_for("role:alert[SSH target cannot be empty]")
+        .unwrap();
+    app.type_text("id:machines-add-ssh", "draft@machine")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    sheet_closed(&mut app);
+    app.wait_for(DEMO_FLEET_SUBTITLE).unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("role:dialog[Add SSH Machine]").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:machines-add-name").unwrap(),
+        Some("retained-draft")
+    );
+    // The backdrop is deliberately absent from the accessibility tree.
+    // Find the pressable covering the left edge of the dialog.
+    let backdrop = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| {
+            let selector = format!("role:dialog >> view:{}", node.id);
+            node.bounds.origin.x.0 == 0.0
+                && node.bounds.size.width.0 > 520.0
+                && app.screen().press_target(&selector) == Ok(Some(node.id))
+        })
+        .expect("full-width sheet backdrop");
+    app.press_at(
+        &format!("view:{}", backdrop.id),
+        nsh_core::geometry::point(nsh_core::prelude::px(32.), nsh_core::prelude::px(88.)),
+    )
+    .unwrap();
+    sheet_closed(&mut app);
+    app.press("id:machines-header-add").unwrap();
+    app.wait_for("role:dialog[Add SSH Machine]").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:machines-add-name").unwrap(),
+        Some("retained-draft")
+    );
+    app.press("id:machines-add-close").unwrap();
+    sheet_closed(&mut app);
+    assert!(
+        !app.screen()
+            .matches("id:machine-card-retained-draft")
+            .unwrap()
+    );
+}
+
+#[test]
+fn removing_a_remote_machine_needs_explicit_confirmation() {
+    factory_flags::testing::enable(Flag::Machines);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("Machines").unwrap();
+    app.press("id:machine-card-mini-lab").unwrap();
+    app.tab_to("id:machine-settings-toggle");
+    app.press_key("enter").unwrap();
+    app.wait_for("role:dialog[Machine settings]").unwrap();
+    let alert = app.open_alert("id:machine-settings-remove");
+    assert_eq!(alert.title.as_deref(), Some("Remove mini-lab?"));
+    app.choose_alert("Cancel");
+    app.wait_for("id:machine-card-mini-lab").unwrap();
+    app.open_alert("id:machine-settings-remove");
+    app.choose_alert("Remove Machine");
+    sheet_closed(&mut app);
+    app.wait_for("Removed machine 'mini-lab'").unwrap();
+    assert!(!app.screen().matches("id:machine-card-mini-lab").unwrap());
+    app.press_key("enter").unwrap();
+    app.wait_for("role:dialog[Machine settings]").unwrap();
+}
 
 #[test]
 fn machines_view_reconnects_a_disconnected_machine() {
@@ -218,9 +320,12 @@ fn machines_page_renders_reference_layout_and_interactive_flows() {
     app.wait_for("Projects that can run here: api-gateway, marketing-site")
         .unwrap();
     assert_eq!(checked(&app), Some(nsh_core::Checked::False));
-    app.press(project).unwrap();
+    app.press_key("space").unwrap();
     app.wait_for("Projects that can run here: api-gateway, marketing-site, mobile-app")
         .unwrap();
+
+    app.press_key("escape").unwrap();
+    sheet_closed(&mut app);
 
     // Switch to gpu-01 and mini-lab to verify contextual banners and empty session table.
     app.press("id:machine-card-gpu-01").unwrap();
@@ -232,16 +337,17 @@ fn machines_page_renders_reference_layout_and_interactive_flows() {
     app.wait_for("No active sessions on mini-lab.").unwrap();
     assert!(app.screen().shows("Test Connection"));
 
-    // Open Update Cores drawer and update all suggested cores (clears win-ci-02 warning).
+    // Open Update Cores sheet and update all suggested cores (clears win-ci-02 warning).
     app.press("id:machines-header-update-cores").unwrap();
     app.wait_for("Update Bruk Cores").unwrap();
     app.press("id:machines-update-all-cores").unwrap();
+    sheet_closed(&mut app);
     app.wait_for(
         "5 machines · 10 sessions · Bruk 0.9.0 (data schema 7) · 1 machine needs a newer Bruk",
     )
     .unwrap();
 
-    // Open Add Machine drawer and connect a new remote SSH host.
+    // Open Add Machine sheet and connect a new remote SSH host.
     app.press("id:machines-header-add").unwrap();
     app.wait_for("Add SSH Machine").unwrap();
     app.type_text("id:machines-add-name", "ci-arm-03").unwrap();
@@ -250,6 +356,7 @@ fn machines_page_renders_reference_layout_and_interactive_flows() {
     app.type_text("id:machines-add-address", "10.0.4.60:22")
         .unwrap();
     app.press("id:machines-add-submit").unwrap();
+    sheet_closed(&mut app);
     app.wait_for("Added machine 'ci-arm-03' over SSH").unwrap();
     assert!(app.screen().shows(
         "6 machines · 10 sessions · Bruk 0.9.0 (data schema 7) · 1 machine needs a newer Bruk"
@@ -416,11 +523,8 @@ fn preferences_machines_tab_renders_reference_mockup_and_interactive_flows() {
         .unwrap();
 
     // 7. Sign out and sign back into Claude Code on this machine
-    app.press("id:prefs-machine-claude-auth").unwrap();
-    app.wait_for("id:prefs-machine-claude-signout-confirm")
-        .unwrap();
-    app.press("id:prefs-machine-claude-signout-confirm")
-        .unwrap();
+    app.open_alert("id:prefs-machine-claude-auth");
+    app.choose_alert("Sign Out");
     app.wait_for("/usr/local/bin/claude · isolated config · not signed in")
         .unwrap();
     app.press("id:prefs-machine-claude-auth").unwrap();
@@ -493,9 +597,8 @@ fn preferences_machines_tab_renders_reference_mockup_and_interactive_flows() {
     app.wait_for("Added machine 'staging-arm-01'.").unwrap();
     assert!(app.screen().shows("10.0.4.88"));
 
-    app.press("id:prefs-machine-remove").unwrap();
-    app.wait_for("id:prefs-machine-remove-confirm").unwrap();
-    app.press("id:prefs-machine-remove-confirm").unwrap();
+    app.open_alert("id:prefs-machine-remove");
+    app.choose_alert("Remove Machine");
     app.wait_for("Removed machine 'staging-arm-01'.").unwrap();
 }
 
@@ -692,6 +795,7 @@ fn a_machine_allowed_to_run_many_projects_wraps_its_chips_and_footer_list() {
     app.type_text("id:machines-add-ssh", "bruk@build-box-02")
         .unwrap();
     app.press("id:machines-add-submit").unwrap();
+    sheet_closed(&mut app);
     app.wait_for("Added machine 'build-box-02' over SSH")
         .unwrap();
     app.press("id:machine-settings-toggle").unwrap();
@@ -722,7 +826,7 @@ fn a_machine_allowed_to_run_many_projects_wraps_its_chips_and_footer_list() {
     layout.assert_inside(footer, "id:machines-detail-pane");
     let toggle = "id:machine-settings-toggle";
     layout.assert_inside(toggle, footer);
-    layout.assert_one_line("id:machine-settings-toggle >> text:Close settings");
+    layout.assert_one_line("id:machine-settings-toggle >> text:Machine settings...");
     assert!(layout.edges(toggle).right <= layout.edges(projects).left);
 }
 
@@ -775,8 +879,8 @@ fn at_settings_widths(app: &mut App, check: impl Fn(&Layout<'_>, f32)) {
 /// inside the detail column of Settings › Machines at the window's default and minimum widths: the
 /// name is cut with an ellipsis before the status and Test Connection, which stay whole, the jump
 /// host is cut in its middle, and the key and the core update policy wrap, each value clear of its
-/// button. Sign Out... and Remove Machine... ask with a question that wraps beside their buttons,
-/// which stay whole inside the column. A short user keeps to one line, uncut (BRUK-246).
+/// button. Sign Out and Remove Machine ask with the full name. A short
+/// user keeps to one line, uncut (BRUK-246).
 #[test]
 fn long_machine_values_and_confirmations_stay_inside_settings_machines() {
     use nsh_core::EllipsizeMode;
@@ -864,47 +968,21 @@ fn long_machine_values_and_confirmations_stay_inside_settings_machines() {
         layout.assert_wraps("id:prefs-machine-core-updates");
     });
 
-    // Signing Claude Code out asks first, beside Cancel and Sign Out.
-    app.press("id:prefs-machine-claude-auth").unwrap();
-    let banner = "id:prefs-machine-claude-signout-confirmation";
-    app.wait_for(banner).unwrap();
-    at_settings_widths(&mut app, |layout, _| {
-        let question = "id:prefs-machine-claude-signout-question";
-        layout.assert_within_sides(banner, detail);
-        layout.assert_wraps(question);
-        layout.assert_inside(question, banner);
-        for (button, label) in [
-            ("id:prefs-machine-claude-signout-cancel", "Cancel"),
-            ("id:prefs-machine-claude-signout-confirm", "Sign Out"),
-        ] {
-            layout.assert_inside(button, banner);
-            layout.assert_one_line(&format!("{button} >> text:{label}"));
-            assert!(layout.edges(question).right <= layout.edges(button).left);
-        }
-    });
-    app.press("id:prefs-machine-claude-signout-cancel").unwrap();
-    app.wait_for_gone(banner, std::time::Duration::from_secs(10))
-        .unwrap();
+    // Native alerts keep the entire target name, even when Settings
+    // truncates it. Cancel must leave the agent signed in.
+    let alert = app.open_alert("id:prefs-machine-claude-auth");
+    assert!(alert.title.unwrap().contains(LONG_PREFS_MACHINE_NAME));
+    assert!(alert.message.unwrap().contains("isolated configuration"));
+    app.choose_alert("Cancel");
+    assert!(app.shows("/usr/local/bin/claude · isolated config · signed in inside Bruk"));
 
-    // Removing the machine asks first, beside Cancel and Remove Machine.
-    app.press("id:prefs-machine-remove").unwrap();
-    let banner = "id:prefs-machine-remove-confirmation";
-    app.wait_for(banner).unwrap();
-    at_settings_widths(&mut app, |layout, _| {
-        let question = "id:prefs-machine-remove-question";
-        layout.assert_within_sides(banner, detail);
-        layout.assert_wraps(question);
-        layout.assert_inside(question, banner);
-        for (button, label) in [
-            ("id:prefs-machine-remove-cancel", "Cancel"),
-            ("id:prefs-machine-remove-confirm", "Remove Machine"),
-        ] {
-            layout.assert_inside(button, banner);
-            layout.assert_one_line(&format!("{button} >> text:{label}"));
-            assert!(layout.edges(question).right <= layout.edges(button).left);
-        }
-    });
-    app.press("id:prefs-machine-remove-confirm").unwrap();
+    let alert = app.open_alert("id:prefs-machine-remove");
+    assert!(alert.title.unwrap().contains(LONG_PREFS_MACHINE_NAME));
+    assert_eq!(
+        alert.message.as_deref(),
+        Some("Sessions on the host will keep running.")
+    );
+    app.choose_alert("Remove Machine");
     app.wait_for(&format!("Removed machine '{LONG_PREFS_MACHINE_NAME}'."))
         .unwrap();
 }
