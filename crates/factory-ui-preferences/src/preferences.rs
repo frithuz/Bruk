@@ -11,7 +11,8 @@ use factory_types::{
 };
 use factory_ui_common::confirmation::confirm_destructive;
 use factory_ui_common::controls::{
-    button, focus_ring, input, integer_setting, number_input, radio_option, radio_row,
+    button, detail_tab, detail_tabs, focus_ring, input, integer_setting, number_input,
+    radio_option, radio_row,
 };
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
@@ -299,7 +300,7 @@ fn providers_left_rail(add_account: ElementRef) -> impl IntoElement {
             }
             // A row per agent, kept while the agent stays listed: what a check finds or a
             // selection changes updates its row in place.
-            card.child(each(
+            card.child(detail_tabs("Agent accounts").gap(px(10.0)).child(each(
                 move || rows.get(),
                 |row: &AgentRow| row.id.clone(),
                 move |row, _| {
@@ -308,7 +309,7 @@ fn providers_left_rail(add_account: ElementRef) -> impl IntoElement {
                         provider_list_row(row).into_element(),
                     ]
                 },
-            ))
+            )))
         }))
         .child(view().items_start().child(add_account_menu(add_account)))
 }
@@ -510,29 +511,14 @@ fn provider_group_header(kind: &AgentProviderId) -> impl IntoElement {
         )
 }
 
-fn provider_list_row(row: ReadSignal<AgentRow>) -> impl IntoElement {
-    let AgentRow {
-        id,
-        provider,
-        title,
-        ..
-    } = row.get_untracked();
-    let badge_id = format!("prefs-provider-row-{}-badge", provider.as_str());
-    let selected = move || row.with(|row| row.selected);
-    let title_color = move || {
-        if selected() {
-            palette::nav_active_fg()
-        } else {
-            palette::text_primary()
-        }
-    };
-
-    button()
-        .accessibility_label(title)
+/// Shared appearance for the account, module and machine lists. NSH
+/// owns the single Tab stop and activation of the focused row.
+pub(super) fn rail_tab(
+    label: impl Fn() -> String + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> nsh_base::TabElement {
+    detail_tab(move || Some(label().into()))
         .selected(selected)
-        .on_press(move || {
-            store::select_provider(id.clone());
-        })
         .w_full()
         .rounded(px(8.0))
         .px(px(8.0))
@@ -554,6 +540,24 @@ fn provider_list_row(row: ReadSignal<AgentRow>) -> impl IntoElement {
             })
         })
         .active(|s| s.opacity(0.85))
+}
+
+fn provider_list_row(row: ReadSignal<AgentRow>) -> impl IntoElement {
+    let AgentRow { id, provider, .. } = row.get_untracked();
+    let badge_id = format!("prefs-provider-row-{}-badge", provider.as_str());
+    let selected = move || row.with(|row| row.selected);
+    let title_color = move || {
+        if selected() {
+            palette::nav_active_fg()
+        } else {
+            palette::text_primary()
+        }
+    };
+
+    rail_tab(move || row.with(|row| row.title.clone()), selected)
+        .test_id(&format!("prefs-provider-row-{}", provider.as_str()))
+        .accessibility_description(move || Some(row.with(|row| row.subtitle.clone()).into()))
+        .on_press(move || store::select_provider(id.clone()))
         .child(
             view()
                 .flex_row()
@@ -616,6 +620,8 @@ fn providers_detail_column(
     // changes in Preferences updates the parts of the page that show it.
     let shown = computed(shown_agent);
     view()
+        .role(AccessibilityRole::TabPanel)
+        .label("Account details")
         .flex_1()
         .min_w(px(0.0))
         .gap(px(14.0))
@@ -1432,16 +1438,27 @@ fn custom_font_row(
 
 // --- Machines Tab (matching 22 PreferencesMachines.png) ---------------------------------
 
-fn machines_tab() -> impl IntoElement {
-    let active_editor: Signal<Option<MachinePrefsEditor>> = signal(None);
+#[derive(Clone, Copy)]
+struct NewMachine {
+    trigger: ElementRef,
+    name: Signal<String>,
+    ipv4: Signal<String>,
+    port: Signal<String>,
+    user: Signal<String>,
+    platform: Signal<MachinePlatform>,
+}
 
-    // Inline editor draft signals.
+fn machines_tab() -> impl IntoElement {
+    let active_editor = signal(None);
     let draft_text = signal(String::new());
-    let draft_add_name = signal(String::new());
-    let draft_add_ipv4 = signal(String::new());
-    let draft_add_port = signal("22".to_owned());
-    let draft_add_user = signal("bruk".to_owned());
-    let draft_add_platform = signal(MachinePlatform::Linux);
+    let add = NewMachine {
+        trigger: element_ref(),
+        name: signal(String::new()),
+        ipv4: signal(String::new()),
+        port: signal("22".to_owned()),
+        user: signal("bruk".to_owned()),
+        platform: signal(MachinePlatform::Linux),
+    };
 
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view().flex_1().p(px(22.0)).child(
@@ -1449,176 +1466,136 @@ fn machines_tab() -> impl IntoElement {
                 .flex_row()
                 .items_start()
                 .gap(px(18.0))
-                .child(machines_left_rail(
-                    active_editor,
-                    draft_add_name,
-                    draft_add_ipv4,
-                    draft_add_port,
-                    draft_add_user,
-                    draft_add_platform,
-                ))
-                .child(machines_detail_column(
-                    active_editor,
-                    draft_text,
-                    draft_add_name,
-                    draft_add_ipv4,
-                    draft_add_port,
-                    draft_add_user,
-                    draft_add_platform,
-                )),
+                .child(machines_left_rail(active_editor, add))
+                .child(machines_detail_column(active_editor, draft_text, add)),
         ),
     )
 }
 
 fn machines_left_rail(
     active_editor: Signal<Option<MachinePrefsEditor>>,
-    draft_add_name: Signal<String>,
-    draft_add_ipv4: Signal<String>,
-    draft_add_port: Signal<String>,
-    draft_add_user: Signal<String>,
-    draft_add_platform: Signal<MachinePlatform>,
+    add: NewMachine,
 ) -> impl IntoElement {
-    view().w(px(222.0)).flex_shrink_0().child(dynamic(move || {
-        let fleet = store::machines_fleet();
-        let selected_id = store::selected_prefs_machine_id();
-        let adding = active_editor.get() == Some(MachinePrefsEditor::AddMachine);
-
-        let mut card = view()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_bg())
-            .p(px(8.0))
-            .gap(px(3.0));
-
-        if fleet.machines.is_empty() {
-            card = card.child(
+    let machines = computed(|| store::machines_fleet().machines);
+    let selected = computed(move || {
+        if active_editor.get() == Some(MachinePrefsEditor::AddMachine) {
+            None
+        } else {
+            store::selected_prefs_machine_id()
+        }
+    });
+    view()
+        .w(px(222.0))
+        .flex_shrink_0()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .p(px(8.0))
+        .gap(px(3.0))
+        .child(when(
+            move || machines.with(Vec::is_empty),
+            || {
                 text("No machines configured")
                     .px(px(6.0))
                     .py(px(6.0))
                     .text_size(px(12.0))
-                    .text_color(palette::text_muted()),
-            );
-        } else {
-            for machine in &fleet.machines {
-                let is_selected = !adding && selected_id == Some(machine.id);
-                card = card.child(machine_prefs_list_row(machine, is_selected, active_editor));
-            }
-        }
-
-        card = card.child(
+                    .text_color(palette::text_muted())
+            },
+        ))
+        .child(when(
+            move || machines.with(|rows| !rows.is_empty()),
+            move || {
+                detail_tabs("Configured machines").gap(px(3.0)).child(each(
+                    move || machines.get(),
+                    |machine: &MachineRecord| machine.id,
+                    move |machine, _| machine_prefs_list_row(machine, selected, active_editor),
+                ))
+            },
+        ))
+        .child(
             view()
                 .pt(px(8.0))
                 .px(px(4.0))
                 .pb(px(2.0))
                 .items_start()
-                .child(secondary_button_id(
-                    "prefs-machine-add",
-                    "Add Machine...",
-                    move || {
+                .child(
+                    secondary_button_id("prefs-machine-add", "Add Machine...", move || {
                         store::clear_preferences_messages();
-                        draft_add_name.set(String::new());
-                        draft_add_ipv4.set(String::new());
-                        draft_add_port.set("22".to_owned());
-                        draft_add_user.set("bruk".to_owned());
-                        draft_add_platform.set(MachinePlatform::Linux);
+                        add.name.set(String::new());
+                        add.ipv4.set(String::new());
+                        add.port.set("22".to_owned());
+                        add.user.set("bruk".to_owned());
+                        add.platform.set(MachinePlatform::Linux);
                         active_editor.set(Some(MachinePrefsEditor::AddMachine));
-                    },
-                )),
-        );
-
-        card
-    }))
+                    })
+                    .element_ref(&add.trigger),
+                ),
+        )
 }
 
 fn machine_prefs_list_row(
-    machine: &MachineRecord,
-    selected: bool,
+    machine: ReadSignal<MachineRecord>,
+    selected_id: Memo<Option<u64>>,
     active_editor: Signal<Option<MachinePrefsEditor>>,
 ) -> impl IntoElement {
-    let id = machine.id;
-    let slug = slugify(&machine.name);
-    let test_id = format!("prefs-machine-item-{slug}");
-
-    let row_bg = if selected {
-        palette::nav_active_bg()
-    } else {
-        AdaptiveColor::TRANSPARENT
-    };
-    let title_color = if selected {
-        palette::nav_active_fg()
-    } else {
-        palette::text_primary()
-    };
-    let subtitle_color = if selected {
-        AdaptiveColor::new(rgba(0xFFFFFFD9), rgba(0xFFFFFFD9))
-    } else {
-        palette::text_muted()
-    };
-
-    button()
-        .test_id(&test_id)
-        .accessibility_label(machine.name.clone())
+    let initial = machine.get_untracked();
+    let id = initial.id;
+    let slug = slugify(&initial.name);
+    let selected = move || selected_id.get() == Some(id);
+    rail_tab(move || machine.with(|m| m.name.clone()), selected)
+        .test_id(&format!("prefs-machine-item-{slug}"))
+        .accessibility_description(move || Some(machine.with(|m| m.prefs_os_short.clone()).into()))
         .on_press(move || {
             active_editor.set(None);
             store::select_prefs_machine(id);
         })
-        .w_full()
-        .rounded(px(8.0))
         .px(px(10.0))
         .py(px(7.5))
         .items_start()
         .gap(px(1.5))
-        .bg(row_bg)
-        .hover(move |s| {
-            if selected {
-                s
-            } else {
-                s.bg(palette::sidebar_hover_bg())
-            }
-        })
-        .active(|s| s.opacity(0.85))
         .child(
-            text(machine.name.clone())
+            text(move || machine.with(|m| m.name.clone()))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(title_color),
+                .text_color(move || {
+                    if selected() {
+                        palette::nav_active_fg()
+                    } else {
+                        palette::text_primary()
+                    }
+                }),
         )
         .child(
-            text(machine.prefs_os_short.clone())
+            text(move || machine.with(|m| m.prefs_os_short.clone()))
                 .text_size(px(11.5))
-                .text_color(subtitle_color),
+                .text_color(move || {
+                    if selected() {
+                        AdaptiveColor::new(rgba(0xFFFFFFD9), rgba(0xFFFFFFD9))
+                    } else {
+                        palette::text_muted()
+                    }
+                }),
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn machines_detail_column(
     active_editor: Signal<Option<MachinePrefsEditor>>,
     draft_text: Signal<String>,
-    draft_add_name: Signal<String>,
-    draft_add_ipv4: Signal<String>,
-    draft_add_port: Signal<String>,
-    draft_add_user: Signal<String>,
-    draft_add_platform: Signal<MachinePlatform>,
+    add: NewMachine,
 ) -> impl IntoElement {
     let selected_id = computed(store::selected_prefs_machine_id);
     view()
         .test_id("prefs-machine-detail")
+        .role(AccessibilityRole::TabPanel)
+        .label("Machine settings")
         .flex_1()
         .min_w(px(0.0))
         .gap(px(14.0))
         .child(dynamic(move || {
             let editor = active_editor.get();
             if editor == Some(MachinePrefsEditor::AddMachine) {
-                return add_machine_prefs_card(
-                    active_editor,
-                    draft_add_name,
-                    draft_add_ipv4,
-                    draft_add_port,
-                    draft_add_user,
-                    draft_add_platform,
-                )
-                .into_element();
+                return add_machine_prefs_card(active_editor, add).into_element();
             }
 
             // The policy and project checkboxes report changes immediately. Keep them mounted while
@@ -1641,7 +1618,8 @@ fn machines_detail_column(
                 detail()
             };
             if let Some(machine) = machine {
-                machine_prefs_detail_pane(machine, schema, active_editor, draft_text).into_element()
+                machine_prefs_detail_pane(machine, schema, active_editor, draft_text, add.trigger)
+                    .into_element()
             } else {
                 grouped_card("Machines")
                     .child(card_divider())
@@ -1661,12 +1639,16 @@ fn machines_detail_column(
 
 fn add_machine_prefs_card(
     active_editor: Signal<Option<MachinePrefsEditor>>,
-    draft_name: Signal<String>,
-    draft_ipv4: Signal<String>,
-    draft_port: Signal<String>,
-    draft_user: Signal<String>,
-    draft_platform: Signal<MachinePlatform>,
+    add: NewMachine,
 ) -> impl IntoElement {
+    let NewMachine {
+        trigger,
+        name: draft_name,
+        ipv4: draft_ipv4,
+        port: draft_port,
+        user: draft_user,
+        platform: draft_platform,
+    } = add;
     let submit = move || {
         let name = draft_name.get_untracked();
         let ipv4 = draft_ipv4.get_untracked();
@@ -1675,6 +1657,7 @@ fn add_machine_prefs_card(
         let selected_platform = draft_platform.get_untracked();
         if store::add_prefs_machine(&name, &ipv4, &port, &user, selected_platform) {
             active_editor.set(None);
+            trigger.focus();
         }
     };
 
@@ -1805,6 +1788,7 @@ fn add_machine_prefs_card(
                             .gap(px(8.0))
                             .child(secondary_button("Cancel", move || {
                                 store::clear_preferences_messages();
+                                trigger.focus();
                                 active_editor.set(None);
                             }))
                             .child(
@@ -1879,6 +1863,7 @@ fn machine_prefs_detail_pane(
     bruk_schema: u32,
     active_editor: Signal<Option<MachinePrefsEditor>>,
     draft_text: Signal<String>,
+    add_machine: ElementRef,
 ) -> impl IntoElement {
     let id = machine.id;
     let is_local = machine.is_local;
@@ -2616,6 +2601,7 @@ fn machine_prefs_detail_pane(
                             move || {
                                 if store::remove_prefs_machine(id) {
                                     active_editor.set(None);
+                                    add_machine.focus();
                                 }
                             },
                         );
@@ -2867,7 +2853,7 @@ fn secondary_button_id(
     test_id: &str,
     label: &'static str,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> nsh_base::ButtonElement {
     button()
         .test_id(test_id)
         .accessibility_label(label)

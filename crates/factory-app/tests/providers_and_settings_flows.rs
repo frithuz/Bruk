@@ -104,11 +104,14 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
         app.press_key("mod+shift+d").unwrap();
         app.press_key("mod+,").unwrap();
         app.wait_for("No agents yet").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:tablist[Agent accounts]")
+                .unwrap()
+        );
         for agent in ["Claude", "Codex", "Antigravity"] {
             assert!(
-                !app.screen()
-                    .matches(&format!("role:button[{agent}]"))
-                    .unwrap(),
+                !app.screen().matches(&format!("role:tab[{agent}]")).unwrap(),
                 "{agent} is listed"
             );
         }
@@ -131,7 +134,7 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
         // Adding Claude lists it, selects it, and shows its module's page with Remove.
         app.press("role:menuitem[Add Claude]").unwrap();
         app.wait_for("Added Claude.").unwrap();
-        assert!(app.screen().matches("role:button[Claude]").unwrap());
+        assert!(app.screen().matches("role:tab[Claude]").unwrap());
         assert!(!app.screen().shows("No agents yet"));
         assert!(
             app.screen()
@@ -150,19 +153,38 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
         app.wait_for("Show Claude").unwrap();
         app.press("role:menuitem[Add Codex]").unwrap();
         app.wait_for("Added Codex.").unwrap();
-        assert!(app.screen().matches("role:button[Codex]").unwrap());
+        assert!(app.screen().matches("role:tab[Codex]").unwrap());
         assert!(app.screen().matches("id:prefs-codex-module-check").unwrap());
         assert!(app.screen().matches("id:prefs-codex-remove").unwrap());
         app.press("role:button[Add Account]").unwrap();
         app.wait_for("Show Codex").unwrap();
         app.press("role:menuitem[Add Antigravity]").unwrap();
         app.wait_for("Added Antigravity.").unwrap();
-        assert!(app.screen().matches("role:button[Antigravity]").unwrap());
+        assert!(app.screen().matches("role:tab[Antigravity]").unwrap());
         assert!(
             app.screen()
                 .matches("id:prefs-antigravity-module-check")
                 .unwrap()
         );
+        // All three accounts share one keyboard stop. The Add Account menu
+        // stays a separate control, and the active entry follows its pane.
+        let list = "role:tablist[Agent accounts]";
+        assert_eq!(
+            app.screen().count(&format!("{list} >> role:tab")).unwrap(),
+            3
+        );
+        app.tab_to("id:prefs-tab-providers");
+        app.assert_focus_after("tab", "role:tab[Antigravity]");
+        app.assert_focus_after("up", "role:tab[Codex]");
+        assert!(app.screen().selected("role:tab[Codex]").unwrap());
+        app.wait_for("id:prefs-codex-remove").unwrap();
+        app.assert_focus_after("home", "role:tab[Claude]");
+        app.wait_for("id:prefs-claude-remove").unwrap();
+        app.assert_focus_after("tab", "role:button[Add Account]");
+        app.assert_focus_after("shift+tab", "role:tab[Claude]");
+        app.assert_focus_after("end", "role:tab[Antigravity]");
+        app.assert_focus_after("shift+tab", "id:prefs-tab-providers");
+        assert!(app.pending_dialog().is_none());
         let saved = saved_preferences(&db_path);
         assert!(saved.agent_account("codex").is_some());
         assert!(saved.agent_account("antigravity").is_some());
@@ -191,7 +213,7 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
     {
         let mut reopened = start_with_db(db_path.clone());
         reopened.press_key("mod+,").unwrap();
-        select_provider(&mut reopened, "role:button[Codex]", "id:prefs-codex-remove");
+        select_provider(&mut reopened, "role:tab[Codex]", "id:prefs-codex-remove");
         // Tab to the trigger. The native alert must offer a safe default
         // and dismiss without consuming the trigger's keyboard focus.
         reopened.answer_dialogs_myself();
@@ -216,7 +238,7 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
         reopened.press_key("space").unwrap();
         reopened.choose_alert("Remove");
         reopened.wait_for("Removed Codex.").unwrap();
-        assert!(!reopened.screen().matches("role:button[Codex]").unwrap());
+        assert!(!reopened.screen().matches("role:tab[Codex]").unwrap());
         // The original trigger went away. Focus returns to Add Account.
         reopened.press_key("down").unwrap();
         reopened.wait_for("role:menuitem[Add Codex]").unwrap();
@@ -225,22 +247,13 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
             .wait_for_gone("role:menuitem[Add Codex]", WAIT)
             .unwrap();
 
-        select_provider(
-            &mut reopened,
-            "role:button[Claude]",
-            "id:prefs-claude-remove",
-        );
+        select_provider(&mut reopened, "role:tab[Claude]", "id:prefs-claude-remove");
         let alert = reopened.open_alert("id:prefs-claude-remove");
         assert_eq!(alert.title.as_deref(), Some("Remove Claude from Bruk?"));
         reopened.choose_alert("Remove");
         reopened.wait_for("Removed Claude.").unwrap();
-        assert!(!reopened.screen().matches("role:button[Claude]").unwrap());
-        assert!(
-            reopened
-                .screen()
-                .matches("role:button[Antigravity]")
-                .unwrap()
-        );
+        assert!(!reopened.screen().matches("role:tab[Claude]").unwrap());
+        assert!(reopened.screen().matches("role:tab[Antigravity]").unwrap());
         reopened.press_window_close("preferences").unwrap();
     }
     let saved = saved_preferences(&db_path);
@@ -253,16 +266,11 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
     after_remove.press_key("mod+,").unwrap();
     select_provider(
         &mut after_remove,
-        "role:button[Antigravity]",
+        "role:tab[Antigravity]",
         "id:prefs-antigravity-remove",
     );
-    assert!(
-        !after_remove
-            .screen()
-            .matches("role:button[Claude]")
-            .unwrap()
-    );
-    assert!(!after_remove.screen().matches("role:button[Codex]").unwrap());
+    assert!(!after_remove.screen().matches("role:tab[Claude]").unwrap());
+    assert!(!after_remove.screen().matches("role:tab[Codex]").unwrap());
     let alert = after_remove.open_alert("id:prefs-antigravity-remove");
     assert_eq!(
         alert.title.as_deref(),
@@ -270,6 +278,13 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
     );
     after_remove.choose_alert("Remove");
     after_remove.wait_for("No agents yet").unwrap();
+    assert!(
+        !after_remove
+            .screen()
+            .matches("role:tablist[Agent accounts]")
+            .unwrap()
+    );
+    after_remove.assert_focus_after("shift+tab", "id:prefs-tab-providers");
     assert!(saved_preferences(&db_path).agent_accounts().is_empty());
 }
 

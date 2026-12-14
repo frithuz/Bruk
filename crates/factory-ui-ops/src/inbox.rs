@@ -13,9 +13,11 @@ use factory_config::{
 };
 use factory_module_api::settings::Notice;
 use factory_types::AgentProviderId;
-use factory_ui_common::controls::{button, input, segment};
+use factory_ui_common::controls::{
+    button, detail_tab_with_ref, detail_tabs, focus_ring, input, segment,
+};
 use nsh_core::{
-    element::{KeyOptions, on_key_with},
+    element::{KeyOptions, after_answer, on_key_with},
     keymap::When,
     prelude::*,
 };
@@ -188,119 +190,274 @@ fn pause_all_agents_button() -> impl IntoElement {
 fn inbox_master_list() -> impl IntoElement {
     let inbox = computed(store::inbox_state);
     let filter = computed(store::inbox_filter);
-    let selected_id = computed(store::inbox_selected_id);
-    let answered_expanded = computed(store::inbox_answered_expanded);
+    let selected = computed(store::inbox_selected_id);
+    let pending = computed(move || {
+        inbox.with(|state| {
+            state
+                .pending_oldest_first(filter.get())
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let answered = computed(move || inbox.with(|state| state.answered_today.clone()));
+
+    // Keep the list and each tab mounted across selection, draft and
+    // status changes. Only the content of a changed request is redrawn.
+    let list = element_ref();
+    let toggle = element_ref();
+    let list_focused = signal(false);
+    let toggle_focused = signal(false);
+    list.on_focus_in(move || list_focused.set(true));
+    list.on_focus_out(move || list_focused.set(false));
+    toggle.on_focus_in(move || toggle_focused.set(true));
+    toggle.on_focus_out(move || toggle_focused.set(false));
+    let rows_focused = computed(move || list_focused.get() && !toggle_focused.get());
+    effect(move || {
+        if selected.get().is_none() && rows_focused.get_untracked() {
+            after_answer(move || toggle.focus());
+        }
+    });
+
+    let requests = detail_tabs("Inbox requests")
+        .p(px(10.0))
+        .element_ref(&list)
+        .gap(px(6.0))
+        .child(
+            text("Blocking a run · oldest first")
+                .role(AccessibilityRole::Header)
+                .px(px(6.0))
+                .pt(px(2.0))
+                .pb(px(4.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_muted()),
+        )
+        .child(when(
+            move || pending.with(Vec::is_empty),
+            move || {
+                dynamic(move || {
+                    inbox.with(|state| {
+                        empty_requests(state.pending_count() == 0, state.active_agents_count == 0)
+                    })
+                })
+            },
+        ))
+        .child(each(
+            pending,
+            |req| req.id.clone(),
+            move |req, _| pending_tab(req, selected, rows_focused),
+        ))
+        .child(when(
+            move || !answered.with(Vec::is_empty),
+            move || answered_section(answered, selected, rows_focused, toggle),
+        ));
     view()
         .test_id("inbox-list")
         .flex_1()
         .min_h(px(0.0))
         .min_w(px(0.0))
         .bg(palette::sidebar_bg())
-        .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(move || {
-            let inbox = inbox.get();
-            let filter = filter.get();
-            let selected_id = selected_id.get();
-            let pending: Vec<AttentionRequest> = inbox
-                .pending_oldest_first(filter)
-                .into_iter()
-                .cloned()
-                .collect();
+        .child(scroll().flex_1().min_h(px(0.0)).child(requests))
+}
 
-            let mut col = view().p(px(10.0)).gap(px(6.0));
+fn pending_tab(
+    req: ReadSignal<AttentionRequest>,
+    selected: Memo<Option<String>>,
+    rows_focused: Memo<bool>,
+) -> impl IntoElement {
+    let id = req.with(|r| r.id.clone());
+    let current = computed(move || selected.with(|key| req.with(|r| key.as_ref() == Some(&r.id))));
+    let label = move || req.with(|r| format!("Select {}", r.inbox_title));
+    request_tab(id.clone(), label, current, rows_focused)
+        .test_id(&format!("inbox-row-{id}"))
+        .accessibility_description(move || {
+            req.with(|r| {
+                Some(SharedString::from(format!(
+                    "{}, {}, {}{}",
+                    r.breadcrumb(),
+                    r.inbox_subtitle,
+                    r.compact_age(),
+                    r.deadline_badge
+                        .as_ref()
+                        .map(|s| format!(", {s}"))
+                        .unwrap_or_default()
+                )))
+            })
+        })
+        .rounded(px(10.0))
+        .child(dynamic(move || pending_list_row(&req.get(), current.get())))
+}
 
-            col = col.child(
-                text("Blocking a run · oldest first")
-                    .px(px(6.0))
-                    .pt(px(2.0))
-                    .pb(px(4.0))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::text_muted()),
-            );
-
-            if pending.is_empty() {
-                col = col.child(
-                    view()
-                        .mx(px(4.0))
-                        .p(px(14.0))
-                        .rounded(px(9.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::card_bg())
-                        .gap(px(3.0))
-                        .child(
-                            text(if inbox.pending_count() == 0 {
-                                "No waiting requests"
-                            } else {
-                                "No matching requests"
-                            })
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text(if inbox.pending_count() == 0 {
-                                if inbox.active_agents_count == 0 {
-                                    "Permissions, questions, and review gates will appear here when workflows need your input."
-                                } else {
-                                    "Agents are running autonomously."
-                                }
-                            } else {
-                                "Switch to All to see other waiting agents."
-                            })
-                            .text_size(px(11.5))
-                            .text_color(palette::text_muted()),
-                        ),
-                );
+fn answered_section(
+    answered: Memo<Vec<AnsweredInboxItem>>,
+    selected: Memo<Option<String>>,
+    rows_focused: Memo<bool>,
+    toggle: ElementRef,
+) -> impl IntoElement {
+    let expanded = computed(store::inbox_answered_expanded);
+    let count = computed(move || answered.with(Vec::len));
+    let trigger = nsh_base::accordion_trigger()
+        .element_ref(&toggle)
+        .test_id("inbox-answered-toggle")
+        .focus_visible(focus_ring)
+        .accessibility_label(move || {
+            Some(SharedString::from(format!(
+                "Answered today, {}",
+                count.get()
+            )))
+        })
+        .px(px(6.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .hover(|s| s.bg(palette::sidebar_hover_bg()))
+        .child(dynamic(move || {
+            if expanded.get() {
+                icons::chevron_down(palette::text_muted()).into_element()
             } else {
-                for req in &pending {
-                    let is_selected = selected_id.as_deref() == Some(req.id.as_str());
-                    col = col.child(pending_list_row(req, is_selected));
+                icons::chevron_right(palette::text_muted()).into_element()
+            }
+        }))
+        .child(
+            text(move || format!("Answered today · {}", count.get()))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .tabular_nums()
+                .text_color(palette::text_muted()),
+        );
+    let panel = nsh_base::accordion_panel()
+        .accessibility_label("Answered today")
+        .gap(px(6.0))
+        .child(each(
+            // The panel retains its contents when closed. Unregister
+            // the hidden tabs so navigation stops at the last visible row.
+            move || {
+                if expanded.get() {
+                    answered.get()
+                } else {
+                    Vec::new()
                 }
+            },
+            |item| item.id.clone(),
+            move |item, _| answered_tab(item, selected, rows_focused),
+        ));
+    nsh_base::accordion()
+        .value(move || {
+            if expanded.get() {
+                vec![SharedString::from("answered")]
+            } else {
+                Vec::new()
             }
+        })
+        .on_change(|_: &Vec<SharedString>| store::toggle_inbox_answered_expanded())
+        .pt(px(8.0))
+        .child(
+            nsh_base::accordion_item()
+                .value("answered")
+                .gap(px(4.0))
+                .child(nsh_base::accordion_header().child(trigger))
+                .child(panel),
+        )
+}
 
-            // Collapsible "Answered today · N" disclosure section.
-            let answered_count = inbox.answered_today.len();
-            if answered_count > 0 {
-                col = col.child(
-                    nsh_base::collapsible().open(answered_expanded).pt(px(8.0)).gap(px(4.0)).child(
-                        button()
-                            .test_id("inbox-answered-toggle")
-                            .expanded(move || Some(answered_expanded.get()))
-                            .accessibility_label(format!("Answered today, {answered_count}"))
-                            .on_press(store::toggle_inbox_answered_expanded)
-                            .px(px(6.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                            .child(dynamic(move || if answered_expanded.get() {
-                                icons::chevron_down(palette::text_muted()).into_element()
-                            } else {
-                                icons::chevron_right(palette::text_muted()).into_element()
-                            }))
-                            .child(
-                                text(format!("Answered today · {answered_count}"))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .tabular_nums()
-                                    .text_color(palette::text_muted()),
-                            ),
-                    ).content(dynamic(move || {
-                        let mut rows = view().gap(px(6.0));
-                        for ans in &inbox.answered_today {
-                            let is_selected = selected_id.as_deref() == Some(ans.id.as_str());
-                            rows = rows.child(answered_list_row(ans, is_selected));
-                        }
-                        rows
-                    }))
+fn answered_tab(
+    item: ReadSignal<AnsweredInboxItem>,
+    selected: Memo<Option<String>>,
+    rows_focused: Memo<bool>,
+) -> impl IntoElement {
+    let id = item.with(|r| r.id.clone());
+    let current = computed(move || selected.with(|key| item.with(|r| key.as_ref() == Some(&r.id))));
+    let label = move || item.with(|r| format!("View answered request {}", r.title));
+    request_tab(id.clone(), label, current, rows_focused)
+        .test_id(&format!("inbox-answered-row-{id}"))
+        .accessibility_description(move || {
+            item.with(|r| {
+                Some(SharedString::from(format!(
+                    "{}, {}, {}, {}",
+                    r.breadcrumb(),
+                    r.subtitle,
+                    r.outcome,
+                    r.answered_ago
+                )))
+            })
+        })
+        .rounded(px(9.0))
+        .child(dynamic(move || {
+            answered_list_row(&item.get(), current.get())
+        }))
+}
+
+fn request_tab(
+    id: String,
+    label: impl Fn() -> String + 'static,
+    current: Memo<bool>,
+    rows_focused: Memo<bool>,
+) -> nsh_base::TabElement {
+    let row = element_ref();
+    // An answer shortcut can remove the row with focus. Follow its visible
+    // successor, while a filter change outside the list keeps its own focus.
+    effect(move || {
+        if current.get() {
+            // Answering can mount a new history tab with the same ID. Capture
+            // focus before the old tab leaves and wait for the new ref to bind.
+            let restore = rows_focused.get_untracked();
+            after_answer(move || {
+                row.reveal(
+                    nsh_core::RevealOptions::default()
+                        .vertical(nsh_core::ScrollAlignment::Nearest)
+                        .animated(false),
                 );
+                if restore {
+                    row.focus();
+                }
+            });
+        }
+    });
+    detail_tab_with_ref(move || Some(SharedString::from(label())), &row)
+        .selected(current)
+        .on_press(move || {
+            if !current.get_untracked() {
+                store::inbox_select_request(&id);
             }
+        })
+}
 
-            col
-        })))
+fn empty_requests(none: bool, idle: bool) -> impl IntoElement {
+    let (title, description) = if none {
+        let message = if idle {
+            "Permissions, questions, and review gates will appear here when workflows need your input."
+        } else {
+            "Agents are running autonomously."
+        };
+        ("No waiting requests", message)
+    } else {
+        (
+            "No matching requests",
+            "Switch to All to see other waiting agents.",
+        )
+    };
+    view()
+        .mx(px(4.0))
+        .p(px(14.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .gap(px(3.0))
+        .child(
+            text(title)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            text(description)
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        )
 }
 
 fn kind_icon(kind: AttentionRequestKind, selected: bool) -> AnyElement {
@@ -324,9 +481,7 @@ fn kind_icon(kind: AttentionRequestKind, selected: bool) -> AnyElement {
     }
 }
 
-fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement {
-    let id = req.id.clone();
-    let test_id = format!("inbox-row-{}", req.id);
+fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement + use<> {
     let title_color = if selected {
         palette::nav_active_fg()
     } else {
@@ -414,11 +569,7 @@ fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement 
         );
     }
 
-    button()
-        .test_id(&test_id)
-        .accessibility_label(format!("Select {}", req.inbox_title))
-        .selected(selected)
-        .on_press(move || store::inbox_select_request(&id))
+    view()
         .w_full()
         .px(px(10.0))
         .py(px(10.0))
@@ -443,9 +594,7 @@ fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement 
         .child(content)
 }
 
-fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoElement {
-    let id = item.id.clone();
-    let test_id = format!("inbox-answered-row-{}", item.id);
+fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoElement + use<> {
     let title_color = if selected {
         palette::nav_active_fg()
     } else {
@@ -457,11 +606,7 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
         palette::text_muted()
     };
 
-    button()
-        .test_id(&test_id)
-        .accessibility_label(format!("View answered request {}", item.title))
-        .selected(selected)
-        .on_press(move || store::inbox_select_request(&id))
+    view()
         .w_full()
         .px(px(10.0))
         .py(px(8.0))
@@ -529,6 +674,8 @@ fn inbox_detail_pane() -> impl IntoElement {
     let feedback = computed(store::inbox_feedback);
     view()
         .test_id("inbox-detail-pane")
+        .role(AccessibilityRole::TabPanel)
+        .label("Request details")
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))

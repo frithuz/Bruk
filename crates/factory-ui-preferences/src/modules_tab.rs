@@ -15,7 +15,7 @@
 use factory_config::PreferencesTab;
 use factory_module_api::{Capability, ModuleManifest, definitions::DefinitionsManifest};
 use factory_store::{self as store, ModuleInfo, ModulePane, ModulesPage};
-use factory_ui_common::controls::button;
+use factory_ui_common::controls::detail_tabs;
 use factory_ui_common::settings_form::{
     SettingsForm, SettingsFormState, card, card_divider, row_label, secondary_button, switch,
     value_row,
@@ -50,6 +50,8 @@ pub fn modules_tab() -> impl IntoElement {
                     .child(modules_rail())
                     .child(
                         view()
+                            .role(AccessibilityRole::TabPanel)
+                            .label("Module details")
                             .flex_1()
                             .min_w(px(0.0))
                             .gap(px(14.0))
@@ -68,81 +70,121 @@ pub fn modules_tab() -> impl IntoElement {
 
 // --- The list ---------------------------------------------------------------------------------
 
+#[derive(Clone, PartialEq)]
+struct ModuleRow {
+    id: String,
+    name: String,
+    subtitle: String,
+    selected: bool,
+    enabled: bool,
+}
+
+fn module_rows() -> Vec<ModuleRow> {
+    let page = store::modules_page();
+    if page.unavailable.is_some() {
+        return Vec::new();
+    }
+    let selected = page.selected_module().map(|m| &m.manifest.id);
+    page.modules
+        .iter()
+        .map(|module| {
+            let manifest = &module.manifest;
+            let switching = page
+                .panes
+                .get(manifest.id.as_str())
+                .is_some_and(|pane| pane.switching);
+            let state = match (switching, module.enabled) {
+                (true, true) => "Turning off…",
+                (true, false) => "Turning on…",
+                (false, true) => "On",
+                (false, false) => "Off",
+            };
+            ModuleRow {
+                id: manifest.id.as_str().to_owned(),
+                name: manifest.name.clone(),
+                subtitle: format!("v{} · {state}", manifest.version),
+                selected: selected == Some(&manifest.id),
+                enabled: module.enabled,
+            }
+        })
+        .collect()
+}
+
 fn modules_rail() -> impl IntoElement {
+    // Keep the selected tab mounted while its settings load or the
+    // switch updates its subtitle. A failed module has no selectable pane.
+    let rows = computed(module_rows);
+    let empty = computed(move || rows.with(Vec::is_empty));
     view()
         .w(px(236.0))
         .flex_shrink_0()
-        .gap(px(10.0))
-        .child(dynamic(|| {
-            let page = store::modules_page();
-            let mut list = view()
-                .test_id("prefs-modules-list")
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::card_bg())
-                .p(px(10.0))
-                .gap(px(4.0));
-            if let Some(reason) = &page.unavailable {
-                list = list.child(rail_message("Modules", reason));
-                if !page.loading {
-                    list = list.child(
-                        view().px(px(6.0)).pb(px(4.0)).flex_row().child(
-                            secondary_button("Try Again".to_owned(), store::load_modules_page)
-                                .test_id("prefs-modules-reload"),
-                        ),
-                    );
-                }
-                return list;
-            }
-            if page.modules.is_empty() && page.failures.is_empty() {
-                return list.child(rail_message(
-                    "No modules loaded",
-                    "Modules that add agents, issue sources, workflow steps or settings will appear here.",
-                ));
-            }
-            let selected = page
-                .selected_module()
-                .map(|module| module.manifest.id.as_str().to_owned());
-            for module in &page.modules {
-                let module_id = module.manifest.id.as_str().to_owned();
-                let switching = page.pane(&module_id).switching;
-                let state = match (switching, module.enabled) {
-                    (true, true) => "Turning off\u{2026}",
-                    (true, false) => "Turning on\u{2026}",
-                    (false, true) => "On",
-                    (false, false) => "Off",
-                };
-                list = list.child(module_row(
-                    &module_id,
-                    &module.manifest.name,
-                    format!("v{} \u{b7} {state}", module.manifest.version),
-                    selected.as_deref() == Some(module_id.as_str()),
-                    module.enabled,
-                ));
-            }
-            for (n, (module_id, _)) in page.failures.iter().enumerate() {
-                list = list.child(
-                    view()
-                        .test_id(&format!("prefs-module-failed-{n}"))
-                        .px(px(8.0))
-                        .py(px(7.0))
-                        .gap(px(1.5))
-                        .child(
-                            text(module_id.clone().unwrap_or_else(|| "A module".to_owned()))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text("Didn\u{2019}t load")
-                                .text_size(px(11.5))
-                                .text_color(palette::destructive_text()),
-                        ),
-                );
-            }
-            list
-        }))
+        .test_id("prefs-modules-list")
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .p(px(10.0))
+        .gap(px(4.0))
+        .child(when(
+            move || !empty.get(),
+            move || {
+                detail_tabs("Loaded modules").gap(px(4.0)).child(each(
+                    move || rows.get(),
+                    |row: &ModuleRow| row.id.clone(),
+                    move |row, _| module_row(row),
+                ))
+            },
+        ))
+        .child(dynamic(module_notices))
+}
+
+fn module_notices() -> Vec<AnyElement> {
+    let page = store::modules_page();
+    let mut notices = Vec::new();
+    if let Some(reason) = &page.unavailable {
+        notices.push(rail_message("Modules", reason).into_element());
+        if !page.loading {
+            notices.push(
+                view()
+                    .px(px(6.0))
+                    .pb(px(4.0))
+                    .flex_row()
+                    .child(
+                        secondary_button("Try Again".to_owned(), store::load_modules_page)
+                            .test_id("prefs-modules-reload"),
+                    )
+                    .into_element(),
+            );
+        }
+        return notices;
+    }
+    if page.modules.is_empty() && page.failures.is_empty() {
+        let message =
+            "Modules that add agents, issue sources, workflow steps or settings will appear here.";
+        notices.push(rail_message("No modules loaded", message).into_element());
+    }
+    for (n, (module_id, _)) in page.failures.into_iter().enumerate() {
+        notices.push(
+            view()
+                .test_id(&format!("prefs-module-failed-{n}"))
+                .px(px(8.0))
+                .py(px(7.0))
+                .gap(px(1.5))
+                .child(
+                    text(module_id.unwrap_or_else(|| "A module".to_owned()))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text("Didn’t load")
+                        .text_size(px(11.5))
+                        .text_color(palette::destructive_text()),
+                )
+                .into_element(),
+        );
+    }
+    notices
 }
 
 fn rail_message(title: &str, body: &str) -> impl IntoElement {
@@ -205,13 +247,26 @@ fn badge(name: &str, selected: bool, size: f32) -> impl IntoElement {
         )
 }
 
-fn module_row(
-    module_id: &str,
-    name: &str,
-    subtitle: String,
-    selected: bool,
-    enabled: bool,
-) -> impl IntoElement {
+fn module_row(row: ReadSignal<ModuleRow>) -> impl IntoElement {
+    let id = row.get_untracked().id;
+    crate::preferences::rail_tab(
+        move || row.with(|r| r.name.clone()),
+        move || row.with(|r| r.selected),
+    )
+    .test_id(&format!("prefs-module-row-{}", slug(&id)))
+    .accessibility_description(move || Some(row.with(|r| r.subtitle.clone()).into()))
+    .on_press(move || store::select_module(&id))
+    .child(dynamic(move || module_label(row.get())))
+}
+
+fn module_label(row: ModuleRow) -> impl IntoElement {
+    let ModuleRow {
+        name,
+        subtitle,
+        selected,
+        enabled,
+        ..
+    } = row;
     let title_color = if selected {
         palette::nav_active_fg()
     } else if enabled {
@@ -224,50 +279,26 @@ fn module_row(
     } else {
         palette::text_muted()
     };
-    let select = module_id.to_owned();
-    button()
-        .test_id(&format!("prefs-module-row-{}", slug(module_id)))
-        .accessibility_label(name.to_owned())
-        .on_press(move || store::select_module(&select))
-        .w_full()
-        .rounded(px(8.0))
-        .px(px(8.0))
-        .py(px(7.0))
-        .bg(if selected {
-            palette::nav_active_bg()
-        } else {
-            AdaptiveColor::TRANSPARENT
-        })
-        .hover(move |s| {
-            if selected {
-                s
-            } else {
-                s.bg(palette::sidebar_hover_bg())
-            }
-        })
-        .active(|s| s.opacity(0.85))
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(9.0))
+        .child(badge(&name, selected, 28.0))
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap(px(9.0))
-                .child(badge(name, selected, 28.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(1.5))
                 .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap(px(1.5))
-                        .child(
-                            text(name.to_owned())
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(title_color),
-                        )
-                        .child(
-                            text(subtitle)
-                                .text_size(px(11.5))
-                                .text_color(subtitle_color),
-                        ),
+                    text(name)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(title_color),
+                )
+                .child(
+                    text(subtitle)
+                        .text_size(px(11.5))
+                        .text_color(subtitle_color),
                 ),
         )
 }

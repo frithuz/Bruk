@@ -6,7 +6,7 @@ use factory_machines::{
     MachineCatchUpSummary, MachineConnectionStatus, MachinePlatform, MachineRecord, MachineSession,
     MachinesFleet, NewMachineDraft, SchemaCompatibility, SessionNowTone,
 };
-use factory_ui_common::controls::{button, form_sheet, input};
+use factory_ui_common::controls::{button, detail_tab_with_ref, detail_tabs, form_sheet, input};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -138,6 +138,49 @@ fn sheet_body(content: impl IntoElement) -> impl IntoElement {
 // --- Left Machine List Pane -------------------------------------------------------------
 
 fn machine_list_pane() -> impl IntoElement {
+    let fleet = computed(store::machines_fleet);
+    let schema = computed(move || fleet.with(|f| f.bruk_schema));
+    let selected = computed(store::selected_machine_id);
+    let list = view()
+        .p(px(14.0))
+        .child(when(
+            move || fleet.with(|f| f.machines.is_empty()),
+            || {
+                view()
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(palette::border_color())
+                    .bg(palette::card_bg())
+                    .gap(px(4.0))
+                    .child(
+                        text("No machines yet")
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_primary()),
+                    )
+                    .child(
+                        text("Add a local or remote SSH machine to run workflow sessions.")
+                            .text_size(px(12.0))
+                            .text_color(palette::text_muted()),
+                    )
+            },
+        ))
+        .child(when(
+            move || !fleet.with(|f| f.machines.is_empty()),
+            move || {
+                detail_tabs("Machines").gap(px(10.0)).child(each(
+                    move || fleet.with(|f| f.machines.clone()),
+                    |machine| machine.id,
+                    move |machine, _| machine_tab(machine, selected, schema),
+                ))
+            },
+        ));
+    let hint = text(
+        "Machines connect over SSH with a key. Sessions keep running on a machine when Bruk disconnects, and catch up when it reconnects. On every connection Bruk and the core compare data schemas; version numbers only matter when the schema differs.",
+    )
+    .text_size(px(11.5))
+    .text_color(palette::text_muted());
     view()
         .test_id("machines-list-pane")
         .w(px(MACHINE_LIST_WIDTH))
@@ -146,59 +189,65 @@ fn machine_list_pane() -> impl IntoElement {
         .bg(palette::canvas_bg())
         .border_r_1()
         .border_color(palette::border_color())
-        .child(scroll().flex_1().child(dynamic(|| {
-            let fleet = store::machines_fleet();
-            let selected_id = store::selected_machine_id();
+        .child(
+            scroll()
+                .flex_1()
+                .child(list)
+                .child(view().px(px(18.0)).pt(px(2.0)).pb(px(24.0)).child(hint)),
+        )
+}
 
-            let mut list = view().flex_1().p(px(14.0)).gap(px(10.0));
-            if fleet.machines.is_empty() {
-                list = list.child(
-                    view()
-                        .p(px(14.0))
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::card_bg())
-                        .gap(px(4.0))
-                        .child(
-                            text("No machines yet")
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text("Add a local or remote SSH machine to run workflow sessions.")
-                                .text_size(px(12.0))
-                                .text_color(palette::text_muted()),
-                        ),
-                );
-            } else {
-                for machine in &fleet.machines {
-                    let is_selected = selected_id == Some(machine.id);
-                    list = list.child(machine_list_card(machine, fleet.bruk_schema, is_selected));
-                }
-            }
-
-            list = list.child(
-                view().px(px(4.0)).pt(px(6.0)).pb(px(10.0)).child(
-                    text(
-                        "Machines connect over SSH with a key. Sessions keep running on a machine when Bruk disconnects, and catch up when it reconnects. On every connection Bruk and the core compare data schemas; version numbers only matter when the schema differs.",
-                    )
-                    .text_size(px(11.5))
-                    .text_color(palette::text_muted()),
-                ),
-            );
-
-            list
-        })))
+fn machine_tab(
+    machine: ReadSignal<MachineRecord>,
+    selected: Memo<Option<u64>>,
+    schema: Memo<u32>,
+) -> impl IntoElement {
+    let id = machine.get_untracked().id;
+    let current = computed(move || selected.get() == Some(id));
+    let slug = slugify(&machine.get_untracked().name);
+    let row = element_ref();
+    detail_tab_with_ref(
+        move || machine.with(|m| Some(SharedString::from(m.name.clone()))),
+        &row,
+    )
+    .test_id(&format!("machine-card-{slug}"))
+    .selected(current)
+    .accessibility_description(move || {
+        machine.with(|m| {
+            let compatibility = m
+                .compatibility(schema.get())
+                .badge_label()
+                .map(|s| format!(", {s}"))
+                .unwrap_or_default();
+            Some(SharedString::from(format!(
+                "{}, {}, {}, {}, core {}, schema {}{}",
+                m.status.label(),
+                m.status_detail,
+                m.session_count_label(),
+                m.os_short,
+                m.core_version,
+                m.core_schema,
+                compatibility
+            )))
+        })
+    })
+    .on_press(move || {
+        if !current.get_untracked() {
+            store::select_machine(id);
+        }
+    })
+    .rounded(px(11.0))
+    .child(dynamic(move || {
+        machine_list_card(&machine.get(), schema.get(), current.get(), row)
+    }))
 }
 
 fn machine_list_card(
     machine: &MachineRecord,
     bruk_schema: u32,
     is_selected: bool,
-) -> impl IntoElement {
-    let id = machine.id;
+    row: ElementRef,
+) -> impl IntoElement + use<> {
     let slug = slugify(&machine.name);
     let test_id = format!("machine-card-{slug}");
     let compat = machine.compatibility(bruk_schema);
@@ -329,10 +378,7 @@ fn machine_list_card(
         );
     }
 
-    let mut card = button()
-        .test_id(&test_id)
-        .accessibility_label(format!("Select machine {}", machine.name))
-        .on_press(move || store::select_machine(id))
+    let mut card = view()
         .rounded(px(11.0))
         .px(px(12.0))
         .py(px(11.0))
@@ -373,8 +419,17 @@ fn machine_list_card(
         .child(content);
 
     card = if is_selected {
+        // A sheet can add or remove a machine. Show its successor once
+        // the card is laid out without taking focus away from the sheet.
         card.border_2()
             .border_color(palette::card_selected_border())
+            .on_layout(move |_: &Bounds<Points>| {
+                row.reveal(
+                    nsh_core::RevealOptions::default()
+                        .vertical(nsh_core::ScrollAlignment::Nearest)
+                        .animated(false),
+                );
+            })
     } else {
         card.border_1().border_color(palette::border_color())
     };
@@ -390,6 +445,8 @@ fn machine_detail_pane(successor: ElementRef) -> impl IntoElement {
     let selected = computed(store::selected_machine);
     scroll()
         .test_id("machines-detail-pane")
+        .role(AccessibilityRole::TabPanel)
+        .label("Machine details")
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))

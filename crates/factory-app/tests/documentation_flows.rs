@@ -151,6 +151,49 @@ fn palette_refocuses_the_reader_and_close_tracks_the_front_window() {
     assert!(!app.quit());
 }
 
+#[test]
+fn licenses_are_one_stop_with_the_selected_notice_beside_them() {
+    use nsh_core::prelude::{Size, px};
+
+    let tmp = TempDir::new().unwrap();
+    let mut app = start_with_db(tmp.path().join("licenses.db"));
+    palette(&mut app, "licenses", "licenses");
+    app.wait_for("role:tablist[Licenses]").unwrap();
+    resize_window_holding(
+        &mut app,
+        "id:licenses-detail",
+        Size::new(px(680.), px(480.)),
+    );
+    let fonts = "role:tab[Atkinson Hyperlegible]";
+    let std = "role:tab[Standard library]";
+    let notices = "id:license-notices";
+    assert!(app.screen().selected(fonts).unwrap());
+    app.tab_to(fonts);
+    let before = Layout::of(app.screen()).edges(fonts);
+    app.assert_focus_after("down", std);
+    assert_eq!(Layout::of(app.screen()).edges(fonts), before);
+    assert!(app.screen().selected(std).unwrap());
+    app.wait_for(factory_licenses::STD_TITLE).unwrap();
+    app.assert_focus_after("tab", notices);
+    app.assert_focus_after("shift+tab", std);
+    app.press_key("end").unwrap();
+    let last = factory_licenses::embedded()
+        .last()
+        .map(|e| e.title)
+        .or_else(|| factory_licenses::crate_licenses().last().map(|g| g.name))
+        .unwrap_or("Standard library");
+    let last = format!("role:tab[{last}]");
+    assert!(app.screen().selected(&last).unwrap());
+    Layout::of(app.screen()).assert_inside(&last, "id:licenses-scroll");
+    app.press_key("home").unwrap();
+    assert!(app.screen().selected(fonts).unwrap());
+    Layout::of(app.screen()).assert_inside(fonts, "id:licenses-scroll");
+    app.assert_focus_after("tab", notices);
+    app.shift_tab_to(fonts);
+    app.press_key("up").unwrap();
+    assert!(app.screen().selected(&last).unwrap());
+}
+
 fn selected_topic(app: &App, id: &str) -> bool {
     let title = factory_manual::page(id).unwrap().title;
     let tree = app

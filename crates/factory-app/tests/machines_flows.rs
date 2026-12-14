@@ -111,6 +111,11 @@ fn removing_a_remote_machine_needs_explicit_confirmation() {
     sheet_closed(&mut app);
     app.wait_for("Removed machine 'mini-lab'").unwrap();
     assert!(!app.screen().matches("id:machine-card-mini-lab").unwrap());
+    assert!(
+        app.screen()
+            .selected("id:machine-card-build-box-01")
+            .unwrap()
+    );
     app.press_key("enter").unwrap();
     app.wait_for("role:dialog[Machine settings]").unwrap();
 }
@@ -128,6 +133,7 @@ fn machines_view_reconnects_a_disconnected_machine() {
     app.wait_for("Windows 11 24H2").unwrap();
     app.press("id:machine-action-connection").unwrap();
     app.wait_for("Caught up just now").unwrap();
+    assert!(app.screen().selected("id:machine-card-win-ci-02").unwrap());
 }
 
 #[test]
@@ -170,6 +176,29 @@ fn preferences_tab_strip_and_landing_picker_offer_machines() {
     app.wait_for("Ubuntu 24.04.1 LTS").unwrap();
     assert!(app.screen().shows("Test Connection"));
 
+    let list = "role:tablist[Configured machines]";
+    assert_eq!(
+        app.screen().count(&format!("{list} >> role:tab")).unwrap(),
+        5
+    );
+    let build = "role:tab[build-box-01]";
+    let local = "role:tab[This Mac]";
+    let add = "id:prefs-machine-add";
+    assert!(app.screen().selected(build).unwrap());
+    let first_id = app.screen().id(build).unwrap();
+    app.tab_to("id:prefs-tab-machines");
+    app.assert_focus_after("tab", build);
+    app.assert_focus_after("up", local);
+    assert!(app.screen().selected(local).unwrap());
+    app.wait_for("Darwin 25.1.0").unwrap();
+    app.assert_focus_after("tab", add);
+    app.assert_focus_after("shift+tab", local);
+    app.assert_focus_after("down", build);
+    app.wait_for("Ubuntu 24.04.1 LTS").unwrap();
+    assert_eq!(app.screen().id(build).unwrap(), first_id);
+    app.assert_focus_after("shift+tab", "id:prefs-tab-machines");
+    assert!(!app.screen().matches("id:prefs-new-machine-name").unwrap());
+    assert!(app.pending_dialog().is_none());
     app.press("id:prefs-tab-general").unwrap();
     app.wait_for("Default landing view").unwrap();
     assert!(app.screen().shows("Machines"));
@@ -196,11 +225,20 @@ fn fresh_launch_without_demo_mode_shows_empty_machines_states() {
     assert!(app.screen().shows("No machines configured"));
     assert!(app.screen().shows("No machines yet"));
     assert!(!app.screen().shows("build-box-01"));
+    assert!(!app.screen().matches("role:tablist[Machines]").unwrap());
+    app.tab_to("id:machines-empty-add");
 
     app.press_key("mod+,").unwrap();
     app.wait_for("No agents yet").unwrap();
     app.press("id:prefs-tab-machines").unwrap();
     app.wait_for("No machines configured").unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:tablist[Configured machines]")
+            .unwrap()
+    );
+    app.tab_to("id:prefs-tab-machines");
+    app.assert_focus_after("tab", "id:prefs-machine-add");
     assert!(!app.screen().shows("Ubuntu 24.04.1 LTS"));
 }
 
@@ -348,6 +386,8 @@ fn machines_page_renders_reference_layout_and_interactive_flows() {
     .unwrap();
 
     // Open Add Machine sheet and connect a new remote SSH host.
+    use nsh_core::prelude::{Size, px};
+    app.set_viewport(Size::new(px(960.0), px(640.0))).unwrap();
     app.press("id:machines-header-add").unwrap();
     app.wait_for("Add SSH Machine").unwrap();
     app.type_text("id:machines-add-name", "ci-arm-03").unwrap();
@@ -362,6 +402,10 @@ fn machines_page_renders_reference_layout_and_interactive_flows() {
         "6 machines · 10 sessions · Bruk 0.9.0 (data schema 7) · 1 machine needs a newer Bruk"
     ));
     assert!(app.screen().shows("bruk@ci-arm-03"));
+    let added = "id:machine-card-ci-arm-03";
+    assert!(app.screen().selected(added).unwrap());
+    Layout::of(app.screen()).assert_inside(added, "id:machines-list-pane");
+    app.set_viewport(Size::new(px(1280.0), px(800.0))).unwrap();
 
     // Select build-box-01 and click Open on session #45 to jump to the live WorkflowRun view.
     app.press("id:machine-card-build-box-01").unwrap();
@@ -600,6 +644,8 @@ fn preferences_machines_tab_renders_reference_mockup_and_interactive_flows() {
     app.open_alert("id:prefs-machine-remove");
     app.choose_alert("Remove Machine");
     app.wait_for("Removed machine 'staging-arm-01'.").unwrap();
+    assert!(app.screen().selected("role:tab[build-box-01]").unwrap());
+    app.assert_focus_after("shift+tab", "role:tab[build-box-01]");
 }
 
 /// In a window 960 points wide, the Machines header cuts its long fleet line with an ellipsis, so
@@ -985,4 +1031,44 @@ fn long_machine_values_and_confirmations_stay_inside_settings_machines() {
     app.choose_alert("Remove Machine");
     app.wait_for(&format!("Removed machine '{LONG_PREFS_MACHINE_NAME}'."))
         .unwrap();
+}
+
+#[test]
+fn machine_tabs_follow_selection_and_reveal_status_without_running_commands() {
+    use nsh_core::prelude::{Size, px};
+    factory_flags::testing::enable(Flag::Machines);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.set_viewport(Size::new(px(960.0), px(640.0))).unwrap();
+    app.press_key("alt+mod+m").unwrap();
+    let tabs = "role:tablist[Machines] >> role:tab";
+    let selected = "role:tab[build-box-01]";
+    let windows = "role:tab[win-ci-02]";
+    let last = "role:tab[mini-lab]";
+    let first = "role:tab[This Mac]";
+    let pane = "id:machines-list-pane";
+    assert_eq!(app.screen().count(tabs).unwrap(), 5);
+    assert!(app.screen().selected(selected).unwrap());
+    app.tab_to(selected);
+    app.assert_focus_after("down", windows);
+    assert!(app.screen().selected(windows).unwrap());
+    assert!(
+        app.screen()
+            .matches("id:machine-detail-header >> text:win-ci-02")
+            .unwrap()
+    );
+    app.assert_focus_after("end", last);
+    Layout::of(app.screen()).assert_inside(last, pane);
+    assert!(app.screen().shows("No active sessions on mini-lab."));
+    app.press_key("space").unwrap();
+    assert!(app.screen().selected(last).unwrap());
+    app.assert_focus_after("home", first);
+    Layout::of(app.screen()).assert_inside(first, pane);
+    app.assert_focus_after("down", selected);
+    app.assert_focus_after("tab", "id:machine-action-terminal");
+    app.assert_focus_after("shift+tab", selected);
+    app.assert_focus_after("down", windows);
+    assert!(app.screen().shows("Reconnect"));
+    assert!(app.screen().shows(DEMO_FLEET_SUBTITLE));
+    assert_eq!(app.screen().count(tabs).unwrap(), 5);
 }

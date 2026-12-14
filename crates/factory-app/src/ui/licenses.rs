@@ -14,7 +14,7 @@
 use factory_licenses::{
     Embedded, FONTS, LicenseGroup, LicenseText, Notice, STANDARD_TEXT_NOTE, STD_TITLE,
 };
-use factory_ui_common::controls::button;
+use factory_ui_common::controls::{detail_tab, detail_tabs, focus_ring};
 use factory_ui_kit::long_text::{paragraphs, wrapping_mono_block};
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
@@ -173,6 +173,8 @@ fn licenses_surface() -> impl IntoElement {
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .test_id("licenses-detail")
+                        .role(AccessibilityRole::TabPanel)
+                        .label("License notices")
                         .child(dynamic(|| detail(selected()))),
                 ),
         )
@@ -197,7 +199,8 @@ fn header() -> impl IntoElement {
 // --- The list ---------------------------------------------------------------------------------
 
 fn rail() -> impl IntoElement {
-    let mut list = view()
+    let mut list = detail_tabs("Licenses")
+        .test_id("licenses-list")
         .p(px(10.0))
         .gap(px(2.0))
         .child(
@@ -289,11 +292,18 @@ fn rail() -> impl IntoElement {
         .bg(palette::sidebar_bg())
         .border_r_1()
         .border_color(palette::border_color())
-        .child(scroll().flex_1().min_h(px(0.0)).child(list))
+        .child(
+            scroll()
+                .test_id("licenses-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .child(list),
+        )
 }
 
 fn section_label(label: String) -> impl IntoElement {
     text(label)
+        .role(AccessibilityRole::Header)
         .px(px(8.0))
         .pt(px(10.0))
         .pb(px(4.0))
@@ -304,9 +314,10 @@ fn section_label(label: String) -> impl IntoElement {
 
 fn row(test_id: String, title: String, subtitle: String, entry: Entry) -> impl IntoElement {
     let is_selected = move || selected() == entry;
-    button()
+    detail_tab(title.clone())
         .test_id(&test_id)
-        .accessibility_label(title.clone())
+        .accessibility_description(subtitle.clone())
+        .selected(is_selected)
         .on_press(move || select(entry))
         .w_full()
         .rounded(px(8.0))
@@ -373,7 +384,7 @@ fn std_detail() -> AnyElement {
             std.about,
             std.notices,
         ),
-        Err(reason) => scroll()
+        Err(reason) => detail_pane(scroll())
             .flex_1()
             .min_h(px(0.0))
             .child(
@@ -405,7 +416,7 @@ fn covered_detail(
     about: &'static str,
     notices: &'static [Notice],
 ) -> AnyElement {
-    list(notices.len(), move |at| {
+    detail_pane(list(notices.len(), move |at| {
         view().px(px(22.0)).pb(px(14.0)).child(dynamic(move || {
             let notice = &notices[at.index().min(notices.len().saturating_sub(1))];
             license_card(
@@ -414,7 +425,7 @@ fn covered_detail(
                 notice.text,
             )
         }))
-    })
+    }))
     .header(
         view()
             .px(px(22.0))
@@ -435,8 +446,15 @@ fn covered_detail(
     .into_element()
 }
 
+fn detail_pane<T: Interactive + Accessible>(pane: T) -> T {
+    pane.test_id("license-notices")
+        .label("License details")
+        .focusable(true)
+        .focus_visible(focus_ring)
+}
+
 fn fonts_detail() -> AnyElement {
-    scroll()
+    detail_pane(scroll())
         .flex_1()
         .min_h(px(0.0))
         .child(
@@ -465,7 +483,7 @@ fn crates_detail(group: &'static LicenseGroup) -> AnyElement {
             crates_label(group.crates)
         ),
     };
-    list(texts.len(), move |at| {
+    detail_pane(list(texts.len(), move |at| {
         view().px(px(22.0)).pb(px(14.0)).child(dynamic(move || {
             let text: &'static LicenseText = &texts[at.index().min(texts.len() - 1)];
             let crates: Vec<String> = text.used_by.iter().map(ToString::to_string).collect();
@@ -475,7 +493,7 @@ fn crates_detail(group: &'static LicenseGroup) -> AnyElement {
                 text.text,
             )
         }))
-    })
+    }))
     .header(
         view()
             .px(px(22.0))

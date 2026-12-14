@@ -52,7 +52,12 @@ impl Inbox {
             .as_deref()
             .and_then(|id| self.inbox.pending_by_id(id))
             .is_some_and(|req| self.inbox_filter.matches(req.kind));
-        if !valid_pending {
+        let visible_answer = self.inbox_answered_expanded
+            && self
+                .inbox_selected_id
+                .as_deref()
+                .is_some_and(|id| self.inbox.answered_by_id(id).is_some());
+        if !valid_pending && !visible_answer {
             let next = self
                 .inbox
                 .pending_oldest_first(self.inbox_filter)
@@ -192,6 +197,15 @@ pub fn inbox_answered_expanded() -> bool {
 pub fn toggle_inbox_answered_expanded() {
     inbox().update(|s| {
         s.inbox_answered_expanded = !s.inbox_answered_expanded;
+        // A collapsed answer is no longer a visible stop in the request list.
+        // Expanding or collapsing beside a pending request keeps its draft.
+        if !s.inbox_answered_expanded
+            && s.inbox_selected_id
+                .as_deref()
+                .is_some_and(|id| s.inbox.answered_by_id(id).is_some())
+        {
+            s.sync_inbox_selection_and_drafts();
+        }
     });
 }
 

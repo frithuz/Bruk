@@ -22,7 +22,10 @@ The list on the left has:
 - **Embedded in crates**: the syntax definitions and themes Bruk highlights code with, each under
   the license of the project it comes from.
 
-Select one to read it. Every text can be selected and copied.
+Select one to read it. With the keyboard, press Tab to reach the list, then use Up and Down to
+read different entries. Home and End jump to the first and last entries. Press Tab again to
+move to the license text or Shift+Tab to return to the list from the text. You can select and
+copy any of the notices.
 
 The same notices print as text in Terminal, from the app's own program:
 

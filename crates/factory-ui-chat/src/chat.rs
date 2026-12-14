@@ -19,7 +19,9 @@ use factory_types::{
     format_cost_cents,
 };
 use factory_ui_common::confirmation::confirm_destructive;
-use factory_ui_common::controls::{activity_progress, button, focus_ring, input, select};
+use factory_ui_common::controls::{
+    activity_progress, button, detail_tab, detail_tabs, focus_ring, input, select,
+};
 use factory_ui_common::diff::diff_file_card;
 use nsh_base::{
     SelectEvent, SelectItem, SelectValue, TextViewPart, TextViewParts, collapsible, table,
@@ -65,14 +67,26 @@ const GIVES_WAY_FIRST: f32 = 1000.0;
 pub fn chat_view() -> impl IntoElement {
     let draft = signal(String::new());
     let active_id = computed(store::active_chat_id);
+    // A chat opens as its tab takes focus. A new composer must not steal
+    // the next arrow key when the reader is moving through the history.
+    let history = element_ref();
+    let browsing = stored(false);
+    history.on_focus_in(move || {
+        browsing.replace(true);
+    });
+    history.on_focus_out(move || {
+        browsing.replace(false);
+    });
     // A file drag is over the conversation.
     let dragging = signal(false);
 
     factory_ui_common::split::with_list(
         "Chat history width",
-        chat_list_panel(active_id),
+        chat_list_panel(active_id, history),
         view()
             .test_id("chat-drop-zone")
+            .role(AccessibilityRole::TabPanel)
+            .label("Conversation")
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
@@ -87,7 +101,7 @@ pub fn chat_view() -> impl IntoElement {
                 }
             })
             .child(dynamic(move || match active_id.get() {
-                Some(_) => chat_conversation(draft).into_element(),
+                Some(_) => chat_conversation(draft, browsing).into_element(),
                 None => {
                     // The Model picker's list is open: the composer opens it too, to pick
                     // another model for one the agent doesn't offer (BRUK-266).
@@ -98,7 +112,7 @@ pub fn chat_view() -> impl IntoElement {
                         .child(new_chat_intro(picking_model))
                         .child(when(
                             || store::selected_project_id().is_some(),
-                            move || chat_composer(draft, move || picking_model.set(true)),
+                            move || chat_composer(draft, true, move || picking_model.set(true)),
                         ))
                         .into_element()
                 }
@@ -150,7 +164,7 @@ fn drop_overlay() -> impl IntoElement {
 
 // --- Chat list --------------------------------------------------------------------------
 
-fn chat_list_panel(active_id: Memo<Option<String>>) -> impl IntoElement {
+fn chat_list_panel(active_id: Memo<Option<String>>, history: ElementRef) -> impl IntoElement {
     let summaries = computed(|| {
         store::selected_project_id()
             .map(store::chat_summaries_for_project)
@@ -178,13 +192,14 @@ fn chat_list_panel(active_id: Memo<Option<String>>) -> impl IntoElement {
                 .pb(px(10.0))
                 .child(
                     text(move || {
-                        let count = summaries.get().len();
+                        let count = summaries.with(Vec::len);
                         if count == 0 {
                             "Chats".to_owned()
                         } else {
                             format!("Chats · {count}")
                         }
                     })
+                    .role(AccessibilityRole::Header)
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_secondary()),
@@ -237,7 +252,7 @@ fn chat_list_panel(active_id: Memo<Option<String>>) -> impl IntoElement {
                     .pb(px(12.0))
                     .gap(px(2.0))
                     .child(when(
-                        move || summaries.get().is_empty(),
+                        move || summaries.with(Vec::is_empty),
                         || {
                             view().px(px(8.0)).pt(px(4.0)).child(
                                 text("No chats yet. Ask an agent about this project, or have it make a change.")
@@ -246,14 +261,20 @@ fn chat_list_panel(active_id: Memo<Option<String>>) -> impl IntoElement {
                             )
                         },
                     ))
-                    .child(each(
-                        move || summaries.get(),
-                        |chat: &ChatSessionSummary| chat.id.clone(),
-                        move |chat, _| chat_list_row(chat, active_id),
-                    ))
                     .child(when(
-                        move || !archived.get().is_empty(),
-                        move || archived_chats_section(archived, active_id),
+                        move || !summaries.with(Vec::is_empty) || !archived.with(Vec::is_empty),
+                        move || detail_tabs("Chat history")
+                            .element_ref(&history)
+                            .gap(px(2.0))
+                            .child(each(
+                                move || summaries.get(),
+                                |chat: &ChatSessionSummary| chat.id.clone(),
+                                move |chat, _| chat_list_row(chat, active_id),
+                            ))
+                            .child(when(
+                                move || !archived.with(Vec::is_empty),
+                                move || archived_chats_section(archived, active_id),
+                            )),
                     )),
             ),
         )
@@ -319,50 +340,74 @@ fn archived_chats_section(
         )
     };
 
-    collapsible()
-        .open(open)
-        .pt(px(10.0))
-        .gap(px(2.0))
+    // Keep the archived tabs in the history's tablist. An AccordionPanel
+    // places its children in that list, unlike a Collapsible's content slot.
+    let trigger = nsh_base::accordion_trigger()
+        .test_id("chat-archived-toggle")
+        .focus_visible(focus_ring)
+        .accessibility_label(move || {
+            Some(SharedString::from(format!(
+                "Archived chats, {}",
+                archived.with(Vec::len)
+            )))
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(7.0))
+        .hover(|s| s.bg(palette::sidebar_hover_bg()))
+        .child(dynamic(move || {
+            if open() {
+                icons::chevron_down(palette::text_muted()).into_element()
+            } else {
+                icons::chevron_right(palette::text_muted()).into_element()
+            }
+        }))
         .child(
-            button()
-                .test_id("chat-archived-toggle")
-                .expanded(move || Some(open()))
-                .accessibility_label("Archived chats")
-                .on_press(move || {
-                    let (now_unfolded, now_folded_over) = press_archived_toggle(
-                        unfolded.get_untracked(),
-                        viewing_archived(),
-                        folded_over.get_untracked().as_deref(),
-                    );
-                    unfolded.set(now_unfolded);
-                    folded_over.set(now_folded_over);
-                })
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                .child(dynamic(move || {
-                    if open() {
-                        icons::chevron_down(palette::text_muted()).into_element()
-                    } else {
-                        icons::chevron_right(palette::text_muted()).into_element()
-                    }
-                }))
+            text(move || format!("Archived · {}", archived.with(Vec::len)))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_muted()),
+        );
+    nsh_base::accordion()
+        .value(move || {
+            if open() {
+                vec!["archive".into()]
+            } else {
+                vec![]
+            }
+        })
+        .on_change(move |_: &Vec<SharedString>| {
+            let (now_unfolded, now_folded_over) = press_archived_toggle(
+                unfolded.get_untracked(),
+                viewing_archived(),
+                folded_over.get_untracked().as_deref(),
+            );
+            unfolded.set(now_unfolded);
+            folded_over.set(now_folded_over);
+        })
+        .child(
+            nsh_base::accordion_item()
+                .value("archive")
+                .pt(px(10.0))
+                .gap(px(2.0))
+                .child(nsh_base::accordion_header().child(trigger))
                 .child(
-                    text(move || format!("Archived · {}", archived.get().len()))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_muted()),
+                    nsh_base::accordion_panel()
+                        .accessibility_label("Archived chats")
+                        .gap(px(2.0))
+                        .opacity(0.8)
+                        // A hidden panel retains its children. Remove their
+                        // tab registrations while the section is folded.
+                        .child(each(
+                            move || if open() { archived.get() } else { Vec::new() },
+                            |chat: &ChatSessionSummary| chat.id.clone(),
+                            move |chat, _| chat_list_row(chat, active_id),
+                        )),
                 ),
         )
-        .content(view().gap(px(2.0)).opacity(0.8).child(each(
-            move || archived.get(),
-            |chat: &ChatSessionSummary| chat.id.clone(),
-            move |chat, _| chat_list_row(chat, active_id),
-        )))
 }
 
 /// Whether the archived chats show: unfolded by hand, or one of them is open and the section
@@ -397,10 +442,29 @@ fn chat_list_row(
     let lock = computed(move || store::chat_summary_lock(&chat.get()));
     let lock_id = format!("chat-row-{id}-locked");
 
-    button()
+    let preview = computed(move || {
+        let chat = chat.get();
+        if chat.status.is_running() {
+            format!("{} · working…", chat.agent_label)
+        } else if chat.preview.is_empty() {
+            chat.agent_label
+        } else {
+            format!("{} · {}", chat.agent_label, chat.preview)
+        }
+    });
+    detail_tab(move || Some(SharedString::from(chat.get().title)))
         .test_id(&format!("chat-row-{id}"))
         .selected(is_active.clone())
-        .accessibility_label(move || Some(SharedString::from(chat.get().title)))
+        .accessibility_description(move || {
+            let message = if chat.with(|chat| chat.archived_at.is_some()) {
+                format!("Archived · {}", preview.get())
+            } else if let Some(lock) = lock.get() {
+                format!("{} · {}", lock.label(), preview.get())
+            } else {
+                preview.get()
+            };
+            Some(SharedString::from(message))
+        })
         .on_press(move || store::select_chat(&id))
         .rounded(px(8.0))
         .hover(|s| s.bg(palette::sidebar_hover_bg()))
@@ -463,19 +527,10 @@ fn chat_list_row(
                         ),
                 )
                 .child(
-                    text(move || {
-                        let chat = chat.get();
-                        if chat.status.is_running() {
-                            format!("{} · working…", chat.agent_label)
-                        } else if chat.preview.is_empty() {
-                            chat.agent_label
-                        } else {
-                            format!("{} · {}", chat.agent_label, chat.preview)
-                        }
-                    })
-                    .truncate()
-                    .text_size(px(11.0))
-                    .text_color(palette::text_muted()),
+                    text(move || preview.get())
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(palette::text_muted()),
                 ),
         )
 }
@@ -1186,7 +1241,7 @@ fn sandbox_picker(
 
 // --- Conversation -----------------------------------------------------------------------
 
-fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
+fn chat_conversation(draft: Signal<String>, browsing: Stored<bool>) -> impl IntoElement {
     let meta = computed(store::active_chat_meta);
     let rows = computed(store::active_chat_rows);
     // Why the chat can't be sent to, if it can't (BRUK-104): its banner stands in for the
@@ -1262,7 +1317,7 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
                                     && settings_change.with(Option::is_none)
                             },
                             // A chat keeps its model: one its agent stops offering locks it.
-                            move || chat_composer(draft, || {}),
+                            move || chat_composer(draft, !browsing.get(), || {}),
                         ))
                         .child(when(
                             move || {
@@ -3797,6 +3852,7 @@ fn working_indicator(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
 /// shows under the box (BRUK-266); `pick_model` opens the new chat's Model picker to fix it.
 fn chat_composer(
     draft: Signal<String>,
+    auto_focus: bool,
     pick_model: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let meta = computed(store::active_chat_meta);
@@ -3851,7 +3907,7 @@ fn chat_composer(
                                 .accessibility_description("Return sends the message. Shift-Return starts a new line.")
                                 .multiline(true)
                                 .submit_behavior(SubmitBehavior::Submit)
-                                .auto_focus(true)
+                                .auto_focus(auto_focus)
                                 .value(move || draft.get())
                                 .on_change(move |value: &str| draft.set(value.to_owned()))
                                 .on_submit(move |_: &str| submit())

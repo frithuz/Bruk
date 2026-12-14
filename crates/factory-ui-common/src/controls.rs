@@ -2,7 +2,11 @@
 
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
 use nsh_base::{ButtonElement, SelectElement};
-use nsh_core::{element::StyleRefinement, prelude::*};
+use nsh_core::{
+    RevealOptions, ScrollAlignment,
+    element::{IntoProp, StyleRefinement},
+    prelude::*,
+};
 
 pub fn focus_ring(style: StyleRefinement) -> StyleRefinement {
     style
@@ -13,6 +17,40 @@ pub fn focus_ring(style: StyleRefinement) -> StyleRefinement {
 
 pub fn button() -> ButtonElement {
     nsh_base::button().focus_visible(focus_ring)
+}
+
+/// One keyboard stop for a list of peers that open adjacent detail panes.
+/// Headings and separate actions can live between the tabs.
+pub fn detail_tabs(label: impl Into<SharedString>) -> nsh_base::TabsElement {
+    nsh_base::tabs()
+        .orientation(nsh_core::geometry::Axis::Vertical)
+        .accessibility_label(label.into())
+}
+
+/// Arrow keys activate tabs. Only attach detail selection to their press.
+pub fn detail_tab<M>(label: impl IntoProp<Option<SharedString>, M>) -> nsh_base::TabElement {
+    detail_tab_with_ref(label, &element_ref())
+}
+
+/// A row whose caller can also restore focus after a list change.
+pub fn detail_tab_with_ref<M>(
+    label: impl IntoProp<Option<SharedString>, M>,
+    row: &ElementRef,
+) -> nsh_base::TabElement {
+    // Tab traversal scrolls to its target. NSH's arrows use programmatic
+    // focus, which needs an explicit reveal when crossing a viewport edge.
+    let target = *row;
+    row.on_focus_in(move || {
+        target.reveal(
+            RevealOptions::default()
+                .vertical(ScrollAlignment::Nearest)
+                .animated(false),
+        );
+    });
+    nsh_base::tab()
+        .element_ref(row)
+        .accessibility_label(label)
+        .focus_visible(focus_ring)
 }
 
 /// Keep this sheet mounted alongside its trigger. NSH manages the modal

@@ -222,6 +222,21 @@ impl App {
     /// background and opacity, so read the outline in the mount batches.
     #[track_caller]
     pub fn tab_to(&mut self, selector: &str) {
+        self.traverse_to("tab", selector, 100);
+    }
+
+    #[track_caller]
+    pub fn shift_tab_to(&mut self, selector: &str) {
+        self.traverse_to("shift+tab", selector, 100);
+    }
+
+    #[track_caller]
+    pub fn assert_focus_after(&mut self, key: &str, selector: &str) {
+        self.traverse_to(key, selector, 1);
+    }
+
+    #[track_caller]
+    fn traverse_to(&mut self, key: &str, selector: &str, steps: usize) {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -239,13 +254,13 @@ impl App {
                 }
             }
         });
-        for _ in 0..100 {
-            self.press_key("tab").unwrap();
+        for _ in 0..steps {
+            self.press_key(key).unwrap();
             if focused.load(Ordering::Relaxed) {
                 return;
             }
         }
-        panic!("Tab never reached the focus ring of {selector}");
+        panic!("{key} never reached the focus ring of {selector}");
     }
 
     /// The app `app` runs, which runs no Bruk: its steps wait only for it to draw what changed.

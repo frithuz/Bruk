@@ -2287,3 +2287,101 @@ fn chat_split_and_work_queue_inspector_keep_their_sizes_while_open() {
     app.set_viewport(Size::new(px(1280.0), px(740.0))).unwrap();
     assert_eq!(width(&app, inspector), 304.0);
 }
+
+#[test]
+fn inbox_requests_are_one_keyboard_stop_across_pending_and_answered_history() {
+    use nsh_core::prelude::{Size, px};
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.set_viewport(Size::new(px(960.0), px(640.0))).unwrap();
+    app.press_key("mod+i").unwrap();
+    let tabs = "role:tablist[Inbox requests] >> role:tab";
+    let current = "id:inbox-row-req-vitest";
+    let review = "id:inbox-row-req-71d0";
+    let toggle = "id:inbox-answered-toggle";
+    assert_eq!(app.screen().count(tabs).unwrap(), 5);
+    assert!(app.screen().selected(current).unwrap());
+    app.tab_to(current);
+    app.assert_focus_after("up", "id:inbox-row-req-5a19");
+    assert!(app.screen().matches("id:inbox-send-answer").unwrap());
+    app.assert_focus_after("up", review);
+    assert!(app.screen().selected(review).unwrap());
+    assert!(app.screen().matches("id:inbox-approve-review").unwrap());
+    app.press_key("enter").unwrap();
+    assert_eq!(app.screen().count(tabs).unwrap(), 5);
+    app.assert_focus_after("tab", toggle);
+    app.press_key("space").unwrap();
+    assert_eq!(app.screen().count(tabs).unwrap(), 11);
+    app.assert_focus_after("shift+tab", review);
+    app.assert_focus_after("down", "id:inbox-row-req-5a19");
+    app.assert_focus_after("down", current);
+    app.assert_focus_after("down", "id:inbox-row-req-8f2c");
+    app.assert_focus_after("down", "id:inbox-answered-row-ans-1");
+    let last = "id:inbox-answered-row-ans-6";
+    app.assert_focus_after("end", last);
+    assert!(app.screen().selected(last).unwrap());
+    Layout::of(app.screen()).assert_inside(last, "id:inbox-list");
+    assert!(app.screen().shows("Approved & opened PR #339"));
+    app.assert_focus_after("up", "id:inbox-answered-row-ans-5");
+    app.assert_focus_after("home", "id:inbox-row-req-loop7");
+    Layout::of(app.screen()).assert_inside("id:inbox-row-req-loop7", "id:inbox-list");
+    app.press_key("end").unwrap();
+    app.assert_focus_after("shift+tab", toggle);
+    app.assert_focus_after("tab", last);
+    app.assert_focus_after("tab", "id:inbox-open-run");
+    app.assert_focus_after("shift+tab", last);
+
+    // A pending filter refresh keeps an expanded history selection valid.
+    app.press("id:inbox-filter-questions").unwrap();
+    assert!(app.screen().selected(last).unwrap());
+    app.shift_tab_to(toggle);
+    app.press_key("space").unwrap();
+    assert_eq!(app.screen().count(tabs).unwrap(), 1);
+    assert!(app.screen().selected("id:inbox-row-req-5a19").unwrap());
+    app.assert_focus_after("shift+tab", "id:inbox-row-req-5a19");
+    app.press("id:inbox-filter-setup").unwrap();
+    assert!(app.screen().shows("No matching requests"));
+    assert_eq!(app.screen().count(tabs).unwrap(), 0);
+    app.tab_to(toggle);
+    app.press("id:inbox-filter-all").unwrap();
+    assert_eq!(app.screen().count(tabs).unwrap(), 5);
+    assert!(app.screen().selected("id:inbox-row-req-8f2c").unwrap());
+}
+
+#[test]
+fn inbox_shortcuts_keep_the_next_request_reachable_after_answering() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press_key("mod+i").unwrap();
+    // The existing Inbox shortcuts also work before Tab enters the list.
+    app.press_key("up").unwrap();
+    assert!(app.screen().selected("id:inbox-row-req-5a19").unwrap());
+    app.press_key("down").unwrap();
+    let request = "id:inbox-row-req-vitest";
+    assert!(app.screen().selected(request).unwrap());
+    app.tab_to(request);
+    app.assert_focus_after("tab", "id:inbox-answered-toggle");
+    app.assert_focus_after("shift+tab", request);
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("Answered today · 7").unwrap();
+    assert!(!app.screen().matches(request).unwrap());
+    assert!(app.screen().selected("id:inbox-row-req-8f2c").unwrap());
+    app.assert_focus_after("up", "id:inbox-row-req-5a19");
+    assert!(app.screen().shows("All 4"));
+
+    // Answering the only request in the filter moves focus to history.
+    app.press("id:inbox-filter-questions").unwrap();
+    app.tab_to("id:inbox-row-req-5a19");
+    app.assert_focus_after("mod+enter", "id:inbox-answered-toggle");
+    app.wait_for("Answered today · 8").unwrap();
+    assert!(app.screen().shows("No matching requests"));
+
+    // A visible answer stays selected when it moves into expanded history.
+    app.press_key("space").unwrap();
+    app.press("id:inbox-filter-all").unwrap();
+    app.tab_to("id:inbox-row-req-8f2c");
+    app.press_key("mod+enter").unwrap();
+    let moved = "id:inbox-answered-row-req-8f2c";
+    assert!(app.screen().selected(moved).unwrap());
+    app.assert_focus_after("shift+tab", "id:inbox-answered-toggle");
+}

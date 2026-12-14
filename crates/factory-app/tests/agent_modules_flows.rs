@@ -2953,7 +2953,7 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
             .unwrap();
         assert!(
             app.screen()
-                .matches("role:button[Where is auth handled]")
+                .matches("role:tab[Where is auth handled]")
                 .unwrap()
         );
         app.wait_for("id:chat-send-btn").unwrap();
@@ -3083,7 +3083,7 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
         app.wait_for("Chat with an agent in chat-repo").unwrap();
         assert!(
             app.screen()
-                .matches("role:button[Where is auth handled]")
+                .matches("role:tab[Where is auth handled]")
                 .unwrap()
         );
     }
@@ -3131,11 +3131,9 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
     let mut reopened = start_with_claude(db_path.clone());
     reopened.press("id:sidebar-chats-1").unwrap();
     reopened
-        .wait_for("role:button[Where is auth handled]")
+        .wait_for("role:tab[Where is auth handled]")
         .unwrap();
-    reopened
-        .press("role:button[Where is auth handled]")
-        .unwrap();
+    reopened.press("role:tab[Where is auth handled]").unwrap();
     reopened.wait_for("Reply to: Show me the tests").unwrap();
     reopened.open_alert("id:chat-delete-btn");
     reopened.choose_alert("Delete");
@@ -3216,8 +3214,8 @@ fn a_chat_the_claude_cli_started_starts_a_new_conversation() {
 
     let mut app = start_with_claude(db_path.clone());
     app.press("id:sidebar-chats-1").unwrap();
-    app.wait_for("role:button[Where is auth handled]").unwrap();
-    app.press("role:button[Where is auth handled]").unwrap();
+    app.wait_for("role:tab[Where is auth handled]").unwrap();
+    app.press("role:tab[Where is auth handled]").unwrap();
     app.wait_for("Reply to: Where is auth handled").unwrap();
     app.type_text("id:chat-composer-input", "And the tests?")
         .unwrap();
@@ -3611,16 +3609,8 @@ fn chat_list_prunes_merged_chat_worktrees_and_archives_their_chats() {
     // The archived chat moves out of the list, keeps its transcript, and takes no messages.
     app.press("id:sidebar-chats-1").unwrap();
     app.wait_for("Archived · 1").unwrap();
-    assert!(
-        app.screen()
-            .matches("role:button[Draft the roadmap]")
-            .unwrap()
-    );
-    assert!(
-        !app.screen()
-            .matches("role:button[Add release notes]")
-            .unwrap()
-    );
+    assert!(app.screen().matches("role:tab[Draft the roadmap]").unwrap());
+    assert!(!app.screen().matches("role:tab[Add release notes]").unwrap());
     let archived = "id:chat-archived-toggle";
     app.tab_to(archived);
     assert_eq!(
@@ -3632,7 +3622,7 @@ fn chat_list_prunes_merged_chat_worktrees_and_archives_their_chats() {
         app.screen().accessibility_state(archived).unwrap().expanded,
         Some(true)
     );
-    app.press("role:button[Add release notes]").unwrap();
+    app.press("role:tab[Add release notes]").unwrap();
     app.wait_for("id:chat-archived-banner").unwrap();
     assert!(app.screen().shows("Committed the work"));
     assert!(!app.screen().matches("id:chat-composer-input").unwrap());
@@ -3669,7 +3659,7 @@ fn chat_list_prunes_merged_chat_worktrees_and_archives_their_chats() {
     assert!(!app.screen().shows("Archived · 1"));
 
     // Archiving by hand keeps the worktree, until its branch merges and is pruned.
-    app.press("role:button[Draft the roadmap]").unwrap();
+    app.press("role:tab[Draft the roadmap]").unwrap();
     app.wait_for("id:chat-archive-btn").unwrap();
     app.press("id:chat-archive-btn").unwrap();
     app.wait_for("Archived chat 'Draft the roadmap'").unwrap();
@@ -4216,14 +4206,39 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
             .unwrap()
     );
 
+    // One Tab step enters the selected module. Arrow activation survives
+    // the asynchronous refresh of the newly selected module's settings.
+    let list = "role:tablist[Loaded modules]";
+    assert_eq!(
+        app.screen().count(&format!("{list} >> role:tab")).unwrap(),
+        2
+    );
+    let first = "id:prefs-module-row-test-claude";
+    let webhook = "id:prefs-module-row-acme-webhook";
+    assert!(app.screen().selected(first).unwrap());
+    let first_id = app.screen().id(first).unwrap();
+    app.tab_to("id:prefs-tab-modules");
+    app.assert_focus_after("tab", first);
+    app.assert_focus_after("down", webhook);
+    assert!(app.screen().selected(webhook).unwrap());
+    assert!(!app.screen().selected(first).unwrap());
+
     // The webhook's details, and its settings pane drawn from its schema.
-    app.press("id:prefs-module-row-acme-webhook").unwrap();
     app.wait_for_within("id:prefs-module-acme-webhook-setting-section-hook", WAIT)
         .unwrap();
     assert!(app.screen().shows("hooks.example.com"));
     assert!(app.screen().shows("Use secrets"));
     assert!(app.screen().shows("Posts run results to a webhook."));
     assert!(app.screen().shows("region none, token none"));
+    assert_eq!(app.screen().id(first).unwrap(), first_id);
+    app.assert_focus_after("tab", "id:prefs-module-acme-webhook-switch");
+    app.assert_focus_after("shift+tab", webhook);
+    app.assert_focus_after("shift+tab", "id:prefs-tab-modules");
+    app.assert_focus_after("tab", webhook);
+    app.assert_focus_after("up", first);
+    app.assert_focus_after("down", webhook);
+    app.wait_for_within("id:prefs-module-acme-webhook-setting-section-hook", WAIT)
+        .unwrap();
 
     // The token is picked from Bruk's secrets by name, and a region chosen; the module reads
     // both back from what Bruk saved.
@@ -4262,9 +4277,18 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
     app.press("id:prefs-module-test-claude-switch").unwrap();
     app.wait_for_within("id:prefs-module-test-claude-off", WAIT)
         .unwrap();
+    assert_eq!(app.screen().id(first).unwrap(), first_id);
+    assert!(app.screen().selected(first).unwrap());
+    assert!(
+        app.screen()
+            .accessibility_description(first)
+            .unwrap()
+            .unwrap()
+            .ends_with(" · Off")
+    );
     app.press("id:prefs-tab-providers").unwrap();
     app.wait_for_within("id:prefs-agents-empty", WAIT).unwrap();
-    assert!(!app.screen().matches("role:button[Claude]").unwrap());
+    assert!(!app.screen().matches("role:tab[Claude]").unwrap());
     assert!(
         !app.screen()
             .matches("id:prefs-claude-module-install")
@@ -4297,7 +4321,7 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
     app.press("id:prefs-tab-providers").unwrap();
     app.wait_for_within("id:prefs-claude-module-install", WAIT)
         .unwrap();
-    assert!(app.screen().matches("role:button[Claude]").unwrap());
+    assert!(app.screen().matches("role:tab[Claude]").unwrap());
     assert!(!app.screen().shows("No agents yet"));
 }
 
@@ -4651,7 +4675,7 @@ fn a_new_chat_offers_only_the_agents_whose_module_is_on() {
     wait_refused_ahead(&mut app, modules_off);
     app.submit("id:chat-composer-input").unwrap();
     wait_refused_ahead(&mut app, modules_off);
-    assert!(!app.screen().matches("role:button[Hello there]").unwrap());
+    assert!(!app.screen().matches("role:tab[Hello there]").unwrap());
     // Open Modules goes where they're turned on, under the message as in the form.
     for open_modules in ["id:chat-new-open-modules", "id:chat-send-fix"] {
         app.press(open_modules).unwrap();
@@ -8836,6 +8860,167 @@ fn open_saved_chat(app: &mut App, id: &str, title: &str) {
         .unwrap();
 }
 
+#[test]
+fn chat_history_has_one_keyboard_stop_for_all_visible_conversations() {
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        turn.reply("Updated the notes");
+        done()
+    });
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("history");
+    init_repo(&repo);
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("history", &repo, "main", "").unwrap();
+    for (id, title, updated) in [
+        ("recent", "Latest", 40),
+        ("middle", "Middle", 30),
+        ("old", "Earlier", 20),
+        ("past", "Archived thread", 10),
+    ] {
+        let mut chat = factory_core::ChatSession::new(
+            id,
+            project.id,
+            "history",
+            AgentProviderId::from_static("claude"),
+            None,
+            None,
+            factory_core::ProjectSandboxMode::WorkspaceWrite,
+            updated,
+        );
+        chat.title = title.to_owned();
+        chat.archived_at = (id == "past").then_some(50);
+        db.save_chat_session(&chat).unwrap();
+    }
+    drop(db);
+    let mut app = start_with_claude(db_path);
+    app.press("id:sidebar-chats-1").unwrap();
+    let list = "role:tablist[Chat history]";
+    let selected = |app: &App, tab: &str| app.screen().accessibility_state(tab).unwrap().selected;
+    let (recent, middle, old, past, archive) = (
+        "role:tab[Latest]",
+        "role:tab[Middle]",
+        "role:tab[Earlier]",
+        "role:tab[Archived thread]",
+        "id:chat-archived-toggle",
+    );
+    app.wait_for(list).unwrap();
+    assert_eq!(
+        app.screen().accessibility_orientation(list).unwrap(),
+        Some(nsh_core::geometry::Axis::Vertical)
+    );
+    assert_eq!(
+        app.screen()
+            .count("role:tablist[Chat history] >> role:tab")
+            .unwrap(),
+        3
+    );
+    assert!(!app.screen().matches(past).unwrap());
+
+    // Enter at the first conversation without opening it. A new composer
+    // appears with each selection and must leave focus in the history.
+    app.tab_to("id:chat-new-btn");
+    app.assert_focus_after("tab", recent);
+    assert!(!selected(&app, recent));
+    app.assert_focus_after("down", middle);
+    app.wait_for("id:chat-header >> text:Middle").unwrap();
+    app.wait_for("id:chat-composer-input").unwrap();
+    assert!(selected(&app, middle));
+    app.assert_focus_after("tab", archive);
+    app.assert_focus_after("shift+tab", middle);
+    app.assert_focus_after("end", old);
+    app.assert_focus_after("down", recent);
+    app.assert_focus_after("up", old);
+
+    // The disclosure is a separate action. Expanded archived rows join
+    // the same arrow order and become the entry point when selected.
+    app.assert_focus_after("tab", archive);
+    app.press_key("space").unwrap();
+    app.wait_for(past).unwrap();
+    assert!(selected(&app, old));
+    app.assert_focus_after("shift+tab", old);
+    app.assert_focus_after("down", past);
+    app.wait_for("id:chat-archived-banner").unwrap();
+    assert!(selected(&app, past));
+    assert!(
+        app.screen()
+            .accessibility_description(past)
+            .unwrap()
+            .unwrap()
+            .contains("Archived")
+    );
+    app.assert_focus_after("shift+tab", archive);
+    app.assert_focus_after("tab", past);
+    app.assert_focus_after("shift+tab", archive);
+    app.press_key("space").unwrap();
+    assert!(!app.screen().matches(past).unwrap());
+    assert!(app.screen().matches("id:chat-archived-banner").unwrap());
+    app.assert_focus_after("shift+tab", recent);
+    app.press_key("enter").unwrap();
+    app.wait_for("id:chat-header >> text:Latest").unwrap();
+    app.assert_focus_after("down", middle);
+
+    // Activity moves this chat to the top. Its tab stays mounted and
+    // arrow navigation follows the new order on reentry.
+    let row = "id:chat-row-middle";
+    let before = app.screen().id(row).unwrap();
+    send_and_wait(&mut app, &fake, "Update the notes", 1);
+    assert_eq!(app.screen().id(row).unwrap(), before);
+    assert!(selected(&app, row));
+    app.shift_tab_to(row);
+    app.assert_focus_after("down", recent);
+    app.assert_focus_after("home", row);
+}
+
+#[test]
+fn an_archived_only_history_opens_from_the_keyboard_and_delete_returns_to_the_composer() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("history");
+    init_repo(&repo);
+    save_chats(
+        &db_path,
+        "history",
+        &repo,
+        vec![SavedChat {
+            id: "only",
+            title: "Only chat",
+            branch: None,
+            entries: Vec::new(),
+        }],
+    );
+    let mut app = start_with_claude(db_path);
+    open_saved_chat(&mut app, "only", "Only chat");
+    app.tab_to("id:chat-changes-btn");
+    app.assert_focus_after("end", "id:chat-delete-btn");
+    app.assert_focus_after("left", "id:chat-archive-btn");
+    app.press_key("enter").unwrap();
+    app.wait_for("id:chat-archived-banner").unwrap();
+    let tab = "role:tab[Only chat]";
+    let toggle = "id:chat-archived-toggle";
+    assert!(app.screen().accessibility_state(tab).unwrap().selected);
+    app.tab_to(toggle);
+    app.press_key("space").unwrap();
+    assert!(!app.screen().matches(tab).unwrap());
+    app.assert_focus_after("shift+tab", "id:chat-new-btn");
+    app.assert_focus_after("tab", toggle);
+    app.press_key("enter").unwrap();
+    app.assert_focus_after("tab", tab);
+    app.open_alert("id:chat-delete-btn");
+    app.choose_alert("Delete");
+    app.wait_for("id:chat-composer-input").unwrap();
+    assert!(!app.screen().matches("role:tablist[Chat history]").unwrap());
+    app.press_key("k").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:chat-composer-input").unwrap(),
+        Some("k")
+    );
+}
+
 /// A frozen worktree chat gives up space for the branch before shortening
 /// its title. The controls stay inside the narrowest pane, and the delete
 /// prompt always names the full chat (BRUK-239).
@@ -8884,6 +9069,20 @@ fn a_frozen_worktree_chats_header_keeps_its_controls_in_a_narrow_window() {
     // In the window the app opens in, the branch name has given up its room before the title.
     open_saved_chat(&mut app, "chat-long", LONG_CHAT_TITLE);
     app.wait_for("id:chat-locked-pill >> text:Frozen").unwrap();
+    let row = format!("role:tab[{LONG_CHAT_TITLE}]");
+    let layout = Layout::of(app.screen());
+    layout.assert_inside(&row, "id:chat-history");
+    layout.assert_truncated(
+        &format!("{row} >> text:{LONG_CHAT_TITLE}"),
+        EllipsizeMode::Tail,
+    );
+    assert!(
+        app.screen()
+            .accessibility_description(&row)
+            .unwrap()
+            .unwrap()
+            .contains("Frozen")
+    );
     let (title, branch) = (
         format!("{header} >> text:{LONG_CHAT_TITLE}"),
         format!("{button} >> text:{LONG_BRANCH}"),
