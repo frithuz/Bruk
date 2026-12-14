@@ -51,9 +51,12 @@ for (const definitions of [
 }
 check("contributions", manifest, json("examples/contributions.json"));
 check("invalid contributions", manifest, json("examples/invalid-contributions.json"), false);
+const ack = ajv.getSchema(`${schema.$id}#/$defs/ack`);
 const evidence = ajv.getSchema(`${schema.$id}#/$defs/evidence`);
 for (const [file, validate, valid] of [
   ["requests.ndjson", rpc, true],
+  ["telemetry-ack.ndjson", ack, true],
+  ["invalid-telemetry-ack.ndjson", ack, false],
   ["invalid.ndjson", rpc, false],
   ["evidence.ndjson", evidence, true],
   ["invalid-evidence.ndjson", evidence, false],

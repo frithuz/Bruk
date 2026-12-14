@@ -1,0 +1,6 @@
+{"status":"delivered"}
+{"status":"post","json":"{\"rows\":[]}"}
+{"status":"retry","after_ms":50}
+{"status":"partial","rejected":1}
+{"status":"unauthorized"}
+{"status":"rejected"}

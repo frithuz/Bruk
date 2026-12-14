@@ -1,0 +1,35 @@
+{
+  "features": ["telemetry.export.v1"],
+  "steps": [
+    {
+      "method": "telemetry.destination", "params": {},
+      "callbacks": [
+        {"method": "host.settings.load", "params": {"scope": {"scope":"global"}}, "result": {"port":"4319"}}
+      ],
+      "result": {"endpoint":"http://127.0.0.1:4319/records","project":"local"}
+    },
+    {
+      "method": "telemetry.export",
+      "params": {
+        "version":1, "scope":"dev.bruk",
+        "resource":{"service_name":"Bruk","service_version":"fixture","environment":null},
+        "destination":{"endpoint":"http://127.0.0.1:4319/records","project":"local"},
+        "records":[
+          {"signal":"trace","record":{
+            "context":{"trace_id":"0123456789abcdef0123456789abcdef","span_id":"0000000000000002"},
+            "parent_id":"0000000000000001","area":"chat","operation":"agent.turn",
+            "start_ns":1,"end_ns":2,"outcome":"success","fields":{},"events":[]
+          }},
+          {"signal":"metric","record":{
+            "name":"bruk.usage.tokens","unit":"{token}","aggregation":"counter",
+            "value":120,"start_ns":1,"end_ns":2,"operation":"agent.turn","outcome":"success",
+            "provider":null,"model":null,"role":null,"kind":"input"
+          }}
+        ]
+      },
+      "result":{"status":"post","json":"{\"rows\":[{\"operation\":\"agent.turn\",\"outcome\":\"success\",\"parent\":\"0000000000000001\",\"span\":\"0000000000000002\",\"trace\":\"0123456789abcdef0123456789abcdef\"},{\"amount\":120.0,\"kind\":\"input\",\"measure\":\"bruk.usage.tokens\",\"operation\":\"agent.turn\",\"unit\":\"{token}\"}]}"}
+    },
+    {"method":"telemetry.flush","params":{},"result":null},
+    {"method":"telemetry.shutdown","params":{},"result":null}
+  ]
+}

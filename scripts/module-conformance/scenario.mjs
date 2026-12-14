@@ -24,6 +24,22 @@ function checkStep(step, label) {
     throw new Failure(`${label}: specify either an exact result or an integer error code`);
   }
   if ("result" in step) {
+    if (step.method === "telemetry.export") {
+      schema("ack", step.result, label);
+      if (Buffer.byteLength(JSON.stringify(step.params)) > 256 * 1024) {
+        throw new Failure(`${label}: keep each export within the 256 KiB budget`);
+      }
+      if (step.result.status === "post") {
+        try {
+          JSON.parse(step.result.json);
+        } catch {
+          throw new Failure(`${label}: supply a valid JSON payload`);
+        }
+      }
+    }
+    if (step.method === "telemetry.destination" && step.result !== null) {
+      schema("destination", step.result, label);
+    }
     if (step.method === "step.execute") schema("stepOutcome", step.result, label);
     if (step.method.endsWith(".verify") && step.result !== null) {
       schema("evidence", step.result, label);
@@ -61,6 +77,13 @@ function checkStep(step, label) {
 function registered({ method, params }, registration) {
   const has = list => list?.some(item => item.id === params.id);
   switch (method.split(".")[0]) {
+    case "telemetry": {
+      const signals = registration.exporter;
+      if (!signals) return false;
+      if (method === "telemetry.link") return signals.links;
+      if (method !== "telemetry.export") return true;
+      return params.records.every(({ signal }) => signal === "trace" ? signals.traces : signals.metrics);
+    }
     case "command": return registration.commands;
     case "view": return registration.views;
     case "settings": return registration.settings_pane;

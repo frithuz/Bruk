@@ -1,0 +1,7 @@
+{"status":"retry","after_ms":-1}
+{"status":"post"}
+{"status":"post","json":"{}","headers":{"x-auth":"invalid"}}
+{"status":"delivered","json":"{}"}
+{"status":"partial","rejected":0}
+{"status":"partial","rejected":65}
+{"status":"accepted"}

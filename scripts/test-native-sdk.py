@@ -27,6 +27,16 @@ class NativeSdk(unittest.TestCase):
         subprocess.run(["cargo", "build", "--frozen"], cwd=EXAMPLE, check=True, timeout=300)
         cls.binary = Path(cls.metadata["target_directory"]) / "debug/notes"
 
+    def test_exporter_protocol(self):
+        with tempfile.TemporaryDirectory() as out:
+            subprocess.run([
+                "python3", str(EXAMPLE / "package.py"), "--example", "relay", out,
+            ], cwd=EXAMPLE, check=True, timeout=300)
+            subprocess.run([
+                "node", "scripts/module-conformance.mjs", str(Path(out) / "acme.relay"),
+                "--scenario", str(EXAMPLE / "relay/scenario.json"),
+            ], cwd=ROOT, check=True, timeout=60)
+
     def test_standalone(self):
         self.assertEqual(Path(self.metadata["workspace_root"]), EXAMPLE)
         bruk = [p["name"] for p in self.metadata["packages"] if p["name"].startswith("factory-")]

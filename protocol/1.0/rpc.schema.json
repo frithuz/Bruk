@@ -280,8 +280,9 @@
         "after_ms": {"type": ["integer", "null"], "minimum": 0}
       },
       "allOf": [
-        {"if": {"properties": {"status": {"const": "post"}}}, "then": {"required": ["json"]}},
-        {"if": {"properties": {"status": {"const": "partial"}}}, "then": {"required": ["rejected"]}}
+        {"if": {"properties": {"status": {"const": "post"}}}, "then": {"required": ["json"]}, "else": {"not": {"required": ["json"]}}},
+        {"if": {"properties": {"status": {"const": "partial"}}}, "then": {"required": ["rejected"]}, "else": {"not": {"required": ["rejected"]}}},
+        {"if": {"required": ["after_ms"]}, "then": {"properties": {"status": {"const": "retry"}}}}
       ]
     },
     "batch": {
@@ -289,17 +290,47 @@
       "required": ["version", "resource", "scope", "destination", "records"],
       "properties": {
         "version": {"const": 1}, "scope": {"const": "dev.bruk"},
-        "resource": {"type": "object", "required": ["service_name", "service_version"]},
+        "resource": {
+          "type": "object", "required": ["service_name", "service_version"], "additionalProperties": false,
+          "properties": {
+            "service_name": {"type": "string"}, "service_version": {"type": "string"},
+            "environment": {"type": ["string", "null"]}
+          }
+        },
         "destination": {"$ref": "#/$defs/destination"},
         "records": {"type": "array", "minItems": 1, "maxItems": 64, "items": {
           "type": "object", "required": ["signal", "record"], "additionalProperties": false,
           "properties": {
             "signal": {"enum": ["trace", "metric"]},
-            "record": {"type": "object", "required": ["operation", "start_ns", "end_ns", "outcome"]}
+            "record": {
+              "type": "object", "required": ["operation", "start_ns", "end_ns", "outcome"],
+              "properties": {
+                "operation": {"type": "string", "minLength": 1}, "outcome": {"type": "string", "minLength": 1},
+                "start_ns": {"type": "integer", "minimum": 0}, "end_ns": {"type": "integer", "minimum": 0}
+              }
+            }
           },
           "if": {"properties": {"signal": {"const": "trace"}}},
-          "then": {"properties": {"record": {"type": "object", "required": ["context", "area", "fields", "events"]}}},
-          "else": {"properties": {"record": {"type": "object", "required": ["name", "aggregation", "value", "unit"]}}}
+          "then": {"properties": {"record": {
+            "type": "object", "required": ["context", "area", "fields", "events"],
+            "properties": {
+              "context": {"type": "object", "required": ["trace_id", "span_id"], "additionalProperties": false,
+                "properties": {
+                  "trace_id": {"type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$"},
+                  "span_id": {"type": "string", "pattern": "^(?!0{16}$)[0-9a-f]{16}$"}
+                }},
+              "parent_id": {"type": ["string", "null"], "pattern": "^(?!0{16}$)[0-9a-f]{16}$"},
+              "fields": {"type": "object"}, "events": {"type": "array", "maxItems": 64},
+              "area": {"enum": ["workflow", "chat", "agent"]}
+            }
+          }}},
+          "else": {"properties": {"record": {
+            "type": "object", "required": ["name", "aggregation", "value", "unit"],
+            "properties": {
+              "name": {"type": "string", "minLength": 1}, "unit": {"type": "string", "minLength": 1},
+              "value": {"type": "number"}, "aggregation": {"enum": ["counter", "histogram", "gauge"]}
+            }
+          }}}
         }}
       }
     },

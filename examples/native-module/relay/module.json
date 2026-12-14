@@ -1,0 +1,20 @@
+{
+  "entrypoint": "bin/relay",
+  "protocol": {"major": 1, "minor": 0},
+  "features": ["telemetry.export.v1"],
+  "required_features": ["telemetry.export.v1"],
+  "manifest": {
+    "id": "acme.relay",
+    "name": "Local telemetry relay",
+    "version": "1.2.0",
+    "api_version": {"major": 0, "minor": 7},
+    "contributions": {
+      "settings_pane": true,
+      "exporter": {"version": 1, "traces": true, "metrics": true, "links": false}
+    },
+    "capabilities": [
+      {"kind": "settings"},
+      {"kind": "network", "hosts": ["127.0.0.1"]}
+    ]
+  }
+}

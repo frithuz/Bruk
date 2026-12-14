@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 factory-module-sdk = { path = "../../crates/factory-module-sdk" }
+serde_json = "1"
 
 # This executable resolves its own dependencies and lockfile, like a separate project.
 [workspace]
