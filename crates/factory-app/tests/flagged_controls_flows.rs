@@ -164,6 +164,21 @@ fn workflows_overview_imports_exports_drafts_and_duplicates_workflows() {
     app.press("id:wfo-row-fix-issue").unwrap();
     app.wait_for("Fix until tests pass · max 5").unwrap();
     app.press("id:wfo-inspector-more").unwrap();
+    for (id, label) in [
+        ("duplicate", "Duplicate workflow"),
+        ("toggle-draft", "Move to draft"),
+        ("export", "Export .bruk-workflow"),
+        ("delete", "Delete workflow"),
+    ] {
+        let item = format!("id:wfo-action-{id}");
+        assert!(app.screen().enabled(&item).unwrap(), "{item}");
+        assert!(
+            app.screen()
+                .matches(&format!("{item} >> text:{label}"))
+                .unwrap(),
+            "{item}"
+        );
+    }
     app.press("id:wfo-action-export").unwrap();
     app.wait_for("Exported 'Fix issue' to fix-issue.bruk-workflow")
         .unwrap();
@@ -171,6 +186,8 @@ fn workflows_overview_imports_exports_drafts_and_duplicates_workflows() {
     app.press("id:wfo-action-toggle-draft").unwrap();
     app.wait_for("Moved to draft 'Fix issue'").unwrap();
     app.press("id:wfo-inspector-more").unwrap();
+    app.wait_for("id:wfo-action-toggle-draft >> text:Publish workflow")
+        .unwrap();
     app.press("id:wfo-action-duplicate").unwrap();
     app.wait_for("Duplicated workflow as 'Fix issue copy'")
         .unwrap();

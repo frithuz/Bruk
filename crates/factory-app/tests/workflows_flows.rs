@@ -3467,6 +3467,8 @@ fn workflow_overview_actions_stay_hidden_without_their_build_flag() {
     assert!(!app.screen().matches("id:wfo-action-toggle-draft").unwrap());
     assert!(!app.screen().matches("id:wfo-action-export").unwrap());
 
+    app.press_key("escape").unwrap();
+
     // File › Export Workflow… (⇧⌘E) is gone with them.
     let _ = app.press_key("mod+shift+e");
     assert!(
@@ -3474,6 +3476,13 @@ fn workflow_overview_actions_stay_hidden_without_their_build_flag() {
             .shows("Exported 'Fix issue' to fix-issue.bruk-workflow")
     );
     assert!(app.screen().shows("api-gateway · 6 workflows · 2 running"));
+
+    app.press("id:wfo-row-security-audit").unwrap();
+    app.press("id:wfo-inspector-more").unwrap();
+    app.press("id:wfo-action-delete").unwrap();
+    app.wait_for("Deleted workflow 'Security audit'").unwrap();
+    assert!(!app.screen().matches("id:wfo-row-security-audit").unwrap());
+    assert!(app.screen().matches("id:wfo-row-fix-issue").unwrap());
 }
 
 #[test]

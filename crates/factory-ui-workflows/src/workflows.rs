@@ -1541,42 +1541,76 @@ fn inspector_edit_card(
         )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InspectorAction {
+    Duplicate,
+    ToggleDraft,
+    Export,
+    Delete,
+}
+
+impl InspectorAction {
+    const ORDER: [Self; 4] = [
+        Self::Duplicate,
+        Self::ToggleDraft,
+        Self::Export,
+        Self::Delete,
+    ];
+
+    fn visible(order: &[Self], overview_actions: bool) -> Vec<Self> {
+        order
+            .iter()
+            .copied()
+            .filter(|action| overview_actions || *action == Self::Delete)
+            .collect()
+    }
+
+    fn item(self, is_draft: bool) -> (&'static str, &'static str, fn(&str)) {
+        match self {
+            Self::Duplicate => (
+                "wfo-action-duplicate",
+                "Duplicate workflow",
+                store::duplicate_overview_workflow,
+            ),
+            Self::ToggleDraft => (
+                "wfo-action-toggle-draft",
+                if is_draft {
+                    "Publish workflow"
+                } else {
+                    "Move to draft"
+                },
+                store::toggle_overview_workflow_draft,
+            ),
+            Self::Export => (
+                "wfo-action-export",
+                "Export .bruk-workflow",
+                store::export_overview_workflow,
+            ),
+            Self::Delete => (
+                "wfo-action-delete",
+                "Delete workflow",
+                store::delete_overview_workflow,
+            ),
+        }
+    }
+}
+
+#[test]
+fn delete_remains_available_before_gated_workflow_actions() {
+    use InspectorAction::*;
+    let reordered = [Duplicate, Delete, ToggleDraft, Export];
+    assert_eq!(InspectorAction::visible(&reordered, false), [Delete]);
+    assert_eq!(InspectorAction::visible(&reordered, true), reordered);
+}
+
 fn inspector_more_menu(workflow: &WorkflowOverviewEntry) -> impl IntoElement + use<> {
     let id = workflow.id.clone();
-    let draft_action = if workflow.is_draft {
-        "Publish workflow"
-    } else {
-        "Move to draft"
-    };
-    type Action = (&'static str, &'static str, fn(&str));
-    let actions: [Action; 4] = [
-        (
-            "wfo-action-duplicate",
-            "Duplicate workflow",
-            store::duplicate_overview_workflow,
-        ),
-        (
-            "wfo-action-toggle-draft",
-            draft_action,
-            store::toggle_overview_workflow_draft,
-        ),
-        (
-            "wfo-action-export",
-            "Export .bruk-workflow",
-            store::export_overview_workflow,
-        ),
-        (
-            "wfo-action-delete",
-            "Delete workflow",
-            store::delete_overview_workflow,
-        ),
-    ];
-    let first = if factory_flags::workflow_overview_actions() {
-        0
-    } else {
-        actions.len() - 1
-    };
-    let count = (actions.len() - first) as u32;
+    let is_draft = workflow.is_draft;
+    let actions = InspectorAction::visible(
+        &InspectorAction::ORDER,
+        factory_flags::workflow_overview_actions(),
+    );
+    let count = actions.len() as u32;
     nsh_base::menu()
         .align(Align::End)
         .offset(px(4.0))
@@ -1605,9 +1639,10 @@ fn inspector_more_menu(workflow: &WorkflowOverviewEntry) -> impl IntoElement + u
                 .w(px(186.0))
                 .h(px(30.0 * count as f32))
                 .render_item(move |entry: &nsh_base::MenuListEntry| {
-                    let (test_id, label, action) = actions[first + entry.index as usize];
+                    let action = actions[entry.index as usize];
+                    let (test_id, label, run) = action.item(is_draft);
                     let id = id.clone();
-                    let destructive = test_id == "wfo-action-delete";
+                    let destructive = action == InspectorAction::Delete;
                     nsh_base::menu_item()
                         .test_id(test_id)
                         .accessibility_label(label)
@@ -1616,7 +1651,7 @@ fn inspector_more_menu(workflow: &WorkflowOverviewEntry) -> impl IntoElement + u
                             // Browsing or dismissing the menu leaves a draft form untouched.
                             store::set_workflows_editing_selected(false);
                             store::close_workflows_run_form();
-                            action(&id);
+                            run(&id);
                         })
                         .h(px(30.0))
                         .focus(|s| s.bg(palette::card_selected_bg()))
