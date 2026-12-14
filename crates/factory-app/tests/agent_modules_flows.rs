@@ -6722,6 +6722,12 @@ impl Module for OfflineBoard {
 fn sync_with_unavailable_board(disabled: bool) {
     use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind};
     let fake = Fake::ready();
+    // The run's completion replaces the sync summary in the status bar.
+    // Keep the review open until we've seen the results of both sources.
+    fake.script(|turn| {
+        turn.hold();
+        default_turn(turn)
+    });
     let _modules = with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
         Arc::new(FakeIssuesModule::new(false)),
@@ -6778,6 +6784,7 @@ fn sync_with_unavailable_board(disabled: bool) {
     };
     app.wait_for_within(&format!("Fake Issues synced · Fake Board {status}"), WAIT)
         .unwrap();
+    fake.state().release_turn = true;
     wait_started_by_itself(&mut app, &path, &fake);
     let saved = db.load_project_settings(project).unwrap().unwrap();
     assert!(saved.sources.first().unwrap().settings.connected);

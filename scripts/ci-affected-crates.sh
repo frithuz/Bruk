@@ -16,6 +16,7 @@
 DOMAIN_CRATES="
 factory-types
 factory-flags
+factory-logging
 factory-module-api
 factory-acp
 factory-module-claude
@@ -46,6 +47,7 @@ factory-core
 # service built on it), so they're also checked and tested on macOS when affected.
 MACOS_SENSITIVE_DOMAIN_CRATES="
 factory-types
+factory-logging
 factory-config
 factory-modules
 factory-secrets

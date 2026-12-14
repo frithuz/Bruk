@@ -10,7 +10,7 @@ use std::{
 use factory_module_api::Module;
 use nsh_core::{
     ApproxTextEngine, Points, ViewKind,
-    element::Registry,
+    element::{Registry, Root},
     platform::{Idiom, Os},
     prelude::{Size, px},
 };
@@ -191,9 +191,22 @@ pub fn start_with_db_watching_panics(db_path: PathBuf) -> (App, EnginePanics) {
 
 fn db_config(db_path: PathBuf, path_env: OsString) -> (EngineConfig, BrukHandedOver) {
     look_for_relay_flag();
-    let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
+    bruk_config(factory_app::root_with_db_path_and_path_env(
         db_path, path_env,
-    ));
+    ))
+}
+
+/// Starts a custom window with the same test modules and work tracking as the full app.
+pub fn start_window(root: Root, setup: impl Fn() + Send + Sync + 'static) -> App {
+    let (mut config, work) = bruk_config(root);
+    let mut registry = Registry::new();
+    registry.setup(setup);
+    config.ui_sets.push(registry);
+    bruk_app(Headless::start(config).unwrap(), work)
+}
+
+fn bruk_config(root: Root) -> (EngineConfig, BrukHandedOver) {
+    let mut config = EngineConfig::new(root);
     let work = load_test_modules(&mut config);
     on_a_mac(&mut config);
     config.viewport = Size::new(px(1360.0), px(920.0));

@@ -4,15 +4,10 @@ mod common;
 
 use std::{fs, path::PathBuf};
 
-use common::{App, Layout, manual_clock, on_a_mac};
+use common::{App, Layout};
 use factory_ui_workflows::chart_editor::{workflow_editor_header, workflow_editor_view};
 use factory_workflows::chart::Document;
-use nsh_core::{
-    element::{Registry, Root},
-    prelude::*,
-};
-use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
+use nsh_core::{element::Root, prelude::*};
 use tempfile::TempDir;
 
 #[component]
@@ -55,19 +50,11 @@ impl Fixture {
 
     fn start(&self) -> App {
         let db = self.db.clone();
-        let mut config = EngineConfig::new(Root::new::<EditorWindow>(|| ()));
-        let mut registry = Registry::new();
-        registry.setup(move || {
-            factory_store::replace_builtin_modules(factory_store::offline_builtin_modules());
+        let mut app = common::start_window(Root::new::<EditorWindow>(|| ()), move || {
             factory_store::init_with_database_path(&db, factory_runner::LocalRunner);
             factory_store::open_workflows_for_project(1);
             factory_store::chart_editor::open("ship");
         });
-        config.ui_sets.push(registry);
-        on_a_mac(&mut config);
-        config.viewport = Size::new(px(1360.), px(920.));
-        config.clock = manual_clock();
-        let mut app = App::new(Headless::start(config).unwrap());
         app.wait_for("id:wfe-add-state").unwrap();
         app
     }

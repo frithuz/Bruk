@@ -29,10 +29,13 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 pub const SUBSYSTEM: &str = factory_types::Channel::current().identifier();
 
 /// Maximum UTF-8 byte length sent in a single `os_log` message (macOS silently truncates near 1 KB).
+#[cfg(any(target_os = "macos", test))]
 const MAX_OS_LOG_BYTES: usize = 960;
+#[cfg(any(target_os = "macos", test))]
 const TRUNCATED_SUFFIX: &str = "… [truncated]";
 
 /// Native macOS `os_log_type_t` levels matching `macos_os_log.c`.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum OsLogLevel {
@@ -40,6 +43,7 @@ pub(crate) enum OsLogLevel {
     Info = 1,
     Default = 2,
     Error = 3,
+    #[cfg(target_os = "macos")]
     Fault = 4,
 }
 
@@ -83,62 +87,43 @@ impl Category {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct CategoryHandles {
-    #[cfg(target_os = "macos")]
     boot: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     app: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     storage: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     projects: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     chat: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     workflow: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     mcp: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     secrets: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     work_queue: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     inbox: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     preferences: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     modules: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     runtime: macos::OsLogHandle,
 }
 
+#[cfg(target_os = "macos")]
 impl CategoryHandles {
     fn create() -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            Self {
-                boot: macos::OsLogHandle::create(SUBSYSTEM, Category::Boot.as_str()),
-                app: macos::OsLogHandle::create(SUBSYSTEM, Category::App.as_str()),
-                storage: macos::OsLogHandle::create(SUBSYSTEM, Category::Storage.as_str()),
-                projects: macos::OsLogHandle::create(SUBSYSTEM, Category::Projects.as_str()),
-                chat: macos::OsLogHandle::create(SUBSYSTEM, Category::Chat.as_str()),
-                workflow: macos::OsLogHandle::create(SUBSYSTEM, Category::Workflow.as_str()),
-                mcp: macos::OsLogHandle::create(SUBSYSTEM, Category::Mcp.as_str()),
-                secrets: macos::OsLogHandle::create(SUBSYSTEM, Category::Secrets.as_str()),
-                work_queue: macos::OsLogHandle::create(SUBSYSTEM, Category::WorkQueue.as_str()),
-                inbox: macos::OsLogHandle::create(SUBSYSTEM, Category::Inbox.as_str()),
-                preferences: macos::OsLogHandle::create(SUBSYSTEM, Category::Preferences.as_str()),
-                modules: macos::OsLogHandle::create(SUBSYSTEM, Category::Modules.as_str()),
-                runtime: macos::OsLogHandle::create(SUBSYSTEM, Category::Runtime.as_str()),
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Self {}
+        Self {
+            boot: macos::OsLogHandle::create(SUBSYSTEM, Category::Boot.as_str()),
+            app: macos::OsLogHandle::create(SUBSYSTEM, Category::App.as_str()),
+            storage: macos::OsLogHandle::create(SUBSYSTEM, Category::Storage.as_str()),
+            projects: macos::OsLogHandle::create(SUBSYSTEM, Category::Projects.as_str()),
+            chat: macos::OsLogHandle::create(SUBSYSTEM, Category::Chat.as_str()),
+            workflow: macos::OsLogHandle::create(SUBSYSTEM, Category::Workflow.as_str()),
+            mcp: macos::OsLogHandle::create(SUBSYSTEM, Category::Mcp.as_str()),
+            secrets: macos::OsLogHandle::create(SUBSYSTEM, Category::Secrets.as_str()),
+            work_queue: macos::OsLogHandle::create(SUBSYSTEM, Category::WorkQueue.as_str()),
+            inbox: macos::OsLogHandle::create(SUBSYSTEM, Category::Inbox.as_str()),
+            preferences: macos::OsLogHandle::create(SUBSYSTEM, Category::Preferences.as_str()),
+            modules: macos::OsLogHandle::create(SUBSYSTEM, Category::Modules.as_str()),
+            runtime: macos::OsLogHandle::create(SUBSYSTEM, Category::Runtime.as_str()),
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn get(&self, category: Category) -> &macos::OsLogHandle {
         match category {
             Category::Boot => &self.boot,
@@ -159,6 +144,7 @@ impl CategoryHandles {
 }
 
 struct SystemLogger {
+    #[cfg(target_os = "macos")]
     handles: CategoryHandles,
     stderr: env_logger::Logger,
     stderr_enabled: bool,
@@ -169,6 +155,7 @@ struct SystemLogger {
 }
 
 static LOGGER: OnceLock<SystemLogger> = OnceLock::new();
+#[cfg(target_os = "macos")]
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 
 /// Initializes the global macOS Unified Logging bridge and panic fault hook once per process.
@@ -188,6 +175,7 @@ pub fn init_with_metadata(entrypoint: &'static str, app_version: &str, data_sche
         let stderr_enabled = std::env::var_os("RUST_LOG").is_some_and(|v| !v.is_empty());
         let stderr = env_logger::Builder::from_env(env_logger::Env::default()).build();
         SystemLogger {
+            #[cfg(target_os = "macos")]
             handles: CategoryHandles::create(),
             stderr,
             stderr_enabled,
@@ -202,6 +190,7 @@ pub fn init_with_metadata(entrypoint: &'static str, app_version: &str, data_sche
         if log::set_logger(logger).is_ok() {
             log::set_max_level(LevelFilter::Trace);
         }
+        #[cfg(target_os = "macos")]
         install_panic_hook();
     }
 }
@@ -235,23 +224,17 @@ pub(crate) fn handle(category: Category) -> Option<&'static macos::OsLogHandle> 
 
 /// Forwards a pre-formatted `boot_log` message to `stderr` when `RUST_LOG` is configured,
 /// without re-emitting it to `os_log`.
-pub(crate) fn mirror_boot_to_stderr(level: OsLogLevel, message: &str) {
+pub(crate) fn mirror_boot_to_stderr(level: Level, message: &str) {
     let Some(logger) = LOGGER.get() else {
         return;
     };
     if !logger.stderr_enabled {
         return;
     }
-    let log_level = match level {
-        OsLogLevel::Fault | OsLogLevel::Error => Level::Error,
-        OsLogLevel::Default => Level::Info,
-        OsLogLevel::Info => Level::Debug,
-        OsLogLevel::Debug => Level::Trace,
-    };
     let emit = |args: std::fmt::Arguments<'_>| {
         let record = Record::builder()
             .args(args)
-            .level(log_level)
+            .level(level)
             .target("bruk::boot")
             .build();
         if logger.stderr.matches(&record) {
@@ -273,6 +256,7 @@ pub(crate) fn process_age_ms() -> Option<f64> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn install_panic_hook() {
     PANIC_HOOK_INSTALLED.get_or_init(|| {
         let previous = std::panic::take_hook();
@@ -293,14 +277,12 @@ fn install_panic_hook() {
             let message = sanitize_and_truncate(&format!(
                 "PANIC thread={thread_name} location={location} message={payload}"
             ));
-            #[cfg(target_os = "macos")]
             if let Some(logger) = LOGGER.get() {
                 logger
                     .handles
                     .get(Category::App)
                     .emit(OsLogLevel::Fault, &message);
             }
-            let _ = &message;
             previous(info);
         }));
     });
@@ -308,24 +290,17 @@ fn install_panic_hook() {
 
 impl Log for SystemLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        if self.stderr_enabled && self.stderr.enabled(metadata) {
-            return true;
-        }
-        let (category, first_party) = classify_target(metadata.target());
-        if !should_emit_to_os_log(first_party, metadata.level()) {
-            return false;
-        }
+        let stderr = self.stderr_enabled && self.stderr.enabled(metadata);
         #[cfg(target_os = "macos")]
-        {
-            self.handles
-                .get(category)
-                .is_enabled(map_rust_level(metadata.level()))
+        if !stderr {
+            let (category, first_party) = classify_target(metadata.target());
+            return should_emit_to_os_log(first_party, metadata.level())
+                && self
+                    .handles
+                    .get(category)
+                    .is_enabled(map_rust_level(metadata.level()));
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = category;
-            false
-        }
+        stderr
     }
 
     fn log(&self, record: &Record<'_>) {
@@ -333,13 +308,12 @@ impl Log for SystemLogger {
             self.stderr.log(record);
         }
 
-        let (category, first_party) = classify_target(record.target());
-        if !should_emit_to_os_log(first_party, record.level()) {
-            return;
-        }
-
         #[cfg(target_os = "macos")]
         {
+            let (category, first_party) = classify_target(record.target());
+            if !should_emit_to_os_log(first_party, record.level()) {
+                return;
+            }
             let os_level = map_rust_level(record.level());
             let handle = self.handles.get(category);
             if !handle.is_enabled(os_level) {
@@ -347,10 +321,6 @@ impl Log for SystemLogger {
             }
             let formatted = format_record(record, category, first_party);
             handle.emit(os_level, &formatted);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (category, first_party);
         }
     }
 
@@ -365,6 +335,7 @@ impl Log for SystemLogger {
 /// persisted and visible in `log stream --predicate 'subsystem == "dev.frithuz.bruk"'` without
 /// extra flags. `Debug` maps to `OS_LOG_TYPE_INFO` (`--info`) and `Trace` maps to
 /// `OS_LOG_TYPE_DEBUG` (`--debug`).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn map_rust_level(level: Level) -> OsLogLevel {
     match level {
         Level::Error => OsLogLevel::Error,
@@ -378,11 +349,13 @@ pub(crate) fn map_rust_level(level: Level) -> OsLogLevel {
 ///
 /// Third-party crates only emit `Warn` and `Error` to `os_log` to keep Console.app focused on
 /// Bruk's own events while still capturing framework failures.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn should_emit_to_os_log(first_party: bool, level: Level) -> bool {
     first_party || level <= Level::Warn
 }
 
 /// Routes a Rust `log` target string to `(Category, is_first_party)`.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn classify_target(target: &str) -> (Category, bool) {
     if let Some(rest) = target.strip_prefix("bruk::") {
         let head = rest.split("::").next().unwrap_or("");
@@ -446,6 +419,7 @@ pub(crate) fn classify_target(target: &str) -> (Category, bool) {
     (Category::Runtime, false)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn split_factory_target(target: &str) -> Option<(&str, &str)> {
     let mut parts = target.split("::");
     let crate_name = parts.next()?;
@@ -455,6 +429,7 @@ fn split_factory_target(target: &str) -> Option<(&str, &str)> {
     Some((crate_name, module))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn format_record(record: &Record<'_>, category: Category, first_party: bool) -> String {
     let raw_body = format!("{}", record.args());
     let mut prefix = String::new();
@@ -486,6 +461,7 @@ fn format_record(record: &Record<'_>, category: Category, first_party: bool) -> 
 }
 
 /// Extracts a concise submodule label when the target adds specificity beyond `category`.
+#[cfg(any(target_os = "macos", test))]
 fn concise_submodule(target: &str, category: Category) -> Option<&str> {
     let (crate_name, _) = split_factory_target(target)?;
     let rest = target.strip_prefix(crate_name)?.strip_prefix("::")?;
@@ -498,6 +474,7 @@ fn concise_submodule(target: &str, category: Category) -> Option<&str> {
 
 /// Collapses control characters / newlines into single-line text and truncates safely at a UTF-8
 /// boundary so messages fit cleanly inside macOS `os_log` buffers.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn sanitize_and_truncate(input: &str) -> String {
     let mut cleaned = String::with_capacity(input.len().min(MAX_OS_LOG_BYTES + 32));
     let mut last_was_space = false;

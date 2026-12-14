@@ -363,6 +363,12 @@ EOF
   [ "$members" = "$on_disk" ]
 }
 
+@test "logging runs on Linux for the relay and on macOS for Unified Logging" {
+  source "$SCRIPT"
+  in_list factory-logging "$DOMAIN_CRATES"
+  in_list factory-logging "$MACOS_SENSITIVE_DOMAIN_CRATES"
+}
+
 @test "Linux tests the runner API and the desktop store and views stay independent of the worker" {
   source "$SCRIPT"
   in_list factory-runner-api "$DOMAIN_CRATES"

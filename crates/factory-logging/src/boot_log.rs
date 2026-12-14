@@ -18,7 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::system_log::{self, Category, OsLogLevel};
+use log::Level;
+
+use crate::system_log::{self, Category};
 
 /// macOS Unified Logging subsystem matching `nsh.json`'s bundle identifier.
 pub const SUBSYSTEM: &str = system_log::SUBSYSTEM;
@@ -63,7 +65,7 @@ pub fn init_with_metadata(entrypoint: &'static str, app_version: &str, data_sche
             Some(age_ms) => format!("entrypoint={entrypoint} pid={pid} proc_age_ms={age_ms:.1}"),
             None => format!("entrypoint={entrypoint} pid={pid}"),
         };
-        emit_event(session, OsLogLevel::Default, "boot.start", &detail);
+        emit_event(session, Level::Info, "boot.start", &detail);
     }
 }
 
@@ -91,12 +93,7 @@ pub fn finish_sync_boot(detail: &str) {
         (Some(age_ms), false) => format!("proc_age_ms={age_ms:.1} {detail}"),
         (None, _) => detail.to_owned(),
     };
-    emit_event(
-        session,
-        OsLogLevel::Default,
-        "boot.sync_complete",
-        &combined,
-    );
+    emit_event(session, Level::Info, "boot.sync_complete", &combined);
 }
 
 /// Schedules a one-shot callback via `schedule` (typically the UI framework's main-thread
@@ -114,12 +111,7 @@ fn record_main_thread_ready() {
             Some(age_ms) => format!("proc_age_ms={age_ms:.1}"),
             None => String::new(),
         };
-        emit_event(
-            session,
-            OsLogLevel::Default,
-            "boot.main_thread_ready",
-            &detail,
-        );
+        emit_event(session, Level::Info, "boot.main_thread_ready", &detail);
     }
 }
 
@@ -161,7 +153,7 @@ pub fn event(name: &'static str, detail: &str) {
         return;
     }
     if let Some(session) = SESSION.get() {
-        emit_event(session, OsLogLevel::Default, name, detail);
+        emit_event(session, Level::Info, name, detail);
     }
 }
 
@@ -171,7 +163,7 @@ pub fn error(name: &'static str, detail: &str) {
         return;
     }
     if let Some(session) = SESSION.get() {
-        emit_event(session, OsLogLevel::Error, name, detail);
+        emit_event(session, Level::Error, name, detail);
     }
 }
 
@@ -221,14 +213,14 @@ impl BootSpan {
     /// Finishes the span and logs its elapsed duration along with structured `detail`.
     pub fn finish(mut self, detail: impl AsRef<str>) {
         if let Some(active) = self.active.take() {
-            complete_span(active, OsLogLevel::Default, detail.as_ref());
+            complete_span(active, Level::Info, detail.as_ref());
         }
     }
 
     /// Finishes the span with an error log level and structured `detail`.
     pub fn finish_error(mut self, detail: impl AsRef<str>) {
         if let Some(active) = self.active.take() {
-            complete_span(active, OsLogLevel::Error, detail.as_ref());
+            complete_span(active, Level::Error, detail.as_ref());
         }
     }
 }
@@ -236,12 +228,12 @@ impl BootSpan {
 impl Drop for BootSpan {
     fn drop(&mut self) {
         if let Some(active) = self.active.take() {
-            complete_span(active, OsLogLevel::Default, "");
+            complete_span(active, Level::Info, "");
         }
     }
 }
 
-fn complete_span(active: ActiveSpan, level: OsLogLevel, detail: &str) {
+fn complete_span(active: ActiveSpan, level: Level, detail: &str) {
     let Some(session) = SESSION.get() else {
         return;
     };
@@ -252,7 +244,7 @@ fn complete_span(active: ActiveSpan, level: OsLogLevel, detail: &str) {
     #[cfg(target_os = "macos")]
     if let Some(handle) = system_log::handle(Category::Boot) {
         handle.signpost_end(active.signpost_id, active.phase, detail);
-        handle.emit(level, &message);
+        handle.emit(system_log::map_rust_level(level), &message);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -262,14 +254,14 @@ fn complete_span(active: ActiveSpan, level: OsLogLevel, detail: &str) {
     system_log::mirror_boot_to_stderr(level, &message);
 }
 
-fn emit_event(session: &BootSession, level: OsLogLevel, name: &str, detail: &str) {
+fn emit_event(session: &BootSession, level: Level, name: &str, detail: &str) {
     let since_boot = session.origin.elapsed();
     let message = format_event_message(since_boot, name, level, detail);
 
     #[cfg(target_os = "macos")]
     if let Some(handle) = system_log::handle(Category::Boot) {
         handle.signpost_event(name, detail);
-        handle.emit(level, &message);
+        handle.emit(system_log::map_rust_level(level), &message);
     }
 
     system_log::mirror_boot_to_stderr(level, &message);
@@ -279,12 +271,12 @@ fn format_span_message(
     since_boot: Duration,
     phase: &str,
     duration: Duration,
-    level: OsLogLevel,
+    level: Level,
     detail: &str,
 ) -> String {
     let since_ms = since_boot.as_secs_f64() * 1000.0;
     let dur_ms = duration.as_secs_f64() * 1000.0;
-    let error_tag = matches!(level, OsLogLevel::Error | OsLogLevel::Fault);
+    let error_tag = level == Level::Error;
     match (error_tag, detail.is_empty()) {
         (false, true) => format!("+{since_ms:.1}ms [{phase}] {dur_ms:.1}ms"),
         (false, false) => format!("+{since_ms:.1}ms [{phase}] {dur_ms:.1}ms {detail}"),
@@ -293,14 +285,9 @@ fn format_span_message(
     }
 }
 
-fn format_event_message(
-    since_boot: Duration,
-    name: &str,
-    level: OsLogLevel,
-    detail: &str,
-) -> String {
+fn format_event_message(since_boot: Duration, name: &str, level: Level, detail: &str) -> String {
     let since_ms = since_boot.as_secs_f64() * 1000.0;
-    let error_tag = matches!(level, OsLogLevel::Error | OsLogLevel::Fault);
+    let error_tag = level == Level::Error;
     match (error_tag, detail.is_empty()) {
         (false, true) => format!("+{since_ms:.1}ms [{name}]"),
         (false, false) => format!("+{since_ms:.1}ms [{name}] {detail}"),
@@ -320,7 +307,7 @@ mod tests {
                 Duration::from_millis(125),
                 "boot.store.db_open",
                 Duration::from_micros(4_250),
-                OsLogLevel::Default,
+                Level::Info,
                 "ok=true"
             ),
             "+125.0ms [boot.store.db_open] 4.2ms ok=true"
@@ -330,7 +317,7 @@ mod tests {
                 Duration::from_millis(50),
                 "boot.store.db_open",
                 Duration::from_millis(2),
-                OsLogLevel::Error,
+                Level::Error,
                 "err=locked"
             ),
             "+50.0ms [boot.store.db_open] ERROR 2.0ms err=locked"
@@ -339,7 +326,7 @@ mod tests {
             format_event_message(
                 Duration::from_millis(12),
                 "boot.start",
-                OsLogLevel::Default,
+                Level::Info,
                 "entrypoint=cargo_main"
             ),
             "+12.0ms [boot.start] entrypoint=cargo_main"
@@ -348,7 +335,7 @@ mod tests {
             format_event_message(
                 Duration::from_millis(12),
                 "boot.main_thread_ready",
-                OsLogLevel::Default,
+                Level::Info,
                 ""
             ),
             "+12.0ms [boot.main_thread_ready]"

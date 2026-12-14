@@ -1,6 +1,8 @@
 //! Runtime intervals in Instruments. Separate signpost IDs let concurrent steps overlap.
 
-use crate::system_log::{self, Category};
+#[cfg(target_os = "macos")]
+use crate::system_log;
+use crate::system_log::Category;
 
 /// Names must be literals at the signpost call site. Keep in sync with macos_os_log.c.
 #[repr(u8)]
