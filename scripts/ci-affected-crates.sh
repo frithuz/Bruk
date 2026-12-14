@@ -88,7 +88,7 @@ GLOBAL_TRIGGER_PREFIXES=".github/actions/setup-rust/"
 EXTRA_PATH_TO_CRATES="man/:factory-manual scripts/check-mcp.py:factory-mcp
 assets/:factory-app,factory-desktop deny.toml:factory-licenses
 scripts/channel.py:factory-app scripts/self-host.py:factory-app
-scripts/check-channel-startup.py:factory-app scripts/check-release-channel.sh:factory-app
+scripts/check-channel-startup.py:factory-app
 scripts/package-app.sh:factory-app scripts/run-signed-dev.sh:factory-app
 scripts/sign-dev.sh:factory-app scripts/apply-macos-icon.sh:factory-app
 scripts/db-path.sh:factory-config"

@@ -137,7 +137,7 @@ def snapshot(dest, build):
     return channel.verify("dev", dest)
 
 
-def event(child, deadline, token, name, home, details=False):
+def event(child, deadline, token, name, home):
     data = bytearray()
     with selectors.DefaultSelector() as selector:
         selector.register(child.stdout, selectors.EVENT_READ)
@@ -159,7 +159,7 @@ def event(child, deadline, token, name, home, details=False):
             or message["db"] != str(profile / "bruk.db")
             or message["secrets"] != "memory" or message["modules"] != ["fixture.offline"]):
         raise ValueError(f"unexpected {name} profile or services")
-    return message if details else profile
+    return profile
 
 
 def launch(exe, home, timeout):

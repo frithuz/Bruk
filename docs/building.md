@@ -39,11 +39,9 @@ a separate 30-minute limit. Stop the step to cancel it. For an interactive launc
 or VM for untrusted code and for testing Release. Quit older builds before opening any of their
 folders since they may ignore locks.
 
-Before shipping, the macOS checks exercise a packaged Dev child from both parent profiles.
-`pnpm exec bash scripts/check-release-channel.sh` checks an ad hoc prerelease fixture beside
-the local package without publishing. Also check Dock and menu identities, notification
-routing and window restoration side by side in a disposable account. The publishing job
-still requires Developer ID, notarization and the configured updater keys.
+Before shipping, check Dock and menu identities, notification routing and window restoration
+with Bruk and Bruk Dev side by side in a disposable account. The publishing job requires
+Developer ID, notarization and the configured updater keys.
 
 ## Tools
 
