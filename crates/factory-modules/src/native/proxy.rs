@@ -4,8 +4,10 @@ use std::{sync::Arc, time::Duration};
 
 use factory_module_api::{
     CancelToken, Module, ModuleContext, ModuleError, ModuleManifest, ModuleSettingsHandler,
+    commands::{CommandHandler, CommandOutcome, CommandRequest},
     definitions::DefinitionBundle,
-    settings::{FieldProblem, SettingsMap, SettingsSchema},
+    settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
+    views::{ViewAction, ViewActionOutcome, ViewDocument, ViewProvider, ViewRequest},
 };
 use factory_module_protocol::{Offer, Registration, RpcError};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -50,8 +52,6 @@ fn checked_registration(
     if !registration.agent_providers.is_empty()
         || !registration.issue_sources.is_empty()
         || !registration.step_types.is_empty()
-        || registration.commands
-        || registration.views
     {
         return Err(
             "This version of Bruk does not support all the requested native handlers.".into(),
@@ -66,9 +66,21 @@ impl Module for RemoteModuleProxy {
     }
 
     fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
-        self.registration.settings_pane.then(|| {
-            Arc::new(RemoteSettings(self.native.clone())) as Arc<dyn ModuleSettingsHandler>
-        })
+        self.registration
+            .settings_pane
+            .then(|| Arc::new(RemoteWindow(self.native.clone())) as Arc<dyn ModuleSettingsHandler>)
+    }
+
+    fn command_handler(&self) -> Option<Arc<dyn CommandHandler>> {
+        self.registration
+            .commands
+            .then(|| Arc::new(RemoteWindow(self.native.clone())) as Arc<dyn CommandHandler>)
+    }
+
+    fn view_provider(&self) -> Option<Arc<dyn ViewProvider>> {
+        self.registration
+            .views
+            .then(|| Arc::new(RemoteWindow(self.native.clone())) as Arc<dyn ViewProvider>)
     }
 
     fn definitions(&self) -> Option<DefinitionBundle> {
@@ -77,6 +89,24 @@ impl Module for RemoteModuleProxy {
 }
 
 impl NativeModule {
+    /// Keep the host-selected project binding alive until this reply, cancellation
+    /// or deadline. A project ID inside the request is only display context.
+    pub(super) fn scoped_request<T: DeserializeOwned>(
+        &self,
+        ctx: &ModuleContext,
+        method: &str,
+        mut params: Value,
+        cancel: &CancelToken,
+        timeout: Duration,
+    ) -> Result<T, ModuleError> {
+        let _scope = self
+            .bind_context(ctx, &mut params, cancel)
+            .map_err(module_error)?;
+        self.peer()
+            .request(method, params, cancel, timeout)
+            .map_err(module_error)
+    }
+
     /// Short requests with no caller-provided cancellation token. The host
     /// redacts typed errors just as it does for in-process modules.
     fn request<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, ModuleError> {
@@ -86,7 +116,7 @@ impl NativeModule {
     }
 }
 
-fn module_error(error: RpcError) -> ModuleError {
+pub(super) fn module_error(error: RpcError) -> ModuleError {
     if error.code == RpcError::cancelled().code {
         return ModuleError::Cancelled;
     }
@@ -95,9 +125,9 @@ fn module_error(error: RpcError) -> ModuleError {
         .unwrap_or_else(|| ModuleError::other(error.to_string()))
 }
 
-struct RemoteSettings(Arc<NativeModule>);
+struct RemoteWindow(Arc<NativeModule>);
 
-impl ModuleSettingsHandler for RemoteSettings {
+impl ModuleSettingsHandler for RemoteWindow {
     fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
         self.0.request("settings.settings_schema", json!({}))
     }
@@ -109,6 +139,73 @@ impl ModuleSettingsHandler for RemoteSettings {
     ) -> Result<Vec<FieldProblem>, ModuleError> {
         self.0
             .request("settings.validate_settings", json!({ "values": values }))
+    }
+
+    fn invoke_setting_action(
+        &self,
+        _ctx: &ModuleContext,
+        action_id: &str,
+        values: &SettingsMap,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        self.0
+            .peer()
+            .request(
+                "settings.invoke_setting_action",
+                json!({"action_id": action_id, "values":values}),
+                &CancelToken::new(),
+                ACTION_TIMEOUT,
+            )
+            .map_err(module_error)
+    }
+}
+
+// A click may start work that contacts a remote service or needs a Keychain prompt.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
+
+impl CommandHandler for RemoteWindow {
+    fn run_command(
+        &self,
+        ctx: &ModuleContext,
+        request: CommandRequest,
+        cancel: &CancelToken,
+    ) -> Result<CommandOutcome, ModuleError> {
+        self.0.scoped_request(
+            ctx,
+            "command.run_command",
+            json!({"request":request}),
+            cancel,
+            ACTION_TIMEOUT,
+        )
+    }
+}
+
+impl ViewProvider for RemoteWindow {
+    fn render_view(
+        &self,
+        ctx: &ModuleContext,
+        request: &ViewRequest,
+    ) -> Result<ViewDocument, ModuleError> {
+        self.0.scoped_request(
+            ctx,
+            "view.render_view",
+            json!({"request":request}),
+            &CancelToken::new(),
+            Duration::from_secs(5),
+        )
+    }
+
+    fn on_view_action(
+        &self,
+        ctx: &ModuleContext,
+        action: ViewAction,
+    ) -> Result<ViewActionOutcome, ModuleError> {
+        self.0.scoped_request(
+            ctx,
+            "view.on_view_action",
+            json!({"request":action}),
+            &CancelToken::new(),
+            ACTION_TIMEOUT,
+        )
     }
 }
 
@@ -133,6 +230,34 @@ mod tests {
             let error = checked_registration(&result, &manifest(), &Offer::default()).unwrap_err();
             assert!(error.contains("module.init"));
             assert!(!error.contains("secret-value"));
+        }
+    }
+
+    #[test]
+    fn window_handlers_are_required_exactly_when_declared() {
+        use factory_module_api::{
+            CommandId, ViewId, commands::CommandContribution, views::ViewContribution,
+        };
+        let manifest = manifest()
+            .with_command(CommandContribution::new(
+                CommandId::from_static("open"),
+                "Open",
+            ))
+            .with_view(ViewContribution::new(
+                ViewId::from_static("detail"),
+                "Detail",
+            ));
+        for settings_pane in [false, true] {
+            for commands in [false, true] {
+                for views in [false, true] {
+                    let reply =
+                        json!({"settings_pane":settings_pane,"commands": commands,"views":views});
+                    assert_eq!(
+                        checked_registration(&reply, &manifest, &Offer::default()).is_ok(),
+                        settings_pane && commands && views
+                    );
+                }
+            }
         }
     }
 

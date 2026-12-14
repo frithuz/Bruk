@@ -187,6 +187,36 @@ fn request(source: CommandSource) -> CommandRequest {
 }
 
 #[test]
+fn queued_commands_keep_their_selected_handler_until_run_or_dropped() {
+    let module = Arc::new(DeployModule::new("acme.deploy"));
+    let (_home, host) = host(vec![module.clone()]);
+    let host = Arc::new(host);
+    let prepare = || {
+        host.prepare_command("acme.deploy", request(CommandSource::Toolbar))
+            .unwrap()
+    };
+    let job = prepare();
+    let second = prepare();
+    assert!(lock(&module.handler().seen).is_empty());
+    assert!(matches!(
+        host.set_module_enabled("acme.deploy", false),
+        Err(HostError::ModuleBusy { .. })
+    ));
+    job().unwrap();
+    drop(second);
+    assert_eq!(
+        *lock(&module.handler().seen),
+        [request(CommandSource::Toolbar)]
+    );
+    host.set_module_enabled("acme.deploy", false).unwrap();
+    host.set_module_enabled("acme.deploy", true).unwrap();
+    let abandoned = prepare();
+    host.shutdown();
+    assert!(abandoned().unwrap_err().is_cancelled());
+    assert_eq!(lock(&module.handler().seen).len(), 1);
+}
+
+#[test]
 fn chrome_comes_from_the_modules_that_are_on() {
     let deploys = Arc::new(DeployModule::new("acme.deploy"));
     let (_home, host) = host(vec![Arc::new(Quiet), deploys]);

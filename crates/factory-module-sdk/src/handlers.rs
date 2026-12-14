@@ -4,12 +4,15 @@
 use std::sync::Arc;
 
 use factory_module_api::{
-    CancelToken, Module, ModuleContext, ModuleSettingsHandler, agent::AgentProvider,
-    commands::CommandHandler, issues::IssueSourceProvider, steps::WorkflowStepHandler,
-    views::ViewProvider,
+    CancelToken, Module, ModuleContext, ModuleError, ModuleSettingsHandler, agent::AgentProvider,
+    commands::CommandHandler, issues::IssueSourceProvider, settings::SettingsMap,
+    steps::WorkflowStepHandler, views::ViewProvider,
 };
 use factory_module_protocol::{Offer, Peer, Registration, RpcError, VERIFY};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+
+use crate::Reply;
 
 pub(crate) struct Handlers {
     pub(crate) agents: Vec<Arc<dyn AgentProvider>>,
@@ -64,25 +67,44 @@ impl Handlers {
         _peer: &Peer,
         method: &str,
         params: Value,
-        _cancel: &CancelToken,
-    ) -> Result<Value, RpcError> {
+        cancel: &CancelToken,
+    ) -> Reply {
         let pane = || self.settings.as_ref().ok_or_else(RpcError::unknown);
+        let values =
+            || SettingsMap::deserialize(&params["values"]).map_err(|_| RpcError::invalid());
+        let views = || self.views.as_ref().ok_or_else(RpcError::unknown);
         match method {
-            "settings.settings_schema" => {
-                let schema = pane()?
-                    .settings_schema(ctx)
-                    .map_err(|e| RpcError::typed(&e))?;
-                serde_json::to_value(schema).map_err(|_| RpcError::protocol())
+            "settings.settings_schema" => reply(pane()?.settings_schema(ctx)),
+            "settings.validate_settings" => reply(pane()?.validate_settings(ctx, &values()?)),
+            "settings.invoke_setting_action" => reply(pane()?.invoke_setting_action(
+                ctx,
+                params["action_id"].as_str().ok_or_else(RpcError::invalid)?,
+                &values()?,
+            )),
+            "command.run_command" => {
+                let commands = self.commands.as_ref().ok_or_else(RpcError::unknown)?;
+                reply(commands.run_command(ctx, request(&params)?, cancel))
             }
-            "settings.validate_settings" => {
-                let values = serde_json::from_value(params["values"].clone())
-                    .map_err(|_| RpcError::invalid())?;
-                let problems = pane()?
-                    .validate_settings(ctx, &values)
-                    .map_err(|e| RpcError::typed(&e))?;
-                serde_json::to_value(problems).map_err(|_| RpcError::protocol())
-            }
+            "view.render_view" => reply(views()?.render_view(ctx, &request(&params)?)),
+            "view.on_view_action" => reply(views()?.on_view_action(ctx, request(&params)?)),
             _ => Err(RpcError::unknown()),
         }
     }
 }
+
+fn request<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
+    // Serde also accepts positional arrays for structs. The protocol requires objects.
+    let request = &params["request"];
+    if !request.is_object() || request.get("context").is_some_and(|ctx| !ctx.is_object()) {
+        return Err(RpcError::invalid());
+    }
+    T::deserialize(request).map_err(|_| RpcError::invalid())
+}
+
+fn reply(result: Result<impl Serialize, ModuleError>) -> Reply {
+    let value = result.map_err(|error| RpcError::typed(&error))?;
+    serde_json::to_value(value).map_err(|_| RpcError::protocol())
+}
+
+#[cfg(test)]
+mod tests;

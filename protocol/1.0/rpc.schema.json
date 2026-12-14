@@ -162,14 +162,55 @@
         },
         {
           "properties": {
-            "method": {"enum": ["settings.settings_schema", "settings.validate_settings", "settings.invoke_setting_action"]},
-            "params": {"type": "object", "properties": {"values": {"type": "object"}, "action_id": {"type": "string"}}}
+            "method": {"const": "settings.settings_schema"},
+            "params": {"type": "object"}
           }
         },
         {
           "properties": {
-            "method": {"enum": ["view.render_view", "view.on_view_action"]},
-            "params": {"type": "object", "required": ["request"], "properties": {"request": {"type": "object"}}}
+            "method": {"enum": ["settings.validate_settings", "settings.invoke_setting_action"]},
+            "params": {
+              "type": "object", "required": ["values"],
+              "properties": {"values": {"type": "object"}, "action_id": {"type": "string", "minLength": 1}}
+            }
+          },
+          "if": {"properties": {"method": {"const": "settings.invoke_setting_action"}}},
+          "then": {"properties": {"params": {"type": "object", "required": ["action_id"]}}}
+        },
+        {
+          "properties": {
+            "method": {"const": "view.render_view"},
+            "params": {
+              "type": "object", "required": ["request"],
+              "properties": {"request": {
+                "type": "object", "required": ["view"],
+                "properties": {"view": {"$ref": "manifest.schema.json#/$defs/id"}, "context": {"type": "object"}}
+              }}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "view.on_view_action"},
+            "params": {
+              "type": "object", "required": ["request"],
+              "properties": {"request": {
+                "type": "object", "required": ["view_id", "action_id", "value"],
+                "properties": {
+                  "view_id": {"$ref": "manifest.schema.json#/$defs/id"},
+                  "action_id": {"type": "string", "minLength": 1},
+                  "context": {"type": "object"},
+                  "value": {
+                    "type": "object", "required": ["kind"],
+                    "oneOf": [
+                      {"properties": {"kind": {"const": "press"}}},
+                      {"required": ["on"], "properties": {"kind": {"const": "toggle"}, "on": {"type": "boolean"}}},
+                      {"required": ["value"], "properties": {"kind": {"const": "select"}, "value": {"type": "string"}}}
+                    ]
+                  }
+                }
+              }}
+            }
           }
         },
         {

@@ -1,4 +1,4 @@
-//! Settings › Modules with a local executable and an isolated Bruk folder (BRUK-536).
+//! Settings › Modules and the window with a local executable and an isolated Bruk folder.
 #![cfg(unix)]
 
 mod common;
@@ -6,7 +6,7 @@ mod common;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
 
 use common::*;
-use factory_module_api::{Capability, ModuleId};
+use factory_module_api::{Capability, ModuleId, services::SettingsScope};
 use factory_modules::{SettingsBackend, SqliteSettings, packages::ExternalState};
 use serde_json::{Value, json};
 
@@ -34,13 +34,17 @@ fn modules(home: &Path) -> App {
     app
 }
 
+fn notes_package() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../protocol/1.0/examples/acme.notes/module.json"
+    ))
+    .unwrap()
+}
+
 // The protocol example reads its own manifest. Count launches outside the installation
 // so a replacement or uninstall can't erase the evidence of an unexpected start.
 fn notes(dir: &Path, version: &str, hosts: &[&str]) {
-    let mut package: Value = serde_json::from_str(include_str!(
-        "../../../protocol/1.0/examples/acme.notes/module.json"
-    ))
-    .unwrap();
+    let mut package = notes_package();
     package["entrypoint"] = json!("start");
     package["manifest"]["version"] = json!(version);
     package["manifest"]["capabilities"] = json!([
@@ -287,4 +291,213 @@ fn failed_start_can_be_repaired_by_hand_and_rescanned_without_another_grant() {
     app.press(SWITCH).unwrap();
     app.wait_for_within("id:prefs-module-acme-notes-off", WAIT)
         .unwrap();
+}
+
+// The same local install path with an executable that also contributes commands and a popover.
+fn install_window_module(home: &Path) -> App {
+    let mut package = notes_package();
+    package["entrypoint"] = json!("notes");
+    package["manifest"]["name"] = json!("Notebook");
+    package["manifest"]["capabilities"] = json!([Capability::Settings, Capability::Secrets]);
+    package["manifest"]["contributions"] = json!({
+        "settings_pane": true,
+        "commands": [
+            {"id": "sync", "title": "Sync Notes", "shortcut": "mod+shift+x"},
+            {"id": "add", "title": "Add Note", "shortcut": "mod+k"},
+            {"id": "report", "title": "Run Notes", "when": "has_run"}
+        ],
+        "menu_items": [
+            {"menu": "view", "command": "add"},
+            {"menu": "project", "command": "sync"},
+            {"menu": "workflow", "command": "add"},
+            {"menu": "run", "command": "report"}
+        ],
+        "toolbar_items": [
+            {"id": "sync", "title": "Sync", "when": "view == \"dashboard\"",
+             "action": {"kind": "command", "command": "sync"}},
+            {"id": "notes", "title": "Notes",
+             "action": {"kind": "menu", "entries": [{"command": "add"}, {"command": "report"}]}}
+        ],
+        "statusbar_items": [
+            {"id": "sync", "text": "Sync Now", "command": "sync"},
+            {"id": "inbox", "text": "Read Notes", "view": "inbox"}
+        ],
+        "views": [{"id": "inbox", "title": "Note Inbox"}]
+    });
+    let source = home.join("download");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("module.json"), package.to_string()).unwrap();
+    write_fake_cli(
+        &source,
+        "notes",
+        include_str!("module_packages_flows/notes.py"),
+    );
+    let mut app = modules(home);
+    app.on_pick_paths(vec![source]).unwrap();
+    app.press(INSTALL).unwrap();
+    app.wait_for_within(APPROVE, WAIT).unwrap();
+    app.press(APPROVE).unwrap();
+    app.wait_for_within(NOTE, WAIT).unwrap();
+    app
+}
+
+#[test]
+fn external_settings_validate_edits_pick_a_secret_and_refresh_after_an_action() {
+    use factory_core::{EnvScope, Exposure, ProjectDatabase, SecretKind, SecretRecord, Sharing};
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = SecretRecord::new_keychain(
+        "NOTES_TOKEN",
+        SecretKind::Env {
+            scope: EnvScope::App {
+                shared_with: Sharing::AllProjects,
+            },
+            exposure: Exposure::AgentAndSteps,
+        },
+        0,
+    );
+    ProjectDatabase::open(temp.path().join("factory.db"))
+        .unwrap()
+        .insert_secret_row(&token)
+        .unwrap();
+    let mut app = install_window_module(temp.path());
+    let settings = SqliteSettings::open(temp.path().join("factory.db")).unwrap();
+    let module = ModuleId::from_static("acme.notes");
+    let save = "id:prefs-module-acme-notes-setting-note-save";
+    let picker = "id:prefs-module-acme-notes-setting-token";
+    let preview = "id:prefs-module-acme-notes-setting-action-preview";
+    app.wait_for("No preview").unwrap();
+    app.type_text(NOTE, "draft").unwrap();
+    app.press(save).unwrap();
+    app.wait_for("text:/is still a draft/").unwrap();
+    assert!(
+        !settings
+            .load(&module, SettingsScope::Global)
+            .unwrap()
+            .contains_key("note")
+    );
+
+    app.clear(NOTE).unwrap();
+    app.type_text(NOTE, "Packing list").unwrap();
+    app.press(save).unwrap();
+    app.press(preview).unwrap();
+    app.wait_for("text:/Choose a token first/").unwrap();
+    assert!(!app.screen().matches("text:/Raw RPC message/").unwrap());
+    app.press(picker).unwrap();
+    app.wait_for("NOTES_TOKEN").unwrap();
+    app.press(&format!("{picker}-option-{}", token.id)).unwrap();
+    app.press(preview).unwrap();
+    app.wait_for("Ready to send: Packing list").unwrap();
+    assert!(!app.screen().matches("text:/is still a draft/").unwrap());
+
+    app.press(SWITCH).unwrap();
+    app.wait_for_within("id:prefs-module-acme-notes-off", WAIT)
+        .unwrap();
+    assert!(!app.screen().matches(preview).unwrap());
+    app.press(SWITCH).unwrap();
+    app.wait_for_within(NOTE, WAIT).unwrap();
+    assert_eq!(app.screen().input_text(NOTE).unwrap(), Some("Packing list"));
+    assert_eq!(
+        app.screen().input_text(picker).unwrap(),
+        Some("NOTES_TOKEN")
+    );
+    assert!(
+        settings
+            .permits_secret(&module, SettingsScope::Global, &token.id)
+            .unwrap()
+    );
+    app.wait_for("No preview").unwrap();
+    app.press(preview).unwrap();
+    app.wait_for("Ready to send: Packing list").unwrap();
+}
+
+#[test]
+fn external_commands_and_a_popover_follow_the_window_and_module_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    enable_demo_mode_in_db(&temp.path().join("factory.db"));
+    let mut app = install_window_module(temp.path());
+    let toolbar = "id:module-toolbar-acme-notes-sync";
+    let menu = "id:module-toolbar-acme-notes-notes";
+    let status = "id:module-status-acme-notes-sync";
+    let inbox = "id:module-status-acme-notes-inbox";
+    let card = "id:module-view-acme-notes-inbox";
+    let palette = "id:palette-module-acme-notes-acme-notes-sync";
+    assert!(app.shows("Sync Notes (⇧⌘X), Add Note, Run Notes"));
+    assert!(app.shows(concat!(
+        "View menu: Add Note · Project menu: Sync Notes · Workflow menu: Add Note · ",
+        "Run menu: Run Notes · Toolbar: Sync, Notes · Status bar: Sync Now, Read Notes"
+    )));
+
+    // The focused text editor takes precedence over the window's key binding.
+    // The application menu still handles the Project item's shortcut.
+    app.type_text(NOTE, "focus").unwrap();
+    app.press_key("mod+shift+x").unwrap();
+    app.wait_for("sync from menu on dashboard").unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.press_key("mod+shift+x").unwrap();
+    app.wait_for("sync from shortcut on dashboard").unwrap();
+    app.press(toolbar).unwrap();
+    app.wait_for("sync from toolbar on dashboard").unwrap();
+    app.press(menu).unwrap();
+    let items = app.menu().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].label, "Add Note");
+    assert_eq!(items[1].label, "Run Notes");
+    assert!(items[1].disabled);
+    app.choose_menu_item("Add Note").unwrap();
+    app.wait_for("add from toolbar on dashboard").unwrap();
+    app.press(status).unwrap();
+    app.wait_for("sync from status_bar on dashboard").unwrap();
+
+    app.press_key("mod+k").unwrap();
+    app.wait_for(palette).unwrap();
+    assert!(app.shows("Notebook"));
+    assert!(app.shows("⇧⌘X"));
+    assert!(app.shows("Add Note"));
+    assert!(!app.shows("Run Notes"));
+    app.press(palette).unwrap();
+    app.wait_for("sync from palette on dashboard").unwrap();
+
+    app.press(inbox).unwrap();
+    app.wait_for("One unread note").unwrap();
+    assert!(app.screen().matches(&format!("{card}-badge")).unwrap());
+    app.press(&format!("{card}-action-read")).unwrap();
+    app.wait_for("All caught up").unwrap();
+    app.wait_for("Marked as read").unwrap();
+
+    app.press_key("mod+,").unwrap();
+    app.wait_for(SWITCH).unwrap();
+    app.press(SWITCH).unwrap();
+    app.wait_for_within("id:prefs-module-acme-notes-off", WAIT)
+        .unwrap();
+    for item in [toolbar, menu, status, inbox, card] {
+        assert!(!app.screen().matches(item).unwrap(), "{item}");
+    }
+    app.press_window_close("preferences").unwrap();
+    app.press_key("mod+k").unwrap();
+    app.wait_for("Go to Dashboard").unwrap();
+    assert!(!app.screen().matches(palette).unwrap());
+    app.press_key("escape").unwrap();
+    app.press_key("mod+,").unwrap();
+    app.wait_for(SWITCH).unwrap();
+    app.press(SWITCH).unwrap();
+    app.wait_for_within(NOTE, WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    for item in [toolbar, menu, status, inbox] {
+        assert_eq!(app.screen().count(item).unwrap(), 1, "{item}");
+    }
+    assert!(!app.screen().matches(card).unwrap());
+    app.press_key("mod+k").unwrap();
+    app.wait_for(palette).unwrap();
+    assert_eq!(app.screen().count(palette).unwrap(), 1);
+    app.press_key("escape").unwrap();
+    app.press("id:sidebar-workflow-1-release-prep").unwrap();
+    app.wait_for("api-gateway · Run #42").unwrap();
+    assert!(!app.screen().matches(toolbar).unwrap());
+    app.press(menu).unwrap();
+    app.choose_menu_item("Run Notes").unwrap();
+    app.wait_for("report from toolbar on workflow_run for api-gateway (running)")
+        .unwrap();
+    app.press(inbox).unwrap();
+    app.wait_for("One unread note").unwrap();
 }

@@ -7,10 +7,12 @@
 //! command runs while its module counts as busy, so the module can't be turned off under it,
 //! with secrets removed from what it says and from its error, and is cancelled when Bruk quits.
 
+use std::sync::Arc;
+
 use factory_module_api::{
     CancelToken, ModuleId,
     commands::{
-        CommandContribution, CommandOutcome, CommandRequest, MenuItemContribution,
+        CommandContribution, CommandHandler, CommandOutcome, CommandRequest, MenuItemContribution,
         StatusBarItemContribution, ToolbarItemContribution, command_ref,
     },
     views::ViewContribution,
@@ -64,6 +66,13 @@ impl ModuleChrome {
     }
 }
 
+struct PendingCommand {
+    entry: Arc<ModuleEntry>,
+    handler: Arc<dyn CommandHandler>,
+    request: CommandRequest,
+    _busy: Busy,
+}
+
 impl ModuleHost {
     /// The commands, menu items, toolbar items and status bar items of the modules that are on, in
     /// load order. Modules that contribute none are left out; one turned on or off changes what
@@ -88,6 +97,28 @@ impl ModuleHost {
         request: CommandRequest,
         cancel: &CancelToken,
     ) -> Result<CommandOutcome, HostError> {
+        self.dispatch_command(self.bind_command(module, request)?, cancel)
+    }
+
+    /// Reserve the current handler at click time. Until the worker finishes
+    /// or drops the job, replacement cannot redirect a queued command to
+    /// another executable with the same ID. No module code runs here.
+    pub fn prepare_command(
+        self: &Arc<Self>,
+        module: &str,
+        request: CommandRequest,
+    ) -> Result<impl FnOnce() -> Result<CommandOutcome, HostError> + Send + 'static, HostError>
+    {
+        let pending = self.bind_command(module, request)?;
+        let host = self.clone();
+        Ok(move || host.dispatch_command(pending, &CancelToken::new()))
+    }
+
+    fn bind_command(
+        &self,
+        module: &str,
+        request: CommandRequest,
+    ) -> Result<PendingCommand, HostError> {
         let entry = self.entry(module)?;
         let reference = command_ref(&entry.manifest.id, &request.command);
         if entry
@@ -111,10 +142,33 @@ impl ModuleHost {
             // Counted while the module is known to be on, so turning it off sees it.
             (handler, Busy::new(&entry.activity))
         };
+        Ok(PendingCommand {
+            entry,
+            handler,
+            request,
+            _busy,
+        })
+    }
+
+    fn dispatch_command(
+        &self,
+        pending: PendingCommand,
+        cancel: &CancelToken,
+    ) -> Result<CommandOutcome, HostError> {
+        let PendingCommand {
+            entry,
+            handler,
+            request,
+            _busy,
+        } = pending;
+        let reference = command_ref(&entry.manifest.id, &request.command);
         let _quit = self.quit.on_cancel({
             let cancel = cancel.clone();
             move || cancel.cancel()
         });
+        if cancel.is_cancelled() {
+            return Err(factory_module_api::ModuleError::Cancelled.into());
+        }
         log::info!(
             target: "bruk::modules",
             "command.started command={reference} source={:?} view={}",

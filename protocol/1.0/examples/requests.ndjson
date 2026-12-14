@@ -10,5 +10,8 @@
 {"jsonrpc":"2.0","id":6,"method":"session.request_permission","params":{"session":6,"request":{"tool_call_id":"a1","title":"Read report","kind":"read","options":[{"id":"yes","label":"Read once","kind":"allow_once"}]}}}
 {"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":6}}
 {"jsonrpc":"2.0","id":6,"error":{"code":-32800,"message":"Cancelled"}}
-{"jsonrpc":"2.0","id":7,"method":"module.shutdown","params":{}}
-{"jsonrpc":"2.0","id":7,"result":null}
+{"jsonrpc":"2.0","id":7,"method":"settings.invoke_setting_action","params":{"action_id":"reload","values":{}}}
+{"jsonrpc":"2.0","id":8,"method":"view.render_view","params":{"request":{"view":"tasks","context":{}}}}
+{"jsonrpc":"2.0","id":9,"method":"view.on_view_action","params":{"request":{"view_id":"tasks","action_id":"pin","value":{"kind":"toggle","on":true}}}}
+{"jsonrpc":"2.0","id":10,"method":"module.shutdown","params":{}}
+{"jsonrpc":"2.0","id":10,"result":null}

@@ -1,5 +1,6 @@
 //! Run the same module in-process and over the SDK's real stdio transport.
 mod process;
+mod window;
 
 use std::{
     env, fs,
@@ -47,12 +48,14 @@ fn main() {
             return factory_module_sdk::run(Services).unwrap();
         }
         "process-peer" => return factory_module_sdk::run(process::Probe).unwrap(),
+        "window-peer" => return factory_module_sdk::run(window::Probe).unwrap(),
         "limited-peer" => return factory_module_sdk::run(Limited).unwrap(),
         _ => {}
     }
     // nextest discovers tests separately before launching each by name.
     let tests: &[(&str, fn())] = &[
         ("native_service_parity", service_parity),
+        ("native_window_parity", window::parity),
         ("native_process_parity", process::parity),
         #[cfg(unix)]
         ("native_process_cleanup", process::cleanup),
@@ -102,6 +105,20 @@ fn install(host: &ModuleHost, root: &Path, peer: &str, module: &dyn Module) {
     fs::write(dir.join("module.json"), declaration.to_string()).unwrap();
     host.approve_package(&host.review_package(&manifest.id).unwrap())
         .unwrap();
+}
+
+fn start_peer(host: &Arc<ModuleHost>) {
+    let (send, changed) = mpsc::channel();
+    host.rescan_native(move || {
+        let _ = send.send(());
+    });
+    changed.recv_timeout(WAIT).unwrap();
+    changed.recv_timeout(WAIT).unwrap();
+    assert!(
+        host.native_packages()[0].running,
+        "{:?}",
+        host.native_packages()
+    );
 }
 
 struct Services;
@@ -314,17 +331,7 @@ fn exercise(
     host.set_notification_sink(Some(window.clone()));
     if remote {
         install(&host, &modules, "services-peer", &Services);
-        let (send, changed) = mpsc::channel();
-        host.rescan_native(move || {
-            let _ = send.send(());
-        });
-        changed.recv_timeout(WAIT).unwrap();
-        changed.recv_timeout(WAIT).unwrap();
-        assert!(
-            host.native_packages()[0].running,
-            "{:?}",
-            host.native_packages()
-        );
+        start_peer(&host);
     }
     assert!(host.failures().is_empty(), "{:?}", host.failures());
 

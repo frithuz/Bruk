@@ -96,7 +96,22 @@ stay with their owners. Return the method's JSON success value directly.
 | Composites, workflows and skills | `definitions.composites`, `.workflows`, `.skills` | Named sources in the init result |
 | [Issue and pull request source](issue-sources.md) | `issue_sources` | `issues.list_issues`, `issues.list_pull_requests`, mutations and optional `issues.verify` |
 
-Bruk dispatches controls in any declared view through `view.on_view_action`.
+For a settings pane, return the schema from `settings.settings_schema`. Validation receives
+`values` and returns an array of field problems, empty on success. The
+`settings.invoke_setting_action` request includes `action_id` and `values`. Return `"ok"`,
+`"refresh_schema"` or `"refresh_status"`. The last two ask Bruk to read the pane again.
+
+For `command.run_command`, read `command`, `source` and `context` under `request`. Sources are
+`palette`, `shortcut`, `menu`, `toolbar` and `status_bar`. Return an object with an optional
+`message` for the status line. Different commands may run concurrently. Use the cancellation
+token for the individual invocation. Bruk allows up to two minutes for a command or action.
+
+A status bar popover opens a declared view. For `view.render_view`, read `view` and `context`
+under `request` and return a view document within five seconds. Bruk dispatches controls
+through `view.on_view_action` with `view_id`, `action_id`, `value` and `context` under `request`.
+Return an object with an optional replacement `document` and an optional `message`. If you
+omit the document, Bruk requests a fresh one.
+
 For [verification](verification.md), negotiate `operation.verify` and list the eligible IDs
 under `step_verifiers` or `comment_verifiers`. A lookup takes the provider or step ID and
 the original 32-byte `operation_id` as a JSON array of bytes. Only read existing evidence for

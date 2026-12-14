@@ -10,10 +10,13 @@
 //! did, or why it failed, in the status line. A status bar item may open one of its module's
 //! views in a popover instead ([`crate::module_views`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use factory_module_api::{
-    CancelToken, CommandId,
+    CommandId,
     agent::IconRef,
     commands::{
         CommandContext, CommandRequest, CommandSource, KeyShortcut, ModuleMenu, ProjectRef,
@@ -25,7 +28,7 @@ use factory_workflows::RunExecutionState;
 use nsh_core::{keymap::Keystroke, prelude::*};
 
 use crate::{
-    host::module_host_slot,
+    host::{is_current_host, module_host_slot},
     jobs::run_in_background,
     shell::{ActiveView, active_view, set_status_message},
 };
@@ -186,9 +189,24 @@ struct CommandsState {
     chrome: Vec<ModuleChrome>,
     /// The commands of [`CommandsState::chrome`], shortcuts that clash left out.
     commands: Vec<ModuleCommand>,
-    /// The commands running now, by reference.
-    running: BTreeSet<String>,
+    /// A command name may be reused after disconnect and reactivation.
+    /// Match the invocation as well as the name before accepting its reply.
+    running: HashMap<String, Arc<()>>,
     palette_open: bool,
+}
+
+impl CommandsState {
+    fn finish(&mut self, reference: &str, invocation: &Arc<()>) -> bool {
+        if !self
+            .running
+            .get(reference)
+            .is_some_and(|running| Arc::ptr_eq(running, invocation))
+        {
+            return false;
+        }
+        self.running.remove(reference);
+        true
+    }
 }
 
 fn state() -> Signal<CommandsState> {
@@ -502,7 +520,7 @@ pub fn module_statusbar_items() -> Vec<ModuleStatusItem> {
 
 /// Whether the command `reference` names is running.
 pub fn module_command_running(reference: &str) -> bool {
-    state().with(|s| s.running.contains(reference))
+    state().with(|s| s.running.contains_key(reference))
 }
 
 /// Runs a module's command people chose, on a worker thread, and says in the status line what it
@@ -528,34 +546,47 @@ pub fn run_module_command(reference: &str, source: CommandSource) {
         ));
         return;
     };
-    let mut started = false;
-    state().update(|s| started = s.running.insert(command.reference.clone()));
-    if !started {
+    if state().with_untracked(|s| s.running.contains_key(reference)) {
         return;
     }
     let request = CommandRequest::new(id, source, context);
+    let job = match host.prepare_command(module.as_str(), request) {
+        Ok(job) => job,
+        Err(error) => {
+            set_status_message(format!("{} couldn't start. {error}", command.title));
+            return;
+        }
+    };
+    let invocation = Arc::new(());
+    state().update(|s| {
+        s.running
+            .insert(command.reference.clone(), invocation.clone());
+    });
     crate::workspace_read::capture_window();
     let title = command.title.clone();
     let reference = command.reference.clone();
-    run_in_background(
-        "running a module's command",
-        move || host.run_command(module.as_str(), request, &CancelToken::new()),
-        move |answer| {
-            state().update(|s| {
-                s.running.remove(&reference);
-            });
-            match answer {
-                Ok(Ok(outcome)) => {
-                    if let Some(message) = outcome.message.filter(|m| !m.trim().is_empty()) {
-                        set_status_message(message);
-                    }
+    run_in_background("running a module's command", job, move |answer| {
+        if !is_current_host(&host) {
+            return;
+        }
+        let mut current = false;
+        state().update(|s| {
+            current = s.finish(&reference, &invocation);
+        });
+        if !current {
+            return;
+        }
+        match answer {
+            Ok(Ok(outcome)) => {
+                if let Some(message) = outcome.message.filter(|m| !m.trim().is_empty()) {
+                    set_status_message(message);
                 }
-                Ok(Err(err)) if err.is_cancelled() => {}
-                Ok(Err(err)) => set_status_message(format!("{title} didn't finish: {err}")),
-                Err(_) => set_status_message(format!("{title} stopped unexpectedly.")),
             }
-        },
-    );
+            Ok(Err(err)) if err.is_cancelled() => {}
+            Ok(Err(err)) => set_status_message(format!("{title} didn't finish: {err}")),
+            Err(_) => set_status_message(format!("{title} stopped unexpectedly.")),
+        }
+    });
 }
 
 /// Whether the command palette (⌘K) is open.
@@ -588,7 +619,7 @@ pub(crate) fn refresh_module_commands(changed_views: &BTreeSet<&str>) {
             s.chrome = chrome;
             s.commands = commands;
             let known: BTreeSet<&String> = s.commands.iter().map(|c| &c.reference).collect();
-            s.running.retain(|reference| known.contains(reference));
+            s.running.retain(|reference, _| known.contains(reference));
         });
     }
 }
@@ -618,6 +649,19 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn an_interrupted_command_cannot_clear_a_new_invocation_after_reactivation() {
+        let mut state = CommandsState::default();
+        let first = Arc::new(());
+        let replacement = Arc::new(());
+        state
+            .running
+            .insert("acme.deploy/sync".into(), replacement.clone());
+        assert!(!state.finish("acme.deploy/sync", &first));
+        assert!(state.finish("acme.deploy/sync", &replacement));
+        assert!(state.running.is_empty());
+    }
 
     fn chrome(id: &'static str, commands: &[(&'static str, Option<&str>)]) -> ModuleChrome {
         ModuleChrome {
