@@ -11,15 +11,15 @@
 //! which the caller creates once, outside anything drawn again, so it survives redraws.
 //!
 //! Test ids start with the form's prefix: `<prefix>-<field>` is a field's control (its switch,
-//! pop-up button or text box), `<prefix>-<field>-save` saves typed text,
+//! combobox, numeric input or text box), `<prefix>-<field>-save` saves typed text,
 //! `<prefix>-<field>-option-<value>` is a choice (for a secret picker, the value is the secret's
-//! reference), `<prefix>-<field>-filter` the box that narrows a long pop-up's choices and
+//! reference), and typing in the control narrows the choices.
 //! `<prefix>-<field>-no-match` what it says when none match, `<prefix>-<field>-none` clears a
 //! secret picker, `<prefix>-<field>-manage` opens Bruk's secrets, `<prefix>-action-<id>` a
 //! button, `<prefix>-notice-<id>` a callout, `<prefix>-info-<id>` a read-only row and
 //! `<prefix>-section-<id>` a section.
 //!
-//! A pop-up with [`FILTER_FROM`] choices or more starts with a filter box: typing narrows it to
+//! Typing in a combobox narrows its pop-up to
 //! the choices with the text in their label, value, description or group, ignoring case. It is
 //! empty each time the pop-up opens.
 //!
@@ -28,7 +28,7 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
-use crate::controls::{button, input};
+use crate::controls::{button, combobox, input, number_input};
 use factory_module_api::settings::{
     Field, FieldKind, FieldProblem, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
     SettingsItem, SettingsMap, SettingsSchema, SettingsSection,
@@ -38,19 +38,17 @@ use factory_ui_kit::{
     long_text::{TextInRow, label_value_row},
     palette,
 };
+use nsh_base::{SelectEntry, SelectItem};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
 use serde_json::Value;
 
-/// What a settings form keeps between redraws: text being typed, which pop-up is open and what
-/// its filter box holds, and which destructive button is waiting for confirmation. Create it
+/// What a settings form keeps between redraws: drafts, errors and the destructive button
+/// waiting for confirmation. Create it
 /// once, outside anything drawn again.
 #[derive(Clone, Copy)]
 pub struct SettingsFormState {
     drafts: Signal<BTreeMap<String, String>>,
     errors: Signal<BTreeMap<String, String>>,
-    open_choice: Signal<Option<String>>,
-    /// What's typed in the open pop-up's filter box: one pop-up is open at a time.
-    choice_filter: Signal<String>,
     confirming: Signal<Option<String>>,
 }
 
@@ -59,8 +57,6 @@ impl SettingsFormState {
     pub fn reset(self) {
         self.drafts.set(BTreeMap::new());
         self.errors.set(BTreeMap::new());
-        self.open_choice.set(None);
-        self.choice_filter.set(String::new());
         self.confirming.set(None);
     }
 
@@ -68,8 +64,6 @@ impl SettingsFormState {
         Self {
             drafts: signal(BTreeMap::new()),
             errors: signal(BTreeMap::new()),
-            open_choice: signal(None),
-            choice_filter: signal(String::new()),
             confirming: signal(None),
         }
     }
@@ -80,10 +74,6 @@ impl Default for SettingsFormState {
         Self::new()
     }
 }
-
-/// How many choices a pop-up has before it starts with a filter box. Shorter ones, such as a
-/// sign-in method or an effort level, are read at a glance.
-pub const FILTER_FROM: usize = 8;
 
 /// The most of its row a control takes beside its label, so the label keeps some room however
 /// long what the control shows: past it, a pop-up's text is cut with an ellipsis and a text box
@@ -418,14 +408,15 @@ impl SettingsForm {
             }
             | FieldKind::StringList
             | FieldKind::Json { .. } => self.multiline_field(field, value, note),
-            FieldKind::SecretPicker { placeholder } => {
-                self.secret_field(field, placeholder.as_deref(), value, note)
+            FieldKind::SecretPicker { .. } => {
+                self.choice_field(field, &self.secret_choices, false, value, note)
             }
             _ => {
                 let errors = self.state.errors;
                 let error = local_error(errors, self.key(&field.id));
-                let control = self.inline_text_control(field, value);
-                field_row(field, control, error, note, self.control_place())
+                let details = element_ref();
+                let control = self.inline_text_control(field, value, details);
+                field_row(field, control, error, note, self.control_place(), details)
             }
         }
     }
@@ -439,7 +430,14 @@ impl SettingsForm {
         })
         .test_id(&self.id(&field.id))
         .disabled(self.disabled);
-        field_row(field, control, view(), note, ControlPlace::Beside)
+        field_row(
+            field,
+            control,
+            view(),
+            note,
+            ControlPlace::Beside,
+            element_ref(),
+        )
     }
 
     fn choice_field(
@@ -448,119 +446,189 @@ impl SettingsForm {
         options: &[SelectChoice],
         allow_custom: bool,
         value: Option<&Value>,
-        note: Option<Note>,
+        mut note: Option<Note>,
     ) -> AnyElement {
-        let current = value.and_then(Value::as_str).unwrap_or_default().to_owned();
-        let chosen = options.iter().find(|option| option.value == current);
-        let shown = match chosen {
-            Some(option) => text(option.label.clone()).shrink_and_truncate(),
-            None if current.is_empty() => text("Choose\u{2026}").shrink_and_truncate(),
-            // A value typed in that isn't one of the choices, such as a model id or an inference
-            // profile's ARN, often has no place to break and ends with what tells it apart: it's
-            // cut in its middle, so its start and its end both show.
-            None => text(current.clone()).shrink_and_truncate_middle(),
+        let current = value.and_then(Value::as_str).unwrap_or_default();
+        let missing = !current.is_empty() && !options.iter().any(|o| o.value == current);
+        let secret = matches!(field.kind, FieldKind::SecretPicker { .. });
+        let placeholder = match &field.kind {
+            FieldKind::SecretPicker { placeholder } => {
+                placeholder.as_deref().unwrap_or("Choose a secret…")
+            }
+            _ => "Choose…",
         };
-        let open = self.state.open_choice;
-        let key = self.key(&field.id);
-        // Nothing to choose and nothing to type: the field's description says why.
-        let nothing_to_choose = options.is_empty() && !allow_custom;
-        let pop_up = button()
-            .test_id(&self.id(&field.id))
-            .accessibility_label(field.label.clone())
-            .disabled(self.disabled || nothing_to_choose)
-            .on_press(self.toggle_pop_up(key.clone()))
-            // Shrinks to the room its row gives it, cutting its text, and its caret stays whole.
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(5.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::control_bg())
-            .hover(|s| s.bg(palette::subtle_surface_bg()))
-            .active(|s| s.opacity(0.8))
-            .disabled_style(|s| s.opacity(0.5))
-            .child(
-                shown
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::text_primary()),
-            )
-            .child(icons::caret_down(palette::text_muted()));
+        if secret && missing && !matches!(note, Some(Note::Problem(_))) {
+            note = Some(Note::Problem(format!(
+                "The secret picked for {} isn’t in Bruk any more. Pick another.",
+                field.label
+            )));
+        }
 
-        let form = self.clone();
-        let field_for_list = field.clone();
-        let options = options.to_vec();
-        let list_key = key.clone();
-        view()
-            .child(field_row(field, pop_up, view(), note, self.control_place()))
-            .child(when(
-                move || open.get().as_deref() == Some(list_key.as_str()),
-                move || form.choice_list(&field_for_list, &options, allow_custom, &current),
-            ))
-            .into_element()
+        let id = self.id(&field.id);
+        let option_id = id.clone();
+        let selected = (!current.is_empty()).then(|| SharedString::from(current.to_owned()));
+        let options = Rc::new(options.to_vec());
+        let entries = options.clone();
+        let custom = missing.then(|| {
+            let label = if secret { "Secret not found" } else { current };
+            SelectItem::new(current.to_owned(), label.to_owned()).disabled(true)
+        });
+        let query = signal(SharedString::default());
+        let on_change = self.on_change.clone();
+        let field_id = field.id.clone();
+        let clear = secret && !field.required && selected.is_some();
+        let no_secrets = secret && options.is_empty();
+        let selected_value = selected.clone();
+        let details = element_ref();
+        let mut picker = combobox(field.label.clone())
+            .accessibility_described_by(details)
+            .input_test_id(id.clone())
+            .w(px(260.0))
+            .flex_shrink(1.0)
+            .placeholder(placeholder.to_owned())
+            .disabled(self.disabled || (!secret && options.is_empty() && !allow_custom))
+            .value(move || Some(selected_value.clone().into_iter().collect::<Vec<_>>()))
+            .items(move || {
+                let query = query.get();
+                let mut items = choice_items(&entries, &query, secret);
+                if query.is_empty() {
+                    items.extend(custom.clone());
+                }
+                // NSH's clear icon is pointer-only. A searchable list option
+                // lets someone using the keyboard clear an optional secret.
+                if clear {
+                    items.push(SelectItem::new("", "None"));
+                }
+                items
+            })
+            .query(move || Some(query.get()))
+            .on_query_change(move |typed: &SharedString| {
+                let next = crate::controls::picker_query(&query.get_untracked(), typed);
+                query.set(next.to_owned().into());
+            })
+            .on_close(move || query.set(SharedString::default()))
+            .on_change(move |values: &Vec<SharedString>| {
+                if let Some(value) = values.first() {
+                    let value = if clear && value.is_empty() {
+                        None
+                    } else {
+                        Some(Value::String(value.to_string()))
+                    };
+                    on_change(&field_id, value);
+                }
+            })
+            .render_item(move |entry: &SelectEntry| {
+                let mut row = view().flex_row().items_center().gap(px(8.0));
+                if let Some(option) = options.iter().find(|o| o.value == entry.value.as_str()) {
+                    row = row.test_id(&format!("{option_id}-option-{}", option.value));
+                    let chosen = selected.as_ref() == Some(&entry.value);
+                    if chosen {
+                        row = row.child(icons::check(palette::nav_active_bg()));
+                    }
+                    row = row.child(
+                        text(option.label.clone())
+                            .shrink_and_wrap()
+                            .text_size(px(12.5))
+                            .text_color(palette::text_primary()),
+                    );
+                    if let Some(description) = &option.description {
+                        row = row.child(view().flex_1()).child(
+                            text(description.clone())
+                                .shrink_and_wrap()
+                                .text_right()
+                                .text_size(px(11.5))
+                                .text_color(palette::text_muted()),
+                        );
+                    }
+                    row
+                } else {
+                    if entry.value.is_empty() {
+                        row = row.test_id(&format!("{option_id}-none"));
+                    }
+                    row.child(
+                        text(entry.title.clone())
+                            .shrink_and_truncate_middle()
+                            .text_size(px(12.5))
+                            .text_color(palette::text_primary()),
+                    )
+                }
+            })
+            .empty(
+                view().test_id(&format!("{id}-no-match")).p(px(8.0)).child(
+                    text(move || {
+                        if no_secrets {
+                            "Bruk has no secrets to pick yet. Add one in Settings › Secrets."
+                                .to_owned()
+                        } else {
+                            format!("Nothing matches “{}”.", query.get().trim())
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted()),
+                ),
+            );
+        if secret {
+            picker = picker.prefix(icons::lock_permission(palette::text_muted()));
+        }
+        // An action inside the list would disappear when Tab leaves the input.
+        let mut row = view().child(field_row(
+            field,
+            picker,
+            view(),
+            note,
+            self.control_place(),
+            details,
+        ));
+        if secret && let Some(manage) = self.on_manage_secrets.clone() {
+            row = row.child(
+                view().items_end().px(px(16.0)).pb(px(8.0)).child(
+                    secondary_button("Manage Secrets…".to_owned(), move || manage())
+                        .disabled(self.disabled)
+                        .test_id(&format!("{id}-manage")),
+                ),
+            );
+        }
+        if allow_custom {
+            row = row.child(self.custom_choice(field, if missing { current } else { "" }));
+        }
+        row.into_element()
     }
 
-    fn choice_list(
-        self: &Rc<Self>,
-        field: &Field,
-        options: &[SelectChoice],
-        allow_custom: bool,
-        current: &str,
-    ) -> AnyElement {
-        let open = self.state.open_choice;
-        let mut list = view()
-            .mx(px(16.0))
-            .mb(px(12.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_inset_bg())
-            .overflow_hidden()
-            .child(self.option_rows(field, options.to_vec(), current));
-        if allow_custom {
-            let key = self.key(&format!("{}#custom", field.id));
-            let drafts = self.state.drafts;
-            let errors = self.state.errors;
-            let is_custom = !current.is_empty() && !options.iter().any(|o| o.value == current);
-            let initial = if is_custom {
-                current.to_owned()
-            } else {
-                String::new()
-            };
-            let value_key = key.clone();
-            let change_key = key.clone();
-            let use_key = key.clone();
-            let on_change = self.on_change.clone();
-            let id = field.id.clone();
-            let label = field.label.clone();
-            let use_value = Rc::new(move || {
-                let typed = drafts
-                    .with_untracked(|d| d.get(&use_key).cloned())
-                    .unwrap_or_default();
-                let typed = typed.trim().to_owned();
-                if typed.is_empty() {
-                    errors.update(|e| {
-                        e.insert(use_key.clone(), format!("Type a value for {label}."));
-                    });
-                    return;
-                }
-                drafts.update(|d| {
-                    d.remove(&use_key);
-                });
+    fn custom_choice(&self, field: &Field, current: &str) -> AnyElement {
+        let key = self.key(&format!("{}#custom", field.id));
+        let drafts = self.state.drafts;
+        let errors = self.state.errors;
+        let initial = current.to_owned();
+        let saved = initial.clone();
+        let value_key = key.clone();
+        let change_key = key.clone();
+        let use_key = key.clone();
+        let on_change = self.on_change.clone();
+        let id = field.id.clone();
+        let label = field.label.clone();
+        let use_value = Rc::new(move || {
+            let typed = drafts
+                .with_untracked(|d| d.get(&use_key).cloned())
+                .unwrap_or_else(|| saved.clone());
+            let typed = typed.trim().to_owned();
+            if typed.is_empty() {
                 errors.update(|e| {
-                    e.remove(&use_key);
+                    e.insert(use_key.clone(), format!("Type a value for {label}."));
                 });
-                open.set(None);
-                on_change(&id, Some(Value::String(typed)));
+                return;
+            }
+            drafts.update(|d| {
+                d.remove(&use_key);
             });
-            let submit = use_value.clone();
-            let error_key = key.clone();
-            list = list.child(card_divider()).child(
+            errors.update(|e| {
+                e.remove(&use_key);
+            });
+            on_change(&id, Some(Value::String(typed)));
+        });
+        let submit = use_value.clone();
+        let error_key = key.clone();
+        view()
+            .child(
                 view()
                     .px(px(12.0))
                     .py(px(8.0))
@@ -586,316 +654,31 @@ impl SettingsForm {
                                     })
                                 })
                                 .on_submit(move |_: &str| submit())
+                                .disabled(self.disabled)
                                 .placeholder("Another value")
                                 .app_class("font-mono")
                                 .flex_1(),
                             )
                             .child(
                                 secondary_button("Use".to_owned(), move || use_value())
+                                    .disabled(self.disabled)
                                     .test_id(&self.id(&format!("{}-custom-use", field.id))),
                             ),
                     )
                     .child(local_error(errors, error_key)),
-            );
-        }
-        list.into_element()
-    }
-
-    /// What a pop-up's button does: opens the pop-up `key` with an empty filter, or closes it when
-    /// it's open.
-    fn toggle_pop_up(&self, key: String) -> impl Fn() + 'static {
-        let open = self.state.open_choice;
-        let filter = self.state.choice_filter;
-        move || {
-            if open.get().as_deref() == Some(key.as_str()) {
-                open.set(None);
-            } else {
-                filter.set(String::new());
-                open.set(Some(key.clone()));
-            }
-        }
-    }
-
-    /// A pop-up's choices under their groups' headings, a check beside `current`. With
-    /// [`FILTER_FROM`] or more, a filter box above them narrows them as people type, and says so
-    /// when none match.
-    fn option_rows(
-        self: &Rc<Self>,
-        field: &Field,
-        options: Vec<SelectChoice>,
-        current: &str,
-    ) -> AnyElement {
-        if options.len() < FILTER_FROM {
-            let all: Vec<&SelectChoice> = options.iter().collect();
-            return view()
-                .child(self.grouped_rows(field, &all, current))
-                .into_element();
-        }
-        let filter = self.state.choice_filter;
-        let form = self.clone();
-        let field_for_rows = field.clone();
-        let current = current.to_owned();
-        let no_match_id = self.id(&format!("{}-no-match", field.id));
-        view()
-            .child(
-                view().px(px(12.0)).pt(px(8.0)).pb(px(4.0)).child(
-                    text_box(
-                        self.id(&format!("{}-filter", field.id)),
-                        format!("Filter {}", field.label),
-                    )
-                    .value(move || filter.get())
-                    .on_change(move |typed: &str| filter.set(typed.to_owned()))
-                    .placeholder("Filter")
-                    .auto_focus(true),
-                ),
             )
-            .child(dynamic(move || {
-                let typed = filter.get();
-                let shown = matching(&options, &typed);
-                if shown.is_empty() {
-                    return view()
-                        .test_id(&no_match_id)
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .child(
-                            text(format!("Nothing matches \u{201c}{}\u{201d}.", typed.trim()))
-                                .text_size(px(12.0))
-                                .text_color(palette::text_muted()),
-                        )
-                        .into_element();
-                }
-                form.grouped_rows(&field_for_rows, &shown, &current)
-            }))
             .into_element()
-    }
-
-    /// `options` under their groups' headings, a check beside `current`.
-    fn grouped_rows(
-        self: &Rc<Self>,
-        field: &Field,
-        options: &[&SelectChoice],
-        current: &str,
-    ) -> AnyElement {
-        let mut rows = view();
-        for (group, members) in grouped(options) {
-            if let Some(group) = group {
-                rows = rows.child(
-                    view().px(px(12.0)).pt(px(8.0)).pb(px(4.0)).child(
-                        text(group)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_muted()),
-                    ),
-                );
-            }
-            for option in members {
-                rows = rows.child(self.option_row(field, option, option.value == current));
-            }
-        }
-        rows.into_element()
-    }
-
-    /// One option of a pop-up list: a check beside the chosen one, its label, its description at
-    /// the right. Too long to sit side by side, the label and the description share the row and
-    /// each wraps in its part.
-    fn option_row(
-        self: &Rc<Self>,
-        field: &Field,
-        option: &SelectChoice,
-        selected: bool,
-    ) -> nsh_base::ButtonElement {
-        let open = self.state.open_choice;
-        let on_change = self.on_change.clone();
-        let id = field.id.clone();
-        let value = option.value.clone();
-        let mut row = button()
-            .test_id(&self.id(&format!("{}-option-{}", field.id, option.value)))
-            .accessibility_label(option.label.clone())
-            .on_press(move || {
-                open.set(None);
-                on_change(&id, Some(Value::String(value.clone())));
-            })
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(7.0))
-            .hover(|s| s.bg(palette::subtle_surface_bg()))
-            .active(|s| s.opacity(0.8))
-            .child(view().w(px(14.0)).child(when(
-                move || selected,
-                || icons::check(palette::nav_active_bg()),
-            )))
-            .child(
-                text(option.label.clone())
-                    .shrink_and_wrap()
-                    .text_size(px(12.5))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(palette::text_primary()),
-            );
-        if let Some(description) = &option.description {
-            row = row.child(view().flex_1()).child(
-                text(description.clone())
-                    .shrink_and_wrap()
-                    .text_right()
-                    .text_size(px(11.5))
-                    .text_color(palette::text_muted()),
-            );
-        }
-        row
-    }
-
-    /// A pop-up of Bruk's secrets, by name. The field keeps the picked secret's reference; one
-    /// that no longer names a secret (it was deleted) says so.
-    fn secret_field(
-        self: &Rc<Self>,
-        field: &Field,
-        placeholder: Option<&str>,
-        value: Option<&Value>,
-        note: Option<Note>,
-    ) -> AnyElement {
-        let current = value.and_then(Value::as_str).unwrap_or_default().to_owned();
-        let picked = self
-            .secret_choices
-            .iter()
-            .find(|choice| choice.value == current);
-        let (shown, missing) = match picked {
-            Some(choice) => (choice.label.clone(), false),
-            None if current.is_empty() => (
-                placeholder
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| "Choose a secret\u{2026}".to_owned()),
-                false,
-            ),
-            None => ("Secret not found".to_owned(), true),
-        };
-        let gone = missing.then(|| {
-            Note::Problem(format!(
-                "The secret picked for {} isn\u{2019}t in Bruk any more. Pick another.",
-                field.label
-            ))
-        });
-        let note = match note {
-            Some(Note::Problem(problem)) => Some(Note::Problem(problem)),
-            hint => gone.or(hint),
-        };
-        let open = self.state.open_choice;
-        let key = self.key(&field.id);
-        let pop_up = button()
-            .test_id(&self.id(&field.id))
-            .accessibility_label(field.label.clone())
-            .disabled(self.disabled)
-            .on_press(self.toggle_pop_up(key.clone()))
-            // Shrinks to the room its row gives it, cutting the secret's name, and its icons stay
-            // whole.
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(5.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::control_bg())
-            .hover(|s| s.bg(palette::subtle_surface_bg()))
-            .active(|s| s.opacity(0.8))
-            .disabled_style(|s| s.opacity(0.5))
-            .child(icons::lock_permission(palette::text_muted()))
-            .child(
-                text(shown)
-                    .shrink_and_truncate()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if missing {
-                        palette::warning_text()
-                    } else {
-                        palette::text_primary()
-                    }),
-            )
-            .child(icons::caret_down(palette::text_muted()));
-
-        let form = self.clone();
-        let field_for_list = field.clone();
-        let list_key = key.clone();
-        view()
-            .child(field_row(field, pop_up, view(), note, self.control_place()))
-            .child(when(
-                move || open.get().as_deref() == Some(list_key.as_str()),
-                move || form.secret_list(&field_for_list, &current),
-            ))
-            .into_element()
-    }
-
-    fn secret_list(self: &Rc<Self>, field: &Field, current: &str) -> AnyElement {
-        let open = self.state.open_choice;
-        let mut list = view()
-            .mx(px(16.0))
-            .mb(px(12.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_inset_bg())
-            .overflow_hidden();
-        if self.secret_choices.is_empty() {
-            list = list.child(
-                view().px(px(12.0)).py(px(9.0)).child(
-                    text("Bruk has no secrets to pick yet. Add one in Settings \u{203a} Secrets.")
-                        .text_size(px(12.0))
-                        .text_color(palette::text_muted()),
-                ),
-            );
-        }
-        list = list.child(self.option_rows(field, self.secret_choices.clone(), current));
-        if !current.is_empty() && !field.required {
-            let on_change = self.on_change.clone();
-            let id = field.id.clone();
-            list = list.child(card_divider()).child(
-                button()
-                    .test_id(&self.id(&format!("{}-none", field.id)))
-                    .accessibility_label("None")
-                    .on_press(move || {
-                        open.set(None);
-                        on_change(&id, None);
-                    })
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .hover(|s| s.bg(palette::subtle_surface_bg()))
-                    .active(|s| s.opacity(0.8))
-                    .child(view().w(px(14.0)))
-                    .child(
-                        text("None")
-                            .text_size(px(12.5))
-                            .text_color(palette::text_primary()),
-                    ),
-            );
-        }
-        if let Some(manage) = self.on_manage_secrets.clone() {
-            list = list.child(card_divider()).child(
-                view().px(px(12.0)).py(px(8.0)).flex_row().child(
-                    secondary_button("Manage Secrets\u{2026}".to_owned(), move || {
-                        open.set(None);
-                        manage();
-                    })
-                    .test_id(&self.id(&format!("{}-manage", field.id))),
-                ),
-            );
-        }
-        list.into_element()
     }
 
     /// A one-line text box, with Save while what's typed differs from what's saved (and Choose…
     /// for paths). The box is [`TEXT_BOX_WIDTH`] wide where there's room and shrinks where there
     /// isn't, and the buttons stay whole beside it.
-    fn inline_text_control(self: &Rc<Self>, field: &Field, value: Option<&Value>) -> AnyElement {
+    fn inline_text_control(
+        self: &Rc<Self>,
+        field: &Field,
+        value: Option<&Value>,
+        details: ElementRef,
+    ) -> AnyElement {
         let saved = text_of(&field.kind, value);
         let key = self.key(&field.id);
         let drafts = self.state.drafts;
@@ -914,29 +697,58 @@ impl SettingsForm {
                 .map(|default| text_of(&field.kind, Some(default)))
                 .unwrap_or_default(),
         };
-        let mut box_ = text_box(self.id(&field.id), field.label.clone())
-            .value(move || {
-                drafts
-                    .with(|d| d.get(&value_key).cloned())
-                    .unwrap_or_else(|| shown.clone())
+        let read = move || {
+            drafts
+                .with(|d| d.get(&value_key).cloned())
+                .unwrap_or_else(|| shown.clone())
+        };
+        let change = move |next| {
+            drafts.update(|d| {
+                d.insert(change_key.clone(), next);
             })
-            .on_change(move |text: &str| {
-                drafts.update(|d| {
-                    d.insert(change_key.clone(), text.to_owned());
+        };
+        let bounds = match field.kind {
+            FieldKind::Integer { min, max } => Some((min.map(|n| n as f64), max.map(|n| n as f64))),
+            FieldKind::Number { min, max } => Some((min, max)),
+            _ => None,
+        };
+        let box_ = if let Some((min, max)) = bounds {
+            let number = computed(move || read().parse::<f64>().ok());
+            number_input(field.label.clone())
+                .accessibility_described_by(details)
+                .test_id(&self.id(&field.id))
+                .value(move || number.get())
+                // Steps stop at the schema bounds. Keep an out-of-range typed
+                // draft until Save can explain the problem instead of silently
+                // changing it to a different, valid number on blur or Enter.
+                .min(move || min.map(|m| number.get().map_or(m, |n| n.min(m))))
+                .max(move || max.map(|m| number.get().map_or(m, |n| n.max(m))))
+                .on_change(move |next: &Option<f64>| {
+                    change(next.map(|n| n.to_string()).unwrap_or_default())
                 })
-            })
-            .on_submit(move |_: &str| submit())
-            .placeholder(placeholder)
-            .w(px(TEXT_BOX_WIDTH))
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .disabled(self.disabled);
-        if matches!(
-            field.kind,
-            FieldKind::Path { .. } | FieldKind::Integer { .. } | FieldKind::Number { .. }
-        ) {
-            box_ = box_.app_class("font-mono");
-        }
+                .on_submit(move |_: &Option<f64>| submit())
+                .placeholder(placeholder)
+                .w(px(TEXT_BOX_WIDTH))
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .disabled(self.disabled)
+                .into_element()
+        } else {
+            let mut input = text_box(self.id(&field.id), field.label.clone())
+                .accessibility_described_by(move || Some(details))
+                .value(read)
+                .on_change(move |text: &str| change(text.to_owned()))
+                .on_submit(move |_: &str| submit())
+                .placeholder(placeholder)
+                .w(px(TEXT_BOX_WIDTH))
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .disabled(self.disabled);
+            if matches!(field.kind, FieldKind::Path { .. }) {
+                input = input.app_class("font-mono");
+            }
+            input.into_element()
+        };
         let mut row = view()
             .flex_shrink(1.0)
             .min_w(px(0.0))
@@ -1110,25 +922,39 @@ impl SettingsForm {
     }
 }
 
-/// The options with `typed` in their label, value, description or group, ignoring case and the
-/// spaces around it; all of them while nothing is typed.
-fn matching<'a>(options: &'a [SelectChoice], typed: &str) -> Vec<&'a SelectChoice> {
-    let typed = typed.trim().to_lowercase();
-    options
-        .iter()
-        .filter(|option| {
-            typed.is_empty()
-                || [
-                    Some(&option.label),
-                    Some(&option.value),
-                    option.description.as_ref(),
-                    option.group.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|text| text.to_lowercase().contains(&typed))
-        })
-        .collect()
+/// The native combobox filters titles. Include matching metadata while
+/// searching, keeping the selected title short when the popup closes.
+/// A secret's opaque reference is only ever used as its selection key.
+fn choice_items(options: &[SelectChoice], typed: &str, secret: bool) -> Vec<SelectItem> {
+    let needle = typed.trim().to_lowercase();
+    let mut items = Vec::new();
+    let all = options.iter().collect::<Vec<_>>();
+    for (group, members) in grouped(&all) {
+        for option in members {
+            let Some(matched) = [
+                Some(&option.label),
+                option.description.as_ref(),
+                group.as_ref(),
+                (!secret).then_some(&option.value),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|title| title.to_lowercase().contains(&needle)) else {
+                continue;
+            };
+            let title = if matched == &option.label {
+                option.label.clone()
+            } else {
+                format!("{} · {matched}", option.label)
+            };
+            let mut item = SelectItem::new(option.value.clone(), title);
+            if let Some(group) = &group {
+                item = item.group(group.clone());
+            }
+            items.push(item);
+        }
+    }
+    items
 }
 
 /// `options` by group, in the order each group first appears, ungrouped options first.
@@ -1288,6 +1114,7 @@ fn field_row(
     error: impl IntoElement,
     note: Option<Note>,
     place: ControlPlace,
+    details: ElementRef,
 ) -> AnyElement {
     let mut left = view().gap(px(2.0)).child(
         text(field.label.clone())
@@ -1330,13 +1157,20 @@ fn field_row(
         ),
     };
     // The error and the note are one child, so a field with neither is as tall as it was.
-    row.child(view().child(error).child(note_text(note)))
-        .into_element()
+    row.child(
+        view()
+            .element_ref(&details)
+            .child(error)
+            .child(note_text(note)),
+    )
+    .into_element()
 }
 
 fn note_text(note: Option<Note>) -> AnyElement {
     match note {
         Some(Note::Problem(problem)) => text(problem)
+            .role(AccessibilityRole::Alert)
+            .accessibility_live_region(|| nsh_core::LiveRegion::Assertive)
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette::destructive_text())
@@ -1475,14 +1309,13 @@ pub fn notice_banner(notice: &Notice, test_id: &str) -> impl IntoElement {
     }
     if let Some(link) = &notice.link {
         let url = link.url.clone();
+        let valid = url.starts_with("https://") || url.starts_with("http://");
         body = body.child(
-            button()
+            nsh_base::link()
+                .focus_visible(crate::controls::focus_ring)
+                .disabled(!valid)
+                .href(valid.then(|| SharedString::from(url)))
                 .accessibility_label(link.label.clone())
-                .on_press(move || {
-                    if url.starts_with("https://") || url.starts_with("http://") {
-                        drop(nsh_core::element::open_url(url.clone()));
-                    }
-                })
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
@@ -1528,8 +1361,8 @@ mod tests {
             SelectChoice::new("opus", "Opus"),
         ];
         for (typed, expected) in [
-            ("", vec!["acme.MKT", "acme.OPS", "sonnet", "opus"]),
-            ("   ", vec!["acme.MKT", "acme.OPS", "sonnet", "opus"]),
+            ("", vec!["acme.MKT", "acme.OPS", "opus", "sonnet"]),
+            ("   ", vec!["acme.MKT", "acme.OPS", "opus", "sonnet"]),
             // The label, whatever its case, and with spaces around what's typed.
             ("market", vec!["acme.MKT"]),
             (" OPUS ", vec!["opus"]),
@@ -1543,7 +1376,27 @@ mod tests {
             ("on", vec!["acme.OPS", "sonnet"]),
             ("nothing like it", vec![]),
         ] {
-            assert_eq!(values(&matching(&options, typed)), expected, "{typed:?}");
+            let items = choice_items(&options, typed, false);
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|item| item.value.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_ids_are_only_selection_keys() {
+        let options = [SelectChoice::new("secret-reference", "Deploy token").with_group("Keys")];
+        assert!(choice_items(&options, "secret-reference", true).is_empty());
+        for search in ["", "deploy", "keys"] {
+            let choices = choice_items(&options, search, true);
+            assert_eq!(choices.len(), 1);
+            assert_eq!(choices[0].value.as_str(), "secret-reference");
+            assert!(!choices[0].title.contains("secret-reference"));
         }
     }
 

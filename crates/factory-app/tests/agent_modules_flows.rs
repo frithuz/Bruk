@@ -562,6 +562,14 @@ impl AgentProvider for FakeAgent {
                         .with_default(5000),
                     )
                     .with_item(Field::new(
+                        "threshold",
+                        "Threshold",
+                        FieldKind::Number {
+                            min: Some(-1.0),
+                            max: Some(1.0),
+                        },
+                    ))
+                    .with_item(Field::new(
                         "env_excludes",
                         "Hidden variables",
                         FieldKind::StringList,
@@ -1299,7 +1307,6 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
         "A warning from the module",
         "Defaults",
         "Used unless a step or chat chooses otherwise.",
-        "Opus",
         "Fast mode",
         "Node.js",
         "v22.0.0",
@@ -1312,6 +1319,12 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
     assert_no_cli_wording(&app);
     assert!(!app.shows("Gateway URL"), "hidden until the gateway is on");
 
+    assert_eq!(
+        app.screen()
+            .input_text("id:prefs-claude-setting-model")
+            .unwrap(),
+        Some("Opus")
+    );
     // A choice, grouped and with what each option is for.
     press_for(
         &mut app,
@@ -1327,11 +1340,8 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
         .unwrap();
 
     // A model the list doesn't have can be typed in.
-    press_for(
-        &mut app,
-        "id:prefs-claude-setting-model",
-        "id:prefs-claude-setting-model-custom",
-    );
+    app.wait_for("id:prefs-claude-setting-model-custom")
+        .unwrap();
     app.type_text("id:prefs-claude-setting-model-custom", "claude-test-9")
         .unwrap();
     app.press("id:prefs-claude-setting-model-custom-use")
@@ -1349,20 +1359,36 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
     wait_for_saved(&mut app, &fake, "fast", json!(true));
 
     // Typed values are checked against the field before they're saved.
-    app.clear("id:prefs-claude-setting-mcp_timeout_ms").unwrap();
-    app.type_text("id:prefs-claude-setting-mcp_timeout_ms", "50")
-        .unwrap();
+    let timeout = "role:spinbutton[Start timeout (ms)]";
+    app.clear(timeout).unwrap();
+    app.type_text(timeout, "50").unwrap();
     app.press("id:prefs-claude-setting-mcp_timeout_ms-save")
         .unwrap();
     app.wait_for_within("Start timeout (ms) has to be at least 1000", WAIT)
         .unwrap();
     assert_eq!(fake.saved().get("mcp_timeout_ms"), None);
-    app.clear("id:prefs-claude-setting-mcp_timeout_ms").unwrap();
-    app.type_text("id:prefs-claude-setting-mcp_timeout_ms", "8000")
-        .unwrap();
-    app.submit("id:prefs-claude-setting-mcp_timeout_ms")
-        .unwrap();
+    assert!(
+        app.screen()
+            .accessibility_described_by(timeout)
+            .unwrap()
+            .is_some()
+    );
+    app.clear(timeout).unwrap();
+    app.type_text(timeout, "8000").unwrap();
+    app.submit(timeout).unwrap();
     wait_for_saved(&mut app, &fake, "mcp_timeout_ms", json!(8000));
+
+    // An optional decimal can be set and then cleared without inventing a zero.
+    let threshold = "role:spinbutton[Threshold]";
+    assert_eq!(app.screen().input_text(threshold).unwrap(), Some(""));
+    app.type_text(threshold, "-0.25").unwrap();
+    app.submit(threshold).unwrap();
+    wait_for_saved(&mut app, &fake, "threshold", json!(-0.25));
+    app.clear(threshold).unwrap();
+    app.submit(threshold).unwrap();
+    wait_until(&mut app, "threshold cleared", || {
+        !fake.saved().contains_key("threshold")
+    });
 
     // A list, one per line.
     app.type_text(
@@ -4199,14 +4225,12 @@ fn data_centers_listed(app: &Headless) -> Vec<&'static str> {
 }
 
 /// A pop-up with many choices starts with a filter box that narrows it as people type, for a
-/// module's choice and for Bruk's secrets alike, and a short one has none (BRUK-200).
+/// module's choice and for Bruk's secrets alike (BRUK-200).
 #[test]
 fn a_long_pop_up_narrows_its_choices_to_what_is_typed() {
     const REGION: &str = "id:prefs-module-acme-webhook-setting-region";
     const CENTER: &str = "id:prefs-module-acme-webhook-setting-datacenter";
-    const FILTER: &str = "id:prefs-module-acme-webhook-setting-datacenter-filter";
     const TOKEN: &str = "id:prefs-module-acme-webhook-setting-token";
-    const TOKEN_FILTER: &str = "id:prefs-module-acme-webhook-setting-token-filter";
     let fake = Fake::ready();
     let _modules = with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
@@ -4254,46 +4278,47 @@ fn a_long_pop_up_narrows_its_choices_to_what_is_typed() {
     app.wait_for_within("id:prefs-module-acme-webhook-setting-section-hook", WAIT)
         .unwrap();
 
-    // Two regions are listed as they are, with no box to filter them.
+    // A short list uses the same native combobox. Escape preserves the current choice.
     press_for(&mut app, REGION, &option("region", "us"));
     assert!(app.screen().matches(&option("region", "eu")).unwrap());
-    assert!(
-        !app.screen()
-            .matches("id:prefs-module-acme-webhook-setting-region-filter")
-            .unwrap()
+    assert_eq!(
+        app.screen().input_text("role:combobox[Region]").unwrap(),
+        Some("Europe")
     );
-    app.press(REGION).unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("escape").unwrap();
     app.wait_for_gone(&option("region", "us"), WAIT).unwrap();
+    assert_eq!(app.screen().input_text(REGION).unwrap(), Some("Europe"));
 
-    // Nine data centers start with an empty filter box above them all.
-    press_for(&mut app, CENTER, FILTER);
-    assert_eq!(app.screen().input_text(FILTER).unwrap(), Some(""));
+    // The data center input opens its list and its selection is initially blank.
+    press_for(&mut app, CENTER, &option("datacenter", "fra"));
+    assert_eq!(app.screen().input_text(CENTER).unwrap(), Some(""));
     assert_eq!(data_centers_listed(&app).len(), DATA_CENTERS.len());
 
     // Typing narrows them to the ones with the text in their label, value, description or group,
     // ignoring case, under the headings of the groups still listed.
-    app.type_text(FILTER, "asia").unwrap();
+    app.type_text(CENTER, "asia").unwrap();
     app.wait_for_gone(&option("datacenter", "fra"), WAIT)
         .unwrap();
     assert_eq!(data_centers_listed(&app), ["nrt", "sin", "syd"]);
     assert!(app.screen().shows("Asia Pacific"));
     assert!(!app.screen().shows("Americas"));
     for (typed, listed) in [
-        ("TORON", vec!["yyz"]),
+        ("  TORON  ", vec!["yyz"]),
         ("lhr", vec!["lhr"]),
         ("oceania", vec!["syd"]),
         ("americas", vec!["iad", "sfo", "yyz"]),
     ] {
-        app.clear(FILTER).unwrap();
-        app.type_text(FILTER, typed).unwrap();
+        app.clear(CENTER).unwrap();
+        app.type_text(CENTER, typed).unwrap();
         wait_for_screen(&mut app, &format!("{typed:?} to list {listed:?}"), |app| {
             data_centers_listed(app) == listed
         });
     }
 
     // With nothing matching, the list says so, and the box for another value stays below it.
-    app.clear(FILTER).unwrap();
-    app.type_text(FILTER, "atlantis").unwrap();
+    app.clear(CENTER).unwrap();
+    app.type_text(CENTER, "atlantis").unwrap();
     app.wait_for_within("Nothing matches \u{201c}atlantis\u{201d}.", WAIT)
         .unwrap();
     assert!(data_centers_listed(&app).is_empty());
@@ -4309,16 +4334,19 @@ fn a_long_pop_up_narrows_its_choices_to_what_is_typed() {
     );
 
     // A filtered choice is picked as any choice is: saved, and the list closes.
-    app.clear(FILTER).unwrap();
-    app.type_text(FILTER, "tok").unwrap();
+    app.clear(CENTER).unwrap();
+    app.type_text(CENTER, "tok").unwrap();
     app.wait_for_gone(
         "id:prefs-module-acme-webhook-setting-datacenter-no-match",
         WAIT,
     )
     .unwrap();
     app.press(&option("datacenter", "nrt")).unwrap();
-    app.wait_for_gone(FILTER, WAIT).unwrap();
-    app.wait_for_within("Tokyo", WAIT).unwrap();
+    app.wait_for_gone(&option("datacenter", "nrt"), WAIT)
+        .unwrap();
+    wait_for_screen(&mut app, "Tokyo selected", |app| {
+        app.screen().input_text(CENTER).unwrap() == Some("Tokyo")
+    });
     let mut read_back = false;
     for _ in 0..10 {
         app.press("id:prefs-module-acme-webhook-setting-action-reload")
@@ -4337,18 +4365,19 @@ fn a_long_pop_up_narrows_its_choices_to_what_is_typed() {
     );
 
     // Opened again, the filter is empty and lists every data center.
-    press_for(&mut app, CENTER, FILTER);
-    assert_eq!(app.screen().input_text(FILTER).unwrap(), Some(""));
+    press_for(&mut app, CENTER, &option("datacenter", "fra"));
+    assert_eq!(app.screen().input_text(CENTER).unwrap(), Some("Tokyo"));
     assert_eq!(data_centers_listed(&app).len(), DATA_CENTERS.len());
     // What's typed in one pop-up's filter isn't in the next one's, nor in its own once reopened.
-    app.type_text(FILTER, "syd").unwrap();
+    app.type_text(CENTER, "syd").unwrap();
     app.wait_for_gone(&option("datacenter", "fra"), WAIT)
         .unwrap();
 
     // Bruk's secrets narrow the same way, by name.
-    press_for(&mut app, TOKEN, TOKEN_FILTER);
-    assert!(!app.screen().matches(FILTER).unwrap());
-    assert_eq!(app.screen().input_text(TOKEN_FILTER).unwrap(), Some(""));
+    app.press_key("escape").unwrap();
+    press_for(&mut app, TOKEN, &option("token", &secrets[0].id));
+    assert!(!app.screen().matches(&option("datacenter", "syd")).unwrap());
+    assert_eq!(app.screen().input_text(TOKEN).unwrap(), Some(""));
     let listed = |app: &Headless| -> Vec<String> {
         secrets
             .iter()
@@ -4357,18 +4386,29 @@ fn a_long_pop_up_narrows_its_choices_to_what_is_typed() {
             .collect()
     };
     assert_eq!(listed(&app).len(), secrets.len());
-    app.type_text(TOKEN_FILTER, "deploy").unwrap();
+    app.type_text(TOKEN, "deploy").unwrap();
     wait_for_screen(&mut app, "the deploy keys alone to be listed", |app| {
         listed(app) == ["DEPLOY_KEY", "DEPLOY_KEY_STAGING"]
     });
     let staging = &secrets[2];
     app.press(&option("token", &staging.id)).unwrap();
-    app.wait_for_gone(TOKEN_FILTER, WAIT).unwrap();
-    app.wait_for_within("DEPLOY_KEY_STAGING", WAIT).unwrap();
+    app.wait_for_gone(&option("token", &staging.id), WAIT)
+        .unwrap();
+    wait_for_screen(&mut app, "staging selected", |app| {
+        app.screen().input_text(TOKEN).unwrap() == Some("DEPLOY_KEY_STAGING")
+    });
+
+    // Clearing an optional secret is a list action reachable by keyboard.
+    press_for(&mut app, TOKEN, "role:option[None]");
+    app.type_text(TOKEN, "None").unwrap();
+    app.press_key("enter").unwrap();
+    wait_for_screen(&mut app, "token cleared", |app| {
+        app.screen().input_text(TOKEN).unwrap() == Some("")
+    });
 
     // And the data centers, opened again, list them all.
-    press_for(&mut app, CENTER, FILTER);
-    assert_eq!(app.screen().input_text(FILTER).unwrap(), Some(""));
+    press_for(&mut app, CENTER, &option("datacenter", "fra"));
+    assert_eq!(app.screen().input_text(CENTER).unwrap(), Some("Tokyo"));
     assert_eq!(data_centers_listed(&app).len(), DATA_CENTERS.len());
 }
 
@@ -9184,6 +9224,11 @@ fn a_long_module_homepage_is_cut_in_its_middle_inside_the_about_card() {
         "id:prefs-module-acme-deploys-homepage",
     );
     app.wait_for_within(link, WAIT).unwrap();
+    assert!(
+        app.screen()
+            .matches(&format!("{card} >> role:link"))
+            .unwrap()
+    );
     resize_settings(&mut app, 760.0);
     let layout = Layout::of(app.screen());
 

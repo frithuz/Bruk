@@ -2,7 +2,7 @@
 //! strip, starter template cards, inline create/import drawers, and right-hand workflow inspector
 //! matching `12 Workflows.png`.
 
-use factory_ui_common::controls::{button, focus_ring, input, segment, select};
+use factory_ui_common::controls::{button, checkbox, focus_ring, input, segment, select};
 use factory_workflows::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, UnloadedDefinition, WorkflowNowTone,
     WorkflowOverviewEntry, WorkflowRecentRun, WorkflowStepGroup, WorkflowStepPreview,
@@ -387,6 +387,25 @@ fn sort_dropdown() -> impl IntoElement {
 
 // --- Inline Create & Import Drawers -----------------------------------------------------
 
+fn draft_checkbox(id: &'static str, draft: Signal<bool>) -> impl IntoElement {
+    checkbox(
+        move || draft.get(),
+        move || draft.set(!draft.get_untracked()),
+    )
+    .test_id(id)
+    .accessibility_label("Draft")
+    .flex_row()
+    .items_center()
+    .gap(px(6.0))
+    .py(px(5.0))
+    .child(
+        text("Draft")
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::text_secondary()),
+    )
+}
+
 fn new_workflow_drawer(
     name: Signal<String>,
     desc: Signal<String>,
@@ -438,29 +457,7 @@ fn new_workflow_drawer(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(
-                    button()
-                        .test_id("wfo-new-draft-toggle")
-                        .on_press(move || is_draft.set(!is_draft.get_untracked()))
-                        .px(px(9.0))
-                        .py(px(5.0))
-                        .rounded(px(6.5))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::subtle_surface_bg())
-                        .child(
-                            text(move || {
-                                if is_draft.get() {
-                                    "Status: Draft"
-                                } else {
-                                    "Status: Published"
-                                }
-                            })
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text_secondary()),
-                        ),
-                )
+                .child(draft_checkbox("wfo-new-draft-toggle", is_draft))
                 .child(
                     view()
                         .flex_row()
@@ -1397,29 +1394,7 @@ fn inspector_edit_card(
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
-                .child(
-                    button()
-                        .test_id("wfo-edit-draft-toggle")
-                        .on_press(move || edit_is_draft.set(!edit_is_draft.get_untracked()))
-                        .px(px(8.0))
-                        .py(px(4.5))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .child(
-                            text(move || {
-                                if edit_is_draft.get() {
-                                    "Draft"
-                                } else {
-                                    "Published"
-                                }
-                            })
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text_secondary()),
-                        ),
-                )
+                .child(draft_checkbox("wfo-edit-draft-toggle", edit_is_draft))
                 .child(
                     view()
                         .flex_row()

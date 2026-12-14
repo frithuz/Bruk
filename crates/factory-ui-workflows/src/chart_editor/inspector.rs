@@ -107,7 +107,7 @@ fn workflow(editor: &Editor) -> AnyElement {
     let mut form = view()
         .gap(px(9.))
         .child(field(editor, "/meta/bruk/name", "Display name", Type::Text))
-        .child(toggle("/meta/bruk/draft", "Draft", meta.draft));
+        .child(toggle("/meta/bruk/draft", "Draft", Some(meta.draft)));
     for (field_name, caption) in [
         ("max_parallel_steps", "Parallel steps"),
         ("max_concurrent_subagents", "Concurrent subagents"),
@@ -130,14 +130,22 @@ fn workflow(editor: &Editor) -> AnyElement {
             .gap(px(7.))
             .child(title(name))
             .child(field(editor, &child(&at, "type"), "Type", Type::Text))
-            .child(toggle(&child(&at, "required"), "Required", param.required))
+            .child(
+                toggle(&child(&at, "required"), "Required", Some(param.required))
+                    .accessibility_label(format!("Required for {name}")),
+            )
             .child(field(
                 editor,
                 &child(&at, "description"),
                 "Description",
                 Type::Text,
             ))
-            .child(field(editor, &child(&at, "default"), "Default", ty));
+            .child(field(
+                editor,
+                &child(&at, "default"),
+                &format!("Default for {name}"),
+                ty,
+            ));
         if param.default.is_some() {
             input = input.child(remove(&child(&at, "default"), "Remove default"));
         }
@@ -246,8 +254,15 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
                 if let Some(default) = &arg.default {
                     caption.push_str(&format!(" · default {default}"));
                 }
-                body = body.child(field(editor, &at, &caption, arg.port.value_type));
-                if arg.binding == factory_workflows::registry::Binding::Expression {
+                let expression = arg.binding == factory_workflows::registry::Binding::Expression;
+                body = body.child(typed_field(
+                    editor,
+                    &at,
+                    &caption,
+                    arg.port.value_type,
+                    expression,
+                ));
+                if expression {
                     body = body.child(regions::output_picker(editor, site, &at));
                 }
                 if !arg.port.description.is_empty() {

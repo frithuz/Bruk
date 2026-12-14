@@ -5,10 +5,11 @@ use factory_config::ProjectSettingsTab;
 use factory_github::{
     ProjectWorkQueue, UnmatchedIssue, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
 };
-use factory_ui_common::controls::button;
+use factory_ui_common::controls::{button, focus_ring, select};
 use nsh_base::text_view::{
     Inline, MarkdownPlugin, MarkdownPlugins, ParseContext, TextViewPart, TextViewParts, mdast,
 };
+use nsh_base::{SelectItem, SelectValue};
 use nsh_core::{LineHeight, prelude::*};
 
 use factory_store as store;
@@ -33,7 +34,6 @@ const ROW_TITLE_MIN_WIDTH: f32 = 120.0;
 
 /// Main Work Queue split view (board/list canvas on left, contextual inspector on right).
 pub fn work_queue_view() -> impl IntoElement {
-    let workflow_picker_open = signal(false);
     let filters = signal(QueueFilter::default());
     let project = computed(store::selected_project_id);
 
@@ -100,7 +100,7 @@ pub fn work_queue_view() -> impl IntoElement {
                 .child(dynamic(move || {
                     let labels = labels.get();
                     if has_filters.get() {
-                        Some(QueueFilter::controls(&labels, filters, filter, workflow_picker_open))
+                        Some(QueueFilter::controls(&labels, filters, filter))
                     } else {
                         None
                     }
@@ -147,10 +147,10 @@ pub fn work_queue_view() -> impl IntoElement {
                     } else {
                         body = match view_mode {
                             WorkQueueViewMode::Board => {
-                                body.child(board_view(&queue, &labels, selected_issue.as_ref(), workflow_picker_open))
+                                body.child(board_view(&queue, &labels, selected_issue.as_ref()))
                             }
                             WorkQueueViewMode::List => {
-                                body.child(list_view(&queue, &labels, selected_issue.as_ref(), workflow_picker_open))
+                                body.child(list_view(&queue, &labels, selected_issue.as_ref()))
                             }
                         };
                     }
@@ -163,7 +163,7 @@ pub fn work_queue_view() -> impl IntoElement {
                 .into_element()
         })))
         .child(when(store::work_queue_inspector_visible, move || {
-            inspector_panel(workflow_picker_open, filters)
+            inspector_panel(filters)
         }))
 }
 
@@ -372,12 +372,7 @@ impl QueueFilter {
             })
     }
 
-    fn controls(
-        labels: &QueueLabels,
-        filters: Signal<Self>,
-        filter: Memo<Self>,
-        picker: Signal<bool>,
-    ) -> View {
+    fn controls(labels: &QueueLabels, filters: Signal<Self>, filter: Memo<Self>) -> View {
         let group = || {
             nsh_base::toggle_group()
                 .axis(nsh_core::geometry::Axis::Horizontal)
@@ -408,7 +403,6 @@ impl QueueFilter {
                     label,
                     move || filter.with(|f| f.source == current),
                     move || {
-                        picker.set(false);
                         filters.set(Self {
                             source: id.clone(),
                             ..filter.get_untracked()
@@ -431,7 +425,6 @@ impl QueueFilter {
                     name,
                     move || filter.with(|f| f.kind == kind),
                     move || {
-                        picker.set(false);
                         filters.set(Self {
                             kind,
                             ..filter.get_untracked()
@@ -447,10 +440,7 @@ impl QueueFilter {
                 button()
                     .test_id("wq-filter-clear")
                     .accessibility_label("Clear filters")
-                    .on_press(move || {
-                        picker.set(false);
-                        filters.set(Self::default());
-                    })
+                    .on_press(move || filters.set(Self::default()))
                     .px(px(10.0))
                     .py(px(5.0))
                     .rounded(px(7.0))
@@ -594,18 +584,10 @@ fn work_action<F: Fn(&WorkKey) + 'static>(key: &WorkKey, action: F) -> impl Fn()
     move || action(&key)
 }
 
-fn select_item(key: &WorkKey, picker: Signal<bool>) -> impl Fn() + use<> {
-    work_action(key, move |key| {
-        picker.set(false);
-        store::select_work_queue_issue(key);
-    })
-}
-
 fn board_view(
     queue: &ProjectWorkQueue,
     labels: &QueueLabels,
     selected_issue: Option<&WorkKey>,
-    workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
     view()
         .flex_row()
@@ -621,21 +603,18 @@ fn board_view(
                     labels,
                     WorkQueueStage::ReadyForAgents,
                     selected_issue,
-                    workflow_picker_open,
                 ))
                 .child(lane_container(
                     queue,
                     labels,
                     WorkQueueStage::WorkedOn,
                     selected_issue,
-                    workflow_picker_open,
                 ))
                 .child(lane_container(
                     queue,
                     labels,
                     WorkQueueStage::Done,
                     selected_issue,
-                    workflow_picker_open,
                 )),
         )
         .child(view().flex_1().min_w(px(0.0)).child(lane_container(
@@ -643,14 +622,12 @@ fn board_view(
             labels,
             WorkQueueStage::InProgress,
             selected_issue,
-            workflow_picker_open,
         )))
         .child(view().flex_1().min_w(px(0.0)).child(lane_container(
             queue,
             labels,
             WorkQueueStage::NeedsYou,
             selected_issue,
-            workflow_picker_open,
         )))
 }
 
@@ -659,7 +636,6 @@ fn lane_container(
     labels: &QueueLabels,
     stage: WorkQueueStage,
     selected_issue: Option<&WorkKey>,
-    workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
     let items = queue.items_in_stage(stage);
     let count = items.len();
@@ -719,24 +695,14 @@ fn lane_container(
     } else {
         for item in items {
             let is_selected = selected_issue == Some(&item.work_key);
-            lane = lane.child(issue_card(
-                item,
-                labels.label(&item.work_key),
-                is_selected,
-                workflow_picker_open,
-            ));
+            lane = lane.child(issue_card(item, labels.label(&item.work_key), is_selected));
         }
     }
 
     lane
 }
 
-fn issue_card(
-    item: &WorkQueueItem,
-    label: Option<String>,
-    is_selected: bool,
-    workflow_picker_open: Signal<bool>,
-) -> impl IntoElement {
+fn issue_card(item: &WorkQueueItem, label: Option<String>, is_selected: bool) -> impl IntoElement {
     let work_id = work_id(&item.work_key);
     let stage = item.stage;
     let is_next_in_queue =
@@ -784,7 +750,7 @@ fn issue_card(
             accessible_reference(label.as_deref(), item.reference()),
             item.title
         ))
-        .on_press(select_item(&item.work_key, workflow_picker_open))
+        .on_press(work_action(&item.work_key, store::select_work_queue_issue))
         .gap(px(6.0))
         // A label too long for the room beside the reference shrinks its pill, which cuts it with
         // an ellipsis; the reference stays whole (BRUK-233).
@@ -845,7 +811,7 @@ fn issue_card(
         .pt(px(2.0))
         .child(
             button()
-                .on_press(select_item(&item.work_key, workflow_picker_open))
+                .on_press(work_action(&item.work_key, store::select_work_queue_issue))
                 .flex_1()
                 .min_w(px(0.0))
                 .child(match &wait {
@@ -885,7 +851,7 @@ fn issue_card(
             button()
                 .test_id(&review_id)
                 .accessibility_label("Review")
-                .on_press(select_item(&item.work_key, workflow_picker_open))
+                .on_press(work_action(&item.work_key, store::select_work_queue_issue))
                 .flex_shrink_0()
                 .px(px(9.5))
                 .py(px(4.0))
@@ -1016,7 +982,6 @@ fn list_view(
     queue: &ProjectWorkQueue,
     labels: &QueueLabels,
     selected_issue: Option<&WorkKey>,
-    workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
     let mut stack = view().gap(px(12.0));
 
@@ -1082,7 +1047,6 @@ fn list_view(
                     labels.label(&item.work_key),
                     is_selected,
                     is_last,
-                    workflow_picker_open,
                 ));
             }
         }
@@ -1098,7 +1062,6 @@ fn list_issue_row(
     label: Option<String>,
     is_selected: bool,
     is_last: bool,
-    workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
     let work_id = work_id(&item.work_key);
     let stage = item.stage;
@@ -1136,7 +1099,7 @@ fn list_issue_row(
                     accessible_reference(label.as_deref(), item.reference()),
                     item.title
                 ))
-                .on_press(select_item(&item.work_key, workflow_picker_open))
+                .on_press(work_action(&item.work_key, store::select_work_queue_issue))
                 .flex_1()
                 .min_w(px(0.0))
                 .flex_row()
@@ -1213,7 +1176,7 @@ fn list_issue_row(
                 )
                 .into_element(),
             WorkQueueStage::NeedsYou => button()
-                .on_press(select_item(&item.work_key, workflow_picker_open))
+                .on_press(work_action(&item.work_key, store::select_work_queue_issue))
                 .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(6.5))
@@ -1421,10 +1384,7 @@ fn unmatched_issue_row(
 
 // --- Right Inspector Panel --------------------------------------------------------------
 
-fn inspector_panel(
-    workflow_picker_open: Signal<bool>,
-    filters: Signal<QueueFilter>,
-) -> impl IntoElement {
+fn inspector_panel(filters: Signal<QueueFilter>) -> impl IntoElement {
     view()
         .test_id("wq-inspector-panel")
         .w(px(INSPECTOR_WIDTH))
@@ -1438,7 +1398,6 @@ fn inspector_panel(
                 .get()
                 .for_project(&store::active_project_settings())
                 .selection(&queue);
-            let picker_open = workflow_picker_open.get();
 
             let Some(item) = selected_issue.as_ref().and_then(|key| queue.work_item(key)) else {
                 return view()
@@ -1458,16 +1417,11 @@ fn inspector_panel(
                     .into_element();
             };
 
-            inspector_content(&queue, item, picker_open, workflow_picker_open).into_element()
+            inspector_content(&queue, item).into_element()
         })))
 }
 
-fn inspector_content(
-    queue: &ProjectWorkQueue,
-    item: &WorkQueueItem,
-    picker_open: bool,
-    workflow_picker_open: Signal<bool>,
-) -> impl IntoElement {
+fn inspector_content(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl IntoElement {
     let issue_url = item.issue_url.clone();
     let settings = store::active_project_settings();
     let labels = QueueLabels::new(&settings, queue);
@@ -1493,14 +1447,17 @@ fn inspector_content(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         );
-    if !issue_url.is_empty() {
+    // NSH also exposes the destination as a hyperlink and a hover hint.
+    // Apply the same scheme check as open_work_queue_issue_url before mounting it.
+    if issue_url.starts_with("https://") || issue_url.starts_with("http://") {
         heading_block = heading_block.child(
             view().flex_row().child(
-                button()
+                nsh_base::link()
+                    .href(issue_url)
+                    .open_with(nsh_base::LinkOpenWith::App)
+                    .focus_visible(focus_ring)
                     .accessibility_label(tracker_open_label.clone())
-                    .on_press(move || {
-                        store::open_work_queue_issue_url(&issue_url);
-                    })
+                    .on_open(|url: &SharedString| store::open_work_queue_issue_url(url))
                     .hover(|s| s.opacity(0.8))
                     .child(
                         view()
@@ -1678,12 +1635,7 @@ fn inspector_content(
     panel = panel.child(meta);
 
     // Stage-specific action buttons
-    panel = panel.child(inspector_actions(
-        queue,
-        item,
-        picker_open,
-        workflow_picker_open,
-    ));
+    panel = panel.child(inspector_actions(queue, item));
 
     if completed_in_tracker || item.stage == WorkQueueStage::WorkedOn {
         return panel;
@@ -1792,160 +1744,126 @@ fn starts_row(intake: Option<factory_types::IntakeId>) -> impl IntoElement {
     )
 }
 
-fn inspector_actions(
-    queue: &ProjectWorkQueue,
-    item: &WorkQueueItem,
-    picker_open: bool,
-    workflow_picker_open: Signal<bool>,
-) -> impl IntoElement {
-    let start_key = item.work_key.clone();
-    let skip_key = item.work_key.clone();
-
-    match item.stage {
-        WorkQueueStage::ReadyForAgents => {
-            let mut block = view()
+fn workflow_picker(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl IntoElement + use<> {
+    let key = item.work_key.clone();
+    let current = item.workflow_name.clone();
+    let options = queue
+        .workflows
+        .iter()
+        .map(|workflow| SelectItem::new(workflow.name.clone(), workflow.name.clone()))
+        .collect::<Vec<_>>();
+    select()
+        .test_id("wq-inspector-use-another-workflow")
+        .accessibility_label("Assign workflow")
+        .disabled(options.is_empty())
+        .disabled_style(|s| s.opacity(0.5))
+        .items(options)
+        .value(SelectValue::from(current.clone()))
+        .on_change(move |value: &Option<SharedString>| {
+            if let Some(name) = value.as_deref() {
+                store::reassign_work_queue_workflow(&key, name);
+            }
+        })
+        .cover(false)
+        .placement(Placement::Bottom)
+        .align(Align::Start)
+        .offset(px(4.0))
+        .popup_class("rounded-lg border border-border bg-popover p-1 shadow-md")
+        .popup_style(|s| s.w(px(250.)))
+        .item_class("rounded-md focus:bg-accent")
+        .render_item(move |entry: &nsh_base::SelectEntry| {
+            let is_current = entry.title.as_str() == current;
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
                 .gap(px(8.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                // Let a long name wrap beside the check (BRUK-233).
                 .child(
-                    view().flex_row().child(
+                    text(entry.title.clone())
+                        .shrink_and_wrap()
+                        .text_size(px(12.0))
+                        .font_weight(if is_current {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(palette::text_primary()),
+                )
+                .child(is_current.then(|| icons::check(palette::link_blue())))
+        })
+        .trigger(
+            view()
+                .px(px(11.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .child(
+                    text("Use Another Workflow...")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                ),
+        )
+}
+
+fn inspector_actions(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl IntoElement {
+    match item.stage {
+        WorkQueueStage::ReadyForAgents => view()
+            .gap(px(8.0))
+            .child(
+                view().flex_row().child(
+                    button()
+                        .test_id("wq-inspector-start-now")
+                        .accessibility_label("Start Now")
+                        .disabled(store::work_queue_item_wait(&item.work_key).is_some())
+                        .disabled_style(|s| s.opacity(0.45))
+                        .on_press(work_action(&item.work_key, store::start_work_queue_issue))
+                        .px(px(16.0))
+                        .py(px(7.0))
+                        .rounded(px(7.5))
+                        .bg(palette::nav_active_bg())
+                        .active(|s| s.opacity(0.8))
+                        .child(
+                            text("Start Now")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::nav_active_fg()),
+                        ),
+                ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(workflow_picker(queue, item))
+                    .child(
                         button()
-                            .test_id("wq-inspector-start-now")
-                            .accessibility_label("Start Now")
-                            .disabled(store::work_queue_item_wait(&item.work_key).is_some())
-                            .disabled_style(|s| s.opacity(0.45))
-                            .on_press(move || {
-                                workflow_picker_open.set(false);
-                                store::start_work_queue_issue(&start_key);
-                            })
-                            .px(px(16.0))
-                            .py(px(7.0))
-                            .rounded(px(7.5))
-                            .bg(palette::nav_active_bg())
+                            .test_id("wq-inspector-skip")
+                            .accessibility_label("Skip")
+                            .on_press(work_action(&item.work_key, store::skip_work_queue_issue))
+                            .px(px(11.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(palette::border_color())
+                            .bg(palette::control_bg())
+                            .hover(|s| s.bg(palette::subtle_surface_bg()))
                             .active(|s| s.opacity(0.8))
                             .child(
-                                text("Start Now")
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::nav_active_fg()),
+                                text("Skip")
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::text_primary()),
                             ),
                     ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            button()
-                                .test_id("wq-inspector-use-another-workflow")
-                                .accessibility_label("Use Another Workflow...")
-                                .on_press(move || workflow_picker_open.set(!picker_open))
-                                .px(px(11.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::control_bg())
-                                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                .active(|s| s.opacity(0.8))
-                                .child(
-                                    text("Use Another Workflow...")
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette::text_primary()),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .test_id("wq-inspector-skip")
-                                .accessibility_label("Skip")
-                                .on_press(move || {
-                                    workflow_picker_open.set(false);
-                                    store::skip_work_queue_issue(&skip_key);
-                                })
-                                .px(px(11.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::control_bg())
-                                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                .active(|s| s.opacity(0.8))
-                                .child(
-                                    text("Skip")
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette::text_primary()),
-                                ),
-                        ),
-                );
-
-            if picker_open {
-                let mut picker = view()
-                    .p(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(palette::border_color())
-                    .bg(palette::card_inset_bg())
-                    .gap(px(4.0))
-                    .child(
-                        text("Assign workflow")
-                            .px(px(6.0))
-                            .pb(px(2.0))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text_muted()),
-                    );
-
-                for wf in &queue.workflows {
-                    let wf_name = wf.name.clone();
-                    let wf_press = wf_name.clone();
-                    let key = item.work_key.clone();
-                    let is_current = item.workflow_name == wf_name;
-                    picker = picker.child(
-                        button()
-                            .on_press(move || {
-                                store::reassign_work_queue_workflow(&key, &wf_press);
-                                workflow_picker_open.set(false);
-                            })
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(if is_current {
-                                palette::subtle_surface_bg()
-                            } else {
-                                AdaptiveColor::TRANSPARENT
-                            })
-                            .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                            // A name too long for the inspector wraps beside the check, which
-                            // stays whole (BRUK-233).
-                            .child(
-                                text(wf_name)
-                                    .shrink_and_wrap()
-                                    .text_size(px(12.0))
-                                    .font_weight(if is_current {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(palette::text_primary()),
-                            )
-                            .child(if is_current {
-                                icons::check(palette::link_blue()).into_element()
-                            } else {
-                                view().into_element()
-                            }),
-                    );
-                }
-
-                block = block.child(picker);
-            }
-
-            block
-        }
+            ),
         WorkQueueStage::InProgress => view().flex_row().gap(px(8.0)).child(
             button()
                 .test_id("wq-inspector-stop")

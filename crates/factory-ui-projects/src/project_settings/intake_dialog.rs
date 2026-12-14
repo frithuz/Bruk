@@ -943,50 +943,50 @@ fn secondary_toggle(
     filters: Signal<Vec<IssueFilterClause>>,
     index: usize,
 ) -> impl IntoElement {
-    let test_id = test_id.to_owned();
-    dynamic(move || {
-        let is_negated = filters.with(|rows| rows.get(index).is_some_and(|row| row.negated));
-        button()
-            .test_id(&test_id)
-            .accessibility_label(if is_negated {
-                "Exclude matching work"
-            } else {
-                "Include matching work"
+    let is_negated = move || filters.with(|rows| rows.get(index).is_some_and(|row| row.negated));
+    nsh_base::toggle()
+        .test_id(test_id)
+        .accessibility_label("Exclude matching work")
+        .pressed(is_negated)
+        .focus_visible(factory_ui_common::controls::focus_ring)
+        .on_change(move |negated: &bool| {
+            filters.update(|rows| {
+                if let Some(row) = rows.get_mut(index) {
+                    row.negated = *negated;
+                }
             })
-            .on_press(move || {
-                filters.update(|rows| {
-                    if let Some(row) = rows.get_mut(index) {
-                        row.negated = !row.negated;
-                    }
-                })
-            })
-            .h(px(30.0))
-            .px(px(9.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(if is_negated {
+        })
+        .h(px(30.0))
+        .px(px(9.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(move || {
+            if is_negated() {
                 palette::destructive_text()
             } else {
                 palette::border_color()
-            })
-            .bg(if is_negated {
+            }
+        })
+        .bg(move || {
+            if is_negated() {
                 palette::card_selected_bg()
             } else {
                 palette::control_bg()
-            })
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(palette::subtle_surface_bg()))
-            .child(
-                text(if is_negated { "Not" } else { "Is" })
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_negated {
+            }
+        })
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .child(
+            text(move || if is_negated() { "Not" } else { "Is" })
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if is_negated() {
                         palette::destructive_text()
                     } else {
                         palette::text_secondary()
-                    }),
-            )
-            .into_element()
-    })
+                    }
+                }),
+        )
 }

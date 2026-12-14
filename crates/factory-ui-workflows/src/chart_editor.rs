@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use factory_module_api::steps::StepValueType as Type;
 use factory_store::{self as store, chart_editor as model};
-use factory_ui_common::controls::{button, input};
+use factory_ui_common::controls::{button, checkbox, input};
 use factory_ui_common::{
     held_back::{held_back_banner, notice_banner},
     run_form::run_form_card,
@@ -511,7 +511,56 @@ fn editor_input(
 }
 
 fn field(editor: &Editor, at: &str, caption: &str, ty: Type) -> AnyElement {
+    typed_field(editor, at, caption, ty, false)
+}
+
+fn typed_field(editor: &Editor, at: &str, caption: &str, ty: Type, expression: bool) -> AnyElement {
     let value = editor.document().authored().pointer(at);
+    let mut group = view().gap(px(4.));
+    if ty == Type::Bool && value.is_none_or(Value::is_boolean) {
+        // Unset is distinct from an explicit false, including for arguments
+        // whose default is true. Expressions remain editable as text.
+        let on = value.and_then(Value::as_bool);
+        let invalid = editor.errors().iter().any(|d| d.pointer == at);
+        if expression {
+            let editing = signal(false);
+            let at = at.to_owned();
+            let caption = caption.to_owned();
+            let key = at.clone();
+            let name = caption.clone();
+            group = group.child(
+                when(
+                    move || editing.get(),
+                    move || typed_input(&key, &name, ty, on.map(Value::Bool).as_ref()),
+                )
+                .otherwise(move || {
+                    view()
+                        .gap(px(4.))
+                        .child(toggle(&at, &caption, on).invalid(invalid))
+                        .child(action(
+                            &format!("wfe-expression{at}"),
+                            "Edit as expression",
+                            move || editing.set(true),
+                        ))
+                }),
+            );
+        } else {
+            group = group.child(toggle(at, caption, on).invalid(invalid));
+        }
+    } else {
+        group = group.child(typed_input(at, caption, ty, value));
+    }
+    for d in editor.errors().iter().filter(|d| d.pointer == at) {
+        group = group.child(
+            text(d.message.clone())
+                .text_size(px(11.))
+                .text_color(palette::warning_text()),
+        );
+    }
+    group.into_element()
+}
+
+fn typed_input(at: &str, caption: &str, ty: Type, value: Option<&Value>) -> AnyElement {
     let shown = match value {
         None => String::new(),
         Some(Value::String(s)) if ty != Type::Json || s.starts_with("{{") => s.clone(),
@@ -523,28 +572,24 @@ fn field(editor: &Editor, at: &str, caption: &str, ty: Type) -> AnyElement {
         || at.ends_with("/prompt")
         || shown.contains('\n')
         || matches!(ty, Type::Json | Type::StringList);
-    let mut group = view().gap(px(4.)).child(label(caption)).child(editor_input(
-        &id,
-        caption,
-        shown,
-        multiline,
-        move |e, next| {
-            let value = if ty == Type::Text || next.trim().starts_with("{{") {
-                json!(next)
-            } else {
-                serde_json::from_str(next).unwrap_or_else(|_| json!(next))
-            };
-            e.set(&key, value)
-        },
-    ));
-    for d in editor.errors().iter().filter(|d| d.pointer == at) {
-        group = group.child(
-            text(d.message.clone())
-                .text_size(px(11.))
-                .text_color(palette::warning_text()),
-        );
-    }
-    group.into_element()
+    view()
+        .gap(px(4.))
+        .child(label(caption))
+        .child(editor_input(
+            &id,
+            caption,
+            shown,
+            multiline,
+            move |e, next| {
+                let value = if ty == Type::Text || next.trim().starts_with("{{") {
+                    json!(next)
+                } else {
+                    serde_json::from_str(next).unwrap_or_else(|_| json!(next))
+                };
+                e.set(&key, value)
+            },
+        ))
+        .into_element()
 }
 
 fn remove(at: &str, caption: &str) -> ButtonElement {
@@ -554,11 +599,25 @@ fn remove(at: &str, caption: &str) -> ButtonElement {
     })
 }
 
-fn toggle(at: &str, caption: &str, on: bool) -> ButtonElement {
+fn toggle(at: &str, caption: &str, value: Option<bool>) -> nsh_base::CheckboxElement {
     let ptr = at.to_owned();
-    action(
-        &format!("wfe-toggle{at}"),
-        &format!("{} · {}", caption, if on { "On" } else { "Off" }),
-        move || model::edit(|e| e.set(&ptr, json!(!on))),
-    )
+    let on = value.unwrap_or(false);
+    let state = match value {
+        Some(true) => "On",
+        Some(false) => "Off",
+        None => "Not set",
+    };
+    checkbox(move || on, move || model::edit(|e| e.set(&ptr, json!(!on))))
+        .indeterminate(value.is_none())
+        .test_id(&format!("wfe-toggle{at}"))
+        .accessibility_label(caption.to_owned())
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(format!("{caption} · {state}"))
+                .shrink_and_wrap()
+                .text_size(px(12.0))
+                .text_color(palette::text_primary()),
+        )
 }

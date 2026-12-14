@@ -6,7 +6,9 @@ mod intake_dialog;
 use factory_config::{PreferencesTab, ProjectIntake, ProjectSettingsTab, SandboxRequestAnswer};
 use factory_module_api::issues::DEFAULT_TRUSTED_AUTHORS;
 use factory_types::{AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode};
-use factory_ui_common::controls::{button, checkbox, focus_ring, input, radio_option, radio_row};
+use factory_ui_common::controls::{
+    button, checkbox, focus_ring, input, integer_setting, number_input, radio_option, radio_row,
+};
 use factory_ui_common::{
     held_back::state_pill,
     secrets::{SecretUpdateDrafts, update_secret_button, update_secret_form},
@@ -727,70 +729,35 @@ fn pull_request_rows(
                         let current_pat_id = store::active_project_settings().github_pat_id;
                         let mut editor = view().pl(px(152.0)).gap(px(8.0));
                         if !existing_pats.is_empty() {
-                            // The tokens go on to more lines when they don't fit, so each can be
-                            // picked, and a token's label too long for a line of its own is cut
-                            // with an ellipsis.
-                            let mut picker = view()
-                                .test_id("ps-saved-tokens")
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    text("Saved tokens:")
-                                        .flex_shrink_0()
-                                        .text_size(px(11.5))
-                                        .text_color(palette::text_muted()),
-                                );
-                            for pat in existing_pats {
-                                let pid = pat.id.clone();
-                                let selected = current_pat_id.as_deref() == Some(pid.as_str());
-                                let expiry = pat.expiry_state(today);
-                                let label = match expiry.notice() {
-                                    Some(notice) => format!("{} \u{b7} {notice}", pat.name),
-                                    None => pat.name.clone(),
-                                };
-                                picker = picker.child(
-                                    button()
-                                        .test_id(&format!("ps-select-pat-{}", pat.name))
-                                        .on_press(move || {
-                                            store::select_project_github_pat(&pid);
-                                            draft_token.set(String::new());
-                                            token_editor_open.set(false);
-                                        })
-                                        .flex_shrink(1.0)
-                                        .min_w(px(0.0))
-                                        .px(px(8.0))
-                                        .py(px(3.5))
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(if selected {
-                                            palette::card_selected_border()
-                                        } else {
-                                            palette::border_color()
-                                        })
-                                        .bg(if selected {
-                                            palette::card_selected_bg()
-                                        } else {
-                                            palette::control_bg()
-                                        })
-                                        .child(
-                                            text(label)
-                                                .shrink_and_truncate()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if expiry.is_expired() {
-                                                    palette::destructive_text()
-                                                } else if expiry.is_soon() {
-                                                    palette::pill_warning_text()
-                                                } else if selected {
-                                                    palette::link_blue()
-                                                } else {
-                                                    palette::text_primary()
-                                                }),
-                                        ),
-                                );
-                            }
+                            // Names and expiry warnings are the only public metadata.
+                            // Never put a preview, token or Keychain value in a choice.
+                            let items = existing_pats
+                                .into_iter()
+                                .map(|pat| {
+                                    let label = match pat.expiry_state(today).notice() {
+                                        Some(notice) => format!("{} · {notice}", pat.name),
+                                        None => pat.name,
+                                    };
+                                    nsh_base::SelectItem::new(pat.id, label)
+                                })
+                                .collect();
+                            let selected = current_pat_id.map(SharedString::from);
+                            let picker = factory_ui_common::controls::choice_select(
+                                "Saved GitHub token",
+                                "Choose a saved token…",
+                                items,
+                                move || selected.clone(),
+                            )
+                            .test_id("ps-saved-tokens")
+                            .on_change(
+                                move |value: &Option<SharedString>| {
+                                    if let Some(id) = value {
+                                        store::select_project_github_pat(id);
+                                        draft_token.try_set(String::new());
+                                        token_editor_open.try_set(false);
+                                    }
+                                },
+                            );
                             editor = editor.child(picker);
                         }
                         editor.child(
@@ -1214,48 +1181,45 @@ fn trusted_authors_card(source: &factory_config::ProjectSource) -> impl IntoElem
         ))
 }
 
-fn runs_at_once_row(limit: u32) -> impl IntoElement {
+fn runs_at_once_row() -> impl IntoElement {
     setting_row(
         "Runs at once for this project",
         "Maximum parallel workflow runs scheduled in this repository.",
-        stepper_control(
-            limit.to_string(),
-            "Decrease project concurrent runs",
-            "Increase project concurrent runs",
-            || store::step_project_max_concurrent_runs(-1),
-            || store::step_project_max_concurrent_runs(1),
+        integer_setting(
+            "Runs at once for this project",
+            || store::active_project_settings().max_concurrent_runs,
+            1..=16,
+            1,
+            store::step_project_max_concurrent_runs,
         ),
     )
 }
 
 fn project_controls() -> impl IntoElement {
-    dynamic(|| {
-        let settings = store::active_project_settings();
-        grouped_card("For the whole project")
-            .test_id("ps-project-controls")
-            .child(card_divider())
-            .child(toggle_row_with_id(
-                Some("ps-auto-start-checkbox".to_owned()),
-                "Start matching work automatically",
-                "When off, queued work waits in Ready for agents until you press Start Now.",
-                settings.auto_start_matching_work,
-                store::toggle_project_auto_start,
-            ))
-            .child(card_divider())
-            .child(runs_at_once_row(settings.max_concurrent_runs))
-            .child(card_divider())
-            .child(setting_row(
-                "Check for new work every",
-                "Bruk checks each connected source on this schedule, even when another project is open.",
-                stepper_control(
-                    format!("{} min", settings.issue_check_minutes),
-                    "Check for new work more often",
-                    "Check for new work less often",
-                    || store::step_project_issue_check_minutes(-1),
-                    || store::step_project_issue_check_minutes(1),
-                ),
-            ))
-    })
+    grouped_card("For the whole project")
+        .test_id("ps-project-controls")
+        .child(card_divider())
+        .child(dynamic(|| toggle_row_with_id(
+            Some("ps-auto-start-checkbox".to_owned()),
+            "Start matching work automatically",
+            "When off, queued work waits in Ready for agents until you press Start Now.",
+            store::active_project_settings().auto_start_matching_work,
+            store::toggle_project_auto_start,
+        )))
+        .child(card_divider())
+        .child(runs_at_once_row())
+        .child(card_divider())
+        .child(setting_row(
+            "Check for new work every",
+            "Bruk checks each connected source on this schedule, even when another project is open.",
+            integer_setting(
+                "Check for new work every, in minutes",
+                || store::active_project_settings().issue_check_minutes,
+                factory_config::MIN_ISSUE_CHECK_MINUTES..=factory_config::MAX_ISSUE_CHECK_MINUTES,
+                1,
+                store::step_project_issue_check_minutes,
+            ).suffix(minutes()),
+        ))
 }
 
 fn update_issue_fieldset(
@@ -2527,75 +2491,62 @@ fn agents_and_limits_tab() -> impl IntoElement {
                 // Saved, but runs neither bound loops by them nor ask before CI changes yet.
                 let pending_settings = factory_flags::pending_settings();
 
-                let concurrency_card = dynamic(move || {
-                    let settings = store::active_project_settings();
+                let concurrency_card = {
                     let mut concurrency_card = grouped_card("Concurrency & timeouts")
                         .child(card_divider())
-                        .child(runs_at_once_row(settings.max_concurrent_runs))
+                        .child(runs_at_once_row())
                         .child(card_divider())
                         .child(setting_row(
                             "Subagents at once",
                             "How many subagents one agent step or chat reply runs at the same time in this project; more wait their turn. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
-                            stepper_control(
-                                match settings.max_concurrent_subagents {
-                                    Some(limit) => limit.to_string(),
-                                    None => format!(
-                                        "Default ({})",
-                                        store::preferences().general.max_concurrent_subagents
-                                    ),
-                                },
-                                "Decrease project subagents at once",
-                                "Increase project subagents at once",
-                                || store::step_project_max_concurrent_subagents(-1),
-                                || store::step_project_max_concurrent_subagents(1),
-                            ),
+                            integer_setting(
+                                "Project subagents at once",
+                                || store::active_project_settings().max_concurrent_subagents.unwrap_or_else(|| store::preferences().general.max_concurrent_subagents),
+                                0..=factory_config::MAX_SUBAGENTS_AT_ONCE,
+                                1,
+                                store::step_project_max_concurrent_subagents,
+                            ).w(px(164.0)).prefix(default_hint(|| store::active_project_settings().max_concurrent_subagents.is_none())),
                         ))
                         .child(card_divider())
                         .child(setting_row(
                             "Steps at once",
                             "How many steps of a run run at the same time in its parallel blocks' lanes in this project; more wait their turn, in the order the workflow lists them. An approval gate waiting for you doesn't count. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
-                            stepper_control(
-                                match settings.max_parallel_steps {
-                                    Some(limit) => limit.to_string(),
-                                    None => format!(
-                                        "Default ({})",
-                                        store::preferences().general.max_parallel_steps
-                                    ),
-                                },
-                                "Decrease project steps at once",
-                                "Increase project steps at once",
-                                || store::step_project_max_parallel_steps(-1),
-                                || store::step_project_max_parallel_steps(1),
-                            ),
+                            integer_setting(
+                                "Project steps at once",
+                                || store::active_project_settings().max_parallel_steps.unwrap_or_else(|| store::preferences().general.max_parallel_steps),
+                                0..=factory_config::MAX_PARALLEL_STEPS,
+                                1,
+                                store::step_project_max_parallel_steps,
+                            ).w(px(164.0)).prefix(default_hint(|| store::active_project_settings().max_parallel_steps.is_none())),
                         ))
                         .child(card_divider())
                         .child(setting_row(
                             "Step timeout",
                             "Stop an agent step or chat reply once its agent and subagents have sent nothing for this long. Time spent waiting for your answer to a question doesn't count. A stopped step holds its run as Timed out, to retry the step or stop the run.",
-                            stepper_control(
-                                format!("{} min", settings.step_timeout_minutes),
-                                "Decrease step timeout",
-                                "Increase step timeout",
-                                || store::step_project_step_timeout(-5),
-                                || store::step_project_step_timeout(5),
-                            ),
+                            integer_setting(
+                                "Step timeout in minutes",
+                                || store::active_project_settings().step_timeout_minutes,
+                                factory_config::MIN_STEP_TIMEOUT_MINUTES..=factory_config::MAX_STEP_TIMEOUT_MINUTES,
+                                5,
+                                store::step_project_step_timeout,
+                            ).suffix(minutes()),
                         ));
                     if pending_settings {
                         concurrency_card = concurrency_card.child(card_divider()).child(setting_row(
                             "Max loop attempts per step",
                             "Retry limit for fix-until-tests-pass loops before pausing for human help.",
-                            stepper_control(
-                                settings.max_loop_attempts.to_string(),
-                                "Decrease max loop attempts",
-                                "Increase max loop attempts",
-                                || store::step_project_max_loop_attempts(-1),
-                                || store::step_project_max_loop_attempts(1),
+                            integer_setting(
+                                "Max loop attempts per step",
+                                || store::active_project_settings().max_loop_attempts,
+                                1..=20,
+                                1,
+                                store::step_project_max_loop_attempts,
                             ),
                         ));
                     }
 
                     concurrency_card
-                });
+                };
 
                 let guardrails_card = pending_settings.then(|| dynamic(|| {
                     let settings = store::active_project_settings();
@@ -2800,14 +2751,39 @@ fn sandbox_network_card(host_draft: Signal<String>) -> impl IntoElement {
         .child(setting_row(
             "Answer within",
             "Questions go to the Inbox for workflow runs and into the chat for chats, and only ever allow the one request. One nobody answers in time is denied.",
-            dynamic(|| stepper_control(
-                format!("{} min", store::active_project_settings().sandbox_network.prompt_timeout_minutes),
-                "Shorten the wait for an answer",
-                "Lengthen the wait for an answer",
-                || store::step_project_permission_timeout(false),
-                || store::step_project_permission_timeout(true),
-            )),
+            permission_timeout(),
         ))
+}
+
+fn permission_timeout() -> impl IntoElement {
+    let (min, max) = factory_config::sandbox_policy::PROMPT_TIMEOUT_MINUTES_RANGE;
+    let current = computed(|| {
+        store::active_project_settings()
+            .sandbox_network
+            .prompt_timeout_minutes
+    });
+    // NSH reports both steps and typed values through on_change. Whole
+    // minutes are valid input, so use a fractional step to distinguish an
+    // increment (including VoiceOver) from typing a neighboring minute.
+    // Both this and the 10x page step are exact binary fractions.
+    const STEP: f64 = 0.125;
+    number_input("Answer within, in minutes")
+        .min(f64::from(min))
+        .max(f64::from(max))
+        .step(STEP)
+        .suffix(minutes())
+        .value(move || Some(f64::from(current.get())))
+        .on_change(move |next: &Option<f64>| {
+            let Some(value) = *next else { return };
+            let delta = value - f64::from(current.get_untracked());
+            if delta.abs() == STEP || delta.abs() == STEP * 10.0 {
+                let mut policy = store::active_project_settings().sandbox_network;
+                policy.step_prompt_timeout(delta > 0.0);
+                store::set_project_permission_timeout(policy.prompt_timeout_minutes);
+            } else if value.fract() == 0.0 && (f64::from(min)..=f64::from(max)).contains(&value) {
+                store::set_project_permission_timeout(value as u32);
+            }
+        })
 }
 
 // --- Shared Project Settings Primitives -------------------------------------------------
@@ -2982,72 +2958,20 @@ fn checkbox_line(
         )
 }
 
-fn stepper_control(
-    value_label: String,
-    dec_label: &'static str,
-    inc_label: &'static str,
-    on_dec: impl Fn() + 'static,
-    on_inc: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .h(px(28.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::control_bg())
-        .overflow_hidden()
-        .child(
-            button()
-                .accessibility_label(dec_label)
-                .on_press(on_dec)
-                .w(px(26.0))
-                .h_full()
-                .items_center()
-                .justify_center()
-                .border_r_1()
-                .border_color(palette::divider_color())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    text("−")
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        )
-        .child(
-            view()
-                .min_w(px(62.0))
-                .px(px(10.0))
-                .items_center()
-                .justify_center()
-                .child(
-                    text(value_label)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .tabular_nums()
-                        .text_color(palette::text_primary()),
-                ),
-        )
-        .child(
-            button()
-                .accessibility_label(inc_label)
-                .on_press(on_inc)
-                .w(px(26.0))
-                .h_full()
-                .items_center()
-                .justify_center()
-                .border_l_1()
-                .border_color(palette::divider_color())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    text("+")
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        )
+fn minutes() -> impl IntoElement {
+    text("min")
+        .pr(px(4.0))
+        .text_size(px(11.5))
+        .text_color(palette::text_muted())
+}
+
+fn default_hint(inherited: impl Fn() -> bool + 'static) -> impl IntoElement {
+    when(inherited, || {
+        text("Default")
+            .pl(px(4.0))
+            .text_size(px(11.5))
+            .text_color(palette::text_muted())
+    })
 }
 
 fn secondary_button(

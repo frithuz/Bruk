@@ -26,10 +26,8 @@ use factory_ui_kit::{
     long_text::{TextInRow, label_value_row, mono_block},
     palette,
 };
-use nsh_core::{
-    element::desktop::{MenuItem, popup_menu},
-    prelude::*,
-};
+use nsh_base::SelectItem;
+use nsh_core::prelude::*;
 
 use crate::{
     markdown::untrusted_markdown,
@@ -341,63 +339,33 @@ impl Draw {
     }
 
     fn select(self: &Rc<Self>, select: &Select) -> AnyElement {
-        let shown = select.selected_option().map_or_else(
-            || "Choose\u{2026}".to_owned(),
-            |option| option.label.clone(),
-        );
-        let entries: Vec<MenuEntry> = select
+        let choices: Vec<_> = select
             .options
             .iter()
-            .map(|option| MenuEntry {
-                label: option.label.clone(),
-                chosen: select.selected.as_deref() == Some(option.value.as_str()),
-                choose: Rc::new(self.act(
-                    &select.action_id,
-                    ViewActionValue::Select {
-                        value: option.value.clone(),
-                    },
-                )),
-            })
+            .map(|item| SelectItem::new(item.value.clone(), item.label.clone()))
             .collect();
-        let pop_up = button()
-            .test_id(&self.control_id(&select.action_id))
-            .accessibility_label(format!("{}: {shown}", select.label))
-            .disabled(select.disabled || self.busy)
-            .on_press(move || {
-                let items = entries
-                    .iter()
-                    .map(|entry| {
-                        let choose = Rc::clone(&entry.choose);
-                        MenuItem::new(entry.label.clone())
-                            .checked(entry.chosen)
-                            .on_select(move || choose())
-                    })
-                    .collect();
-                drop(popup_menu(items));
+        let module = self.clone();
+        let action_id = select.action_id.clone();
+        let selected = select.selected.clone().map(SharedString::from);
+        let pop_up =
+            crate::controls::choice_select(select.label.clone(), "Choose…", choices, move || {
+                selected.clone()
             })
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .max_w(relative(CONTROL_MAX_SHARE))
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .h(px(26.0))
-            .px(px(9.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::control_bg())
-            .hover(|s| s.bg(palette::subtle_surface_bg()))
-            .active(|s| s.opacity(0.8))
-            .disabled_style(|s| s.opacity(0.5))
-            .child(
-                text(shown)
-                    .shrink_and_truncate()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::text_primary()),
-            )
-            .child(icons::chevron_down(palette::text_muted()));
+            .test_id(&self.control_id(&select.action_id))
+            .disabled(select.disabled || self.busy)
+            .on_change(move |value: &Option<SharedString>| {
+                if let Some(value) = value {
+                    store::use_module_view_control(
+                        &module.module,
+                        &module.view,
+                        &action_id,
+                        ViewActionValue::Select {
+                            value: value.to_string(),
+                        },
+                    );
+                }
+            })
+            .max_w(relative(CONTROL_MAX_SHARE));
         // The label takes the room the pop-up leaves it and wraps there; the pop-up keeps its
         // width up to its share of the row, past which its text is cut and its chevron stays.
         view()
@@ -415,14 +383,6 @@ impl Draw {
             .child(pop_up)
             .into_element()
     }
-}
-
-/// One option of a pop-up menu, as its native menu lists it.
-struct MenuEntry {
-    label: String,
-    /// The option the pop-up menu shows, checked in the menu.
-    chosen: bool,
-    choose: Rc<dyn Fn()>,
 }
 
 fn destructive_button(label: String, on_press: impl Fn() + 'static) -> nsh_base::ButtonElement {

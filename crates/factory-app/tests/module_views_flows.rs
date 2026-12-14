@@ -350,12 +350,17 @@ fn a_views_controls_call_its_module_and_show_what_it_draws_next() {
     app.press(&format!("{CARD}-action-watch")).unwrap();
     app.wait_for("Watching").unwrap();
 
-    // A pop-up menu: a native menu of its options, the one it shows checked.
-    app.press(&format!("{CARD}-action-threshold")).unwrap();
-    let menu = app.menu().expect("the pop-up menu opens a menu");
-    let labels: Vec<&str> = menu.iter().map(|entry| entry.label.as_str()).collect();
-    assert_eq!(labels, ["80%", "90%"]);
-    app.choose_menu_item("90%").unwrap();
+    // Browsing a select must not call the module before confirmation.
+    let threshold = format!("{CARD}-action-threshold");
+    app.press(&threshold).unwrap();
+    app.wait_for("role:option[90%]").unwrap();
+    app.press_key("down").unwrap();
+    assert_eq!(watch.state(|s| s.threshold.clone()), "80");
+    app.press_key("escape").unwrap();
+    assert_eq!(watch.state(|s| s.actions.clone()), ["sync", "watch"]);
+    app.press(&threshold).unwrap();
+    app.press_key("end").unwrap();
+    app.press_key("enter").unwrap();
     app.wait_for("90%").unwrap();
 
     assert_eq!(

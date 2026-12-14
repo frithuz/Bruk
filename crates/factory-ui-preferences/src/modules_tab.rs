@@ -448,10 +448,11 @@ fn about_card(manifest: &ModuleManifest) -> impl IntoElement {
                 .py(px(11.0))
                 .child(row_label("Website"))
                 .child(
-                    button()
+                    nsh_base::link()
+                        .focus_visible(factory_ui_common::controls::focus_ring)
                         .test_id(&id(module_id, "homepage"))
                         .accessibility_label(shown.clone())
-                        .on_press(move || drop(nsh_core::element::open_url(url.clone())))
+                        .href(url)
                         .flex_shrink(1.0)
                         .min_w(px(0.0))
                         .child(

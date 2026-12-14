@@ -959,12 +959,27 @@ fn the_workspace_starts_a_sample_workflow_from_its_inputs() {
     app.wait_for("id:workspace-run-card").unwrap();
     assert!(app.screen().shows("issue · issue · required"));
     assert!(!app.screen().enabled("id:workspace-run-start").unwrap());
-    app.type_text("id:workspace-run-issue-search-issue", "331")
+    let search = "role:combobox[Search issues for issue]";
+    app.type_text(search, "not in this project").unwrap();
+    app.wait_for("No issues match “not in this project”.")
         .unwrap();
+    app.press_key("escape").unwrap();
+    assert_eq!(app.screen().input_text(search).unwrap(), Some(""));
+    app.type_text(search, "  #331  ").unwrap();
     app.wait_for("id:workspace-run-issue-issue-github-issue-331")
         .unwrap();
-    app.press("id:workspace-run-issue-issue-github-issue-331")
-        .unwrap();
+    assert!(!app.screen().enabled("id:workspace-run-start").unwrap());
+    app.press_key("enter").unwrap();
+    assert!(app.screen().enabled("id:workspace-run-start").unwrap());
+
+    // A keyboard user can clear the selected issue without starting the run.
+    app.press_key("down").unwrap();
+    app.wait_for("role:option[None]").unwrap();
+    app.type_text(search, "None").unwrap();
+    app.press_key("enter").unwrap();
+    assert!(!app.screen().enabled("id:workspace-run-start").unwrap());
+    app.type_text(search, "331").unwrap();
+    app.press_key("enter").unwrap();
     assert!(app.screen().enabled("id:workspace-run-start").unwrap());
     app.press("id:workspace-run-start").unwrap();
     app.wait_for("Started run #45 (Fix issue)").unwrap();

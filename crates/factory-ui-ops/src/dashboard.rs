@@ -440,9 +440,12 @@ fn tokens_per_day_card(snap: Rc<DashboardSnapshot>, stacked: Signal<bool>) -> im
         .child(legend);
     if has_buckets {
         header_right = header_right.child(
-            button()
+            nsh_base::toggle()
+                .focus_visible(factory_ui_common::controls::focus_ring)
                 .test_id("dashboard-toggle-table")
-                .on_press(store::toggle_tokens_show_table)
+                .accessibility_label("Token usage table")
+                .pressed(store::tokens_show_table)
+                .on_change(|_: &bool| store::toggle_tokens_show_table())
                 .flex_shrink_0()
                 .px(px(10.0))
                 .py(px(6.0))

@@ -1,6 +1,6 @@
 //! Defaults for Bruk's Native Shell controls. Outlines do not move the surrounding layout.
 
-use factory_ui_kit::{long_text::TextInRow, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 use nsh_base::{ButtonElement, SelectElement};
 use nsh_core::{element::StyleRefinement, prelude::*};
 
@@ -48,6 +48,54 @@ pub fn checkbox(
 pub fn select() -> SelectElement {
     // The trigger inside the select receives keyboard focus.
     nsh_base::select().focus_within(focus_ring)
+}
+
+/// A labelled popup with one line for the selected name. Keep the displayed
+/// choice tied to the app's value while the user browses the options.
+pub fn choice_select(
+    label: impl Into<String>,
+    placeholder: &'static str,
+    choices: Vec<nsh_base::SelectItem>,
+    selected: impl Fn() -> Option<SharedString> + 'static,
+) -> SelectElement {
+    let value = computed(selected);
+    select()
+        .accessibility_label(label.into())
+        .items(choices.clone())
+        .value(move || nsh_base::SelectValue::from(value.get()))
+        .placeholder(placeholder)
+        .disabled_style(|s| s.opacity(0.5))
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .cover(false)
+        .popup_class("rounded-lg border border-border bg-popover p-1 shadow-md")
+        .item_class("px-2.5 py-1.5 rounded-md text-xs text-popover-foreground focus:bg-accent selected:font-medium")
+        .trigger(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(palette::field_border())
+                .bg(palette::control_bg())
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .active(|s| s.opacity(0.8))
+                .child(
+                    text(move || {
+                        let current = value.get();
+                        choices.iter().find(|entry| Some(&entry.value) == current.as_ref())
+                            .map_or_else(|| SharedString::from(placeholder), |entry| entry.title.clone())
+                    })
+                        .shrink_and_truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                )
+                .child(icons::chevron_down(palette::text_muted()))
+        )
 }
 
 /// Keep the insertion target visible even when the user clicked into the field.
@@ -169,4 +217,99 @@ pub fn radio_option(
                     }
                 }),
         )
+}
+
+/// NSH exposes one spin button with the field's name, bounds, value, and
+/// increment and decrement actions. The visible buttons share its focus.
+pub fn number_input(label: impl Into<String>) -> nsh_base::NumberInputElement {
+    let button = "w-[26px] h-full items-center justify-center disabled:opacity-40 hover:bg-accent";
+    nsh_base::number_input()
+        .accessibility_label(label.into())
+        .focus_within(focus_ring)
+        .flex_row()
+        .items_center()
+        .w(px(120.0))
+        .h(px(30.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(palette::field_border())
+        .bg(palette::control_bg())
+        .decrement_button_class(button)
+        .increment_button_class(button)
+        .decrement_button(
+            text("−")
+                .text_size(px(14.0))
+                .text_color(palette::text_primary()),
+        )
+        .increment_button(
+            text("+")
+                .text_size(px(14.0))
+                .text_color(palette::text_primary()),
+        )
+        .input_class("flex-1 min-w-0 h-full text-center text-xs text-foreground")
+}
+
+/// A setting that saves whole numbers immediately. NSH keeps partial edits
+/// in the field, clamps on commit and restores a rejected edit on blur.
+pub fn integer_setting(
+    label: &'static str,
+    value: fn() -> u32,
+    bounds: std::ops::RangeInclusive<u32>,
+    step: u32,
+    adjust: fn(i32),
+) -> nsh_base::NumberInputElement {
+    let (min, max) = bounds.into_inner();
+    let value = computed(value);
+    number_input(label)
+        .min(f64::from(min))
+        .max(f64::from(max))
+        .step(f64::from(step))
+        .value(move || Some(f64::from(value.get())))
+        .on_change(move |next: &Option<f64>| {
+            let Some(next) =
+                next.filter(|n| n.fract() == 0.0 && (f64::from(min)..=f64::from(max)).contains(n))
+            else {
+                return;
+            };
+            let delta = next as i32 - value.get_untracked() as i32;
+            if delta != 0 {
+                adjust(delta);
+            }
+        })
+}
+
+/// The editable combobox keeps the keyboard focus on the input as the
+/// selection moves. Use the same focus ring, popup and list in each form.
+pub(crate) fn combobox(label: impl Into<String>) -> nsh_base::ComboboxElement {
+    nsh_base::combobox()
+        .accessibility_label(label.into())
+        .focus_within(focus_ring)
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(9.0))
+        .py(px(5.0))
+        .min_w(px(0.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(palette::field_border())
+        .bg(palette::control_bg())
+        .disabled_style(|s| s.opacity(0.5))
+        .input_class("flex-1 min-w-0 text-[12.5px] text-foreground")
+        .trigger_button(factory_ui_kit::icons::caret_down(palette::text_muted()))
+        .popup_class("rounded-lg border border-border bg-popover p-1 shadow-md")
+        .list_class("max-h-[400px]")
+        .item_class("rounded-md px-2 py-1.5 focus:bg-accent selected:bg-muted disabled:opacity-50")
+        .group_class("pl-2 pt-1.5 pb-1 text-xs font-semibold text-muted-foreground")
+        .offset(px(4.0))
+}
+
+/// Trim a pasted query before NSH applies its title filter. Preserve the
+/// space at the end of a word while someone types the next one.
+pub(crate) fn picker_query<'a>(previous: &str, typed: &'a str) -> &'a str {
+    if typed.strip_prefix(previous) == Some(" ") {
+        typed.trim_start()
+    } else {
+        typed.trim()
+    }
 }

@@ -1731,51 +1731,43 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
         let project_label = project.clone();
         let project_owned = project;
         chips = chips.child(
-            button()
-                .test_id(&format!("machine-setting-project-{slug}"))
-                .accessibility_label(format!("Toggle project {project_label}"))
-                .on_press(move || store::toggle_machine_project_access(id, &project_owned))
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(if allowed {
-                    palette::card_selected_border()
-                } else {
-                    palette::border_color()
-                })
-                .bg(if allowed {
-                    palette::card_selected_bg()
-                } else {
-                    palette::control_bg()
-                })
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .child(
-                    text(if allowed { "✓" } else { "+" })
-                        .flex_shrink_0()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if allowed {
-                            palette::link_blue()
-                        } else {
-                            palette::text_muted()
-                        }),
-                )
-                .child(
-                    text(project_label)
-                        .shrink_and_truncate()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if allowed {
-                            palette::link_blue()
-                        } else {
-                            palette::text_secondary()
-                        }),
-                ),
+            factory_ui_common::controls::checkbox(
+                move || allowed,
+                move || store::toggle_machine_project_access(id, &project_owned),
+            )
+            .test_id(&format!("machine-setting-project-{slug}"))
+            .accessibility_label(project_label.clone())
+            .accessibility_hint("Allow this project to run on this machine")
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(if allowed {
+                palette::card_selected_border()
+            } else {
+                palette::border_color()
+            })
+            .bg(if allowed {
+                palette::card_selected_bg()
+            } else {
+                palette::control_bg()
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                text(project_label)
+                    .shrink_and_truncate()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if allowed {
+                        palette::link_blue()
+                    } else {
+                        palette::text_secondary()
+                    }),
+            ),
         );
     }
 

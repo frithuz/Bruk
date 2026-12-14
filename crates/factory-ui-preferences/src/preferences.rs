@@ -9,7 +9,9 @@ use factory_types::{
     AgentProviderId, AppearanceMode, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY,
     FontPreference,
 };
-use factory_ui_common::controls::{button, focus_ring, input, radio_option, radio_row};
+use factory_ui_common::controls::{
+    button, focus_ring, input, integer_setting, number_input, radio_option, radio_row,
+};
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
     element::desktop::{current_window, window},
@@ -1073,38 +1075,38 @@ fn general_tab() -> impl IntoElement {
                                 || store::toggle_general_flag(GeneralFlag::ConfirmBeforeCancel),
                             )),
                     )
-                    .child(
-                        grouped_card("Subagents")
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Subagents at once",
-                                "How many subagents one agent step or chat reply runs at the same time. More wait their turn. A project or workflow can set its own.",
-                                stepper_control(
-                                    prefs.max_concurrent_subagents.to_string(),
-                                    "Decrease subagents at once",
-                                    "Increase subagents at once",
-                                    || store::step_max_concurrent_subagents(-1),
-                                    || store::step_max_concurrent_subagents(1),
-                                ),
-                            )),
-                    )
-                    .child(
-                        grouped_card("Workflow runs")
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Steps at once",
-                                "How many steps of a run run at the same time in its parallel blocks' lanes. More wait their turn, in the order the workflow lists them; an approval gate waiting for you doesn't count. A project or workflow can set its own.",
-                                stepper_control(
-                                    prefs.max_parallel_steps.to_string(),
-                                    "Decrease steps at once",
-                                    "Increase steps at once",
-                                    || store::step_max_parallel_steps(-1),
-                                    || store::step_max_parallel_steps(1),
-                                ),
-                            )),
-                    )
-                    .child(software_updates_card(prefs.auto_check_updates))
-            })),
+            }))
+            .child(
+                grouped_card("Subagents")
+                    .child(card_divider())
+                    .child(setting_row(
+                        "Subagents at once",
+                        "How many subagents one agent step or chat reply runs at the same time. More wait their turn. A project or workflow can set its own.",
+                        integer_setting(
+                            "Subagents at once",
+                            || store::preferences().general.max_concurrent_subagents,
+                            1..=factory_config::MAX_SUBAGENTS_AT_ONCE,
+                            1,
+                            store::step_max_concurrent_subagents,
+                        ),
+                    )),
+            )
+            .child(
+                grouped_card("Workflow runs")
+                    .child(card_divider())
+                    .child(setting_row(
+                        "Steps at once",
+                        "How many steps of a run run at the same time in its parallel blocks' lanes. More wait their turn, in the order the workflow lists them; an approval gate waiting for you doesn't count. A project or workflow can set its own.",
+                        integer_setting(
+                            "Steps at once",
+                            || store::preferences().general.max_parallel_steps,
+                            1..=factory_config::MAX_PARALLEL_STEPS,
+                            1,
+                            store::step_max_parallel_steps,
+                        ),
+                    )),
+            )
+            .child(dynamic(|| software_updates_card(store::preferences().general.auto_check_updates))),
     )
 }
 
@@ -1695,7 +1697,7 @@ fn machines_detail_column(
                 .into_element();
             }
 
-            // The policy reports changes immediately. Keep its radios mounted while
+            // The policy and project checkboxes report changes immediately. Keep them mounted while
             // editing, and refresh the rest of the detail on close or selection change.
             let detail = || {
                 (
@@ -1703,13 +1705,17 @@ fn machines_detail_column(
                     store::machines_fleet().bruk_schema,
                 )
             };
-            let (machine, schema) =
-                if matches!(editor, Some(MachinePrefsEditor::ChangeCoreUpdates(_))) {
-                    selected_id.get();
-                    untracked(detail)
-                } else {
-                    detail()
-                };
+            let (machine, schema) = if matches!(
+                editor,
+                Some(
+                    MachinePrefsEditor::ChangeCoreUpdates(_) | MachinePrefsEditor::EditProjects(_)
+                )
+            ) {
+                selected_id.get();
+                untracked(detail)
+            } else {
+                detail()
+            };
             if let Some(machine) = machine {
                 machine_prefs_detail_pane(machine, schema, active_editor, draft_text).into_element()
             } else {
@@ -2005,7 +2011,6 @@ fn machine_prefs_detail_pane(
     let host_key_type = machine.host_key_type.clone();
     let host_key_fp = machine.host_key_fingerprint.clone();
     let host_key_trusted = machine.host_key_trusted_on.clone();
-    let allowed_projects = machine.allowed_projects.clone();
     let claude_signed_in = machine.claude_signed_in;
     let codex_signed_in = machine.codex_signed_in;
 
@@ -2622,9 +2627,13 @@ fn machine_prefs_detail_pane(
                         .child(row_label("Projects"))
                         .child(
                             view().flex_1().min_w(px(0.0)).child(
-                                text(machine.allowed_projects_summary())
-                                    .text_size(px(12.5))
-                                    .text_color(palette::text_primary()),
+                                text(|| {
+                                    store::selected_prefs_machine()
+                                        .map(|m| m.allowed_projects_summary())
+                                        .unwrap_or_default()
+                                })
+                                .text_size(px(12.5))
+                                .text_color(palette::text_primary()),
                             ),
                         ),
                 )
@@ -2649,7 +2658,7 @@ fn machine_prefs_detail_pane(
         )
         .child(when(
             move || is_editing_projects,
-            move || machine_projects_editor(id, allowed_projects.clone()),
+            move || machine_projects_editor(id),
         ));
 
     let work_card = grouped_card("Work")
@@ -2822,39 +2831,30 @@ fn ssh_key_picker_editor(
         ("id_ed25519_work", "ED25519", "SHA256:p4Tn…6wVx"),
     ];
 
-    let mut chips = view().flex_row().flex_wrap().gap(px(6.0));
-    for (name, key_type, fp) in KEY_PRESETS {
-        let name_str = *name;
-        let type_str = *key_type;
-        let fp_str = *fp;
-        chips = chips.child(
-            button()
-                .test_id(&format!("prefs-machine-ssh-preset-{name_str}"))
-                .on_press(move || {
-                    if store::update_prefs_machine_ssh_key(machine_id, name_str, type_str, fp_str) {
-                        active_editor.set(None);
-                    }
-                })
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::card_inset_bg())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    text(format!("{name_str} · {type_str}"))
-                        .app_class("font-mono")
-                        .text_size(px(11.5))
-                        .text_color(palette::text_secondary()),
-                ),
-        );
-    }
-
+    let choices = KEY_PRESETS
+        .iter()
+        .map(|&(name, kind, _)| nsh_base::SelectItem::new(name, format!("{name} · {kind}")))
+        .collect();
+    let presets = factory_ui_common::controls::choice_select(
+        "SSH key preset",
+        "Choose an SSH key…",
+        choices,
+        move || Some(SharedString::from(draft_key.get())),
+    )
+    .test_id("prefs-machine-ssh-preset")
+    .on_change(move |value: &Option<SharedString>| {
+        if let Some(&(name, kind, fingerprint)) = KEY_PRESETS
+            .iter()
+            .find(|&&(key, _, _)| Some(key) == value.as_deref())
+            && store::update_prefs_machine_ssh_key(machine_id, name, kind, fingerprint)
+        {
+            active_editor.try_set(None);
+        }
+    });
     view()
         .pt(px(4.0))
         .gap(px(8.0))
-        .child(chips)
+        .child(presets)
         .child(inline_single_field_editor(
             "SSH key label",
             draft_key,
@@ -3014,112 +3014,76 @@ fn sessions_limit_editor(
     draft_sessions: Signal<String>,
     active_editor: Signal<Option<MachinePrefsEditor>>,
 ) -> impl IntoElement {
-    let mut chips = view().flex_row().flex_wrap().gap(px(6.0));
-    for count in [1u32, 2, 4, 6, 8] {
-        let count_str = count.to_string();
-        chips = chips.child(
-            button()
-                .test_id(&format!("prefs-machine-sessions-preset-{count}"))
-                .on_press(move || {
-                    if store::update_prefs_machine_max_sessions(machine_id, &count_str) {
-                        active_editor.set(None);
-                    }
-                })
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::card_inset_bg())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    text(count.to_string())
-                        .text_size(px(12.0))
-                        .tabular_nums()
-                        .text_color(palette::text_secondary()),
-                ),
-        );
-    }
-
+    let limit = computed(move || draft_sessions.get().parse::<f64>().ok());
+    let submit = move || {
+        if store::update_prefs_machine_max_sessions(machine_id, &draft_sessions.get_untracked()) {
+            active_editor.set(None);
+        }
+    };
     view()
         .pt(px(4.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
         .gap(px(8.0))
-        .child(chips)
-        .child(inline_single_field_editor(
-            "Maximum sessions",
-            draft_sessions,
-            "1 to 32",
-            true,
-            "Save Limit",
-            move || {
-                if store::update_prefs_machine_max_sessions(
-                    machine_id,
-                    &draft_sessions.get_untracked(),
-                ) {
-                    active_editor.set(None);
-                }
-            },
-            move || {
-                store::clear_preferences_messages();
-                active_editor.set(None);
-            },
-        ))
+        .child(
+            number_input("Maximum sessions")
+                .test_id("prefs-machine-sessions-limit")
+                // Preserve invalid typed drafts through blur/submit so Save can
+                // report the error instead of silently saving a different value.
+                .min(move || limit.get().map_or(1.0, |n| n.min(1.0)))
+                .max(move || limit.get().map_or(32.0, |n| n.max(32.0)))
+                .placeholder("1 to 32")
+                .value(move || limit.get())
+                .on_change(move |n: &Option<f64>| {
+                    draft_sessions.set(n.map(|n| n.to_string()).unwrap_or_default());
+                })
+                .on_submit(move |_: &Option<f64>| submit()),
+        )
+        .child(secondary_button("Cancel", move || {
+            store::clear_preferences_messages();
+            active_editor.set(None);
+        }))
+        .child(primary_button("Save Limit", submit))
 }
 
-fn machine_projects_editor(machine_id: u64, allowed_projects: Vec<String>) -> impl IntoElement {
-    let available = store::available_machine_project_names();
-    let mut chips = view().flex_row().flex_wrap().gap(px(8.0)).pt(px(4.0));
-    for project in available {
-        let allowed = allowed_projects.iter().any(|p| p == &project);
+fn machine_projects_editor(machine_id: u64) -> impl IntoElement {
+    let allowed = computed(|| {
+        store::selected_prefs_machine()
+            .map(|m| m.allowed_projects)
+            .unwrap_or_default()
+    });
+    let mut row = view().flex_row().flex_wrap().gap(px(8.0)).pt(px(4.0));
+    for project in store::available_machine_project_names() {
         let slug = slugify(&project);
-        let project_for_click = project.clone();
-        chips = chips.child(
-            button()
-                .test_id(&format!("prefs-machine-project-{slug}"))
-                .accessibility_label(format!("Toggle project {project}"))
-                .on_press(move || {
-                    store::toggle_prefs_machine_project(machine_id, &project_for_click)
-                })
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(if allowed {
-                    palette::card_selected_border()
-                } else {
-                    palette::border_color()
-                })
-                .bg(if allowed {
-                    palette::card_selected_bg()
-                } else {
-                    palette::control_bg()
-                })
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .child(
-                    text(if allowed { "✓" } else { "+" })
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if allowed {
-                            palette::link_blue()
-                        } else {
-                            palette::text_muted()
-                        }),
-                )
-                .child(
-                    text(project)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if allowed {
-                            palette::link_blue()
-                        } else {
-                            palette::text_secondary()
-                        }),
-                ),
+        let name = project.clone();
+        let checked = computed(move || allowed.with(|names| names.contains(&name)));
+        let toggle = project.clone();
+        row = row.child(
+            factory_ui_common::controls::checkbox(
+                move || checked.get(),
+                move || {
+                    store::toggle_prefs_machine_project(machine_id, &toggle);
+                },
+            )
+            .test_id(&format!("prefs-machine-project-{slug}"))
+            .accessibility_label(format!("Allow project {project}"))
+            .max_w(relative(1.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(7.0))
+            .child(
+                text(project)
+                    .shrink_and_truncate_middle()
+                    .text_size(px(12.0))
+                    .text_color(palette::text_primary()),
+            ),
         );
     }
-    chips
+    row
 }
 
 fn secondary_button_id(
@@ -3169,7 +3133,6 @@ fn advanced_tab() -> impl IntoElement {
             .p(px(22.0))
             .gap(px(16.0))
             .child(dynamic(move || {
-                let prefs = store::preferences().advanced;
                 let unavailable = || "Unavailable".to_owned();
                 let (home_root, db_path, projects_dir, runs_dir) = store::home_paths_display()
                     .unwrap_or_else(|| {
@@ -3214,75 +3177,75 @@ fn advanced_tab() -> impl IntoElement {
                             .child(static_row("Run workspaces", runs_dir, true))
                     })
                     .child(ssh_agent_card(ssh_sock_draft, apply_ssh_sock))
-                    .child({
-                        let mut card = grouped_card("Diagnostics & Worktrees");
-                        // Saved, but step logs don't change by it yet.
-                        if factory_flags::pending_settings() {
-                            card = card.child(card_divider()).child(toggle_row(
-                                "Verbose step logs",
-                                "Capture full tool call payloads and stdout streams for every step.",
-                                prefs.verbose_step_logs,
-                                store::toggle_verbose_step_logs,
-                            ));
-                        }
-                        card
-                            .child(card_divider())
-                            .child(toggle_row(
-                                "Keep failed git worktrees",
-                                "Keep a failed or stopped run's worktree for inspection. When off, it's removed unless it has uncommitted changes.",
-                                prefs.keep_worktrees_on_failure,
-                                store::toggle_keep_worktrees_on_failure,
-                            ))
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Log retention",
-                                "Days to keep each run's folder in Run workspaces. Older ones are deleted when Bruk starts, except worktrees with uncommitted changes.",
-                                stepper_control(
-                                    format!("{} days", prefs.log_retention_days),
-                                    "Decrease log retention",
-                                    "Increase log retention",
-                                    || store::step_log_retention_days(-7),
-                                    || store::step_log_retention_days(7),
-                                ),
-                            ))
-                    })
-                    // The message, such as what Reset deleted, wraps in the room Reset leaves it,
-                    // and Reset stays whole beside it.
+            }))
+            .child({
+                let mut card = grouped_card("Diagnostics & Worktrees");
+                // Saved, but step logs don't change by it yet.
+                if factory_flags::pending_settings() {
+                    card = card.child(card_divider()).child(dynamic(|| toggle_row(
+                        "Verbose step logs",
+                        "Capture full tool call payloads and stdout streams for every step.",
+                        store::preferences().advanced.verbose_step_logs,
+                        store::toggle_verbose_step_logs,
+                    )));
+                }
+                card
+                    .child(card_divider())
+                    .child(dynamic(|| toggle_row(
+                        "Keep failed git worktrees",
+                        "Keep a failed or stopped run's worktree for inspection. When off, it's removed unless it has uncommitted changes.",
+                        store::preferences().advanced.keep_worktrees_on_failure,
+                        store::toggle_keep_worktrees_on_failure,
+                    )))
+                    .child(card_divider())
+                    .child(setting_row(
+                        "Log retention",
+                        "Days to keep each run's folder in Run workspaces. Older ones are deleted when Bruk starts, except worktrees with uncommitted changes.",
+                        integer_setting(
+                            "Log retention in days",
+                            || store::preferences().advanced.log_retention_days,
+                            7..=365,
+                            7,
+                            store::step_log_retention_days,
+                        ).suffix(text("days").pr(px(4.0)).text_size(px(11.5)).text_color(palette::text_muted())),
+                    ))
+            })
+            // The message, such as what Reset deleted, wraps in the room Reset leaves it,
+            // and Reset stays whole beside it.
+            .child(
+                view()
+                    .test_id("prefs-reset-row")
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
                     .child(
                         view()
-                            .test_id("prefs-reset-row")
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(16.0))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .child(preferences_feedback_caption()),
-                            )
-                            .child(
-                                button()
-                                    .test_id("prefs-reset-defaults")
-                                    .flex_shrink_0()
-                                    .on_press(store::reset_preferences_to_defaults)
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .border_1()
-                                    .border_color(palette::border_color())
-                                    .bg(palette::control_bg())
-                                    .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                    .active(|s| s.opacity(0.8))
-                                    .child(
-                                        text("Reset Settings to Defaults")
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette::destructive_text()),
-                                    ),
-                            ),
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(preferences_feedback_caption()),
                     )
-            }))
+                    .child(
+                        button()
+                            .test_id("prefs-reset-defaults")
+                            .flex_shrink_0()
+                            .on_press(store::reset_preferences_to_defaults)
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(palette::border_color())
+                            .bg(palette::control_bg())
+                            .hover(|s| s.bg(palette::subtle_surface_bg()))
+                            .active(|s| s.opacity(0.8))
+                            .child(
+                                text("Reset Settings to Defaults")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::destructive_text()),
+                            ),
+                    ),
+            )
             .child(reset_bruk_card()),
     )
 }
@@ -3588,47 +3551,33 @@ fn ssh_agent_card(draft: Signal<String>, apply: impl Fn(&str) + Copy + 'static) 
         ));
 
     // Quick picks fill in the field; Apply still saves, so the path can be checked first.
-    let mut presets = view()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(16.0))
-        .pb(px(10.0))
-        .child(
-            text("Fill in:")
-                .text_size(px(11.5))
-                .text_color(palette::text_secondary()),
-        );
-    for preset in factory_config::SSH_AGENT_PRESETS {
-        let label = if preset.is_installed() {
-            format!("{} ✓", preset.label)
-        } else {
-            preset.label.to_owned()
-        };
-        let path = preset.socket_path;
-        presets = presets.child(
-            button()
-                .test_id(&format!("prefs-ssh-preset-{}", preset.id))
-                .accessibility_label(format!("Fill in the {} SSH agent socket", preset.label))
-                .on_press(move || draft.set(path.to_owned()))
-                .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::control_bg())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .active(|s| s.opacity(0.8))
-                .child(
-                    text(label)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        );
-    }
-    card = card.child(presets);
+    let sockets = factory_config::SSH_AGENT_PRESETS
+        .iter()
+        .map(|preset| {
+            let label = if preset.is_installed() {
+                format!("{} ✓", preset.label)
+            } else {
+                preset.label.to_owned()
+            };
+            nsh_base::SelectItem::new(preset.socket_path, label)
+        })
+        .collect();
+    card = card.child(
+        view().px(px(16.0)).pb(px(10.0)).items_start().child(
+            factory_ui_common::controls::choice_select(
+                "SSH agent preset",
+                "Choose an SSH agent…",
+                sockets,
+                move || Some(SharedString::from(draft.get())),
+            )
+            .test_id("prefs-ssh-preset")
+            .on_change(move |value: &Option<SharedString>| {
+                if let Some(path) = value {
+                    draft.set(path.to_string());
+                }
+            }),
+        ),
+    );
 
     if missing {
         card = card.child(
@@ -3777,74 +3726,6 @@ fn toggle_row(
     )
 }
 
-fn stepper_control(
-    value_label: String,
-    dec_label: &'static str,
-    inc_label: &'static str,
-    on_dec: impl Fn() + 'static,
-    on_inc: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .h(px(28.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::control_bg())
-        .overflow_hidden()
-        .child(
-            button()
-                .accessibility_label(dec_label)
-                .on_press(on_dec)
-                .w(px(26.0))
-                .h_full()
-                .items_center()
-                .justify_center()
-                .border_r_1()
-                .border_color(palette::divider_color())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    text("−")
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        )
-        .child(
-            view()
-                .min_w(px(58.0))
-                .px(px(10.0))
-                .items_center()
-                .justify_center()
-                .child(
-                    text(value_label)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .tabular_nums()
-                        .text_color(palette::text_primary()),
-                ),
-        )
-        .child(
-            button()
-                .accessibility_label(inc_label)
-                .on_press(on_inc)
-                .w(px(26.0))
-                .h_full()
-                .items_center()
-                .justify_center()
-                .border_l_1()
-                .border_color(palette::divider_color())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    text("+")
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        )
-}
-
 fn form_field(label: &'static str, control: impl IntoElement) -> impl IntoElement {
     view()
         .gap(px(5.0))
@@ -3900,6 +3781,8 @@ fn preferences_error_banner() -> impl IntoElement {
         || store::preferences_error().is_some(),
         || {
             text(move || store::preferences_error().unwrap_or_default())
+                .role(AccessibilityRole::Alert)
+                .accessibility_live_region(|| nsh_core::LiveRegion::Assertive)
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::destructive_text())

@@ -796,13 +796,11 @@ fn a_module_view_stays_inside_the_sidebar_in_its_normal_and_compact_widths() {
 
 /// In the Workflow Editor's inspector, a Review Radar step's form puts each control under its
 /// label, inside the card: the text box with Save, the path's with Save and Choose…, the pop-up
-/// showing a long inference profile ARN cut in its middle, its options' long descriptions, the
+/// keeping a long inference profile ARN in its field, its options' long descriptions, the
 /// secret picker with its long placeholder cut, the read-only row, the callout's link and the
 /// destructive button's question (BRUK-248).
 #[test]
 fn a_module_steps_settings_form_stays_inside_the_workflow_editors_inspector() {
-    use nsh_core::EllipsizeMode;
-
     let wait = Duration::from_secs(10);
     let _modules = with_review_radar();
     let temp = TempDir::new().unwrap();
@@ -858,10 +856,16 @@ fn a_module_steps_settings_form_stays_inside_the_workflow_editors_inspector() {
     assert!(
         layout.edges(&control("config-save")).right <= layout.edges(&control("config-choose")).left
     );
-    // The secret picker's placeholder is cut inside its pop-up.
-    let placeholder = format!("{} >> text:{SECRET_PLACEHOLDER}", control("api_key"));
-    layout.assert_truncated(&placeholder, EllipsizeMode::Tail);
-    layout.assert_inside(&placeholder, &control("api_key"));
+    // The placeholder belongs to the empty native input.
+    assert_eq!(
+        app.screen().input_text(&control("api_key")).unwrap(),
+        Some("")
+    );
+    assert!(
+        app.screen()
+            .matches(&format!("{card} >> role:combobox[API key]"))
+            .unwrap()
+    );
     // The read-only row's label keeps to one line and its value wraps beside it; the callout's link
     // wraps inside the callout.
     let info = control("info-endpoint");
@@ -878,7 +882,7 @@ fn a_module_steps_settings_form_stays_inside_the_workflow_editors_inspector() {
     app.wait_for(&control("profile-custom")).unwrap();
     let option = control("profile-option-sonnet");
     let layout = Layout::of(app.screen());
-    layout.assert_inside(&option, card);
+    layout.assert_within_sides(&option, inspector);
     layout.assert_inside(&format!("{option} >> text:Claude Sonnet"), &option);
     layout.assert_inside(&format!("{option} >> text:{PROFILE_DESCRIPTION}"), &option);
     assert!(
@@ -891,16 +895,16 @@ fn a_module_steps_settings_form_stays_inside_the_workflow_editors_inspector() {
     );
     layout.assert_inside(&control("profile-custom-use"), card);
 
-    // A value typed in, an ARN, is cut in its middle inside the pop-up.
+    // A long custom value remains accessible inside the narrow field.
+    app.press_key("escape").unwrap();
     app.type_text(&control("profile-custom"), PROFILE_ARN)
         .unwrap();
     app.press(&control("profile-custom-use")).unwrap();
-    let arn = format!("{} >> text:{PROFILE_ARN}", control("profile"));
-    app.wait_for(&arn).unwrap();
-    let layout = Layout::of(app.screen());
-    layout.assert_truncated(&arn, EllipsizeMode::Middle);
-    layout.assert_inside(&arn, &control("profile"));
-    layout.assert_inside(&control("profile"), card);
+    app.wait_until("the custom profile is selected", wait, |screen| {
+        screen.input_text(&control("profile")).unwrap() == Some(PROFILE_ARN)
+    })
+    .unwrap();
+    Layout::of(app.screen()).assert_inside(&control("profile"), card);
 
     // The destructive button's question and its buttons go on to more lines inside the card.
     app.press(&control("action-forget")).unwrap();

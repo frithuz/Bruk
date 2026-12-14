@@ -104,6 +104,7 @@ states:
         app.press("id:sidebar-workflows-1").unwrap();
         app.press("id:wfo-row-triage").unwrap();
         app.press("id:wfo-inspector-run").unwrap();
+        app.press("id:wfo-run-issue-search-item").unwrap();
         app.press("id:wfo-run-issue-item-github-issue-13").unwrap();
         app.press("id:wfo-run-start").unwrap();
         app.wait_for(warning).unwrap();
@@ -757,6 +758,7 @@ states:
         app.wait_for(&format!("id:wfo-row-{workflow}")).unwrap();
         app.press(&format!("id:wfo-row-{workflow}")).unwrap();
         app.press("id:wfo-inspector-run").unwrap();
+        app.press("id:wfo-run-issue-search-item").unwrap();
         let pick = format!(
             "id:wfo-run-issue-item-{}-{}-12",
             key.source_id.as_str(),
@@ -903,7 +905,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     assert!(app.screen().shows("Typo in auth error message"));
     assert!(app.screen().shows("2 of 2 busy · 3 waiting"));
     assert!(app.screen().shows("acme/api-gateway #331"));
-    assert!(app.screen().shows("Open on GitHub"));
+    assert!(app.screen().matches("role:link[Open on GitHub]").unwrap());
     assert!(app.screen().shows("label bug → Fix issue"));
     assert!(app.screen().shows("1 of 3"));
     // This legacy card has no assigned intake, so it requires a manual start.
@@ -925,10 +927,23 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     assert!(!app.screen().matches("id:wq-inspector-retry").unwrap());
     app.press("id:wq-card-github-issue-331").unwrap();
 
+    // Moving the highlight and dismissing the list must leave the assignment alone.
+    app.tab_to("id:wq-inspector-use-another-workflow");
+    app.press_key("down").unwrap();
+    app.wait_for("role:option[Dependency upgrade]").unwrap();
+    app.press_key("end").unwrap();
+    app.press_key("escape").unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:option[Dependency upgrade]")
+            .unwrap()
+    );
+    assert!(app.screen().shows("label bug → Fix issue"));
+
     // Reassign workflow for #331 via the inspector picker.
-    app.press("id:wq-inspector-use-another-workflow").unwrap();
-    app.wait_for("Assign workflow").unwrap();
-    app.press("role:button[Dependency upgrade]").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("role:option[Dependency upgrade]").unwrap();
+    app.press("role:option[Dependency upgrade]").unwrap();
     app.wait_for("manual override → Dependency upgrade")
         .unwrap();
 
@@ -2034,7 +2049,17 @@ states:
     assert!(!app.screen().matches("role:option[Issue type]").unwrap());
     app.press("role:option[Base branch]").unwrap();
     app.type_text("id:ps-new-rule-label-1", "main").unwrap();
-    app.press("id:ps-new-rule-negate-1").unwrap();
+    let negate = "id:ps-new-rule-negate-1";
+    app.tab_to(negate);
+    assert_eq!(
+        app.screen().accessibility_state(negate).unwrap().pressed,
+        Some(nsh_core::Checked::False)
+    );
+    app.press_key("space").unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(negate).unwrap().pressed,
+        Some(nsh_core::Checked::True)
+    );
     app.press("id:ps-new-rule-workflow").unwrap();
     assert!(!app.screen().matches("role:option[Issue only]").unwrap());
     app.press("role:option[PR only]").unwrap();
@@ -2686,10 +2711,11 @@ fn empty_intake_settings_save_project_controls_without_a_source() {
                 .unwrap()
         );
         app.press("id:ps-auto-start-checkbox").unwrap();
-        app.press("role:button[Increase project concurrent runs]")
+        app.type_text("role:spinbutton[Runs at once for this project]", "")
             .unwrap();
-        app.press("role:button[Check for new work more often]")
-            .unwrap();
+        app.press_key("up").unwrap();
+        app.press_key("tab").unwrap();
+        app.press_key("down").unwrap();
     }
 
     let saved = db.load_project_settings(project.id).unwrap().unwrap();
@@ -2699,12 +2725,14 @@ fn empty_intake_settings_save_project_controls_without_a_source() {
     assert!(saved.sources.first().is_none());
     let mut app = start_with_db(db_path);
     app.press_key("mod+shift+,").unwrap();
-    app.wait_for("id:ps-project-controls >> text:4 min")
-        .unwrap();
-    assert!(
+    let interval = "role:spinbutton[Check for new work every, in minutes]";
+    app.wait_for(interval).unwrap();
+    assert_eq!(app.screen().input_text(interval).unwrap(), Some("4"));
+    assert_eq!(
         app.screen()
-            .matches("id:ps-project-controls >> text:3")
-            .unwrap()
+            .input_text("role:spinbutton[Runs at once for this project]")
+            .unwrap(),
+        Some("3")
     );
 }
 
@@ -3083,8 +3111,9 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
         .unwrap();
     app.wait_for("id:wfo-run-issue-issue-github-issue-331")
         .unwrap();
-    app.press("id:wfo-run-issue-issue-github-issue-331")
-        .unwrap();
+    app.press_key("down").unwrap();
+    assert!(!app.screen().enabled("id:wfo-run-start").unwrap());
+    app.press_key("enter").unwrap();
     assert!(app.screen().enabled("id:wfo-run-start").unwrap());
     app.press("id:wfo-run-start").unwrap();
     app.wait_for("Started run #45 (Fix issue)").unwrap();
@@ -3100,6 +3129,17 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     // Create a custom workflow via the header + New Workflow drawer.
     app.press("id:wfo-header-new").unwrap();
     app.wait_for("Create a new workflow").unwrap();
+    app.tab_to("id:wfo-new-draft-toggle");
+    for expected in [nsh_core::Checked::False, nsh_core::Checked::True] {
+        app.press_key("space").unwrap();
+        assert_eq!(
+            app.screen()
+                .accessibility_state("role:checkbox[Draft]")
+                .unwrap()
+                .checked,
+            Some(expected)
+        );
+    }
     app.type_text("id:wfo-new-name", "Nightly smoke tests")
         .unwrap();
     app.type_text("id:wfo-new-desc", "Runs staging smoke suite every night")
@@ -3138,13 +3178,19 @@ fn the_step_timeout_shows_and_steps_in_every_build() {
     assert!(app.screen().shows(
         "Stop an agent step or chat reply once its agent and subagents have sent nothing for this long. Time spent waiting for your answer to a question doesn't count. A stopped step holds its run as Timed out, to retry the step or stop the run."
     ));
-    assert!(app.screen().shows("15 min"));
-    app.press("role:button[Increase step timeout]").unwrap();
-    app.wait_for("20 min").unwrap();
+    let timeout = "role:spinbutton[Step timeout in minutes]";
+    assert_eq!(app.screen().input_text(timeout).unwrap(), Some("15"));
+    app.type_text(timeout, "").unwrap();
+    app.press_key("up").unwrap();
+    assert_eq!(app.screen().input_text(timeout).unwrap(), Some("20"));
     for _ in 0..5 {
-        app.press("role:button[Decrease step timeout]").unwrap();
+        app.press_key("down").unwrap();
     }
-    app.wait_for("5 min").unwrap();
+    assert_eq!(app.screen().input_text(timeout).unwrap(), Some("5"));
+    app.clear(timeout).unwrap();
+    app.type_text(timeout, "120").unwrap();
+    app.press_key("up").unwrap();
+    assert_eq!(app.screen().input_text(timeout).unwrap(), Some("120"));
 }
 
 #[test]
@@ -4402,7 +4448,11 @@ mod its_a_plan {
         app.press("id:ps-source-setting-project").unwrap();
         app.press("id:ps-source-setting-project-option-acme.MKT")
             .unwrap();
-        app.wait_for("Marketing · acme.MKT").unwrap();
+        app.wait_until("the selected project is visible", WAIT, |screen| {
+            screen.input_text("id:ps-source-setting-project").unwrap()
+                == Some("Marketing · acme.MKT")
+        })
+        .unwrap();
         app.press("id:ps-update-working-label").unwrap();
 
         let name = |app: &mut App, value| {
@@ -4446,7 +4496,11 @@ mod its_a_plan {
                 Some("acme/web")
             );
             app.press("id:ps-source-edit-itsaplan").unwrap();
-            app.wait_for("Marketing · acme.MKT").unwrap();
+            app.wait_until("the selected project is visible", WAIT, |screen| {
+                screen.input_text("id:ps-source-setting-project").unwrap()
+                    == Some("Marketing · acme.MKT")
+            })
+            .unwrap();
             assert_eq!(
                 app.screen()
                     .input_text("id:ps-source-setting-server")
@@ -4573,7 +4627,12 @@ mod its_a_plan {
         assert!(app.screen().shows(
             "The address of your It's a Plan. One is needed, here or under Settings \u{203a} Modules \u{203a} It's a Plan, which has none yet."
         ));
-        assert!(app.screen().shows("Choose an It's a Plan key"));
+        assert_eq!(
+            app.screen()
+                .input_text("id:ps-source-setting-api_key")
+                .unwrap(),
+            Some("")
+        );
         assert!(shows_starting(
             &mut app,
             "One is needed, here or under Settings \u{203a} Modules \u{203a} It's a Plan, which has none picked yet."
@@ -4640,9 +4699,11 @@ mod its_a_plan {
             WAIT,
         )
         .unwrap();
-        assert!(
+        assert_eq!(
             app.screen()
-                .shows("Blank uses the key from Settings \u{203a} Modules")
+                .input_text("id:ps-source-setting-api_key")
+                .unwrap(),
+            Some("")
         );
         assert!(shows_starting(
             &mut app,
@@ -4663,8 +4724,11 @@ mod its_a_plan {
         app.press(pick_marketing).unwrap();
         // The pop-up shows the project picked, which Test & Sync then syncs from.
         app.wait_for_gone(pick_marketing, WAIT).unwrap();
-        app.wait_for_within("Marketing \u{b7} acme.MKT", WAIT)
-            .unwrap();
+        app.wait_until("the selected project is visible", WAIT, |screen| {
+            screen.input_text("id:ps-source-setting-project").unwrap()
+                == Some("Marketing · acme.MKT")
+        })
+        .unwrap();
 
         // An unfiltered intake queues open issues for manual workflow selection.
         app.press("id:ps-add-rule-btn").unwrap();
@@ -4736,7 +4800,11 @@ mod its_a_plan {
         app.wait_for_within("Bruk will update the issue", WAIT)
             .unwrap();
         assert!(app.screen().shows("It's a Plan · Issue MKT-12"));
-        assert!(app.screen().shows("Open on It's a Plan"));
+        assert!(
+            app.screen()
+                .matches("role:link[Open on It's a Plan]")
+                .unwrap()
+        );
         assert!(!shows_starting(&mut app, "Link the pull request"));
 
         // A key picked for the project is the one its syncs use.
@@ -4762,7 +4830,12 @@ mod its_a_plan {
             },
         );
         app.wait_until_idle().unwrap();
-        assert!(app.screen().shows("Marketing \u{b7} acme.MKT"));
+        assert_eq!(
+            app.screen()
+                .input_text("id:ps-source-setting-project")
+                .unwrap(),
+            Some("Marketing · acme.MKT")
+        );
         let before = plan.sent();
         app.press("id:ps-source-sync-btn-itsaplan").unwrap();
         app.wait_for_within(
@@ -5811,10 +5884,9 @@ fn a_long_workflow_name_wraps_beside_its_check_in_the_inspectors_picker() {
     app.wait_for("id:wq-card-github-issue-1").unwrap();
     app.press("id:wq-card-github-issue-1").unwrap();
     app.press("id:wq-inspector-use-another-workflow").unwrap();
-    app.wait_for("Assign workflow").unwrap();
+    let option = format!("role:option[{LONG_WORKFLOW}]");
+    app.wait_for(&option).unwrap();
     let layout = Layout::of(app.screen());
-
-    let option = format!("role:button[{LONG_WORKFLOW}]");
     let name = format!("{option} >> text:{LONG_WORKFLOW}");
     layout.assert_inside(&option, "id:wq-inspector-panel");
     layout.assert_inside(&name, &option);
@@ -5827,7 +5899,7 @@ fn a_long_workflow_name_wraps_beside_its_check_in_the_inspectors_picker() {
         "{name:?} {option:?}"
     );
     // A short name keeps to one line.
-    layout.assert_one_line("role:button[Fix issue] >> text:Fix issue");
+    layout.assert_one_line("role:option[Fix issue] >> text:Fix issue");
 }
 
 // ---- Long values on the Workflows page (BRUK-235) ----------------------------------------------
@@ -7269,7 +7341,7 @@ fn workflow_editor_adds_a_required_pull_request_input() {
     std::fs::write(
         &source,
         r##"id: review
-meta: {bruk: {name: Review}}
+meta: {bruk: {name: Review, inputs: {visible: {type: boolean}}}}
 initial: Check
 states:
   Check:
@@ -7292,6 +7364,21 @@ states:
     app.press("id:wfo-row-review").unwrap();
     app.press("id:wfo-inspector-edit").unwrap();
     app.wait_for("id:wfe-input-name").unwrap();
+    // A blank Boolean default, an explicit false and true are distinct.
+    let default = "role:checkbox[Default for visible]";
+    for expected in [
+        nsh_core::Checked::Mixed,
+        nsh_core::Checked::True,
+        nsh_core::Checked::False,
+    ] {
+        if expected != nsh_core::Checked::Mixed {
+            app.press(default).unwrap();
+        }
+        assert_eq!(
+            app.screen().accessibility_state(default).unwrap().checked,
+            Some(expected)
+        );
+    }
     app.type_text("id:wfe-input-name", "patch").unwrap();
     app.press("id:wfe-add-input").unwrap();
     let kind = "id:wfe-field/meta/bruk/inputs/patch/type";
@@ -7300,6 +7387,13 @@ states:
     app.press("id:wfe-toggle/meta/bruk/inputs/patch/required")
         .unwrap();
     app.wait_for("Required · On").unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state("role:checkbox[Required for patch]")
+            .unwrap()
+            .checked,
+        Some(nsh_core::Checked::True)
+    );
     app.type_text("id:wfe-input-name", "patch").unwrap();
     app.press("id:wfe-add-input").unwrap();
     assert!(
@@ -7312,6 +7406,10 @@ states:
     app.press("id:wfe-header-save").unwrap();
     let doc = factory_workflows::chart::Document::parse(&std::fs::read_to_string(source).unwrap())
         .unwrap();
+    assert_eq!(
+        doc.metadata().inputs["visible"].default,
+        Some(serde_json::json!(false))
+    );
     let input = &doc.metadata().inputs["patch"];
     assert_eq!(input.r#type, "pull_request");
     assert!(input.required);
@@ -7772,6 +7870,83 @@ states:
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
     assert_view_rebuilds_from_history(&mut app, &db_path, &runs[0]);
+}
+
+/// Keep each lane running until its own file is removed so the list of
+/// steering targets can change while the popup is open.
+#[cfg(unix)]
+#[test]
+fn steering_only_targets_a_running_step_and_keeps_the_draft_when_a_lane_ends() {
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("factory.db");
+    let repo = temp.path().join("steer");
+    let dir = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut lanes = String::new();
+    for name in ["Build", "Verify"] {
+        let marker = temp.path().join(name);
+        std::fs::write(&marker, "").unwrap();
+        lanes.push_str(&format!(
+            r#"      {name}:
+        initial: task
+        states:
+          task:
+            meta: {{bruk: {{name: {name}}}}}
+            invoke:
+              id: {name}
+              src: bruk.shell
+              input:
+                writes: false
+                env: {{MARKER: {}}}
+                command: 'while test -f "$MARKER"; do /bin/sleep 0.05; done'
+              onDone: {{target: done}}
+          done: {{type: final}}
+"#,
+            serde_json::json!(marker)
+        ));
+    }
+    std::fs::write(
+        dir.join("checks.yaml"),
+        format!(
+            r#"id: checks
+meta: {{bruk: {{name: Checks, max_parallel_steps: 2}}}}
+initial: work
+states:
+  work:
+    type: parallel
+    states:
+{lanes}    onDone: {{target: done}}
+  done: {{type: final}}
+"#
+        ),
+    )
+    .unwrap();
+    factory_core::ProjectDatabase::open(&db)
+        .unwrap()
+        .register_project("steer", &repo, "main", "")
+        .unwrap();
+    let mut app = start_with_db(db);
+    let picker = "id:wf-run-steer-select";
+    let input = "id:wf-run-steer-input";
+    run_workflow_from_its_page(&mut app, "checks", "Checks", picker);
+    app.type_text(input, "Report timings").unwrap();
+    app.press(picker).unwrap();
+    app.wait_for("role:option[Build]").unwrap();
+    app.press("role:option[Verify]").unwrap();
+    app.wait_for("id:wf-run-steer-select >> text:Verify")
+        .unwrap();
+    app.press(picker).unwrap();
+    app.wait_for("role:option[Build]").unwrap();
+    std::fs::remove_file(temp.path().join("Verify")).unwrap();
+    app.wait_for_gone(picker, std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(!app.screen().matches("role:option[Build]").unwrap());
+    assert_eq!(
+        app.screen().input_text(input).unwrap(),
+        Some("Report timings")
+    );
+    std::fs::remove_file(temp.path().join("Build")).unwrap();
+    app.wait_for("Completed 'Checks' (2 steps)").unwrap();
 }
 
 /// Starts two parallel gates at the given (zero-based) step indices, using shell steps
@@ -9502,8 +9677,8 @@ const SAVED_TOKENS: [&str; 3] = [
 
 /// General › Pull requests keeps long token names inside its card in a window 1100 points wide:
 /// the Sign-in summary of a project signed in with a long-named token wraps, clear of Update… and
-/// Use GitHub CLI, with its expiry pill whole beside it, and three saved tokens with expiry
-/// notices go on to more lines of the token editor's picker, where each can be seen and picked
+/// Use GitHub CLI, with its expiry pill whole beside it. The picker shows each saved token
+/// with its expiry notice and lets the user browse without changing credentials
 /// (BRUK-244).
 #[test]
 fn saved_tokens_and_a_long_sign_in_stay_inside_the_pull_requests_card() {
@@ -9567,24 +9742,25 @@ fn saved_tokens_and_a_long_sign_in_stay_inside_the_pull_requests_card() {
     }
     assert!(layout.edges(pill).right <= layout.edges(actions).left);
 
-    // Update… shows the saved tokens, which go on to more lines, each whole inside the card.
     app.press("id:ps-update-token-btn").unwrap();
-    app.wait_for("id:ps-saved-tokens").unwrap();
-    let layout = Layout::of(app.screen());
     let picker = "id:ps-saved-tokens";
-    layout.assert_inside(picker, card);
+    app.wait_for(picker).unwrap();
+    Layout::of(app.screen()).assert_inside(picker, card);
+    app.press(picker).unwrap();
     for name in SAVED_TOKENS {
-        let button = format!("id:ps-select-pat-{name}");
-        layout.assert_inside(&button, picker);
-        layout.assert_one_line(&format!("{button} >> text:{name} \u{b7} Expires in 5 days"));
+        let option = format!("role:option[{name} · Expires in 5 days]");
+        app.wait_for(&option).unwrap();
+        Layout::of(app.screen()).assert_within_sides(&option, "id:app-header");
     }
-    let token = |name: &str| layout.edges(&format!("id:ps-select-pat-{name}"));
-    let (first, last) = (token(SAVED_TOKENS[0]), token(SAVED_TOKENS[2]));
-    assert!(last.top >= first.bottom, "{last:?} is beside {first:?}");
-
-    // The last one can be picked.
-    app.press(&format!("id:ps-select-pat-{}", SAVED_TOKENS[2]))
-        .unwrap();
+    app.press_key("end").unwrap();
+    app.press_key("escape").unwrap();
+    assert!(app.screen().shows(&signed_in_with(SAVED_TOKENS[0])));
+    app.press(picker).unwrap();
+    app.press(&format!(
+        "role:option[{} · Expires in 5 days]",
+        SAVED_TOKENS[2]
+    ))
+    .unwrap();
     app.wait_for(&signed_in_with(SAVED_TOKENS[2])).unwrap();
 }
 

@@ -515,10 +515,9 @@ fn download_consent(
                 .py(px(11.0))
                 .child(factory_ui_common::settings_form::row_label("License"))
                 .child(
-                    button()
+                    agent_link(url)
                         .test_id(&id(provider, "license"))
                         .accessibility_label(license.clone())
-                        .on_press(move || store::open_agent_module_sign_in_url(&url))
                         .flex_shrink(1.0)
                         .min_w(px(0.0))
                         .child(
@@ -1139,6 +1138,36 @@ fn sign_in_method(
         .into_element()
 }
 
+// The store validates each destination before handing it to the browser.
+fn agent_link(url: String) -> nsh_base::LinkElement {
+    let valid = store::is_openable_sign_in_url(&url);
+    nsh_base::link()
+        .disabled(!valid)
+        .focus_visible(factory_ui_common::controls::focus_ring)
+        .open_with(nsh_base::LinkOpenWith::App)
+        .href(valid.then(|| SharedString::from(url)))
+        .on_open(|url: &SharedString| store::open_agent_module_sign_in_url(url))
+}
+
+fn sign_in_link(label: &'static str, url: String) -> nsh_base::LinkElement {
+    agent_link(url)
+        .accessibility_label(label)
+        .px(px(12.0))
+        .py(px(5.5))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::control_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.8))
+        .child(
+            text(label)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::link_blue()),
+        )
+}
+
 fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> AnyElement {
     let mut block = view()
         .test_id(&id(provider, "sign-in-progress"))
@@ -1186,10 +1215,8 @@ fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> An
                         .test_id(&id(provider, "device-code-copy")),
                     )
                     .child(
-                        secondary_button("Open Page".to_owned(), move || {
-                            store::open_agent_module_sign_in_url(&open_url)
-                        })
-                        .test_id(&id(provider, "device-code-open")),
+                        sign_in_link("Open Page", open_url)
+                            .test_id(&id(provider, "device-code-open")),
                     ),
             );
     }
@@ -1221,10 +1248,7 @@ fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> An
                     .flex_row()
                     .gap(px(8.0))
                     .child(
-                        secondary_button(
-                            if *opened { "Open Again" } else { "Open Page" }.to_owned(),
-                            move || store::open_agent_module_sign_in_url(&open_url),
-                        )
+                        sign_in_link(if *opened { "Open Again" } else { "Open Page" }, open_url)
                         .test_id(&id(provider, "sign-in-open")),
                     )
                     .child(

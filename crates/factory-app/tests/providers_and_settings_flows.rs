@@ -834,10 +834,11 @@ fn credentials_of_any_kind_show_when_they_expire_and_take_new_values_in_place() 
     app.press("id:ps-tab-general").unwrap();
     app.wait_for("id:ps-use-token-btn").unwrap();
     app.press("id:ps-use-token-btn").unwrap();
-    app.wait_for("id:ps-select-pat-Work GitHub").unwrap();
+    app.press("id:ps-saved-tokens").unwrap();
     assert!(app.screen().shows("Work GitHub \u{b7} Expires in 5 days"));
-    assert!(!app.screen().matches("id:ps-select-pat-Plan key").unwrap());
-    app.press("id:ps-select-pat-Work GitHub").unwrap();
+    assert!(!app.screen().matches("role:option[Plan key]").unwrap());
+    app.press("role:option[Work GitHub · Expires in 5 days]")
+        .unwrap();
     app.wait_for("Personal access token \u{b7} Work GitHub (…1111)")
         .unwrap();
 
@@ -1403,4 +1404,76 @@ fn project_settings_uses_vertical_tabs_and_independent_answer_choices() {
             .selected("id:ps-network-requests-deny")
             .unwrap()
     );
+}
+
+#[test]
+fn the_ssh_socket_preset_fills_a_draft_until_apply() {
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("ssh.db");
+    let mut app = start_with_db(db.clone());
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-advanced").unwrap();
+    let field = "id:prefs-ssh-auth-sock";
+    let preset = "id:prefs-ssh-preset";
+    app.press(preset).unwrap();
+    app.press_key("end").unwrap();
+    app.press_key("escape").unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
+    app.press(preset).unwrap();
+    app.press_key("end").unwrap();
+    app.press_key("enter").unwrap();
+    let chosen = factory_config::SSH_AGENT_PRESETS
+        .last()
+        .unwrap()
+        .socket_path;
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(chosen));
+    assert!(saved_preferences(&db).advanced.ssh_auth_sock.is_empty());
+    app.press("role:button[Apply]").unwrap();
+    assert_eq!(saved_preferences(&db).advanced.ssh_auth_sock, chosen);
+}
+
+#[test]
+fn step_settings_fields_follow_their_ranges_and_save_keyboard_changes() {
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("numbers.db");
+    let mut app = start_with_db(db.clone());
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-general").unwrap();
+    let subagents = "role:spinbutton[Subagents at once]";
+    app.clear(subagents).unwrap();
+    app.type_text(subagents, "2").unwrap();
+    app.press_key("up").unwrap();
+    app.press_key("up").unwrap();
+    assert_eq!(saved_preferences(&db).general.max_concurrent_subagents, 4);
+
+    app.press("id:prefs-tab-advanced").unwrap();
+    let retention = "role:spinbutton[Log retention in days]";
+    app.clear(retention).unwrap();
+    app.type_text(retention, "7").unwrap();
+    app.press_key("down").unwrap();
+    assert_eq!(saved_preferences(&db).advanced.log_retention_days, 7);
+    app.press_key("up").unwrap();
+    assert_eq!(saved_preferences(&db).advanced.log_retention_days, 14);
+    app.clear(retention).unwrap();
+    app.press_key("tab").unwrap();
+    assert_eq!(app.screen().input_text(retention).unwrap(), Some("14"));
+}
+
+#[test]
+fn permissions_policy_preserves_its_nonuniform_timeout_steps() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("settings.db"));
+    app.press_key("mod+shift+,").unwrap();
+    app.press("id:ps-tab-agents-limits").unwrap();
+    let timeout = "role:spinbutton[Answer within, in minutes]";
+    app.type_text(timeout, "").unwrap();
+    for (key, minutes) in [("up", "15"), ("up", "30"), ("down", "15"), ("down", "10")] {
+        app.press_key(key).unwrap();
+        assert_eq!(app.screen().input_text(timeout).unwrap(), Some(minutes));
+    }
+    app.clear(timeout).unwrap();
+    app.type_text(timeout, "9").unwrap();
+    assert_eq!(app.screen().input_text(timeout).unwrap(), Some("9"));
+    app.press_key("down").unwrap();
+    assert_eq!(app.screen().input_text(timeout).unwrap(), Some("5"));
 }

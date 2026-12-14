@@ -1149,14 +1149,13 @@ pub fn set_project_sandbox_escapes(answer: SandboxRequestAnswer) {
     });
 }
 
-/// Makes a question wait longer (`longer`) or shorter for an answer.
-pub fn step_project_permission_timeout(longer: bool) {
+/// How long the project waits for the answer to a permission prompt.
+pub fn set_project_permission_timeout(minutes: u32) {
     core().with_untracked(|core| {
         project_settings().update(|settings| {
-            settings
-                .ensure_project_settings_mut(core)
-                .sandbox_network
-                .step_prompt_timeout(longer);
+            let (min, max) = factory_config::sandbox_policy::PROMPT_TIMEOUT_MINUTES_RANGE;
+            let policy = &mut settings.ensure_project_settings_mut(core).sandbox_network;
+            policy.prompt_timeout_minutes = minutes.clamp(min, max);
             settings.persist_active_project_settings(core);
         })
     });

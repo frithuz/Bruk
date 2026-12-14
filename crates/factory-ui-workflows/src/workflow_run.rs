@@ -8,13 +8,14 @@ use std::collections::BTreeSet;
 use factory_types::{
     DiffFileChange, DiffLineKind, GateChoice, SubagentStatus, SubagentWait, format_cost_micros,
 };
-use factory_ui_common::controls::{button, input};
+use factory_ui_common::controls::{button, input, select};
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_workflows::{
     NodePath, RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus, StepTranscriptEntry,
     TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
     workflow_run::StepSubagentRun,
 };
+use nsh_base::{SelectItem, SelectValue};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -2604,14 +2605,69 @@ fn steering_target_picker() -> impl IntoElement {
             .map(|(index, step)| (index, step.title.clone()))
             .collect::<Vec<_>>()
     });
-    let selected = computed(store::workflow_run_selected_step);
     let picked = computed(move || {
-        let selected = selected.get();
-        running.with(|running| running.iter().any(|(index, _)| *index == selected))
+        let selected = store::workflow_run_selected_step();
+        running.with(|steps| steps.iter().find(|(index, _)| *index == selected).cloned())
     });
+
     when(
-        move || running.with(|running| running.len() >= 2),
+        move || running.with(|steps| steps.len() >= 2),
         move || {
+            let trigger = view()
+                .flex_row()
+                .max_w(px(240.0))
+                .items_center()
+                .gap(px(6.0))
+                .px(px(9.0))
+                .py(px(3.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .child(
+                    text(move || picked.get().map_or_else(|| "Choose step".to_owned(), |(_, title)| title))
+                        .shrink_and_truncate()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                )
+                .child(icons::chevron_down(palette::text_muted()));
+
+            let target = select()
+                .test_id("wf-run-steer-select")
+                .accessibility_label("Running step to steer")
+                .placeholder("Choose step")
+                .items(move || {
+                    running.with(|steps| {
+                        steps.iter().map(|(index, title)| {
+                            SelectItem::new(index.to_string(), title.clone())
+                        }).collect::<Vec<_>>()
+                    })
+                })
+                .value(move || {
+                    SelectValue::Controlled(picked.with(|step| {
+                        step.as_ref().map(|(index, _)| index.to_string().into())
+                    }))
+                })
+                .on_change(move |value: &Option<SharedString>| {
+                    // A step may have finished while the popup was open.
+                    if let Some(index) = value.as_deref().and_then(|id| id.parse::<usize>().ok())
+                        && running.with_untracked(|steps| steps.iter().any(|(i, _)| *i == index))
+                    {
+                        store::select_workflow_run_step(index);
+                    }
+                })
+                .cover(false)
+                .placement(Placement::Top)
+                .align(Align::Start)
+                .offset(px(4.0))
+                .popup_class("rounded-lg border border-border bg-popover p-1 shadow-md")
+                .popup_style(|s| s.w(px(240.0)))
+                .item_class(
+                    "px-2.5 py-1.5 rounded-md text-xs text-popover-foreground focus:bg-accent selected:font-medium",
+                )
+                .trigger(trigger);
+
             view()
                 .test_id("wf-run-steer-target")
                 .flex_row()
@@ -2620,7 +2676,7 @@ fn steering_target_picker() -> impl IntoElement {
                 .gap(px(6.0))
                 .child(
                     text(move || {
-                        if picked.get() {
+                        if picked.with(Option::is_some) {
                             "Steer"
                         } else {
                             "Several steps are running. Steer"
@@ -2629,43 +2685,7 @@ fn steering_target_picker() -> impl IntoElement {
                     .text_size(px(11.5))
                     .text_color(palette::text_muted()),
                 )
-                .child(each(
-                    move || running.get(),
-                    |(index, _): &(usize, String)| *index,
-                    move |target, _| {
-                        let (index, title) = target.get_untracked();
-                        let is_selected = computed(move || selected.get() == index);
-                        button()
-                            .test_id(&format!("wf-run-steer-target-{index}"))
-                            .accessibility_label(format!("Steer {title}"))
-                            .on_press(move || store::select_workflow_run_step(index))
-                            .px(px(9.0))
-                            .py(px(3.0))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(move || {
-                                if is_selected.get() {
-                                    palette::link_blue()
-                                } else {
-                                    palette::border_color()
-                                }
-                            })
-                            .bg(move || {
-                                if is_selected.get() {
-                                    palette::card_selected_bg()
-                                } else {
-                                    palette::card_bg()
-                                }
-                            })
-                            .active(|s| s.opacity(0.85))
-                            .child(
-                                text(title)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette::text_primary()),
-                            )
-                    },
-                ))
+                .child(target)
         },
     )
     .otherwise(view)

@@ -19,7 +19,8 @@ from.
 ## Git and GitHub in shell steps
 
 Shell steps use the SSH agent socket (`SSH_AUTH_SOCK`) from **Settings › Advanced › SSH Agent**.
-Leave it empty to use the detected socket. A project variable overrides that setting, and a
+Choose an SSH agent preset or type a socket path, then click **Apply**. Leave the field empty
+to use the detected socket. A project variable overrides that setting, and a
 step's `env:` overrides both. For an SSH remote, make sure the agent has a key that can push.
 
 Bruk removes its own `GH_TOKEN` before starting a shell command. Use your GitHub CLI sign-in

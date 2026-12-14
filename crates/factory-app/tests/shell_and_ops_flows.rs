@@ -191,7 +191,12 @@ fn the_welcome_page_opens_demo_mode_with_accessible_chart_and_table_data() {
     assert!(app.screen().matches(
         "role:image[Mon, 2850000 tokens, api-gateway 1900000, marketing-site 550000, mobile-app 400000]"
     ).unwrap());
-    app.press("role:button[Show table]").unwrap();
+    let toggle = "role:button[Token usage table]";
+    let pressed = |app: &App| app.screen().accessibility_state(toggle).unwrap().pressed;
+    assert_eq!(pressed(&app), Some(nsh_core::Checked::False));
+    app.tab_to(toggle);
+    app.press_key("space").unwrap();
+    assert_eq!(pressed(&app), Some(nsh_core::Checked::True));
     let table = "role:table[Token usage by period and project]";
     assert!(app.screen().matches(table).unwrap());
     assert_eq!(
@@ -203,7 +208,8 @@ fn the_welcome_page_opens_demo_mode_with_accessible_chart_and_table_data() {
             .matches(&format!("{table} >> role:cell[Mon]"))
             .unwrap()
     );
-    app.press("role:button[Show chart]").unwrap();
+    app.press_key("space").unwrap();
+    assert_eq!(pressed(&app), Some(nsh_core::Checked::False));
     assert!(!app.screen().matches(table).unwrap());
 }
 
@@ -269,10 +275,10 @@ fn dashboard_landing_page_renders_reference_metrics_and_interactive_controls() {
     );
 
     // Toggle Tokens per day between chart and table views.
-    app.press("role:button[Show table]").unwrap();
+    app.press("role:button[Token usage table]").unwrap();
     app.wait_for("Show chart").unwrap();
     assert!(app.screen().shows("Total"));
-    app.press("role:button[Show chart]").unwrap();
+    app.press("role:button[Token usage table]").unwrap();
     app.wait_for("Show table").unwrap();
 
     // Step backward a week and switch granularity to Month.
@@ -1720,7 +1726,7 @@ fn the_tokens_per_day_legend_stays_clear_of_its_title_with_six_projects() {
     layout.assert_one_line(title);
     layout.assert_inside(title, card);
     layout.assert_inside(legend, card);
-    layout.assert_inside("role:button[Show table]", card);
+    layout.assert_inside("role:button[Token usage table]", card);
     let title = layout.edges(title);
     for index in 0..SIX_PROJECTS.len() {
         let item = format!("id:dashboard-tokens-legend-{index}");

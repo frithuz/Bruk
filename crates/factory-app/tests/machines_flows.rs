@@ -199,10 +199,15 @@ fn machines_page_renders_reference_layout_and_interactive_flows() {
     // Open Machine settings and toggle project access on build-box-01.
     app.press("id:machine-settings-toggle").unwrap();
     app.wait_for("Allowed projects").unwrap();
-    app.press("id:machine-setting-project-mobile-app").unwrap();
+    let project = "id:machine-settings-projects >> role:checkbox[mobile-app]";
+    let checked = |app: &App| app.screen().accessibility_state(project).unwrap().checked;
+    assert_eq!(checked(&app), Some(nsh_core::Checked::True));
+    app.tab_to(project);
+    app.press_key("space").unwrap();
     app.wait_for("Projects that can run here: api-gateway, marketing-site")
         .unwrap();
-    app.press("id:machine-setting-project-mobile-app").unwrap();
+    assert_eq!(checked(&app), Some(nsh_core::Checked::False));
+    app.press(project).unwrap();
     app.wait_for("Projects that can run here: api-gateway, marketing-site, mobile-app")
         .unwrap();
 
@@ -383,10 +388,13 @@ fn preferences_machines_tab_renders_reference_mockup_and_interactive_flows() {
 
     // 5. Switch SSH key via preset
     app.press("id:prefs-machine-change-ssh-key").unwrap();
-    app.wait_for("id:prefs-machine-ssh-preset-bruk-deploy")
-        .unwrap();
-    app.press("id:prefs-machine-ssh-preset-bruk-deploy")
-        .unwrap();
+    let key = "id:prefs-machine-ssh-preset";
+    app.press(key).unwrap();
+    app.press_key("end").unwrap();
+    app.press_key("escape").unwrap();
+    assert!(app.screen().matches("id:prefs-inline-input").unwrap());
+    app.press(key).unwrap();
+    app.press("role:option[bruk-deploy · ED25519]").unwrap();
     app.wait_for("bruk-deploy · ED25519").unwrap();
 
     // 6. Change Core updates policy
@@ -410,13 +418,42 @@ fn preferences_machines_tab_renders_reference_mockup_and_interactive_flows() {
 
     // 8. Change Sessions at once and edit Projects
     app.press("id:prefs-machine-change-sessions").unwrap();
-    app.wait_for("id:prefs-machine-sessions-preset-6").unwrap();
-    app.press("id:prefs-machine-sessions-preset-6").unwrap();
+    let limit = "role:spinbutton[Maximum sessions]";
+    app.wait_for(limit).unwrap();
+    let original = app.screen().input_text(limit).unwrap().unwrap().to_owned();
+    app.clear(limit).unwrap();
+    app.type_text(limit, "33").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("role:alert").unwrap();
+    assert!(
+        app.screen()
+            .shows("sessions at once must be a number between 1 and 32")
+    );
+    assert_eq!(app.screen().input_text(limit).unwrap(), Some("33"));
+    app.press("role:button[Cancel]").unwrap();
+    app.press("id:prefs-machine-change-sessions").unwrap();
+    assert_eq!(
+        app.screen().input_text(limit).unwrap(),
+        Some(original.as_str())
+    );
+    app.clear(limit).unwrap();
+    app.type_text(limit, "6").unwrap();
+    app.press("role:button[Save Limit]").unwrap();
     app.wait_for("Sessions at once set to 6.").unwrap();
 
     app.press("id:prefs-machine-edit-projects").unwrap();
-    app.wait_for("id:prefs-machine-project-mobile-app").unwrap();
-    app.press("id:prefs-machine-project-mobile-app").unwrap();
+    let project = "role:checkbox[Allow project mobile-app]";
+    app.wait_for(project).unwrap();
+    app.tab_to(project);
+    assert_eq!(
+        app.screen().accessibility_state(project).unwrap().checked,
+        Some(nsh_core::Checked::True)
+    );
+    app.press_key("space").unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(project).unwrap().checked,
+        Some(nsh_core::Checked::False)
+    );
     app.wait_for("api-gateway, marketing-site").unwrap();
 
     // 9. Switch to another machine (gpu-01 & This Mac)
