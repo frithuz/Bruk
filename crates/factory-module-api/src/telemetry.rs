@@ -92,7 +92,10 @@ impl std::fmt::Debug for Content {
 pub struct Fields {
     pub run_id: Option<String>,
     pub workflow_id: Option<String>,
+    pub workflow_version: Option<String>,
     pub step_id: Option<String>,
+    pub step_execution_id: Option<String>,
+    pub step_attempt: Option<u32>,
     pub session_id: Option<String>,
     pub resume_requested: Option<bool>,
     pub turn_id: Option<String>,
