@@ -1,0 +1,28 @@
+{
+  "id": "acme.report",
+  "name": "Project reports",
+  "version": "1.2.0",
+  "api_version": {"major": 0, "minor": 6},
+  "capabilities": [
+    {"kind": "settings"}, {"kind": "storage"}, {"kind": "workspace_read"},
+    {"kind": "network", "hosts": ["example.org"]}
+  ],
+  "contributions": {
+    "agent_providers": ["reporter"],
+    "settings_pane": true,
+    "step_types": ["summarize"],
+    "issue_sources": ["reports"],
+    "definitions": {
+      "agents": ["writer"], "composites": ["check"],
+      "workflows": ["publish"], "skills": ["style"]
+    },
+    "commands": [{"id": "notes", "title": "Show notes"}],
+    "menu_items": [{"menu": "project", "command": "notes"}],
+    "toolbar_items": [{"id": "show", "title": "Show notes", "action": {"kind": "command", "command": "notes"}}],
+    "statusbar_items": [{"id": "summary", "text": "Notes", "view": "report"}],
+    "views": [{"id": "report", "title": "Report"}],
+    "sidebar_sections": [{"view": "report"}],
+    "run_tabs": [{"view": "report"}],
+    "inspector_panels": [{"view": "report"}]
+  }
+}

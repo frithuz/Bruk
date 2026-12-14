@@ -1,0 +1,388 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bruk.local/protocol/1.0/rpc.schema.json",
+  "title": "Bruk external module JSON-RPC frame",
+  "type": "object",
+  "required": ["jsonrpc"],
+  "properties": {
+    "jsonrpc": {"const": "2.0"},
+    "id": {"$ref": "#/$defs/id"},
+    "method": {"type": "string"},
+    "params": {"type": "object"},
+    "result": true,
+    "error": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {"code": {"type": "integer"}, "message": {"type": "string"}, "data": true}
+    }
+  },
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "required": ["method", "params"],
+      "not": {"anyOf": [{"required": ["result"]}, {"required": ["error"]}]},
+      "oneOf": [
+        {
+          "not": {"required": ["id"]},
+          "properties": {
+            "method": {"const": "$/cancelRequest"},
+            "params": {"type": "object", "required": ["id"], "properties": {"id": {"$ref": "#/$defs/id"}}}
+          }
+        },
+        {
+          "required": ["id"],
+          "oneOf": [
+            {"properties": {"method": {"const": "module.hello"}, "params": {"$ref": "#/$defs/offer"}}},
+            {"properties": {"method": {"const": "module.init"}, "params": {"$ref": "#/$defs/init"}}},
+            {"properties": {"method": {"const": "module.shutdown"}}},
+            {"$ref": "#/$defs/contribution"},
+            {"$ref": "#/$defs/service"},
+            {"$ref": "#/$defs/callback"}
+          ]
+        }
+      ]
+    },
+    {
+      "required": ["id"],
+      "not": {"anyOf": [{"required": ["method"]}, {"required": ["params"]}]},
+      "oneOf": [{"required": ["result"]}, {"required": ["error"]}]
+    }
+  ],
+  "$defs": {
+    "id": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "offer": {
+      "type": "object",
+      "required": ["protocol", "api_version", "features"],
+      "properties": {
+        "protocol": {"$ref": "manifest.schema.json#/$defs/version"},
+        "api_version": {"$ref": "manifest.schema.json#/$defs/version"},
+        "features": {"$ref": "manifest.schema.json#/$defs/features"}
+      }
+    },
+    "helloResult": {
+      "type": "object",
+      "required": ["protocol", "manifest"],
+      "properties": {
+        "protocol": {"$ref": "manifest.schema.json#/$defs/version"},
+        "features": {"$ref": "manifest.schema.json#/$defs/features"},
+        "required_features": {"$ref": "manifest.schema.json#/$defs/features"},
+        "manifest": {"$ref": "manifest.schema.json"}
+      }
+    },
+    "init": {
+      "$ref": "#/$defs/offer",
+      "type": "object",
+      "required": ["host"],
+      "properties": {
+        "host": {
+          "type": "object",
+          "required": ["app_version", "api_version", "os", "arch"],
+          "properties": {
+            "app_version": {"type": "string"},
+            "api_version": {"$ref": "manifest.schema.json#/$defs/version"},
+            "os": {"type": "string"},
+            "arch": {"type": "string"},
+            "provider_logins": {"enum": ["isolated", "private", "shared"]}
+          }
+        }
+      }
+    },
+    "initResult": {
+      "type": "object",
+      "properties": {
+        "settings_pane": {"type": "boolean"},
+        "commands": {"type": "boolean"},
+        "views": {"type": "boolean"},
+        "definitions": {
+          "type": ["object", "null"],
+          "additionalProperties": {
+            "type": "array",
+            "items": {"type": "object", "required": ["id", "source"], "properties": {"id": {"type": "string"}, "source": {"type": "string"}}}
+          }
+        },
+        "agent_providers": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/descriptor", "type": "object", "required": ["name", "short_badge", "icon"]}
+        },
+        "issue_sources": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/descriptor", "type": "object", "required": ["name", "badge"]}
+        },
+        "step_types": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/descriptor", "type": "object", "required": ["title", "monogram"], "properties": {"writes": {"type": "boolean"}}}
+        },
+        "step_verifiers": {"$ref": "manifest.schema.json#/$defs/ids"},
+        "comment_verifiers": {"$ref": "manifest.schema.json#/$defs/ids"}
+      }
+    },
+    "descriptor": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {"id": {"$ref": "manifest.schema.json#/$defs/id"}}
+    },
+    "operationId": {
+      "type": "array", "minItems": 32, "maxItems": 32,
+      "items": {"type": "integer", "minimum": 0, "maximum": 255}
+    },
+    "evidence": {
+      "type": ["object", "null"],
+      "required": ["operation_id", "outcome"],
+      "properties": {
+        "operation_id": {"$ref": "#/$defs/operationId"},
+        "outcome": {
+          "oneOf": [
+            {"enum": ["NeverExecuted", "Unknown"]},
+            {"type": "object", "maxProperties": 1, "oneOf": [{"required": ["Completed"]}, {"required": ["Failed"]}]}
+          ]
+        },
+        "usage": {"type": "object"}
+      }
+    },
+    "contribution": {
+      "type": "object",
+      "oneOf": [
+        {
+          "properties": {
+            "method": {"const": "command.run_command"},
+            "params": {
+              "type": "object", "required": ["request"],
+              "properties": {
+                "request": {
+                  "type": "object", "required": ["command", "source"],
+                  "properties": {
+                    "command": {"$ref": "manifest.schema.json#/$defs/id"},
+                    "source": {"enum": ["palette", "shortcut", "menu", "toolbar", "status_bar"]},
+                    "context": {"type": "object"}
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["settings.settings_schema", "settings.validate_settings", "settings.invoke_setting_action"]},
+            "params": {"type": "object", "properties": {"values": {"type": "object"}, "action_id": {"type": "string"}}}
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["view.render_view", "view.on_view_action"]},
+            "params": {"type": "object", "required": ["request"], "properties": {"request": {"type": "object"}}}
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["step.verify", "issues.verify"]},
+            "params": {
+              "$ref": "#/$defs/descriptor",
+              "type": "object", "required": ["operation_id"],
+              "properties": {"operation_id": {"$ref": "#/$defs/operationId"}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "step.execute"},
+            "params": {
+              "$ref": "#/$defs/descriptor",
+              "type": "object", "required": ["request"],
+              "properties": {
+                "request": {
+                  "type": "object", "required": ["step_id", "env_token"],
+                  "properties": {
+                    "step_id": {"type": "string"}, "env_token": {"type": "string"},
+                    "operation_id": {"$ref": "#/$defs/operationId"}, "inputs": {"type": "object"}
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": [
+              "step.settings_schema", "issues.filter_qualifiers", "issues.settings_schema", "issues.settings_page",
+              "issues.validate_settings", "issues.test_and_sync", "issues.list_issues", "issues.list_pull_requests",
+              "issues.tracker_states", "issues.lookup_work", "issues.comment_for_operation", "issues.comment_on_issue",
+              "issues.update_labels", "issues.set_status", "agent.settings_schema", "agent.invoke_setting_action",
+              "agent.status", "agent.install_or_update", "agent.pin_version", "agent.rollback_version",
+              "agent.sign_in", "agent.sign_out", "agent.forget_secrets"
+            ]},
+            "params": {"$ref": "#/$defs/descriptor"}
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "agent.open_session"},
+            "params": {
+              "$ref": "#/$defs/descriptor",
+              "type": "object", "required": ["session", "request"],
+              "properties": {
+                "session": {"$ref": "#/$defs/id"},
+                "request": {"type": "object", "required": ["working_dir", "sandbox_mode", "env_token"]}
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["session.prompt", "session.steer", "session.config_options", "session.cancel", "session.close"]},
+            "params": {"$ref": "#/$defs/session"}
+          }
+        }
+      ]
+    },
+    "scope": {
+      "type": "object", "required": ["scope"],
+      "oneOf": [
+        {"properties": {"scope": {"const": "global"}}},
+        {"required": ["project_id"], "properties": {"scope": {"const": "project"}, "project_id": {"type": "integer", "minimum": 0}}}
+      ]
+    },
+    "service": {
+      "type": "object",
+      "oneOf": [
+        {
+          "properties": {
+            "method": {"enum": ["host.settings.load", "host.settings.save"]},
+            "params": {"type": "object", "required": ["scope"], "properties": {"scope": {"$ref": "#/$defs/scope"}, "values": {"type": "object"}}}
+          },
+          "if": {"properties": {"method": {"const": "host.settings.save"}}},
+          "then": {"properties": {"params": {"type": "object", "required": ["values"]}}}
+        },
+        {
+          "properties": {
+            "method": {"enum": ["host.http.get", "host.http.send", "host.http.download_file"]},
+            "params": {
+              "type": "object", "required": ["request"],
+              "properties": {
+                "request": {"type": "object", "required": ["url"], "properties": {"url": {"type": "string"}, "method": {"enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]}}}
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "host.secrets.get_picked"},
+            "params": {"type": "object", "required": ["reference"], "properties": {"reference": {"type": "string"}}}
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["host.secrets.get", "host.secrets.set", "host.secrets.delete"]},
+            "params": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "value": {"type": "string"}, "label": {"type": "string"}}}
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["host.environment.agent_env", "host.environment.project_plain_vars"]},
+            "params": {"type": "object", "required": ["token"], "properties": {"token": {"type": "string"}}}
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["host.process.run", "host.process.spawn_piped"]},
+            "params": {"type": "object", "required": ["spec"], "properties": {"spec": {"type": "object", "required": ["program"]}}}
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["host.process.write", "host.process.read", "host.process.close", "host.process.wait", "host.process.try_wait", "host.process.terminate"]},
+            "params": {
+              "type": "object", "required": ["handle"],
+              "properties": {"handle": {"$ref": "#/$defs/id"}, "data": {"$ref": "#/$defs/chunk"}, "size": {"type": "integer", "minimum": 1, "maximum": 65536}}
+            }
+          },
+          "if": {"properties": {"method": {"const": "host.process.write"}}},
+          "then": {"properties": {"params": {"type": "object", "required": ["data"]}}}
+        },
+        {
+          "properties": {
+            "method": {"enum": [
+              "host.process.login_shell_path", "host.storage.data_dir", "host.storage.cache_dir",
+              "host.storage.create_temp_dir", "host.log.log", "host.notifications.notify",
+              "host.notifications.clear", "host.ui_refresh.refresh_view", "host.workspace.selected_project",
+              "host.workspace.active_run", "host.workspace.selected_step", "host.workspace.step_output", "host.workspace.run_diff"
+            ]}
+          }
+        }
+      ]
+    },
+    "chunk": {
+      "type": "string", "maxLength": 87384,
+      "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+    },
+    "session": {
+      "type": "object", "required": ["session"],
+      "properties": {"session": {"$ref": "#/$defs/id"}}
+    },
+    "callback": {
+      "type": "object",
+      "oneOf": [
+        {
+          "properties": {
+            "method": {"const": "session.on_event"},
+            "params": {
+              "$ref": "#/$defs/session", "type": "object", "required": ["event"],
+              "properties": {
+                "event": {
+                  "type": "object", "required": ["event"],
+                  "properties": {
+                    "event": {"enum": [
+                      "message_chunk", "message_boundary", "thought_chunk", "thought_boundary",
+                      "tool_call_started", "tool_call_updated", "plan_updated", "usage", "mode_changed",
+                      "config_options_updated", "mcp_server_status", "warning"
+                    ]},
+                    "text": {"type": "string"}
+                  },
+                  "if": {"properties": {"event": {"enum": ["message_chunk", "thought_chunk"]}}},
+                  "then": {"required": ["text"]}
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "session.request_permission"},
+            "params": {
+              "$ref": "#/$defs/session", "type": "object", "required": ["request"],
+              "properties": {
+                "request": {
+                  "type": "object", "required": ["tool_call_id", "title", "kind", "options"],
+                  "properties": {
+                    "tool_call_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "kind": {"enum": ["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"]},
+                    "options": {
+                      "type": "array",
+                      "items": {
+                        "type": "object", "required": ["id", "label", "kind"],
+                        "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "kind": {"enum": ["allow_once", "reject_once", "allow_always", "reject_always"]}}
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["callback.progress", "callback.step_log", "callback.sign_in", "callback.exit"]},
+            "params": {"type": "object", "required": ["handle", "value"], "properties": {"handle": {"$ref": "#/$defs/id"}, "value": {"type": "object"}}}
+          }
+        }
+      ]
+    },
+    "permissionResult": {
+      "type": "object", "required": ["outcome"],
+      "oneOf": [
+        {"properties": {"outcome": {"const": "cancelled"}}},
+        {"required": ["option_id"], "properties": {"outcome": {"const": "selected"}, "option_id": {"type": "string"}}}
+      ]
+    }
+  }
+}

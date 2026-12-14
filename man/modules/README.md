@@ -56,6 +56,7 @@ Run `cargo doc -p factory-module-api --open` for the reference documentation of 
 
 ## The guide
 
+- [Native module protocol 1.0](protocol.md)
 - [The crate](crate.md)
 - [The manifest and capabilities](manifest.md)
 - [How Bruk loads a module](loading.md)

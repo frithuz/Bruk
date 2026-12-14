@@ -108,6 +108,11 @@ jobs:
         background: true
         run: python3 scripts/check-module-boundaries.py
 
+      - name: Validate external module examples
+        id: module-protocol
+        background: true
+        run: pnpm lint:protocol
+
       - name: Check nsh is the nsh-core version
         # The nsh CLI pnpm installs packages the app with the nsh crates, at the same version.
         id: nsh-version

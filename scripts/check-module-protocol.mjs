@@ -1,0 +1,34 @@
+// Check the public examples offline. A JSON-RPC response has no method, so the
+// recipient validates the result against the schema of the outstanding request.
+import { readFileSync } from "node:fs";
+import Ajv from "ajv/dist/2020.js";
+
+const base = new URL("../protocol/1.0/", import.meta.url);
+const read = (file) => readFileSync(new URL(file, base), "utf8").trim();
+const json = (file) => JSON.parse(read(file));
+const ajv = new Ajv({ strict: true, strictRequired: false });
+const manifest = ajv.compile(json("manifest.schema.json"));
+const schema = json("rpc.schema.json");
+const rpc = ajv.compile(schema);
+
+function check(example, validate, value, valid = true) {
+  if (validate(value) !== valid) {
+    const reason = valid ? ajv.errorsText(validate.errors) : "accepted an invalid example";
+    throw new Error(`${example}: ${reason}`);
+  }
+}
+
+for (const name of ["hello", "init"]) {
+  check(name, rpc, json(`examples/${name}.json`));
+  const reply = json(`examples/${name}-result.json`);
+  check(name, rpc, reply);
+  const result = ajv.getSchema(`${schema.$id}#/$defs/${name}Result`);
+  check(name, result, reply.result);
+  check(name, result, { ...reply.result, manifest: {}, settings_pane: "yes" }, false);
+}
+check("contributions", manifest, json("examples/contributions.json"));
+check("invalid contributions", manifest, json("examples/invalid-contributions.json"), false);
+for (const file of ["requests.ndjson", "invalid.ndjson"]) {
+  const frames = read(`examples/${file}`).split("\n");
+  frames.forEach((line, i) => check(`${file}:${i + 1}`, rpc, JSON.parse(line), file === "requests.ndjson"));
+}

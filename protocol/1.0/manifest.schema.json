@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bruk.local/protocol/1.0/manifest.schema.json",
+  "title": "Bruk ModuleManifest",
+  "type": "object",
+  "required": ["id", "name", "version", "api_version"],
+  "properties": {
+    "id": {"$ref": "#/$defs/id"},
+    "name": {"$ref": "#/$defs/text"},
+    "version": {"$ref": "#/$defs/text"},
+    "api_version": {"$ref": "#/$defs/version"},
+    "description": {"type": "string"},
+    "author": {"type": ["string", "null"]},
+    "homepage_url": {"type": ["string", "null"]},
+    "license": {"type": ["string", "null"]},
+    "capabilities": {"type": "array", "items": {"$ref": "#/$defs/capability"}},
+    "contributions": {"$ref": "#/$defs/contributions"}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+    "ids": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+    "text": {"type": "string", "pattern": "\\S"},
+    "features": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
+    "version": {
+      "type": "object",
+      "required": ["major", "minor"],
+      "properties": {
+        "major": {"type": "integer", "minimum": 0, "maximum": 65535},
+        "minor": {"type": "integer", "minimum": 0, "maximum": 65535}
+      }
+    },
+    "capability": {
+      "type": "object",
+      "required": ["kind"],
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {"const": "process"},
+            "allow_login_shell_path": {"type": "boolean", "default": false}
+          },
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "kind": {"const": "network"},
+            "hosts": {"type": "array", "items": {"$ref": "#/$defs/text"}, "default": []}
+          },
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "kind": {"enum": ["storage", "settings", "agent_environment", "notifications", "secrets", "workspace_read"]}
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "named": {
+      "type": "object",
+      "required": ["id", "title"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/text"},
+        "description": {"type": "string"},
+        "when": {"type": ["string", "null"]}
+      }
+    },
+    "placement": {
+      "type": "object",
+      "required": ["view"],
+      "properties": {
+        "view": {"$ref": "#/$defs/id"},
+        "when": {"type": ["string", "null"]},
+        "collapsed": {"type": "boolean"},
+        "step_kinds": {"type": "array", "items": {"$ref": "#/$defs/text"}, "uniqueItems": true}
+      }
+    },
+    "contributions": {
+      "type": "object",
+      "properties": {
+        "agent_providers": {"$ref": "#/$defs/ids"},
+        "settings_pane": {"type": "boolean"},
+        "step_types": {"$ref": "#/$defs/ids"},
+        "issue_sources": {"$ref": "#/$defs/ids"},
+        "definitions": {
+          "type": "object",
+          "properties": {
+            "agents": {"$ref": "#/$defs/features"},
+            "composites": {"$ref": "#/$defs/features"},
+            "workflows": {"$ref": "#/$defs/features"},
+            "skills": {"$ref": "#/$defs/features"}
+          }
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/named",
+            "type": "object",
+            "properties": {
+              "shortcut": {"type": ["string", "null"]},
+              "keywords": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        },
+        "menu_items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["menu", "command"],
+            "properties": {
+              "menu": {"enum": ["view", "project", "workflow", "run"]},
+              "command": {"$ref": "#/$defs/id"},
+              "title": {"type": ["string", "null"]},
+              "when": {"type": ["string", "null"]}
+            }
+          }
+        },
+        "toolbar_items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/named",
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+              "action": {
+                "type": "object",
+                "required": ["kind"],
+                "oneOf": [
+                  {
+                    "required": ["command"],
+                    "properties": {"kind": {"const": "command"}, "command": {"$ref": "#/$defs/id"}}
+                  },
+                  {
+                    "required": ["entries"],
+                    "properties": {
+                      "kind": {"const": "menu"},
+                      "entries": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "object", "required": ["command"], "properties": {"command": {"$ref": "#/$defs/id"}}}
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "statusbar_items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "text"],
+            "properties": {
+              "id": {"$ref": "#/$defs/id"},
+              "text": {"type": "string"},
+              "command": {"$ref": "#/$defs/id"},
+              "view": {"$ref": "#/$defs/id"},
+              "when": {"type": ["string", "null"]}
+            },
+            "not": {"required": ["command", "view"]}
+          }
+        },
+        "views": {"type": "array", "items": {"$ref": "#/$defs/named"}},
+        "sidebar_sections": {"type": "array", "items": {"$ref": "#/$defs/placement"}},
+        "run_tabs": {"type": "array", "items": {"$ref": "#/$defs/placement"}},
+        "inspector_panels": {"type": "array", "items": {"$ref": "#/$defs/placement"}}
+      }
+    }
+  }
+}

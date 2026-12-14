@@ -1,0 +1,12 @@
+{"jsonrpc":"2.0","id":1,"method":"module.hello","params":{"protocol":"1.0","api_version":{"major":0,"minor":6}}}
+{"jsonrpc":"2.0","id":2,"method":"module.init","params":{"protocol":{"major":1,"minor":0},"api_version":{"major":0,"minor":6},"features":[]}}
+{"jsonrpc":"2.0","id":1,"method":"command.run_command","params":{"request":{"command":"notes","source":"unknown"}}}
+{"jsonrpc":"2.0","id":2,"method":"step.verify","params":{"id":"summarize","operation_id":[1,2,3]}}
+{"jsonrpc":"2.0","id":1,"method":"host.settings.load","params":{"scope":{"scope":"project"}}}
+{"jsonrpc":"2.0","id":2,"method":"host.secrets.get_picked","params":{"reference":false}}
+{"jsonrpc":"2.0","id":3,"method":"host.process.write","params":{"handle":9,"data":"!!!"}}
+{"jsonrpc":"2.0","id":4,"method":"session.on_event","params":{"session":6,"event":{"event":"message_chunk"}}}
+{"jsonrpc":"2.0","id":5,"method":"session.request_permission","params":{"request":{}}}
+{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":null}}
+{"jsonrpc":"2.0","id":5,"result":null,"error":{"code":-32800,"message":"Cancelled"}}
+{"jsonrpc":"2.0","id":1,"method":"module.shutdown","params":{},"result":null}

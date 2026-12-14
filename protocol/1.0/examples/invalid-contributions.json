@@ -1,0 +1,1 @@
+{"id":"acme.report","name":"Reports","version":"1.2.0","api_version":{"major":0,"minor":6},"contributions":{"menu_items":[{"menu":"file","command":"notes"}]}}

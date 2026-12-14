@@ -20,6 +20,7 @@
     "fmt:check": "cargo fmt --all -- --check",
     "lint": "cargo clippy --workspace --all-targets -- -D warnings",
     "lint:modules": "python3 scripts/check-module-boundaries.py",
+    "lint:protocol": "node scripts/check-module-protocol.mjs",
     "lint:commits": "bash scripts/lint-commit-trailers.sh",
     "lint:nsh": "bash scripts/nsh-cli.sh --check",
     "lint:licenses": "cargo deny --frozen check licenses",
@@ -31,6 +32,7 @@
   },
   "devDependencies": {
     "@statelyai/graph": "2.7.1",
+    "ajv": "8.18.0",
     "bats": "1.13.0",
     "cargo-about": "gh-release:EmbarkStudios/cargo-about@0.9.3",
     "cargo-deny": "gh-release:EmbarkStudios/cargo-deny@0.22.3",

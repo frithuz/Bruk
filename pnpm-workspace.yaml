@@ -38,6 +38,7 @@ pipelines:
     - fmt:check
     - lint
     - lint:modules
+    - lint:protocol
     - lint:commits
     - lint:nsh
     - lint:licenses
