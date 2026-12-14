@@ -34,8 +34,10 @@ while line := sys.stdin.buffer.readline(limit + 1):
     reply = {"jsonrpc": "2.0", "id": request["id"]}
     if method == "module.hello" and phase == "hello":
         api = params["api_version"]
-        if params["protocol"]["major"] != 1 or api["major"] != 0 or api["minor"] < 6:
-            reply["error"] = {"code": -32602, "message": "Requires protocol 1 and API 0.6"}
+        required = hello["manifest"]["api_version"]
+        if (params["protocol"]["major"] != hello["protocol"]["major"]
+                or api["major"] != required["major"] or api["minor"] < required["minor"]):
+            reply["error"] = {"code": -32602, "message": "Incompatible protocol or module API"}
         else:
             reply["result"] = hello
             host_api = api
