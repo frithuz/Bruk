@@ -4,6 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::{Deref, DerefMut},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -60,6 +61,8 @@ pub struct App {
     waiting: bool,
     /// The last step that acted, and the view it went to, for a wait that fails after it.
     acted: Option<Acted>,
+    /// The focus ring followed since the last Tab or one-step focus check.
+    outline: Arc<Mutex<Option<NodeId>>>,
 }
 
 /// A step that acted on a view.
@@ -237,30 +240,115 @@ impl App {
 
     #[track_caller]
     fn traverse_to(&mut self, key: &str, selector: &str, steps: usize) {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
         self.wait_for(selector).unwrap();
         let target = self.screen().id(selector).unwrap();
-        let focused = Arc::new(AtomicBool::new(false));
-        let observed = focused.clone();
+        let outline = self.outline.clone();
+        *outline.lock().unwrap() = None;
         self.observe(move |_, batch| {
+            let mut current = outline.lock().unwrap();
             for item in &batch.items {
-                if let nsh_core::MountItem::ViewStyle { id, style } = item
-                    && *id == target
-                {
-                    observed.store(style.outline.is_visible(), Ordering::Relaxed);
+                match item {
+                    nsh_core::MountItem::ViewStyle { id, style } if style.outline.is_visible() => {
+                        *current = Some(*id);
+                    }
+                    nsh_core::MountItem::ViewStyle { id, .. }
+                    | nsh_core::MountItem::Delete { id }
+                        if *current == Some(*id) =>
+                    {
+                        *current = None;
+                    }
+                    _ => {}
                 }
             }
         });
         for _ in 0..steps {
             self.press_key(key).unwrap();
-            if focused.load(Ordering::Relaxed) {
+            if *self.outline.lock().unwrap() == Some(target) {
                 return;
             }
         }
         panic!("{key} never reached the focus ring of {selector}");
+    }
+
+    /// Follow the widget's own signal, including before the first arrow. Leave
+    /// activation to the caller. Return the number of arrow presses.
+    pub fn move_to(
+        &mut self,
+        control: &str,
+        key: &str,
+        expected: &str,
+        limit: usize,
+        current: impl Fn(&App) -> Option<String>,
+    ) -> Result<usize, String> {
+        assert!(matches!(key, "up" | "down" | "left" | "right"));
+        self.wait_until_idle()?;
+        for steps in 0..=limit {
+            let item = current(self);
+            if item.as_deref() == Some(expected) {
+                return Ok(steps);
+            }
+            let context = || {
+                format!(
+                    "{control}: expected {expected}, last observed {item:?} after {steps} × {key}"
+                )
+            };
+            if steps == limit {
+                return Err(context());
+            }
+            self.press_key(key)
+                .and_then(|()| self.wait_until_idle())
+                .map_err(|err| format!("{}: {err}", context()))?;
+        }
+        unreachable!()
+    }
+
+    /// Check the ring observed since tabbing into a control, without moving.
+    pub fn has_focus_ring(&self, selector: &str) -> bool {
+        let id = self.screen().id(selector).unwrap();
+        *self.outline.lock().unwrap() == Some(id)
+    }
+
+    /// Follow the focus ring after tabbing into a control.
+    pub fn focus_to(
+        &mut self,
+        control: &str,
+        key: &str,
+        selector: &str,
+        limit: usize,
+    ) -> Result<usize, String> {
+        self.move_to(control, key, selector, limit, |app| {
+            let focused = (*app.outline.lock().unwrap())?;
+            Some(app.describe_item(focused, selector, app.screen().id(selector).ok()))
+        })
+    }
+
+    /// A command list keeps focus on its search field. Resolve the target on
+    /// each step because the list mounts and recycles rows as it scrolls.
+    pub fn highlight_to(
+        &mut self,
+        field: &str,
+        selector: &str,
+        limit: usize,
+    ) -> Result<usize, String> {
+        self.move_to(field, "down", selector, limit, |app| {
+            let active = app.screen().active_descendant(field).unwrap()?;
+            Some(app.describe_item(
+                active,
+                selector,
+                app.screen().press_target(selector).unwrap(),
+            ))
+        })
+    }
+
+    fn describe_item(&self, id: NodeId, selector: &str, expected: Option<NodeId>) -> String {
+        if Some(id) == expected {
+            return selector.to_owned();
+        }
+        let view = format!("view:{id}");
+        match self.screen().accessibility(Some(&view)).unwrap() {
+            Some(item) => format!("{} ({view})", item.name),
+            None => view,
+        }
     }
 
     /// The app `app` runs, which runs no Bruk: its steps wait only for it to draw what changed.
@@ -271,6 +359,7 @@ impl App {
             events: None,
             waiting: true,
             acted: None,
+            outline: Arc::default(),
         }
     }
 
