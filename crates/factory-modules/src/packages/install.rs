@@ -175,6 +175,8 @@ impl ModuleHost {
     }
 
     fn forget_approval(&self, id: &ModuleId) -> Result<(), String> {
+        self.forget_exporter_grant(id)
+            .map_err(|err| AccessError::Storage(err).to_string())?;
         self.shared
             .settings
             .save_external_state(id, None)

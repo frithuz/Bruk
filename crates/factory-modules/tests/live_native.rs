@@ -708,3 +708,280 @@ mod recovery {
         }
     }
 }
+
+#[test]
+fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
+    use factory_module_api::{
+        agent::{UsageReport, UsageScope},
+        secret::SecretString,
+    };
+    use factory_modules::telemetry::{DIRECT_METRICS, DIRECT_TRACES, Operation, Outcome};
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        process::Command,
+    };
+    const ID: &str = "acme.relay";
+    let package = tempdir().unwrap();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/native-module");
+    assert!(
+        Command::new("python3")
+            .arg(example.join("package.py"))
+            .args(["--example", "relay"])
+            .arg(package.path())
+            .env("CARGO_NET_OFFLINE", "true")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let root = tempdir().unwrap();
+    let host = empty_host(&root);
+    let source = package.path().join("acme.relay.zip");
+    let relay = install(&host, &source);
+    let id = relay.id();
+    rescan(&host, 0);
+    assert!(host.exporter_offer(ID).is_err());
+    approve(&host, &relay);
+    let changes = rescan(&host, 1);
+    assert!(status(&host, ID).running, "{:?}", status(&host, ID).error);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    host.save_module_settings(
+        ID,
+        &[("port".into(), json!(port.to_string()))]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    assert!(host.telemetry.route_ids().is_empty());
+    let (tx, rx) = mpsc::channel();
+    let receiver = thread::spawn(move || {
+        // Relay, three routes together, direct following disconnect, relay after restart.
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(LIMIT)).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut head).unwrap() > 0);
+            }
+            let head = head.to_ascii_lowercase();
+            let size = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut data = vec![0; size];
+            reader.read_exact(&mut data).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+            let body = serde_json::from_slice::<Value>(&data).unwrap();
+            assert!(!body.to_string().contains("CANARY"));
+            assert_eq!(
+                head.contains("authorization: bearer canary"),
+                head.starts_with("post /v1/traces ")
+            );
+            tx.send(body).unwrap();
+        }
+    });
+    let recv = || rx.recv_timeout(LIMIT).unwrap();
+    let configure = |direct: bool, metrics: bool, chats: bool| {
+        let mut page = host.telemetry_page().unwrap();
+        for (key, value) in [
+            ("enabled", true),
+            ("module.acme.relay.traces", true),
+            ("module.acme.relay.metrics", true),
+            ("module.acme.relay.chats", chats),
+            ("traces.traces", direct),
+            ("metrics.metrics", metrics),
+        ] {
+            page.values.insert(key.into(), json!(value));
+        }
+        for signal in ["traces", "metrics"] {
+            page.values.insert(
+                format!("{signal}.endpoint"),
+                json!(format!("http://127.0.0.1:{port}/v1/{signal}")),
+            );
+        }
+        host.save_telemetry(
+            &page,
+            [
+                SecretString::new(if direct { "Bearer CANARY" } else { "" }),
+                SecretString::new(""),
+            ],
+        )
+        .unwrap();
+    };
+    configure(false, false, true);
+    let recording = host.telemetry.record("compare");
+    let chat = host.telemetry.start(Operation::Chat);
+    let chat_ctx = chat.context().context;
+    let mut turn = chat.child(Operation::Turn);
+    let mut usage = UsageReport::new(UsageScope::Turn);
+    usage.input_tokens = 100;
+    usage.output_tokens = 20;
+    turn.fields().usage = Some(usage);
+    turn.fields().content.prompt = Some("CANARY".into());
+    turn.finish(Outcome::Success);
+    chat.finish(Outcome::Success);
+    let payload = recv();
+    let rows = payload["rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["parent"] == chat_ctx.span_id && r["trace"] == chat_ctx.trace_id)
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["measure"] == "bruk.usage.tokens" && r["unit"] == "{token}")
+            .map(|r| r["amount"].as_f64().unwrap())
+            .sum::<f64>(),
+        120.
+    );
+    assert_eq!(recording.spans().len(), 2);
+    configure(true, true, false);
+    let hidden = host.telemetry.start(Operation::Chat);
+    let private = hidden.context().context.trace_id;
+    hidden.finish(Outcome::Success);
+    let run = host.telemetry.start(Operation::Run);
+    let root_id = run.context().context.trace_id;
+    run.finish(Outcome::Success);
+    let received = [recv(), recv(), recv()];
+    let direct = received
+        .iter()
+        .find(|p| p.get("resourceSpans").is_some())
+        .unwrap();
+    assert!(direct.to_string().contains(&root_id));
+    assert!(direct.to_string().contains(&private));
+    assert!(
+        received
+            .iter()
+            .all(|p| !p["rows"].to_string().contains(&private))
+    );
+    assert!(
+        received
+            .iter()
+            .any(|p| p["rows"].to_string().contains(&root_id))
+    );
+    assert!(received.iter().any(|p| {
+        p["resourceMetrics"]
+            .to_string()
+            .contains("bruk.operation.completed")
+    }));
+    configure(true, false, false);
+    assert!(host.telemetry.health(DIRECT_METRICS).is_none());
+    let stale = host
+        .start_native(id.clone())
+        .recv_timeout(LIMIT)
+        .unwrap()
+        .unwrap();
+    stale.peer().close();
+    changes.recv_timeout(LIMIT).unwrap();
+    assert!(host.telemetry.health(ID).is_none());
+    host.set_package_enabled(id, false).unwrap();
+    host.telemetry
+        .start(Operation::Chat)
+        .finish(Outcome::Success);
+    assert!(recv().get("resourceSpans").is_some());
+    host.set_package_enabled(id, true).unwrap();
+    rescan(&host, 1);
+    assert!(stale.peer().is_closed());
+    configure(false, false, true);
+    assert!(host.telemetry.health(DIRECT_TRACES).is_none());
+    host.telemetry
+        .start(Operation::Chat)
+        .finish(Outcome::Success);
+    assert!(recv().get("rows").is_some());
+    receiver.join().unwrap();
+    host.uninstall_package(id).unwrap();
+    assert!(host.telemetry.health(ID).is_none());
+    let again = install(&host, &source);
+    approve(&host, &again);
+    rescan(&host, 1);
+    assert!(host.telemetry.health(ID).is_none());
+    host.shutdown();
+}
+
+#[test]
+fn invalid_ack_and_silent_export_never_claim_success_or_block_shutdown() {
+    use factory_modules::telemetry::{Grant, Operation, Outcome};
+    let dir = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let host = empty_host(&root);
+    const ID: &str = "acme.relay";
+    let mut file: Value = serde_json::from_str(include_str!(
+        "../../../examples/native-module/relay/module.json"
+    ))
+    .unwrap();
+    file["entrypoint"] = json!("peer");
+    fs::write(dir.path().join("module.json"), file.to_string()).unwrap();
+    let script = dir.path().join("peer");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json,sys
+from pathlib import Path
+root=Path(__file__).parent
+hello=json.loads((root/"module.json").read_text())
+del hello["entrypoint"]
+for line in sys.stdin:
+    req=json.loads(line)
+    method=req["method"]
+    if method=="module.hello":
+        result=hello
+    elif method=="module.init":
+        result=hello["manifest"]["contributions"]
+    elif method=="telemetry.destination":
+        result={"endpoint":"http://127.0.0.1:1/records","project":"fixture"}
+    elif method=="telemetry.export":
+        if (root/"seen").exists():
+            (root/"silent").touch()
+            continue
+        (root/"seen").touch()
+        result={"status":"delivered","unexpected":"invalid"}
+    elif method=="$/cancelRequest":
+        continue
+    else:
+        result=None
+    print(json.dumps(dict(jsonrpc="2.0",id=req["id"],result=result)),flush=True)
+    if method=="module.shutdown":
+        break
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let relay = install(&host, dir.path());
+    approve(&host, &relay);
+    rescan(&host, 1);
+    assert!(status(&host, ID).running, "{:?}", status(&host, ID).error);
+    let offer = host.exporter_offer(ID).unwrap().unwrap();
+    host.approve_exporter(
+        &offer,
+        Grant {
+            traces: true,
+            ..Grant::default()
+        },
+    )
+    .unwrap();
+    let wait = |ready: &dyn Fn() -> bool| {
+        let end = Instant::now() + LIMIT;
+        while !ready() {
+            assert!(Instant::now() < end);
+            // Poll the black-box executable's marker or its worker status.
+            thread::park_timeout(Duration::from_millis(10));
+        }
+    };
+    host.telemetry
+        .start(Operation::Run)
+        .finish(Outcome::Success);
+    wait(&|| host.telemetry.health(ID).is_some_and(|s| s.dropped == 1));
+    assert!(host.telemetry.health(ID).unwrap().last_success_ns.is_none());
+    host.telemetry
+        .start(Operation::Chat)
+        .finish(Outcome::Success);
+    wait(&|| relay.directory.join("silent").exists());
+    let start = Instant::now();
+    host.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(3));
+}

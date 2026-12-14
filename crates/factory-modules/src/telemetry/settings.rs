@@ -194,7 +194,9 @@ impl ModuleHost {
             if let Ok(Some(offer)) = self.exporter_offer(id) {
                 let binding = self.offer_binding(&offer);
                 if text(&values, &format!("{prefix}.approved")) != binding {
-                    values.retain(|key, _| !key.starts_with(&format!("{prefix}.")));
+                    values.retain(|key, _| {
+                        key.rsplit_once('.').is_none_or(|(name, _)| name != prefix)
+                    });
                 }
                 section.description = Some(format!(
                     "{} · {}",
@@ -442,6 +444,24 @@ impl ModuleHost {
         {
             let _ = self.apply_delivery(&map, &SettingsMap::new());
         }
+    }
+    // A future install of the same ID and endpoint may be a different
+    // executable. Never revive a grant after package trust was withdrawn.
+    pub(crate) fn forget_exporter_grant(
+        &self,
+        id: &ModuleId,
+    ) -> Result<(), factory_module_api::services::StorageError> {
+        let _guard = lock(&self.telemetry.0.settings);
+        let mut values = self.shared.settings.load(&owner(), SettingsScope::Global)?;
+        let prefix = format!("module.{id}");
+        if values.remove(&format!("{prefix}.approved")).is_some() {
+            values.remove(&format!("{prefix}.traces"));
+            values.remove(&format!("{prefix}.metrics"));
+            self.shared
+                .settings
+                .save(&owner(), SettingsScope::Global, &values)?;
+        }
+        Ok(())
     }
     pub(crate) fn restore_exporter(&self, id: &str) {
         if let Ok(map) = self.telemetry_values() {
