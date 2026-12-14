@@ -61,7 +61,7 @@ jobs:
       PNPR_TOKEN: ${{ secrets.PNPR_TOKEN }}
 
   check-release:
-    name: Check release
+    name: Check release (Linux)
     # Doesn't wait for Lint and Test, so the macOS build runs beside them; the
     # publish job waits for both before it syncs the release.
     runs-on: ubuntu-slim
@@ -184,13 +184,13 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build macOS (arm64)
+    name: Build arm64 app (macOS)
     needs: [check-release]
     if: >-
       !cancelled() &&
       needs.check-release.result == 'success' &&
       needs.check-release.outputs.should_release == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     environment: Mac App Signing
     # nsh packages the app with full link-time optimization, which took the package step 45 minutes
     # on nsh 0.8.1. Signing and notarizing come after it.
@@ -624,7 +624,7 @@ jobs:
           retention-days: 1
 
   publish:
-    name: Sync GitHub Release
+    name: Sync GitHub Release (Linux)
     needs: [lint, test, check-release, build]
     # Lint and Test only run on main pushes, and must pass before a main push
     # syncs its draft. Tag pushes and manual dispatches rely on the v* tag

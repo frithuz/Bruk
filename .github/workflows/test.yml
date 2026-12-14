@@ -27,7 +27,7 @@ env:
 
 jobs:
   plan:
-    name: Plan Test Scope
+    name: Plan Test Scope (Linux)
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
@@ -67,7 +67,7 @@ jobs:
           fi
 
   test-linux:
-    name: Test Domain (ubuntu-latest)
+    name: Test Domain (Linux)
     needs: [plan]
     if: needs.plan.outputs.run_domain_test == 'true'
     runs-on: ubuntu-latest
@@ -110,13 +110,13 @@ jobs:
         run: sccache --show-stats
 
   macos:
-    name: Clippy and Test (macos-26)
+    name: Clippy and Test (macOS)
     needs: [plan]
     # Clippy and the tests share one macOS job. GitHub's macOS arm64 runners are
     # short of capacity, and a job that no runner picks up within 15 minutes fails
     # the whole run, so each push and pull request asks for as few as it can.
     if: needs.plan.outputs.run_macos_clippy == 'true' || needs.plan.outputs.run_macos_test == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     environment: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'CI Cache Write' || 'CI Cache Read' }}
     timeout-minutes: 60
     permissions:

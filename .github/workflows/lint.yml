@@ -26,7 +26,7 @@ env:
 
 jobs:
   plan:
-    name: Plan Lint Scope
+    name: Plan Lint Scope (Linux)
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
@@ -142,7 +142,7 @@ jobs:
         wait-all: true
 
   clippy-linux:
-    name: Clippy Domain (ubuntu-latest)
+    name: Clippy Domain (Linux)
     needs: [plan]
     if: needs.plan.outputs.run_domain_clippy == 'true'
     runs-on: ubuntu-latest
