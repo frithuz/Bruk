@@ -61,6 +61,8 @@ pub enum AccessError {
     Disabled(ModuleId),
     #[error("The request or approval for `{0}` changed. Review the package again.")]
     ReviewChanged(ModuleId),
+    #[error("{0}")]
+    Busy(String),
     #[error("Bruk's modules have shut down.")]
     ShutDown,
 }
@@ -99,6 +101,7 @@ impl ModuleHost {
 
     /// Approve the complete request. Approving an update never turns a module back on.
     pub fn approve_package(&self, review: &PackageReview) -> Result<(), AccessError> {
+        let _changes = lock(&self.registry.changes);
         let _guard = lock(&self.toggling);
         let current = self.check_review(review)?;
         let state = ExternalState {
@@ -116,6 +119,7 @@ impl ModuleHost {
     /// Declining a broader update leaves the previous grants and on/off choice
     /// intact. They still exclude this replacement even after a restart.
     pub fn decline_package(&self, review: &PackageReview) -> Result<(), AccessError> {
+        let _changes = lock(&self.registry.changes);
         let _guard = lock(&self.toggling);
         let current = self.check_review(review)?;
         if current.state.is_none() {
@@ -147,6 +151,10 @@ impl ModuleHost {
     /// Enable only a currently approved installation. Disabling works even
     /// after a package was damaged or manually removed.
     pub fn set_package_enabled(&self, id: &ModuleId, enabled: bool) -> Result<(), AccessError> {
+        let _changes = lock(&self.registry.changes);
+        if !enabled {
+            self.withdraw_native(id).map_err(AccessError::Busy)?;
+        }
         let _guard = lock(&self.toggling);
         if self.is_shut_down() {
             return Err(AccessError::ShutDown);
@@ -167,6 +175,8 @@ impl ModuleHost {
     /// Forget trust and enablement, leaving module settings and data alone.
     /// Works even if the package or the old approval is unreadable.
     pub fn revoke_package(&self, id: &ModuleId) -> Result<(), AccessError> {
+        let _changes = lock(&self.registry.changes);
+        self.withdraw_native(id).map_err(AccessError::Busy)?;
         let _guard = lock(&self.toggling);
         if self.is_shut_down() {
             return Err(AccessError::ShutDown);

@@ -59,7 +59,7 @@ impl ModuleHost {
 
         // Staging needn't block other switches. Recheck the live installation and
         // the host under the same lock used by approval and enablement.
-        let _guard = lock(&self.toggling);
+        let _changes = lock(&self.registry.changes);
         self.check_package_change(Some(&id))?;
         check_directory(modules).map_err(io_error)?;
         let root = modules.join(EXTERNAL_DIR);
@@ -91,6 +91,9 @@ impl ModuleHost {
         if cancel.is_cancelled() {
             return Err("Module installation cancelled".into());
         }
+        self.withdraw_native(&id)?;
+        let _guard = lock(&self.toggling);
+        self.check_package_change(Some(&id))?;
         if expected.is_none() {
             // A manual deletion may not have been observed by a rescan yet.
             self.forget_approval(&id)?;
@@ -102,16 +105,18 @@ impl ModuleHost {
     /// Remove this installation, its approval and on/off choice. Retain module settings,
     /// data, cache and credentials. No module code runs for removal.
     pub fn uninstall_package(&self, id: &ModuleId) -> Result<(), String> {
-        let _guard = lock(&self.toggling);
+        let _changes = lock(&self.registry.changes);
         self.check_package_change(Some(id))?;
         let package = installed(&self.shared.modules_dir, id).map_err(|err| err.to_string())?;
+        self.withdraw_native(id)?;
+        let _guard = lock(&self.toggling);
         self.remove_package_path(&package.directory, Some(id))
     }
 
     /// Remove only the failed entry selected in this profile. Never follow a link or
     /// trust a broken manifest to identify whose approval should be removed.
     pub fn uninstall_invalid_package(&self, failure: &PackageFailure) -> Result<(), String> {
-        let _guard = lock(&self.toggling);
+        let _changes = lock(&self.registry.changes);
         let modules = &self.shared.modules_dir;
         check_root(modules).map_err(io_error)?;
         let root = modules.join(EXTERNAL_DIR);
@@ -129,6 +134,10 @@ impl ModuleHost {
             .filter(|name| *name != EXTERNAL_DIR && !BUILTIN_MODULE_IDS.contains(name))
             .and_then(|name| ModuleId::new(name).ok());
         self.check_package_change(id.as_ref())?;
+        if let Some(id) = id.as_ref() {
+            self.withdraw_native(id)?;
+        }
+        let _guard = lock(&self.toggling);
         self.remove_package_path(&current.path, id.as_ref())
     }
 

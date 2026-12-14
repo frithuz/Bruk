@@ -184,11 +184,17 @@ impl ModuleViews {
     }
 }
 
+type ViewCall = (
+    Arc<ModuleEntry>,
+    Arc<dyn factory_module_api::views::ViewProvider>,
+    Busy,
+);
+
 impl ModuleHost {
     /// The views of the modules that are on, and the places they put them, in load order. Modules
     /// that list none are left out; one turned on or off changes what this returns.
     pub fn views(&self) -> Vec<ModuleViews> {
-        self.modules
+        self.entries()
             .iter()
             .filter(|entry| !entry.manifest.contributions.views.is_empty() && entry.is_on())
             .map(|entry| {
@@ -301,26 +307,11 @@ impl ModuleHost {
     }
 
     /// The module, its view provider and a mark that it is busy, for a call about its view `view`.
-    fn view_call(
-        &self,
-        module: &str,
-        view: &ViewId,
-    ) -> Result<
-        (
-            &ModuleEntry,
-            Arc<dyn factory_module_api::views::ViewProvider>,
-            Busy,
-        ),
-        HostError,
-    > {
+    fn view_call(&self, module: &str, view: &ViewId) -> Result<ViewCall, HostError> {
         if self.is_shut_down() {
             return Err(HostError::ShutDown);
         }
-        let entry = self
-            .modules
-            .iter()
-            .find(|entry| entry.manifest.id.as_str() == module)
-            .ok_or_else(|| HostError::UnknownModule(module.to_owned()))?;
+        let entry = self.entry(module)?;
         let reference = view_ref(&entry.manifest.id, view);
         if entry.manifest.contributions.view(view.as_str()).is_none() {
             return Err(HostError::UnknownView(reference));
@@ -335,7 +326,7 @@ impl ModuleHost {
             return Err(HostError::UnknownView(reference));
         };
         // Counted while the module is known to be on, so turning it off sees it.
-        Ok((entry, provider, Busy::new(&entry.activity)))
+        Ok((entry.clone(), provider, Busy::new(&entry.activity)))
     }
 
     /// A document the module returned, once it's one Bruk can draw, with live secrets removed.

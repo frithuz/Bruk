@@ -478,6 +478,10 @@ pub(crate) fn reload_catalogs_once_modules_start() {
     );
 }
 
+/// A package can be replaced or removed while another worker is still reading its definitions.
+#[derive(Clone, Default)]
+struct CatalogRead(u64);
+
 /// Reads every project's catalog again on a worker thread, with enabled module operations
 /// and definitions after a module change or host startup. Demo Mode reads the built-in
 /// catalog where it is shown and keeps no project catalogs.
@@ -496,6 +500,13 @@ pub(crate) fn reload_catalogs_for_modules() {
         return;
     }
     let slot = module_host_slot();
+    let factory_modules::HostState::Ready(host) = slot.state() else {
+        return;
+    };
+    let owner = std::sync::Arc::downgrade(&host);
+    let reads = global::<CatalogRead>();
+    let read = reads.with_untracked(|r| r.0 + 1);
+    reads.set(CatalogRead(read));
     run_in_background(
         "reading workflow catalogs again",
         move || {
@@ -510,7 +521,15 @@ pub(crate) fn reload_catalogs_for_modules() {
                 })
                 .collect::<Vec<_>>()
         },
-        |loaded| {
+        move |loaded| {
+            if reads.with_untracked(|r| r.0 != read)
+                || !owner
+                    .upgrade()
+                    .as_ref()
+                    .is_some_and(crate::host::is_current_host)
+            {
+                return;
+            }
             let Ok(loaded) = loaded else {
                 return;
             };

@@ -128,7 +128,7 @@ pub use home::{
     home_setup_error, home_setup_root_input, home_setup_target_has_database, needs_home_setup,
     project_is_managed, set_home_setup_root_input,
 };
-pub use host::{module_host, module_host_slot};
+pub use host::{module_host, module_host_slot, rescan_native_modules};
 pub use in_flight::{StillBusy, WorkInFlight, wait_outside, work_in_flight};
 pub use inbox::setup::{inbox_dismiss_setup_item, inbox_fix_setup_item};
 pub use inbox::{

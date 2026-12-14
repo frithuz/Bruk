@@ -83,7 +83,9 @@ impl ModuleHost {
         let mut infos: Vec<IssueSourceInfo> = Vec::new();
         for manifest in self.modules() {
             for id in &manifest.contributions.issue_sources {
-                if let Some(source) = sources.get(id) {
+                if let Some(source) = sources.get(id)
+                    && source.info.module_id == manifest.id
+                {
                     infos.push(source.info.as_ref().clone());
                 }
             }
@@ -209,6 +211,9 @@ impl ModuleHost {
     }
 
     fn module_of_issue_source(&self, source: &str) -> Result<ModuleId, HostError> {
+        if let Some(info) = self.issue_source(source) {
+            return Ok(info.module_id);
+        }
         self.modules()
             .into_iter()
             .find(|manifest| {

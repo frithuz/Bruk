@@ -2,6 +2,11 @@
 //! match what the user reviewed before it can call even one host service.
 
 mod child;
+mod proxy;
+mod registry;
+pub use proxy::RemoteModuleProxy;
+pub use registry::PackageStatus;
+pub(crate) use registry::Registry;
 
 use std::{
     collections::BTreeMap,

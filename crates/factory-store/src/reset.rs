@@ -547,6 +547,11 @@ fn sign_out_of_agents(host: &ModuleHost, home: &BrukHome) -> Vec<String> {
     let mut left = Vec::new();
     for module in host.module_infos() {
         let id = module.manifest.id.as_str();
+        // Reset can briefly enable a built-in to remove its login. Never start a package
+        // for cleanup, even if it ran before and still has files here.
+        if !module.enabled && host.is_native(id) {
+            continue;
+        }
         // A module that never ran has no folder, and its agents no login of Bruk's.
         if !home.modules_dir().join(id).exists() {
             continue;
@@ -643,6 +648,31 @@ mod tests {
             updates.display(),
             environment.cache_dir.display()
         );
+    }
+
+    #[test]
+    fn signing_out_never_enables_external_packages_left_on_disk() {
+        let temp = TempDir::new().unwrap();
+        let home = BrukHome::at(temp.path().join("Bruk"));
+        let host = Arc::new(ModuleHost::start(
+            factory_modules::ModuleHostConfig::new(home.modules_dir()),
+            vec![],
+        ));
+        let package = host
+            .install_package(
+                std::path::Path::new("../../protocol/1.0/examples/acme.notes"),
+                &factory_module_api::CancelToken::new(),
+            )
+            .unwrap();
+        let id = package.id();
+        std::fs::create_dir_all(home.modules_dir().join(id.as_str())).unwrap();
+        host.decline_package(&host.review_package(id).unwrap())
+            .unwrap();
+        host.rescan_native(|| {});
+        assert!(host.is_native(id.as_str()));
+        assert!(sign_out_of_agents(&host, &home).is_empty());
+        assert!(!host.review_package(id).unwrap().state.unwrap().enabled);
+        host.shutdown();
     }
 
     #[test]

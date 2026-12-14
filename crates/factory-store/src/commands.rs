@@ -576,11 +576,11 @@ pub fn set_command_palette_open(open: bool) {
 
 /// Reads the modules' chrome from the host that is up, after it started or a module was turned on
 /// or off.
-pub(crate) fn refresh_module_commands() {
+pub(crate) fn refresh_module_commands(changed_views: &BTreeSet<&str>) {
     let HostState::Ready(host) = module_host_slot().state() else {
         return;
     };
-    crate::module_views::refresh_module_views();
+    crate::module_views::refresh_module_views(changed_views);
     let chrome = host.chrome();
     if state().with_untracked(|s| s.chrome != chrome) {
         let commands = resolve_commands(&chrome);
@@ -604,7 +604,7 @@ pub(crate) fn refresh_module_commands_once_modules_start() {
         },
         |started| {
             if started == Ok(true) {
-                refresh_module_commands();
+                refresh_module_commands(&BTreeSet::new());
             }
         },
     );

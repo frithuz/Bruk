@@ -69,10 +69,10 @@ impl ModuleHost {
     /// load order. Modules that contribute none are left out; one turned on or off changes what
     /// this returns.
     pub fn chrome(&self) -> Vec<ModuleChrome> {
-        self.modules
+        self.entries()
             .iter()
             .filter(|entry| entry.manifest.contributions.has_chrome() && entry.is_on())
-            .map(ModuleChrome::of)
+            .map(|entry| ModuleChrome::of(entry))
             .collect()
     }
 
@@ -88,7 +88,7 @@ impl ModuleHost {
         request: CommandRequest,
         cancel: &CancelToken,
     ) -> Result<CommandOutcome, HostError> {
-        let entry = self.entry_for_command(module)?;
+        let entry = self.entry(module)?;
         let reference = command_ref(&entry.manifest.id, &request.command);
         if entry
             .manifest
@@ -134,15 +134,5 @@ impl ModuleHost {
                 Err(err)
             }
         }
-    }
-
-    fn entry_for_command(&self, module: &str) -> Result<&ModuleEntry, HostError> {
-        if self.is_shut_down() {
-            return Err(HostError::ShutDown);
-        }
-        self.modules
-            .iter()
-            .find(|entry| entry.manifest.id.as_str() == module)
-            .ok_or_else(|| HostError::UnknownModule(module.to_owned()))
     }
 }

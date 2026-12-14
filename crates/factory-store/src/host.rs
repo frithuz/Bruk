@@ -15,7 +15,9 @@ use factory_workflows::{BrukCatalog, ModuleDefinitions};
 use nsh_core::prelude::*;
 
 use crate::in_flight::work_in_flight;
-use crate::jobs::{WorkerPanicked, run_in_background, spawn_blocking_task};
+use crate::jobs::{
+    ThreadChannelTx, WorkerPanicked, run_in_background, spawn_blocking_task, thread_channel,
+};
 use crate::secrets::secrets;
 use crate::state::core;
 
@@ -82,7 +84,9 @@ pub(crate) fn start_module_host() {
     let notifications = crate::inbox::modules::start_module_notifications();
     // The modules this Bruk loads (a test's, in place of the built-in ones), and the sign-in pages
     // they ask to have opened open in this window.
-    let modules = crate::agent_pages::modules_to_load();
+    let replacements = crate::agent_pages::replaced_modules();
+    let scan_packages = !isolated && replacements.is_none() && !crate::reset::resetting_now();
+    let modules = replacements.unwrap_or_else(factory_modules::builtin_modules);
     let browser_opener = crate::agent_pages::browser_opener();
     // Busy in this Bruk's work in flight until the host is up or has failed; a test's fake that
     // holds a module's start parks it meanwhile (`wait_outside`).
@@ -185,7 +189,21 @@ pub(crate) fn start_module_host() {
             crate::inbox::modules::refresh_module_notices_once_modules_start();
             // Settings › Providers leaves out the agents of the modules that are turned off, and
             // chats whose agent no module that is on provides are frozen.
-            crate::agent_pages::refresh_module_agents_once_modules_start();
+            when_module_host_ready(move |started| {
+                if let Ok(host) = started
+                    && is_current_host(&host)
+                {
+                    crate::agent_pages::modules_started();
+                    // A different profile may have replaced the one this wait began for.
+                    // Publish the built-ins before discovery or any external handshake.
+                    if scan_packages
+                        && !crate::state::is_isolated()
+                        && crate::agent_pages::replaced_modules().is_none()
+                    {
+                        rescan_native_modules();
+                    }
+                }
+            });
         }
         Err(err) => {
             log::warn!(target: "bruk::modules", "host.start_failed error={err}");
@@ -194,6 +212,62 @@ pub(crate) fn start_module_host() {
                 format!("Bruk couldn't start a thread for them: {err}"),
             );
         }
+    }
+}
+
+/// Results queued by the old host must not change a different profile's window. A reset
+/// closes the window's folder before its worker shuts the host down.
+pub(crate) fn is_current_host(host: &Arc<ModuleHost>) -> bool {
+    !crate::reset::resetting_now()
+        && matches!(module_host_slot().state(), HostState::Ready(current) if Arc::ptr_eq(&current, host))
+}
+
+/// Scan the current profile's local packages after installation, removal or an access change.
+/// Call on the UI thread. Discovery and activation run on workers, and only the current host
+/// can refresh this window. A connection may report its exit long after the scan finished.
+pub fn rescan_native_modules() {
+    let HostState::Ready(host) = module_host_slot().state() else {
+        return;
+    };
+    if crate::reset::resetting_now() {
+        return;
+    }
+    let (tx, rx) = thread_channel("module package changes on their way to the window");
+    let owner = Arc::downgrade(&host);
+    Owner::detached().run(|| {
+        spawn(async move {
+            while let Some((_, _landing)) = rx.next_batch().await {
+                let Some(host) = owner.upgrade().filter(is_current_host) else {
+                    break;
+                };
+                batch(|| crate::module_pages::refresh_native_modules(&host));
+            }
+        });
+    });
+    let changes = PackageChanges(tx);
+    run_in_background(
+        "scanning local module packages",
+        move || host.rescan_native(move || changes.notify()),
+        |answer| {
+            if let Err(err) = answer {
+                log::warn!(target: "bruk::modules", "packages.scan_failed error={err}");
+            }
+        },
+    );
+}
+
+/// The last connection from a scan dropping its callback also ends the window's listener.
+struct PackageChanges(ThreadChannelTx<()>);
+
+impl PackageChanges {
+    fn notify(&self) {
+        self.0.send(());
+    }
+}
+
+impl Drop for PackageChanges {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 

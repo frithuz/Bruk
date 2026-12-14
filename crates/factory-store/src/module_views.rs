@@ -481,13 +481,29 @@ pub(crate) fn start_view_refreshes() -> std::sync::Arc<dyn ViewRefreshSink> {
 
 /// Reads the modules' views from the host that is up, after it started or a module was turned on
 /// or off, and draws again those that show.
-pub(crate) fn refresh_module_views() {
+pub(crate) fn refresh_module_views(changed: &std::collections::BTreeSet<&str>) {
     let HostState::Ready(host) = module_host_slot().state() else {
         return;
     };
     let modules = host.views();
-    if state().with_untracked(|s| s.modules != modules) {
-        state().update(|s| s.modules = modules);
+    if !changed.is_empty() || state().with_untracked(|s| s.modules != modules) {
+        state().update(|s| {
+            // A replacement may advertise the same view ids. Discard the old documents and
+            // in-flight drawings even then, preserving where the views are shown.
+            for (reference, slot) in &mut s.slots {
+                if reference
+                    .split_once('/')
+                    .is_some_and(|(module, _)| changed.contains(module))
+                {
+                    *slot = Slot {
+                        shown: slot.shown,
+                        generation: slot.generation + 1,
+                        ..Slot::default()
+                    };
+                }
+            }
+            s.modules = modules;
+        });
         redraw_shown_module_views();
     }
 }

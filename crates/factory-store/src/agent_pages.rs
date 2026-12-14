@@ -47,8 +47,8 @@ use factory_module_api::{
     settings::{FieldProblem, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema},
 };
 use factory_modules::{
-    BrowserOpener, HOST_START_LIMIT, HostError, HostState, HostWaitError, ModuleHost,
-    STARTING_AGENTS, SignInProgress, effort_choices, unoffered_value_hints,
+    BrowserOpener, HostError, HostState, HostWaitError, ModuleHost, STARTING_AGENTS,
+    SignInProgress, effort_choices, unoffered_value_hints,
 };
 use factory_types::{AgentProviderId, ClaudeModelOption, ProviderLabel};
 use nsh_core::prelude::*;
@@ -280,7 +280,7 @@ fn load_page(provider: &AgentProviderId, reading: Reading) {
                 page.waiting_for_host = true;
             });
             // One wait at a time: asked to read itself again meanwhile (Check Again), the page
-            // still reads itself once the host is up, and waits the whole [`HOST_START_LIMIT`].
+            // still reads itself once the host is up, and waits the whole [`factory_modules::HOST_START_LIMIT`].
             if !waiting {
                 let provider = provider.clone();
                 when_module_host_ready(move |started| match started {
@@ -546,7 +546,7 @@ pub fn check_agent_module_status(provider: &AgentProviderId) {
 }
 
 /// Checks an agent at launch through its module, as soon as the module host has started. It
-/// waits up to [`HOST_START_LIMIT`], as runs and chats do.
+/// waits up to [`factory_modules::HOST_START_LIMIT`], as runs and chats do.
 pub(crate) fn check_agent_module_on_launch(provider: &AgentProviderId) {
     if !matches!(host_for(provider), Err(Unavailable::Starting(_))) {
         refresh_agent_module_status(provider);
@@ -1872,7 +1872,7 @@ pub fn replace_builtin_modules(modules: Vec<Arc<dyn Module>>) {
 
 /// The modules a test put in place of Bruk's built-in ones in this Bruk, if any. Outside the UI
 /// (a unit test of the state), none.
-fn replaced_modules() -> Option<Vec<Arc<dyn Module>>> {
+pub(crate) fn replaced_modules() -> Option<Vec<Arc<dyn Module>>> {
     try_global::<ReplacedModules>().and_then(|replaced| replaced.with_untracked(|r| r.0.clone()))
 }
 
@@ -1885,9 +1885,16 @@ static BUILTIN_AGENTS: OnceLock<Vec<AgentProviderId>> = OnceLock::new();
 /// so they're known before the host has started, whichever module provides them; which modules are
 /// turned off is known once it has ([`agent_turned_off`]).
 pub fn offered_agents() -> Vec<AgentProviderId> {
-    let turned_off = turned_off_agents();
     let mut agents = manifest_agents();
-    agents.retain(|agent| !turned_off.contains(agent));
+    module_agents(|modules| {
+        agents.retain(|agent| !modules.turned_off.contains_key(agent));
+        // External providers enter the picker only after their handlers are registered.
+        for agent in &modules.provided {
+            if !agents.contains(agent) {
+                agents.push(agent.clone());
+            }
+        }
+    });
     agents
 }
 
@@ -1941,10 +1948,6 @@ struct ModuleAgents {
 /// (a unit test), nothing is known.
 fn module_agents<T>(read: impl FnOnce(&ModuleAgents) -> T) -> Option<T> {
     try_global::<ModuleAgents>().map(|agents| agents.with(read))
-}
-
-fn turned_off_agents() -> BTreeSet<AgentProviderId> {
-    module_agents(|agents| agents.turned_off.keys().cloned().collect()).unwrap_or_default()
 }
 
 /// Whether `provider`'s module is turned off in Settings › Modules, so Settings › Providers
@@ -2046,20 +2049,6 @@ pub(crate) fn set_module_agents(
             .collect(),
         provided: provided.iter().cloned().collect(),
     });
-}
-
-/// Reads what the module host says of the agents' modules once it has started.
-pub(crate) fn refresh_module_agents_once_modules_start() {
-    let slot = module_host_slot();
-    run_in_background(
-        "reading modules' agents once they start",
-        move || slot.wait(HOST_START_LIMIT, &|| false).is_ok(),
-        |started| {
-            if started == Ok(true) {
-                modules_started();
-            }
-        },
-    );
 }
 
 /// What the window does once the module host has started: it says so to this Bruk's subscribers
@@ -2205,6 +2194,22 @@ mod tests {
         ]
         .concat();
         assert_eq!(agents_provided_by(&twice).len(), 3);
+    }
+
+    #[test]
+    fn picker_follows_live_providers_outside_the_builtin_manifests() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let external = AgentProviderId::from_static("acme.remote");
+        let claude = AgentProviderId::from_static("claude");
+        set_module_agents(&[external.clone(), claude.clone()], &[]);
+        let offered = offered_agents();
+        assert!(offered.contains(&external));
+        assert_eq!(offered.iter().filter(|id| **id == claude).count(), 1);
+        set_module_agents(&[], &[(external.clone(), "Acme")]);
+        assert!(!offered_agents().contains(&external));
+        set_module_agents(&[], &[]);
+        assert!(!offered_agents().contains(&external));
     }
 
     #[test]

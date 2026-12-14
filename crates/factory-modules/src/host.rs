@@ -374,7 +374,7 @@ pub(crate) struct LoadedAgent {
 /// A module the host registered: on, or turned off in Settings › Modules.
 pub(crate) struct ModuleEntry {
     pub(crate) manifest: ModuleManifest,
-    module: Arc<dyn Module>,
+    pub(crate) module: Arc<dyn Module>,
     pub(crate) ctx: ModuleContext,
     pub(crate) activity: Arc<ModuleActivity>,
     /// `None` while the module is off: it hasn't been initialised, or has been shut down.
@@ -395,14 +395,6 @@ pub(crate) struct Running {
 impl ModuleEntry {
     pub(crate) fn is_on(&self) -> bool {
         lock(&self.running).is_some()
-    }
-
-    fn provides(&self, provider: &str) -> bool {
-        self.manifest
-            .contributions
-            .agent_providers
-            .iter()
-            .any(|agent| agent.as_str() == provider)
     }
 }
 
@@ -491,8 +483,9 @@ struct Pane {
 pub struct ModuleHost {
     pub telemetry: crate::telemetry::Telemetry,
     pub(crate) native: crate::native::Processes,
+    pub(crate) registry: crate::native::Registry,
     pub(crate) shared: Arc<Shared>,
-    pub(crate) modules: Vec<ModuleEntry>,
+    pub(crate) modules: Vec<Arc<ModuleEntry>>,
     failures: Vec<ModuleFailure>,
     /// The agents of the modules that are on.
     agents: RwLock<BTreeMap<AgentProviderId, LoadedAgent>>,
@@ -588,6 +581,7 @@ impl ModuleHost {
         let mut host = Self {
             telemetry,
             native: Default::default(),
+            registry: Default::default(),
             shared,
             modules: Vec::new(),
             failures: Vec::new(),
@@ -665,14 +659,18 @@ impl ModuleHost {
                 entry.manifest.version
             );
         } else {
-            self.turn_on(&entry).map_err(fail)?;
+            self.turn_on(&entry, || {}).map_err(fail)?;
         }
-        self.modules.push(entry);
+        self.modules.push(Arc::new(entry));
         Ok(())
     }
 
     /// Initialises a module and adds what it contributes.
-    fn turn_on(&self, entry: &ModuleEntry) -> Result<(), ModuleError> {
+    pub(crate) fn turn_on(
+        &self,
+        entry: &ModuleEntry,
+        publish: impl FnOnce(),
+    ) -> Result<(), ModuleError> {
         let manifest = &entry.manifest;
         let id = &manifest.id;
         guard("starting", || entry.module.init(&entry.ctx)).and_then(|result| result)?;
@@ -724,26 +722,26 @@ impl ModuleHost {
             manifest.contributions.views.len()
         );
         let mut map = self.agents_mut();
+        let mut source_map = self.issue_sources_mut();
+        let mut step_map = self.step_types_mut();
         for agent in agents {
             map.insert(agent.descriptor.id.clone(), agent);
         }
-        drop(map);
-        let mut map = self.issue_sources_mut();
         for source in sources {
-            map.insert(source.info.descriptor.id.clone(), source);
+            source_map.insert(source.info.descriptor.id.clone(), source);
         }
-        drop(map);
-        let mut map = self.step_types_mut();
         for step_type in step_types {
-            map.insert(step_type.uses().to_owned(), step_type);
+            step_map.insert(step_type.uses().to_owned(), step_type);
         }
-        drop(map);
         *lock(&entry.running) = Some(Running {
             settings,
             definitions,
             commands,
             views,
         });
+        // Keep all three contribution maps locked until the registry also
+        // exposes the entry. Publishing performs no module calls.
+        publish();
         Ok(())
     }
 
@@ -981,37 +979,58 @@ impl ModuleHost {
         crate::packages::discover(&self.shared.modules_dir)
     }
 
-    /// The manifests of the modules the host loaded, on or off, in load order.
+    pub(crate) fn entries(&self) -> Vec<Arc<ModuleEntry>> {
+        let mut entries = self.modules.clone();
+        entries.extend(self.registry.active());
+        entries
+    }
+
+    /// Manifests of all installed modules, including inactive packages.
     pub fn modules(&self) -> Vec<ModuleManifest> {
         self.modules
             .iter()
-            .map(|loaded| loaded.manifest.clone())
+            .map(|entry| entry.manifest.clone())
+            .chain(
+                self.registry
+                    .infos()
+                    .into_iter()
+                    .map(|(manifest, _)| manifest),
+            )
             .collect()
     }
 
-    /// The modules the host loaded, on or off, in load order, with what Settings › Modules
-    /// shows about each.
     pub fn module_infos(&self) -> Vec<ModuleInfo> {
-        self.modules
-            .iter()
-            .map(|entry| self.info_of(entry))
-            .collect()
+        let mut infos: Vec<_> = self.modules.iter().map(|e| self.info_of(e)).collect();
+        for (manifest, entry) in self.registry.infos() {
+            infos.push(match entry {
+                Some(active) => self.info_of(&active),
+                None => ModuleInfo {
+                    manifest,
+                    enabled: false,
+                    agents: Vec::new(),
+                },
+            });
+        }
+        infos
     }
 
-    /// The module with the id `module`, on or off.
     pub fn module_info(&self, module: &str) -> Option<ModuleInfo> {
-        self.modules
-            .iter()
-            .find(|entry| entry.manifest.id.as_str() == module)
-            .map(|entry| self.info_of(entry))
+        self.module_infos()
+            .into_iter()
+            .find(|info| info.manifest.id.as_str() == module)
     }
 
-    /// The module whose manifest lists the agent `provider`, on or off.
     pub fn module_for_agent(&self, provider: &str) -> Option<ModuleInfo> {
-        self.modules
-            .iter()
-            .find(|entry| entry.provides(provider))
-            .map(|entry| self.info_of(entry))
+        self.module_infos()
+            .into_iter()
+            .filter(|info| {
+                info.manifest
+                    .contributions
+                    .agent_providers
+                    .iter()
+                    .any(|a| a.as_str() == provider)
+            })
+            .max_by_key(|info| info.enabled)
     }
 
     fn info_of(&self, entry: &ModuleEntry) -> ModuleInfo {
@@ -1024,7 +1043,12 @@ impl ModuleHost {
                 .contributions
                 .agent_providers
                 .iter()
-                .filter_map(|id| agents.get(id).map(|agent| agent.descriptor.clone()))
+                .filter_map(|id| {
+                    agents
+                        .get(id)
+                        .filter(|a| a.module_id == entry.manifest.id)
+                        .map(|agent| agent.descriptor.clone())
+                })
                 .collect(),
         }
     }
@@ -1033,7 +1057,7 @@ impl ModuleHost {
     /// manifest of the module it comes from. A module that is off contributes none; one turned on
     /// or off changes what this returns, so catalogs read from it are read again.
     pub fn definitions(&self) -> Vec<(ModuleManifest, DefinitionBundle)> {
-        self.modules
+        self.entries()
             .iter()
             .filter_map(|entry| {
                 lock(&entry.running)
@@ -1093,13 +1117,9 @@ impl ModuleHost {
     }
 
     fn missing_agent(&self, provider: &str) -> HostError {
-        if let Some(entry) = self
-            .modules
-            .iter()
-            .find(|entry| entry.provides(provider) && !entry.is_on())
-        {
+        if let Some(info) = self.module_for_agent(provider).filter(|info| !info.enabled) {
             return HostError::ModuleOff {
-                module: entry.manifest.name.clone(),
+                module: info.manifest.name,
             };
         }
         HostError::UnknownAgent(
@@ -1108,14 +1128,22 @@ impl ModuleHost {
         )
     }
 
-    fn entry(&self, module: &str) -> Result<&ModuleEntry, HostError> {
+    pub(crate) fn entry(&self, module: &str) -> Result<Arc<ModuleEntry>, HostError> {
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(HostError::ShutDown);
         }
-        self.modules
-            .iter()
+        self.entries()
+            .into_iter()
             .find(|entry| entry.manifest.id.as_str() == module)
-            .ok_or_else(|| HostError::UnknownModule(module.to_owned()))
+            .ok_or_else(|| {
+                if self.is_native(module) {
+                    HostError::ModuleOff {
+                        module: module.to_owned(),
+                    }
+                } else {
+                    HostError::UnknownModule(module.to_owned())
+                }
+            })
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1134,6 +1162,11 @@ impl ModuleHost {
     /// way. Blocks; call it from a worker thread.
     pub fn set_module_enabled(&self, module: &str, enabled: bool) -> Result<(), HostError> {
         let _toggling = lock(&self.toggling);
+        if self.is_native(module) {
+            return Err(
+                ModuleError::invalid_input("Review this package in Settings › Modules.").into(),
+            );
+        }
         let entry = self.entry(module)?;
         let id = &entry.manifest.id;
         let already_set = entry.is_on() == enabled;
@@ -1144,9 +1177,9 @@ impl ModuleHost {
             return Ok(());
         }
         let switched = if enabled {
-            self.turn_on(entry).map_err(|err| self.scrub(err))
+            self.turn_on(&entry, || {}).map_err(|err| self.scrub(err))
         } else {
-            self.turn_off(entry)
+            self.turn_off(&entry, false)
         };
         if let Err(err) = switched {
             let reason = match &err {
@@ -1170,27 +1203,31 @@ impl ModuleHost {
         Ok(())
     }
 
-    fn turn_off(&self, entry: &ModuleEntry) -> Result<(), HostError> {
+    pub(crate) fn turn_off(
+        &self,
+        entry: &ModuleEntry,
+        disconnected: bool,
+    ) -> Result<(), HostError> {
         let id = &entry.manifest.id;
         {
             // Nothing can start work in the module while its agents are held, so what is counted
             // now is all there is.
             let mut agents = self.agents_mut();
+            let mut sources = self.issue_sources_mut();
+            let mut steps = self.step_types_mut();
             let mut running = lock(&entry.running);
             let sessions = lock(&self.sessions)
                 .iter()
                 .filter_map(Weak::upgrade)
                 .any(|session| !session.is_closed() && session.module_id() == id);
-            if sessions || entry.activity.busy.load(Ordering::SeqCst) > 0 {
+            if !disconnected && (sessions || entry.activity.busy.load(Ordering::SeqCst) > 0) {
                 return Err(HostError::ModuleBusy {
                     module: entry.manifest.name.clone(),
                 });
             }
             agents.retain(|_, agent| agent.module_id != *id);
-            self.issue_sources_mut()
-                .retain(|_, source| source.info.module_id != *id);
-            self.step_types_mut()
-                .retain(|_, step_type| step_type.module_id != *id);
+            sources.retain(|_, source| source.info.module_id != *id);
+            steps.retain(|_, step_type| step_type.module_id != *id);
             running.take();
         }
         if let Err(err) =
@@ -1248,6 +1285,7 @@ impl ModuleHost {
                 "host.copies_removed removed={removed} left={left}"
             );
         }
+        self.clear_native_registry();
         self.native.shutdown();
         self.shared.bruk_mcp.shut_down();
         for loaded in self.modules.iter().rev() {
@@ -1306,11 +1344,16 @@ impl ModuleHost {
     /// What is saved for the module: its settings pane's values, among whatever else it keeps
     /// app-wide (defaults not filled in). Readable while the module is off.
     pub fn module_settings(&self, module: &str) -> Result<SettingsMap, HostError> {
-        let entry = self.entry(module)?;
+        if self.is_shut_down() {
+            return Err(HostError::ShutDown);
+        }
+        let info = self
+            .module_info(module)
+            .ok_or_else(|| HostError::UnknownModule(module.to_owned()))?;
         Ok(self
             .shared
             .settings
-            .load(&entry.manifest.id, SettingsScope::Global)?)
+            .load(&info.manifest.id, SettingsScope::Global)?)
     }
 
     /// Saves what people entered on the module's settings pane. Only the pane's own fields are

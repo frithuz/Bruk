@@ -11,20 +11,27 @@
 //! Every call that reaches a module runs on a worker thread and its answer is applied on the UI
 //! thread. Reading the list doesn't reach a module, so it is read where it is shown.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
+use factory_module_api::ModuleManifest;
 use factory_module_api::settings::{
     FieldProblem, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema,
 };
-pub use factory_modules::ModuleInfo;
 use factory_modules::{HostError, HostState, HostWaitError, ModuleHost};
+pub use factory_modules::{ModuleInfo, native::PackageStatus};
 use factory_secrets::{CredentialKind, NaiveDate, SecretRecord, local_today};
 use factory_types::ProviderLabel;
 use nsh_core::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    host::{SettingsSaves, module_host_slot, when_module_host_ready},
+    host::{
+        SettingsSaves, is_current_host, module_host_slot, rescan_native_modules,
+        when_module_host_ready,
+    },
     jobs::{WorkerPanicked, run_in_background},
     secrets::secrets,
 };
@@ -36,8 +43,10 @@ pub struct ModulesPage {
     pub unavailable: Option<String>,
     /// Waiting for the module host to start.
     pub loading: bool,
-    /// The modules the host loaded, on or off, in load order.
+    /// The modules the host knows about, on or off, in load order.
     pub modules: Vec<ModuleInfo>,
+    /// Static package information and access decisions, including inactive packages.
+    pub packages: Vec<PackageStatus>,
     /// The modules that didn't load: their id, when they could say it, and why.
     pub failures: Vec<(Option<String>, String)>,
     /// The module whose details show; the first one when none was chosen.
@@ -92,7 +101,7 @@ pub(crate) fn forget_everything() {
     page_signal().set(Pages::default());
 }
 
-/// Settings › Modules as it stands (empty until [`ensure_modules_page`] has read it).
+/// Settings › Modules as it stands, including updates from package discovery.
 pub fn modules_page() -> ModulesPage {
     page_signal().with(|pages| pages.0.clone())
 }
@@ -116,7 +125,9 @@ fn update_pane(module: &str, f: impl FnOnce(&mut ModulePane)) {
 }
 
 /// A host's answer, its error as a sentence for the page.
-fn host_answer<T>(answer: Result<Result<T, HostError>, WorkerPanicked>) -> Result<T, String> {
+fn host_answer<T, E: std::fmt::Display>(
+    answer: Result<Result<T, E>, WorkerPanicked>,
+) -> Result<T, String> {
     match answer {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(err)) => Err(sentence(err.to_string())),
@@ -189,7 +200,32 @@ pub fn load_modules_page() {
             return;
         }
     };
+    refresh_list(&host, true);
+}
+
+/// Called on the UI thread for discovery and each change to the running packages. Reading
+/// metadata alone must not ask an unselected package (or a built-in) to draw a settings pane.
+pub(crate) fn refresh_native_modules(host: &ModuleHost) {
+    refresh_list(host, false);
+}
+
+fn refresh_list(host: &ModuleHost, opening: bool) {
+    let previous = page_untracked();
+    let packages = host.native_packages();
     let modules = host.module_infos();
+    // Include both sides of a change. Removed modules no longer appear in the host, and an
+    // update can keep its id but drop a whole contribution.
+    let changes: Vec<_> = previous
+        .packages
+        .iter()
+        .filter(|old| !packages.contains(old))
+        .chain(
+            packages
+                .iter()
+                .filter(|new| !previous.packages.contains(new)),
+        )
+        .collect();
+    let changed = |id: &str| changes.iter().any(|p| p.package.id().as_str() == id);
     let failures = host
         .failures()
         .iter()
@@ -199,11 +235,20 @@ pub fn load_modules_page() {
                 failure.error.to_string(),
             )
         })
+        .chain(
+            host.package_failures()
+                .into_iter()
+                .map(|failure| (None, failure.to_string())),
+        )
+        .chain(packages.iter().filter_map(|status| {
+            Some((Some(status.package.id().to_string()), status.error.clone()?))
+        }))
         .collect();
     update_page(|page| {
         page.loading = false;
         page.unavailable = None;
         page.modules = modules;
+        page.packages = packages.clone();
         page.failures = failures;
         // A module that went away (another Bruk folder's host) takes its pane with it.
         let ids: Vec<String> = page
@@ -211,14 +256,77 @@ pub fn load_modules_page() {
             .iter()
             .map(|m| m.manifest.id.as_str().to_owned())
             .collect();
-        page.panes.retain(|id, _| ids.contains(id));
+        page.panes.retain(|id, _| ids.contains(id) && !changed(id));
         if page.selected.as_ref().is_some_and(|id| !ids.contains(id)) {
             page.selected = None;
         }
     });
-    if let Some(module) = page_untracked().selected_module().cloned() {
-        load_module_pane(&module);
+    if let Some(module) = page_untracked().selected_module()
+        && (opening || previous.selected.as_deref().is_some_and(changed))
+    {
+        load_module_pane(module);
     }
+    if !changes.is_empty() {
+        let activated = packages
+            .iter()
+            .any(|p| p.running && changed(p.package.id().as_str()));
+        refresh_contributions(
+            changes.iter().map(|p| (p.package.manifest(), p.running)),
+            activated,
+        );
+    }
+}
+
+/// A new registration or a removal can change several surfaces at once. A static manifest
+/// supplies the off state to the agent picker, but never schedules a status check on its own.
+fn refresh_contributions<'a>(
+    changes: impl Iterator<Item = (&'a ModuleManifest, bool)>,
+    activated: bool,
+) {
+    let mut agents = BTreeSet::new();
+    let mut agent_list = false;
+    let mut catalogs = false;
+    let mut steps = false;
+    let mut sources = false;
+    let mut chrome = false;
+    let mut views = BTreeSet::new();
+    for (manifest, live) in changes {
+        let c = &manifest.contributions;
+        agent_list |= !c.agent_providers.is_empty();
+        if !live {
+            continue;
+        }
+        agents.extend(c.agent_providers.iter());
+        catalogs |= !c.definitions.is_empty();
+        steps |= !c.step_types.is_empty();
+        sources |= !c.issue_sources.is_empty();
+        chrome |= c.has_chrome() || !c.views.is_empty();
+        if !c.views.is_empty() {
+            views.insert(manifest.id.as_str());
+        }
+    }
+    if agent_list {
+        if activated && !agents.is_empty() {
+            crate::agent_pages::forget_pending_agent_secrets();
+        }
+        crate::agent_pages::refresh_module_agents();
+        for agent in agents {
+            crate::agent_pages::agent_module_switched(agent);
+        }
+    }
+    if catalogs || steps {
+        crate::workflows_overview::reload_catalogs_for_modules();
+    }
+    if steps {
+        crate::step_types::refresh_step_types();
+    }
+    if sources {
+        crate::issue_sources::refresh_issue_sources();
+    }
+    if chrome {
+        crate::commands::refresh_module_commands(&views);
+    }
+    crate::inbox::modules::refresh_module_notices();
 }
 
 /// Shows `module`'s details, reading its settings pane when it has one.
@@ -232,6 +340,25 @@ pub fn select_module(module: &str) {
     {
         load_module_pane(&info);
     }
+}
+
+/// A new process with the same module id can publish a different settings schema. Stale
+/// completions must not restore the old pane or revive it after a removal or profile reset.
+fn pane_is_current(host: &Arc<ModuleHost>, id: &str) -> impl Fn() -> bool + use<> {
+    let owner = Arc::downgrade(host);
+    let id = id.to_owned();
+    let revision = move || {
+        page_signal().with_untracked(|pages| {
+            pages
+                .0
+                .packages
+                .iter()
+                .find(|p| p.package.id().as_str() == id)
+                .map(|p| (p.revision, p.running))
+        })
+    };
+    let started = revision();
+    move || owner.upgrade().as_ref().is_some_and(is_current_host) && started == revision()
 }
 
 /// Reads `module`'s settings pane and what is saved on it, when it has one and is on.
@@ -249,6 +376,7 @@ fn load_module_pane(module: &ModuleInfo) {
     };
     update_pane(&id, |pane| pane.loading = true);
     let module = id.clone();
+    let current = pane_is_current(&host, &id);
     run_in_background(
         "Settings › Modules: reading a module's settings",
         move || {
@@ -258,6 +386,9 @@ fn load_module_pane(module: &ModuleInfo) {
             )
         },
         move |answer| {
+            if !current() {
+                return;
+            }
             let (schema, values) = match answer {
                 Ok((schema, values)) => (
                     schema.map_err(|err| err.to_string()),
@@ -300,7 +431,14 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
     else {
         return;
     };
-    if page.pane(module).switching || info.enabled == enabled {
+    let native = host.is_native(module);
+    let switched_on = page
+        .packages
+        .iter()
+        .find(|p| p.package.id().as_str() == module)
+        .and_then(|p| p.state.as_ref())
+        .map_or(info.enabled, |s| s.enabled);
+    if page.pane(module).switching || switched_on == enabled {
         return;
     }
     // An install the agent's page started runs in the store, not the host: wait for it.
@@ -330,18 +468,36 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
         pane.error = None;
         pane.feedback = None;
     });
-    let id = module.to_owned();
+    let id = info.manifest.id.clone();
     let worker_host = Arc::clone(&host);
     run_in_background(
         "Settings › Modules: turning a module on or off",
-        move || worker_host.set_module_enabled(&id, enabled),
+        move || {
+            if native {
+                worker_host
+                    .set_package_enabled(&id, enabled)
+                    .map_err(|err| err.to_string())
+            } else {
+                worker_host
+                    .set_module_enabled(id.as_str(), enabled)
+                    .map_err(|err| err.to_string())
+            }
+        },
         {
             let module = module.to_owned();
             move |answer| {
+                if !is_current_host(&host) {
+                    return;
+                }
                 let switched = host_answer(answer);
+                if native && switched.is_err() {
+                    // A settings write can fail after the host has stopped the process.
+                    refresh_native_modules(&host);
+                }
                 update_pane(&module, |pane| {
                     pane.switching = false;
                     match &switched {
+                        Ok(()) if native => {} // The scan reports the actual activation result.
                         Ok(()) => {
                             pane.feedback = Some(if enabled {
                                 format!("Turned {} on.", info.manifest.name)
@@ -352,44 +508,14 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
                         Err(err) => pane.error = Some(err.clone()),
                     }
                 });
-                if switched.is_ok() {
+                if switched.is_err() {
+                    return;
+                }
+                if native {
+                    rescan_native_modules();
+                } else {
                     load_modules_page();
-                    // What its agents' removal or Reset Settings left it to delete goes first
-                    // (BRUK-157).
-                    if enabled && !info.manifest.contributions.agent_providers.is_empty() {
-                        crate::agent_pages::forget_pending_agent_secrets();
-                    }
-                    // Its agents leave Settings › Providers while it's off, and come back when it's on;
-                    // their chats freeze and unfreeze with it.
-                    if !info.manifest.contributions.agent_providers.is_empty() {
-                        crate::agent_pages::refresh_module_agents();
-                    }
-                    // The agents' pages and rows say whether they can run now.
-                    for agent in &info.manifest.contributions.agent_providers {
-                        crate::agent_pages::agent_module_switched(agent);
-                    }
-                    // A module can provide only an operation referenced from a
-                    // project chart, without shipping any definitions of its own.
-                    if !info.manifest.contributions.definitions.is_empty()
-                        || !info.manifest.contributions.step_types.is_empty()
-                    {
-                        crate::workflows_overview::reload_catalogs_for_modules();
-                    }
-                    // Its issue sources join or leave Project Settings › Issues & intake.
-                    if !info.manifest.contributions.issue_sources.is_empty() {
-                        crate::issue_sources::refresh_issue_sources();
-                    }
-                    // Its step types join or leave the Workflow Editor's palette.
-                    if !info.manifest.contributions.step_types.is_empty() {
-                        crate::step_types::refresh_step_types();
-                    }
-                    // Its commands, menu items, toolbar items and status bar items, and its views
-                    // with the sidebar sections, run tabs and inspector panels that show them, join or
-                    // leave the window.
-                    let contributions = &info.manifest.contributions;
-                    if contributions.has_chrome() || !contributions.views.is_empty() {
-                        crate::commands::refresh_module_commands();
-                    }
+                    refresh_contributions(std::iter::once((&info.manifest, true)), enabled);
                 }
             }
         },
@@ -449,10 +575,14 @@ pub fn set_module_setting(module: &str, field_id: &str, value: Option<Value>) {
     saves.queue(module.to_owned(), values);
     let id = module.to_owned();
     let module = module.to_owned();
+    let current = pane_is_current(&host, &id);
     run_in_background(
         "Settings › Modules: saving a module's setting",
         move || saves.save_newest(&id, |values| host.save_module_settings(&id, values)),
         move |saved| {
+            if !current() {
+                return;
+            }
             let saved = match saved {
                 Ok(saved) => saved.map_err(|err| match err {
                     HostError::InvalidSettings(problems) => Ok(problems),
@@ -513,10 +643,14 @@ pub fn run_module_setting_action(module: &str, action_id: &str) {
     });
     let id = module.to_owned();
     let module = module.to_owned();
+    let current = pane_is_current(&host, &id);
     run_in_background(
         "Settings › Modules: running a module's setting action",
         move || host.invoke_module_setting_action(&id, &action_id, &values),
         move |outcome| {
+            if !current() {
+                return;
+            }
             let outcome = host_answer(outcome);
             update_pane(&module, |pane| {
                 pane.action_running = None;
@@ -599,6 +733,89 @@ impl factory_modules::PickedSecrets for PickedFromBruk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn package_changes_reach_settings_and_retire_old_panes() {
+        use factory_module_api::CancelToken;
+        use factory_modules::{ModuleHostConfig, offline_builtin_modules};
+        use nsh_core::element::Runtime;
+        use std::{fs, path::Path, sync::mpsc, time::Duration};
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let slot = module_host_slot();
+        let host = Arc::new(ModuleHost::start(
+            ModuleHostConfig::new(temp.path()),
+            offline_builtin_modules(),
+        ));
+        slot.started(slot.begin_start(), Arc::clone(&host));
+        let builtin_count = host.module_infos().len();
+        let package = host
+            .install_package(
+                Path::new("../../protocol/1.0/examples/acme.notes"),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let id = package.id();
+        fs::create_dir(temp.path().join("external/broken")).unwrap();
+        host.rescan_native(|| {});
+        refresh_native_modules(&host);
+        let page = modules_page();
+        assert_eq!(page.modules.len(), builtin_count + 1);
+        assert_eq!(page.packages[0].package.id(), id);
+        assert!(!page.packages[0].running);
+        assert!(
+            page.failures
+                .iter()
+                .any(|(_, reason)| reason.contains("broken"))
+        );
+
+        host.approve_package(&host.review_package(id).unwrap())
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        host.rescan_native(move || {
+            let _ = tx.send(());
+        });
+        // Static inventory, then the handshake result. No polling a child or sleeping.
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        refresh_native_modules(&host);
+        let page = modules_page();
+        assert!(page.packages[0].running, "{:?}", page.failures);
+        let valid = pane_is_current(&host, id.as_str());
+        assert!(valid());
+        update_pane(id.as_str(), |p| p.loading = true);
+
+        host.set_package_enabled(id, false).unwrap();
+        host.rescan_native(|| {});
+        refresh_native_modules(&host);
+        assert!(!valid());
+        assert!(!modules_page().pane(id.as_str()).loading);
+        assert!(!modules_page().packages[0].running);
+
+        host.uninstall_package(id).unwrap();
+        host.rescan_native(|| {});
+        refresh_native_modules(&host);
+        assert!(modules_page().packages.is_empty());
+        assert_eq!(modules_page().modules.len(), builtin_count);
+
+        let valid = pane_is_current(&host, "github");
+        assert!(valid());
+        let start = slot.begin_start();
+        assert!(!valid());
+        slot.started(
+            start,
+            Arc::new(ModuleHost::start(
+                ModuleHostConfig::new(temp.path().join("other")),
+                vec![],
+            )),
+        );
+        assert!(!valid());
+        slot.shutdown();
+    }
 
     /// Pickers list the app's "Agent and steps" secrets, then every credential under its kind's
     /// heading, each group by name, and say beside a name when it expires soon or has expired.
