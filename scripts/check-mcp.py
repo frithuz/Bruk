@@ -237,8 +237,12 @@ class Protocol(unittest.TestCase):
         for key in ["revision", "reviews", "retry-check", "fix-issue", "fix-until-tests-pass"]:
             self.assertTrue(any(e["id"].endswith("/" + key) for e in examples))
         self.assertTrue(all("yaml" not in e for e in examples))
-        self.assertEqual(self.client.call("list_examples", topic="retry-check")["examples"][0]["source"]["section_id"],
-                         "failure-and-bounded-retries")
+        matches = self.client.call("list_examples", topic="retry-check")["examples"]
+        target = "manual/workflows/statecharts/retry-check"
+        sources = [e["source"] for e in matches if e["id"] == target]
+        self.assertEqual([(s.get("page_id"), s.get("section_id")) for s in sources],
+                         [("workflows/statecharts", "failure-and-bounded-retries")],
+                         f"Expected exactly one {target} in {matches}")
         self.assertFalse(self.client.call("list_examples", topic="absentxyz")["examples"])
 
     def test_get_example(self):
