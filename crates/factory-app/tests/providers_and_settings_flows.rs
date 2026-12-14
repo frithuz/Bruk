@@ -1448,11 +1448,45 @@ fn project_settings_uses_vertical_tabs_and_independent_answer_choices() {
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("settings.db"));
     app.press_key("mod+shift+,").unwrap();
-    app.wait_for("role:tablist[Project Settings]").unwrap();
+    let rail = "role:tablist[Project Settings]";
+    app.wait_for(rail).unwrap();
     app.tab_to("id:ps-tab-issues-intake");
-    app.press_key("down").unwrap();
-    assert!(app.screen().selected("id:ps-tab-providers").unwrap());
-    app.press_key("end").unwrap();
+    let tabs = app
+        .screen()
+        .accessibility(Some(rail))
+        .unwrap()
+        .unwrap()
+        .children;
+    let current = tabs.iter().position(|tab| tab.selected).unwrap();
+    assert_eq!(tabs[current].name, "Issues & intake");
+    let next = tabs.get(current + 1).unwrap_or(&tabs[0]);
+    for (key, tab) in [("down", next), ("end", tabs.last().unwrap())] {
+        app.press_key(key).unwrap();
+        let selector = format!("role:tab[{}]", tab.name);
+        assert!(
+            app.has_focus_ring(&selector),
+            "{key} should focus {selector}"
+        );
+        assert!(
+            app.screen().selected(&selector).unwrap(),
+            "{key} should select {selector}"
+        );
+        let panel = match tab.name.as_str() {
+            "General" => "id:ps-general-branch",
+            "Issues & intake" => "id:ps-intake-rules-table",
+            "Providers" => "id:ps-providers-model",
+            "Workflows" => "Discovered workflows",
+            "Environment" => "id:ps-env-vars-card",
+            "MCP servers" => "id:ps-mcp-file-path",
+            "Agents & limits" => "id:ps-network-requests-deny",
+            other => panic!("missing project settings panel check for {other}"),
+        };
+        app.wait_for(panel).unwrap();
+    }
+
+    let agents = "id:ps-tab-agents-limits";
+    app.focus_to(rail, "up", agents, tabs.len()).unwrap();
+    assert!(app.screen().selected(agents).unwrap());
     app.wait_for("id:ps-network-requests-deny").unwrap();
     app.press("id:ps-network-requests-deny").unwrap();
     app.tab_to("id:ps-network-requests-deny");
