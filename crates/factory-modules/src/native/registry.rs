@@ -238,7 +238,7 @@ impl ModuleHost {
             Ok(Arc::new(ModuleEntry {
                 manifest: native.package().manifest().clone(),
                 module,
-                ctx: native.context().clone(),
+                ctx: native.context.clone(),
                 activity: Arc::default(),
                 running: Mutex::new(None),
             }))

@@ -208,7 +208,9 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
                 body = body.child(label(format!("Module · {}", info.module_name)));
                 if !info.schema.is_empty() {
                     let args = inputs.as_object().cloned().unwrap_or_default();
-                    let base = input.clone();
+                    let step = id.clone();
+                    let site_pointer = pointer.clone();
+                    let source = src.to_owned();
                     body = body.child(
                         SettingsForm::new(
                             &prefix,
@@ -219,15 +221,8 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
                         .stacked()
                         .secret_choices(store::pickable_secrets())
                         .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
-                        .on_change(move |name, value| {
-                            let at = child(&base, name);
-                            model::edit(|e| match value {
-                                Some(v) => e.set(&at, v),
-                                None if e.document().authored().pointer(&at).is_some() => {
-                                    e.delete(&at)
-                                }
-                                None => Ok(()),
-                            });
+                        .on_change(move |name, change| {
+                            model::change_module_input(&site_pointer, &source, &step, name, change);
                         })
                         .render(),
                     );

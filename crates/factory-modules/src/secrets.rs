@@ -16,14 +16,15 @@ use std::{
 use factory_module_api::{
     ModuleError, ModuleId,
     secret::SecretString,
-    services::{SecretsService, check_secret_name},
+    services::{SecretsService, SettingsScope, check_secret_name},
 };
-use factory_secrets::{SecretRedactor, SecretStore};
+use factory_secrets::{HandledSecrets, SecretRedactor, SecretStore};
 use secrecy::ExposeSecret;
 
 use crate::{
     lock,
     log::{ActiveRedactors, RedactorLease},
+    settings::SettingsBackend,
 };
 
 /// Bruk's own secrets (Settings › Secrets), as modules read the ones people picked for them in
@@ -36,7 +37,16 @@ pub trait PickedSecrets: Send + Sync {
     fn resolve(&self, reference: &str) -> Result<Option<secrecy::SecretString>, String>;
 }
 
-/// [`SecretsService`] for one module.
+#[derive(Default)]
+struct Redactions {
+    owned: BTreeMap<String, RedactorLease>,
+    // A module may still report the old value after someone rotates a picked secret.
+    picked: HandledSecrets,
+    picked_lease: Option<RedactorLease>,
+}
+
+/// [`SecretsService`] for one module. Scoped copies share redaction for the module's lifetime.
+#[derive(Clone)]
 pub(crate) struct HostSecretsService {
     module_id: ModuleId,
     store: Arc<dyn SecretStore>,
@@ -44,8 +54,8 @@ pub(crate) struct HostSecretsService {
     redactors: Arc<ActiveRedactors>,
     /// Where secrets picked from Bruk's are read; `None` where Bruk has no secrets to pick from.
     picked: Option<Arc<dyn PickedSecrets>>,
-    /// Keeps each value the module has kept or read in the redactors, by name.
-    redacted: Mutex<BTreeMap<String, RedactorLease>>,
+    bindings: Option<(Arc<dyn SettingsBackend>, SettingsScope)>,
+    redacted: Arc<Mutex<Redactions>>,
 }
 
 impl HostSecretsService {
@@ -61,13 +71,37 @@ impl HostSecretsService {
             namespace: namespace.into(),
             redactors,
             picked: None,
-            redacted: Mutex::default(),
+            bindings: None,
+            redacted: Arc::default(),
         }
     }
 
     pub(crate) fn with_picked(mut self, picked: Option<Arc<dyn PickedSecrets>>) -> Self {
         self.picked = picked;
         self
+    }
+
+    pub(crate) fn with_bindings(
+        mut self,
+        settings: Arc<dyn SettingsBackend>,
+        scope: SettingsScope,
+    ) -> Self {
+        self.bindings = Some((settings, scope));
+        self
+    }
+
+    fn check_pick(&self, reference: &str) -> Result<&dyn SettingsBackend, ModuleError> {
+        if let Some((settings, scope)) = &self.bindings
+            && matches!(
+                settings.permits_secret(&self.module_id, *scope, reference),
+                Ok(true)
+            )
+        {
+            return Ok(settings.as_ref());
+        }
+        Err(ModuleError::denied(
+            "Pick the secret again for this module in Bruk.",
+        ))
     }
 
     /// The Keychain account the secret called `name` is kept under.
@@ -82,7 +116,7 @@ impl HostSecretsService {
                 format!("{}:{name}", self.module_id),
                 value.to_owned(),
             )])));
-        lock(&self.redacted).insert(name.to_owned(), lease);
+        lock(&self.redacted).owned.insert(name.to_owned(), lease);
     }
 
     fn failed(&self, doing: &str, name: &str, err: factory_secrets::SecretError) -> ModuleError {
@@ -99,7 +133,7 @@ impl HostSecretsService {
             self.module_id
         );
         ModuleError::other(format!(
-            "Bruk couldn't {doing} the secret in the Keychain: {err}"
+            "Bruk couldn't {doing} the secret in the Keychain ({kind})."
         ))
     }
 }
@@ -145,30 +179,42 @@ impl SecretsService for HostSecretsService {
     }
 
     fn get_picked(&self, reference: &str) -> Result<Option<SecretString>, ModuleError> {
+        if reference.trim().is_empty() {
+            return Err(ModuleError::invalid_input(
+                "Pick a secret for this module in Bruk.",
+            ));
+        }
+        let settings = self.check_pick(reference)?;
         let Some(picked) = &self.picked else {
             return Err(ModuleError::unsupported(
                 "reading secrets picked from Bruk's before Bruk's secrets have loaded",
             ));
         };
-        if reference.trim().is_empty() {
-            return Err(ModuleError::invalid_input("no secret is picked"));
-        }
-        let value = picked.resolve(reference).map_err(|err| {
+        let value = picked.resolve(reference).map_err(|_| {
             log::warn!(
                 target: "bruk::modules",
                 "picked_secret.read_failed module={}",
                 self.module_id
             );
-            ModuleError::other(format!("Bruk couldn't read the picked secret: {err}"))
+            ModuleError::other(
+                "Bruk couldn't read the picked secret. Check access in Settings › Secrets.",
+            )
         })?;
-        if value.is_none() {
+        let Some(value) = value else {
+            settings.forget_deleted_secret(reference).map_err(|_| {
+                ModuleError::denied(
+                    "Bruk couldn't remove the old selection. Pick the secret again.",
+                )
+            })?;
             log::warn!(target: "bruk::secrets", "picked_secret.missing module={}", self.module_id);
-        }
-        Ok(value.map(|value| {
-            let value = value.expose_secret();
-            self.redact(&format!("picked:{reference}"), value);
-            SecretString::new(value)
-        }))
+            return Ok(None);
+        };
+        // A Keychain prompt or secret manager may have blocked while the user replaced the pick.
+        self.check_pick(reference)?;
+        let mut redacted = lock(&self.redacted);
+        redacted.picked.add("picked", &value);
+        redacted.picked_lease = Some(self.redactors.register(redacted.picked.redactor()));
+        Ok(Some(SecretString::new(value.expose_secret())))
     }
 }
 
@@ -177,6 +223,7 @@ mod tests {
     use factory_secrets::MemoryStore;
 
     use super::*;
+    use crate::settings::{MemorySettings, SqliteSettings};
 
     const KEY: &str = "sk-ant-api03-0123456789abcdef";
 
@@ -245,52 +292,115 @@ mod tests {
         assert!(!redactors.redact(&format!("key={KEY}")).contains(KEY));
     }
 
-    struct Picks(BTreeMap<String, Result<String, String>>);
+    struct Picks(Mutex<Option<String>>);
 
     impl PickedSecrets for Picks {
         fn resolve(&self, reference: &str) -> Result<Option<secrecy::SecretString>, String> {
-            match self.0.get(reference) {
-                None => Ok(None),
-                Some(Ok(value)) => Ok(Some(secrecy::SecretString::from(value.clone()))),
-                Some(Err(err)) => Err(err.clone()),
+            match reference {
+                "id-1" => Ok(lock(&self.0).clone().map(secrecy::SecretString::from)),
+                "id-2" => Err(format!("Vault error with {KEY}")),
+                _ => panic!("denied references must never reach the resolver"),
             }
         }
     }
 
     #[test]
-    fn picked_secrets_are_read_through_bruk_and_redacted() {
-        let redactors = ActiveRedactors::new();
-        let picks = Picks(BTreeMap::from([
-            ("id-1".to_owned(), Ok("sk-or-0123456789abcd".to_owned())),
-            ("id-2".to_owned(), Err("Vault is locked".to_owned())),
-        ]));
-        let service = HostSecretsService::new(
-            ModuleId::from_static("acme.pane"),
-            Arc::new(MemoryStore::new()),
-            "db-1",
-            redactors.clone(),
-        )
-        .with_picked(Some(Arc::new(picks)));
+    fn absent_or_unreadable_picks_are_denied_before_resolution() {
+        let app = service("acme.pane", &Arc::new(MemoryStore::new()))
+            .with_picked(Some(Arc::new(Picks(Mutex::default()))));
+        let denied = |app: &HostSecretsService| {
+            let err = app.get_picked(KEY).unwrap_err();
+            assert!(matches!(err, ModuleError::Denied { .. }));
+            assert!(err.to_string().contains("again") && !err.to_string().contains(KEY));
+        };
+        denied(&app);
+        let settings = Arc::new(SqliteSettings::open_in_memory().unwrap());
+        let app = app.with_bindings(settings.clone(), SettingsScope::Global);
+        denied(&app);
+        assert!(app.get_picked(" ").is_err());
+        settings.close();
+        denied(&app);
+    }
 
-        assert!(redactors.redact("sk-or-0123456789abcd").contains("sk-or"));
-        assert_eq!(
-            service.get_picked("id-1").unwrap(),
-            Some(SecretString::new("sk-or-0123456789abcd"))
-        );
-        assert!(
-            !redactors
-                .redact("key sk-or-0123456789abcd")
-                .contains("sk-or")
-        );
-        assert_eq!(service.get_picked("gone").unwrap(), None);
-        let err = service.get_picked("id-2").unwrap_err();
-        assert!(err.to_string().contains("Vault is locked"), "{err}");
-        assert!(service.get_picked(" ").is_err());
-
-        let without = service.with_picked(None);
+    #[test]
+    fn picked_secrets_stay_redacted_across_rotation_deletion_and_failure() {
+        let picks = Arc::new(Picks(Mutex::new(Some(KEY.to_owned()))));
+        let app =
+            service("acme.pane", &Arc::new(MemoryStore::new())).with_picked(Some(picks.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bruk.db");
+        let settings = Arc::new(SqliteSettings::open(&path).unwrap());
+        let scope = SettingsScope::Project(7);
+        let project = app.clone().with_bindings(settings.clone(), scope);
+        settings
+            .set_picked_secret(&app.module_id, scope, "api-key", Some("id-1"))
+            .unwrap();
+        let without = project.clone().with_picked(None);
         assert!(matches!(
             without.get_picked("id-1"),
             Err(ModuleError::Unsupported { .. })
+        ));
+        assert!(app.redactors.redact(KEY).contains(KEY));
+        assert_eq!(
+            project.get_picked("id-1").unwrap(),
+            Some(SecretString::new(KEY))
+        );
+        let rotated = "sk-or-0123456789abcd";
+        *lock(&picks.0) = Some(rotated.to_owned());
+        assert_eq!(
+            project.get_picked("id-1").unwrap(),
+            Some(SecretString::new(rotated))
+        );
+        let bytes = std::fs::read(path).unwrap();
+        let db = String::from_utf8_lossy(&bytes);
+        assert!(db.contains("id-1"));
+        assert!(!db.contains(KEY) && !db.contains(rotated));
+        *lock(&picks.0) = None;
+        assert_eq!(project.get_picked("id-1").unwrap(), None);
+        *lock(&picks.0) = Some(rotated.to_owned());
+        assert!(matches!(
+            project.get_picked("id-1"),
+            Err(ModuleError::Denied { .. })
+        ));
+
+        settings
+            .set_picked_secret(&app.module_id, scope, "api-key", Some("id-2"))
+            .unwrap();
+        let logs = crate::log::capture("bruk::modules", || {
+            let err = project.get_picked("id-2").unwrap_err();
+            assert!(!err.to_string().contains(KEY));
+        });
+        assert!(!logs.contains(KEY));
+        drop(project);
+        drop(without);
+        let line = app.redactors.redact(&format!("{KEY} {rotated}"));
+        assert!(!line.contains(KEY) && !line.contains(rotated));
+    }
+
+    #[test]
+    fn a_pick_cleared_while_the_manager_was_reading_returns_no_secret() {
+        use SettingsScope::Global;
+        struct ClearOnResolve(Arc<MemorySettings>, ModuleId);
+        impl PickedSecrets for ClearOnResolve {
+            fn resolve(&self, _reference: &str) -> Result<Option<secrecy::SecretString>, String> {
+                self.0
+                    .set_picked_secret(&self.1, Global, "key", None)
+                    .unwrap();
+                Ok(Some(secrecy::SecretString::from(KEY.to_owned())))
+            }
+        }
+        let settings = Arc::new(MemorySettings::new());
+        let app = service("acme.pane", &Arc::new(MemoryStore::new()));
+        settings
+            .set_picked_secret(&app.module_id, Global, "key", Some("id-1"))
+            .unwrap();
+        let picks = ClearOnResolve(settings.clone(), app.module_id.clone());
+        let app = app
+            .with_picked(Some(Arc::new(picks)))
+            .with_bindings(settings, Global);
+        assert!(matches!(
+            app.get_picked("id-1"),
+            Err(ModuleError::Denied { .. })
         ));
     }
 

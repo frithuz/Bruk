@@ -122,7 +122,10 @@ impl ModuleHost {
             request.context.view.as_str()
         );
         let outcome = self.call("running a command", || {
-            handler.run_command(&entry.ctx, request, cancel)
+            let ctx = entry
+                .ctx
+                .for_project(request.context.project.as_ref().map(|p| p.id));
+            handler.run_command(&ctx, request, cancel)
         });
         match outcome {
             Ok(outcome) => {

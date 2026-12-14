@@ -14,6 +14,7 @@
 //! combobox, numeric input or text box), `<prefix>-<field>-save` saves typed text,
 //! `<prefix>-<field>-option-<value>` is a choice (for a secret picker, the value is the secret's
 //! reference), and typing in the control narrows the choices.
+//! `<prefix>-<field>-repick` confirms a saved secret reference for this module,
 //! `<prefix>-<field>-no-match` what it says when none match, `<prefix>-<field>-none` clears a
 //! secret picker, `<prefix>-<field>-manage` opens Bruk's secrets, `<prefix>-action-<id>` a
 //! button, `<prefix>-notice-<id>` a callout, `<prefix>-info-<id>` a read-only row and
@@ -33,6 +34,7 @@ use factory_module_api::settings::{
     Field, FieldKind, FieldProblem, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
     SettingsItem, SettingsMap, SettingsSchema, SettingsSection,
 };
+use factory_store::SettingChange;
 use factory_ui_kit::{
     icons,
     long_text::{TextInRow, label_value_row},
@@ -91,7 +93,7 @@ enum ControlPlace {
     Under,
 }
 
-type OnChange = Rc<dyn Fn(&str, Option<Value>)>;
+type OnChange = Rc<dyn Fn(&str, SettingChange)>;
 type OnAction = Rc<dyn Fn(&str)>;
 type OnManageSecrets = Rc<dyn Fn()>;
 
@@ -183,8 +185,8 @@ impl SettingsForm {
         self
     }
 
-    /// Called with a field's id and its new value, or `None` to clear it back to its default.
-    pub fn on_change(mut self, f: impl Fn(&str, Option<Value>) + 'static) -> Self {
+    /// Called with the edited field and whether the change came from a secret picker.
+    pub fn on_change(mut self, f: impl Fn(&str, SettingChange) + 'static) -> Self {
         self.on_change = Rc::new(f);
         self
     }
@@ -389,7 +391,7 @@ impl SettingsForm {
         let on_change = self.on_change.clone();
         let id = field.id.clone();
         let control = switch(field.label.clone(), on, move || {
-            on_change(&id, Some(Value::Bool(!on)))
+            on_change(&id, SettingChange::Value(Some(Value::Bool(!on))))
         })
         .test_id(&self.id(&field.id))
         .disabled(self.disabled);
@@ -472,10 +474,12 @@ impl SettingsForm {
             .on_close(move || query.set(SharedString::default()))
             .on_change(move |values: &Vec<SharedString>| {
                 if let Some(value) = values.first() {
-                    let value = if clear && value.is_empty() {
-                        None
+                    let value = if secret {
+                        SettingChange::Pick(
+                            (!clear || !value.is_empty()).then(|| value.to_string()),
+                        )
                     } else {
-                        Some(Value::String(value.to_string()))
+                        SettingChange::Value(Some(Value::String(value.to_string())))
                     };
                     on_change(&field_id, value);
                 }
@@ -542,6 +546,22 @@ impl SettingsForm {
             self.control_place(),
             details,
         ));
+        // A saved reference alone does not establish permission. Offer an explicit
+        // re-pick even when the combobox suppresses selecting the same item again.
+        if secret && !missing && !current.is_empty() {
+            let change = self.on_change.clone();
+            let field_id = field.id.clone();
+            let reference = current.to_owned();
+            row = row.child(
+                view().items_end().px(px(16.0)).pb(px(8.0)).child(
+                    secondary_button("Choose this secret again".to_owned(), move || {
+                        change(&field_id, SettingChange::Pick(Some(reference.clone())))
+                    })
+                    .disabled(self.disabled)
+                    .test_id(&format!("{id}-repick")),
+                ),
+            );
+        }
         if secret && let Some(manage) = self.on_manage_secrets.clone() {
             row = row.child(
                 view().items_end().px(px(16.0)).pb(px(8.0)).child(
@@ -586,7 +606,7 @@ impl SettingsForm {
             errors.update(|e| {
                 e.remove(&use_key);
             });
-            on_change(&id, Some(Value::String(typed)));
+            on_change(&id, SettingChange::Value(Some(Value::String(typed))));
         });
         let submit = use_value.clone();
         let error_key = key.clone();
@@ -748,7 +768,12 @@ impl SettingsForm {
                             if let Ok(Some(paths)) = answer.await
                                 && let Some(path) = paths.into_iter().next()
                             {
-                                on_change(&id, Some(Value::String(path.display().to_string())));
+                                on_change(
+                                    &id,
+                                    SettingChange::Value(Some(Value::String(
+                                        path.display().to_string(),
+                                    ))),
+                                );
                             }
                         });
                     });
@@ -872,7 +897,7 @@ impl SettingsForm {
                     errors.update(|e| {
                         e.remove(&key);
                     });
-                    on_change(&field.id, value);
+                    on_change(&field.id, SettingChange::Value(value));
                 }
                 Err(message) => {
                     let message = format!("{} {message}", field.label);

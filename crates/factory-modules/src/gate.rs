@@ -78,11 +78,21 @@ impl Gate {
 pub(crate) struct Gated<T> {
     inner: Arc<T>,
     gate: Arc<Gate>,
+    pick_scope: Option<std::sync::Weak<()>>,
 }
 
 impl<T> Gated<T> {
     pub(crate) fn new(inner: Arc<T>, gate: Arc<Gate>) -> Self {
-        Self { inner, gate }
+        Self {
+            inner,
+            gate,
+            pick_scope: None,
+        }
+    }
+
+    pub(crate) fn while_picking_for(mut self, lease: &Arc<()>) -> Self {
+        self.pick_scope = Some(Arc::downgrade(lease));
+        self
     }
 }
 
@@ -241,10 +251,24 @@ impl<T: SecretsService> SecretsService for Gated<T> {
     }
 
     fn get_picked(&self, reference: &str) -> Result<Option<SecretString>, ModuleError> {
-        self.gate
-            .check(CapabilityRequest::Secrets)
-            .map_err(ModuleError::denied)?;
-        self.inner.get_picked(reference)
+        let check = || {
+            self.gate
+                .check(CapabilityRequest::Secrets)
+                .map_err(ModuleError::denied)?;
+            if self
+                .pick_scope
+                .as_ref()
+                .is_some_and(|lease| lease.upgrade().is_none())
+            {
+                return Err(ModuleError::denied("This project operation has ended."));
+            }
+            Ok(())
+        };
+        check()?;
+        let resolved = self.inner.get_picked(reference)?;
+        // The user may have closed the session during a Keychain prompt.
+        check()?;
+        Ok(resolved)
     }
 }
 

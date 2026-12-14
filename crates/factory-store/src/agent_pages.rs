@@ -52,7 +52,6 @@ use factory_modules::{
 };
 use factory_types::{AgentProviderId, ClaudeModelOption, ProviderLabel};
 use nsh_core::prelude::*;
-use serde_json::Value;
 
 use crate::{
     events::{AppEvent, publish},
@@ -902,7 +901,11 @@ fn page_saves() -> Arc<SettingsSaves<String>> {
 /// the page. A value that doesn't fit its field isn't saved; the page lists the problem instead.
 /// Only what changed is checked, here and by the host, so a value saved earlier that its field no
 /// longer offers stays as it is, with a hint ([`AgentModulePage::hints`], BRUK-158).
-pub fn set_agent_module_setting(provider: &AgentProviderId, field_id: &str, value: Option<Value>) {
+pub fn set_agent_module_setting(
+    provider: &AgentProviderId,
+    field_id: &str,
+    change: crate::SettingChange,
+) {
     let Ok(host) = host_for(provider) else {
         return;
     };
@@ -910,26 +913,29 @@ pub fn set_agent_module_setting(provider: &AgentProviderId, field_id: &str, valu
     let Some(schema) = page.schema.as_ref() else {
         return;
     };
-    if schema.field(field_id).is_none() {
-        return;
-    }
     let mut values = page.values.clone();
-    match value {
-        Some(value) => values.insert(field_id.to_owned(), value),
-        None => values.remove(field_id),
+    let pick = match change.apply(schema, field_id, &mut values) {
+        Ok(pick) => pick,
+        Err(problems) => {
+            update_page(provider, |page| {
+                page.problems.retain(|problem| problem.field != field_id);
+                page.problems.extend(problems);
+            });
+            return;
+        }
     };
-    let problems: Vec<FieldProblem> = schema
-        .check_values(&values)
-        .into_iter()
-        .filter(|problem| problem.field == field_id)
-        .collect();
-    if !problems.is_empty() {
-        update_page(provider, |page| {
-            page.problems.retain(|problem| problem.field != field_id);
-            page.problems.extend(problems);
-        });
+    let Some(owner) = host.agent(provider.as_str()) else {
         return;
-    }
+    };
+    let pick = pick.map(|pick| {
+        pick.for_module(
+            &host,
+            owner.module_id,
+            SettingsScope::Global,
+            &format!("provider/{}", provider.as_str()),
+        )
+    });
+
     update_page(provider, |page| {
         page.problems.retain(|problem| problem.field != field_id);
         page.values = values.clone();
@@ -937,13 +943,15 @@ pub fn set_agent_module_setting(provider: &AgentProviderId, field_id: &str, valu
     });
     let saves = page_saves();
     let key = provider.as_str().to_owned();
-    saves.queue(key.clone(), values);
+    saves.queue(key.clone(), values, pick);
     let provider = provider.clone();
     run_in_background(
         "an agent's page: saving a setting",
         move || {
-            saves.save_newest(&key, |values| {
-                host.save_settings(&key, SettingsScope::Global, values)
+            saves.save_newest(&key, |pending| {
+                pending.save(&host, |values| {
+                    host.save_settings(&key, SettingsScope::Global, values)
+                })
             })
         },
         move |saved| {
@@ -982,11 +990,15 @@ pub fn run_agent_module_action(provider: &AgentProviderId, action_id: &str) {
         page.error = None;
         page.feedback = None;
     });
-    let id = provider.clone();
+    let id = provider.as_str().to_owned();
     let provider = provider.clone();
+    let saves = page_saves();
     run_in_background(
         "an agent's page: running a setting action",
-        move || host.invoke_setting_action(id.as_str(), &action_id, &values),
+        move || {
+            saves.wait_for(&id);
+            host.invoke_setting_action(&id, &action_id, &values)
+        },
         move |outcome| {
             let provider = &provider;
             let outcome = host_answer(outcome);

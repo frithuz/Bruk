@@ -10,7 +10,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use factory_module_api::{
-    CancelToken, IssueSourceId, ModuleContext, ModuleError, ModuleId,
+    CancelToken, IssueSourceId, ModuleError, ModuleId,
     issues::{
         ISSUE_NUMBER_LIMIT, Issue, IssueFilterClause, IssueFilterQualifier, IssueList,
         IssueProject, IssueSourceDescriptor, IssueSourceProvider, TrackerState, WorkKind,
@@ -65,7 +65,7 @@ pub(crate) struct LoadedIssueSource {
     /// Asked for once, when the module was turned on.
     pub(crate) info: Arc<IssueSourceInfo>,
     pub(crate) provider: Arc<dyn IssueSourceProvider>,
-    pub(crate) ctx: ModuleContext,
+    pub(crate) ctx: crate::host::HostContext,
     pub(crate) activity: Arc<ModuleActivity>,
 }
 
@@ -107,14 +107,20 @@ impl ModuleHost {
     }
 
     /// The source, with the module held busy until the result is dropped.
-    fn loaded_issue_source(&self, source: &str) -> Result<(LoadedIssueSource, Busy), HostError> {
+    fn loaded_issue_source(
+        &self,
+        source: &str,
+        project: Option<u64>,
+    ) -> Result<(LoadedIssueSource, Busy), HostError> {
         if self.is_shut_down() {
             return Err(HostError::ShutDown);
         }
         if let Some(loaded) = self.issue_sources_ref().get(source) {
             // Counted while the module is known to be on, so turning it off sees it.
             let busy = Busy::new(&loaded.activity);
-            return Ok((loaded.clone(), busy));
+            let mut source = loaded.clone();
+            source.ctx = source.ctx.for_project(project);
+            return Ok((source, busy));
         }
         match self.modules().into_iter().find(|manifest| {
             manifest
@@ -157,7 +163,7 @@ impl ModuleHost {
     }
 
     fn prepare(&self, source: &str, project: &IssueProject) -> Result<Prepared, HostError> {
-        let (loaded, busy) = self.loaded_issue_source(source)?;
+        let (loaded, busy) = self.loaded_issue_source(source, Some(project.id))?;
         let stored = self.stored_issue_settings(&loaded.info.module_id, project.id)?;
         let with_stored = project.clone().with_settings(stored.clone());
         let schema = self.issue_source_schema(&loaded, &with_stored)?;
@@ -188,7 +194,7 @@ impl ModuleHost {
         source: &str,
         project: &IssueProject,
     ) -> Result<SettingsSchema, HostError> {
-        let (loaded, _busy) = self.loaded_issue_source(source)?;
+        let (loaded, _busy) = self.loaded_issue_source(source, Some(project.id))?;
         let stored = self.stored_issue_settings(&loaded.info.module_id, project.id)?;
         let project = project.clone().with_settings(stored);
         let schema = self.call("drawing its issue source's settings page", || {
@@ -237,7 +243,7 @@ impl ModuleHost {
         project: &IssueProject,
         values: &SettingsMap,
     ) -> Result<(), HostError> {
-        let (loaded, _busy) = self.loaded_issue_source(source)?;
+        let (loaded, _busy) = self.loaded_issue_source(source, Some(project.id))?;
         let mut stored = self.stored_issue_settings(&loaded.info.module_id, project.id)?;
         let schema =
             self.issue_source_schema(&loaded, &project.clone().with_settings(stored.clone()))?;
@@ -570,7 +576,7 @@ impl ModuleHost {
         id: OperationId,
         cancel: &CancelToken,
     ) -> Option<Evidence> {
-        let (loaded, _busy) = self.loaded_issue_source(source).ok()?;
+        let (loaded, _busy) = self.loaded_issue_source(source, None).ok()?;
         self.lookup_operation(id, cancel, || loaded.provider.comment_verifier())
     }
 
@@ -638,7 +644,7 @@ pub(crate) fn collect_issue_sources(
     module_name: &str,
     declared: &[IssueSourceId],
     providers: Vec<Arc<dyn IssueSourceProvider>>,
-    ctx: &ModuleContext,
+    ctx: &crate::host::HostContext,
     activity: &Arc<ModuleActivity>,
     already: impl Fn(&IssueSourceId) -> Option<ModuleId>,
 ) -> Result<Vec<LoadedIssueSource>, ModuleError> {

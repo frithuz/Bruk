@@ -25,6 +25,10 @@ use crate::{
     workflows_overview::workflows,
 };
 
+mod pickers;
+pub use pickers::change_module_input;
+pub(crate) use pickers::deleted as forget_picks;
+
 type Key = (String, String);
 type Apply = dyn Fn(&mut Editor, &str) -> Result<(), Diagnostic>;
 
@@ -44,6 +48,7 @@ pub enum Panel {
 
 #[derive(Clone)]
 pub struct Session {
+    picks: pickers::Picks,
     pub panel: Panel,
     pub editor: Editor,
     pub diagram: Arc<Diagram>,
@@ -107,6 +112,7 @@ pub fn open(id: &str) {
             s.sessions.insert(
                 key.clone(),
                 Session {
+                    picks: pickers::Picks::open(editor.document().machine()),
                     editor,
                     diagram,
                     yaml: false,
@@ -534,6 +540,9 @@ pub fn save() {
                 Ok(path) => {
                     s.external_source = None;
                     s.message = Some(format!("Saved {}", path.display()));
+                    if let Some(id) = core().with_untracked(|c| c.project_id_by_name(project)) {
+                        s.picks.saved(s.editor.document().machine(), id, &key.1);
+                    }
                     saved = true;
                 }
                 Err(err) => {

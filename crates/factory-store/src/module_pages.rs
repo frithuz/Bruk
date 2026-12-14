@@ -16,16 +16,15 @@ use std::{
     sync::Arc,
 };
 
-use factory_module_api::ModuleManifest;
 use factory_module_api::settings::{
     FieldProblem, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema,
 };
+use factory_module_api::{ModuleManifest, services::SettingsScope};
 use factory_modules::{HostError, HostState, HostWaitError, ModuleHost};
 pub use factory_modules::{ModuleInfo, native::PackageStatus};
 use factory_secrets::{CredentialKind, NaiveDate, SecretRecord, local_today};
 use factory_types::ProviderLabel;
 use nsh_core::prelude::*;
-use serde_json::Value;
 
 use crate::{
     host::{
@@ -536,7 +535,7 @@ pub(crate) fn pane_saves() -> Arc<SettingsSaves<String>> {
 /// Sets one field on `module`'s settings pane, or clears it back to its default with `None`,
 /// and saves the pane. A value that doesn't fit its field isn't saved; the pane lists the problem
 /// instead, as it does what the module refuses.
-pub fn set_module_setting(module: &str, field_id: &str, value: Option<Value>) {
+pub fn set_module_setting(module: &str, field_id: &str, change: crate::SettingChange) {
     let Ok(host) = host() else {
         return;
     };
@@ -544,26 +543,23 @@ pub fn set_module_setting(module: &str, field_id: &str, value: Option<Value>) {
     let Some(schema) = pane.schema.as_ref() else {
         return;
     };
-    if schema.field(field_id).is_none() {
-        return;
-    }
     let mut values = pane.values.clone();
-    match value {
-        Some(value) => values.insert(field_id.to_owned(), value),
-        None => values.remove(field_id),
+    let pick = match change.apply(schema, field_id, &mut values) {
+        Ok(pick) => pick,
+        Err(problems) => {
+            update_pane(module, |pane| {
+                pane.problems.retain(|problem| problem.field != field_id);
+                pane.problems.extend(problems);
+            });
+            return;
+        }
     };
-    let problems: Vec<FieldProblem> = schema
-        .check_values(&values)
-        .into_iter()
-        .filter(|problem| problem.field == field_id)
-        .collect();
-    if !problems.is_empty() {
-        update_pane(module, |pane| {
-            pane.problems.retain(|problem| problem.field != field_id);
-            pane.problems.extend(problems);
-        });
+    let Some(owner) = host.module_info(module) else {
         return;
-    }
+    };
+    let pick = pick
+        .map(|pick| pick.for_module(&host, owner.manifest.id, SettingsScope::Global, "settings"));
+
     let previous = pane.values.clone();
     update_pane(module, |pane| {
         pane.problems.retain(|problem| problem.field != field_id);
@@ -572,13 +568,17 @@ pub fn set_module_setting(module: &str, field_id: &str, value: Option<Value>) {
         pane.feedback = None;
     });
     let saves = pane_saves();
-    saves.queue(module.to_owned(), values);
+    saves.queue(module.to_owned(), values, pick);
     let id = module.to_owned();
     let module = module.to_owned();
     let current = pane_is_current(&host, &id);
     run_in_background(
         "Settings › Modules: saving a module's setting",
-        move || saves.save_newest(&id, |values| host.save_module_settings(&id, values)),
+        move || {
+            saves.save_newest(&id, |pending| {
+                pending.save(&host, |values| host.save_module_settings(&id, values))
+            })
+        },
         move |saved| {
             if !current() {
                 return;
@@ -644,9 +644,13 @@ pub fn run_module_setting_action(module: &str, action_id: &str) {
     let id = module.to_owned();
     let module = module.to_owned();
     let current = pane_is_current(&host, &id);
+    let saves = pane_saves();
     run_in_background(
         "Settings › Modules: running a module's setting action",
-        move || host.invoke_module_setting_action(&id, &action_id, &values),
+        move || {
+            saves.wait_for(&id);
+            host.invoke_module_setting_action(&id, &action_id, &values)
+        },
         move |outcome| {
             if !current() {
                 return;
@@ -691,7 +695,7 @@ pub(crate) fn secret_picker_choices(
 ) -> Vec<SelectChoice> {
     let mut pickable: Vec<(Option<CredentialKind>, &SecretRecord)> = records
         .iter()
-        .filter(|record| record.is_pickable() && record.project_id().is_none())
+        .filter(|record| crate::secret_picks::pickable(record))
         .map(|record| (record.credential_kind(), record))
         .collect();
     pickable.sort_by_cached_key(|(kind, record)| (*kind, record.name.to_lowercase()));
@@ -721,6 +725,14 @@ pub(crate) struct PickedFromBruk(pub(crate) Arc<factory_secrets::SecretResolver>
 
 impl factory_modules::PickedSecrets for PickedFromBruk {
     fn resolve(&self, reference: &str) -> Result<Option<secrecy::SecretString>, String> {
+        if !self
+            .0
+            .snapshot()
+            .find_by_id(reference)
+            .is_some_and(crate::secret_picks::pickable)
+        {
+            return Ok(None);
+        }
         self.0
             .resolve_picked(
                 &reference.to_owned(),

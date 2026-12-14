@@ -90,6 +90,8 @@ mod log;
 pub mod native;
 mod notification;
 pub mod packages;
+#[cfg(test)]
+mod picked_secrets_tests;
 pub mod policy;
 mod process;
 mod redaction;

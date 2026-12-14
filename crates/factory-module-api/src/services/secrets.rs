@@ -28,13 +28,14 @@ pub trait SecretsService: Send + Sync {
     /// The secret people picked in one of the module's
     /// [`FieldKind::SecretPicker`](crate::settings::FieldKind::SecretPicker) fields, by the
     /// reference the field holds: one of the secrets Bruk keeps (Settings › Secrets), read
-    /// from the Keychain or the secret manager it comes from. `None` when no secret has that
-    /// reference any more (it was deleted). Since API 0.2.
+    /// from the Keychain or its secret manager. Returns `None` when an authorized lookup
+    /// finds no value. Deleting the credential also revokes its selection. Since API 0.2.
     ///
-    /// The reference is opaque, and a module only learns one when someone picks a secret on its
-    /// page, so it can't reach any other. As with its own secrets, the host removes the value from
-    /// everything the module logs or reports once it has been read. Read it when it's needed
-    /// rather than keeping it: people can replace the secret's value at any time.
+    /// Bruk checks the user's selection for this module in the active profile.
+    /// Project selections apply only during calls for that project. A reference in a
+    /// settings map or workflow cannot grant access. Ask the user to pick again
+    /// if the selection cannot be verified. Read the value when needed so that
+    /// rotating the credential takes effect. The host redacts values after reading.
     fn get_picked(&self, _reference: &str) -> Result<Option<SecretString>, ModuleError> {
         Err(ModuleError::unsupported(
             "reading secrets picked from Bruk's",

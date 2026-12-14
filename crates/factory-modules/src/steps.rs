@@ -13,7 +13,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use factory_module_api::{
-    CancelToken, ModuleContext, ModuleError, ModuleId, StepTypeId,
+    CancelToken, ModuleError, ModuleId, StepTypeId,
     settings::{SettingsMap, SettingsSchema},
     steps::{
         StepExecOutcome, StepExecRequest, StepLogEntry, StepLogSink, StepTypeDescriptor,
@@ -52,7 +52,7 @@ pub(crate) struct LoadedStepType {
     /// Asked for once, when the module was turned on, as was the form.
     descriptor: StepTypeDescriptor,
     schema: SettingsSchema,
-    ctx: ModuleContext,
+    ctx: crate::host::HostContext,
     activity: Arc<ModuleActivity>,
 }
 
@@ -347,9 +347,12 @@ impl ModuleHost {
             request.step_id
         );
         let outcome = self.call("running a workflow step", || {
-            loaded
-                .handler
-                .execute(&loaded.ctx, exec, &redacting, cancel)
+            loaded.handler.execute(
+                &loaded.ctx.for_project(request.project_id),
+                exec,
+                &redacting,
+                cancel,
+            )
         });
         let mut outcome = match outcome {
             Ok(outcome) => self.shared.redactors.redact_value(outcome),
@@ -418,7 +421,7 @@ pub(crate) fn collect_step_types(
     module_name: &str,
     declared: &[StepTypeId],
     handlers: Vec<Arc<dyn WorkflowStepHandler>>,
-    ctx: &ModuleContext,
+    ctx: &crate::host::HostContext,
     activity: &Arc<ModuleActivity>,
 ) -> Result<Vec<LoadedStepType>, ModuleError> {
     let invalid = |message: String| ModuleError::InvalidManifest { message };

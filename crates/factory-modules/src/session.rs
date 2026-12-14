@@ -1235,7 +1235,7 @@ pub(crate) struct SessionInner {
     #[cfg(test)]
     stops: Mutex<Vec<thread::JoinHandle<()>>>,
     closed: AtomicBool,
-    leases: Mutex<Option<(SessionEnvLease, RedactorLease)>>,
+    leases: Mutex<Option<(SessionEnvLease, RedactorLease, crate::host::HostContext)>>,
     /// Bruk's own MCP server's socket, closed with the session.
     bruk_mcp: Option<BrukMcpEndpoint>,
     /// [`SessionRequest::quiet_timeout`].
@@ -2286,9 +2286,10 @@ impl ModuleHost {
 
         let model = start.model.clone();
         let effort = start.reasoning_effort.clone();
+        let session_ctx = agent.ctx.for_project(request.project_id);
         let opened = guard("starting a session", || {
             agent.provider.open_session(
-                &agent.ctx,
+                &session_ctx,
                 start,
                 Arc::clone(&callbacks) as Arc<dyn AgentSessionCallbacks>,
                 cancel,
@@ -2332,7 +2333,7 @@ impl ModuleHost {
             #[cfg(test)]
             stops: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
-            leases: Mutex::new(Some((env_lease, redactor_lease))),
+            leases: Mutex::new(Some((env_lease, redactor_lease, session_ctx))),
             bruk_mcp,
             quiet_timeout: request.quiet_timeout,
             quiet_stop_grace: request.quiet_stop_grace,

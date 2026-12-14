@@ -30,12 +30,17 @@ why. The choice is kept in the Bruk folder, and the module's settings are kept e
 ## Settings
 
 A module's settings pane shows under it in Settings › Modules while the module is on. Bruk saves
-each change once it fits its field and the module has checked it; what's wrong shows under the
-field. A secret picker (on a settings pane, an agent's page, an issue source's settings or a module
-step's form) lists the app's "Agent and steps" secrets and its credentials by name, the credentials
-grouped by kind (GitHub tokens, API keys, other credentials), with **Manage Secrets…** to add one
-(see [Secrets and credentials](../projects/secrets.md)); the module gets the one you pick through Bruk, which removes its value from
-everything the module says from then on.
+each change once it fits its field and the module has checked it. Problems appear under the field.
+
+**Picking a credential** gives that module access to the selected secret in this Bruk profile.
+A choice on the module or provider page applies across projects. On an issue connection or
+workflow step, it applies only to that project. Save the workflow to apply a step's choice.
+A module can read a credential while any applicable selection for it remains.
+
+Pickers list the app's "Agent and steps" secrets and credentials by name, grouped by kind.
+Use **Manage Secrets…** to [add one](../projects/secrets.md). When Bruk can't verify an
+earlier choice, check the name in the picker and select **Choose this secret again**.
+Opening a workflow from a repository gives its modules no new credential access.
 
 ## What modules add
 

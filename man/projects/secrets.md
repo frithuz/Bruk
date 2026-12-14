@@ -41,7 +41,10 @@ What each kind is for:
   *Other credentials*. A project's GitHub sign-in lists GitHub tokens only.
 
 GitHub tokens saved before credentials had kinds became GitHub token credentials, still picked
-wherever they were. Their Keychain items take the new names the next time Bruk starts and can
+wherever they were. If Bruk can't verify who selected the token for a module, open that
+[module’s settings](../modules/managing.md#settings) and choose the token again. A token
+used for worktree cleanup needs a separate selection for the GitHub issue source.
+The Keychain items take the new names the next time Bruk starts and can
 reach the Keychain.
 
 ## GitHub in chats

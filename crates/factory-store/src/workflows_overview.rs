@@ -999,6 +999,9 @@ pub fn delete_overview_workflow(id: &str) {
                                 };
                                 match deleted {
                                     Ok(true) => {
+                                        if let Some(id) = core.project_id_by_name(&project) {
+                                            crate::chart_editor::forget_picks(id, &id_owned);
+                                        }
                                         crate::chart_editor::forget(&project,&id_owned);
                                         workflows.reload_catalog_for_project(core, settings, &project);
                                         let remaining = workflows

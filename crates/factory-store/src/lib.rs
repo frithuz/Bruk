@@ -38,6 +38,7 @@ mod quit;
 mod reset;
 mod run_form;
 mod runs;
+mod secret_picks;
 mod secrets;
 mod shell;
 mod state;
@@ -283,6 +284,7 @@ pub use runs::view::{
     toggle_workflow_run_inspector, try_run_step_again, workflow_run_inspector_visible,
     workflow_run_selected_step, workflow_run_tab, workflow_run_waiting_review_steps,
 };
+pub use secret_picks::SettingChange;
 pub use secrets::edit::{
     create_app_keychain_secret, create_app_manager_secret, create_credential,
     create_project_keychain_secret, create_project_manager_secret, delete_secret_by_id,

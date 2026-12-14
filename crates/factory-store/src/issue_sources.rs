@@ -14,7 +14,8 @@ use factory_config::ProjectSettings;
 use factory_module_api::{
     CancelToken,
     issues::{Issue, IssueFilterQualifier, IssueProject, TrackerState},
-    settings::{FieldProblem, SettingsMap, SettingsSchema},
+    services::SettingsScope,
+    settings::{FieldKind, FieldProblem, SettingsMap, SettingsSchema},
 };
 pub use factory_modules::IssueSourceInfo;
 use factory_modules::{HOST_START_LIMIT, HostError, HostState, HostWaitError, ModuleHost};
@@ -580,11 +581,22 @@ pub(crate) fn source_saves() -> Arc<SettingsSaves<(String, String)>> {
     global::<SourceSaves>().with_untracked(|saves| Arc::clone(&saves.0))
 }
 
+/// Switching GitHub to token sign-in reveals a required picker. Saving the
+/// incomplete page and rolling it back would hide the picker before it can
+/// be used. Leave this draft in the form until the person makes a choice.
+fn missing_picker(schema: &SettingsSchema, values: &SettingsMap) -> Option<FieldProblem> {
+    schema.check_values(values).into_iter().find(|problem| {
+        schema.field(&problem.field).is_some_and(|field| {
+            field.required && matches!(field.kind, FieldKind::SecretPicker { .. })
+        })
+    })
+}
+
 /// Sets one field on the settings page of the active project's issue source, or clears it back
 /// to its default (`None`), and saves the page through the host, then reads the page's schema
 /// again for what the change shows. Changing them leaves the source to be verified again with
 /// *Test & Sync*.
-pub fn set_issue_source_setting(source: &str, field_id: &str, value: Option<Value>) {
+pub fn set_issue_source_setting(source: &str, field_id: &str, change: crate::SettingChange) {
     let Some((project, Some(issue_project))) = active(source) else {
         return;
     };
@@ -598,29 +610,42 @@ pub fn set_issue_source_setting(source: &str, field_id: &str, value: Option<Valu
     let Some(schema) = page.schema.as_ref() else {
         return;
     };
-    if schema.field(field_id).is_none() {
-        return;
-    }
     let source = source.to_owned();
     let mut values = page.values.clone();
-    match value {
-        Some(value) => values.insert(field_id.to_owned(), value),
-        None => values.remove(field_id),
+    let pick = match change.apply(schema, field_id, &mut values) {
+        Ok(pick) => pick,
+        Err(problems) => {
+            log::warn!(target: "bruk::work_queue",
+                "work_queue.source.setting project={project:?} source={source} field={field_id} ok=false reason=invalid");
+            update_page(&source, |page| {
+                page.problems.retain(|problem| problem.field != field_id);
+                page.problems.extend(problems);
+            });
+            return;
+        }
     };
-    let problems: Vec<FieldProblem> = schema
-        .check_values(&values)
-        .into_iter()
-        .filter(|problem| problem.field == field_id)
-        .collect();
-    if !problems.is_empty() {
-        log::warn!(target: "bruk::work_queue",
-            "work_queue.source.setting project={project:?} source={source} field={field_id} ok=false reason=invalid");
+    if pick.is_none()
+        && let Some(problem) = missing_picker(schema, &values)
+    {
         update_page(&source, |page| {
-            page.problems.retain(|problem| problem.field != field_id);
-            page.problems.extend(problems);
+            page.values = values;
+            page.problems = vec![problem];
+            page.error = None;
         });
         return;
     }
+    let Some(owner) = host.issue_source(&source) else {
+        return;
+    };
+    let pick = pick.map(|pick| {
+        pick.for_module(
+            &host,
+            owner.module_id,
+            SettingsScope::Project(issue_project.id),
+            &format!("issues/{source}"),
+        )
+    });
+
     let field = field_id.to_owned();
     let previous = page.values.clone();
     update_page(&source, |page| {
@@ -630,12 +655,14 @@ pub fn set_issue_source_setting(source: &str, field_id: &str, value: Option<Valu
     });
     let key = (project.clone(), source.clone());
     let saves = source_saves();
-    saves.queue(key.clone(), values);
+    saves.queue(key.clone(), values, pick);
     run_in_background(
         "saving an issue source's setting",
         move || {
-            saves.save_newest(&key, |values| {
-                host.save_issue_source_settings(&key.1, &issue_project, values)
+            saves.save_newest(&key, |pending| {
+                pending.save(&host, |values| {
+                    host.save_issue_source_settings(&key.1, &issue_project, values)
+                })
             })
         },
         move |saved| {
@@ -669,6 +696,64 @@ pub fn set_issue_source_setting(source: &str, field_id: &str, value: Option<Valu
             if ok {
                 crate::project_settings::mark_issue_source_unverified(&project, &source);
                 reload_issue_source_schema(&source);
+            }
+        },
+    );
+}
+
+/// A disconnected source loses access even when its module is off or no
+/// longer declares the field. An in-flight save must finish before revocation.
+pub(crate) fn disconnect(project: IssueProject, source: String) {
+    state().update(|s| {
+        if s.pages
+            .get(&source)
+            .is_some_and(|page| page.is_for(&project.name, &source))
+        {
+            s.pages.remove(&source);
+        }
+    });
+    let host = match module_host_slot().state() {
+        HostState::Ready(host) => host,
+        HostState::Starting => {
+            when_module_host_ready(move |ready| {
+                if ready.is_ok() {
+                    disconnect(project, source);
+                }
+            });
+            return;
+        }
+        _ => return,
+    };
+    let Some(owner) = host.module_for_issue_source(&source) else {
+        return;
+    };
+    let saves = source_saves();
+    let key = (project.name.clone(), source.clone());
+    saves.queue_writes(
+        key.clone(),
+        vec![crate::secret_picks::PickWrite::Clear {
+            module: owner.manifest.id,
+            project: project.id,
+            prefix: format!("issues/{source}/"),
+        }],
+    );
+    run_in_background(
+        "removing an issue source’s secret selections",
+        move || {
+            saves.save_newest(&key, |pending| {
+                // The source might have been added again before this worker ran.
+                pending.save(&host, |values| {
+                    host.save_issue_source_settings(&source, &project, values)
+                })
+            })
+        },
+        move |result| {
+            if flatten_worker_result(result).is_err() {
+                project_settings().update(|settings| {
+                    settings.project_settings_error = Some(
+                        "Bruk couldn’t remove the issue source’s secret selections.".to_owned(),
+                    );
+                });
             }
         },
     );
@@ -719,7 +804,9 @@ pub(crate) fn github_settings_to_move(core: &Core) -> Vec<(u64, SettingsMap)> {
 }
 
 /// Stores what [`github_settings_to_move`] found as the GitHub module's settings of each project
-/// that has none yet, on the host's thread as it starts.
+/// that has none yet, on the host's thread as it starts. The old PAT may be
+/// the separate sign-in for pruning chat worktrees. Preserve its reference,
+/// but wait for an explicit pick before granting the issue module access.
 pub(crate) fn move_github_settings(host: &ModuleHost, settings: Vec<(u64, SettingsMap)>) {
     for (project, values) in settings {
         match host.seed_issue_source_settings(GITHUB_ISSUE_SOURCE, project, &values) {
@@ -739,4 +826,34 @@ pub(crate) fn move_github_settings(host: &ModuleHost, settings: Vec<(u64, Settin
 /// A host error as a sentence for Project Settings and the Work Queue.
 pub(crate) fn host_error(err: &HostError) -> String {
     sentence(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_module_github::settings as github;
+    use factory_modules::{ModuleHostConfig, offline_builtin_modules};
+
+    #[test]
+    fn github_token_sign_in_waits_for_the_newly_visible_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let host = ModuleHost::start(
+            ModuleHostConfig::new(home.path()),
+            offline_builtin_modules(),
+        );
+        let project = IssueProject::new(1, "test", home.path());
+        let schema = host
+            .issue_source_settings_schema(GITHUB_ISSUE_SOURCE, &project)
+            .unwrap();
+        let mut values =
+            SettingsMap::from([(github::REPOSITORY.into(), Value::from("owner/repo"))]);
+        assert!(missing_picker(&schema, &values).is_none());
+        values.insert(github::SIGN_IN.into(), Value::from(github::SIGN_IN_TOKEN));
+        assert_eq!(
+            missing_picker(&schema, &values).unwrap().field,
+            github::TOKEN
+        );
+        values.insert(github::TOKEN.into(), Value::from("reference"));
+        assert!(missing_picker(&schema, &values).is_none());
+    }
 }

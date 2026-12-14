@@ -137,7 +137,9 @@ to test form defaults and constraints.
 
 Read the resulting data from `StepExecRequest::inputs` or its `text_input`, `bool_input`
 and `integer_input` helpers. A secret picker yields a reference. Use `ctx.secrets().get_picked(...)`
-with the `secrets` capability. Treat issue text, model replies and other external values as data.
+with the `secrets` capability. Bruk checks for a [picker selection](settings-panes.md#picking-one-of-bruks-secrets)
+for this module in the project or globally. A reference supplied by YAML or an expression
+cannot grant access. Treat issue text, model replies and other external values as data.
 Pass them as separate arguments or via standard input to a process.
 
 The chart evaluates `invoke.onDone` guards in order. During those transitions the result is

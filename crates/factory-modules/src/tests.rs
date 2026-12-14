@@ -715,12 +715,35 @@ fn a_settings_pane_is_drawn_checked_saved_and_acted_on() {
     assert_eq!(problems[0].message, "has to be 30 or less when strict");
     assert_eq!(host.module_settings("acme.pane").unwrap()["timeout"], 20);
 
+    // The saved field alone cannot authorize a read. The picker also records the choice.
+    assert!(matches!(
+        host.invoke_module_setting_action("acme.pane", "test", &saved),
+        Err(HostError::Module(ModuleError::Denied { .. }))
+    ));
+    host.set_picked_secret(
+        &module_id,
+        SettingsScope::Global,
+        "settings/key",
+        Some("secret-1"),
+    )
+    .unwrap();
     // The action reads the picked secret through the host, which redacts it from the error.
     let err = host
-        .invoke_module_setting_action("acme.pane", "test", &map(&[("key", json!("secret-1"))]))
+        .invoke_module_setting_action("acme.pane", "test", &saved)
         .unwrap_err();
     assert!(err.to_string().contains("refused"), "{err}");
     assert!(!err.to_string().contains(PICKED), "{err}");
+    host.set_picked_secret(
+        &module_id,
+        SettingsScope::Global,
+        "settings/key",
+        Some("gone"),
+    )
+    .unwrap();
+    assert!(matches!(
+        host.invoke_module_setting_action("acme.pane", "test", &saved),
+        Err(HostError::Module(ModuleError::Denied { .. }))
+    ));
     assert_eq!(
         host.invoke_module_setting_action("acme.pane", "test", &map(&[("key", json!("gone"))]))
             .unwrap(),

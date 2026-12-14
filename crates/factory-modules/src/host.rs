@@ -269,10 +269,55 @@ pub(crate) struct Shared {
     pub(crate) bruk_mcp: BrukMcpHost,
 }
 
+/// Only the host can associate an invocation with a project. The module
+/// receives just the public context. Cloning it cannot extend this lease.
+#[derive(Clone)]
+pub(crate) struct HostContext {
+    pub(crate) base: ModuleContext,
+    picks: Arc<PickerAccess>,
+    _project: Option<Arc<()>>,
+}
+
+struct PickerAccess {
+    gate: Arc<Gate>,
+    settings: Arc<dyn SettingsBackend>,
+    secrets: HostSecretsService,
+}
+
+impl std::ops::Deref for HostContext {
+    type Target = ModuleContext;
+
+    fn deref(&self) -> &ModuleContext {
+        &self.base
+    }
+}
+
+impl HostContext {
+    pub(crate) fn for_project(&self, project: Option<u64>) -> Self {
+        let Some(project) = project else {
+            return self.clone();
+        };
+        let lease = Arc::new(());
+        let secrets = self
+            .picks
+            .secrets
+            .clone()
+            .with_bindings(self.picks.settings.clone(), SettingsScope::Project(project));
+        let scoped =
+            Gated::new(Arc::new(secrets), self.picks.gate.clone()).while_picking_for(&lease);
+        let services = self.services().clone().with_secrets(Arc::new(scoped));
+        Self {
+            base: ModuleContext::new(self.module_id().clone(), self.host().clone(), services),
+            picks: self.picks.clone(),
+            _project: Some(lease),
+        }
+    }
+}
+
 impl Shared {
     /// The context a module gets: its id, the host's facts, and every service behind a check of
     /// the capabilities its manifest asks for.
-    fn context_for(&self, manifest: &ModuleManifest, gate: Arc<Gate>) -> ModuleContext {
+    fn context_for(&self, manifest: &ModuleManifest, gate: Arc<Gate>) -> HostContext {
         let id = manifest.id.clone();
         let storage = Arc::new(HostStorageService::new(&self.modules_dir, &id));
         let process = HostProcessService::new(
@@ -306,7 +351,13 @@ impl Shared {
             self.secret_namespace.clone(),
             Arc::clone(&self.redactors),
         )
-        .with_picked(self.picked_secrets.clone());
+        .with_picked(self.picked_secrets.clone())
+        .with_bindings(self.settings.clone(), SettingsScope::Global);
+        let picks = Arc::new(PickerAccess {
+            gate: gate.clone(),
+            settings: self.settings.clone(),
+            secrets: secrets.clone(),
+        });
         let workspace =
             HostWorkspaceService::new(Arc::clone(&self.views), Arc::clone(&self.redactors));
         let ui_refresh = HostUiRefreshService::new(
@@ -332,7 +383,11 @@ impl Shared {
             .with_secrets(Arc::new(Gated::new(Arc::new(secrets), gate.clone())))
             .with_workspace(Arc::new(Gated::new(Arc::new(workspace), gate.clone())))
             .with_ui_refresh(Arc::new(Gated::new(Arc::new(ui_refresh), gate)));
-        ModuleContext::new(id, self.host_info.clone(), services)
+        HostContext {
+            base: ModuleContext::new(id, self.host_info.clone(), services),
+            picks,
+            _project: None,
+        }
     }
 }
 
@@ -367,7 +422,7 @@ pub(crate) struct LoadedAgent {
     pub(crate) provider: Arc<dyn AgentProvider>,
     /// Asked for once, when the module loaded.
     pub(crate) descriptor: AgentDescriptor,
-    pub(crate) ctx: ModuleContext,
+    pub(crate) ctx: HostContext,
     activity: Arc<ModuleActivity>,
 }
 
@@ -375,7 +430,7 @@ pub(crate) struct LoadedAgent {
 pub(crate) struct ModuleEntry {
     pub(crate) manifest: ModuleManifest,
     pub(crate) module: Arc<dyn Module>,
-    pub(crate) ctx: ModuleContext,
+    pub(crate) ctx: HostContext,
     pub(crate) activity: Arc<ModuleActivity>,
     /// `None` while the module is off: it hasn't been initialised, or has been shut down.
     pub(crate) running: Mutex<Option<Running>>,
@@ -954,6 +1009,14 @@ impl ModuleHost {
         package: &crate::packages::Package,
         disconnected: CancelToken,
     ) -> Result<ModuleContext, StorageError> {
+        Ok(self.external_host_context(package, disconnected)?.base)
+    }
+
+    pub(crate) fn external_host_context(
+        &self,
+        package: &crate::packages::Package,
+        disconnected: CancelToken,
+    ) -> Result<HostContext, StorageError> {
         if self.quit.is_cancelled()
             || disconnected.is_cancelled()
             || self.package_for_launch(package.id()).as_ref().ok() != Some(package)
@@ -1320,7 +1383,7 @@ impl ModuleHost {
             .clone()
             .ok_or_else(|| HostError::NoSettingsPane(entry.manifest.id.clone()))?;
         Ok(Pane {
-            ctx: entry.ctx.clone(),
+            ctx: entry.ctx.base.clone(),
             handler,
             // Counted while the module is known to be on, so turning it off sees it.
             _busy: Busy::new(&entry.activity),
@@ -1339,6 +1402,45 @@ impl ModuleHost {
             )))
         })?;
         Ok(schema)
+    }
+
+    /// Record one explicit choice made in a Bruk credential picker. A saved
+    /// form, module service call or checked-in workflow has no such authority.
+    /// Call on a worker together with the corresponding field update.
+    pub fn set_picked_secret(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        slot: &str,
+        reference: Option<&str>,
+    ) -> Result<(), HostError> {
+        if self.is_shut_down() {
+            return Err(HostError::ShutDown);
+        }
+        if self.module_info(module.as_str()).is_none() {
+            return Err(HostError::UnknownModule(module.to_string()));
+        }
+        Ok(self
+            .shared
+            .settings
+            .set_picked_secret(module, scope, slot, reference)?)
+    }
+
+    /// Forget selections on a disconnected source or deleted workflow,
+    /// including fields absent from the current schema.
+    pub fn clear_picked_secrets(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        prefix: &str,
+    ) -> Result<(), HostError> {
+        if self.is_shut_down() {
+            return Err(HostError::ShutDown);
+        }
+        Ok(self
+            .shared
+            .settings
+            .clear_picked_secrets(module, scope, prefix)?)
     }
 
     /// What is saved for the module: its settings pane's values, among whatever else it keeps
@@ -1766,4 +1868,51 @@ impl Drop for ModuleHost {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_retained_context_cannot_reuse_a_project_selection_after_the_call() {
+    use factory_module_api::Capability;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Probe(AtomicUsize);
+    impl PickedSecrets for Probe {
+        fn resolve(&self, _: &str) -> Result<Option<secrecy::SecretString>, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Some("example-secret".into()))
+        }
+    }
+    impl Module for Probe {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::new(ModuleId::from_static("acme.probe"), "Probe", "1.0.0")
+                .with_capability(Capability::Secrets)
+        }
+    }
+
+    let probe = Arc::new(Probe::default());
+    let temp = tempfile::tempdir().unwrap();
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(temp.path()).with_picked_secrets(probe.clone()),
+        vec![probe.clone()],
+    );
+    let entry = host.entry("acme.probe").unwrap();
+    let scope = SettingsScope::Project(17);
+    let id = &entry.manifest.id;
+    host.set_picked_secret(id, scope, "issues/source/token", Some("chosen"))
+        .unwrap();
+    let retained = {
+        let scoped = entry.ctx.for_project(Some(17));
+        assert!(scoped.secrets().get_picked("chosen").unwrap().is_some());
+        scoped.base.clone()
+    };
+    assert!(retained.secrets().get_picked("chosen").is_err());
+    let fresh = entry.ctx.for_project(Some(17));
+    assert!(fresh.secrets().get_picked("chosen").unwrap().is_some());
+    assert!(retained.secrets().get_picked("chosen").is_err());
+    host.clear_picked_secrets(id, scope, "issues/source/")
+        .unwrap();
+    assert!(fresh.secrets().get_picked("chosen").is_err());
+    assert_eq!(probe.0.load(Ordering::Relaxed), 2);
 }

@@ -95,8 +95,12 @@ fn invoke_setting_action(
 }
 ```
 
-`get_picked` needs `Capability::Secrets`, returns `None` once the secret has been deleted, and reads
-the value from the Keychain or the secret manager it comes from. A module only learns a reference
-when someone picks a secret on its page, so it can't reach Bruk's other secrets, and Bruk removes
-the value from everything the module logs or reports once it has been read. Don't keep the value:
-people can update it in Settings › Secrets at any time, and the reference then reads the new one. A secret picker can't have a default.
+`get_picked` requires `Capability::Secrets` and a selection in Bruk's picker for this module
+and profile. A project selection works only in calls for that project. Use the context passed
+to the current call. Saving a reference in module settings or a workflow cannot authorize a
+read. A secret picker can't have a default.
+
+Bruk reads the value from the Keychain or the secret manager and redacts it from module
+logs and reports. Read it when needed so rotating the credential takes effect. An authorized
+lookup can return `None` if the value is missing. Deleting a credential revokes the selection.
+If Bruk denies access, direct the user to review the field and pick again.

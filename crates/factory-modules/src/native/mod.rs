@@ -34,7 +34,7 @@ pub struct NativeModule {
     child: NativeChild,
     package: Package,
     selected: Offer,
-    context: ModuleContext,
+    context: crate::host::HostContext,
     registration: Value,
 }
 
@@ -207,13 +207,13 @@ impl ModuleHost {
             .verify(&package.hello, &live)
             .map_err(|err| err.to_string())?;
         let ctx = self
-            .external_context(&package, peer.disconnected())
+            .external_host_context(&package, peer.disconnected())
             .map_err(|err| err.to_string())?;
         let init = Init {
             selected: selected.clone(),
             host: ctx.host().clone(),
         };
-        let _ = context.set(ctx.clone());
+        let _ = context.set(ctx.base.clone());
         let registration = peer
             .call("module.init", json!(init), stop, remaining())
             .map_err(|err| startup_error("module.init", &err))?;

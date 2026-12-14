@@ -1,6 +1,6 @@
 //! In the active profile's `bruk.db`, modules can write their own scoped `module_settings`.
-//! Only the host manages built-in switches (`module_state`) and the approval, grants and
-//! on/off choice for each external module (`external_module_state`).
+//! Only the host manages secret picker selections (`module_secret_picks`), built-in switches
+//! (`module_state`) and each external module's approval, grants and on/off choice (`external_module_state`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,6 +30,50 @@ pub trait SettingsBackend: Send + Sync {
         scope: SettingsScope,
         values: &SettingsMap,
     ) -> Result<(), StorageError>;
+
+    /// Replace or clear one host picker selection. The slot identifies the field, and the
+    /// reference is the opaque id of the secret. Never infer either from a settings write.
+    fn set_picked_secret(
+        &self,
+        _module: &ModuleId,
+        _scope: SettingsScope,
+        _slot: &str,
+        _reference: Option<&str>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Denied {
+            reason: "This settings backend cannot save secret selections.".to_owned(),
+        })
+    }
+
+    /// Clear a group of fields when the host removes a connection or workflow.
+    /// The prefix is literal and the scope must match exactly.
+    fn clear_picked_secrets(
+        &self,
+        _module: &ModuleId,
+        _scope: SettingsScope,
+        _prefix: &str,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Denied {
+            reason: "This settings backend cannot remove secret selections.".to_owned(),
+        })
+    }
+
+    /// A global pick applies everywhere. A project pick applies only inside that project.
+    fn permits_secret(
+        &self,
+        _module: &ModuleId,
+        _scope: SettingsScope,
+        _reference: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    /// Drop selections of a deleted secret, including in hosts without a database cascade.
+    fn forget_deleted_secret(&self, _reference: &str) -> Result<(), StorageError> {
+        Err(StorageError::Denied {
+            reason: "This settings backend cannot remove secret selections.".to_owned(),
+        })
+    }
 
     /// Built-in modules are on until someone turns them off.
     fn disabled_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError>;
@@ -75,6 +119,15 @@ fn scope_key(scope: SettingsScope) -> Result<(&'static str, Option<i64>), Storag
             message: format!("this Bruk can't store settings for {other:?}"),
         }),
     }
+}
+
+fn validate_pick(slot: &str, reference: Option<&str>) -> Result<(), StorageError> {
+    if slot.trim().is_empty() || reference.is_some_and(|id| id.trim().is_empty()) {
+        return Err(StorageError::Denied {
+            reason: "A secret selection needs a field and a valid secret id.".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn db_error(err: rusqlite::Error) -> StorageError {
@@ -134,8 +187,8 @@ impl SqliteSettings {
     fn with_connection(conn: Connection) -> Result<Self, StorageError> {
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(db_error)?;
-        // A new database has no `projects` table. Bruk's main connection enforces foreign
-        // keys so deleting a project there still deletes its settings here.
+        // Standalone hosts may lack the app's projects and secrets tables. Bruk's main
+        // connection enforces foreign keys when deleting a project or secret.
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
              CREATE TABLE IF NOT EXISTS module_settings (
@@ -147,6 +200,14 @@ impl SqliteSettings {
              );
              CREATE UNIQUE INDEX IF NOT EXISTS module_settings_key
                  ON module_settings (module_id, scope, IFNULL(project_id, 0));
+             CREATE TABLE IF NOT EXISTS module_secret_picks (
+                 module_id  TEXT NOT NULL,
+                 project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE CHECK (project_id >= 0),
+                 slot       TEXT NOT NULL,
+                 secret_id  TEXT NOT NULL REFERENCES secrets(id) ON DELETE CASCADE
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS module_secret_picks_key
+                 ON module_secret_picks (module_id, IFNULL(project_id, -1), slot);
              CREATE TABLE IF NOT EXISTS module_state (
                  module_id  TEXT PRIMARY KEY NOT NULL,
                  enabled    INTEGER NOT NULL,
@@ -229,6 +290,82 @@ impl SettingsBackend for SqliteSettings {
         })
     }
 
+    fn set_picked_secret(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        slot: &str,
+        reference: Option<&str>,
+    ) -> Result<(), StorageError> {
+        validate_pick(slot, reference)?;
+        let (_, project) = scope_key(scope)?;
+        self.with_conn(|conn| {
+            match reference {
+                Some(id) => conn.execute(
+                    "INSERT INTO module_secret_picks (module_id, project_id, slot, secret_id)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT DO UPDATE SET secret_id = excluded.secret_id",
+                    params![module.as_str(), project, slot, id],
+                ),
+                None => conn.execute(
+                    "DELETE FROM module_secret_picks
+                     WHERE module_id = ?1 AND project_id IS ?2 AND slot = ?3",
+                    params![module.as_str(), project, slot],
+                ),
+            }
+            .map(drop)
+            .map_err(db_error)
+        })
+    }
+
+    fn clear_picked_secrets(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        prefix: &str,
+    ) -> Result<(), StorageError> {
+        let (_, project) = scope_key(scope)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM module_secret_picks
+                 WHERE module_id = ?1 AND project_id IS ?2 AND instr(slot, ?3) = 1",
+                params![module.as_str(), project, prefix],
+            )
+            .map(drop)
+            .map_err(db_error)
+        })
+    }
+
+    fn permits_secret(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        reference: &str,
+    ) -> Result<bool, StorageError> {
+        let (_, project) = scope_key(scope)?;
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM module_secret_picks
+                 WHERE module_id = ?1 AND (project_id IS NULL OR project_id = ?2)
+                   AND secret_id = ?3)",
+                params![module.as_str(), project, reference],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
+        })
+    }
+
+    fn forget_deleted_secret(&self, reference: &str) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM module_secret_picks WHERE secret_id = ?1",
+                [reference],
+            )
+            .map(drop)
+            .map_err(db_error)
+        })
+    }
+
     fn disabled_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError> {
         let ids = self.with_conn(|conn| {
             conn.prepare("SELECT module_id FROM module_state WHERE enabled = 0")
@@ -299,12 +436,18 @@ impl SettingsBackend for SqliteSettings {
     ) -> Result<(), StorageError> {
         let Some(state) = state else {
             return self.with_conn(|conn| {
-                conn.execute(
+                let tx = conn.transaction().map_err(db_error)?;
+                tx.execute(
                     "DELETE FROM external_module_state WHERE module_id = ?1",
                     [id.as_str()],
                 )
-                .map(drop)
-                .map_err(db_error)
+                .map_err(db_error)?;
+                tx.execute(
+                    "DELETE FROM module_secret_picks WHERE module_id = ?1",
+                    [id.as_str()],
+                )
+                .map_err(db_error)?;
+                tx.commit().map_err(db_error)
             });
         };
         let grants = state
@@ -337,6 +480,7 @@ impl SettingsBackend for SqliteSettings {
 #[derive(Default)]
 pub struct MemorySettings {
     values: Mutex<BTreeMap<(ModuleId, SettingsScope), SettingsMap>>,
+    picks: Mutex<BTreeMap<(ModuleId, SettingsScope, String), String>>,
     disabled: Mutex<BTreeSet<ModuleId>>,
     external: Mutex<BTreeMap<ModuleId, ExternalState>>,
 }
@@ -362,6 +506,59 @@ impl SettingsBackend for MemorySettings {
         values: &SettingsMap,
     ) -> Result<(), StorageError> {
         lock(&self.values).insert((module.clone(), scope), values.clone());
+        Ok(())
+    }
+
+    fn set_picked_secret(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        slot: &str,
+        reference: Option<&str>,
+    ) -> Result<(), StorageError> {
+        validate_pick(slot, reference)?;
+        scope_key(scope)?;
+        let key = (module.clone(), scope, slot.to_owned());
+        let mut picks = lock(&self.picks);
+        if let Some(id) = reference {
+            picks.insert(key, id.to_owned());
+        } else {
+            picks.remove(&key);
+        }
+        Ok(())
+    }
+
+    fn clear_picked_secrets(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        prefix: &str,
+    ) -> Result<(), StorageError> {
+        scope_key(scope)?;
+        lock(&self.picks).retain(|(id, picked_scope, slot), _| {
+            id != module || *picked_scope != scope || !slot.starts_with(prefix)
+        });
+        Ok(())
+    }
+
+    fn permits_secret(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        reference: &str,
+    ) -> Result<bool, StorageError> {
+        scope_key(scope)?;
+        Ok(lock(&self.picks)
+            .iter()
+            .any(|((id, picked_scope, _), secret)| {
+                id == module
+                    && (*picked_scope == SettingsScope::Global || *picked_scope == scope)
+                    && secret == reference
+            }))
+    }
+
+    fn forget_deleted_secret(&self, reference: &str) -> Result<(), StorageError> {
+        lock(&self.picks).retain(|_, secret| secret != reference);
         Ok(())
     }
 
@@ -393,6 +590,7 @@ impl SettingsBackend for MemorySettings {
             external.insert(id.clone(), state.clone());
         } else {
             external.remove(id);
+            lock(&self.picks).retain(|(module, _, _), _| module != id);
         }
         Ok(())
     }
@@ -484,6 +682,106 @@ mod tests {
         assert!(store.set_module_enabled(&codex, false).is_err());
         assert!(store.external_state(&codex).is_err());
         assert!(store.save_external_state(&codex, None).is_err());
+        assert!(
+            store
+                .permits_secret(&codex, SettingsScope::Global, "id")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn only_the_host_picker_changes_a_modules_scoped_selections() {
+        use SettingsScope::{Global, Project};
+        let stores: [Arc<dyn SettingsBackend>; 2] = [
+            Arc::new(MemorySettings::new()),
+            Arc::new(SqliteSettings::open_in_memory().unwrap()),
+        ];
+        let id = ModuleId::from_static("acme.demo");
+        let other = ModuleId::from_static("acme.other");
+        for store in stores {
+            let module = ModuleSettings::new(id.clone(), store.clone());
+            let pick =
+                |scope, slot, secret| store.set_picked_secret(&id, scope, slot, secret).unwrap();
+            let allowed = |scope, secret| store.permits_secret(&id, scope, secret).unwrap();
+
+            let forged = values(&[("api-key", json!("guessed"))]);
+            module.save(Global, &forged).unwrap();
+            assert!(!allowed(Global, "guessed"));
+            pick(Global, "api-key", Some("app"));
+            pick(Project(7), "api-key", Some("one"));
+            module.save(Project(7), &forged).unwrap();
+            assert!(!allowed(Project(7), "guessed"));
+            assert!(allowed(Project(7), "one"));
+            assert!(!allowed(Project(8), "one"));
+            assert!(!allowed(Global, "one"));
+            assert!(!store.permits_secret(&other, Project(7), "one").unwrap());
+            assert!(allowed(Global, "app") && allowed(Project(7), "app"));
+
+            pick(Project(7), "api-key", Some("two"));
+            assert!(!allowed(Project(7), "one"));
+            pick(Project(7), "second", Some("two"));
+            pick(Project(7), "api-key", None);
+            assert!(allowed(Project(7), "two"));
+            pick(Project(7), "second", None);
+            assert!(!allowed(Project(7), "two"));
+            assert!(allowed(Global, "app"));
+
+            store.save_external_state(&id, None).unwrap();
+            assert!(!allowed(Global, "app"));
+            assert_eq!(module.load(Global).unwrap(), forged);
+        }
+    }
+
+    #[test]
+    fn disconnect_clears_only_the_literal_slot_prefix_in_one_scope() {
+        use SettingsScope::{Global, Project};
+        let stores: [Box<dyn SettingsBackend>; 2] = [
+            Box::new(MemorySettings::new()),
+            Box::new(SqliteSettings::open_in_memory().unwrap()),
+        ];
+        let id = ModuleId::from_static("acme.demo");
+        for store in stores {
+            for (scope, slot, secret) in [
+                (Project(7), "issue:%_:key", "one"),
+                (Project(7), "issue:%_:token", "two"),
+                (Project(7), "issue:ab:key", "three"),
+                (Global, "issue:%_:token", "app"),
+            ] {
+                store
+                    .set_picked_secret(&id, scope, slot, Some(secret))
+                    .unwrap();
+            }
+            store
+                .clear_picked_secrets(&id, Project(7), "issue:%_:")
+                .unwrap();
+            let allowed = |secret| store.permits_secret(&id, Project(7), secret).unwrap();
+            assert!(!allowed("one") && !allowed("two"));
+            assert!(allowed("three") && allowed("app"));
+        }
+    }
+
+    #[test]
+    fn reopening_keeps_the_pick_in_its_own_profile_only() {
+        use factory_config::profile::Launch;
+        let dir = tempfile::tempdir().unwrap();
+        let first = Launch::isolated_dev(dir.path(), Some("first")).unwrap();
+        let second = Launch::isolated_dev(dir.path(), Some("second")).unwrap();
+        let open =
+            |launch: &Launch| SqliteSettings::for_profile(launch.profile().unwrap()).unwrap();
+        let id = ModuleId::from_static("acme.demo");
+        open(&first)
+            .set_picked_secret(&id, SettingsScope::Global, "key", Some("app"))
+            .unwrap();
+        assert!(
+            open(&first)
+                .permits_secret(&id, SettingsScope::Global, "app")
+                .unwrap()
+        );
+        assert!(
+            !open(&second)
+                .permits_secret(&id, SettingsScope::Global, "app")
+                .unwrap()
+        );
     }
 
     #[test]
@@ -691,13 +989,15 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_project_deletes_its_module_settings() {
+    fn deleting_projects_and_secrets_also_deletes_their_picks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bruk.db");
         let app = Connection::open(&path).unwrap();
         app.execute_batch(
             "PRAGMA foreign_keys = ON;
              CREATE TABLE projects (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+             CREATE TABLE secrets (id TEXT PRIMARY KEY);
+             INSERT INTO secrets VALUES ('app'), ('one');
              INSERT INTO projects (id, name) VALUES (3, 'demo');",
         )
         .unwrap();
@@ -714,6 +1014,13 @@ mod tests {
         store
             .save(&codex, SettingsScope::Global, &values(&[("b", json!(2))]))
             .unwrap();
+        let project = SettingsScope::Project(3);
+        store
+            .set_picked_secret(&codex, project, "api-key", Some("one"))
+            .unwrap();
+        store
+            .set_picked_secret(&codex, SettingsScope::Global, "api-key", Some("app"))
+            .unwrap();
 
         app.execute("DELETE FROM projects WHERE id = 3", [])
             .unwrap();
@@ -724,6 +1031,13 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(store.load(&codex, SettingsScope::Global).unwrap()["b"], 2);
+        assert!(!store.permits_secret(&codex, project, "one").unwrap());
+        assert!(store.permits_secret(&codex, project, "app").unwrap());
+        app.execute_batch(
+            "DELETE FROM secrets WHERE id = 'app'; INSERT INTO secrets VALUES ('app');",
+        )
+        .unwrap();
+        assert!(!store.permits_secret(&codex, project, "app").unwrap());
     }
 
     #[test]

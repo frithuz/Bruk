@@ -245,7 +245,10 @@ impl ModuleHost {
         let (entry, provider, _busy) = self.view_call(module, &request.view)?;
         let reference = view_ref(&entry.manifest.id, &request.view);
         let document = self.call("drawing a view", || {
-            provider.render_view(&entry.ctx, &request)
+            let ctx = entry
+                .ctx
+                .for_project(request.context.project.as_ref().map(|p| p.id));
+            provider.render_view(&ctx, &request)
         });
         let document = self.checked(&reference, document)?;
         log::debug!(
@@ -280,7 +283,10 @@ impl ModuleHost {
         );
         let request = ViewRequest::new(action.view_id.clone(), action.context.clone());
         let outcome = self.call("handling a view's control", || {
-            provider.on_view_action(&entry.ctx, action)
+            let ctx = entry
+                .ctx
+                .for_project(action.context.project.as_ref().map(|p| p.id));
+            provider.on_view_action(&ctx, action)
         });
         let mut outcome = match outcome {
             Ok(outcome) => outcome,

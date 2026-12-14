@@ -690,6 +690,13 @@ fn errors_have_the_secrets_the_module_read_removed() {
         &map(json!({ "board": "b", "token": "secret-1" })),
     )
     .unwrap();
+    host.set_picked_secret(
+        &ModuleId::from_static("acme.tracker"),
+        SettingsScope::Project(1),
+        "issues/tracker/token",
+        Some("secret-1"),
+    )
+    .unwrap();
     let err = host
         .list_issues("tracker", &project(1), &[], &CancelToken::new())
         .unwrap_err()

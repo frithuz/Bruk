@@ -18,6 +18,7 @@ use crate::in_flight::work_in_flight;
 use crate::jobs::{
     ThreadChannelTx, WorkerPanicked, run_in_background, spawn_blocking_task, thread_channel,
 };
+use crate::secret_picks::{PickWrite, PickerEdit};
 use crate::secrets::secrets;
 use crate::state::core;
 
@@ -386,9 +387,48 @@ pub(crate) struct SettingsSaves<K> {
 
 struct SaveState<K> {
     /// The newest values waiting to be saved, by key.
-    pending: BTreeMap<K, SettingsMap>,
+    pending: BTreeMap<K, PendingSave>,
     /// A save taken off `pending` is being written.
     writing: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingSave {
+    /// Already accepted by the editor, or a revocation after removal.
+    writes: Vec<PickWrite>,
+    values: Option<SettingsMap>,
+    /// Only gestures still represented in the newest settings map.
+    picks: BTreeMap<String, PickerEdit>,
+}
+
+impl PendingSave {
+    fn replace(&mut self, values: SettingsMap, pick: Option<PickerEdit>) {
+        self.picks
+            .retain(|field, pick| pick.matches(values.get(field)));
+        if let Some(pick) = pick {
+            self.picks.insert(pick.field.clone(), pick);
+        }
+        self.values = Some(values);
+    }
+
+    /// Keep writes inside the same turn as validation and persistence, before
+    /// waiters (a subsequent sync, for example) can use the new settings.
+    pub(crate) fn save(
+        &self,
+        host: &Arc<ModuleHost>,
+        save: impl FnOnce(&SettingsMap) -> Result<(), factory_modules::HostError>,
+    ) -> Result<(), factory_modules::HostError> {
+        for write in &self.writes {
+            write.save(host)?;
+        }
+        if let Some(values) = &self.values {
+            save(values)?;
+            for pick in self.picks.values() {
+                pick.save(host)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<K> Default for SettingsSaves<K> {
@@ -422,8 +462,22 @@ impl<K> SettingsSaves<K> {
 impl<K: Ord> SettingsSaves<K> {
     /// Keeps `values` as the newest to save for `key`, in place of any still waiting. Then
     /// [`save_newest`](Self::save_newest) on a worker thread saves them.
-    pub(crate) fn queue(&self, key: K, values: SettingsMap) {
-        self.lock().pending.insert(key, values);
+    pub(crate) fn queue(&self, key: K, values: SettingsMap, pick: Option<PickerEdit>) {
+        self.lock()
+            .pending
+            .entry(key)
+            .or_default()
+            .replace(values, pick);
+    }
+
+    /// A successful deletion supersedes uncommitted settings for this key.
+    /// Keep earlier accepted edits in order, including revocations.
+    pub(crate) fn queue_writes(&self, key: K, writes: Vec<PickWrite>) {
+        let mut state = self.lock();
+        let save = state.pending.entry(key).or_default();
+        save.picks.clear();
+        save.values = None;
+        save.writes.extend(writes);
     }
 
     /// Saves the newest values waiting for `key` with `save`, once the saves before it have
@@ -431,7 +485,7 @@ impl<K: Ord> SettingsSaves<K> {
     pub(crate) fn save_newest<E>(
         &self,
         key: &K,
-        save: impl FnOnce(&SettingsMap) -> Result<(), E>,
+        save: impl FnOnce(&PendingSave) -> Result<(), E>,
     ) -> Result<(), E> {
         let newest = {
             let mut state = self.lock();
@@ -524,11 +578,11 @@ mod tests {
     #[test]
     fn only_the_newest_values_waiting_for_a_key_are_saved() {
         let saves = SettingsSaves::<String>::default();
-        saves.queue("claude".to_owned(), values("low"));
-        saves.queue("claude".to_owned(), values("high"));
+        saves.queue("claude".to_owned(), values("low"), None);
+        saves.queue("claude".to_owned(), values("high"), None);
         let mut saved = Vec::new();
-        let save = |values: &SettingsMap| -> Result<(), ()> {
-            saved.push(values.clone());
+        let save = |save: &PendingSave| -> Result<(), ()> {
+            saved.push(save.values.clone().unwrap());
             Ok(())
         };
         saves.save_newest(&"claude".to_owned(), save).unwrap();
@@ -556,7 +610,7 @@ mod tests {
     )]
     fn waiting_for_a_key_lasts_until_its_queued_values_are_written() {
         let saves = Arc::new(SettingsSaves::<String>::default());
-        saves.queue("claude".to_owned(), values("high"));
+        saves.queue("claude".to_owned(), values("high"), None);
         let (release, released) = mpsc::channel::<()>();
         let (written, was_written) = mpsc::channel();
         let saver = thread::spawn({
@@ -567,7 +621,7 @@ mod tests {
                     .save_newest(&"claude".to_owned(), |values| -> Result<(), ()> {
                         // Still being written, so the wait goes on.
                         thread::sleep(Duration::from_millis(100));
-                        written.send(values.clone()).unwrap();
+                        written.send(values.values.clone().unwrap()).unwrap();
                         Ok(())
                     })
                     .unwrap();
@@ -588,7 +642,7 @@ mod tests {
     #[test]
     fn waiting_gives_up_on_values_nothing_takes_to_save() {
         let saves = SettingsSaves::<String>::default();
-        saves.queue("claude".to_owned(), values("high"));
+        saves.queue("claude".to_owned(), values("high"), None);
         let began = Instant::now();
         saves.wait_for_within(&"claude".to_owned(), Duration::from_millis(150));
         assert!(began.elapsed() >= Duration::from_millis(150));
@@ -601,7 +655,7 @@ mod tests {
     #[test]
     fn a_save_that_panics_still_lets_the_next_one_and_the_waits_go_on() {
         let saves = Arc::new(SettingsSaves::<String>::default());
-        saves.queue("claude".to_owned(), values("high"));
+        saves.queue("claude".to_owned(), values("high"), None);
         let panicked = thread::spawn({
             let saves = Arc::clone(&saves);
             move || {
@@ -616,7 +670,7 @@ mod tests {
         assert!(panicked.is_err());
         let began = Instant::now();
         saves.wait_for(&"claude".to_owned());
-        saves.queue("claude".to_owned(), values("low"));
+        saves.queue("claude".to_owned(), values("low"), None);
         assert_eq!(
             saves.save_newest(&"claude".to_owned(), |_| -> Result<(), ()> { Ok(()) }),
             Ok(())

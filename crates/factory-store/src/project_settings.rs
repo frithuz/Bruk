@@ -463,7 +463,8 @@ fn blocking_runs(
 
 /// Recheck at removal time, including manual runs that never entered the queue.
 pub fn remove_project_source(source_id: &ProjectSourceId) -> bool {
-    edit_project_routing("remove source", |core, settings, queue| {
+    let mut disconnected = None;
+    let saved = edit_project_routing("remove source", |core, settings, queue| {
         let runs = blocking_runs(core, source_id)?;
         if !runs.is_empty() {
             let names = runs
@@ -480,15 +481,21 @@ pub fn remove_project_source(source_id: &ProjectSourceId) -> bool {
                 .join(", ");
             return Err(format!("Finish or stop these runs first: {names}."));
         }
-        settings
+        let removed = settings
             .sources
             .remove(source_id)
             .ok_or_else(|| format!("Source '{}' is no longer configured.", source_id.as_str()))?;
+        disconnected = crate::issue_sources::issue_project(core, settings)
+            .map(|project| (project, removed.module_source_id));
         settings.intakes.remove_for_source(source_id);
         queue.intakes = settings.intakes.clone();
         queue.remove_source_work(source_id);
         Ok(())
-    })
+    });
+    if saved && let Some((project, source)) = disconnected {
+        crate::issue_sources::disconnect(project, source);
+    }
+    saved
 }
 
 /// Publish both edits only after their shared transaction succeeds.
