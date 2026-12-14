@@ -245,6 +245,45 @@ fn module_commands_run_from_the_palette_shortcuts_toolbar_and_status_bar() {
 }
 
 #[test]
+fn return_runs_only_the_highlighted_module_command() {
+    let (_modules, ran) = with_deploy_watch();
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("demo.db"));
+    app.wait_for("Deploys OK").unwrap();
+    let field = "label:Search commands";
+    let rollback = "id:palette-module-acme-deploy-acme-deploy-rollback";
+    app.press_key("mod+k").unwrap();
+    app.wait_for(field).unwrap();
+    app.type_text(field, "deploy").unwrap();
+    app.highlight_to(field, rollback, 100).unwrap();
+    assert_eq!(
+        app.screen().active_descendant(field).unwrap(),
+        Some(
+            app.screen()
+                .id("role:option[Roll Back Deploy (Deploy Watch)]")
+                .unwrap()
+        )
+    );
+    assert!(ran.all().is_empty());
+    app.press_key("enter").unwrap();
+    app.wait_for("Rolled back from Palette.").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(!app.screen().matches("id:command-palette").unwrap());
+    let requests = ran.all();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].command, "rollback");
+    assert_eq!(requests[0].source, CommandSource::Palette);
+
+    app.press_key("mod+k").unwrap();
+    app.wait_for(field).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("id:command-palette", std::time::Duration::from_secs(2))
+        .unwrap();
+    app.wait_until_idle().unwrap();
+    assert_eq!(ran.all().len(), 1);
+}
+
+#[test]
 fn module_chrome_follows_what_the_window_shows() {
     let (_modules, ran) = with_deploy_watch();
     let temp = TempDir::new().unwrap();
@@ -282,24 +321,6 @@ fn module_chrome_follows_what_the_window_shows() {
     assert_eq!(report.command, "report");
     assert_eq!(report.context.view, View::WorkflowRun);
     assert_eq!(report.context.run_state, Some(RunState::Running));
-
-    // Return runs the highlighted command, the first match until Down moves the highlight.
-    app.press_key("mod+k").unwrap();
-    app.wait_for("id:command-palette").unwrap();
-    app.type_text("label:Search commands", "deploy").unwrap();
-    app.wait_for_within("Roll Back Deploy", std::time::Duration::from_secs(2))
-        .unwrap();
-    app.press_key("down").unwrap();
-    app.press_key("enter").unwrap();
-    app.wait_for("Rolled back from Palette.").unwrap();
-    assert!(!app.screen().matches("id:command-palette").unwrap());
-
-    // Escape closes the palette.
-    app.press_key("mod+k").unwrap();
-    app.wait_for("id:command-palette").unwrap();
-    app.press_key("escape").unwrap();
-    app.wait_for_gone("id:command-palette", std::time::Duration::from_secs(2))
-        .unwrap();
 
     // On the Inbox, only the footer's module item is left.
     app.press_key("mod+i").unwrap();

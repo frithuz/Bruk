@@ -77,13 +77,37 @@ fn command_search_keeps_focus_and_only_return_activates_the_highlight() {
     app.wait_for("role:dialog[Command Palette]").unwrap();
     app.wait_for("role:listbox[Commands]").unwrap();
     let field = "label:Search commands";
-    app.press_key("down").unwrap();
+    // Check the first step in the displayed order independently of where Inbox is.
+    let commands = app
+        .screen()
+        .accessibility(Some("role:listbox[Commands]"))
+        .unwrap()
+        .unwrap();
+    let mut options = commands
+        .children
+        .iter()
+        .filter(|item| item.role == Some(nsh_core::AccessibilityRole::Option));
+    let option = |app: &App, name: &str| app.screen().id(&format!("role:option[{name}]")).unwrap();
+    for key in [None, Some("down")] {
+        let next = options.next().expect("at least two commands");
+        if let Some(key) = key {
+            app.press_key(key).unwrap();
+        }
+        assert_eq!(
+            app.screen().active_descendant(field).unwrap(),
+            Some(option(&app, &next.name))
+        );
+    }
+    app.highlight_to(field, "id:palette-inbox", 100).unwrap();
     assert_eq!(
         app.screen().active_descendant(field).unwrap(),
-        Some(app.screen().id("role:option[Go to Inbox]").unwrap())
+        Some(option(&app, "Go to Inbox"))
     );
     assert!(app.screen().selected("id:sidebar-dashboard-btn").unwrap());
-    app.type_text(field, "no such command").unwrap();
+    // A plain keystroke still goes to the input after navigating the list.
+    app.press_key("n").unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some("n"));
+    app.type_text(field, "o such command").unwrap();
     app.wait_for("text:/No commands match/").unwrap();
     assert_eq!(app.screen().active_descendant(field).unwrap(), None);
     app.press_key("enter").unwrap();
