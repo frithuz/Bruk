@@ -37,6 +37,7 @@ fn dropped(status: &Status, count: usize, error: &'static str) {
 }
 
 pub(super) struct Queue {
+    pub(super) receipts: Option<Arc<links::Receipts>>,
     sender: Option<SyncSender<Record>>,
     cancel: CancelToken,
     status: Status,
@@ -47,6 +48,7 @@ impl Queue {
         let (sender, rx) = mpsc::sync_channel(CAPACITY);
         let (end, done) = mpsc::channel();
         let status = worker.status.clone();
+        let receipts = worker.receipts.clone();
         let cancel = worker.cancel.clone();
         thread::Builder::new()
             .name("bruk-telemetry".into())
@@ -56,6 +58,7 @@ impl Queue {
             })
             .map_err(|_| ModuleError::other("Cannot start the telemetry worker."))?;
         Ok(Self {
+            receipts,
             sender: Some(sender),
             cancel,
             status,
@@ -97,6 +100,7 @@ enum Target {
     Module(Box<ModuleRoute>),
 }
 struct Worker {
+    receipts: Option<Arc<links::Receipts>>,
     destination: Destination,
     resource: Resource,
     target: Target,
@@ -172,6 +176,9 @@ impl Worker {
             }
             match result {
                 Ack::Delivered {} => {
+                    if let Some(receipts) = &self.receipts {
+                        receipts.delivered(&batch);
+                    }
                     let mut status = lock(&self.status);
                     status.error = None;
                     status.last_success_ns = Some(
@@ -392,11 +399,18 @@ impl ModuleHost {
             id,
             &serde_json::to_string(&(&destination, grant)).map_err(|_| invalid())?,
         );
+        let receipts = match &target {
+            Target::Module(module) if grant.traces && module.offer.signals.links => Some(
+                links::Receipts::load(&self.shared.modules_dir, &module.offer, &fingerprint),
+            ),
+            _ => None,
+        };
         let mut r = lock(&self.telemetry.0.routes);
         if r.closed {
             return Err(invalid());
         }
         let queue = Queue::new(Worker {
+            receipts,
             target,
             destination,
             resource,

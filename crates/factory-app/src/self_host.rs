@@ -3,6 +3,7 @@
 //! from the caller or a saved project.
 mod contributions;
 mod lifecycle;
+mod trace_links;
 
 use std::{
     ffi::OsStr,
@@ -58,12 +59,12 @@ states:
   done: {type: final}
 "#;
 
-pub fn run(token: &OsStr) -> ! {
+pub fn run(token: &OsStr, links: bool) -> ! {
     let result = token
         .to_str()
         .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("invalid launch token")
-        .and_then(exercise);
+        .and_then(|token| exercise(token, links));
     if let Err(reason) = result {
         factory_types::terminate_all_children(Duration::from_millis(100));
         eprintln!("Bruk Dev self-host failed ({reason})");
@@ -148,7 +149,7 @@ fn watch_launcher(token: &str) -> mpsc::Receiver<bool> {
     ready
 }
 
-fn exercise(token: &str) -> Result<(), &'static str> {
+fn exercise(token: &str, links: bool) -> Result<(), &'static str> {
     let ack = watch_launcher(token);
     let restrict = factory_types::self_host::begin();
     let launch = Launch::isolated_dev(&dev_base().map_err(|_| "Dev location")?, None)
@@ -167,6 +168,9 @@ fn exercise(token: &str) -> Result<(), &'static str> {
     db.save_project_settings(project.id, &settings)
         .map_err(|_| "project settings")?;
 
+    if links {
+        trace_links::save_chat(&db, project.id)?;
+    }
     let mut config = EngineConfig::new(crate::root_with_launch(launch));
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
@@ -177,7 +181,11 @@ fn exercise(token: &str) -> Result<(), &'static str> {
     let (observer, mounted) = mpsc::channel();
     registry.setup(move || {
         OBSERVER.set(Some(observer.clone()));
-        factory_store::replace_builtin_modules(vec![Arc::new(Offline)]);
+        let mut modules: Vec<Arc<dyn Module>> = vec![Arc::new(Offline)];
+        if links {
+            modules.push(trace_links::fixture());
+        }
+        factory_store::replace_builtin_modules(modules);
         let _ = send.send((
             factory_store::work_in_flight(),
             factory_store::app_events().feed(),
@@ -198,8 +206,12 @@ fn exercise(token: &str) -> Result<(), &'static str> {
         .iter()
         .map(|m| m.id.as_str().to_owned())
         .collect();
+    let mut expected = vec!["fixture.offline"];
+    if links {
+        expected.push(trace_links::ID);
+    }
     if !mounted.in_memory
-        || modules != ["fixture.offline"]
+        || modules != expected
         || !host.failures().is_empty()
         || Path::new(&mounted.db) != profile.home().database_path()
     {
@@ -216,6 +228,9 @@ fn exercise(token: &str) -> Result<(), &'static str> {
     };
     report("ready")?;
     let check_modules = ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
+    if links {
+        trace_links::enable(&host)?;
+    }
     for target in [
         "id:sidebar-workflows-1",
         "id:wfo-row-self-host",
@@ -240,6 +255,9 @@ fn exercise(token: &str) -> Result<(), &'static str> {
         return Err("workflow failed");
     }
     work.wait_until_idle(LIMIT).map_err(|_| "background work")?;
+    if links {
+        trace_links::verify(&mut app, &host, &db)?;
+    }
     if check_modules {
         contributions::verify(&mut app, &host, root)?;
         lifecycle::verify(&mut app, &host, root)?;

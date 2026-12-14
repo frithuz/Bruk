@@ -130,6 +130,11 @@ pub fn modules_page() -> ModulesPage {
     page_signal().with(|pages| pages.page.clone())
 }
 
+/// Invalidate destination actions on enable, disable or settings changes.
+pub(crate) fn observe_module_changes() {
+    page_signal().with(|_| ());
+}
+
 fn page_untracked() -> ModulesPage {
     page_signal().with_untracked(|pages| pages.page.clone())
 }

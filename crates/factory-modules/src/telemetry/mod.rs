@@ -1,7 +1,9 @@
 //! Explicit operation context. No process-wide subscriber, ambient parent,
 //! provider dependencies or exporter calls on the producing thread.
 mod delivery;
+mod links;
 pub use delivery::{DIRECT_METRICS, DIRECT_TRACES, Health, valid_endpoint};
+pub use links::Viewer;
 mod exporters;
 mod metrics;
 pub(crate) mod native;

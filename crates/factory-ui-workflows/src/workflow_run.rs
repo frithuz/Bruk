@@ -136,6 +136,9 @@ fn run_canvas(
         .pb(px(14.0))
         .gap(px(14.0))
         .child(run_header(run))
+        .child(factory_ui_common::telemetry::actions(
+            store::telemetry::Selection::Run,
+        ))
         .child(dynamic(move || recovery.get().map(recovery_banner)))
         .child(dynamic(move || {
             held.get()

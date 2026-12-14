@@ -8,7 +8,7 @@ mod wire;
 use factory_module_api::{
     CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
     ModuleSettingsHandler,
-    exporter::{Ack, Batch, Contribution, Destination, Exporter},
+    exporter::{Ack, Batch, Contribution, Destination, Exporter, Link},
     services::{HttpRequest, HttpResponse, SettingsScope},
     settings::SettingsMap,
     telemetry::SCHEMA_VERSION,
@@ -21,7 +21,7 @@ const TRACES: Contribution = Contribution {
     version: SCHEMA_VERSION,
     traces: true,
     metrics: false,
-    links: false,
+    links: true,
 };
 const PATH: &str = "/api/public/otel/v1/traces";
 
@@ -203,7 +203,27 @@ impl Connection {
     }
 }
 
+impl Connection {
+    fn link(&self, target: &Link) -> Option<String> {
+        use factory_module_api::telemetry::valid_id;
+        if self.destination() != target.destination || !valid_id(&target.trace_id, 32) {
+            return None;
+        }
+        let (route, id) = match target.session_id.as_deref() {
+            Some(id) if valid_id(id, 32) => ("sessions", id),
+            Some(_) => return None,
+            None => ("traces", target.trace_id.as_str()),
+        };
+        let project = self.project.replace('+', "%2B").replace(':', "%3A");
+        Some(format!("{}/project/{project}/{route}/{id}", self.origin))
+    }
+}
+
 impl Exporter for Langfuse {
+    fn link(&self, ctx: &ModuleContext, target: &Link) -> Option<String> {
+        Connection::saved(ctx).ok()??.link(target)
+    }
+
     fn destination(&self, ctx: &ModuleContext) -> Result<Option<Destination>, ModuleError> {
         Ok(Connection::saved(ctx)?.map(|c| c.destination()))
     }
@@ -336,5 +356,44 @@ mod tests {
         assert_eq!(ack(401, ""), Ack::Unauthorized {});
         assert_eq!(ack(302, ""), Ack::Rejected {});
         assert_eq!(ack(429, ""), Ack::Retry { after_ms: None });
+    }
+
+    #[test]
+    fn viewer_paths_keep_the_chosen_origin_project_and_base_path() {
+        let trace = "a".repeat(32);
+        let session = "b".repeat(32);
+        for (region, origin) in [
+            ("us", "https://us.cloud.langfuse.com"),
+            ("custom", "https://example.org:9443/team/lf"),
+        ] {
+            let c = Connection::parse(&SettingsMap::from([
+                ("region".into(), Value::from(region)),
+                ("origin".into(), Value::from(origin)),
+                ("project".into(), Value::from("team+test:one")),
+                ("api_key".into(), Value::from("private-key-reference")),
+            ]))
+            .unwrap();
+            let mut target = Link {
+                destination: c.destination(),
+                trace_id: trace.clone(),
+                session_id: None,
+            };
+            assert_eq!(
+                c.link(&target),
+                Some(format!("{origin}/project/team%2Btest%3Aone/traces/{trace}"))
+            );
+            target.session_id = Some(session.clone());
+            assert_eq!(
+                c.link(&target),
+                Some(format!(
+                    "{origin}/project/team%2Btest%3Aone/sessions/{session}"
+                ))
+            );
+            target.session_id = Some("../".into());
+            assert!(c.link(&target).is_none());
+            target.session_id = None;
+            target.destination.project = "other".into();
+            assert!(c.link(&target).is_none());
+        }
     }
 }

@@ -119,3 +119,116 @@ pub fn perform(action: Action) {
         },
     );
 }
+
+/// Where a viewer action was rendered. Run numbers and titles are not unique.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Selection {
+    Run,
+    Workspace,
+    Chat,
+}
+
+impl Selection {
+    fn id(self) -> Option<String> {
+        use crate::shell::{ActiveView, active_view};
+        match (self, active_view()) {
+            (Self::Run, ActiveView::WorkflowRun) => crate::runs::view::run_views().with(|views| {
+                views
+                    .workflow_run_slots
+                    .get(&views.active_workflow_run_key)
+                    .cloned()
+            }),
+            (Self::Workspace, ActiveView::Workspace) => {
+                crate::workspace::selected_workspace_run_id()
+            }
+            (Self::Chat, ActiveView::Chat) => crate::chats::active_chat_id(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct ViewerAction {
+    selection: Selection,
+    id: String,
+    viewer: factory_modules::telemetry::Viewer,
+}
+
+impl ViewerAction {
+    pub fn available(&self) -> bool {
+        self.viewer.available()
+    }
+    pub fn label(&self, multiple: bool) -> String {
+        let name = if multiple {
+            format!("{} · {}", self.viewer.name, self.viewer.project)
+        } else {
+            self.viewer.name.clone()
+        };
+        if self.available() {
+            format!("Open in {name}")
+        } else {
+            format!("No {name} trace yet")
+        }
+    }
+    pub fn test_id(&self) -> String {
+        format!("telemetry-open-{}", self.viewer.module)
+    }
+
+    pub fn open(&self) {
+        let HostState::Ready(host) = module_host_slot().state() else {
+            return;
+        };
+        if self.selection.id().as_ref() != Some(&self.id) || !self.available() {
+            return;
+        }
+        let action = self.clone();
+        let viewer = self.viewer.clone();
+        let worker = host.clone();
+        run_in_background(
+            "Opening a trace",
+            move || worker.viewer_url(&viewer),
+            move |result| {
+                if !is_current_host(&host) || action.selection.id().as_ref() != Some(&action.id) {
+                    return;
+                }
+                if let Ok(Some(url)) = result
+                    && host.telemetry.current_viewer(&action.viewer)
+                {
+                    crate::shell::open_external_url(url, "telemetry");
+                } else {
+                    crate::shell::set_status_message(
+                        "The trace link is unavailable. Check destination access in OpenTelemetry settings.",
+                    );
+                }
+            },
+        );
+    }
+}
+
+/// The bool requests a refresh while the host starts or delivery is pending.
+/// Reading the selected item never calls a module or creates a new trace.
+pub fn viewers(selection: Selection) -> (Vec<ViewerAction>, bool) {
+    let Some(id) = selection.id() else {
+        return (vec![], false);
+    };
+    crate::module_pages::observe_module_changes();
+    state().with(|s| s.generation);
+    let host = match module_host_slot().state() {
+        HostState::Ready(host) => host,
+        HostState::Starting => return (vec![], true),
+        _ => return (vec![], false),
+    };
+    let viewers = host.telemetry.viewers(&id, selection == Selection::Chat);
+    let pending = viewers.iter().any(|v| !v.available());
+    (
+        viewers
+            .into_iter()
+            .map(|viewer| ViewerAction {
+                id: id.clone(),
+                selection,
+                viewer,
+            })
+            .collect(),
+        pending,
+    )
+}

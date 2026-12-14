@@ -137,7 +137,7 @@ def snapshot(dest, build):
     return channel.verify("dev", dest)
 
 
-def event(child, deadline, token, name, home):
+def event(child, deadline, token, name, home, links=False):
     data = bytearray()
     with selectors.DefaultSelector() as selector:
         selector.register(child.stdout, selectors.EVENT_READ)
@@ -152,12 +152,13 @@ def event(child, deadline, token, name, home):
     if (message["event"], message["channel"], message["token"], message["pid"]) != (
             name, "dev", token, child.pid):
         raise ValueError(f"wrong {name} event identity")
+    expected = ["fixture.offline"] + (["bruk.langfuse"] if links else [])
     profile = Path(message["profile"])
     sessions = home / "Library/Application Support" / channel.CHANNELS["dev"]["name"] / "Sessions"
     if (profile.parent != sessions or profile.resolve() != profile
             or str(uuid.UUID(profile.name)) != profile.name or not profile.is_dir()
             or message["db"] != str(profile / "bruk.db")
-            or message["secrets"] != "memory" or message["modules"] != ["fixture.offline"]):
+            or message["secrets"] != "memory" or message["modules"] != expected):
         raise ValueError(f"unexpected {name} profile or services")
     return profile
 
@@ -186,7 +187,7 @@ def check_module_exit(profile):
         time.sleep(0.05)
 
 
-def launch(exe, home, timeout, modules=False):
+def launch(exe, home, timeout, modules=False, links=False):
     token = secrets.token_hex(16)
     work = home / "tmp"
     work.mkdir(parents=True)
@@ -196,18 +197,21 @@ def launch(exe, home, timeout, modules=False):
                GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
                GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     deadline = time.monotonic() + timeout
-    with owned_process([str(exe), "--self-host", token], cwd=home, env=env,
+    args = [str(exe), "--self-host", token] + (["--trace-links"] if links else [])
+    with owned_process(args, cwd=home, env=env,
                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                        stderr=subprocess.DEVNULL) as child:
-        profile = event(child, deadline, token, "ready", home)
+        profile = event(child, deadline, token, "ready", home, links)
         ack = token + (" modules" if modules else "")
         child.stdin.write((ack + "\n").encode())
         child.stdin.flush()
-        if event(child, deadline, token, "complete", home) != profile:
+        if event(child, deadline, token, "complete", home, links) != profile:
             raise ValueError("profile changed during run")
         if child.wait(timeout=max(0, deadline - time.monotonic())):
             raise ValueError("Dev shutdown failed")
         result = {"channel": "dev", "profile": str(profile), "pid": child.pid, "result": "succeeded"}
+        if links:
+            result["trace_links"] = "passed"
         if modules:
             check_module_exit(profile)
             result["module_checks"] = "passed"
@@ -228,6 +232,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", action="store_true", help="rebuild the Dev bundle first")
     parser.add_argument("--modules", action="store_true", help="exercise local module installation and contributions")
+    parser.add_argument("--trace-links", action="store_true", help="verify run and chat trace actions without a network request")
     parser.add_argument("--timeout", type=float, default=90, help="seconds from launch through exit")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -240,7 +245,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bruk-self-host-") as folder:
         root = Path(folder).resolve()
         exe = snapshot(root / BUNDLE.name, args.build)
-        result = launch(exe, root / "home", args.timeout, modules=args.modules)
+        result = launch(exe, root / "home", args.timeout, modules=args.modules, links=args.trace_links)
     print(json.dumps(result))
 
 

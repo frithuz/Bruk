@@ -1210,6 +1210,9 @@ fn inspected_run(id: String, inspected: Memo<Option<store::InspectedRun>>) -> im
                 .unwrap_or_default()
         }))
         .child(inspector_actions(id, inspected))
+        .child(factory_ui_common::telemetry::actions(
+            store::telemetry::Selection::Workspace,
+        ))
         .child(dynamic(move || {
             steps.with(|(steps, active_step)| inspector_steps(steps, *active_step))
         }))

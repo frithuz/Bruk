@@ -1508,6 +1508,9 @@ fn chat_header(
         ))
         // The header's own children (a region adds no view), so the worktree button gives up its
         // room before the title does.
+        .child(factory_ui_common::telemetry::actions(
+            store::telemetry::Selection::Chat,
+        ))
         .child(when(controls_shown, move || {
             [
                 dynamic(move || {

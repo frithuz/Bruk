@@ -21,6 +21,7 @@ serde_json.workspace = true
 nsh-testing.workspace = true
 nsh-engine.workspace = true
 factory-mcp.workspace = true
+factory-chat.workspace = true
 factory-config.workspace = true
 factory-flags.workspace = true
 factory-fonts.workspace = true

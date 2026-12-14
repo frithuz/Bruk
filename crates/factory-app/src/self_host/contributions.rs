@@ -128,6 +128,7 @@ fn catalog(app: &mut Headless) -> Check {
     press(app, "id:wfe-header-back")?;
 
     press(app, "id:sidebar-chats-1")?;
+    press(app, "id:chat-new-btn")?;
     press(app, "id:chat-new-provider-parity")?;
     press(app, "id:chat-new-model")?;
     press(app, "role:option[Local reporter]")?;

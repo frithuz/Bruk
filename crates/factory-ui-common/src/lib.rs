@@ -16,3 +16,4 @@ pub mod run_status;
 pub mod secrets;
 pub mod settings_form;
 pub mod split;
+pub mod telemetry;
