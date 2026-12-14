@@ -300,7 +300,11 @@ fn dashboard_project_grid_retains_keyboard_selection_when_filtered_and_restored(
         grid.children
             .into_iter()
             .find(|row| row.selected)
-            .map(|row| row.name)
+            .and_then(|row| {
+                row.children
+                    .into_iter()
+                    .find_map(|cell| cell.name.split_once(" · ").map(|(name, _)| name.to_owned()))
+            })
     };
     assert_eq!(
         app.screen()
@@ -308,23 +312,23 @@ fn dashboard_project_grid_retains_keyboard_selection_when_filtered_and_restored(
             .unwrap(),
         7
     );
+    let project = "marketing-site";
+    let dates = "Mon Nov 9 – Sun Nov 15, 2026";
+    let all = format!("All projects · {dates}");
+    let other = format!("{grid} >> role:cell[api-gateway · GitHub]");
     app.tab_to(grid);
-    app.press_key("down").unwrap();
-    app.press_key("down").unwrap();
-    assert!(
-        app.screen()
-            .shows("All projects · Mon Nov 9 – Sun Nov 15, 2026")
-    );
-    let chosen = selected(&app).unwrap();
-    assert!(chosen.contains("marketing-site"), "{chosen:?}");
+    let steps = app.move_to(grid, "down", project, 50, selected).unwrap();
+    assert!(steps > 0, "expected a change of selection");
+    assert!(app.screen().shows(&all));
+    assert!(app.screen().matches(&other).unwrap());
     app.press_key("enter").unwrap();
-    app.wait_for("marketing-site · Mon Nov 9 – Sun Nov 15, 2026")
-        .unwrap();
-    assert_eq!(selected(&app), Some(chosen.clone()));
+    app.wait_for(&format!("{project} · {dates}")).unwrap();
+    assert!(!app.screen().matches(&other).unwrap());
+    assert_eq!(selected(&app).as_deref(), Some(project));
     app.press_key("enter").unwrap();
-    app.wait_for("All projects · Mon Nov 9 – Sun Nov 15, 2026")
-        .unwrap();
-    assert_eq!(selected(&app), Some(chosen));
+    app.wait_for(&all).unwrap();
+    assert!(app.screen().matches(&other).unwrap());
+    assert_eq!(selected(&app).as_deref(), Some(project));
 }
 
 #[test]
