@@ -85,6 +85,7 @@ pub mod secret;
 pub mod services;
 pub mod settings;
 pub mod steps;
+pub mod telemetry;
 pub mod testing;
 pub mod verification;
 mod version;

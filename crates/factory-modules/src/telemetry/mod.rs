@@ -1,0 +1,272 @@
+//! Explicit operation context. No process-wide subscriber, ambient parent,
+//! provider dependencies or exporter calls on the producing thread.
+use crate::{clock::SharedClock, lock};
+pub use factory_module_api::telemetry::*;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Instant, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Telemetry(Arc<Runtime>);
+struct Runtime {
+    clock: SharedClock,
+    origin: Instant,
+    epoch: u64,
+    profile: [u8; 32],
+    resource: Resource,
+    routes: Mutex<Routes>,
+}
+#[derive(Default)]
+struct Routes {
+    closed: bool,
+    generation: u64,
+    sinks: BTreeMap<String, (u64, Recording)>,
+}
+#[derive(Default, Clone)]
+pub struct Recording(Arc<Mutex<Vec<Record>>>);
+impl Recording {
+    pub fn records(&self) -> Vec<Record> {
+        lock(&self.0).clone()
+    }
+    pub fn spans(&self) -> Vec<SpanData> {
+        self.records()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Trace(s) => Some(*s),
+                _ => None,
+            })
+            .collect()
+    }
+}
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self::new(
+            env!("CARGO_PKG_VERSION"),
+            Path::new(&Uuid::new_v4().to_string()),
+            SharedClock::default(),
+        )
+    }
+}
+impl Telemetry {
+    pub(crate) fn new(version: &str, folder: &Path, clock: SharedClock) -> Self {
+        let epoch = factory_types::system_time_now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let profile = Sha256::digest(folder.as_os_str().as_encoded_bytes()).into();
+        Self(Arc::new(Runtime {
+            origin: clock.now(),
+            clock,
+            epoch,
+            profile,
+            resource: Resource {
+                service_name: "Bruk".into(),
+                service_version: version.chars().take(64).collect(),
+                environment: None,
+            },
+            routes: Mutex::default(),
+        }))
+    }
+    pub fn resource(&self) -> &Resource {
+        &self.0.resource
+    }
+    pub fn now_ns(&self) -> u64 {
+        self.0.epoch.saturating_add(
+            self.0
+                .clock
+                .now()
+                .saturating_duration_since(self.0.origin)
+                .as_nanos() as u64,
+        )
+    }
+    pub fn opaque(&self, kind: &str, id: &str) -> String {
+        let bytes = Sha256::new()
+            .chain_update(self.0.profile)
+            .chain_update(kind)
+            .chain_update([0])
+            .chain_update(id)
+            .finalize();
+        format!("{bytes:x}")[..32].to_owned()
+    }
+    pub fn record(&self, name: &str) -> Recording {
+        let sink = Recording::default();
+        let mut routes = lock(&self.0.routes);
+        if !routes.closed {
+            routes.generation += 1;
+            let generation = routes.generation;
+            routes.sinks.insert(name.into(), (generation, sink.clone()));
+        }
+        sink
+    }
+    pub fn remove(&self, name: &str) {
+        lock(&self.0.routes).sinks.remove(name);
+    }
+    pub fn shutdown(&self) {
+        let mut r = lock(&self.0.routes);
+        r.closed = true;
+        r.sinks.clear();
+    }
+    pub fn enabled(&self) -> bool {
+        !lock(&self.0.routes).sinks.is_empty()
+    }
+    pub fn start(&self, op: Operation) -> Span {
+        let context = SpanContext {
+            trace_id: Uuid::new_v4().simple().to_string(),
+            span_id: span_id(),
+        };
+        self.resume(context, op, self.now_ns())
+    }
+    /// Restore the logical root only. Never replay saved children or their usage.
+    pub fn resume(&self, context: SpanContext, op: Operation, start_ns: u64) -> Span {
+        if !context.valid() {
+            return self.start(op);
+        }
+        let area = match op {
+            Operation::Chat => Area::Chat,
+            Operation::Run | Operation::Resume => Area::Workflow,
+            _ => Area::Agent,
+        };
+        let generation = lock(&self.0.routes).generation;
+        Context {
+            context,
+            telemetry: self.clone(),
+            area,
+            inherited: None,
+            generation,
+        }
+        .open(op, None, start_ns)
+    }
+}
+fn span_id() -> String {
+    Uuid::new_v4().simple().to_string()[..16].to_owned()
+}
+
+#[derive(Clone)]
+pub struct Context {
+    pub context: SpanContext,
+    telemetry: Telemetry,
+    area: Area,
+    inherited: Option<Arc<Fields>>,
+    generation: u64,
+}
+impl std::fmt::Debug for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.context.fmt(f)
+    }
+}
+impl Context {
+    pub fn telemetry(&self) -> &Telemetry {
+        &self.telemetry
+    }
+    pub fn belongs_to(&self, host: &Telemetry) -> bool {
+        Arc::ptr_eq(&self.telemetry.0, &host.0)
+    }
+    pub fn child(&self, op: Operation) -> Span {
+        let mut child = self.clone();
+        child.context.span_id = span_id();
+        child.open(
+            op,
+            Some(self.context.span_id.clone()),
+            self.telemetry.now_ns(),
+        )
+    }
+    fn open(self, operation: Operation, parent_id: Option<String>, start_ns: u64) -> Span {
+        let data = SpanData {
+            context: self.context.clone(),
+            area: self.area,
+            parent_id,
+            operation,
+            start_ns,
+            end_ns: start_ns,
+            outcome: Outcome::Interrupted,
+            fields: self.inherited.as_deref().cloned().unwrap_or_default(),
+            events: vec![],
+        };
+        Span {
+            parent: self,
+            data: Some(Box::new(data)),
+        }
+    }
+    pub fn metric(&self, metric: Metric) {
+        if metric.value.is_finite() && metric.end_ns >= metric.start_ns {
+            self.emit(Record::Metric(metric));
+        }
+    }
+    fn emit(&self, record: Record) {
+        let routes = lock(&self.telemetry.0.routes);
+        for (generation, sink) in routes.sinks.values() {
+            if *generation <= self.generation {
+                lock(&sink.0).push(record.clone())
+            }
+        }
+    }
+}
+
+/// A single owner closes the operation. Callbacks get cloned contexts, never
+/// another guard. An unexpected drop reports interruption, including unwind.
+#[derive(Debug)]
+pub struct Span {
+    parent: Context,
+    data: Option<Box<SpanData>>,
+}
+impl Span {
+    pub fn context(&self) -> Context {
+        let mut context = self.parent.clone();
+        let f = &self.data.as_ref().unwrap().fields;
+        context.inherited = Some(Arc::new(Fields {
+            run_id: f.run_id.clone(),
+            workflow_id: f.workflow_id.clone(),
+            step_id: f.step_id.clone(),
+            session_id: f.session_id.clone(),
+            turn_id: f.turn_id.clone(),
+            child_id: f.child_id.clone(),
+            agent_id: f.agent_id.clone(),
+            role: f.role,
+            provider: f.provider.clone(),
+            requested_model: f.requested_model.clone(),
+            configured_model: f.configured_model.clone(),
+            ..Fields::default()
+        }));
+        context
+    }
+    pub fn child(&self, op: Operation) -> Span {
+        self.context().child(op)
+    }
+    pub fn fields(&mut self) -> &mut Fields {
+        &mut self.data.as_mut().unwrap().fields
+    }
+    pub fn start_ns(&self) -> u64 {
+        self.data.as_ref().unwrap().start_ns
+    }
+    pub fn event(&mut self, event: Event) {
+        let events = &mut self.data.as_mut().unwrap().events;
+        if events.len() < 64 {
+            events.push(event)
+        }
+    }
+    pub fn finish(mut self, outcome: Outcome) {
+        self.close(outcome)
+    }
+    pub fn suspend(mut self) {
+        self.data.take();
+    }
+    fn close(&mut self, outcome: Outcome) {
+        if let Some(mut data) = self.data.take() {
+            data.outcome = outcome;
+            data.end_ns = self.parent.telemetry.now_ns().max(data.start_ns);
+            self.parent.emit(Record::Trace(data));
+        }
+    }
+}
+impl Drop for Span {
+    fn drop(&mut self) {
+        self.close(Outcome::Interrupted)
+    }
+}
+#[cfg(test)]
+mod tests;

@@ -492,6 +492,7 @@ struct Pane {
 /// ([`ModuleHost::module_settings_schema`]).
 /// Every call into a module may block; make them from worker threads, never the UI thread.
 pub struct ModuleHost {
+    pub telemetry: crate::telemetry::Telemetry,
     pub(crate) shared: Arc<Shared>,
     pub(crate) modules: Vec<ModuleEntry>,
     failures: Vec<ModuleFailure>,
@@ -562,6 +563,11 @@ impl ModuleHost {
         let redactors = ActiveRedactors::new();
         redactors.set_app(config.app_redactor);
         redactors.set_handled(config.handled_secrets);
+        let telemetry = crate::telemetry::Telemetry::new(
+            &config.app_version,
+            &config.modules_dir,
+            config.clock.clone(),
+        );
         let shared = Arc::new(Shared {
             host_info: HostInfo::new(config.app_version)
                 .with_provider_logins(config.provider_logins),
@@ -581,6 +587,7 @@ impl ModuleHost {
             bruk_mcp,
         });
         let mut host = Self {
+            telemetry,
             shared,
             modules: Vec::new(),
             failures: Vec::new(),
@@ -1189,6 +1196,7 @@ impl ModuleHost {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.telemetry.shutdown();
         self.quit.cancel();
         self.sign_ins.cancel_all();
         let sessions: Vec<_> = lock(&self.sessions)
