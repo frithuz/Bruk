@@ -1,0 +1,620 @@
+//! Each destination has one worker, a finite in-memory backlog and a distinct
+//! cancellation token. A user change drops queued work. A normal quit allows a
+//! short drain shared by all routes, even when a module stops answering.
+use super::*;
+use crate::{HostError, ModuleHost, host::HostContext, http::HttpTransport};
+use factory_module_api::{
+    CancelToken, ModuleError,
+    exporter::{Ack, Batch, Destination, Exporter, MAX_BYTES},
+    secret::SecretString,
+    services::HttpMethod,
+};
+use std::{
+    io::Read,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread,
+    time::Duration,
+};
+
+const CAPACITY: usize = 256;
+const AGE: Duration = Duration::from_millis(100);
+const TIMEOUT: Duration = Duration::from_secs(4);
+const FLUSH: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Health {
+    pub last_success_ns: Option<u64>,
+    pub dropped: u64,
+    pub retries: u64,
+    pub error: Option<&'static str>,
+}
+type Status = Arc<Mutex<Health>>;
+fn dropped(status: &Status, count: usize, error: &'static str) {
+    let mut state = lock(status);
+    state.dropped = state.dropped.saturating_add(count as u64);
+    state.error = Some(error);
+}
+
+pub(super) struct Queue {
+    sender: Option<SyncSender<Record>>,
+    cancel: CancelToken,
+    status: Status,
+    done: Receiver<()>,
+}
+impl Queue {
+    fn new(worker: Worker) -> Result<Self, HostError> {
+        let (sender, rx) = mpsc::sync_channel(CAPACITY);
+        let (end, done) = mpsc::channel();
+        let status = worker.status.clone();
+        let cancel = worker.cancel.clone();
+        thread::Builder::new()
+            .name("bruk-telemetry".into())
+            .spawn(move || {
+                worker.run(rx);
+                let _ = end.send(());
+            })
+            .map_err(|_| ModuleError::other("Cannot start the telemetry worker."))?;
+        Ok(Self {
+            sender: Some(sender),
+            cancel,
+            status,
+            done,
+        })
+    }
+    pub(super) fn send(&self, record: Record) {
+        if let Some(tx) = &self.sender
+            && tx.try_send(record).is_err()
+        {
+            dropped(&self.status, 1, "Queue full. Check the receiver.")
+        }
+    }
+    pub(super) fn finish(&mut self) {
+        self.sender.take();
+    }
+    pub(super) fn wait(&self, start: Instant) {
+        let _ = self
+            .done
+            .recv_timeout(FLUSH.saturating_sub(start.elapsed()));
+    }
+}
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+struct ModuleRoute {
+    ctx: HostContext,
+    handler: Arc<dyn Exporter>,
+    offer: Offer,
+}
+enum Target {
+    Direct {
+        traces: bool,
+        authorization: Option<SecretString>,
+    },
+    Module(Box<ModuleRoute>),
+}
+struct Worker {
+    destination: Destination,
+    resource: Resource,
+    target: Target,
+    transport: Arc<dyn HttpTransport>,
+    cancel: CancelToken,
+    status: Status,
+}
+impl Worker {
+    fn run(&self, rx: Receiver<Record>) {
+        while let Ok(first) = rx.recv() {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let start = Instant::now();
+            let mut records = vec![];
+            let mut size = 0;
+            let mut next = first;
+            loop {
+                if self.cancel.is_cancelled() {
+                    break;
+                }
+                let n = serde_json::to_vec(&next).map_or(MAX_BYTES, |b| b.len());
+                if n > MAX_BYTES - 4096 {
+                    dropped(&self.status, 1, "Record too large. Reduce content capture.");
+                    break;
+                }
+                if size + n > MAX_BYTES - 4096 {
+                    self.deliver(std::mem::take(&mut records));
+                    size = 0;
+                }
+                size += n;
+                records.push(next);
+                if records.len() >= factory_module_api::exporter::MAX_RECORDS
+                    || start.elapsed() >= AGE
+                {
+                    break;
+                }
+                match rx.recv_timeout(AGE.saturating_sub(start.elapsed())) {
+                    Ok(record) => next = record,
+                    Err(_) => break,
+                }
+            }
+            if !records.is_empty() {
+                self.deliver(records)
+            }
+        }
+        if let Target::Module(module) = &self.target {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if !self.cancel.is_cancelled() {
+                    module.handler.flush(&self.cancel)
+                }
+                module.handler.shutdown()
+            }));
+        }
+    }
+    fn deliver(&self, records: Vec<Record>) {
+        let count = records.len();
+        let batch = Batch {
+            resource: self.resource.clone(),
+            scope: SCOPE.into(),
+            version: SCHEMA_VERSION,
+            destination: self.destination.clone(),
+            records,
+        };
+        for attempt in 0..=3 {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            let result =
+                catch_unwind(AssertUnwindSafe(|| self.attempt(&batch))).unwrap_or(Ack::Rejected {});
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            match result {
+                Ack::Delivered {} => {
+                    let mut status = lock(&self.status);
+                    status.error = None;
+                    status.last_success_ns = Some(
+                        factory_types::system_time_now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64,
+                    );
+                }
+                Ack::Partial { rejected } => dropped(
+                    &self.status,
+                    (rejected as usize).clamp(1, count),
+                    "Some records were rejected. Check the receiver schema.",
+                ),
+                Ack::Unauthorized {} => dropped(
+                    &self.status,
+                    count,
+                    "Access denied. Check credentials and project.",
+                ),
+                Ack::Retry { after_ms } if attempt < 3 && after_ms.unwrap_or(0) <= 10_000 => {
+                    lock(&self.status).retries += 1;
+                    let delay = Duration::from_millis(after_ms.unwrap_or(0).max(100 << attempt));
+                    if self.cancel.wait_timeout(delay) {
+                        return;
+                    }
+                    continue;
+                }
+                Ack::Retry { .. } => dropped(
+                    &self.status,
+                    count,
+                    "Receiver unavailable. Check its address and network.",
+                ),
+                _ => dropped(
+                    &self.status,
+                    count,
+                    "Delivery rejected. Check the destination and signal.",
+                ),
+            }
+            return;
+        }
+    }
+    fn attempt(&self, batch: &Batch) -> Ack {
+        match &self.target {
+            Target::Direct {
+                traces,
+                authorization,
+            } => self.post(
+                otlp::encode(batch, *traces).to_string(),
+                authorization.as_ref(),
+                true,
+            ),
+            Target::Module(module) => {
+                if module.ctx.check_active().is_err()
+                    || !batch.valid(module.offer.signals)
+                    || module
+                        .handler
+                        .destination(&module.ctx)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        != Some(&self.destination)
+                    || self.cancel.is_cancelled()
+                {
+                    return Ack::Rejected {};
+                }
+                match module.handler.export(&module.ctx, batch, &self.cancel) {
+                    Ack::Post { json }
+                        if module.ctx.check_active().is_ok()
+                            && serde_json::from_str::<serde_json::Value>(&json).is_ok() =>
+                    {
+                        self.post(json, None, false)
+                    }
+                    ack => ack,
+                }
+            }
+        }
+    }
+    fn post(&self, json: String, auth: Option<&SecretString>, otlp: bool) -> Ack {
+        if json.len() > MAX_BYTES || self.cancel.is_cancelled() {
+            return Ack::Rejected {};
+        }
+        let mut headers = BTreeMap::from([("content-type".into(), "application/json".into())]);
+        if let Some(key) = auth {
+            headers.insert("authorization".into(), key.expose().into());
+        }
+        let Ok(response) = self.transport.send(
+            HttpMethod::Post,
+            &self.destination.endpoint,
+            &headers,
+            Some(json.as_bytes()),
+            Some(TIMEOUT),
+        ) else {
+            return Ack::Retry { after_ms: None };
+        };
+        match response.status {
+            200..=299 if !otlp => Ack::Delivered {},
+            200..=299 => {
+                let mut bytes = vec![];
+                if response.body.take(65537).read_to_end(&mut bytes).is_err() || bytes.len() > 65536
+                {
+                    return Ack::Rejected {};
+                }
+                if bytes.is_empty() {
+                    return Ack::Delivered {};
+                }
+                let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    return Ack::Rejected {};
+                };
+                for field in ["rejectedSpans", "rejectedDataPoints"] {
+                    let value = &reply["partialSuccess"][field];
+                    if !value.is_null() {
+                        let rejected = value
+                            .as_u64()
+                            .or_else(|| value.as_str()?.parse().ok())
+                            .unwrap_or(u64::MAX);
+                        if rejected != 0 {
+                            return Ack::Partial {
+                                rejected: rejected.min(u32::MAX.into()) as u32,
+                            };
+                        }
+                    }
+                }
+                if reply.is_object() {
+                    Ack::Delivered {}
+                } else {
+                    Ack::Rejected {}
+                }
+            }
+            401 | 403 => Ack::Unauthorized {},
+            408 | 429 | 502 | 503 | 504 => Ack::Retry {
+                after_ms: response
+                    .headers
+                    .get("retry-after")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|secs| secs.saturating_mul(1000)),
+            },
+            _ => Ack::Rejected {},
+        }
+    }
+}
+
+pub const DIRECT_TRACES: &str = "@traces";
+pub const DIRECT_METRICS: &str = "@metrics";
+fn invalid() -> HostError {
+    ModuleError::invalid_input("Check the telemetry destination, signal and access.").into()
+}
+pub fn valid_endpoint(endpoint: &str, traces: bool) -> bool {
+    endpoint_host(endpoint).is_some()
+        && endpoint.ends_with(if traces { "/v1/traces" } else { "/v1/metrics" })
+}
+
+impl ModuleHost {
+    pub fn direct_otlp(
+        &self,
+        endpoint: &str,
+        environment: &str,
+        grant: Grant,
+        authorization: Option<SecretString>,
+    ) -> Result<(), HostError> {
+        if grant.traces == grant.metrics
+            || !valid_endpoint(endpoint, grant.traces)
+            || environment.len() > 64
+            || !environment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || authorization
+                .as_ref()
+                .is_some_and(|v| v.is_empty() || v.expose().contains(char::is_control))
+        {
+            return Err(invalid());
+        }
+        let id = if grant.traces {
+            DIRECT_TRACES
+        } else {
+            DIRECT_METRICS
+        };
+        let target = Target::Direct {
+            traces: grant.traces,
+            authorization,
+        };
+        let destination = Destination {
+            endpoint: endpoint.into(),
+            project: environment.into(),
+        };
+        self.subscribe(id, grant, target, destination, environment)
+    }
+    /// Settings must show the exact offer that was approved. Re-read the
+    /// endpoint from the live registration before starting a worker.
+    pub fn approve_exporter(&self, offer: &Offer, grant: Grant) -> Result<(), HostError> {
+        let id = &offer.module;
+        let entry = self.entry(id)?;
+        if !offer.allows(grant) || self.exporter_offer(id)?.as_ref() != Some(offer) {
+            return Err(invalid());
+        }
+        let running = lock(&entry.running);
+        let handler = running
+            .as_ref()
+            .and_then(|r| r.exporter.clone())
+            .ok_or_else(invalid)?;
+        let target = Target::Module(Box::new(ModuleRoute {
+            ctx: entry.ctx.clone(),
+            handler,
+            offer: offer.clone(),
+        }));
+        self.subscribe(id, grant, target, offer.destination.clone(), "")
+    }
+    fn subscribe(
+        &self,
+        id: &str,
+        grant: Grant,
+        target: Target,
+        destination: Destination,
+        environment: &str,
+    ) -> Result<(), HostError> {
+        let mut resource = self.telemetry.resource().clone();
+        resource.environment = (!environment.is_empty()).then(|| environment.into());
+        let fingerprint = self.telemetry.opaque(
+            id,
+            &serde_json::to_string(&(&destination, grant)).map_err(|_| invalid())?,
+        );
+        let mut r = lock(&self.telemetry.0.routes);
+        if r.closed {
+            return Err(invalid());
+        }
+        let queue = Queue::new(Worker {
+            target,
+            destination,
+            resource,
+            transport: self.shared.transport.clone(),
+            cancel: CancelToken::new(),
+            status: Status::default(),
+        })?;
+        r.generation += 1;
+        let generation = r.generation;
+        r.sinks.insert(
+            id.into(),
+            Subscription {
+                grant,
+                generation,
+                fingerprint,
+                sink: Sink::Queue(queue),
+            },
+        );
+        Ok(())
+    }
+}
+impl Telemetry {
+    pub fn health(&self, id: &str) -> Option<Health> {
+        match &lock(&self.0.routes).sinks.get(id)?.sink {
+            Sink::Queue(q) => Some(*lock(&q.status)),
+            _ => None,
+        }
+    }
+    pub fn route_ids(&self) -> Vec<String> {
+        lock(&self.0.routes)
+            .sinks
+            .values()
+            .map(|s| s.fingerprint.clone())
+            .collect()
+    }
+    pub fn stop_delivery(&self) {
+        lock(&self.0.routes).sinks.clear();
+    }
+    pub fn shutdown(&self) {
+        let mut sinks = {
+            let mut r = lock(&self.0.routes);
+            r.closed = true;
+            std::mem::take(&mut r.sinks)
+        };
+        let start = Instant::now();
+        for s in sinks.values_mut() {
+            if let Sink::Queue(q) = &mut s.sink {
+                q.finish()
+            }
+        }
+        for s in sinks.values() {
+            if let Sink::Queue(q) = &s.sink {
+                q.wait(start)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ModuleHostConfig, http::TransportResponse};
+    use factory_module_api::{
+        Capability, Module, ModuleContext, ModuleId, ModuleManifest, exporter::Contribution,
+        services::HttpError,
+    };
+    use serde_json::{Value, json};
+
+    struct ReceiverScript {
+        inbound: mpsc::Sender<(String, Value)>,
+        replies: Mutex<Vec<u16>>,
+    }
+    impl HttpTransport for ReceiverScript {
+        fn send(
+            &self,
+            method: HttpMethod,
+            url: &str,
+            headers: &BTreeMap<String, String>,
+            body: Option<&[u8]>,
+            timeout: Option<Duration>,
+        ) -> Result<TransportResponse, HttpError> {
+            assert_eq!(method, HttpMethod::Post);
+            assert_eq!(timeout, Some(TIMEOUT));
+            assert_eq!(headers["content-type"], "application/json");
+            let status = lock(&self.replies).pop().unwrap_or(200);
+            let bytes = body.unwrap();
+            assert!(!String::from_utf8_lossy(bytes).contains("private"));
+            self.inbound
+                .send((url.into(), serde_json::from_slice(bytes).unwrap()))
+                .unwrap();
+            let body = if status == 206 {
+                json!({"partialSuccess":{"rejectedSpans":"1"}})
+            } else {
+                json!({})
+            };
+            Ok(TransportResponse {
+                status,
+                headers: BTreeMap::new(),
+                body: Box::new(std::io::Cursor::new(body.to_string())),
+            })
+        }
+    }
+    struct TestModule(&'static str, mpsc::Sender<String>);
+    impl Module for TestModule {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::new(ModuleId::from_static(self.0), self.0, "1")
+                .with_capability(Capability::network(["example.com"]))
+                .with_exporter(Contribution {
+                    version: 1,
+                    traces: true,
+                    metrics: false,
+                    links: false,
+                })
+        }
+        fn exporter(&self) -> Option<Arc<dyn Exporter>> {
+            Some(Arc::new(Self(self.0, self.1.clone())))
+        }
+    }
+    impl Exporter for TestModule {
+        fn destination(&self, _: &ModuleContext) -> Result<Option<Destination>, ModuleError> {
+            Ok(Some(Destination {
+                endpoint: "https://example.com/export".into(),
+                project: self.0.into(),
+            }))
+        }
+        fn export(&self, _: &ModuleContext, batch: &Batch, cancel: &CancelToken) -> Ack {
+            let Record::Trace(data) = &batch.records[0] else {
+                unreachable!()
+            };
+            self.1.send(data.context.trace_id.clone()).unwrap();
+            if self.0 == "test.slow" {
+                cancel.wait_timeout(Duration::from_secs(10));
+            }
+            Ack::Delivered {}
+        }
+    }
+    fn traces() -> Grant {
+        Grant {
+            traces: true,
+            ..Grant::default()
+        }
+    }
+    #[test]
+    fn slow_module_does_not_block_retry_or_another_subscriber() {
+        let (tx, rx) = mpsc::channel();
+        let (slow_tx, slow) = mpsc::channel();
+        let (fast_tx, fast) = mpsc::channel();
+        let dir = tempfile::tempdir().unwrap();
+        let transport = ReceiverScript {
+            inbound: tx,
+            replies: Mutex::new(vec![200, 429]),
+        };
+        let host = ModuleHost::start(
+            ModuleHostConfig::new(dir.path()).with_transport(Arc::new(transport)),
+            vec![
+                Arc::new(TestModule("test.slow", slow_tx)),
+                Arc::new(TestModule("test.fast", fast_tx)),
+            ],
+        );
+        for id in ["test.slow", "test.fast"] {
+            host.set_module_enabled(id, true).unwrap();
+            let offer = host.exporter_offer(id).unwrap().unwrap();
+            host.approve_exporter(&offer, traces()).unwrap();
+        }
+        let endpoint = "http://127.0.0.1:4318/v1/traces";
+        host.direct_otlp(endpoint, "test", traces(), None).unwrap();
+        let mut run = host.telemetry.start(Operation::Run);
+        run.fields().content.prompt = Some("private".into());
+        let id = run.context().context.trace_id;
+        run.finish(Outcome::Success);
+        assert_eq!(slow.recv_timeout(TIMEOUT).unwrap(), id);
+        assert_eq!(fast.recv_timeout(TIMEOUT).unwrap(), id);
+        let first = rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(first.0, endpoint);
+        assert_eq!(
+            first.1["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"],
+            id
+        );
+        assert_eq!(first, rx.recv_timeout(TIMEOUT).unwrap());
+        assert_eq!(host.telemetry.health(DIRECT_TRACES).unwrap().retries, 1);
+        host.set_module_enabled("test.slow", false).unwrap();
+        let second = host.telemetry.start(Operation::Chat);
+        let chat = second.context().context.trace_id;
+        second.finish(Outcome::Success);
+        host.shutdown();
+        assert_eq!(fast.recv_timeout(TIMEOUT).unwrap(), chat);
+        assert!(slow.try_recv().is_err());
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn credentials_partial_success_and_redirects_do_not_replay() {
+        for status in [401, 403, 206, 307, 400] {
+            let (tx, rx) = mpsc::channel();
+            let dir = tempfile::tempdir().unwrap();
+            let transport = ReceiverScript {
+                inbound: tx,
+                replies: Mutex::new(vec![status]),
+            };
+            let host = ModuleHost::start(
+                ModuleHostConfig::new(dir.path()).with_transport(Arc::new(transport)),
+                vec![],
+            );
+            host.direct_otlp(
+                "https://example.com/v1/traces",
+                "",
+                traces(),
+                Some("private".into()),
+            )
+            .unwrap();
+            let root = host.telemetry.start(Operation::Run);
+            root.child(Operation::Step).finish(Outcome::Failure);
+            root.finish(Outcome::Success);
+            host.shutdown();
+            let spans =
+                &rx.recv_timeout(TIMEOUT).unwrap().1["resourceSpans"][0]["scopeSpans"][0]["spans"];
+            assert_eq!(spans[0]["parentSpanId"], spans[1]["spanId"]);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}

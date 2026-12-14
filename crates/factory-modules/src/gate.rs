@@ -39,6 +39,21 @@ impl Gate {
         })
     }
 
+    pub(crate) fn exporter(&self) -> bool {
+        self.manifest.contributions.exporter.is_some()
+    }
+    pub(crate) fn http_host(&self, url: &str) -> Result<String, HttpError> {
+        if self.exporter() {
+            crate::telemetry::endpoint_host(url)
+                .map(str::to_owned)
+                .ok_or_else(|| HttpError::Denied {
+                    reason: "Invalid exporter address.".into(),
+                })
+        } else {
+            https_host(url)
+        }
+    }
+
     pub(crate) fn external(&self) -> bool {
         self.external.is_some()
     }
@@ -169,7 +184,7 @@ impl<T: StorageService> StorageService for Gated<T> {
 
 impl<T: HttpService> HttpService for Gated<T> {
     fn get(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
-        let host = https_host(&request.url)?;
+        let host = self.gate.http_host(&request.url)?;
         self.gate
             .check(CapabilityRequest::Network { host: &host })
             .map_err(|reason| HttpError::Denied { reason })?;
@@ -177,7 +192,7 @@ impl<T: HttpService> HttpService for Gated<T> {
     }
 
     fn send(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
-        let host = https_host(&request.url)?;
+        let host = self.gate.http_host(&request.url)?;
         self.gate
             .check(CapabilityRequest::Network { host: &host })
             .map_err(|reason| HttpError::Denied { reason })?;

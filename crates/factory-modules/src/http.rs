@@ -247,7 +247,10 @@ impl HostHttpService {
     }
 
     fn check_host(&self, url: &str, record: &mut RequestLog) -> Result<String, HttpError> {
-        let host = https_host(url).inspect_err(|_| record.host = "-".into())?;
+        let host = self
+            .gate
+            .http_host(url)
+            .inspect_err(|_| record.host = "-".into())?;
         record.host = host.clone();
         self.gate
             .authorize(CapabilityRequest::Network { host: &host })
@@ -280,7 +283,7 @@ impl HostHttpService {
                 .send(method, &current, &headers, body, timeout)?;
             record.status = Some(response.status);
             let is_redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
-            if !is_redirect {
+            if !is_redirect || self.gate.exporter() {
                 return Ok((current, response));
             }
             if !matches!(response.status, 307 | 308) && method != HttpMethod::Get {

@@ -1,6 +1,9 @@
 //! Explicit operation context. No process-wide subscriber, ambient parent,
 //! provider dependencies or exporter calls on the producing thread.
+mod delivery;
+pub use delivery::{DIRECT_METRICS, DIRECT_TRACES, Health, valid_endpoint};
 mod exporters;
+mod otlp;
 pub use exporters::{Offer, endpoint_host};
 mod privacy;
 use crate::{clock::SharedClock, lock, log::ActiveRedactors};
@@ -36,7 +39,12 @@ struct Routes {
 struct Subscription {
     generation: u64,
     grant: Grant,
-    sink: Recording,
+    fingerprint: String,
+    sink: Sink,
+}
+enum Sink {
+    Recording(Recording),
+    Queue(delivery::Queue),
 }
 #[derive(Default, Clone)]
 pub struct Recording(Arc<Mutex<Vec<Record>>>);
@@ -138,7 +146,8 @@ impl Telemetry {
                 Subscription {
                     generation,
                     grant,
-                    sink: sink.clone(),
+                    fingerprint: self.opaque("sink", name),
+                    sink: Sink::Recording(sink.clone()),
                 },
             );
         }
@@ -146,11 +155,6 @@ impl Telemetry {
     }
     pub fn remove(&self, name: &str) {
         lock(&self.0.routes).sinks.remove(name);
-    }
-    pub fn shutdown(&self) {
-        let mut r = lock(&self.0.routes);
-        r.closed = true;
-        r.sinks.clear();
     }
     pub fn enabled(&self) -> bool {
         !lock(&self.0.routes).sinks.is_empty()
@@ -178,6 +182,7 @@ impl Telemetry {
             telemetry: self.clone(),
             area,
             inherited: None,
+            restricted: None,
             generation,
         }
         .open(op, None, start_ns)
@@ -193,6 +198,7 @@ pub struct Context {
     telemetry: Telemetry,
     area: Area,
     inherited: Option<Arc<Fields>>,
+    restricted: Option<Arc<Vec<String>>>,
     generation: u64,
 }
 impl std::fmt::Debug for Context {
@@ -238,16 +244,26 @@ impl Context {
             self.emit(Record::Metric(metric));
         }
     }
+    fn permits(&self, s: &Subscription) -> bool {
+        s.generation <= self.generation
+            && self
+                .restricted
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&s.fingerprint))
+    }
     fn emit(&self, record: Record) {
         let routes = lock(&self.telemetry.0.routes);
         for subscription in routes.sinks.values() {
-            if subscription.generation > self.generation {
+            if !self.permits(subscription) {
                 continue;
             }
             let mut grant = subscription.grant;
             grant.capture = grant.capture.intersect(routes.capture);
             if let Some(approved) = self.telemetry.approved(self.area, &record, grant) {
-                lock(&subscription.sink.0).push(approved)
+                match &subscription.sink {
+                    Sink::Recording(r) => lock(&r.0).push(approved),
+                    Sink::Queue(queue) => queue.send(approved),
+                }
             }
         }
     }
@@ -261,6 +277,9 @@ pub struct Span {
     data: Option<Box<SpanData>>,
 }
 impl Span {
+    pub fn restrict_routes(&mut self, ids: Vec<String>) {
+        self.parent.restricted = Some(Arc::new(ids));
+    }
     pub fn context(&self) -> Context {
         let mut context = self.parent.clone();
         let f = &self.data.as_ref().unwrap().fields;
@@ -301,10 +320,18 @@ impl Span {
     pub fn suspend(mut self) {
         self.data.take();
     }
+    pub fn finish_at(mut self, outcome: Outcome, end_ns: u64) {
+        self.close_at(outcome, end_ns)
+    }
     fn close(&mut self, outcome: Outcome) {
+        self.close_at(outcome, self.parent.telemetry.now_ns())
+    }
+    fn close_at(&mut self, outcome: Outcome, end_ns: u64) {
         if let Some(mut data) = self.data.take() {
             data.outcome = outcome;
-            data.end_ns = self.parent.telemetry.now_ns().max(data.start_ns);
+            data.end_ns = end_ns
+                .min(self.parent.telemetry.now_ns())
+                .max(data.start_ns);
             self.parent.emit(Record::Trace(data));
         }
     }

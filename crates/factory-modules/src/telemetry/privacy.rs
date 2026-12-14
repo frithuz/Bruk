@@ -67,10 +67,7 @@ impl Context {
         let r = lock(&self.telemetry.0.routes);
         r.sinks.values().any(|s| {
             let c = s.grant.capture.intersect(r.capture);
-            s.generation <= self.generation
-                && s.grant.traces
-                && c.permits(self.area, Operation::Turn)
-                && consent(c)
+            self.permits(s) && s.grant.traces && c.permits(self.area, Operation::Turn) && consent(c)
         })
     }
 }
@@ -79,6 +76,8 @@ impl Telemetry {
     pub fn set_capture(&self, capture: Capture) {
         let mut r = lock(&self.0.routes);
         if r.capture != capture {
+            // Queued records cannot be rewritten after a grant is narrowed.
+            r.sinks.retain(|_, s| matches!(s.sink, Sink::Recording(_)));
             r.capture = capture;
             r.generation += 1;
             let generation = r.generation;
@@ -153,6 +152,9 @@ impl Telemetry {
                 }
                 let mut s = span.clone();
                 let f = &mut s.fields;
+                if !c.tools && f.tool_kind.is_some() {
+                    return None;
+                }
                 if matches!(f.source, Some(Source::Native)) && !c.native
                     || matches!(f.source, Some(Source::Transcript)) && !c.transcript
                 {

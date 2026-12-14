@@ -261,7 +261,7 @@ pub(crate) struct Shared {
     secret_namespace: String,
     /// Permission questions waiting for people, across sessions.
     pub(crate) permissions: Arc<PermissionBroker>,
-    transport: Arc<dyn HttpTransport>,
+    pub(crate) transport: Arc<dyn HttpTransport>,
     picked_secrets: Option<Arc<dyn PickedSecrets>>,
     tool_path: Option<Arc<[PathBuf]>>,
     /// What Bruk's window registered for modules' views: where requests to draw one again go, and

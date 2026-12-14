@@ -144,6 +144,7 @@ impl ModuleHostSlot {
         let mut state = lock(&self.inner.state);
         state.starts += 1;
         if let HostState::Ready(host) = std::mem::replace(&mut state.host, HostState::Starting) {
+            host.telemetry.stop_delivery();
             state.replacing = Some(host);
         }
         HostStart(state.starts)
