@@ -416,6 +416,12 @@ pub struct NativeTrace {
 /// [`AgentProvider::open_session`](super::AgentProvider::open_session); every call can come from
 /// any thread.
 pub trait AgentSessionCallbacks: Send + Sync {
+    /// Whether this launch needs a native eligibility check. The host
+    /// still verifies consent and versions when the provider requests it.
+    fn native_trace_requested(&self) -> bool {
+        false
+    }
+
     /// Request only after checking effective policy and launch isolation.
     /// Pass the installed build versions. A refusal means host spans only.
     fn native_trace(

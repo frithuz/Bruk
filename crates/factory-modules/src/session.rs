@@ -905,6 +905,10 @@ impl HostCallbacks {
 }
 
 impl AgentSessionCallbacks for HostCallbacks {
+    fn native_trace_requested(&self) -> bool {
+        self.native.is_some()
+    }
+
     fn native_trace(
         &self,
         adapter: &str,
