@@ -439,6 +439,7 @@ fn query(app: &mut App, q: &str) {
 }
 
 fn check_results(app: &mut App, q: &str, limit: usize) {
+    assert_eq!(app.screen().input_text(SEARCH).unwrap(), Some(q));
     let expected = factory_manual::search(q, limit + 1);
     let mut selectors = expected
         .iter()
@@ -497,21 +498,25 @@ fn search_keeps_the_shared_order_and_query_across_visits() {
         check_results(&mut app, q, 8);
     }
     let q = "How do I retry a failed check?";
-    let hits = factory_manual::search(q, 8);
+    let start = app.screen().active_descendant(SEARCH).unwrap();
     app.press_key("down").unwrap();
+    assert_ne!(app.screen().active_descendant(SEARCH).unwrap(), start);
     app.press_key("up").unwrap();
-    for _ in 0..hits
-        .iter()
-        .position(|h| h.heading.id == "retry-step-on-a-failed-run")
-        .unwrap()
-    {
-        app.press_key("down").unwrap();
-    }
-    app.press_key("enter").unwrap();
-    assert!((80.0..740.0).contains(&heading_top(&app, "retry-step-on-a-failed-run")));
-    app.press("id:docs-hit-workflows/statecharts#failure-and-bounded-retries")
+    assert_eq!(app.screen().active_descendant(SEARCH).unwrap(), start);
+
+    let retry = "workflows#retry-step-on-a-failed-run";
+    app.highlight_to(SEARCH, &format!("id:docs-hit-{retry}"), 8)
         .unwrap();
-    assert!((80.0..740.0).contains(&heading_top(&app, "failure-and-bounded-retries")));
+    assert!(!app.screen().enabled("id:docs-back").unwrap());
+    app.press_key("enter").unwrap();
+    check_destination(&mut app, &format!("bruk://manual/{retry}"));
+    check_results(&mut app, q, 8);
+
+    let failure = "workflows/statecharts#failure-and-bounded-retries";
+    let row = format!("id:docs-hit-{failure}");
+    app.highlight_to(SEARCH, &row, 8).unwrap();
+    app.press(&row).unwrap();
+    check_destination(&mut app, &format!("bruk://manual/{failure}"));
     check_results(&mut app, q, 8);
     app.press_key("escape").unwrap();
     assert!(selected_topic(&app, "workflows/statecharts"));
@@ -556,15 +561,12 @@ fn paste_reference(app: &mut App, uri: &str) {
     app.press_key("enter").unwrap();
 }
 
-fn check_reference(app: &mut App, uri: &str) {
+fn check_destination(app: &mut App, uri: &str) -> &'static factory_manual::Page {
     app.press("id:docs-copy").unwrap();
     assert_eq!(app.screen().clipboard(), Some(uri));
     let Some(factory_manual::Link::Manual(page, heading)) = factory_manual::citation(uri) else {
         panic!("invalid reference {uri}");
     };
-    assert!(selected_topic(app, page.id));
-    Layout::of(app.screen())
-        .assert_inside(&format!("id:docs-topic-{}", page.id), "id:docs-contents");
     if let Some(h) = heading {
         let article = Layout::of(app.screen()).edges("id:docs-article");
         let top = heading_top(app, h.id);
@@ -573,6 +575,14 @@ fn check_reference(app: &mut App, uri: &str) {
             "{uri} at {top}"
         );
     }
+    page
+}
+
+fn check_reference(app: &mut App, uri: &str) {
+    let page = check_destination(app, uri);
+    assert!(selected_topic(app, page.id));
+    Layout::of(app.screen())
+        .assert_inside(&format!("id:docs-topic-{}", page.id), "id:docs-contents");
 }
 
 #[test]
