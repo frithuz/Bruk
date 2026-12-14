@@ -46,6 +46,12 @@ fn session_trace_spans_startup_and_refusal_recovery_on_a_worker() {
         assert_eq!(span.fields.content.reply, None);
     }
     assert_ne!(turn.fields.agent_id.as_deref(), Some("confidential"));
+    let denied = records
+        .iter()
+        .find(|s| s.operation == Operation::Permission)
+        .unwrap();
+    assert_eq!(denied.outcome, Outcome::Denied);
+    assert_eq!(denied.fields.turn_id, turn.fields.turn_id);
     assert_eq!(first.fields.acp_stop, Some(StopReason::Cancelled));
     assert_eq!(first.fields.attempt, Some(1));
     assert_eq!(first.outcome, Outcome::Refused);
@@ -146,4 +152,44 @@ fn session_trace_keeps_concurrent_prompts_under_their_own_roots() {
         assert_eq!(prompt.parent_id.as_ref(), Some(&turn.context.span_id));
         assert_eq!(start.parent_id, prompt.parent_id);
     }
+}
+
+#[test]
+fn session_trace_matches_repeated_tool_updates_and_structured_exit_per_prompt() {
+    let f = fixture(Agent::Antigravity, |turn| {
+        let code: i64 = turn.prompt_text().parse().unwrap();
+        turn.tool_call(json!({"toolCallId":"same","kind":"execute","title":"private","status":"in_progress","rawInput":{"command":"private"}}));
+        for status in ["pending", "in_progress", "completed", "completed"] {
+            turn.tool_call_update(json!({"toolCallId":"same","status":status,"rawOutput":{"exit_code":code,"stdout":"private"}}));
+        }
+        turn.message("worked around it");
+        FakeTurnEnd::end_turn()
+    });
+    let sink = f.host.telemetry.record("test");
+    let (session, _) = f.open(f.request(SandboxMode::WorkspaceWrite));
+    for code in ["7", "0"] {
+        let result = session
+            .prompt(PromptRequest::text(code), &CancelToken::new())
+            .unwrap();
+        assert_eq!(result.message_text, "worked around it");
+        assert_eq!(result.failure(), None);
+    }
+    let spans = sink.spans();
+    let tools: Vec<_> = spans
+        .iter()
+        .filter(|s| s.operation == Operation::Tool)
+        .collect();
+    let [failed, ok] = tools[..] else {
+        panic!("{tools:?}")
+    };
+    assert_eq!(failed.outcome, Outcome::Failure);
+    assert_eq!(failed.fields.exit_code, Some(7));
+    assert_eq!(ok.outcome, Outcome::Success);
+    assert_eq!(ok.fields.exit_code, Some(0));
+    assert_ne!(failed.fields.tool_id, ok.fields.tool_id);
+    for tool in tools {
+        assert!(spans.iter().any(|s| s.operation == Operation::Prompt
+            && Some(&s.context.span_id) == tool.parent_id.as_ref()));
+    }
+    assert!(!serde_json::to_string(&spans).unwrap().contains("private"));
 }

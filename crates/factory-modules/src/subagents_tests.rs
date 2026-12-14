@@ -242,6 +242,7 @@ impl SubagentLauncher for Launcher {
             &self.dir,
             SandboxMode::WorkspaceWrite,
         )
+        .with_model(child.subagent.id.clone())
         .with_bruk_tools(tools))
     }
 
@@ -277,6 +278,7 @@ impl SubagentLauncher for Launcher {
 }
 
 struct Fixture {
+    telemetry: crate::telemetry::Telemetry,
     _dir: tempfile::TempDir,
     seen: Arc<Seen>,
     launcher: Arc<Launcher>,
@@ -297,6 +299,7 @@ fn fixture(limit: u32, wait: Duration) -> Fixture {
         changes: Mutex::default(),
         waits: Mutex::default(),
     });
+    let telemetry = host.telemetry.clone();
     let subagents = Subagents::new(
         Arc::new(host),
         [
@@ -309,6 +312,7 @@ fn fixture(limit: u32, wait: Duration) -> Fixture {
     .with_wait_limit(wait);
     let tools = subagents.bruk_tools();
     Fixture {
+        telemetry,
         _dir: dir,
         seen,
         launcher,
@@ -1003,6 +1007,8 @@ fn the_parents_calls_of_bruks_tools_are_told_apart_however_its_agent_names_them(
         "mcp.bruk.wait_for_subagents",
         "bruk_delegate_to_test_writer",
         "mcp__bruk__wait_for_subagents",
+        "mcp_bruk_delegate_to_helper",
+        "mcp_bruk_wait_for_subagents",
     ] {
         assert!(
             is_subagent_tool_call(&ToolCall::new("t", title, ToolKind::Other)),
@@ -1063,4 +1069,60 @@ fn a_quiet_turn_names_the_subagents_that_went_quiet_with_it() {
         ),
         "Antigravity did nothing but wait for its subagents Reviewer (reviewer-1), Reviewer (reviewer-2) and Test writer (test-writer-1), which sent nothing for 500 ms"
     );
+}
+
+#[test]
+fn trace_overlapping_helpers_and_never_started_queue_entries() {
+    use crate::telemetry::{Operation, Outcome, Role};
+    let mut ids = Vec::new();
+    for root in [Operation::Chat, Operation::Run] {
+        let f = fixture(2, Duration::ZERO);
+        let sink = f.telemetry.record("test");
+        let parent = f.telemetry.start(root);
+        f.tools.handler.set_telemetry(Some(parent.context()));
+        let first = f.start("delegate_to_reviewer", "hold");
+        f.start("delegate_to_test_writer", "hold");
+        assert!(f.seen.wait_until(SURE, || lock(&f.seen.starts).len() == 2));
+        f.start("delegate_to_reviewer", "queued");
+        f.wait(&[&first]);
+        f.subagents.close(Duration::from_secs(1));
+        f.subagents.join_children();
+        let spans = sink.spans();
+        let find = |op| {
+            spans
+                .iter()
+                .filter(move |s| s.operation == op)
+                .collect::<Vec<_>>()
+        };
+        let children = find(Operation::Delegation);
+        assert_eq!(children.len(), 3);
+        assert!(
+            children
+                .iter()
+                .all(|c| c.parent_id.as_ref() == Some(&parent.context().context.span_id))
+        );
+        let queued = find(Operation::Queue);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].outcome, Outcome::Cancelled);
+        let turns = find(Operation::Turn);
+        assert_eq!(turns.len(), 2);
+        assert_ne!(
+            turns[0].fields.requested_model,
+            turns[1].fields.requested_model
+        );
+        for turn in turns {
+            assert_eq!(turn.fields.role, Some(Role::Child));
+            assert!(
+                children
+                    .iter()
+                    .any(|c| Some(&c.context.span_id) == turn.parent_id.as_ref()
+                        && c.fields.child_id == turn.fields.child_id)
+            );
+            assert_ne!(turn.fields.child_id, queued[0].fields.child_id);
+        }
+        let waits = find(Operation::ChildWait);
+        assert_eq!(waits[0].outcome, Outcome::Timeout);
+        ids.push(waits[0].fields.child_id.clone().unwrap());
+    }
+    assert_ne!(ids[0], ids[1]);
 }

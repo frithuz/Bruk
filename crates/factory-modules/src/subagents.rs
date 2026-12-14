@@ -74,6 +74,7 @@ use factory_types::{SubagentRef, SubagentStatus, SubagentWait, format_span};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::telemetry::{Context, Operation, Outcome, Role, Span};
 use crate::{
     BrukTool, BrukToolCall, BrukToolHandler, BrukTools, HostError, HostSession,
     MAX_BRUK_TOOL_CALL_SECS, ModuleHost, SessionEventSink, SessionRequest, TurnError, TurnOutcome,
@@ -222,10 +223,17 @@ impl ChildModels {
 pub fn is_subagent_tool_call(call: &ToolCall) -> bool {
     let is_ours = |tool: &str| tool.starts_with(START_TOOL_PREFIX) || tool == WAIT_TOOL;
     let title = call.title.trim();
-    let named = ["mcp__bruk__", "bruk: ", "mcp.bruk.", "bruk_", "bruk."]
-        .iter()
-        .find_map(|prefix| title.strip_prefix(prefix))
-        .is_some_and(|tool| is_ours(tool.trim()));
+    let named = [
+        "mcp__bruk__",
+        "mcp_bruk_",
+        "bruk: ",
+        "mcp.bruk.",
+        "bruk_",
+        "bruk.",
+    ]
+    .iter()
+    .find_map(|prefix| title.strip_prefix(prefix))
+    .is_some_and(|tool| is_ours(tool.trim()));
     let from_input = call.raw_input.as_ref().is_some_and(|input| {
         input.get("server").and_then(Value::as_str)
             == Some(factory_module_api::agent::BRUK_MCP_SERVER)
@@ -479,7 +487,46 @@ enum Phase {
     Done(ChildReport),
 }
 
+struct ChildTrace {
+    delegation: Span,
+    queue: Option<Span>,
+}
+
+impl ChildTrace {
+    fn new(parent: &Context, child: &SubagentChild, queued: bool) -> Self {
+        let mut delegation = parent.child(Operation::Delegation);
+        let fields = delegation.fields();
+        fields.role = Some(Role::Child);
+        fields.child_id = Some(
+            parent
+                .telemetry()
+                .opaque(&parent.context.span_id, &child.id),
+        );
+        fields.agent_id = Some(parent.telemetry().opaque("agent", &child.subagent.id));
+        fields.requested_model = None;
+        fields.configured_model = None;
+        let queue = queued.then(|| delegation.child(Operation::Queue));
+        Self { delegation, queue }
+    }
+
+    fn finish(mut self, report: &ChildReport) {
+        if let Some(queue) = self.queue {
+            queue.finish(Outcome::Cancelled);
+        }
+        self.delegation.fields().incomplete = report.tokens_unreported;
+        self.delegation.fields().active_ns = report.duration.map(|d| d.as_nanos() as u64);
+        self.delegation.finish(match report.outcome {
+            ChildOutcome::Finished => Outcome::Success,
+            ChildOutcome::Failed => Outcome::Failure,
+            ChildOutcome::Stopped => Outcome::Cancelled,
+            ChildOutcome::Refused => Outcome::Refused,
+        });
+    }
+}
+
 struct Child {
+    trace: Option<ChildTrace>,
+    telemetry_id: Option<String>,
     info: SubagentChild,
     phase: Phase,
     /// A wait has handed its report to the parent's agent.
@@ -523,6 +570,7 @@ impl State {
 
 struct Inner {
     parent: OnceLock<u64>,
+    prompt: Mutex<Option<Context>>,
     host: Arc<ModuleHost>,
     /// Each subagent under its start tool's name.
     subagents: Vec<(String, SubagentDef)>,
@@ -571,6 +619,7 @@ impl Subagents {
         Self {
             inner: Arc::new(Inner {
                 parent: OnceLock::new(),
+                prompt: Mutex::default(),
                 host,
                 subagents: start_tool_names(subagents),
                 limit: limit.max(1) as usize,
@@ -723,6 +772,7 @@ impl Subagents {
         drop(state);
         inner.changed.notify_all();
         for (child, report) in &given_up {
+            inner.finish_trace(child, report);
             log::warn!(target: "bruk::modules", "subagent.given_up parent={} id={}", self.inner.parent(), child.id);
             inner
                 .launcher
@@ -766,6 +816,10 @@ impl Subagents {
 struct Handler(Arc<Inner>);
 
 impl BrukToolHandler for Handler {
+    fn set_telemetry(&self, parent: Option<Context>) {
+        *lock(&self.0.prompt) = parent;
+    }
+
     fn set_parent(&self, session_key: u64) {
         let _ = self.0.parent.set(session_key);
     }
@@ -804,6 +858,17 @@ impl BrukToolHandler for Handler {
 }
 
 impl Inner {
+    fn finish_trace(&self, child: &SubagentChild, report: &ChildReport) {
+        let trace = lock(&self.state)
+            .children
+            .iter_mut()
+            .find(|c| c.info.id == child.id)
+            .and_then(|c| c.trace.take());
+        if let Some(trace) = trace {
+            trace.finish(report);
+        }
+    }
+
     fn parent(&self) -> u64 {
         self.parent.get().copied().unwrap_or_default()
     }
@@ -838,7 +903,14 @@ impl Inner {
                     began: Instant::now(),
                 }
             };
+            let mut trace = lock(&this.prompt)
+                .as_ref()
+                .map(|parent| ChildTrace::new(parent, &child, queued));
             state.children.push(Child {
+                telemetry_id: trace
+                    .as_mut()
+                    .and_then(|t| t.delegation.fields().child_id.clone()),
+                trace,
                 info: child.clone(),
                 phase,
                 delivered: false,
@@ -887,6 +959,15 @@ impl Inner {
     }
 
     fn run_child(self: Arc<Self>, child: &SubagentChild) {
+        let queue = lock(&self.state)
+            .children
+            .iter_mut()
+            .find(|c| c.info.id == child.id)
+            .and_then(|c| c.trace.as_mut())
+            .and_then(|trace| trace.queue.take());
+        if let Some(queue) = queue {
+            queue.finish(Outcome::Success);
+        }
         let began = Instant::now();
         self.launcher.on_change(child, ChildChange::Started);
         let cancel = match lock(&self.state).child(&child.id).map(|c| &c.phase) {
@@ -929,6 +1010,11 @@ impl Inner {
         // Read-only on an agent that doesn't enforce it, it works in a throwaway copy named after
         // it, which its session's events, task and reply see nothing of.
         request.subagent_id = Some(child.id.clone());
+        request.agent_id = Some(child.subagent.id.clone());
+        request.telemetry = lock(&self.state)
+            .child(&child.id)
+            .and_then(|c| c.trace.as_ref())
+            .map(|trace| trace.delegation.context());
         self.run_session(child, request, cancel)
     }
 
@@ -1039,6 +1125,7 @@ impl Inner {
             log::info!(target: "bruk::modules", "subagent.ended_after_close parent={parent} id={}", child.id);
             return;
         }
+        this.finish_trace(child, &report);
         this.launcher
             .on_change(child, ChildChange::Finished(&report));
         let next = {
@@ -1132,6 +1219,7 @@ impl Inner {
             );
         }
         for (child, report) in &queued {
+            self.finish_trace(child, report);
             self.launcher
                 .on_change(child, ChildChange::Finished(report));
         }
@@ -1148,6 +1236,9 @@ impl Inner {
     /// The wait tool: returns once a child among `ids` whose report the parent's agent hasn't
     /// had finishes, every one of them has, the wait limit passes, or the call is cancelled.
     fn wait(this: &Arc<Self>, arguments: &Value, cancel: &CancelToken) -> String {
+        let mut span = lock(&this.prompt)
+            .as_ref()
+            .map(|p| p.child(Operation::ChildWait));
         let asked = wanted_ids(arguments);
         let deadline = Instant::now() + this.wait;
         // The call being cancelled wakes the wait. Registered before the state is locked here: a
@@ -1173,6 +1264,12 @@ impl Inner {
         } else {
             asked
         };
+        if let Some(wait) = &mut span
+            && let [id] = ids.as_slice()
+            && let Some(child) = state.child(id)
+        {
+            wait.fields().child_id = child.telemetry_id.clone();
+        }
         let ready = |state: &State| {
             let mut fresh = false;
             let mut all_done = true;
@@ -1209,17 +1306,33 @@ impl Inner {
         }
         // Nobody hears the answer: the reports wait for the next call.
         if cancel.is_cancelled() {
+            drop(state);
+            if let Some(span) = span {
+                span.finish(Outcome::Cancelled);
+            }
             return String::new();
         }
         // A child found the agent signed out: no report, which the agent might work around, but
         // that its turn is ending (BRUK-126). Nothing was handed over, so nothing is said.
         if let Some(found) = &state.signed_out {
-            return signed_out_answer(found);
+            let message = signed_out_answer(found);
+            drop(state);
+            if let Some(span) = span {
+                span.finish(Outcome::Failure);
+            }
+            return message;
         }
         // Nothing new and nothing left to come: give the reports again rather than nothing.
         let (fresh, all_done) = ready(&state);
         let (text, waited) = answer(&mut state, &ids, !fresh && all_done);
         drop(state);
+        if let Some(span) = span {
+            span.finish(if fresh || all_done {
+                Outcome::Success
+            } else {
+                Outcome::Timeout
+            });
+        }
         this.launcher.on_wait(&waited);
         text
     }

@@ -58,6 +58,7 @@ use crate::{
 };
 
 mod observation;
+mod tools;
 use crate::telemetry::{Context, Operation, Outcome, Span};
 use observation::SessionTrace;
 
@@ -694,6 +695,7 @@ impl std::error::Error for TurnError {
 struct CallbackState {
     redactor: EventRedactor,
     acp_stop: Option<StopReason>,
+    tools: Option<tools::Calls>,
     refusals: Vec<Refusal>,
     /// The latest [`UsageScope::Turn`] report of the prompt that is running.
     turn_usage: Option<UsageReport>,
@@ -751,6 +753,9 @@ struct CopyPaths {
 impl HostCallbacks {
     fn emit_locked(&self, state: &mut CallbackState, event: AgentEvent) {
         for event in state.redactor.event(event) {
+            if let Some(calls) = &mut state.tools {
+                calls.event(&event);
+            }
             self.deliver(event);
         }
     }
@@ -800,12 +805,15 @@ impl HostCallbacks {
 
     /// Starts a turn: closes off whatever arrived since the last one, so the turn's reply text
     /// is only its own, and forgets the tool calls the last one left running.
-    fn begin_turn(&self) {
+    fn begin_turn(&self, parent: Context) {
         self.stopping.store(false, Ordering::SeqCst);
         self.activity.forget_calls(self.session_key);
         let mut state = lock(&self.state);
         state.refusals.clear();
         state.acp_stop = None;
+        if parent.telemetry().enabled() {
+            state.tools = Some(tools::Calls::new(parent));
+        }
         state.turn_usage = None;
         self.close_streams_locked(&mut state);
     }
@@ -825,18 +833,33 @@ impl HostCallbacks {
 
     /// Flushes the streams and returns the turn's reply text, its refusals, and the last
     /// turn usage it reported.
-    fn finish_turn(&self) -> (String, Vec<Refusal>, Option<UsageReport>) {
+    fn finish_turn(
+        &self,
+        cancelled: bool,
+    ) -> (
+        String,
+        Vec<Refusal>,
+        Option<UsageReport>,
+        Option<StopReason>,
+    ) {
         let mut state = lock(&self.state);
         let (events, text) = state.redactor.finish_turn();
         for event in events {
             self.deliver(event);
         }
         self.flush_paths();
-        (
+        let calls = state.tools.take();
+        let result = (
             self.shown(&text),
             std::mem::take(&mut state.refusals),
             state.turn_usage.take(),
-        )
+            state.acp_stop.take(),
+        );
+        drop(state);
+        if let Some(calls) = calls {
+            calls.finish(cancelled);
+        }
+        result
     }
 
     fn mcp_failed(&self, server: &str, message: Option<&str>) {
@@ -930,7 +953,11 @@ impl AgentSessionCallbacks for HostCallbacks {
         } else {
             request
         };
-        match policy::rule(&request, &self.policy) {
+        let mut wait = lock(&self.state)
+            .tools
+            .as_ref()
+            .map(|calls| calls.permission(&request));
+        let decision = match policy::rule(&request, &self.policy) {
             Ruling::Answer(decision, reason) => {
                 if let Some(reason) = reason {
                     self.refused(&request, "policy", reason);
@@ -949,8 +976,23 @@ impl AgentSessionCallbacks for HostCallbacks {
                 }
                 decision
             }
-            Ruling::Ask { subject } => self.ask(&request, &subject),
+            Ruling::Ask { subject } => self.ask(&request, &subject, &mut wait),
+        };
+        if let Some(wait) = wait {
+            wait.finish(match &decision {
+                PermissionDecision::Selected { option_id }
+                    if request
+                        .options
+                        .iter()
+                        .any(|o| o.id == *option_id && o.kind.allows()) =>
+                {
+                    Outcome::Success
+                }
+                PermissionDecision::Cancelled if self.stops_asking() => Outcome::Cancelled,
+                _ => Outcome::Denied,
+            });
         }
+        decision
     }
 }
 
@@ -1068,6 +1110,9 @@ impl HostCallbacks {
             &mut state,
             AgentEvent::warning(format!("Bruk refused \u{201c}{title}\u{201d}: {reason}.")),
         );
+        if let Some(calls) = &mut state.tools {
+            calls.deny(&request.tool_call_id);
+        }
         state.refusals.push(Refusal {
             tool_call_id: request.tool_call_id.clone(),
             title,
@@ -1079,7 +1124,12 @@ impl HostCallbacks {
     /// Asks people whether `request` may go ahead once, and waits for the answer. Allowed, it
     /// gets the agent's "allow once" option; denied, timed out or with nobody to ask, it's
     /// refused; withdrawn (Stop, or the session closing), it's cancelled.
-    fn ask(&self, request: &PermissionRequest, subject: &str) -> PermissionDecision {
+    fn ask(
+        &self,
+        request: &PermissionRequest,
+        subject: &str,
+        permission: &mut Option<Span>,
+    ) -> PermissionDecision {
         let Some(prompter) = self.prompter.as_ref() else {
             self.refused(
                 request,
@@ -1142,6 +1192,14 @@ impl HostCallbacks {
             prompter.show(&prompt);
             self.permissions.wait(&id, self.permission_timeout)
         };
+        if let Some(wait) = permission.take() {
+            wait.finish(match settled {
+                PromptSettled::Allowed => Outcome::Success,
+                PromptSettled::Denied => Outcome::Denied,
+                PromptSettled::TimedOut => Outcome::Timeout,
+                PromptSettled::Withdrawn => Outcome::Cancelled,
+            });
+        }
         prompter.settled(&id, settled);
         log::info!(
             target: "bruk::modules",
@@ -1742,7 +1800,10 @@ impl HostSession {
             let mut attempt = operation.child(Operation::Prompt);
             attempt.fields().attempt = Some(outcome.recovery_prompts + 1);
             observation::capture_prompt(&mut attempt, &request, &inner.callbacks);
-            inner.callbacks.begin_turn();
+            inner.callbacks.begin_turn(attempt.context());
+            if let Some(handler) = &inner.callbacks.bruk_handler {
+                handler.set_telemetry(Some(attempt.context()));
+            }
             let watch = inner
                 .agent
                 .ctx
@@ -1755,9 +1816,17 @@ impl HostSession {
                 drop(watch);
                 inner.callbacks.stop_questions();
             }
-            let (text, refusals, reported_usage) = inner.callbacks.finish_turn();
-            attempt.fields().acp_stop = lock(&inner.callbacks.state).acp_stop;
-            operation.fields().acp_stop = attempt.fields().acp_stop;
+            if let Some(handler) = &inner.callbacks.bruk_handler {
+                handler.set_telemetry(None);
+            }
+            let cancelled = cancel.is_cancelled()
+                || inner.stop_requested.load(Ordering::SeqCst)
+                || result
+                    .as_ref()
+                    .is_ok_and(|turn| turn.stop_reason == StopReason::Cancelled);
+            let (text, refusals, reported_usage, wire) = inner.callbacks.finish_turn(cancelled);
+            attempt.fields().acp_stop = wire;
+            operation.fields().acp_stop = wire;
             if attempt.context().captures(|c| c.replies) {
                 attempt.fields().content.reply = Some(text.clone());
             }
@@ -2356,6 +2425,7 @@ impl ModuleHost {
             state: Mutex::new(CallbackState {
                 redactor: EventRedactor::new(redactor),
                 acp_stop: None,
+                tools: None,
                 refusals: Vec::new(),
                 turn_usage: None,
             }),

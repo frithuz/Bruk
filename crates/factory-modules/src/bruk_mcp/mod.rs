@@ -101,6 +101,9 @@ pub trait BrukToolHandler: Send + Sync {
     /// Identifies the parent session in diagnostics before the first tool call.
     fn set_parent(&self, _session_key: u64) {}
 
+    /// Parent for calls started during this prompt. Never forwarded to the relay.
+    fn set_telemetry(&self, _parent: Option<crate::telemetry::Context>) {}
+
     fn call(&self, call: &BrukToolCall, cancel: &CancelToken) -> Result<String, String>;
 
     /// Whether work the calls started still runs without the agent: subagents that haven't
