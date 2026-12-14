@@ -48,6 +48,14 @@ class Conformance(unittest.TestCase):
         report = self.check_peer(NOTES)
         self.assertEqual(self.check_peer(RUST, "--executable", self.debug / "notes"), report)
 
+    def test_author_walkthrough(self):
+        with tempfile.TemporaryDirectory() as temp:
+            subprocess.run(
+                ["python3", RUST / "package.py", temp], check=True, timeout=60,
+                env=dict(os.environ, CARGO_NET_OFFLINE="true"),
+            )
+            self.check_peer(Path(temp) / "acme.greeting", "--scenario", RUST / "greeting/scenario.json")
+
     def test_callback_and_cancellation(self):
         args = [PROBE, "--scenario", PROBE / "scenario.json"]
         report = self.check_peer(*args)

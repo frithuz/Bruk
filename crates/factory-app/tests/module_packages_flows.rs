@@ -76,6 +76,50 @@ fn state(home: &Path) -> Option<ExternalState> {
         .unwrap()
 }
 
+// Follow the author guide with the actual standalone Rust executable, its
+// resource and ZIP. Each profile gets its own database and installation.
+#[test]
+fn packaged_greeting_uses_the_name_saved_in_each_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("packages");
+    assert!(
+        Command::new("python3")
+            .args(["-I", "../../examples/native-module/package.py"])
+            .arg(&out)
+            .env("CARGO_NET_OFFLINE", "true")
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (package, name) in [("acme.greeting.zip", "Ada"), ("acme.greeting", "Lin")] {
+        let home = temp.path().join(name);
+        fs::create_dir(&home).unwrap();
+        enable_demo_mode_in_db(&home.join("factory.db"));
+        let mut app = modules(&home);
+        app.on_pick_paths(vec![out.join(package)]).unwrap();
+        app.press(INSTALL).unwrap();
+        let approve = "id:prefs-module-acme-greeting-approve";
+        let input = "id:prefs-module-acme-greeting-setting-name";
+        app.wait_for_within(approve, WAIT).unwrap();
+        assert!(app.shows("Keep settings"));
+        assert!(!app.screen().matches(input).unwrap());
+        app.press(approve).unwrap();
+        app.wait_for_within(input, WAIT).unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("World"));
+        app.clear(input).unwrap();
+        app.type_text(input, name).unwrap();
+        app.press(&format!("{input}-save")).unwrap();
+        app.press_window_close("preferences").unwrap();
+        app.press_key("mod+k").unwrap();
+        let command = "id:palette-module-acme-greeting-acme-greeting-greet";
+        app.wait_for(command).unwrap();
+        assert!(app.shows("Show greeting"));
+        app.press(command).unwrap();
+        app.wait_for_within(&format!("Hello, {name}!"), WAIT)
+            .unwrap();
+    }
+}
+
 #[test]
 fn reviewing_a_local_package_and_declining_it_never_starts_the_executable() {
     let temp = tempfile::tempdir().unwrap();

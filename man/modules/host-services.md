@@ -1,10 +1,13 @@
 # Host services
 
-A module reaches the machine only through the services on its context. It doesn't start processes
-with `std::process::Command`, open network connections, read the Keychain, or open Bruk's
-database. Bruk applies the same rules to everything that goes through the services: processes run
-in their own process group and stop with Stop, at their deadline or when Bruk quits, downloads are
-verified before they land, secrets are removed from log lines.
+Use the services on your module context for processes, network access, storage and credentials.
+Bruk checks each request against your approved [capabilities](manifest.md). It can stop managed
+process groups on cancellation, timeout or quit, verify downloads and redact known secrets
+from logs. Never log credentials or read Bruk's database directly.
+
+These checks cover calls to Bruk. Your executable runs with your user's operating system
+privileges. Direct access to files or the network bypasses Bruk's services. Bruk also decides
+[agent tool permissions](agent-providers/sessions.md) separately from a module's grants.
 
 | Service | Methods |
 |---|---|
@@ -76,9 +79,9 @@ let spec = match ctx.secrets().get("anthropic-api-key")? {
 };
 ```
 
-**Storage.** `data_dir` is kept until the module is removed; `cache_dir` may be cleared by Bruk at
-any time. Both are created on first use. `create_temp_dir` makes a new, empty folder in the
-module's own scratch area, its name starting with the prefix given.
+**Storage.** Bruk creates `data_dir` and `cache_dir` on first use. Uninstalling a package leaves
+the module's data in the profile. Bruk may clear the cache at any time. `create_temp_dir`
+makes a new, empty folder in the module's own scratch area with the prefix you supplied.
 
 **HTTP requests.** `get` fetches JSON or text; `send` (since 0.2) sends any method with a body,
 for an API that's written to, such as an issue tracker's. URLs are `https://` only. Every host

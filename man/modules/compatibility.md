@@ -1,13 +1,33 @@
 # Compatibility
 
-- The crate follows semver, and each manifest records the `ApiVersion` it was built against. Bruk
-  loads a module when the major versions match and the module's minor version isn't newer than
-  Bruk's. This check applies to the manifest. During 0.x a minor version can change Rust trait
-  signatures, so check the implementation when rebuilding a module.
-- Types that may grow are `#[non_exhaustive]`. Build structs with their constructor and `with_*`
-  setters rather than struct literals, and give every `match` on an API enum a wildcard arm.
-- Every type that crosses the boundary is `Serialize + Deserialize`, and new fields have defaults,
-  so the same API can later be offered to modules running in their own process.
+## Standalone modules
+
+Bruk checks [`module.json`](manifest.md#native-package-layout) before it runs the executable.
+The [startup exchange](protocol.md#before-registration) repeats those checks against the
+program's `module.hello` reply. Keep these versions separate.
+
+| Version | What Bruk checks |
+| --- | --- |
+| Native protocol (`protocol`) | Both sides must offer the same major version. They use the lower minor version. For example, offers of 1.2 and 1.0 select 1.0. |
+| Module API (`manifest.api_version`) | Majors must match and Bruk must support at least the requested minor. A host offering API 0.6 accepts 0.5 and 0.6 but refuses 0.7. |
+| Module package (`manifest.version`) | You choose this version for your release. It must match the one your executable reports. |
+| [Rust SDK](crate.md#standalone-executable) | The SDK release identifies your build dependency. Bruk negotiates the protocol and checks the API independently of the SDK and app releases. |
+
+Protocol minor releases can add compatible fields and features. Breaking changes require
+a new major. Use only features both sides offer. List each mandatory feature in both
+`features` and `required_features`. If Bruk lacks one, it refuses the package.
+
+If Settings › Modules reports a declaration mismatch, compare the protocol, both feature
+lists and the entire manifest in the packaged file with the reply. Only `entrypoint` belongs
+exclusively to the package. Rebuild and package both files together, then run the
+[conformance checks](testing.md#check-a-standalone-program) on that copy.
+
+## Rust API
+
+`ModuleManifest::new` records `API_VERSION`. During 0.x a minor release can change Rust
+trait signatures, so check your implementations when rebuilding. Use constructors and
+`with_*` setters for `#[non_exhaustive]` structs and a wildcard arm when matching
+non-exhaustive enums.
 
 ## Module API 0.6
 

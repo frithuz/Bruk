@@ -1,46 +1,47 @@
 # How Bruk loads a module
 
-1. Bruk calls `Module::manifest`, checks it with `ModuleManifest::validate`, and checks its API
-   version against its own (`ApiVersion::check_supports`). A module that fails either, or whose id
-   another module already uses, isn't loaded. Keep `manifest` cheap, and return the same manifest
-   every time.
-2. It calls `Module::init` once, with a `ModuleContext`. The context carries the module's id,
-   facts about the host (`HostInfo`: Bruk's version, the module API version it offers, the OS and
-   architecture) and the host services. It is cheap to clone, so keep a copy if the module needs it
-   later.
-3. It asks for each contribution point the module contributes to: `Module::agent_providers`,
-   `Module::settings_handler`, `Module::definitions`, `Module::issue_sources`,
-   `Module::step_handlers`, `Module::command_handler` and `Module::view_provider`. What they
-   return has to match the manifest's `contributions`: exactly the agent provider ids it lists, a
-   settings handler exactly when it lists a settings pane (`with_settings_pane()`), exactly the
-   definitions it lists (`with_definitions(...)`), exactly the issue sources and step types it
-   lists (`with_issue_source(...)`, `with_step_type(...)`), a command handler exactly when it
-   lists commands (`with_command(...)`), and a view provider exactly when it lists views
-   (`with_view(...)`). No other module may already provide one of its agents or issue sources.
-   Menu, toolbar and status bar items are data in the manifest alone. When `init` fails, or what
-   the module returns doesn't match (Bruk then calls `Module::shutdown`), the module isn't loaded,
-   and Settings › Modules lists it under *Didn't load* with the reason.
-4. When Bruk quits, it closes every session still open and then calls `Module::shutdown`. Turning
-   the module off calls it too, once nothing of the module's is running (see below), and clears the
-   module's Inbox › Setup items.
+For a local package, Bruk reads [`module.json`](manifest.md) without running the program.
+It checks the package layout, ID, protocol and module API compatibility. Before each launch,
+including a restart, Bruk checks that this profile has [approved the request](managing.md)
+and that the module is on. Each running copy of Bruk starts one process per active local
+module, with the package folder as its working directory. Save persistent files in
+[module storage](host-services.md) so replacing the package leaves them intact.
 
-People can turn any module off in Settings › Modules, where Bruk lists each module with its
-version, description, the capabilities it asks for and what it contributes. A module that is off
-is still checked as far as its manifest when Bruk starts, but isn't initialised, and contributes
-nothing: its agents can't run (a new run of a workflow with a step that asks for one doesn't start,
-a run already going stops before its next step until it's resumed, and a chat with one is frozen)
-and leave Settings › Providers and a new chat's agent picker, its settings pane isn't shown, its
-definitions aren't in any project's catalog, its issue sources aren't offered, its step types
-aren't in the palette, and its commands, menu items, toolbar items, status bar items and views
-leave the window. Turning it on runs steps 2 and 3, and leaves it off, saying why, when they fail;
-turning it off runs step 4, and Bruk refuses while one of its agents has a session open or is
-opening one, installing or signing in, or one of its steps, issue source calls (a sync, say),
-commands, views or settings pane actions is running. Its settings are kept either way, and Bruk
-remembers the choice in `bruk.db`.
+## From discovery to registration
 
-Every call into a module also gets the `ModuleContext`, so most modules never store it.
+Built-in modules use the Rust API directly. For a standalone Rust program the SDK calls
+the same methods during the [protocol handshake](protocol.md#before-registration).
 
-Calls come from Bruk's worker threads, never from the UI thread, and can come from several threads
-at once. Traits are synchronous: block in them as needed, and check the `CancelToken` a long call
-is given. A panic in a call is caught and becomes an error ("the module panicked while …"), so one
-module can't take Bruk down.
+1. **Declare.** Keep `Module::manifest` cheap and return the same manifest every time. Bruk
+   checks it with `ModuleManifest::validate` and checks the API with
+   `ApiVersion::check_supports`. For a local package, the `module.hello` reply must match
+   the reviewed manifest, protocol and features. A mismatch stops startup before the
+   module can call host services.
+2. **Initialize.** Bruk calls `Module::init` once per activation. For a local module this
+   happens during `module.init`. The `ModuleContext` includes the module ID, host services
+   and `HostInfo` with Bruk's version, module API, OS and architecture. The context is
+   cheap to clone. Use the context supplied for each call to get the right scope.
+3. **Register.** Return exactly the agents, definitions, issue sources and step types
+   declared in `contributions` from `Module::agent_providers`, `Module::definitions`,
+   `Module::issue_sources` and `Module::step_handlers`. Provide a `settings_handler`,
+   `command_handler` or `view_provider` exactly when declaring a settings pane, commands
+   or views respectively. Menu, toolbar and status bar items live in the manifest.
+   Agent and issue source IDs must be unique across active modules. Bruk publishes all
+   contributions together. If initialization or registration fails, Settings › Modules
+   shows the reason and none of that module's contributions appear.
+
+Calls can arrive concurrently on worker threads. Rust methods are synchronous. Check the
+`CancelToken` during long calls. If a local module loses its connection, discard all session
+and process handles. A fresh connection starts with a new handshake.
+
+## Shutdown and restart
+
+Bruk refuses to turn off, replace or uninstall a module while it has active work.
+On a normal shutdown Bruk closes sessions and requests `Module::shutdown`. Clean up
+promptly. Bruk limits the wait and can terminate an unresponsive executable. It cancels
+pending restarts when you turn the module off, replace it, uninstall it, reset Bruk or quit.
+
+After an unexpected disconnect, Bruk withdraws the contributions and may
+[restart the module](managing.md#when-a-local-module-stops-responding). Never replay a
+request on reconnect. A lost reply can leave a write uncertain. See
+[Verifying an interrupted operation](verification.md) for how a module can help recover it.

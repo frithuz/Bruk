@@ -2,17 +2,20 @@
 
 ## Standalone executable
 
-Add the SDK from a Bruk checkout to your executable's dependencies. Keep the checkout
-at a single revision so the SDK, wire contract and module API stay compatible.
+Follow [Build a standalone module](standalone.md) to package a Rust command and settings
+pane. For an existing executable, add the [Rust SDK](../../crates/factory-module-sdk/src/lib.rs)
+from a neighbouring Bruk checkout. Use one revision for the SDK, protocol and module API.
 
 ```toml
 [dependencies]
 factory-module-sdk = { path = "../Bruk/crates/factory-module-sdk" }
 ```
 
-The SDK re-exports its matching module API as `factory_module_sdk::api`. Implement
-`api::Module` and pass the instance to `run`. An existing module can keep its direct
-dependency on the same checkout's `crates/factory-module-api`.
+The SDK re-exports the [module API](../../crates/factory-module-api/src/lib.rs) as
+`factory_module_sdk::api`. Implement `api::Module` and pass your module to `run`. If a
+[contribution guide](README.md#contribution-guides) imports `factory_module_api`, add
+`use factory_module_sdk::api as factory_module_api;` or keep a direct dependency on that
+checkout's `crates/factory-module-api`.
 
 ```rust
 fn main() -> Result<(), factory_module_sdk::RpcError> {
@@ -20,11 +23,16 @@ fn main() -> Result<(), factory_module_sdk::RpcError> {
 }
 ```
 
-See the [standalone Notes example](../../examples/native-module/src/main.rs) and its
-[package manifest](../../examples/native-module/module.json). Run
-`python3 scripts/test-native-sdk.py` in a Bruk checkout with dependencies installed
-to build it offline and exercise the [handshake](protocol.md#before-registration).
-Use stderr for diagnostics. The SDK owns stdin and stdout until shutdown.
+The SDK handles the [handshake](protocol.md#before-registration), requests, callbacks and
+shutdown. Reserve stdin and stdout for the SDK. Send diagnostics to stderr. For optional
+protocol features such as [operation verification](verification.md#offering-a-verifier-from-a-local-module),
+use `run_with_features` and match both feature lists in `module.json`.
+
+See the [Notes example](../../examples/native-module/src/main.rs) and its
+[package manifest](../../examples/native-module/module.json). With the example's Cargo
+dependencies cached, run `python3 scripts/test-native-sdk.py` in the Bruk checkout to build
+and test it offline. Use the [conformance checks](testing.md#check-a-standalone-program)
+on your own package.
 
 ## Built-in module library
 
@@ -45,13 +53,12 @@ toml.workspace = true
 tempfile.workspace = true
 ```
 
-A module crate may depend on `factory-module-api`, on shared libraries that themselves depend only
-on it (`factory-acp`), and on external crates. It never depends on another `factory-*` crate,
-Bruk's UI crates included, in any dependency table, dev-dependencies included; CI checks this
-(`scripts/check-module-boundaries.py`). Everything a module needs from Bruk comes through the
-API.
+A built-in module crate may depend on `factory-module-api`, shared libraries that depend
+only on it (`factory-acp`) and external crates. Keep other `factory-*` crates, including Bruk's
+UI, out of all dependency tables, even development dependencies.
 
-The crate's root implements `Module`:
+The crate's root implements `Module`. Here is a simplified example from the
+[Codex module](../../crates/factory-module-codex/src/lib.rs).
 
 ```rust
 use std::sync::Arc;

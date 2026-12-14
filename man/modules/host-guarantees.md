@@ -1,7 +1,10 @@
 # What Bruk does for every module
 
-The module host (`crates/factory-modules`) does this for built-in modules and will do the same for
-modules from outside Bruk:
+Bruk applies the same rules to built-in and local modules when they use
+[host services](host-services.md) or submit agent permission requests. **A local module
+runs with the user's operating system privileges.** It can open files, use the network
+and start programs independently. Bruk's checks apply only to work it handles. Review
+[the program and its requested access](managing.md#installing-a-local-module) before approval.
 
 - **Views.** Bruk checks every document a module draws before showing it, removes live secrets
   from it, and shows it in a card (or a sidebar group) with the module's badge, wherever the module
@@ -26,9 +29,9 @@ modules from outside Bruk:
   sent outside a turn, like a reopened session's replayed history, is closed off once the session
   has opened and before each turn, so it shows right away and is never stored as part of a turn's
   reply.
-- **Permission policy.** Bruk answers every permission request from the session's `SandboxMode`,
-  its tool lists and the project's network policy, and only ever with an "allow once" or "reject
-  once" option:
+- **Agent permission policy.** When an agent asks to use a tool, Bruk checks the session's
+  `SandboxMode`, its tool lists and the project's network policy. It can only answer
+  "allow once" or "reject once".
 
   | Mode | Allowed | Asked about | Refused |
   |---|---|---|---|
@@ -112,7 +115,7 @@ modules from outside Bruk:
   options a step or chat doesn't set come from the agent's settings page, project values over global
   ones. An effort the page's `reasoning_effort` choice doesn't offer moves to the nearest level it
   does, with a warning. Stop calls `AgentSession::cancel`, and if the turn hasn't ended after a
-  grace period (5 s), the host stops every process the module started with the session's
+  grace period (5 s), the host stops every process started through Bruk with the session's
   environment; closing a session stops them too. A turn that sends no event other than a `Usage`
   report for the project's step timeout, not counting the time a permission question waits for a
   person nor, for up to twice the timeout, the time one of its tool calls runs (from
@@ -123,27 +126,29 @@ modules from outside Bruk:
   the same way, grace period and all. Send
   events as the turn goes, and end a cancelled turn promptly with `StopReason::Cancelled` and what
   it used.
-- **Process containment.** Every process a module starts runs in its own process group and
-  session, and is stopped on Stop, at its deadline, and when Bruk quits. Its environment is built
-  from scratch: `MINIMAL_ENV_VARS` and the module's own variables, plus, for
-  `ProcessEnvMode::Session`, the project's variables, its "Agent and steps" secrets and
-  `SSH_AUTH_SOCK`, and in place of Bruk's own `PATH` the login shell's, when the project
-  inherits it (a `PATH` among the project's variables or the module's own wins). Nothing else is
-  inherited, Bruk's own credentials (`GH_TOKEN`, `OP_*`, secrets
-  the project excludes) are always removed, and `HOME` is always the user's real home folder,
-  because agents find their Keychain items through it.
+- **Managed processes.** Bruk starts a local module in its own process group and session
+  with only `MINIMAL_ENV_VARS`. It supervises that process separately from children launched
+  through `ctx.process()`. Each such child has its own group and session. Bruk stops it at its
+  deadline, on cancellation or when Bruk quits. The child gets `MINIMAL_ENV_VARS` and the
+  module's own variables. With `ProcessEnvMode::Session` it also gets the project's variables,
+  its "Agent and steps" secrets and `SSH_AUTH_SOCK`. Projects can inherit the login shell's
+  `PATH` unless the project or module sets its own. Bruk strips `GH_TOKEN`, `OP_*` and
+  secrets the project excludes. It keeps `HOME` set to the user's real home folder so agents
+  can find their Keychain items.
 - **Storage and network.** Folders are canonical paths (agents compare them literally). Every
   redirect's host is checked against the manifest, credentials don't follow a redirect to another
   host, and downloads land only after their size and checksum match.
-- **Capabilities.** Every host service call is checked against the manifest.
+- **Capabilities.** Bruk checks [access](manifest.md) against the calling module's current
+  declaration and, for local modules, this profile's approval. Reading a picked secret also
+  requires a [selection for that module and scope](managing.md#settings). A credential
+  reference in a repository file grants no access.
 - **Menus and shortcuts.** A module's menu items go only in the *From modules* groups of the
   `View`, `Project`, `Workflow` and `Run` menus, and its commands never get a shortcut Bruk
   uses. Everything a module adds to the window carries its badge or names it.
 
-None of this can be turned off from a module, so a module can't skip it.
+## Agent sessions in runs and chats
 
-Bruk's built-in modules are listed in `factory_modules::builtin_modules`. Every build loads them,
-and every agent runs through its module. The runner opens one session per workflow step: the step's
+Every agent runs through its module. The runner opens one session per workflow step: the step's
 working directory, sandbox mode and instructions (in `system_instructions`; the prompt is the step's
 task), `include_repo_instructions` from the agent definition, and the project's MCP servers that the
 agent's and the step's `mcp:` lists name (every enabled one when neither names any), less those the

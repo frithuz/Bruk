@@ -1,0 +1,24 @@
+{
+  "steps": [
+    {
+      "method": "command.run_command",
+      "params": {"request": {"command": "greet", "source": "palette", "context": {}}},
+      "callbacks": [{
+        "method": "host.settings.load",
+        "params": {"scope": {"scope": "global"}},
+        "result": {}
+      }],
+      "result": {"message": "Hello, World!"}
+    },
+    {
+      "method": "command.run_command",
+      "params": {"request": {"command": "greet", "source": "palette", "context": {}}},
+      "callbacks": [{
+        "method": "host.settings.load",
+        "params": {"scope": {"scope": "global"}},
+        "result": {"name": "Ada"}
+      }],
+      "result": {"message": "Hello, Ada!"}
+    }
+  ]
+}

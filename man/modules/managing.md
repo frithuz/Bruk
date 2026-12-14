@@ -1,80 +1,97 @@
 # Managing modules
 
-Settings › Modules (**Bruk › Modules…**, or the Modules tab of **Bruk › Settings…**) lists the
-modules Bruk loaded, and those that didn't load with the reason. Each shows its version, id, the
-module API it was built against, description, author, license and website, the capabilities it
-asks for (*Requested access*) and what it contributes: its agents, settings pane, definitions, issue
-sources, step types, commands (with the shortcut Bruk kept for each), where its menu, toolbar and
-status bar items go, its views and where they show.
+Open **Bruk › Modules…** or **Bruk › Settings… › Modules**. Choose a module to see its
+status, version, ID, author, license, website and the module API it uses. You can see what
+it adds to Bruk and review its **Requested access** before turning it on.
 
 ## Installing a local module
 
-Choose **Install Module…** and select the folder containing `module.json` or a ZIP archive
-with that file at its root. Bruk validates a copy in the current profile. You can also place
-an unpacked folder named after the module ID in `modules/external/` inside that profile's
-Bruk folder, then choose **Rescan**. Installing an agent that a module provides is a separate step in
-[Settings › Providers](../agents/README.md).
+**Only install programs you trust.** A local module runs with your privileges. It can read
+files, contact other hosts and start programs on its own. Bruk checks requests to its own
+services and applies the usual [agent tool rules](host-guarantees.md) when an agent asks for
+permission. Neither check restricts what the executable can do directly.
 
-Bruk reads the package description without running the program. Check its ID, location,
-version, contributions, requested access and network hosts. Only approve programs you trust.
-**The executable runs with your privileges.** Bruk checks what it does through Bruk's own
-services. It can also read files, start programs and use the network directly.
+1. Choose **Install Module…** and select the folder containing `module.json` or a ZIP. The ZIP
+   can hold the package at its root or in a single enclosing folder. Bruk copies and checks
+   the package in this profile. It reads the description without starting the program.
+2. Check the ID, version, origin folder, contributions and requested access. Under
+   **Reach the network**, **Any host** permits requests through Bruk to any host.
+3. Choose **Approve All & Turn On** to grant the full request and start the module. Wait for
+   **Running**. If you choose **Decline**, the copy stays installed and inactive. You can
+   review it again later. Even a module asking for no Bruk services needs approval.
 
-Approve the whole request to use the package, or decline to leave it inactive. Approval applies
-to all projects in this profile. If Bruk can't read an approval, it leaves the module inactive.
-A package that doesn't load shows a reason. You can remove it or install a compatible copy.
+To install by hand, check the source first. A [replacement with the same ID](#updating-and-removing-a-module)
+can run without another review. Find this profile's Bruk folder in **Settings › Advanced**.
+Put the unpacked package in `modules/external/<module-id>/` there, using the exact ID as the
+folder name. For example, Bruk should find `modules/external/acme.notes/module.json`.
+Choose **Rescan** in **Settings › Modules** and review the new module.
 
-## When a local module stops responding
-
-Bruk takes the module's commands, views and providers out of use while it reconnects.
-Other modules keep running. Settings › Modules shows the next restart attempt. Bruk waits
-one second before the first attempt, then two and four seconds. It makes at most three
-automatic attempts for a module in any five minutes. Every attempt checks the installed
-package and its approval again.
-
-If the module keeps failing, look in Settings › Modules or Inbox › Setup. Check the reason,
-fix or replace the module if needed, then choose **Restart Module**. Turning it off or
-removing it cancels a pending restart.
-
-A restart doesn't repeat an interrupted action. If a workflow lost a reply, open the run
-and use **Recover Run**. Check the destination before you confirm a retry. The first
-request might already have taken effect.
+Approval applies to every project in this profile. Project settings and provider choices
+still apply. Install any agent the module provides separately in
+[Settings › Providers](../agents/README.md). Bruk, each named [Bruk Dev profile](../about/bruk-dev.md)
+and each fresh Dev session have separate installations, approvals, settings, storage and
+Bruk-managed credentials. Some providers can share a login across profiles.
 
 ## Updating and removing a module
 
-Choose **Replace…** on the module to select another folder or ZIP with the same ID. A failed
-copy or validation leaves the previous version in place. For a manual update, replace the
-package folder and rescan.
+**Check the source before replacing a module.** Bruk can't verify that the publisher is the
+same. An update with the same ID inherits your approval and on/off choice, even when you
+replace the files by hand. New code or a version change alone won't prompt you again.
 
-**Bruk doesn't verify that the publisher is the same.** An update with the same ID inherits
-your approval and on/off choice, even when you replace the files yourself. Check the source
-before replacing a package. Bruk asks again if it needs more access, including extra network
-hosts or access to your login shell's PATH. Declining keeps the new version inactive. Approving
-an update leaves a module you turned off switched off.
-
-Finish active work before replacing or removing a module. **Uninstall…** removes the installed
-copy and its approval. Settings, data, caches and credentials stay in this profile. A later
-installation needs approval again. [Reset Bruk](../projects/resetting.md) clears the profile.
+- Finish active work. Choose **Replace…** and select a folder or ZIP with the same ID. If the
+  copy or validation fails, the previous package stays in place. For a manual update, replace
+  the entire package folder and choose **Rescan**.
+- If the update requests the same or less access, Bruk grants only what it still requests.
+  If it needs more than you approved, it stays inactive. Check **New access in this update**
+  for added permissions, another network host, a change to **Any host** or access to your
+  login shell's `PATH`. Approve the whole request to proceed.
+  **Approve All & Keep Off** preserves your choice to leave the module off.
+  **Decline** keeps the replacement inactive without restoring the old version.
+- To remove the installed copy, choose **Uninstall…** and confirm. Bruk forgets its approval
+  and on/off choice. Reinstalling requires approval again. Settings, credentials and the
+  module's data and cache under `modules/<module-id>/` stay in this profile.
+  [Reset Bruk](../projects/resetting.md) affects the whole profile.
 
 ## Turning a module off
 
-Any module can be turned off there and on again. A module that is off isn't started at launch and
-contributes nothing:
+Use the switch on the module's page. Bruk stops a local module's process and cancels pending
+restarts. It remembers your choice, settings and approval. While the module is off, Bruk
+skips it at launch.
 
-- its agents leave Settings › Providers, Project Settings › Providers and a new chat's agent
-  picker (they stay added, and come back when it's on again), and chats with one of its agents
-  are frozen;
-- a new run of a workflow with a step that uses one of its agents doesn't start, and a run already
-  going whose steps ahead use one stops before its next step, held until you resume it once the
-  module is back on (see [Held runs](../workflows/held-runs.md));
-- its definitions leave every project's catalog, its existing source connections stay listed
-  with a warning in Project Settings, and its step types, commands, items and views
-  leave the window.
+- Its agents disappear from provider settings and the new chat picker. They stay installed.
+  Chats using them freeze.
+- A workflow that needs one of those agents can't start. A run that still needs one pauses
+  before its next step. Turn the module back on and [resume the run](../workflows/held-runs.md).
+- Its definitions leave project catalogs. Existing issue connections stay listed with a
+  warning in Project Settings. Its settings pane, step types, commands, items and views
+  disappear.
 
-Turning a module off is refused while one of its agents has a session open or is opening one,
-installing or signing in, or while it is running a step, a sync or another call to its issue
-source, a command, a view or a settings pane action. Turning one on that fails leaves it off, saying
-why. The choice is kept in the Bruk folder, and the module's settings are kept either way.
+If Bruk says the module is busy, let active work finish before turning it off, replacing it
+or uninstalling it. This includes open or opening agent sessions, installs, sign-ins, steps,
+issue syncs, commands and actions in views or settings.
+
+## When a local module stops responding
+
+- **Couldn’t load package** or **Failed**. Check the reason in Settings › Modules. If Bruk
+  can't read your approval or on/off choice, it keeps the module inactive. Check access to
+  the profile's settings database, then choose **Rescan**. For a broken package, check the
+  folder name, executable permissions and compatibility. Choose **Remove…** under
+  **Couldn’t load package** if you need to install a clean copy.
+- **Restart scheduled**. After a crash, disconnect or timeout, Bruk withdraws the module's
+  contributions while other modules keep running. It waits one, two and four seconds,
+  allowing at most three automatic attempts in five minutes. Each attempt checks the package,
+  approval and on/off choice again.
+- **Stopped**. Read the reason in Settings › Modules or Inbox › Setup. Fix the problem, then
+  choose **Restart Module** for one immediate attempt. **Rescan** alone won't restart a
+  stopped module.
+
+**A restart never repeats interrupted work.** A tracker might have accepted a comment just
+before the module crashed. Open the interrupted run and choose **Recover Run** to check for
+a saved result. If Bruk verifies the original post, **Continue** uses that result once.
+If the outcome is uncertain, check the destination yourself. Choose **Stop Run** if a
+duplicate would be unacceptable. Otherwise, use **Retry…** and **Confirm Retry** to allow a
+new attempt. Resolve each uncertain action, including those in parallel steps, before
+choosing **Continue**. See [Checking interrupted work](../workflows/held-runs.md#checking-interrupted-work).
 
 ## Settings
 

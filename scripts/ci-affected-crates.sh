@@ -88,7 +88,7 @@ GLOBAL_TRIGGER_PREFIXES=".github/actions/setup-rust/"
 # Paths outside the crates that feed specific crates, as <prefix>:<crate>,<crate>: a folder, or a
 # file (deny.toml's allowed licenses have to match factory-licenses' own, which its tests check).
 EXTRA_PATH_TO_CRATES="protocol/:factory-module-protocol,factory-module-sdk
-examples/native-module/:factory-module-sdk
+examples/native-module/:factory-module-sdk,factory-app
 scripts/test-native-sdk.py:factory-module-sdk
 scripts/module-conformance:factory-module-sdk
 scripts/test-module-conformance.py:factory-module-sdk

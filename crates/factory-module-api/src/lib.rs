@@ -1,6 +1,6 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.3 has thirteen:
+//! A module adds behaviour to Bruk through contribution points. Version 0.6 supports these contributions:
 //!
 //! - [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to,
 //!   configure, and run sessions with;
@@ -38,20 +38,17 @@
 //!
 //! # Rules
 //!
-//! - This is the only Bruk crate a module depends on, and it depends on no other `factory-*`
-//!   crate.
-//! - A module reaches processes, the network, its storage, settings and own secrets, a session's
-//!   secrets, logging, notifications and what Bruk's window shows only through [`HostServices`].
-//!   The host checks each call against the [`Capability`]s the module's [`ModuleManifest`] asks
-//!   for.
-//! - A module never draws anything and never depends on Bruk's UI: settings pages, window chrome
-//!   and views are all data Bruk draws with its own controls.
-//! - The host redacts secrets from everything a module reports and applies Bruk's sandbox policy
-//!   to its permission requests, so no module can skip either.
+//! - This crate depends on no other `factory-*` crate. A standalone executable can use
+//!   `factory_module_sdk::api` to get the same types as the SDK.
+//! - Use [`HostServices`] to run managed processes, access settings and credentials, and
+//!   read what Bruk's window shows. Bruk checks calls against approved [`Capability`]s.
+//!   Native executables also have the operating system privileges of their user.
+//! - Describe settings pages, window chrome and views as data. Bruk draws its own controls.
+//! - Keep credentials out of diagnostics. Bruk masks known secrets and applies its policy
+//!   to agent tool permission requests.
 //! - Traits are synchronous and object-safe (`Send + Sync`), with no async runtime to match. Long
 //!   calls take a [`CancelToken`], and a [`ProgressSink`] where progress makes sense.
-//! - Every type that crosses the boundary is `Serialize + Deserialize`, so the same contract can
-//!   later be offered to modules running in their own process.
+//! - The native SDK serializes wire values and maps callbacks to connection-scoped handles.
 //! - Types that may grow are `#[non_exhaustive]`: build structs with their constructors and
 //!   `with_*` setters, and give `match`es on enums a wildcard arm.
 //!
