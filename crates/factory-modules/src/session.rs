@@ -920,7 +920,8 @@ impl AgentSessionCallbacks for HostCallbacks {
 
     fn on_antigravity_launch(&self, version: &str) {
         if let Some(reader) = &self.transcript {
-            reader.launch(version);
+            // The private reader drains its queue after this session closes.
+            drop(reader.launch(version));
         }
     }
 

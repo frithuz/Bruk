@@ -2,11 +2,7 @@ use super::*;
 use crate::telemetry::{Capture, Grant, Recording, Telemetry};
 use factory_module_api::agent::UsageScope;
 use serde_json::{Value, json};
-use std::{
-    fs,
-    os::unix::fs::symlink,
-    time::{Duration, Instant},
-};
+use std::{fs, os::unix::fs::symlink};
 
 fn enabled() -> (Telemetry, Recording) {
     let host = Telemetry::default();
@@ -224,7 +220,7 @@ fn consent_version_and_secure_open_are_required() {
     let (host, _) = enabled();
     assert!(reader(&host, Some("../escape")).is_none());
     let inspector = reader(&host, None).unwrap();
-    inspector.launch("1.5.31");
+    assert!(inspector.launch("1.5.31").is_none());
     assert!(inspector.jobs.get().is_none());
     let ctx = &inspector.parent;
     assert!(read(ctx, root.path(), id).is_none());
@@ -258,6 +254,7 @@ fn parallel_readers_deduplicate_by_session_and_prompt() {
     let root = tempfile::tempdir().unwrap();
     let (host, sink) = enabled();
     let mut expected = Vec::new();
+    let mut workers = Vec::new();
     for _ in 0..2 {
         let id = Uuid::new_v4();
         let path = file(root.path(), id);
@@ -274,7 +271,7 @@ fn parallel_readers_deduplicate_by_session_and_prompt() {
             None,
         )
         .unwrap();
-        reader.launch("1.5.30");
+        workers.push(reader.launch("1.5.30").unwrap());
         let usage = UsageReport::new(UsageScope::Turn)
             .with_input_tokens(70)
             .with_output_tokens(13)
@@ -291,9 +288,8 @@ fn parallel_readers_deduplicate_by_session_and_prompt() {
         }
         prompt.suspend();
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while sink.spans().len() < 2 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+    for worker in workers {
+        worker.join().unwrap();
     }
     let spans = sink.spans();
     assert_eq!(spans.len(), 2);

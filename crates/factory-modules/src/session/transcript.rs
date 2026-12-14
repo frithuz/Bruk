@@ -91,18 +91,16 @@ impl Reader {
         })
     }
 
-    pub(super) fn launch(&self, version: &str) {
+    pub(super) fn launch(&self, version: &str) -> Option<std::thread::JoinHandle<()>> {
         if version != "1.5.30" || !self.parent.captures(|c| c.transcript) {
-            return;
+            return None;
         }
         let (tx, rx) = mpsc::sync_channel::<Job>(4);
-        if self.jobs.set(tx).is_err() {
-            return;
-        }
+        self.jobs.set(tx).ok()?;
         let parent = self.parent.clone();
         let root = self.root.clone();
         let mut session = self.resume;
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("bruk-response-usage".into())
             .spawn(move || {
                 // Begin before ACP reopens the conversation. If the baseline
@@ -131,7 +129,8 @@ impl Reader {
                     }
                     previous = rows;
                 }
-            });
+            })
+            .ok()
     }
 
     pub(super) fn submit(
