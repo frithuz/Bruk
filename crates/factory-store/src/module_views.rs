@@ -5,9 +5,8 @@
 //! ([`module_sidebar_sections`]), in the run view's tab bar ([`module_run_tabs`]) and in the step
 //! inspector ([`module_inspector_panels`], BRUK-84).
 //!
-//! A view's state is kept by its reference (`<module id>/<view id>`). While it is drawn again,
-//! the document it had stays on screen; an error takes its place in the view's card, with a way to
-//! try again, and never touches anything else in the window.
+//! Places showing the same view share a document. It stays visible during a refresh for the
+//! same selection and provider. A failure appears in the view's own card, with a way to retry.
 
 use std::{
     collections::BTreeMap,
@@ -126,6 +125,7 @@ impl Slot {
 #[derive(Clone, Default)]
 struct ViewsState {
     host: Weak<ModuleHost>,
+    refreshes: Weak<RefreshToWindow>,
     /// The views of the modules that are on, from the host that is up.
     modules: Vec<ModuleViews>,
     slots: BTreeMap<String, Slot>,
@@ -223,7 +223,10 @@ pub fn redraw_module_view(module: &str, view: &str) {
     }
     let context = ViewContext::read(&host, module);
     let request = ViewRequest::new(view_id, call_context());
-    let job = host.prepare_render_view(module, request);
+    // A listed view can disappear while a change to its registration is on the way.
+    let Ok(job) = host.prepare_render_view(module, request) else {
+        return;
+    };
     // A native process can change before the window receives its registration update.
     if !context.current(&host, module) {
         return;
@@ -232,20 +235,16 @@ pub fn redraw_module_view(module: &str, view: &str) {
     state().update(|s| {
         generation = s
             .slots
-            .get_mut(&reference)
-            .unwrap()
+            .entry(reference.clone())
+            .or_default()
             .start_render(context.clone());
     });
     capture_window();
-    run_in_background(
-        "drawing a module's view",
-        move || job?(),
-        move |answer| {
-            if context.current(&host, module_id.as_str()) {
-                view_drawn(reference, generation, answer);
-            }
-        },
-    );
+    run_in_background("drawing a module's view", job, move |answer| {
+        if context.current(&host, module_id.as_str()) {
+            view_drawn(reference, generation, answer);
+        }
+    });
 }
 
 /// What a module drew of its view `reference` (`<module id>/<view id>`), for drawing
@@ -346,28 +345,26 @@ pub fn use_module_view_control(module: &str, view: &str, action_id: &str, value:
         log::warn!(target: "bruk::modules", "view.action_refused view={reference}");
         return;
     }
-    let job = host.prepare_view_action(module, shown, action);
+    let Ok(job) = host.prepare_view_action(module, shown, action) else {
+        return;
+    };
     if !context.current(&host, module) {
         return;
     }
     let mut generation = 0;
     state().update(|s| {
-        let slot = s.slots.get_mut(&reference).unwrap();
+        let slot = s.slots.entry(reference.clone()).or_default();
         slot.generation += 1;
         slot.loading = false;
         slot.action_running = Some((action_id.to_owned(), slot.generation));
         generation = slot.generation;
     });
     capture_window();
-    run_in_background(
-        "answering a module view's control",
-        move || job?(),
-        move |answer| {
-            if context.current(&host, module_id.as_str()) {
-                view_answered(reference, generation, flatten_worker_result(answer));
-            }
-        },
-    );
+    run_in_background("answering a module view's control", job, move |answer| {
+        if context.current(&host, module_id.as_str()) {
+            view_answered(reference, generation, flatten_worker_result(answer));
+        }
+    });
 }
 
 /// One of a module's views where the module put it in the window: a sidebar section or a step
@@ -530,6 +527,12 @@ pub fn module_inspector_panels() -> Vec<ModuleViewPlace> {
 /// on its UI thread ([`start_view_refreshes`]).
 struct RefreshToWindow(ThreadChannelTx<(String, String)>);
 
+impl Drop for RefreshToWindow {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 impl ViewRefreshSink for RefreshToWindow {
     fn refresh_view(&self, module: &ModuleId, view: &ViewId) {
         self.0.send((module.to_string(), view.to_string()));
@@ -539,30 +542,30 @@ impl ViewRefreshSink for RefreshToWindow {
 /// Starts taking modules' requests to draw a view again, on the UI thread, and gives what the
 /// module host sends them to. A burst of requests draws each view once; a view shown nowhere is
 /// left until it is shown.
-pub(crate) fn start_view_refreshes() -> std::sync::Arc<dyn ViewRefreshSink> {
+pub(crate) fn start_view_refreshes() -> Arc<dyn ViewRefreshSink> {
     let (tx, rx) =
         thread_channel::<(String, String)>("modules' requests to draw a view again on their way");
+    let sink = Arc::new(RefreshToWindow(tx));
+    let owner = Arc::downgrade(&sink);
+    state().update(|s| s.refreshes = owner.clone());
     Owner::detached().run(|| {
         spawn(async move {
             while let Some((batch, _landing)) = rx.next_batch().await {
+                // A previous host can still have refresh requests queued during a profile switch.
+                if !state().with_untracked(|s| s.refreshes.ptr_eq(&owner)) {
+                    break;
+                }
                 let mut seen = std::collections::BTreeSet::new();
                 for (module, view) in batch {
                     if !seen.insert((module.clone(), view.clone())) {
                         continue;
                     }
-                    let shown = state().with_untracked(|s| {
-                        s.slots
-                            .get(&format!("{module}/{view}"))
-                            .is_some_and(|slot| slot.shown > 0)
-                    });
-                    if shown {
-                        redraw_module_view(&module, &view);
-                    }
+                    redraw_module_view(&module, &view);
                 }
             }
         });
     });
-    std::sync::Arc::new(RefreshToWindow(tx))
+    sink
 }
 
 /// Reads the modules' views from the host that is up, after it started or a module was turned on
@@ -579,9 +582,12 @@ pub(crate) fn refresh_module_views(changed: &std::collections::BTreeSet<&str>) {
             // in-flight drawings even then, preserving where the views are shown.
             for (reference, slot) in &mut s.slots {
                 if new_host
-                    || reference
-                        .split_once('/')
-                        .is_some_and(|(module, _)| changed.contains(module))
+                    || reference.split_once('/').is_some_and(|(module, view)| {
+                        changed.contains(module)
+                            || !modules
+                                .iter()
+                                .any(|m| m.module_id.as_str() == module && m.view(view).is_some())
+                    })
                 {
                     slot.clear();
                 }
