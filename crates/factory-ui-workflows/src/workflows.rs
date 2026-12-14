@@ -2,13 +2,19 @@
 //! strip, starter template cards, inline create/import drawers, and right-hand workflow inspector
 //! matching `12 Workflows.png`.
 
-use factory_ui_common::controls::{button, checkbox, focus_ring, input, segment, select};
+use super::table::{column, selection};
+use factory_ui_common::controls::{
+    button, checkbox, data_table, focus_ring, input, segment, select,
+};
 use factory_workflows::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, UnloadedDefinition, WorkflowNowTone,
     WorkflowOverviewEntry, WorkflowRecentRun, WorkflowStepGroup, WorkflowStepPreview,
     WorkflowTemplateKind, WorkflowsFilter, WorkflowsSort,
 };
-use nsh_base::{SelectItem, SelectValue};
+use nsh_base::{
+    DataTableCell, DataTableColumn, DataTableHeaderCell, DataTablePress, DataTableRows,
+    DataTableSelection, SelectItem, SelectValue,
+};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -191,42 +197,22 @@ pub fn workflows_view() -> impl IntoElement {
                         (!unloaded.is_empty()).then(|| unloaded_banner(&unloaded))
                     }))
                     .child(filter_and_sort_bar())
-                    .child(dynamic(move || {
-                        let overview = store::active_workflows_overview();
-                        let filter = store::workflows_filter();
-                        let sort = store::workflows_sort();
-                        let search = store::workflows_search();
-                        let rows = overview.filtered_and_sorted(filter, sort, &search);
-                        let selected_id = store::selected_workflow_overview_id()
-                            .filter(|id| overview.workflow(id).is_some())
-                            .or_else(|| rows.first().map(|w| w.id.clone()))
-                            .or_else(|| overview.default_selected_id());
-                        let new_open = store::workflows_new_drawer_open();
-                        let import_open = store::workflows_import_drawer_open();
-                        let mut body = view().gap(px(14.0));
-
-                        if new_open {
-                            body =
-                                body.child(new_workflow_drawer(new_name, new_desc, new_is_draft));
-                        }
-
-                        if import_open && factory_flags::workflow_overview_actions() {
-                            body = body.child(import_workflow_drawer(import_path));
-                        }
-
-                        let total_workflows = overview.workflows.len();
-                        body = body.child(workflows_table_card(
-                            &rows,
-                            total_workflows,
-                            selected_id.as_deref(),
-                        ));
-                        if total_workflows > 0 {
-                            body = body.child(run_outcome_legend());
-                        }
-                        body = body.child(templates_section());
-
-                        body
-                    })),
+                    .child(when(store::workflows_new_drawer_open, move || {
+                        new_workflow_drawer(new_name, new_desc, new_is_draft)
+                    }))
+                    .child(when(
+                        || {
+                            factory_flags::workflow_overview_actions()
+                                && store::workflows_import_drawer_open()
+                        },
+                        move || import_workflow_drawer(import_path),
+                    ))
+                    .child(workflows_table_card())
+                    .child(when(
+                        || !store::active_workflows_overview().workflows.is_empty(),
+                        run_outcome_legend,
+                    ))
+                    .child(templates_section()),
             ),
         )
         .child(when(store::workflows_inspector_visible, move || {
@@ -606,85 +592,178 @@ fn labeled_input(
 
 // --- Workflows Table Card ---------------------------------------------------------------
 
-fn workflows_table_card(
-    rows: &[WorkflowOverviewEntry],
-    total_workflows: usize,
-    selected_id: Option<&str>,
-) -> impl IntoElement {
-    let mut table = view()
-        .test_id("wfo-table")
+/// Keep the grid mounted when an arrow key changes the inspector, or a
+/// live run changes its position. Selection follows the workflow ID.
+fn workflows_table_card() -> impl IntoElement {
+    let overview = computed(store::active_workflows_overview);
+    let rows = computed(move || {
+        overview.with(|overview| {
+            overview.filtered_and_sorted(
+                store::workflows_filter(),
+                store::workflows_sort(),
+                &store::workflows_search(),
+            )
+        })
+    });
+    let width = signal(800.0);
+    let selected = move || {
+        overview.with(|overview| {
+            let workflow = resolve_selected_workflow(overview)?;
+            rows.with(|rows| rows.iter().position(|w| w.id == workflow.id))
+        })
+    };
+    let choose = move |index: u32| {
+        if let Some(id) = rows.with_untracked(|rows| rows.get(index as usize).map(|w| w.id.clone()))
+        {
+            store::select_workflow_overview(&id);
+        }
+    };
+    let height = computed(move || {
+        rows.with(|rows| {
+            let inputs = rows.iter().map(|w| w.inputs.len()).max().unwrap_or(0);
+            (inputs as f32 * 20.0 + 16.0).max(96.0)
+        })
+    });
+    view()
+        .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
         .rounded(px(10.0))
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::card_bg())
-        .overflow_hidden()
-        .child(table_header_row());
-
-    if rows.is_empty() {
-        table = table.child(empty_table_state(total_workflows == 0));
-    } else {
-        for (idx, workflow) in rows.iter().enumerate() {
-            let is_selected = selected_id == Some(workflow.id.as_str());
-            let is_last = idx + 1 == rows.len();
-            table = table.child(workflow_table_row(workflow, is_selected, is_last));
-        }
-    }
-
-    table
+        .child(
+            data_table("Workflows")
+                .test_id("wfo-table")
+                .h(move || {
+                    let count = rows.with(|rows| rows.len());
+                    let body = if count == 0 {
+                        180.0
+                    } else {
+                        (count as f32 * height.get()).min(576.0)
+                    };
+                    Length::from(px(34.0 + body))
+                })
+                .columns(move || workflow_columns(width.get()))
+                .row_height(move || px(height.get()))
+                .header_height(px(34.0))
+                .data(move || rows.with(|rows| workflow_table_data(rows)))
+                .selection(move || Some(selection(selected())))
+                .on_selection_change(move |next: &Option<DataTableSelection>| {
+                    if let Some(index) = next.and_then(|s| s.row) {
+                        choose(index);
+                    }
+                })
+                .on_row_activate(move |index: &u32| choose(*index))
+                .on_row_press(move |press: &DataTablePress| {
+                    // A press on the current row also reopens its hidden inspector.
+                    if !store::workflows_inspector_visible()
+                        || store::selected_workflow_overview_id().is_none()
+                    {
+                        choose(press.row);
+                    }
+                })
+                .render_header_cell(|cell: &DataTableHeaderCell| {
+                    view().test_id(&format!("wfo-table-{}", cell.key)).child(
+                        text(cell.title.clone())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_muted()),
+                    )
+                })
+                .render_cell(move |cell: &DataTableCell| {
+                    rows.with_untracked(|rows| {
+                        rows.get(cell.row as usize).map_or_else(
+                            || view().into_element(),
+                            |workflow| workflow_cell(workflow, cell),
+                        )
+                    })
+                })
+                .empty(dynamic(move || {
+                    empty_table_state(overview.with(|o| o.workflows.is_empty()))
+                })),
+        )
 }
 
-fn table_header_row() -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(9.5))
-        .bg(palette::card_inset_bg())
-        .border_b_1()
-        .border_color(palette::border_color())
-        .child(
-            text("Workflow")
-                .test_id("wfo-table-workflow")
-                .flex_1()
-                .min_w(px(WORKFLOW_COLUMN_MIN_WIDTH))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_muted()),
-        )
-        .child(
-            table_column(INPUTS_COLUMN_WIDTH, INPUTS_COLUMN_MIN_WIDTH)
-                .test_id("wfo-table-inputs")
-                .child(column_heading("Inputs")),
-        )
-        .child(
-            table_column(RUNS_COLUMN_WIDTH, RUNS_COLUMN_MIN_WIDTH)
-                .test_id("wfo-table-runs")
-                .child(column_heading("Last 10 runs")),
-        )
-        .child(
-            table_column(NOW_COLUMN_WIDTH, NOW_COLUMN_MIN_WIDTH)
-                .test_id("wfo-table-now")
-                .child(column_heading("Now")),
-        )
+/// Distribute the space after the minimum workflow name across the other
+/// columns, keeping the ten outcomes in view at narrow widths (BRUK-235).
+fn workflow_columns(width: f32) -> Vec<DataTableColumn> {
+    let min = WORKFLOW_COLUMN_MIN_WIDTH
+        + INPUTS_COLUMN_MIN_WIDTH
+        + RUNS_COLUMN_MIN_WIDTH
+        + NOW_COLUMN_MIN_WIDTH;
+    let max =
+        WORKFLOW_COLUMN_MIN_WIDTH + INPUTS_COLUMN_WIDTH + RUNS_COLUMN_WIDTH + NOW_COLUMN_WIDTH;
+    let grow = ((width - 2.0 - 4.0 * 12.0 - min) / (max - min)).clamp(0.0, 1.0);
+    let sized = |lo: f32, hi: f32| lo + (hi - lo) * grow + 12.0;
+    vec![
+        column(
+            "workflow",
+            "Workflow",
+            WORKFLOW_COLUMN_MIN_WIDTH + 12.0,
+            1.0,
+        ),
+        column(
+            "inputs",
+            "Inputs",
+            sized(INPUTS_COLUMN_MIN_WIDTH, INPUTS_COLUMN_WIDTH),
+            0.0,
+        ),
+        column(
+            "runs",
+            "Last 10 runs",
+            sized(RUNS_COLUMN_MIN_WIDTH, RUNS_COLUMN_WIDTH),
+            0.0,
+        ),
+        column(
+            "now",
+            "Now",
+            sized(NOW_COLUMN_MIN_WIDTH, NOW_COLUMN_WIDTH),
+            0.0,
+        ),
+    ]
 }
 
-/// A heading of the table's columns.
-fn column_heading(label: &'static str) -> Text {
-    text(label)
-        .text_size(px(11.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(palette::text_muted())
-}
-
-/// One of the table's Inputs, Last 10 runs and Now columns, in its heading and each row: `width`
-/// wide while the row has room, and in a narrower window giving up room down to `min_width`, so
-/// every column stays in the table (BRUK-235).
-fn table_column(width: f32, min_width: f32) -> View {
-    view()
-        .basis(px(width))
-        .flex_shrink(1.0)
-        .min_w(px(min_width))
+fn workflow_table_data(rows: &[WorkflowOverviewEntry]) -> DataTableRows {
+    DataTableRows::new(rows.len())
+        // Identical display names can refer to different workflow files.
+        .texts("id", rows.iter().map(|w| &w.id))
+        .texts(
+            "workflow",
+            rows.iter().map(|w| {
+                let mut labels = vec![w.name.clone(), w.description.clone()];
+                if let Some(origin) = w.origin_badge() {
+                    labels.push(origin.to_owned());
+                }
+                if w.is_draft {
+                    labels.push("Draft".to_owned());
+                }
+                if store::workflow_switched_off(&w.id) {
+                    labels.push("Off".to_owned());
+                }
+                if let Some(hold) = store::workflow_hold(&w.id) {
+                    labels.push(hold.label().to_owned());
+                }
+                labels.join(" · ")
+            }),
+        )
+        .texts("inputs", rows.iter().map(|w| w.input_lines().join(", ")))
+        .texts(
+            "runs",
+            rows.iter().map(|w| {
+                let outcomes = w
+                    .last_ten_runs
+                    .iter()
+                    .map(|outcome| match outcome {
+                        RunOutcomeDot::Succeeded => "Succeeded",
+                        RunOutcomeDot::FailedOrStopped => "Failed or stopped",
+                        RunOutcomeDot::RunningOrWaiting => "Running or waiting",
+                        RunOutcomeDot::NoneYet => "No run yet",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{} · {outcomes}", w.last_run_caption)
+            }),
+        )
+        .texts("now", rows.iter().map(|w| &w.now_label))
 }
 
 fn empty_table_state(no_workflows_yet: bool) -> impl IntoElement {
@@ -789,20 +868,75 @@ fn empty_table_state(no_workflows_yet: bool) -> impl IntoElement {
         .into_element()
 }
 
-fn workflow_table_row(
-    workflow: &WorkflowOverviewEntry,
-    is_selected: bool,
-    is_last: bool,
-) -> impl IntoElement {
-    let row_id = workflow.id.clone();
+fn workflow_cell(workflow: &WorkflowOverviewEntry, cell: &DataTableCell) -> AnyElement {
     let row_test_id = format!("wfo-row-{}", workflow.id);
-    let name_for_a11y = workflow.name.clone();
+    let field = view().test_id(&format!("{row_test_id}-{}", cell.key));
+    match cell.key.as_str() {
+        "workflow" => view()
+            .test_id(&row_test_id)
+            .child(
+                field
+                    .gap(px(3.0))
+                    .child(workflow_title(workflow, &row_test_id))
+                    .child(
+                        text(workflow.description.clone())
+                            .number_of_lines(2)
+                            .text_size(px(11.5))
+                            .text_color(palette::text_muted()),
+                    ),
+            )
+            .into_element(),
+        "inputs" => workflow_inputs(workflow, field).into_element(),
+        "runs" => field
+            .gap(px(5.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(RUN_SQUARE_GAP))
+                    .accessible(true)
+                    .label(cell.text.clone())
+                    .children(
+                        workflow
+                            .last_ten_runs
+                            .iter()
+                            .copied()
+                            .map(run_outcome_square),
+                    ),
+            )
+            .child(
+                text(workflow.last_run_caption.clone())
+                    .text_size(px(11.0))
+                    .text_color(palette::text_muted()),
+            )
+            .into_element(),
+        _ => {
+            let now_color = match workflow.now_tone {
+                WorkflowNowTone::Warning => palette::workflow_now_amber(),
+                WorkflowNowTone::Running => palette::link_blue(),
+                WorkflowNowTone::Muted => palette::text_muted(),
+            };
+            let now_weight = match workflow.now_tone {
+                WorkflowNowTone::Warning | WorkflowNowTone::Running => FontWeight::SEMIBOLD,
+                WorkflowNowTone::Muted => FontWeight::MEDIUM,
+            };
 
+            field
+                .child(
+                    text(workflow.now_label.clone())
+                        .text_size(px(12.0))
+                        .font_weight(now_weight)
+                        .text_color(now_color),
+                )
+                .into_element()
+        }
+    }
+}
+
+fn workflow_inputs(workflow: &WorkflowOverviewEntry, field: View) -> View {
     // Mark issues and pull requests with the work queue's icon. A long name that has no
     // place to break, is cut with an ellipsis (BRUK-235).
-    let mut inputs_col = table_column(INPUTS_COLUMN_WIDTH, INPUTS_COLUMN_MIN_WIDTH)
-        .test_id(&format!("{row_test_id}-inputs"))
-        .gap(px(3.5));
+    let mut inputs_col = field.gap(px(3.5));
     let mut work_lines = workflow
         .inputs
         .iter()
@@ -828,21 +962,10 @@ fn workflow_table_row(
         );
     }
 
-    let mut dots_row = view().flex_row().items_center().gap(px(RUN_SQUARE_GAP));
-    for dot in &workflow.last_ten_runs {
-        dots_row = dots_row.child(run_outcome_square(*dot));
-    }
+    inputs_col
+}
 
-    let now_color = match workflow.now_tone {
-        WorkflowNowTone::Warning => palette::workflow_now_amber(),
-        WorkflowNowTone::Running => palette::link_blue(),
-        WorkflowNowTone::Muted => palette::text_muted(),
-    };
-    let now_weight = match workflow.now_tone {
-        WorkflowNowTone::Warning | WorkflowNowTone::Running => FontWeight::SEMIBOLD,
-        WorkflowNowTone::Muted => FontWeight::MEDIUM,
-    };
-
+fn workflow_title(workflow: &WorkflowOverviewEntry, row_test_id: &str) -> View {
     // A name too long for its column is cut with an ellipsis, and badges that don't fit beside it
     // go on to the next line, whole (BRUK-235).
     let mut title_row = view()
@@ -904,74 +1027,7 @@ fn workflow_table_row(
         title_row = title_row.child(held_back_pill(&format!("{row_test_id}-held"), &hold));
     }
 
-    let mut inner = view()
-        .flex_row()
-        .items_start()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(11.5))
-        .bg(if is_selected {
-            palette::card_selected_bg()
-        } else {
-            AdaptiveColor::TRANSPARENT
-        })
-        // Every column stays in the row: in a narrow window the Workflow column keeps its least
-        // width and the others give up room (BRUK-235).
-        .child(
-            view()
-                .test_id(&format!("{row_test_id}-workflow"))
-                .flex_1()
-                .min_w(px(WORKFLOW_COLUMN_MIN_WIDTH))
-                .gap(px(3.0))
-                .child(title_row)
-                .child(
-                    text(workflow.description.clone())
-                        .text_size(px(11.5))
-                        .text_color(palette::text_muted()),
-                ),
-        )
-        .child(inputs_col)
-        .child(
-            table_column(RUNS_COLUMN_WIDTH, RUNS_COLUMN_MIN_WIDTH)
-                .test_id(&format!("{row_test_id}-runs"))
-                .gap(px(5.0))
-                .child(dots_row)
-                .child(
-                    text(workflow.last_run_caption.clone())
-                        .text_size(px(11.0))
-                        .text_color(palette::text_muted()),
-                ),
-        )
-        .child(
-            table_column(NOW_COLUMN_WIDTH, NOW_COLUMN_MIN_WIDTH)
-                .test_id(&format!("{row_test_id}-now"))
-                .pt(px(1.0))
-                .child(
-                    text(workflow.now_label.clone())
-                        .text_size(px(12.0))
-                        .font_weight(now_weight)
-                        .text_color(now_color),
-                ),
-        );
-
-    if !is_last {
-        inner = inner.border_b_1().border_color(palette::divider_color());
-    }
-
-    button()
-        .test_id(&row_test_id)
-        .accessibility_label(format!("Select workflow {name_for_a11y}"))
-        .selected(is_selected)
-        .on_press(move || store::select_workflow_overview(&row_id))
-        .hover(move |s| {
-            if is_selected {
-                s
-            } else {
-                s.bg(palette::subtle_surface_bg())
-            }
-        })
-        .active(|s| s.opacity(0.92))
-        .child(inner)
+    title_row
 }
 
 fn run_outcome_square(outcome: RunOutcomeDot) -> impl IntoElement {
@@ -1152,7 +1208,7 @@ fn inspector_panel(
             let mut panel = view()
                 .p(px(16.0))
                 .gap(px(14.0))
-                .child(inspector_header(&workflow, run_open));
+                .child(inspector_header(workflow, run_open));
 
             if editing && factory_flags::workflow_overview_actions() {
                 panel = panel.child(inspector_edit_card(
@@ -1176,18 +1232,20 @@ fn inspector_panel(
             }
 
             panel = panel
-                .child(inspector_steps_section(&workflow))
-                .child(inspector_metadata_section(&workflow))
-                .child(inspector_recent_runs_section(&workflow));
+                .child(inspector_steps_section(workflow))
+                .child(inspector_metadata_section(workflow))
+                .child(inspector_recent_runs_section(workflow));
 
             panel
         })))
 }
 
-fn resolve_selected_workflow(overview: &ProjectWorkflowsOverview) -> Option<WorkflowOverviewEntry> {
+fn resolve_selected_workflow(
+    overview: &ProjectWorkflowsOverview,
+) -> Option<&WorkflowOverviewEntry> {
     store::selected_workflow_overview_id()
-        .and_then(|id| overview.workflow(&id).cloned())
-        .or_else(|| overview.workflows.first().cloned())
+        .and_then(|id| overview.workflow(&id))
+        .or_else(|| overview.workflows.first())
 }
 
 fn inspector_header(workflow: &WorkflowOverviewEntry, run_open: bool) -> impl IntoElement {

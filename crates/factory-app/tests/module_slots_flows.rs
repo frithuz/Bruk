@@ -184,26 +184,38 @@ fn open_release_prep_run(app: &mut App) {
     });
 }
 
-/// A wait that fails just after a press whose view the app drew again as it went says so, naming
-/// the press (BRUK-253): Collapse all draws the Diff tab again, itself too, as a redraw that lands
-/// as a press is sent would.
+/// A wait after a redraw names the press that may have been lost (BRUK-253).
+/// Force a redraw in a fixture so this test does not depend on a control
+/// losing keyboard focus in the app.
 #[test]
 fn a_wait_that_fails_after_a_press_whose_view_was_drawn_again_names_the_press() {
-    let (_modules, _insights) = with_run_insights();
-    let temp = TempDir::new().unwrap();
-    let mut app = start_with_demo_db(temp.path().join("demo.db"));
-    open_release_prep_run(&mut app);
+    use nsh_core::prelude::*;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
 
-    // Collapse all draws the Diff tab again, itself too.
-    app.press("id:wf-tab-diff").unwrap();
-    app.press("id:wf-run-diff-toggle-all").unwrap();
+    #[component]
+    fn Redraw() -> impl IntoElement {
+        let generation = signal(0);
+        view().child(dynamic(move || {
+            nsh_base::button()
+                .test_id("redraw")
+                .on_press(move || generation.update(|n| *n += 1))
+                .child(text(format!("Redraw {}", generation.get())))
+        }))
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<Redraw>());
+    on_a_mac(&mut config);
+    let mut app = App::new(Headless::start(config).unwrap());
+    app.wait_for("id:redraw").unwrap();
+    app.press("id:redraw").unwrap();
     let failure = app
         .wait_for_within("Nothing shows this", Duration::from_millis(100))
         .unwrap_err();
     assert!(
         failure.contains(
-            "The last step that acted, press(\"id:wf-run-diff-toggle-all\"), went to a view the \
-             app drew again as the step went: `id:wf-run-diff-toggle-all` names a new one now."
+            "The last step that acted, press(\"id:redraw\"), went to a view the \
+             app drew again as the step went: `id:redraw` names a new one now."
         ),
         "{failure}"
     );
@@ -302,11 +314,19 @@ fn a_sidebar_section_shows_its_view_for_the_selected_project_and_folds_away() {
     assert!(app.screen().shows("Deploys"));
 
     // Folded away, its view isn't drawn; opened again, it is.
-    app.press(&format!("{SECTION}-toggle")).unwrap();
+    app.tab_to(&format!("{SECTION}-toggle"));
+    app.press_key("space").unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(&format!("{SECTION}-toggle"))
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
     app.wait_for_gone("Deploys for api-gateway", Duration::from_secs(5))
         .unwrap();
     assert!(app.screen().matches(SECTION).unwrap());
-    app.press(&format!("{SECTION}-toggle")).unwrap();
+    app.press_key("enter").unwrap();
     app.wait_for("Deploys for api-gateway").unwrap();
 
     // The section stays with the project on other pages.

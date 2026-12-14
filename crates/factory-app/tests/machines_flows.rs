@@ -187,13 +187,24 @@ fn machines_page_renders_reference_layout_and_interactive_flows() {
             .shows("Projects that can run here: api-gateway, marketing-site, mobile-app")
     );
 
+    app.wait_for("role:table[Sessions on build-box-01]")
+        .unwrap();
+    app.wait_for("role:columnheader[Run]").unwrap();
     // Expand and collapse "Show What Changed" in the catch-up banner.
-    app.press("id:machine-banner-show-changes").unwrap();
+    app.tab_to("id:machine-banner-show-changes");
+    app.press_key("space").unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state("id:machine-banner-show-changes")
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
     app.wait_for("Hide Changes").unwrap();
     assert!(app.screen().shows(
         "#44 api-gateway › Dependency upgrade — paused for permission in Inbox (214 events)"
     ));
-    app.press("id:machine-banner-show-changes").unwrap();
+    app.press_key("enter").unwrap();
     app.wait_for("Show What Changed").unwrap();
 
     // Open Machine settings and toggle project access on build-box-01.

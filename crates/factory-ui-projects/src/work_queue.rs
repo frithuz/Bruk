@@ -9,7 +9,9 @@ use factory_ui_common::controls::{button, focus_ring, select};
 use nsh_base::text_view::{
     Inline, MarkdownPlugin, MarkdownPlugins, ParseContext, TextViewPart, TextViewParts, mdast,
 };
-use nsh_base::{SelectItem, SelectValue};
+use nsh_base::{
+    DataTableCell, DataTableColumn, DataTableRows, DataTableSelection, SelectItem, SelectValue,
+};
 use nsh_core::{LineHeight, prelude::*};
 
 use factory_store as store;
@@ -90,6 +92,23 @@ pub fn work_queue_view() -> impl IntoElement {
             ));
             let filter = computed(move || filters.get().for_project(&store::active_project_settings()));
 
+            // Keep the table mounted when the inspector selection or live rows change.
+            let active = computed(store::active_work_queue);
+            let mode = computed(store::work_queue_view_mode);
+            let empty = computed(move || active.with(|queue| queue.items.is_empty()
+                        && queue.unmatched_issues.is_empty()
+                        && queue.repo_slug.is_empty())
+                        && labels.with(|labels| labels.names.len() <= 1));
+            let visible = computed(move || {
+                let mut queue = active.get();
+                let filter = filter.get();
+                // Only narrow the view's copy. Starts, slots and queue positions stay project-wide.
+                queue.items.retain(|item| filter.matches(&item.work_key));
+                queue.unmatched_issues.retain(|item| filter.matches(&item.work_key));
+                queue
+            });
+            let selection = computed(move || visible.with(|queue| filter.get().selection(queue)));
+
             let has_filters = computed(move || {
                 labels.with(|labels| labels.names.len() > 1 || labels.kinds.len() > 1)
                     || filter.with(|filter| filter.kind.is_some())
@@ -108,20 +127,7 @@ pub fn work_queue_view() -> impl IntoElement {
                 .child(dynamic(move || {
                     let labels = labels.get();
                     let settings = store::active_project_settings();
-                    let mut queue = store::active_work_queue();
                     let filter = filter.get();
-                    let is_unconfigured_empty = queue.items.is_empty()
-                        && queue.unmatched_issues.is_empty()
-                        && queue.repo_slug.is_empty()
-                        && labels.names.len() <= 1;
-
-                    // Only narrow the view's copy. Starts, slots and queue positions stay project-wide.
-                    queue.items.retain(|item| filter.matches(&item.work_key));
-                    queue.unmatched_issues.retain(|item| filter.matches(&item.work_key));
-                    let view_mode = store::work_queue_view_mode();
-                    let selected_issue = filter.selection(&queue);
-                    let unmatched_expanded = store::work_queue_unmatched_expanded();
-                    let mut body = view().flex_1().gap(px(14.0));
                     let errors = settings
                         .sources
                         .iter()
@@ -138,27 +144,20 @@ pub fn work_queue_view() -> impl IntoElement {
                             })
                         })
                         .collect::<Vec<_>>();
-                    if !errors.is_empty() {
-                        body = body.child(sync_error_banner(errors.join("\n")));
+                    (!errors.is_empty()).then(|| sync_error_banner(errors.join("\n")))
+                }))
+                .child(dynamic(move || {
+                    if empty.get() {
+                        return work_queue_empty_card().into_element();
                     }
-
-                    if is_unconfigured_empty {
-                        body = body.child(work_queue_empty_card());
-                    } else {
-                        body = match view_mode {
-                            WorkQueueViewMode::Board => {
-                                body.child(board_view(&queue, &labels, selected_issue.as_ref()))
-                            }
-                            WorkQueueViewMode::List => {
-                                body.child(list_view(&queue, &labels, selected_issue.as_ref()))
-                            }
-                        };
+                    match mode.get() {
+                        WorkQueueViewMode::Board => board_view(&visible.get(), &labels.get(), selection.get().as_ref()).into_element(),
+                        WorkQueueViewMode::List => list_view(visible, labels, selection).into_element(),
                     }
-
-                    if !queue.unmatched_issues.is_empty() {
-                        body = body.child(unmatched_issues_footer(&queue, &labels, unmatched_expanded));
-                    }
-                    body
+                }))
+                .child(dynamic(move || {
+                    let queue = visible.get();
+                    (!queue.unmatched_issues.is_empty()).then(|| unmatched_issues_footer(&queue, &labels.get()))
                 }))
                 .into_element()
         })))
@@ -979,15 +978,25 @@ fn status_indicator(stage: WorkQueueStage, status_text: &str) -> impl IntoElemen
 // --- List View --------------------------------------------------------------------------
 
 fn list_view(
-    queue: &ProjectWorkQueue,
-    labels: &QueueLabels,
-    selected_issue: Option<&WorkKey>,
+    queue: Memo<ProjectWorkQueue>,
+    labels: Memo<QueueLabels>,
+    selection: Memo<Option<WorkKey>>,
 ) -> impl IntoElement {
     let mut stack = view().gap(px(12.0));
-
-    for stage in WorkQueueStage::ALL {
-        let items = queue.items_in_stage(*stage);
-        let mut group = view()
+    for &stage in WorkQueueStage::ALL {
+        let rows = computed(move || {
+            queue.with(|queue| {
+                labels.with(|labels| {
+                    queue
+                        .items_in_stage(stage)
+                        .into_iter()
+                        .map(|item| ListRow::new(item, labels))
+                        .collect::<Vec<_>>()
+                })
+            })
+        });
+        let count = computed(move || rows.with(Vec::len));
+        let group = view()
             .rounded(px(12.0))
             .border_1()
             .border_color(palette::border_color())
@@ -1020,7 +1029,7 @@ fn list_view(
                             .justify_center()
                             .bg(palette::queue_badge_bg())
                             .child(
-                                text(items.len().to_string())
+                                text(move || count.get().to_string())
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .tabular_nums()
@@ -1029,94 +1038,80 @@ fn list_view(
                     ),
             );
 
-        if items.is_empty() {
-            group = group.child(
-                view().px(px(14.0)).py(px(12.0)).child(
-                    text("No work in this stage")
-                        .text_size(px(12.0))
-                        .text_color(palette::text_muted()),
-                ),
-            );
-        } else {
-            let total = items.len();
-            for (idx, item) in items.into_iter().enumerate() {
-                let is_selected = selected_issue == Some(&item.work_key);
-                let is_last = idx + 1 == total;
-                group = group.child(list_issue_row(
-                    item,
-                    labels.label(&item.work_key),
-                    is_selected,
-                    is_last,
-                ));
-            }
-        }
-
-        stack = stack.child(group);
+        stack = stack.child(
+            group.child(
+                when(
+                    move || count.get() > 0,
+                    move || stage_table(stage, rows, selection),
+                )
+                .otherwise(|| {
+                    view().px(px(14.0)).py(px(12.0)).child(
+                        text("No work in this stage")
+                            .text_size(px(12.0))
+                            .text_color(palette::text_muted()),
+                    )
+                }),
+            ),
+        );
     }
-
     stack
 }
 
-fn list_issue_row(
-    item: &WorkQueueItem,
+#[derive(Clone, PartialEq)]
+struct ListRow {
+    item: WorkQueueItem,
     label: Option<String>,
-    is_selected: bool,
-    is_last: bool,
-) -> impl IntoElement {
-    let work_id = work_id(&item.work_key);
-    let stage = item.stage;
-    let workflow_line = match item.run_number {
-        Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
-        None => item.workflow_name.clone(),
-    };
-    let wait = store::work_queue_item_wait(&item.work_key);
-    let held = wait.is_some();
+    workflow: String,
+    wait: Option<store::QueueWait>,
+}
 
-    let mut row = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(10.0))
-        .bg(if is_selected {
-            palette::card_selected_bg()
-        } else {
-            palette::card_bg()
-        });
-
-    if !is_last {
-        row = row.border_b_1().border_color(palette::divider_color());
+impl ListRow {
+    fn new(item: &WorkQueueItem, labels: &QueueLabels) -> Self {
+        let workflow = match item.run_number {
+            _ if item.completed_in_tracker() && item.run_outcome.is_none() => String::new(),
+            Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
+            None => item.workflow_name.clone(),
+        };
+        Self {
+            item: item.clone(),
+            label: labels.label(&item.work_key),
+            workflow,
+            wait: store::work_queue_item_wait(&item.work_key),
+        }
     }
 
-    let list_row_id = format!("wq-list-row-{work_id}");
-    row = row
-        .child(
-            button()
-                .test_id(&list_row_id)
-                .accessibility_label(format!(
-                    "{} {}",
-                    accessible_reference(label.as_deref(), item.reference()),
-                    item.title
-                ))
-                .on_press(work_action(&item.work_key, store::select_work_queue_issue))
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
+    fn action(&self) -> &'static str {
+        match self.item.stage {
+            WorkQueueStage::ReadyForAgents => "Start Now",
+            WorkQueueStage::NeedsYou => "Review",
+            _ => "",
+        }
+    }
+
+    fn cell(&self, column: u32) -> AnyElement {
+        let item = &self.item;
+        let id = format!("wq-list-row-{}", work_id(&item.work_key));
+        let cell = view()
+            .size_full()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(6.0));
+        match column {
+            0 => cell
+                .test_id(&id)
                 .child(icons::issue_open(palette::text_muted()))
                 .child(
                     text(item.reference())
-                        .min_w(px(40.0))
                         .text_size(px(12.0))
                         .tabular_nums()
                         .text_color(palette::text_muted()),
                 )
                 .child(
                     work_title(
-                        label,
+                        self.label.clone(),
                         text(item.title.clone())
+                            .shrink_and_truncate()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette::text_primary()),
@@ -1125,81 +1120,172 @@ fn list_issue_row(
                     .min_w(px(ROW_TITLE_MIN_WIDTH)),
                 )
                 .child(label_pill(&item.label))
-                // The Workflow and Status columns cut what's too long for them with an ellipsis.
-                // In a window too narrow for them beside the title's least width, they give up
-                // room (BRUK-233).
-                .child({
-                    let column = list_column(LIST_WORKFLOW_WIDTH)
-                        .test_id(&format!("{list_row_id}-workflow"));
-                    if item.completed_in_tracker() && item.run_outcome.is_none() {
-                        column
-                    } else {
-                        column
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(icons::workflow_branch(12.0, palette::text_muted()))
-                            .child(
-                                text(workflow_line)
-                                    .shrink_and_truncate()
-                                    .text_size(px(12.0))
-                                    .text_color(palette::text_muted()),
-                            )
-                    }
+                .into_element(),
+            1 => {
+                let cell = cell.test_id(&format!("{id}-workflow"));
+                if self.workflow.is_empty() {
+                    return cell.into_element();
+                }
+                cell.child(icons::workflow_branch(12.0, palette::text_muted()))
+                    .child(
+                        text(self.workflow.clone())
+                            .shrink_and_truncate()
+                            .text_size(px(12.0))
+                            .text_color(palette::text_muted()),
+                    )
+                    .into_element()
+            }
+            2 => view()
+                .size_full()
+                .justify_center()
+                .px(px(6.0))
+                .test_id(&format!("{id}-status"))
+                .child(match &self.wait {
+                    Some(wait) => waiting_status(&id, wait).into_element(),
+                    None => status_indicator(item.stage, &item.status_text).into_element(),
                 })
-                .child(
-                    list_column(LIST_STATUS_WIDTH)
-                        .test_id(&format!("{list_row_id}-status"))
-                        .child(match &wait {
-                            Some(wait) => waiting_status(&list_row_id, wait).into_element(),
-                            None => status_indicator(stage, &item.status_text).into_element(),
-                        }),
-                ),
-        )
-        .child(match stage {
-            WorkQueueStage::ReadyForAgents => button()
-                .disabled(held)
-                .disabled_style(|s| s.opacity(0.45))
-                .on_press(work_action(&item.work_key, store::start_work_queue_issue))
-                .px(px(9.0))
-                .py(px(4.0))
-                .rounded(px(6.5))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::control_bg())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    text("Start Now")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
                 .into_element(),
-            WorkQueueStage::NeedsYou => button()
-                .on_press(work_action(&item.work_key, store::select_work_queue_issue))
-                .px(px(9.0))
-                .py(px(4.0))
-                .rounded(px(6.5))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::control_bg())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    text("Review")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
+            _ => {
+                let action = match item.stage {
+                    WorkQueueStage::ReadyForAgents => store::start_work_queue_issue,
+                    WorkQueueStage::NeedsYou => store::select_work_queue_issue,
+                    _ => return view().into_element(),
+                };
+                cell.child(
+                    button()
+                        .accessibility_label(format!("{} {}", self.action(), item.reference()))
+                        .disabled(
+                            self.wait.is_some() && item.stage == WorkQueueStage::ReadyForAgents,
+                        )
+                        .disabled_style(|s| s.opacity(0.45))
+                        .on_press(work_action(&item.work_key, action))
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(6.5))
+                        .border_1()
+                        .border_color(palette::border_color())
+                        .bg(palette::control_bg())
+                        .hover(|s| s.bg(palette::subtle_surface_bg()))
+                        .child(
+                            text(self.action())
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary()),
+                        ),
                 )
-                .into_element(),
-            _ => view().w(px(68.0)).into_element(),
-        });
-
-    row
+                .into_element()
+            }
+        }
+    }
 }
 
-/// A column of a list row, `width` wide while the row has room, narrower in a row that hasn't.
-fn list_column(width: f32) -> View {
-    view().basis(px(width)).flex_shrink(1.0).min_w(px(0.0))
+fn stage_table(
+    stage: WorkQueueStage,
+    rows: Memo<Vec<ListRow>>,
+    selection: Memo<Option<WorkKey>>,
+) -> impl IntoElement {
+    let width = signal(0.0_f32);
+    let actions = matches!(
+        stage,
+        WorkQueueStage::ReadyForAgents | WorkQueueStage::NeedsYou
+    );
+    let select = move |index: u32| {
+        if let Some(key) =
+            rows.with_untracked(|rows| rows.get(index as usize).map(|r| r.item.work_key.clone()))
+        {
+            store::select_work_queue_issue(&key);
+        }
+    };
+    let table = factory_ui_common::controls::data_table(stage.label())
+        .test_id(&format!("wq-table-{stage:?}"))
+        .w_full()
+        .h(move || px(28.0 + 52.0 * rows.with(Vec::len).min(12) as f32))
+        .row_height(px(52.0))
+        .header_height(px(28.0))
+        .columns(move || {
+            let room = width.get() - 314.0 - if actions { 94.0 } else { 0.0 };
+            let scale = (room / (LIST_WORKFLOW_WIDTH + LIST_STATUS_WIDTH)).clamp(0.32, 1.);
+            let column = |key: &'static str, width| {
+                let mut col = DataTableColumn::default();
+                col.key = key.into();
+                col.width = Some(px(width));
+                col
+            };
+            let mut issue = column("Issue", 314.);
+            issue.grow = Some(1.);
+            let mut columns = vec![
+                issue,
+                column("Workflow", LIST_WORKFLOW_WIDTH * scale),
+                column("Status", LIST_STATUS_WIDTH * scale),
+            ];
+            if actions {
+                let mut action = column("Action", 94.);
+                action.selectable = Some(false);
+                columns.push(action);
+            }
+            columns
+        })
+        .data(move || {
+            rows.with(|rows| {
+                DataTableRows::new(rows.len())
+                    .texts(
+                        "Issue",
+                        rows.iter().map(|r| {
+                            format!(
+                                "{} {} {}",
+                                accessible_reference(r.label.as_deref(), r.item.reference()),
+                                r.item.title,
+                                r.item.label
+                            )
+                        }),
+                    )
+                    .texts("Workflow", rows.iter().map(|r| &r.workflow))
+                    .texts(
+                        "Status",
+                        rows.iter().map(|r| match &r.wait {
+                            Some(wait) => wait.hold().map_or_else(
+                                || format!("{} · waiting", wait.label()),
+                                |hold| format!("{} · held back", hold.label()),
+                            ),
+                            None => r.item.status_text.clone(),
+                        }),
+                    )
+                    .texts("Action", rows.iter().map(ListRow::action))
+            })
+        })
+        .render_cell(move |cell: &DataTableCell| {
+            rows.with(|rows| {
+                rows.get(cell.row as usize)
+                    .map_or_else(|| view().into_element(), |r| r.cell(cell.column))
+            })
+        })
+        .selection(move || {
+            // None leaves NSH's internal selection alone. Explicitly clear the
+            // other stage tables when the inspector moves to another item.
+            let mut result = DataTableSelection::default();
+            result.row = selection
+                .get()
+                .and_then(|selected| {
+                    rows.with(|rows| rows.iter().position(|r| r.item.work_key == selected))
+                })
+                .map(|index| index as u32);
+            Some(result)
+        })
+        .on_selection_change(move |next: &Option<DataTableSelection>| {
+            if let Some(row) = next.and_then(|s| s.row) {
+                select(row);
+            }
+        })
+        .on_row_press(move |press: &nsh_base::DataTablePress| {
+            // A click can reopen the inspector even if the row was already selected.
+            if !store::work_queue_inspector_visible() {
+                select(press.row);
+            }
+        })
+        .on_row_activate(move |index: &u32| select(*index));
+    view()
+        .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
+        .child(table)
 }
 
 // --- Unmatched Issues Footer Disclosure -------------------------------------------------
@@ -1207,8 +1293,8 @@ fn list_column(width: f32) -> View {
 fn unmatched_issues_footer(
     queue: &ProjectWorkQueue,
     labels: &QueueLabels,
-    expanded: bool,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
+    let expanded = computed(store::work_queue_unmatched_expanded);
     let count = queue.unmatched_issues.len();
     let disclosure_label = if queue
         .unmatched_issues
@@ -1226,66 +1312,73 @@ fn unmatched_issues_footer(
         format!("{count} open issues don't match the intake rules")
     };
 
-    let mut section = view().pt(px(2.0)).gap(px(10.0)).child(
-        button()
-            .test_id("wq-unmatched-toggle")
-            .accessibility_label(disclosure_label.clone())
-            .on_press(store::toggle_work_queue_unmatched_expanded)
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .hover(|s| s.opacity(0.8))
-            .child(if expanded {
-                icons::chevron_down(palette::link_blue()).into_element()
-            } else {
-                icons::chevron_right(palette::link_blue()).into_element()
-            })
-            .child(
-                text(disclosure_label)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::link_blue()),
-            ),
-    );
-
-    if expanded && !queue.unmatched_issues.is_empty() {
-        for (id, rules) in &queue.source_rules {
-            if rules.trusted_authors_only
-                && queue
-                    .unmatched_issues
-                    .iter()
-                    .any(|item| &item.work_key.source_id == id)
-                && let Some(name) = labels.names.get(id)
-            {
-                section = section.child(
-                    text(format!(
-                        "{name} · Bruk automatically queues work only from {}.",
-                        rules.trusted_authors
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(palette::text_muted()),
-                );
+    let queue = queue.clone();
+    let labels = labels.clone();
+    nsh_base::collapsible()
+        .open(expanded)
+        .pt(px(2.0))
+        .gap(px(10.0))
+        .child(
+            button()
+                .test_id("wq-unmatched-toggle")
+                .expanded(move || Some(expanded.get()))
+                .accessibility_label(disclosure_label.clone())
+                .on_press(store::toggle_work_queue_unmatched_expanded)
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .hover(|s| s.opacity(0.8))
+                .child(dynamic(move || {
+                    if expanded.get() {
+                        icons::chevron_down(palette::link_blue()).into_element()
+                    } else {
+                        icons::chevron_right(palette::link_blue()).into_element()
+                    }
+                }))
+                .child(
+                    text(disclosure_label)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::link_blue()),
+                ),
+        )
+        .content(dynamic(move || {
+            let mut section = view().gap(px(10.0));
+            for (id, rules) in &queue.source_rules {
+                if rules.trusted_authors_only
+                    && queue
+                        .unmatched_issues
+                        .iter()
+                        .any(|item| &item.work_key.source_id == id)
+                    && let Some(name) = labels.names.get(id)
+                {
+                    section = section.child(
+                        text(format!(
+                            "{name} · Bruk automatically queues work only from {}.",
+                            rules.trusted_authors
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
+                    );
+                }
             }
-        }
-        let mut card = view()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_bg())
-            .overflow_hidden();
+            let mut card = view()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::card_bg())
+                .overflow_hidden();
 
-        let total = queue.unmatched_issues.len();
-        for (idx, issue) in queue.unmatched_issues.iter().enumerate() {
-            card = card.child(unmatched_issue_row(
-                issue,
-                labels.label(&issue.work_key),
-                idx + 1 == total,
-            ));
-        }
-        section = section.child(card);
-    }
-
-    section
+            let total = queue.unmatched_issues.len();
+            for (idx, issue) in queue.unmatched_issues.iter().enumerate() {
+                card = card.child(unmatched_issue_row(
+                    issue,
+                    labels.label(&issue.work_key),
+                    idx + 1 == total,
+                ));
+            }
+            section.child(card)
+        }))
 }
 
 fn unmatched_issue_row(

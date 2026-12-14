@@ -578,7 +578,7 @@ fn install_progress(
                 .justify_between()
                 .gap(px(12.0))
                 .child(
-                    text(phase)
+                    text(phase.clone())
                         .test_id(&id(provider, "install-phase"))
                         .shrink_and_wrap()
                         .text_size(px(12.5))
@@ -602,23 +602,16 @@ fn install_progress(
                     .disabled(activity.stopping),
                 ),
         );
-    if let Some(fraction) = fraction {
-        block = block.child(
-            view()
-                .h(px(6.0))
-                .w_full()
-                .rounded_full()
-                .bg(palette::segmented_track_bg())
-                .overflow_hidden()
-                .child(
-                    view()
-                        .h_full()
-                        .w(relative(fraction as f32))
-                        .rounded_full()
-                        .bg(palette::nav_active_bg()),
-                ),
-        );
-    }
+    let label = match &amount {
+        Some(amount) => format!("{phase}, {amount}"),
+        None => phase,
+    };
+    block = block.child(factory_ui_common::controls::activity_progress(
+        label,
+        fraction,
+        palette::segmented_track_bg(),
+        palette::nav_active_bg(),
+    ));
     if let Some(amount) = amount {
         block = block.child(
             text(amount)

@@ -5,10 +5,9 @@
 
 use std::collections::BTreeSet;
 
-use factory_types::{
-    DiffFileChange, DiffLineKind, GateChoice, SubagentStatus, SubagentWait, format_cost_micros,
-};
+use factory_types::{DiffFileChange, GateChoice, SubagentStatus, SubagentWait, format_cost_micros};
 use factory_ui_common::controls::{button, input, select};
+use factory_ui_common::diff::diff_file_card;
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_workflows::{
     NodePath, RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus, StepTranscriptEntry,
@@ -21,7 +20,7 @@ use nsh_core::prelude::*;
 use factory_store as store;
 use factory_ui_kit::{
     icons,
-    long_text::{TextInRow, label_value_row, mono_block, wrapping_mono_block},
+    long_text::{TextInRow, label_value_row, wrapping_mono_block},
     palette,
 };
 
@@ -36,7 +35,6 @@ type CardKey = (usize, usize, usize);
 /// The signals the run's canvas keeps of what people opened and closed in it.
 #[derive(Clone, Copy)]
 struct CanvasUi {
-    attempt_details_open: Signal<bool>,
     toggled_tool_cards: Signal<BTreeSet<CardKey>>,
     collapsed_diff_files: Signal<BTreeSet<String>>,
     /// The files of a held run's settings change people folded away (BRUK-154).
@@ -52,7 +50,6 @@ struct CanvasUi {
 pub fn workflow_run_view() -> impl IntoElement {
     let steer_draft = signal(String::new());
     let ui = CanvasUi {
-        attempt_details_open: signal(false),
         toggled_tool_cards: signal(BTreeSet::new()),
         collapsed_diff_files: signal(BTreeSet::new()),
         collapsed_settings_files: signal(BTreeSet::new()),
@@ -672,21 +669,14 @@ fn settings_diff_cards(
     diffs: &[DiffFileChange],
     collapsed_files: Signal<BTreeSet<String>>,
 ) -> impl IntoElement {
-    let diffs = diffs.to_vec();
     view()
         .test_id("wf-held-settings-diffs")
         .gap(px(8.0))
-        .child(dynamic(move || {
-            collapsed_files.with(|collapsed| {
-                diffs
-                    .iter()
-                    .map(|file| {
-                        diff_file_card(file, collapsed.contains(&file.path), collapsed_files)
-                            .into_element()
-                    })
-                    .collect::<Vec<_>>()
-            })
-        }))
+        .children(
+            diffs
+                .iter()
+                .map(|file| diff_file_card(file, false, collapsed_files, "")),
+        )
 }
 
 fn held_banner_button(
@@ -1364,8 +1354,8 @@ fn output_tab_view(
     )
 }
 
-/// An entry of a step's transcript, drawn again when it changes, or when one of its cards is
-/// opened or closed.
+/// An entry redraws when its content changes. Opening or closing a card
+/// keeps the trigger mounted and focused.
 fn transcript_entry(
     entry: ReadSignal<(usize, StepTranscriptEntry)>,
     step_index: usize,
@@ -1373,25 +1363,9 @@ fn transcript_entry(
     ui: CanvasUi,
 ) -> AnyElement {
     let entry_idx = entry.with_untracked(|(index, _)| *index);
-    // The entry's cards people opened or closed.
-    let toggled = computed(move || {
-        ui.toggled_tool_cards.with(|cards| {
-            cards
-                .range((step_index, entry_idx, 0)..=(step_index, entry_idx, usize::MAX))
-                .copied()
-                .collect::<BTreeSet<_>>()
-        })
-    });
     dynamic(move || {
         entry.with(|(_, entry)| {
-            transcript_entry_view(
-                entry,
-                step_index,
-                entry_idx,
-                &toggled.get(),
-                project_name,
-                ui,
-            )
+            transcript_entry_view(entry, step_index, entry_idx, project_name, ui)
         })
     })
 }
@@ -1400,7 +1374,6 @@ fn transcript_entry_view(
     entry: &StepTranscriptEntry,
     step_index: usize,
     entry_idx: usize,
-    toggled_cards: &BTreeSet<CardKey>,
     project_name: Memo<String>,
     ui: CanvasUi,
 ) -> AnyElement {
@@ -1414,17 +1387,19 @@ fn transcript_entry_view(
             if let Some(banner) = attempt_banner {
                 let banner_summary = banner.summary.clone();
                 let banner_details = banner.details.clone();
-                let attempt_details_open = ui.attempt_details_open;
-                turn = turn
-                    .child(
-                        view().gap(px(6.0)).child(
+                let key = (step_index, entry_idx, 0);
+                let open = move || ui.toggled_tool_cards.with(|cards| cards.contains(&key));
+                turn = turn.child(
+                    nsh_base::collapsible()
+                        .gap(px(6.0))
+                        .open(open)
+                        .child(
                             view().flex_row().child(
                                 button()
                                     .test_id("wf-attempt-banner")
                                     .accessibility_label(banner_summary.clone())
-                                    .on_press(move || {
-                                        attempt_details_open.update(|open| *open = !*open)
-                                    })
+                                    .expanded(move || Some(open()))
+                                    .on_press(move || toggle_card(ui.toggled_tool_cards, key))
                                     .px(px(9.0))
                                     .py(px(3.5))
                                     .rounded(px(6.0))
@@ -1439,11 +1414,8 @@ fn transcript_entry_view(
                                             .text_color(palette::attempt_banner_text()),
                                     ),
                             ),
-                        ),
-                    )
-                    .child(when(
-                        move || attempt_details_open.get(),
-                        move || {
+                        )
+                        .content(
                             view()
                                 .px(px(11.0))
                                 .py(px(8.0))
@@ -1452,13 +1424,13 @@ fn transcript_entry_view(
                                 .border_1()
                                 .border_color(palette::attempt_banner_border())
                                 .child(
-                                    text(banner_details.clone())
+                                    text(banner_details)
                                         .app_class("font-mono")
                                         .text_size(px(11.5))
                                         .text_color(palette::attempt_banner_text()),
-                                )
-                        },
-                    ));
+                                ),
+                        ),
+                );
             }
             turn.child(
                 text(body.clone())
@@ -1476,7 +1448,6 @@ fn transcript_entry_view(
             expanded,
         } => {
             let key = (step_index, entry_idx, 0);
-            let is_expanded = *expanded ^ toggled_cards.contains(&key);
             tool_call_card(
                 format!("wf-tool-card-{step_index}-{entry_idx}"),
                 key,
@@ -1485,18 +1456,14 @@ fn transcript_entry_view(
                 status_text,
                 *status_tone,
                 output_lines,
-                is_expanded,
+                *expanded,
                 ui.toggled_tool_cards,
             )
             .into_element()
         }
-        StepTranscriptEntry::Subagent { run } => subagent_card(
-            (step_index, entry_idx),
-            run,
-            toggled_cards,
-            ui.toggled_tool_cards,
-        )
-        .into_element(),
+        StepTranscriptEntry::Subagent { run } => {
+            subagent_card((step_index, entry_idx), run, ui.toggled_tool_cards).into_element()
+        }
         StepTranscriptEntry::SubagentWait { wait } => {
             subagent_wait_card(step_index, entry_idx, wait).into_element()
         }
@@ -1847,15 +1814,16 @@ fn tool_call_card(
         ToolStatusTone::Error => palette::destructive_text(),
     };
     let has_lines = !output_lines.is_empty();
+    let open =
+        move || has_lines && (expanded ^ toggled_tool_cards.with(|cards| cards.contains(&key)));
 
     let header = button()
         .test_id(&card_test_id)
         .accessibility_label(format!("{verb} {target}"))
-        .on_press(move || {
-            if has_lines {
-                toggle_card(toggled_tool_cards, key);
-            }
-        })
+        .focus_visible(|s| factory_ui_common::controls::focus_ring(s).outline_offset(px(-2.0)))
+        .disabled(!has_lines)
+        .expanded(move || has_lines.then(open))
+        .on_press(move || toggle_card(toggled_tool_cards, key))
         .flex_row()
         .items_center()
         .justify_between()
@@ -1901,16 +1869,15 @@ fn tool_call_card(
                 .text_color(status_color),
         );
 
-    let mut card = view()
+    nsh_base::collapsible()
+        .open(open)
         .rounded(px(9.0))
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::card_bg())
         .overflow_hidden()
-        .child(header);
-
-    if expanded && has_lines {
-        card = card.child(
+        .child(header)
+        .content(
             view()
                 .border_t_1()
                 .border_color(palette::divider_color())
@@ -1921,10 +1888,7 @@ fn tool_call_card(
                     wrapping_mono_block(4.5, output_lines.iter().map(terminal_output_row))
                         .test_id(&format!("{card_test_id}-output")),
                 ),
-        );
-    }
-
-    card
+        )
 }
 
 /// A tool card's target, which the agent titles (`cd ~/acme && cargo test`, `Read
@@ -1985,11 +1949,10 @@ fn subagent_section(title: &'static str, body: String) -> impl IntoElement {
 fn subagent_card(
     (step_index, entry_idx): (usize, usize),
     run: &StepSubagentRun,
-    toggled_cards: &BTreeSet<CardKey>,
     toggled_tool_cards: Signal<BTreeSet<CardKey>>,
 ) -> impl IntoElement {
     let key = (step_index, entry_idx, 0);
-    let open = toggled_cards.contains(&key);
+    let open = move || toggled_tool_cards.with(|cards| cards.contains(&key));
     let card_id = format!("wf-subagent-{step_index}-{entry_idx}");
     let label = run.label();
     let first_line = run
@@ -2003,6 +1966,8 @@ fn subagent_card(
     let header = button()
         .test_id(&card_id)
         .accessibility_label(format!("Subagent {label}"))
+        .focus_visible(|s| factory_ui_common::controls::focus_ring(s).outline_offset(px(-2.0)))
+        .expanded(move || Some(open()))
         .on_press(move || toggle_card(toggled_tool_cards, key))
         .gap(px(4.0))
         .px(px(12.0))
@@ -2021,11 +1986,10 @@ fn subagent_card(
                         .flex_row()
                         .items_center()
                         .gap(px(7.5))
-                        .child(if open {
-                            icons::chevron_down(palette::text_muted()).into_element()
-                        } else {
-                            icons::chevron_right(palette::text_muted()).into_element()
-                        })
+                        .child(
+                            when(open, || icons::chevron_down(palette::text_muted()))
+                                .otherwise(|| icons::chevron_right(palette::text_muted())),
+                        )
                         .child(subagent_status_icon(run.status))
                         .child(
                             text("Subagent")
@@ -2060,101 +2024,97 @@ fn subagent_card(
                 .text_color(palette::text_muted()),
         );
 
-    let mut card = view()
+    let mut body = view()
+        .test_id(&format!("{card_id}-details"))
+        .border_t_1()
+        .border_color(palette::divider_color())
+        .bg(palette::card_inset_bg())
+        .px(px(14.0))
+        .py(px(11.0))
+        .gap(px(10.0))
+        .child(subagent_section("Task", run.task.clone()));
+    for (nested_idx, entry) in run.entries.iter().enumerate() {
+        match entry {
+            StepTranscriptEntry::AgentTurn { body: said, .. } => {
+                body = body.child(
+                    text(said.clone())
+                        .selectable(true)
+                        .text_size(px(12.5))
+                        .text_color(palette::text_primary()),
+                );
+            }
+            StepTranscriptEntry::ToolCall {
+                verb,
+                target,
+                status_text,
+                status_tone,
+                output_lines,
+                expanded,
+            } => {
+                let key = (step_index, entry_idx, nested_idx + 1);
+                body = body.child(tool_call_card(
+                    format!("{card_id}-tool-{nested_idx}"),
+                    key,
+                    verb,
+                    target,
+                    status_text,
+                    *status_tone,
+                    output_lines,
+                    *expanded,
+                    toggled_tool_cards,
+                ));
+            }
+            StepTranscriptEntry::Notice { message } => {
+                body = body.child(
+                    view()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(6.0))
+                        .child(
+                            text("Note")
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::warning_text()),
+                        )
+                        .child(
+                            text(message.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .text_color(palette::text_primary()),
+                        ),
+                );
+            }
+            // A subagent has no subagents, steering or banners of its own.
+            _ => {}
+        }
+    }
+    if run.status.is_over() {
+        body = body.child(
+            view()
+                .test_id(&format!("{card_id}-report"))
+                .child(subagent_section("Report", run.report.clone())),
+        );
+    } else if run.entries.is_empty() {
+        body = body.child(
+            text(if run.status == SubagentStatus::Queued {
+                "Waiting for another subagent to finish\u{2026}"
+            } else {
+                "Working\u{2026}"
+            })
+            .text_size(px(12.0))
+            .text_color(palette::text_muted()),
+        );
+    }
+    nsh_base::collapsible()
+        .open(open)
         .rounded(px(9.0))
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::card_bg())
         .overflow_hidden()
-        .child(header);
-
-    if open {
-        let mut body = view()
-            .test_id(&format!("{card_id}-details"))
-            .border_t_1()
-            .border_color(palette::divider_color())
-            .bg(palette::card_inset_bg())
-            .px(px(14.0))
-            .py(px(11.0))
-            .gap(px(10.0))
-            .child(subagent_section("Task", run.task.clone()));
-        for (nested_idx, entry) in run.entries.iter().enumerate() {
-            match entry {
-                StepTranscriptEntry::AgentTurn { body: said, .. } => {
-                    body = body.child(
-                        text(said.clone())
-                            .selectable(true)
-                            .text_size(px(12.5))
-                            .text_color(palette::text_primary()),
-                    );
-                }
-                StepTranscriptEntry::ToolCall {
-                    verb,
-                    target,
-                    status_text,
-                    status_tone,
-                    output_lines,
-                    expanded,
-                } => {
-                    let key = (step_index, entry_idx, nested_idx + 1);
-                    let is_expanded = *expanded ^ toggled_cards.contains(&key);
-                    body = body.child(tool_call_card(
-                        format!("{card_id}-tool-{nested_idx}"),
-                        key,
-                        verb,
-                        target,
-                        status_text,
-                        *status_tone,
-                        output_lines,
-                        is_expanded,
-                        toggled_tool_cards,
-                    ));
-                }
-                StepTranscriptEntry::Notice { message } => {
-                    body = body.child(
-                        view()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(6.0))
-                            .child(
-                                text("Note")
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::warning_text()),
-                            )
-                            .child(
-                                text(message.clone())
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .text_size(px(12.0))
-                                    .text_color(palette::text_primary()),
-                            ),
-                    );
-                }
-                // A subagent has no subagents, steering or banners of its own.
-                _ => {}
-            }
-        }
-        if run.status.is_over() {
-            body = body.child(
-                view()
-                    .test_id(&format!("{card_id}-report"))
-                    .child(subagent_section("Report", run.report.clone())),
-            );
-        } else if run.entries.is_empty() {
-            body = body.child(
-                text(if run.status == SubagentStatus::Queued {
-                    "Waiting for another subagent to finish\u{2026}"
-                } else {
-                    "Working\u{2026}"
-                })
-                .text_size(px(12.0))
-                .text_color(palette::text_muted()),
-            );
-        }
-        card = card.child(body);
-    }
-    card
+        .child(header)
+        .content(body)
 }
 
 /// A wait of the step's agent for its subagents (BRUK-113): the reports it got and the subagents
@@ -2259,7 +2219,7 @@ struct RunDiffs {
     worktree_name: String,
 }
 
-/// The Diff tab, drawn again as what the run changed does, and as files are folded away.
+/// The Diff tab redraws when the run’s changes update. File folds update in place.
 fn diff_tab_view(
     run: Memo<WorkflowRunViewData>,
     collapsed_files: Signal<BTreeSet<String>>,
@@ -2277,10 +2237,20 @@ fn diff_tab_view(
 fn diff_tab_body(run: &RunDiffs, collapsed_files: Signal<BTreeSet<String>>) -> AnyElement {
     let total_add: usize = run.diffs.iter().map(|d| d.additions).sum();
     let total_del: usize = run.diffs.iter().map(|d| d.deletions).sum();
-    let collapsed = collapsed_files.get();
-    let all_collapsed =
-        !run.diffs.is_empty() && run.diffs.iter().all(|f| collapsed.contains(&f.path));
-    let all_paths: Vec<String> = run.diffs.iter().map(|f| f.path.clone()).collect();
+    // Each lane owns a separate copy of the worktree. Equal paths in
+    // different copies fold independently, including when the tab reopens.
+    let scope = |lane: &factory_workflows::workflow_run::LaneDiff| {
+        format!("{}\0{}\0", lane.block, lane.lane)
+    };
+    let mut all_paths: Vec<String> = run.diffs.iter().map(|f| f.path.clone()).collect();
+    for lane in &run.lane_diffs {
+        let prefix = scope(lane);
+        all_paths.extend(
+            lane.diffs
+                .iter()
+                .map(|file| format!("{prefix}{}", file.path)),
+        );
+    }
 
     let mut right_meta = view()
         .flex_row()
@@ -2302,27 +2272,35 @@ fn diff_tab_body(run: &RunDiffs, collapsed_files: Signal<BTreeSet<String>>) -> A
                 .text_color(palette::diff_del_text()),
         );
 
-    if !run.diffs.is_empty() {
-        let toggle_label = if all_collapsed {
-            "Expand all"
-        } else {
-            "Collapse all"
+    if !all_paths.is_empty() {
+        let paths = stored(all_paths);
+        let all_collapsed = computed(move || {
+            collapsed_files
+                .with(|collapsed| paths.with(|paths| paths.iter().all(|p| collapsed.contains(p))))
+        });
+        let toggle_label = move || {
+            if all_collapsed.get() {
+                "Expand all"
+            } else {
+                "Collapse all"
+            }
         };
         right_meta = right_meta.child(
             button()
                 .test_id("wf-run-diff-toggle-all")
-                .accessibility_label(toggle_label)
+                .accessibility_label(move || Some(SharedString::from(toggle_label())))
                 .on_press(move || {
+                    let expand = all_collapsed.get_untracked();
                     collapsed_files.update(|set| {
-                        if all_collapsed {
-                            for path in &all_paths {
-                                set.remove(path);
+                        paths.with(|paths| {
+                            if expand {
+                                for path in paths {
+                                    set.remove(path);
+                                }
+                            } else {
+                                set.extend(paths.iter().cloned());
                             }
-                        } else {
-                            for path in &all_paths {
-                                set.insert(path.clone());
-                            }
-                        }
+                        })
                     });
                 })
                 .px(px(8.0))
@@ -2380,8 +2358,7 @@ fn diff_tab_body(run: &RunDiffs, collapsed_files: Signal<BTreeSet<String>>) -> A
         );
     } else {
         for file in &run.diffs {
-            let is_collapsed = collapsed.contains(&file.path);
-            list = list.child(diff_file_card(file, is_collapsed, collapsed_files));
+            list = list.child(diff_file_card(file, false, collapsed_files, ""));
         }
     }
 
@@ -2402,129 +2379,13 @@ fn diff_tab_body(run: &RunDiffs, collapsed_files: Signal<BTreeSet<String>>) -> A
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette::text_secondary()),
         );
+        let prefix = scope(lane);
         for file in &lane.diffs {
-            let is_collapsed = collapsed.contains(&file.path);
-            list = list.child(diff_file_card(file, is_collapsed, collapsed_files));
+            list = list.child(diff_file_card(file, false, collapsed_files, &prefix));
         }
     }
 
     list.into_element()
-}
-
-fn diff_file_card(
-    file: &DiffFileChange,
-    collapsed: bool,
-    collapsed_files: Signal<BTreeSet<String>>,
-) -> impl IntoElement {
-    let toggle_path = file.path.clone();
-    let mut card = view()
-        .rounded(px(9.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_bg())
-        .overflow_hidden()
-        .child(
-            button()
-                .accessibility_label(format!("Toggle diff for {}", file.path))
-                .on_press(move || {
-                    collapsed_files.update(|set| {
-                        if !set.remove(&toggle_path) {
-                            set.insert(toggle_path.clone());
-                        }
-                    });
-                })
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .px(px(12.0))
-                .py(px(8.5))
-                .bg(palette::card_inset_bg())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                // A long path wraps at its slashes beside the counts, which stay whole
-                // (BRUK-232).
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_shrink(1.0)
-                        .min_w(px(0.0))
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(if collapsed {
-                            icons::chevron_right(palette::text_muted()).into_element()
-                        } else {
-                            icons::chevron_down(palette::text_muted()).into_element()
-                        })
-                        .child(
-                            text(file.path.clone())
-                                .shrink_and_wrap()
-                                .app_class("font-mono")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            text(format!("+{}", file.additions))
-                                .app_class("font-mono")
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::diff_add_text()),
-                        )
-                        .child(
-                            text(format!("−{}", file.deletions))
-                                .app_class("font-mono")
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::diff_del_text()),
-                        ),
-                ),
-        );
-
-    if !collapsed {
-        let mut lines_col = view().child(
-            text(file.hunk_header.clone())
-                .px(px(12.0))
-                .py(px(3.0))
-                .app_class("font-mono")
-                .text_size(px(11.0))
-                .text_color(palette::text_muted()),
-        );
-
-        for line in &file.lines {
-            let (bg, fg) = match line.kind {
-                DiffLineKind::Context => (AdaptiveColor::TRANSPARENT, palette::text_secondary()),
-                DiffLineKind::Added => (palette::diff_add_bg(), palette::diff_add_text()),
-                DiffLineKind::Removed => (palette::diff_del_bg(), palette::diff_del_text()),
-            };
-            lines_col = lines_col.child(
-                view().px(px(12.0)).py(px(2.5)).bg(bg).child(
-                    text(line.text.clone())
-                        .app_class("font-mono")
-                        .text_size(px(11.5))
-                        .text_color(fg),
-                ),
-            );
-        }
-        // Each line stays whole, a lockfile's hash or a minified line too, and the lines scroll
-        // sideways to the end of one wider than the card (BRUK-232).
-        card = card.child(
-            view()
-                .border_t_1()
-                .border_color(palette::divider_color())
-                .py(px(6.0))
-                .child(mono_block(lines_col)),
-        );
-    }
-
-    card
 }
 
 // --- Docked Steering Composer -----------------------------------------------------------

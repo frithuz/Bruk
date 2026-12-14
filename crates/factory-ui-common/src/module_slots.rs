@@ -11,7 +11,7 @@
 //! (`module-view-<module>-<view>-…`). A run tab's content and an inspector panel are the view's
 //! card, `module-view-<module>-<view>`.
 
-use crate::controls::button;
+use crate::controls::focus_ring;
 use factory_store::{self as store, ModuleViewPlace};
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
 use nsh_core::prelude::*;
@@ -59,10 +59,10 @@ fn sidebar_section(place: ModuleViewPlace) -> impl IntoElement {
     let (module, view_id) = (place.module_id.clone(), place.view_id.clone());
     let folded = computed(move || store::module_sidebar_section_folded(&module, &view_id));
     let (toggle_module, toggle_view) = (place.module_id.clone(), place.view_id.clone());
-    let toggle = button()
+    let toggle = nsh_base::accordion_trigger()
+        .focus_visible(focus_ring)
         .test_id(&format!("{id}-toggle"))
         .accessibility_label(format!("{} ({})", place.title, place.module_name))
-        .on_press(move || store::toggle_module_sidebar_section(&toggle_module, &toggle_view))
         .flex_1()
         .min_w(px(0.0))
         .flex_row()
@@ -87,35 +87,50 @@ fn sidebar_section(place: ModuleViewPlace) -> impl IntoElement {
                 .text_color(palette::text_muted()),
         );
     let (module, view_id) = (place.module_id.clone(), place.view_id.clone());
-    view()
-        .test_id(&id)
-        .mt(px(12.0))
-        .pt(px(10.0))
-        .px(px(6.0))
-        .gap(px(8.0))
-        .border_t_1()
-        .border_color(palette::divider_color())
-        // The title takes the room the module's badge leaves it and is cut with an ellipsis
-        // there; the badge keeps its width up to its share of the row (`module_badge`).
+    nsh_base::accordion()
+        .value(move || {
+            if folded.get() {
+                vec![]
+            } else {
+                vec!["section".into()]
+            }
+        })
+        .on_change(move |_: &Vec<SharedString>| {
+            store::toggle_module_sidebar_section(&toggle_module, &toggle_view)
+        })
         .child(
-            view()
-                .test_id(&format!("{id}-header"))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(toggle)
-                .child(module_badge(&place.module_name, &format!("{id}-badge"))),
+            nsh_base::accordion_item()
+                .value("section")
+                .test_id(&id)
+                .mt(px(12.0))
+                .pt(px(10.0))
+                .px(px(6.0))
+                .gap(px(8.0))
+                .border_t_1()
+                .border_color(palette::divider_color())
+                // The title takes the room the module's badge leaves it and is cut with an ellipsis
+                // there; the badge keeps its width up to its share of the row (`module_badge`).
+                .child(
+                    nsh_base::accordion_header()
+                        .test_id(&format!("{id}-header"))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(toggle)
+                        .child(module_badge(&place.module_name, &format!("{id}-badge"))),
+                )
+                .child(
+                    nsh_base::accordion_panel()
+                        .accessibility_label(place.title)
+                        .child(dynamic(move || {
+                            keep_module_view_shown(module.clone(), view_id.clone());
+                            view()
+                                .px(px(2.0))
+                                .child(module_view_body(module.clone(), view_id.clone()))
+                        })),
+                ),
         )
-        .child(when(
-            move || !folded.get(),
-            move || {
-                keep_module_view_shown(module.clone(), view_id.clone());
-                view()
-                    .px(px(2.0))
-                    .child(module_view_body(module.clone(), view_id.clone()))
-            },
-        ))
 }
 
 /// The modules' panels (`inspector.panel`) for the step selected on the page the window shows,

@@ -3,6 +3,7 @@
 //! items, and Markdown from modules and issue sources.
 
 pub mod controls;
+pub mod diff;
 pub mod held_back;
 pub mod markdown;
 pub mod mcp;

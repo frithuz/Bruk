@@ -15,6 +15,54 @@ pub fn button() -> ButtonElement {
     nsh_base::button().focus_visible(focus_ring)
 }
 
+/// Bruk's record lists use row selection. Commands within a cell remain
+/// independent of moving the selection, including when using arrow keys.
+pub fn data_table(label: impl Into<SharedString>) -> nsh_base::DataTableElement {
+    use nsh_base::{DataTableStyles, text_view::PartStyle};
+    let background = |color: AdaptiveColor| PartStyle(StyleRefinement::default().bg(color).into());
+    let mut styles = DataTableStyles::default();
+    styles.header = Some(background(palette::table_header_bg()));
+    styles.row_hover = Some(background(palette::subtle_surface_bg()));
+    styles.row_selected = Some(background(palette::card_selected_bg()));
+    nsh_base::data_table()
+        .accessibility_label(label.into())
+        .focus_within(focus_ring)
+        .column_selectable(false)
+        .movable_columns(false)
+        .resizable_columns(false)
+        .loop_selection(false)
+        .font_size(px(12.0))
+        .styles(styles)
+}
+
+/// A missing total is an indeterminate report, including while an activity starts.
+pub fn activity_progress(
+    label: String,
+    fraction: Option<f64>,
+    track: AdaptiveColor,
+    fill: AdaptiveColor,
+) -> nsh_base::ProgressElement {
+    nsh_base::progress()
+        .accessibility_label(label)
+        .value((fraction.unwrap_or_default() * 100.0) as f32)
+        .indeterminate(fraction.is_none())
+        .track_style(move |s| {
+            s.h(px(6.0))
+                .w_full()
+                .rounded_full()
+                .bg(track)
+                .overflow_hidden()
+        })
+        .indicator_style(move |s| {
+            let s = s.h_full().rounded_full().bg(fill);
+            if fraction.is_some() {
+                s
+            } else {
+                s.w(relative(0.35)).opacity(0.55)
+            }
+        })
+}
+
 pub fn checkbox(
     checked: impl Fn() -> bool + Copy + 'static,
     on_toggle: impl Fn() + 'static,

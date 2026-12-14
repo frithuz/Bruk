@@ -503,8 +503,7 @@ fn metrics_row(metrics: &Metrics) -> AnyElement {
 
 /// A table whose columns share its width. A cell's text too long for its column keeps to one line,
 /// cut with an ellipsis: at its end, or in its middle in a monospace column, whose values (paths,
-/// hashes, ids) have no place to break and whose ends matter. The row says every cell whole to
-/// VoiceOver.
+/// hashes, ids) have no place to break and whose ends matter. Cell labels preserve the complete text and its header.
 fn table_view(table: &Table) -> AnyElement {
     let cell =
         |content: String, align: ColumnAlign, monospace: bool, color: AdaptiveColor, bold| {
@@ -522,66 +521,74 @@ fn table_view(table: &Table) -> AnyElement {
             if align == ColumnAlign::Trailing {
                 shown = shown.text_right();
             }
-            view().flex_1().min_w(px(0.0)).child(shown)
+            shown
         };
-    let mut header = view()
-        .flex_row()
+    let mut header = nsh_base::table_row()
         .gap(px(10.0))
         .px(px(10.0))
         .py(px(6.0))
         .bg(palette::table_header_bg());
     for column in &table.columns {
-        header = header.child(cell(
+        header = header.child(nsh_base::table_head().flex_1().min_w(px(0.0)).child(cell(
             column.title.clone(),
             column.align,
             false,
             palette::text_secondary(),
             true,
-        ));
+        )));
     }
-    let mut grid = view()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .overflow_hidden()
-        .child(header);
+    let mut body = nsh_base::table_body();
     if table.rows.is_empty()
         && let Some(empty) = &table.empty_text
     {
-        grid = grid.child(card_divider()).child(
-            view().px(px(10.0)).py(px(8.0)).child(
-                text(empty.clone())
-                    .text_size(px(12.0))
-                    .text_color(palette::text_muted()),
+        body = body.child(
+            nsh_base::table_row().child(
+                nsh_base::table_cell().px(px(10.0)).py(px(8.0)).child(
+                    text(empty.clone())
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
+                ),
             ),
         );
     }
     for row in &table.rows {
-        let said: Vec<String> = table
-            .columns
-            .iter()
-            .zip(&row.cells)
-            .map(|(column, value)| format!("{}: {value}", column.title))
-            .collect();
-        let mut line = view()
-            .accessible(true)
-            .label(said.join(", "))
-            .flex_row()
+        let mut line = nsh_base::table_row()
+            .border_t_1()
+            .border_color(palette::divider_color())
             .gap(px(10.0))
             .px(px(10.0))
             .py(px(6.0));
         for (column, value) in table.columns.iter().zip(&row.cells) {
-            line = line.child(cell(
-                value.clone(),
-                column.align,
-                column.monospace,
-                tone_text(row.tone),
-                false,
-            ));
+            line = line.child(
+                nsh_base::table_cell().flex_1().min_w(px(0.0)).child(
+                    cell(
+                        value.clone(),
+                        column.align,
+                        column.monospace,
+                        tone_text(row.tone),
+                        false,
+                    )
+                    .label(format!("{}, {value}", column.title)),
+                ),
+            );
         }
-        grid = grid.child(card_divider()).child(line);
+        body = body.child(line);
     }
-    grid.into_element()
+    let title = table
+        .columns
+        .iter()
+        .map(|column| column.title.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    nsh_base::table()
+        .accessibility_label(title)
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .overflow_hidden()
+        .child(nsh_base::table_header().child(header))
+        .child(body)
+        .into_element()
 }
 
 fn progress_bar(progress: &ProgressBar) -> AnyElement {
@@ -590,6 +597,7 @@ fn progress_bar(progress: &ProgressBar) -> AnyElement {
         Some(fraction) => format!("{}%", (fraction * 100.0).round() as u32),
         None => "In progress".to_owned(),
     });
+    let label = format!("{}, {amount}", progress.label);
     let fill = match progress.tone {
         Tone::Error => palette::destructive_text(),
         Tone::Warning => palette::warning_icon(),
@@ -597,9 +605,6 @@ fn progress_bar(progress: &ProgressBar) -> AnyElement {
         _ => palette::nav_active_bg(),
     };
     view()
-        .accessible(true)
-        .role(AccessibilityRole::Progressbar)
-        .label(format!("{}, {amount}", progress.label))
         .gap(px(5.0))
         // The label takes the room the amount leaves it and wraps there; the amount keeps to its
         // share of the row, wrapping past it.
@@ -626,22 +631,12 @@ fn progress_bar(progress: &ProgressBar) -> AnyElement {
                         .text_color(palette::text_muted()),
                 ),
         )
-        .child(
-            view()
-                .h(px(6.0))
-                .w_full()
-                .rounded_full()
-                .bg(palette::subtle_surface_bg())
-                .overflow_hidden()
-                .child(
-                    view()
-                        .h_full()
-                        .rounded_full()
-                        .w(relative(fraction.unwrap_or(0.35) as f32))
-                        .bg(fill)
-                        .opacity(if fraction.is_some() { 1.0 } else { 0.55 }),
-                ),
-        )
+        .child(crate::controls::activity_progress(
+            label,
+            fraction,
+            palette::subtle_surface_bg(),
+            fill,
+        ))
         .into_element()
 }
 

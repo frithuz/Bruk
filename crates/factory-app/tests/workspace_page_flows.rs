@@ -1100,10 +1100,14 @@ fn the_run_history_pages_through_a_projects_runs_and_opens_any_of_them() {
     assert!(app.screen().shows("payments \u{b7} 45 runs"));
     assert!(
         app.screen()
-            .matches("id:runs-row-45 >> text:Failed")
+            .matches("id:runs-row-45-status >> text:Failed")
             .unwrap()
     );
-    assert!(app.screen().matches("id:runs-row-44 >> text:Done").unwrap());
+    assert!(
+        app.screen()
+            .matches("id:runs-row-44-status >> text:Done")
+            .unwrap()
+    );
     assert!(app.screen().shows("Fixed thing 44"));
     assert!(!app.screen().matches("id:runs-row-25").unwrap());
     assert!(app.screen().matches("id:runs-pagination").unwrap());
@@ -1118,8 +1122,13 @@ fn the_run_history_pages_through_a_projects_runs_and_opens_any_of_them() {
     assert!(app.screen().matches("id:runs-row-5").unwrap());
     assert!(!app.screen().matches("id:runs-row-6").unwrap());
 
-    // #2, on it, opens in the run view as SQLite saved it.
-    app.press("id:runs-row-2").unwrap();
+    // Arrows select without opening. Enter opens the highlighted run.
+    app.wait_for("role:grid[Run history]").unwrap();
+    app.tab_to("id:runs-table");
+    app.press_key("end").unwrap();
+    app.press_key("up").unwrap();
+    assert!(app.screen().matches("id:runs-row-2").unwrap());
+    app.press_key("enter").unwrap();
     app.wait_for("id:wf-run-state-pill").unwrap();
     assert!(app.screen().shows("Run #2"));
     assert!(!app.screen().matches("id:runs-page").unwrap());
@@ -1149,7 +1158,7 @@ fn the_run_history_pages_through_a_projects_runs_and_opens_any_of_them() {
     );
     assert!(
         app.screen()
-            .matches("id:runs-row-12 >> text:Failed")
+            .matches("id:runs-row-12-status >> text:Failed")
             .unwrap()
     );
     app.press("id:runs-filter-done").unwrap();
@@ -1206,7 +1215,7 @@ states:
         held
     );
     app.press("id:workspace-runs-all").unwrap();
-    app.wait_for("id:runs-row-1 >> text:Frozen").unwrap();
+    app.wait_for("id:runs-row-1-status >> text:Frozen").unwrap();
     assert_eq!(
         status_color(&app, "id:runs-row-1-status >> text:Frozen"),
         held
@@ -1227,7 +1236,8 @@ states:
     app.press("id:sidebar-project-1").unwrap();
     run_from_workspace(&mut app, "slow", "Started run #2 (Slow)");
     app.press("id:sidebar-run-history-1").unwrap();
-    app.wait_for("id:runs-row-2 >> text:Running").unwrap();
+    app.wait_for("id:runs-row-2-status >> text:Running")
+        .unwrap();
     assert_eq!(
         status_color(&app, "id:runs-row-2-status >> text:Running"),
         palette::link_blue().light.into()
@@ -1239,7 +1249,7 @@ states:
     );
     assert!(app.screen().shows("Showing 1\u{2013}2 of 2"));
     app.wait_for_within(
-        "id:runs-row-2 >> text:Done",
+        "id:runs-row-2-status >> text:Done",
         std::time::Duration::from_secs(30),
     )
     .unwrap();
@@ -1255,7 +1265,7 @@ states:
     assert!(app.screen().shows("Showing 1\u{2013}2 of 2"));
     assert!(
         app.screen()
-            .matches("id:runs-row-1 >> text:Frozen")
+            .matches("id:runs-row-1-status >> text:Frozen")
             .unwrap()
     );
 }

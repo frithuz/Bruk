@@ -188,9 +188,26 @@ fn the_welcome_page_opens_demo_mode_with_accessible_chart_and_table_data() {
     app.press("id:dashboard-empty-demo").unwrap();
     app.wait_for("id:dashboard-activity").unwrap();
     assert!(app.screen().matches("id:dashboard-project-filter").unwrap());
-    assert!(app.screen().matches(
-        "role:image[Mon, 2850000 tokens, api-gateway 1900000, marketing-site 550000, mobile-app 400000]"
-    ).unwrap());
+    let chart = "role:image[Token usage by period and project]";
+    let value = |app: &App| {
+        app.screen()
+            .accessibility(Some(chart))
+            .unwrap()
+            .unwrap()
+            .value
+            .unwrap()
+    };
+    assert!(value(&app).contains("18400000 tokens"));
+    app.tab_to(chart);
+    app.press_key("home").unwrap();
+    assert_eq!(
+        value(&app),
+        "Mon, 2850000 tokens, api-gateway 1900000, marketing-site 550000, mobile-app 400000"
+    );
+    app.press_key("right").unwrap();
+    assert!(value(&app).starts_with("Tue, "));
+    app.press_key("escape").unwrap();
+    assert!(value(&app).contains("18400000 tokens"));
     let toggle = "role:button[Token usage table]";
     let pressed = |app: &App| app.screen().accessibility_state(toggle).unwrap().pressed;
     assert_eq!(pressed(&app), Some(nsh_core::Checked::False));
@@ -208,6 +225,18 @@ fn the_welcome_page_opens_demo_mode_with_accessible_chart_and_table_data() {
             .matches(&format!("{table} >> role:cell[Mon]"))
             .unwrap()
     );
+    assert!(
+        app.screen()
+            .matches(&format!("{table} >> role:columnheader[api-gateway]"))
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches(&format!(
+                "{table} >> label:Mon, api-gateway, 1900000 tokens"
+            ))
+            .unwrap()
+    );
     app.press_key("space").unwrap();
     assert_eq!(pressed(&app), Some(nsh_core::Checked::False));
     assert!(!app.screen().matches(table).unwrap());
@@ -219,7 +248,21 @@ fn the_dashboard_stacks_cards_in_a_narrow_window_and_unstacks_when_resized() {
 
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.set_environment("dark appearance", |env| {
+        env.color_scheme = nsh_core::platform::ColorScheme::Dark;
+    })
+    .unwrap();
     app.set_viewport(Size::new(px(960.0), px(640.0))).unwrap();
+    assert!(
+        app.screen()
+            .matches("label:Claude, 9100000 tokens")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches("label:api-gateway, 11400000 tokens, 62%")
+            .unwrap()
+    );
     let layout = Layout::of(app.screen());
     let activity = layout.edges("id:dashboard-activity");
     let usage = layout.edges("id:dashboard-usage");
@@ -230,12 +273,58 @@ fn the_dashboard_stacks_cards_in_a_narrow_window_and_unstacks_when_resized() {
     }
     layout.assert_within_sides("id:dashboard-project-0-cost", "id:dashboard-projects");
 
+    app.set_environment("light appearance", |env| {
+        env.color_scheme = nsh_core::platform::ColorScheme::Light;
+    })
+    .unwrap();
     app.set_viewport(Size::new(px(1440.0), px(920.0))).unwrap();
+    assert!(
+        app.screen()
+            .matches("label:Claude, 9100000 tokens")
+            .unwrap()
+    );
     let layout = Layout::of(app.screen());
     let activity = layout.edges("id:dashboard-activity");
     let usage = layout.edges("id:dashboard-usage");
     assert!(usage.left >= activity.right);
     assert!(layout.edges("id:dashboard-projects").width() < usage.right - activity.left);
+}
+
+#[test]
+fn dashboard_project_grid_retains_keyboard_selection_when_filtered_and_restored() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    let grid = "role:grid[Projects worked on]";
+    let selected = |app: &App| {
+        let grid = app.screen().accessibility(Some(grid)).unwrap().unwrap();
+        grid.children
+            .into_iter()
+            .find(|row| row.selected)
+            .map(|row| row.name)
+    };
+    assert_eq!(
+        app.screen()
+            .count(&format!("{grid} >> role:columnheader"))
+            .unwrap(),
+        7
+    );
+    app.tab_to(grid);
+    app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    assert!(
+        app.screen()
+            .shows("All projects · Mon Nov 9 – Sun Nov 15, 2026")
+    );
+    let chosen = selected(&app).unwrap();
+    assert!(chosen.contains("marketing-site"), "{chosen:?}");
+    app.press_key("enter").unwrap();
+    app.wait_for("marketing-site · Mon Nov 9 – Sun Nov 15, 2026")
+        .unwrap();
+    assert_eq!(selected(&app), Some(chosen.clone()));
+    app.press_key("enter").unwrap();
+    app.wait_for("All projects · Mon Nov 9 – Sun Nov 15, 2026")
+        .unwrap();
+    assert_eq!(selected(&app), Some(chosen));
 }
 
 #[test]
@@ -308,7 +397,8 @@ fn dashboard_landing_page_renders_reference_metrics_and_interactive_controls() {
     // Filter dashboard by clicking a project row in "Projects worked on".
     app.press("role:button[Week]").unwrap();
     app.wait_for("Last week").unwrap();
-    app.press("role:button[Filter by api-gateway]").unwrap();
+    app.press("role:grid[Projects worked on] >> text:api-gateway")
+        .unwrap();
     app.wait_for("api-gateway · Mon Nov 9 – Sun Nov 15, 2026")
         .unwrap();
 }
@@ -351,10 +441,15 @@ fn dashboard_period_buttons_step_back_to_a_recorded_run_outside_demo_mode() {
     let mut app = start_with_db(db_path);
     app.wait_for("This week").unwrap();
     assert!(!app.screen().shows(RUN));
+    assert!(app.screen().shows("No token usage in this period"));
+    assert!(!app.screen().matches("id:dashboard-token-chart").unwrap());
 
     app.press("role:button[Previous period]").unwrap();
     app.wait_for("Last week").unwrap();
     assert!(app.screen().shows(RUN));
+    app.wait_for("id:dashboard-token-chart").unwrap();
+    app.press("role:button[Token usage table]").unwrap();
+    app.wait_for("role:columnheader[billing-api]").unwrap();
     assert!(app.screen().shows("1 succeeded · 0 failed"));
     // Nothing was recorded before it.
     assert!(
@@ -1046,7 +1141,7 @@ fn projects_open_on_their_workspace_and_run_history_from_every_entry_point() {
         // The page's runs card opens the project's Run history, listing the run, and so do its
         // Run history row, Run › Run History and Go to Run History.
         app.press("id:workspace-open-runs-summary").unwrap();
-        app.wait_for("id:runs-row-1 >> text:Done").unwrap();
+        app.wait_for("id:runs-row-1-status >> text:Done").unwrap();
         assert!(!app.screen().matches("id:workspace-runs-summary").unwrap());
         leave_the_run_history(&mut app);
         app.press("id:sidebar-run-history-1").unwrap();
@@ -1193,7 +1288,15 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Primary answer"));
 
     // Toggle Waiting rules panel.
-    app.press("id:inbox-waiting-rules-btn").unwrap();
+    app.tab_to("id:inbox-waiting-rules-btn");
+    app.press_key("space").unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state("id:inbox-waiting-rules-btn")
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
     app.wait_for("• Menu bar badge turns orange and sends a silent reminder after 15 min.")
         .unwrap();
     app.press("id:inbox-waiting-rules-close").unwrap();
@@ -1229,7 +1332,15 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
         .unwrap();
 
     // Expand Answered today and inspect a completed item.
-    app.press("id:inbox-answered-toggle").unwrap();
+    app.tab_to("id:inbox-answered-toggle");
+    app.press_key("space").unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state("id:inbox-answered-toggle")
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
     app.wait_for("id:inbox-answered-row-req-71d0").unwrap();
     app.press("id:inbox-answered-row-req-71d0").unwrap();
     app.wait_for("Approved").unwrap();
@@ -1596,7 +1707,9 @@ fn assert_project_row_inside_its_card(layout: &Layout, row: &str) {
             format!("{row}-{key}"),
             format!("id:dashboard-projects-heading-{key}"),
         );
-        layout.assert_inside(&cell, row);
+        layout.assert_inside(&cell, card);
+        let center = (layout.edges(&cell).top + layout.edges(&cell).bottom) / 2.0;
+        assert!((layout.edges(row).top..=layout.edges(row).bottom).contains(&center));
         layout.assert_inside(&heading, card);
         layout.assert_one_line(&cell);
         let (cell, heading) = (layout.edges(&cell), layout.edges(&heading));

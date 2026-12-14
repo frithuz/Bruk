@@ -186,17 +186,20 @@ fn pause_all_agents_button() -> impl IntoElement {
 // --- Left Master List -------------------------------------------------------------------
 
 fn inbox_master_list() -> impl IntoElement {
+    let inbox = computed(store::inbox_state);
+    let filter = computed(store::inbox_filter);
+    let selected_id = computed(store::inbox_selected_id);
+    let answered_expanded = computed(store::inbox_answered_expanded);
     view()
         .w(px(326.0))
         .flex_shrink_0()
         .bg(palette::sidebar_bg())
         .border_r_1()
         .border_color(palette::border_color())
-        .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(|| {
-            let inbox = store::inbox_state();
-            let filter = store::inbox_filter();
-            let selected_id = store::inbox_selected_id();
-            let answered_expanded = store::inbox_answered_expanded();
+        .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(move || {
+            let inbox = inbox.get();
+            let filter = filter.get();
+            let selected_id = selected_id.get();
             let pending: Vec<AttentionRequest> = inbox
                 .pending_oldest_first(filter)
                 .into_iter()
@@ -260,11 +263,11 @@ fn inbox_master_list() -> impl IntoElement {
             let answered_count = inbox.answered_today.len();
             if answered_count > 0 {
                 col = col.child(
-                    view().pt(px(8.0)).gap(px(4.0)).child(
+                    nsh_base::collapsible().open(answered_expanded).pt(px(8.0)).gap(px(4.0)).child(
                         button()
                             .test_id("inbox-answered-toggle")
-                            .expanded(Some(answered_expanded))
-                            .accessibility_label("Toggle Answered today")
+                            .expanded(move || Some(answered_expanded.get()))
+                            .accessibility_label(format!("Answered today, {answered_count}"))
                             .on_press(store::toggle_inbox_answered_expanded)
                             .px(px(6.0))
                             .py(px(5.0))
@@ -273,11 +276,11 @@ fn inbox_master_list() -> impl IntoElement {
                             .items_center()
                             .gap(px(5.0))
                             .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                            .child(if answered_expanded {
+                            .child(dynamic(move || if answered_expanded.get() {
                                 icons::chevron_down(palette::text_muted()).into_element()
                             } else {
                                 icons::chevron_right(palette::text_muted()).into_element()
-                            })
+                            }))
                             .child(
                                 text(format!("Answered today · {answered_count}"))
                                     .text_size(px(12.0))
@@ -285,15 +288,15 @@ fn inbox_master_list() -> impl IntoElement {
                                     .tabular_nums()
                                     .text_color(palette::text_muted()),
                             ),
-                    ),
+                    ).content(dynamic(move || {
+                        let mut rows = view().gap(px(6.0));
+                        for ans in &inbox.answered_today {
+                            let is_selected = selected_id.as_deref() == Some(ans.id.as_str());
+                            rows = rows.child(answered_list_row(ans, is_selected));
+                        }
+                        rows
+                    }))
                 );
-
-                if answered_expanded {
-                    for ans in &inbox.answered_today {
-                        let is_selected = selected_id.as_deref() == Some(ans.id.as_str());
-                        col = col.child(answered_list_row(ans, is_selected));
-                    }
-                }
             }
 
             col
@@ -524,7 +527,6 @@ fn inbox_detail_pane() -> impl IntoElement {
     // mounted while its selection changes so the next arrow stays in it.
     let pending = computed(store::inbox_selected_pending);
     let feedback = computed(store::inbox_feedback);
-    let waiting = computed(store::inbox_waiting_rules_open);
     view()
         .test_id("inbox-detail-pane")
         .flex_1()
@@ -533,7 +535,7 @@ fn inbox_detail_pane() -> impl IntoElement {
         .bg(palette::card_bg())
         .child(dynamic(move || {
             if let Some(req) = pending.get() {
-                pending_detail_surface(&req, feedback.get(), waiting.get()).into_element()
+                pending_detail_surface(&req, feedback.get()).into_element()
             } else if let Some(ans) = store::inbox_selected_answered() {
                 answered_detail_surface(&ans).into_element()
             } else {
@@ -665,11 +667,7 @@ fn answered_detail_surface(item: &AnsweredInboxItem) -> impl IntoElement {
     )
 }
 
-fn pending_detail_surface(
-    req: &AttentionRequest,
-    feedback: Option<String>,
-    waiting_rules_open: bool,
-) -> impl IntoElement {
+fn pending_detail_surface(req: &AttentionRequest, feedback: Option<String>) -> impl IntoElement {
     let mut body = view().p(px(26.0)).gap(px(16.0)).child(detail_header(req));
 
     if let Some(msg) = feedback {
@@ -734,16 +732,18 @@ fn pending_detail_surface(
         }
     }
 
-    let mut pane = view()
+    let trigger = element_ref();
+    view()
         .flex_1()
         .min_h(px(0.0))
-        .child(scroll().flex_1().min_h(px(0.0)).child(body));
-
-    if waiting_rules_open {
-        pane = pane.child(waiting_rules_panel());
-    }
-
-    pane.child(detail_timeout_bar(&req.timeout_footer))
+        .child(scroll().flex_1().min_h(px(0.0)).child(body))
+        .child(
+            nsh_base::collapsible()
+                .open(store::inbox_waiting_rules_open)
+                .flex_shrink_0()
+                .child(detail_timeout_bar(&req.timeout_footer, trigger))
+                .content(dynamic(move || waiting_rules_panel(trigger))),
+        )
 }
 
 fn detail_header(req: &AttentionRequest) -> impl IntoElement {
@@ -2325,7 +2325,7 @@ fn note_to_agent_section(hint: &str, placeholder: &str) -> impl IntoElement {
         )
 }
 
-fn waiting_rules_panel() -> impl IntoElement {
+fn waiting_rules_panel(trigger: ElementRef) -> impl IntoElement {
     let rules = store::inbox_state().waiting_rules;
     view()
         .flex_shrink_0()
@@ -2352,7 +2352,7 @@ fn waiting_rules_panel() -> impl IntoElement {
                     button()
                         .test_id("inbox-waiting-rules-close")
                         .accessibility_label("Close Waiting rules")
-                        .on_press(store::toggle_inbox_waiting_rules)
+                        .on_press(move || { trigger.focus(); store::toggle_inbox_waiting_rules(); })
                         .w(px(22.0))
                         .h(px(22.0))
                         .rounded(px(5.0))
@@ -2391,7 +2391,7 @@ fn waiting_rules_panel() -> impl IntoElement {
 
 /// What happens if nobody answers, and Waiting rules. A long message wraps, and the bar grows
 /// taller for it, so Waiting rules stays beside it.
-fn detail_timeout_bar(timeout_footer: &str) -> impl IntoElement {
+fn detail_timeout_bar(timeout_footer: &str, trigger: ElementRef) -> impl IntoElement {
     view()
         .test_id("inbox-timeout-bar")
         .min_h(px(40.0))
@@ -2424,6 +2424,8 @@ fn detail_timeout_bar(timeout_footer: &str) -> impl IntoElement {
         .child(
             button()
                 .test_id("inbox-waiting-rules-btn")
+                .element_ref(&trigger)
+                .expanded(|| Some(store::inbox_waiting_rules_open()))
                 .accessibility_label("Waiting rules")
                 .on_press(store::toggle_inbox_waiting_rules)
                 .flex_shrink_0()

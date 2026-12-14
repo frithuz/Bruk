@@ -457,6 +457,15 @@ fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
         .unwrap();
     app.wait_for("id:wq-list-row-github-pull_request-12")
         .unwrap();
+    // Moving among equal issue numbers updates the inspector without
+    // starting, reassigning, or re-queuing work.
+    app.tab_to("id:wq-table-WorkedOn");
+    app.press_key("home").unwrap();
+    app.wait_for("GitHub · Issue #12").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("It's a Plan · Issue MKT-12").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("id:wq-count-WorkedOn >> text:2").unwrap();
     app.press("role:button[Board]").unwrap();
     app.press("id:wq-card-github-pull_request-12").unwrap();
     for value in [
@@ -808,10 +817,12 @@ states:
     drop(app);
     let mut app = start_with_db(db_path);
     app.press("id:sidebar-run-history-1").unwrap();
-    app.wait_for("id:runs-row-1 >> text:triage · Issue #12 · Branch agent/issue-12-run-1")
+    app.wait_for("id:runs-row-1-source >> text:triage · Issue #12 · Branch agent/issue-12-run-1")
         .unwrap();
-    app.wait_for("id:runs-row-2 >> text:review · Pull request #12 · Branch agent/pr-12-run-2")
-        .unwrap();
+    app.wait_for(
+        "id:runs-row-2-source >> text:review · Pull request #12 · Branch agent/pr-12-run-2",
+    )
+    .unwrap();
     app.press("id:runs-row-2").unwrap();
     app.wait_for("Pull request #12 · Completed 'review' (1 step)")
         .unwrap();
@@ -1092,6 +1103,28 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     assert!(app.screen().shows("CHANGELOG.md"));
     assert!(!app.screen().matches("id:wf-tab-coverage").unwrap());
     assert!(!app.screen().shows("Test Coverage Report"));
+
+    let file = "role:button[Toggle diff for CHANGELOG.md]";
+    app.tab_to(file);
+    for expected in [false, true] {
+        app.press_key("space").unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(file).unwrap().expanded,
+            Some(expected)
+        );
+    }
+    app.press("id:wf-run-diff-toggle-all").unwrap();
+    app.wait_for("Expand all").unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(file).unwrap().expanded,
+        Some(false)
+    );
+    app.press("id:wf-run-diff-toggle-all").unwrap();
+    app.wait_for("Collapse all").unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(file).unwrap().expanded,
+        Some(true)
+    );
 
     // Jump back to Output via View › Output (⌘1).
     app.press_key("mod+1").unwrap();
@@ -1413,6 +1446,19 @@ fn long_pills_tool_titles_and_output_lines_stay_inside_the_run_view() {
     let mut app = start_with_db(db_path);
     open_first_run(&mut app);
     app.wait_for("id:wf-tool-card-0-0-output").unwrap();
+    let tool = "id:wf-tool-card-0-0";
+    app.tab_to(tool);
+    for expanded in [false, true] {
+        app.press_key("space").unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(tool).unwrap().expanded,
+            Some(expanded)
+        );
+        assert_eq!(
+            app.screen().matches("id:wf-tool-card-0-0-output").unwrap(),
+            expanded
+        );
+    }
     let layout = Layout::of(app.screen());
 
     // The diagram's pills.
@@ -3079,6 +3125,14 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     assert!(app.screen().shows("Issue #310 · 429 on burst"));
     assert!(app.screen().shows("Issue #301 · Header casing"));
 
+    // The grid remains focused as the inspector follows the selected row.
+    app.wait_for("role:grid[Workflows]").unwrap();
+    app.tab_to("id:wfo-table");
+    app.press_key("end").unwrap();
+    app.wait_for("Map auth & token paths").unwrap();
+    app.press_key("home").unwrap();
+    app.wait_for("Read issue & plan").unwrap();
+
     // Selecting Security audit updates the right-hand inspector.
     app.press("id:wfo-row-security-audit").unwrap();
     app.wait_for("Map auth & token paths").unwrap();
@@ -3100,7 +3154,8 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
 
     // Run… for Fix issue asks for its required issue: Start waits until one is picked, and the
     // run takes its title.
-    app.press("id:wfo-row-fix-issue").unwrap();
+    app.tab_to("id:wfo-table");
+    app.press_key("home").unwrap();
     app.wait_for("Fix until tests pass · max 5").unwrap();
     app.press("id:wfo-inspector-run").unwrap();
     app.wait_for("id:wfo-run-card").unwrap();
@@ -5797,7 +5852,7 @@ fn a_long_workflow_name_and_needs_setup_reason_stay_inside_their_list_columns() 
     app.wait_for("id:wq-list-row-github-issue-2").unwrap();
 
     let (row, workflow_column, status_column) = (
-        "id:wq-list-row-github-issue-2",
+        "id:wq-table-NeedsSetup",
         "id:wq-list-row-github-issue-2-workflow",
         "id:wq-list-row-github-issue-2-status",
     );
@@ -5841,7 +5896,15 @@ fn an_unmatched_issues_many_labels_stay_clear_of_its_queue_button() {
     let mut app = start_with_db(db_path);
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("id:wq-unmatched-toggle").unwrap();
-    app.press("id:wq-unmatched-toggle").unwrap();
+    app.tab_to("id:wq-unmatched-toggle");
+    app.press_key("space").unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state("id:wq-unmatched-toggle")
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
     app.wait_for("id:wq-queue-unmatched-github-issue-4")
         .unwrap();
     let layout = Layout::of(app.screen());
@@ -6072,7 +6135,7 @@ fn a_long_workflow_name_and_input_stay_inside_the_workflows_table() {
         let columns = ["workflow", "inputs", "runs", "now"];
         for (i, name) in columns.iter().enumerate() {
             let (cell, heading) = (column(name), format!("id:wfo-table-{name}"));
-            layout.assert_inside(&cell, &row);
+            layout.assert_inside(&cell, table);
             layout.assert_inside(&heading, table);
             // Each heading over its column.
             assert_eq!(

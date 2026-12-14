@@ -1,10 +1,14 @@
 //! A project's Run history (BRUK-218): every run of the selected project in one list, a page at a
 //! time, narrowed by status, workflow and search. Pressing a run opens it in the run view.
 
+use super::table::{column, selection};
 use factory_types::current_unix_seconds;
-use factory_ui_common::controls::{button, input, select};
+use factory_ui_common::controls::{button, data_table, input, select};
 use factory_ui_common::run_status::run_status_color;
-use nsh_base::{PaginationItemKind, PaginationItemState, SelectItem, SelectValue, pagination};
+use nsh_base::{
+    DataTableCell, DataTablePress, DataTableRows, DataTableSelection, PaginationItemKind,
+    PaginationItemState, SelectItem, SelectValue, pagination,
+};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -276,6 +280,18 @@ fn plain_button<F: Fn() + 'static>(
 /// for a project without runs, `runs-no-match` when the filters keep none), and the pages
 /// (`runs-pagination`).
 fn runs_card(page: Memo<store::RunsPage>) -> impl IntoElement {
+    // Reset the scroll offset only on explicit changes of page or filters.
+    // A newly started or finished run updates the current grid in place.
+    let shown = computed(move || {
+        page.with(|p| {
+            (
+                p.project_name.clone(),
+                p.page,
+                p.page_size,
+                p.filters.clone(),
+            )
+        })
+    });
     view()
         .test_id("runs-list")
         .flex_1()
@@ -313,45 +329,7 @@ fn runs_card(page: Memo<store::RunsPage>) -> impl IntoElement {
                 )
                 .child(page_size_picker(page)),
         )
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .gap(px(6.0))
-                    .child(dynamic(move || {
-                        let Some(message) = page.with(store::RunsPage::empty_message) else {
-                            return view().into_element();
-                        };
-                        let no_runs = page.with(|page| page.project_total == 0);
-                        let mut empty = view()
-                            .test_id(if no_runs {
-                                "runs-empty"
-                            } else {
-                                "runs-no-match"
-                            })
-                            .py(px(18.0))
-                            .gap(px(10.0))
-                            .items_start()
-                            .child(
-                                text(message)
-                                    .text_size(px(12.5))
-                                    .text_color(palette::text_muted()),
-                            );
-                        if !no_runs {
-                            empty = empty.child(plain_button(
-                                "runs-no-match-clear",
-                                "Clear Filters",
-                                store::clear_runs_filters,
-                            ));
-                        }
-                        empty.into_element()
-                    }))
-                    .child(each(
-                        move || page.with(|page| page.runs.clone()),
-                        |run: &store::ProjectRun| run.id.clone(),
-                        |run, _| run_row(run),
-                    )),
-            ),
-        )
+        .child(dynamic(move || shown.with(|_| runs_table(page))))
         .child(when(
             move || page.with(|page| page.page_count > 1),
             move || pages(page),
@@ -381,100 +359,152 @@ fn page_size_picker(page: Memo<store::RunsPage>) -> impl IntoElement {
         }))
 }
 
-/// One of the project's runs: its number and what it's called, its status, its workflow, issue
-/// and branch, when it started and how long it took, and what it used. Pressing it opens it in the
-/// run view, wherever it is. Its test id is `runs-row-<number>`, and its parts' `-status`,
-/// `-source` and `-timing` after it.
-fn run_row(run: ReadSignal<store::ProjectRun>) -> impl IntoElement {
-    let first = run.get_untracked();
-    let test_id = format!("runs-row-{}", first.run_number);
-    let id = first.id.clone();
-    button()
-        .test_id(&test_id)
-        .accessibility_label(format!(
-            "Open run #{} {}",
-            first.run_number, first.workflow_name
-        ))
-        .on_press(move || store::open_workflow_run_by_id(&id))
-        .flex_row()
-        .items_center()
-        .gap(px(14.0))
-        .px(px(12.0))
-        .py(px(9.0))
-        .rounded(px(9.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_inset_bg())
-        .hover(|s| s.bg(palette::subtle_surface_bg()))
-        .active(|s| s.opacity(0.85))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap(px(3.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(move || run.with(|run| format!("#{}", run.run_number)))
-                                .flex_shrink_0()
-                                .text_size(px(12.0))
-                                .tabular_nums()
-                                .text_color(palette::text_muted()),
-                        )
-                        .child(
-                            text(move || run.with(|run| run.title().to_owned()))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .child(
-                    text(move || {
-                        run.with(|run| match run.source_label() {
-                            Some(source) => format!("{} \u{b7} {source}", run.workflow_name),
+/// The selected record follows its ID as live runs change order. Arrow
+/// navigation only moves the highlight. Enter or a pointer press opens it.
+fn runs_table(page: Memo<store::RunsPage>) -> impl IntoElement {
+    let selected = signal(None::<String>);
+    let open = move |index: u32| {
+        if let Some(id) =
+            page.with_untracked(|page| page.runs.get(index as usize).map(|r| r.id.clone()))
+        {
+            store::open_workflow_run_by_id(&id);
+        }
+    };
+    data_table("Run history")
+        .test_id("runs-table")
+        .flex_1()
+        .min_h(px(0.0))
+        .header_height(px(32.0))
+        .row_height(px(54.0))
+        .columns(vec![
+            column("run", "Run", 160.0, 1.0),
+            column("source", "Workflow and source", 150.0, 1.0),
+            column("status", "Status", 120.0, 0.0),
+            column("timing", "Timing and usage", 180.0, 0.5),
+        ])
+        .data(move || {
+            page.with(|page| {
+                let runs = &page.runs;
+                let now = current_unix_seconds();
+                DataTableRows::new(runs.len())
+                    .texts(
+                        "run",
+                        runs.iter()
+                            .map(|run| format!("#{} {}", run.run_number, run.title())),
+                    )
+                    .texts(
+                        "source",
+                        runs.iter().map(|run| match run.source_label() {
+                            Some(source) => format!("{} · {source}", run.workflow_name),
                             None => run.workflow_name.clone(),
-                        })
-                    })
-                    .test_id(&format!("{test_id}-source"))
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(palette::text_secondary()),
-                ),
-        )
-        .child(
-            view()
-                .flex_shrink_0()
-                .items_end()
-                .gap(px(3.0))
-                .child(
-                    text(move || run.with(store::ProjectRun::status_label))
-                        .test_id(&format!("{test_id}-status"))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || run.with(|run| run_status_color(run.state))),
-                )
-                .child(
-                    text(move || {
-                        run.with(|run| {
-                            let timing = run.timing_label(current_unix_seconds());
+                        }),
+                    )
+                    .texts("status", runs.iter().map(store::ProjectRun::status_label))
+                    .texts(
+                        "timing",
+                        runs.iter().map(|run| {
+                            let timing = run.timing_label(now);
                             match run.usage_label() {
-                                Some(usage) => format!("{timing} \u{b7} {usage}"),
+                                Some(usage) => format!("{timing} · {usage}"),
                                 None => timing,
                             }
-                        })
-                    })
-                    .test_id(&format!("{test_id}-timing"))
-                    .text_size(px(11.0))
-                    .tabular_nums()
-                    .text_color(palette::text_muted()),
-                ),
-        )
+                        }),
+                    )
+            })
+        })
+        .selection(move || {
+            Some(selection(page.with(|page| {
+                selected.with(|id| {
+                    page.runs
+                        .iter()
+                        .position(|run| Some(&run.id) == id.as_ref())
+                })
+            })))
+        })
+        .on_selection_change(move |next: &Option<DataTableSelection>| {
+            let id = next.and_then(|s| s.row).and_then(|index| {
+                page.with_untracked(|page| page.runs.get(index as usize).map(|r| r.id.clone()))
+            });
+            selected.set(id);
+        })
+        .on_row_press(move |press: &DataTablePress| open(press.row))
+        .on_row_activate(move |index: &u32| open(*index))
+        .render_cell(move |cell: &DataTableCell| {
+            page.with_untracked(|page| {
+                page.runs
+                    .get(cell.row as usize)
+                    .map_or_else(|| view().into_element(), |run| run_cell(run, cell))
+            })
+        })
+        .empty(dynamic(move || {
+            let Some(message) = page.with(store::RunsPage::empty_message) else {
+                return view();
+            };
+            let no_runs = page.with(|page| page.project_total == 0);
+            let mut empty = view()
+                .test_id(if no_runs {
+                    "runs-empty"
+                } else {
+                    "runs-no-match"
+                })
+                .py(px(18.0))
+                .gap(px(10.0))
+                .items_start()
+                .child(
+                    text(message)
+                        .text_size(px(12.5))
+                        .text_color(palette::text_muted()),
+                );
+            if !no_runs {
+                empty = empty.child(plain_button(
+                    "runs-no-match-clear",
+                    "Clear Filters",
+                    store::clear_runs_filters,
+                ));
+            }
+            empty
+        }))
+}
+
+fn run_cell(run: &store::ProjectRun, cell: &DataTableCell) -> AnyElement {
+    let id = format!("runs-row-{}", run.run_number);
+    let content = text(cell.text.clone())
+        .number_of_lines(2)
+        .text_size(px(11.5));
+    let field = cell.key.as_str();
+    let content = match field {
+        "run" => {
+            return view()
+                .test_id(&id)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(format!("#{}", run.run_number))
+                        .flex_shrink_0()
+                        .tabular_nums()
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
+                )
+                .child(
+                    text(run.title().to_owned())
+                        .shrink_and_truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .into_element();
+        }
+        "status" => content
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(run_status_color(run.state)),
+        "timing" => content.tabular_nums().text_color(palette::text_muted()),
+        _ => content.text_color(palette::text_secondary()),
+    };
+    view()
+        .test_id(&format!("{id}-{field}"))
+        .child(content)
+        .into_element()
 }
 
 /// The pages of the runs: Previous, the pages around the one shown, and Next. Each item's test id

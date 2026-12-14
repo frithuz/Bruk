@@ -300,6 +300,10 @@ fn a_status_bar_item_opens_its_view_drawn_with_bruks_controls() {
     assert!(app.screen().matches(&format!("{CARD}-badge")).unwrap());
     assert!(app.screen().shows("Coverage Watch"));
     assert!(app.screen().shows("Coverage"));
+    app.wait_for("role:table[File, Added]").unwrap();
+    app.wait_for("role:columnheader[File]").unwrap();
+    app.wait_for("role:progressbar[Uploading coverage, 3 of 4 reports]")
+        .unwrap();
     // Key-value list, metrics, table.
     assert!(app.screen().shows("Project"));
     assert!(app.screen().shows("api-gateway"));

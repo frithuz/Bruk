@@ -356,6 +356,12 @@ fn machine_detail_pane(
     draft_address: Signal<String>,
     draft_error: Signal<Option<String>>,
 ) -> impl IntoElement {
+    // Expanding the changes must leave the disclosure button focused.
+    let fleet = computed(store::machines_fleet);
+    let selected = computed(store::selected_machine);
+    let update = computed(store::machines_update_cores_open);
+    let add = computed(store::machines_add_drawer_open);
+    let settings = computed(store::machines_settings_open);
     scroll()
         .test_id("machines-detail-pane")
         .flex_1()
@@ -363,12 +369,11 @@ fn machine_detail_pane(
         .min_h(px(0.0))
         .bg(palette::card_bg())
         .child(dynamic(move || {
-            let fleet = store::machines_fleet();
-            let update_cores_open = store::machines_update_cores_open();
-            let add_open = store::machines_add_drawer_open();
-            let selected = store::selected_machine();
-            let changes_expanded = store::machines_changes_expanded();
-            let settings_open = store::machines_settings_open();
+            let fleet = fleet.get();
+            let update_cores_open = update.get();
+            let add_open = add.get();
+            let selected = selected.get();
+            let settings_open = settings.get();
 
             let mut container = view().flex_1().px(px(28.0)).py(px(22.0)).gap(px(18.0));
 
@@ -390,7 +395,7 @@ fn machine_detail_pane(
                 container = container.child(machine_detail_header(&machine));
 
                 if let Some(banner) =
-                    machine_status_banner(&machine, fleet.bruk_schema, &fleet.bruk_version, changes_expanded)
+                    machine_status_banner(&machine, fleet.bruk_schema, &fleet.bruk_version)
                 {
                     container = container.child(banner);
                 }
@@ -586,10 +591,9 @@ fn machine_status_banner(
     machine: &MachineRecord,
     bruk_schema: u32,
     bruk_version: &str,
-    changes_expanded: bool,
 ) -> Option<AnyElement> {
     if let Some(catch_up) = &machine.catch_up {
-        return Some(catch_up_banner(catch_up, changes_expanded).into_element());
+        return Some(catch_up_banner(catch_up).into_element());
     }
 
     let id = machine.id;
@@ -823,8 +827,18 @@ fn machine_status_banner(
     None
 }
 
-fn catch_up_banner(catch_up: &MachineCatchUpSummary, expanded: bool) -> impl IntoElement {
-    let mut banner = view()
+fn catch_up_banner(catch_up: &MachineCatchUpSummary) -> impl IntoElement {
+    let changes = catch_up.changes.clone();
+    let expanded = computed(store::machines_changes_expanded);
+    let label = move || {
+        if expanded.get() {
+            "Hide Changes"
+        } else {
+            "Show What Changed"
+        }
+    };
+    nsh_base::collapsible()
+        .open(expanded)
         .rounded(px(10.0))
         .border_1()
         .border_color(palette::banner_info_border())
@@ -871,11 +885,9 @@ fn catch_up_banner(catch_up: &MachineCatchUpSummary, expanded: bool) -> impl Int
                 .child(
                     button()
                         .test_id("machine-banner-show-changes")
-                        .accessibility_label(if expanded {
-                            "Hide Changes"
-                        } else {
-                            "Show What Changed"
-                        })
+                        .disabled(changes.is_empty())
+                        .expanded(move || Some(expanded.get()))
+                        .accessibility_label(move || SharedString::from(label()))
                         .on_press(store::toggle_machines_changes_expanded)
                         .h(px(28.0))
                         .px(px(11.0))
@@ -889,55 +901,48 @@ fn catch_up_banner(catch_up: &MachineCatchUpSummary, expanded: bool) -> impl Int
                         .hover(|s| s.bg(palette::subtle_surface_bg()))
                         .active(|s| s.opacity(0.8))
                         .child(
-                            text(if expanded {
-                                "Hide Changes"
-                            } else {
-                                "Show What Changed"
-                            })
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text_primary()),
+                            text(label)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::text_primary()),
                         ),
                 ),
-        );
-
-    if expanded && !catch_up.changes.is_empty() {
-        let mut details = view()
-            .test_id("machine-catch-up-changes")
-            .pt(px(8.0))
-            .pl(px(25.0))
-            .border_t_1()
-            .border_color(palette::intake_banner_border())
-            .gap(px(4.5));
-        // A long change wraps beside its bullet, which stays level with its first line.
-        for (index, change) in catch_up.changes.iter().enumerate() {
-            details = details.child(
-                view()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(7.0))
-                    .child(
-                        view()
-                            .w(px(4.5))
-                            .h(px(4.5))
-                            .mt(px(4.5))
-                            .rounded_full()
-                            .bg(palette::link_blue())
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        text(change.clone())
-                            .test_id(&format!("machine-catch-up-change-{index}"))
-                            .shrink_and_wrap()
-                            .text_size(px(11.5))
-                            .text_color(palette::text_secondary()),
-                    ),
-            );
-        }
-        banner = banner.child(details);
-    }
-
-    banner
+        )
+        .content(dynamic(move || {
+            let mut details = view()
+                .test_id("machine-catch-up-changes")
+                .pt(px(8.0))
+                .pl(px(25.0))
+                .border_t_1()
+                .border_color(palette::intake_banner_border())
+                .gap(px(4.5));
+            // A long change wraps beside its bullet, which stays level with its first line.
+            for (index, change) in changes.iter().enumerate() {
+                details = details.child(
+                    view()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(7.0))
+                        .child(
+                            view()
+                                .w(px(4.5))
+                                .h(px(4.5))
+                                .mt(px(4.5))
+                                .rounded_full()
+                                .bg(palette::link_blue())
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            text(change.clone())
+                                .test_id(&format!("machine-catch-up-change-{index}"))
+                                .shrink_and_wrap()
+                                .text_size(px(11.5))
+                                .text_color(palette::text_secondary()),
+                        ),
+                );
+            }
+            details
+        }))
 }
 
 fn machine_info_cards_row(machine: &MachineRecord, bruk_schema: u32) -> impl IntoElement {
@@ -1039,69 +1044,66 @@ fn metric_value(value: &str, mono: bool) -> Text {
 }
 
 fn machine_sessions_section(machine: &MachineRecord) -> impl IntoElement {
-    let mut table = view()
+    let mut header = nsh_base::table_row()
+        .items_center()
+        .px(px(14.0))
+        .py(px(9.0))
+        .bg(palette::table_header_bg())
+        .border_b_1()
+        .border_color(palette::divider_color());
+    for (title, width) in [
+        ("Run", 64.),
+        ("Project › workflow", 210.),
+        ("Now", 188.),
+        ("Link", 116.),
+    ] {
+        header = header.child(
+            nsh_base::table_head()
+                .basis(px(width))
+                .flex_grow(1.)
+                .min_w(px(0.))
+                .child(
+                    text(title)
+                        .shrink_and_truncate()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_muted()),
+                ),
+        );
+    }
+    header = header.child(
+        nsh_base::table_head().w(px(52.)).flex_shrink_0().child(
+            text("Action")
+                .text_right()
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        ),
+    );
+    let mut body = nsh_base::table_body();
+    if machine.sessions.is_empty() {
+        body = body.child(
+            nsh_base::table_row().child(
+                nsh_base::table_cell().px(px(14.)).py(px(18.)).child(
+                    text(format!("No active sessions on {}.", machine.name))
+                        .text_size(px(12.5))
+                        .text_color(palette::text_muted()),
+                ),
+            ),
+        );
+    } else {
+        for (idx, session) in machine.sessions.iter().enumerate() {
+            body = body.child(session_table_row(session, idx > 0));
+        }
+    }
+    let table = nsh_base::table()
+        .accessibility_label(format!("Sessions on {}", machine.name))
         .rounded(px(10.0))
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::card_bg())
         .overflow_hidden()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .px(px(14.0))
-                .py(px(9.0))
-                .bg(palette::table_header_bg())
-                .border_b_1()
-                .border_color(palette::divider_color())
-                .child(
-                    text("Run")
-                        .w(px(64.0))
-                        .flex_shrink_0()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_muted()),
-                )
-                .child(
-                    text("Project › workflow")
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_muted()),
-                )
-                .child(
-                    text("Now")
-                        .w(px(188.0))
-                        .flex_shrink_0()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_muted()),
-                )
-                .child(
-                    text("Link")
-                        .w(px(116.0))
-                        .flex_shrink_0()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_muted()),
-                )
-                .child(view().w(px(52.0)).flex_shrink_0()),
-        );
-
-    if machine.sessions.is_empty() {
-        table = table.child(
-            view().px(px(14.0)).py(px(18.0)).child(
-                text(format!("No active sessions on {}.", machine.name))
-                    .text_size(px(12.5))
-                    .text_color(palette::text_muted()),
-            ),
-        );
-    } else {
-        for (idx, session) in machine.sessions.iter().enumerate() {
-            table = table.child(session_table_row(session, idx > 0));
-        }
-    }
+        .child(nsh_base::table_header().child(header))
+        .child(body);
 
     view()
         .gap(px(10.0))
@@ -1138,8 +1140,7 @@ fn session_table_row(session: &MachineSession, top_divider: bool) -> impl IntoEl
         SessionNowTone::Muted => palette::text_muted(),
     };
 
-    let mut row = view()
-        .flex_row()
+    let mut row = nsh_base::table_row()
         .items_center()
         .px(px(14.0))
         .py(px(10.5))
@@ -1148,40 +1149,55 @@ fn session_table_row(session: &MachineSession, top_divider: bool) -> impl IntoEl
     if top_divider {
         row = row.border_t_1().border_color(palette::divider_color());
     }
-
+    let column = |width| {
+        nsh_base::table_cell()
+            .basis(px(width))
+            .flex_grow(1.)
+            .min_w(px(0.))
+    };
     row.child(
-        text(session.run_tag())
-            .w(px(64.0))
-            .flex_shrink_0()
-            .app_class("font-mono")
-            .text_size(px(12.0))
-            .tabular_nums()
-            .text_color(palette::text_muted()),
+        column(64.).child(
+            text(session.run_tag())
+                .label(format!("Run {run_number}"))
+                .shrink_and_truncate()
+                .app_class("font-mono")
+                .text_size(px(12.0))
+                .tabular_nums()
+                .text_color(palette::text_muted()),
+        ),
     )
     .child(
-        text(session.project_workflow_label())
-            .flex_1()
-            .min_w(px(0.0))
-            .text_size(px(12.5))
-            .text_color(palette::text_primary()),
+        column(210.).child(
+            text(session.project_workflow_label())
+                .label(format!(
+                    "Run {run_number}, project {project_name}, workflow {workflow_name}"
+                ))
+                .shrink_and_wrap()
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        ),
     )
     .child(
-        text(session.now_label.clone())
-            .w(px(188.0))
-            .flex_shrink_0()
-            .text_size(px(12.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(now_color),
+        column(188.).child(
+            text(session.now_label.clone())
+                .label(format!("Run {run_number}, now {}", session.now_label))
+                .shrink_and_wrap()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(now_color),
+        ),
     )
     .child(
-        text(session.link_label.clone())
-            .w(px(116.0))
-            .flex_shrink_0()
-            .text_size(px(12.0))
-            .text_color(palette::text_muted()),
+        column(116.).child(
+            text(session.link_label.clone())
+                .label(format!("Run {run_number}, link {}", session.link_label))
+                .shrink_and_wrap()
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        ),
     )
     .child(
-        view()
+        nsh_base::table_cell()
             .w(px(52.0))
             .flex_shrink_0()
             .flex_row()

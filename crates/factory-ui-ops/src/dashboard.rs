@@ -10,8 +10,21 @@ use factory_storage::{
     format_tokens, format_wait_minutes,
 };
 use factory_types::{ProjectColor, format_cost_cents};
-use factory_ui_common::controls::button;
-use nsh_core::prelude::*;
+use factory_ui_common::controls::{button, data_table};
+use nsh_base::{
+    DataTableAlign, DataTableCell, DataTableColumn, DataTableHeaderCell, DataTablePress,
+    DataTableRows, DataTableSelection,
+    plot::{
+        AxisPlacement, BandScale, BarCornerRadii, PlotAccessibilityValue, Scale, TickFormat, bar,
+        grid, plot, plot_axis,
+    },
+    table, table_body, table_cell, table_head, table_header, table_row,
+};
+use nsh_core::{
+    element::{RowAccessor, Rows},
+    geometry::Percentage,
+    prelude::*,
+};
 
 use factory_store as store;
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
@@ -87,12 +100,8 @@ pub fn dashboard_view() -> impl IntoElement {
     // Memoize the dashboard inputs so store updates that leave them alone (such as background
     // provider probes or usage refreshes completing after boot) do not tear down and rebuild the
     // canvas.
-    let dashboard_state = computed(|| {
-        (
-            Rc::new(store::dashboard_snapshot()),
-            store::project_ids().is_empty(),
-        )
-    });
+    let snap = computed(|| Rc::new(store::dashboard_snapshot()));
+    let empty = computed(move || snap.with(|s| s.is_empty()) && store::project_ids().is_empty());
     // Below the minimum width of the projects table and its neighboring card,
     // stack the cards. Measure the canvas so hiding the sidebar frees the space.
     let stacked = signal(false);
@@ -104,9 +113,7 @@ pub fn dashboard_view() -> impl IntoElement {
         .flex_1()
         .bg(palette::canvas_bg())
         .child(dynamic(move || {
-            let (snap, no_projects) = dashboard_state.get();
-
-            if snap.is_empty() && no_projects {
+            if empty.get() {
                 return dashboard_empty_state().into_element();
             }
 
@@ -114,15 +121,17 @@ pub fn dashboard_view() -> impl IntoElement {
                 .flex_1()
                 .p(px(18.0))
                 .gap(px(14.0))
-                .child(kpi_row(&snap))
+                .child(dynamic(move || kpi_row(&snap.get()).into_element()))
                 .child(
                     view()
                         .flex_row()
                         .items_stretch()
                         .gap(px(14.0))
                         .style_when(stacked, |s| s.flex_col())
-                        .child(tokens_per_day_card(snap.clone(), stacked))
-                        .child(tokens_by_project_card(&snap, stacked)),
+                        .child(dynamic(move || tokens_per_day_card(snap.get(), stacked)))
+                        .child(dynamic(move || {
+                            tokens_by_project_card(&snap.get(), stacked).into_element()
+                        })),
                 )
                 .child(
                     view()
@@ -130,8 +139,10 @@ pub fn dashboard_view() -> impl IntoElement {
                         .items_start()
                         .gap(px(14.0))
                         .style_when(stacked, |s| s.flex_col().items_stretch())
-                        .child(projects_worked_on_card(&snap, stacked))
-                        .child(highest_token_runs_card(&snap, stacked)),
+                        .child(projects_worked_on_card(snap, stacked))
+                        .child(dynamic(move || {
+                            highest_token_runs_card(&snap.get(), stacked).into_element()
+                        })),
                 )
                 // Both cards give up room when the row is too narrow for what they hold, so they
                 // stay inside it and the wait figures shrink inside theirs (BRUK-243).
@@ -140,8 +151,10 @@ pub fn dashboard_view() -> impl IntoElement {
                         .flex_row()
                         .items_stretch()
                         .gap(px(14.0))
-                        .child(wait_time_card(&snap))
-                        .child(worth_a_look_card(&snap)),
+                        .child(dynamic(move || wait_time_card(&snap.get()).into_element()))
+                        .child(dynamic(move || {
+                            worth_a_look_card(&snap.get()).into_element()
+                        })),
                 )
                 .into_element()
         }))
@@ -417,7 +430,7 @@ fn tokens_per_day_card(snap: Rc<DashboardSnapshot>, stacked: Signal<bool>) -> im
         .gap_x(px(12.0))
         .gap_y(px(6.0));
     for (index, project) in snap.project_tokens.iter().enumerate() {
-        legend = legend.child(legend_item(index, &project.project_name, project.color));
+        legend = legend.child(legend_item(index, project));
     }
 
     // A live period always has its days or weeks, used or not.
@@ -521,287 +534,248 @@ fn tokens_per_day_card(snap: Rc<DashboardSnapshot>, stacked: Signal<bool>) -> im
 
 /// A project's entry in the "Tokens per day" legend, the `index`th: its dot and its name, which
 /// is cut with an ellipsis when the entry is alone on a line too narrow for it.
-fn legend_item(index: usize, name: &str, color: ProjectColor) -> impl IntoElement {
+fn legend_item(index: usize, project: &ProjectTokens) -> impl IntoElement {
     view()
         .test_id(&format!("dashboard-tokens-legend-{index}"))
+        .accessible(true)
+        .label(format!(
+            "{}, {} tokens in this period",
+            project.project_name, project.tokens
+        ))
         .flex_shrink(1.0)
         .min_w(px(0.0))
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .child(project_dot(color))
+        .child(project_dot(project.color))
         .child(
-            text(name.to_owned())
+            text(project.project_name.clone())
                 .shrink_and_truncate()
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
         )
 }
 
-fn tokens_chart_view(snap: &DashboardSnapshot) -> impl IntoElement {
-    let max_tokens = snap.chart_max_tokens.max(1);
-    let mid_tokens = max_tokens / 2;
-    let bar_width = if snap.buckets.len() <= 4 { 52.0 } else { 36.0 };
-
-    let mut bars_row = view()
-        .absolute()
-        .top(px(0.0))
-        .right(px(0.0))
-        .bottom(px(0.0))
-        .left(px(0.0))
-        .flex_row()
-        .items_end()
-        .px(px(12.0));
-
-    let mut x_axis_row = view()
-        .accessibility_elements_hidden(true)
-        .flex_row()
-        .flex_1()
-        .min_w(px(0.0))
-        .px(px(12.0));
-
-    for bucket in &snap.buckets {
-        bars_row = bars_row.child(stacked_bar_column(bucket, max_tokens, bar_width));
-        x_axis_row = x_axis_row.child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .items_center()
-                .gap(px(2.0))
-                .child(
-                    text(format_tokens(bucket.total_tokens))
-                        .truncate()
-                        .tabular_nums()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    text(bucket.label.clone())
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(palette::text_muted()),
-                ),
-        );
-    }
-
-    view()
-        .gap(px(8.0))
-        .child(
-            view()
-                .flex_row()
-                .items_stretch()
-                .child(
-                    view()
-                        .accessibility_elements_hidden(true)
-                        .w(px(CHART_AXIS_WIDTH))
-                        .flex_shrink_0()
-                        .h(px(CHART_PLOT_HEIGHT))
-                        .pr(px(10.0))
-                        .justify_between()
-                        .items_end()
-                        .child(axis_tick(format_axis_tokens(max_tokens)))
-                        .child(axis_tick(format_axis_tokens(mid_tokens)))
-                        .child(axis_tick("0".to_owned())),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .h(px(CHART_PLOT_HEIGHT))
-                        .relative()
-                        .child(
-                            view()
-                                .absolute()
-                                .top(px(0.0))
-                                .right(px(0.0))
-                                .bottom(px(0.0))
-                                .left(px(0.0))
-                                .justify_between()
-                                .child(gridline())
-                                .child(gridline())
-                                .child(gridline()),
-                        )
-                        .child(bars_row),
-                ),
-        )
-        .child(view().flex_row().pl(px(CHART_AXIS_WIDTH)).child(x_axis_row))
+fn project_tokens_in(bucket: &TokenBucket, name: &str) -> u64 {
+    bucket
+        .segments
+        .iter()
+        .find(|segment| segment.project_name == name)
+        .map_or(0, |segment| segment.tokens)
 }
 
-fn axis_tick(label: String) -> impl IntoElement {
-    text(label)
-        .truncate()
-        .text_size(px(12.0))
-        .tabular_nums()
-        .text_color(palette::text_muted())
-}
-
-fn gridline() -> impl IntoElement {
-    view().w_full().h(px(1.0)).bg(palette::gridline_color())
-}
-
-fn stacked_bar_column(bucket: &TokenBucket, max_tokens: u64, bar_width: f32) -> impl IntoElement {
-    // Non-zero segments stacked bottom-to-top (first project at bottom, last at top).
-    let non_zero: Vec<&ProjectTokens> = bucket.segments.iter().filter(|s| s.tokens > 0).collect();
-
+/// One exact breakdown for the tooltip and VoiceOver. The chart and the
+/// alternative table use the same project order, including zero days.
+fn bucket_summary(bucket: &TokenBucket) -> String {
+    use std::fmt::Write;
     let mut summary = format!("{}, {} tokens", bucket.label, bucket.total_tokens);
-    for segment in &non_zero {
-        use std::fmt::Write;
+    for segment in bucket.segments.iter().filter(|s| s.tokens > 0) {
         let _ = write!(summary, ", {} {}", segment.project_name, segment.tokens);
     }
-    let mut stack = view()
-        .w(px(bar_width))
-        .gap(px(2.0))
-        .items_stretch()
-        .justify_end();
+    summary
+}
 
-    // Render from top segment down to bottom segment.
-    for (idx, seg) in non_zero.iter().rev().enumerate() {
-        let is_top = idx == 0;
-        let is_bottom = idx + 1 == non_zero.len();
-        let raw_height = (seg.tokens as f32 / max_tokens as f32) * (CHART_PLOT_HEIGHT - 2.0);
-        let seg_height = raw_height.max(3.5);
-
-        let mut bar_seg = view()
-            .w_full()
-            .h(px(seg_height))
-            .bg(palette::project_color(seg.color));
-
-        if is_top && is_bottom {
-            bar_seg = bar_seg.rounded_t(px(4.0)).rounded_b(px(1.0));
-        } else if is_top {
-            bar_seg = bar_seg.rounded_t(px(4.0)).rounded_b(px(1.5));
-        } else if is_bottom {
-            bar_seg = bar_seg.rounded_t(px(1.5));
-        } else {
-            bar_seg = bar_seg.rounded(px(1.5));
-        }
-
-        stack = stack.child(bar_seg);
+fn token_scale(max_tokens: u64) -> Scale {
+    Scale::Linear {
+        domain: Some([0.0, max_tokens.max(1) as f64]),
+        reverse: false,
     }
+}
 
-    view()
-        .accessible(true)
-        .role(AccessibilityRole::Image)
-        .label(summary)
-        .flex_1()
-        .h_full()
-        .items_center()
-        .justify_end()
-        .child(stack)
+fn tokens_chart_view(snap: &DashboardSnapshot) -> impl IntoElement {
+    let max = snap.chart_max_tokens.max(1);
+    let ticks = vec![0.0, (max / 2) as f64, max as f64];
+    let columns = snap.project_tokens.iter().map(|project| {
+        let values = snap
+            .buckets
+            .iter()
+            .map(|bucket| project_tokens_in(bucket, &project.project_name) as f64)
+            .collect();
+        (SharedString::from(project.project_name.clone()), values)
+    });
+    let labels = snap
+        .buckets
+        .iter()
+        .map(|bucket| format!("{}\n{}", format_tokens(bucket.total_tokens), bucket.label))
+        .collect::<Vec<_>>();
+    let breakdowns = snap.buckets.iter().map(bucket_summary).collect::<Vec<_>>();
+    let total = format!(
+        "{} tokens. Use the arrow keys to explore each period or choose Show table.",
+        snap.total_tokens
+    );
+    let hovered = signal(None::<u32>);
+    let summary = computed(move || {
+        hovered
+            .get()
+            .and_then(|i| breakdowns.get(i as usize).cloned())
+            .unwrap_or_else(|| total.clone())
+    });
+
+    let mut bands = BandScale::default();
+    bands.padding_inner = Percentage(0.3);
+    bands.padding_outer = Percentage(0.15);
+    bands.max_band_width = Some(px(if snap.buckets.len() <= 4 { 52.0 } else { 36.0 }));
+    let mut chart = plot()
+        .test_id("dashboard-token-chart")
+        .accessibility_label("Token usage by period and project")
+        .accessibility_value(move || {
+            Some(PlotAccessibilityValue {
+                text: Some(summary.get().into()),
+                ..Default::default()
+            })
+        })
+        .focus_visible(factory_ui_common::controls::focus_ring)
+        .h(px(CHART_PLOT_HEIGHT))
+        .data(Rows::from_columns(snap.buckets.len(), columns))
+        .x_scale(Scale::Band(bands))
+        .y_scale(token_scale(max))
+        .on_hover_change(move |index: &Option<u32>| hovered.set(*index))
+        .tooltip_content(
+            view()
+                .p(px(8.0))
+                .max_w(px(240.0))
+                .rounded(px(7.0))
+                .bg(palette::control_bg())
+                .border_1()
+                .border_color(palette::border_color())
+                .child(
+                    text(move || summary.get())
+                        .text_size(px(12.0))
+                        .text_color(palette::text_primary()),
+                ),
+        )
+        .child(
+            grid()
+                .y(ticks.clone())
+                .stroke_width(px(1.0))
+                .stroke_color(palette::gridline_color()),
+        )
+        .child(
+            plot_axis()
+                .placement(AxisPlacement::Left)
+                .tick_values(ticks)
+                .format(TickFormat::from_fn(|value, _| {
+                    format_axis_tokens(value as u64).into()
+                }))
+                .label_class("text-xs text-muted-foreground pr-2"),
+        )
+        .child(
+            plot_axis()
+                .placement(AxisPlacement::Bottom)
+                .format(TickFormat::from_fn(move |_, index| {
+                    labels[index].clone().into()
+                }))
+                .label_class("text-xs text-center text-muted-foreground pt-1.5"),
+        );
+    for project in &snap.project_tokens {
+        chart = chart.child(
+            bar()
+                .value(RowAccessor::key(project.project_name.clone()))
+                .stack("projects")
+                .corner_radii(BarCornerRadii::all(px(2.0)))
+                .fill_color(palette::project_color(project.color)),
+        );
+    }
+    // PlotAxis draws outside the marks so short bars stay legible.
+    view().pl(px(CHART_AXIS_WIDTH)).pb(px(40.0)).child(chart)
 }
 
 fn tokens_table_view(snap: &DashboardSnapshot) -> impl IntoElement {
-    let project_names: Vec<String> = snap
-        .project_tokens
-        .iter()
-        .map(|p| p.project_name.clone())
-        .collect();
-
-    let mut header = view()
-        .role(AccessibilityRole::Row)
-        .flex_row()
-        .items_center()
+    let mut heading = table_row()
         .pb(px(8.0))
         .border_b_1()
         .border_color(palette::divider_color())
-        .child(
-            text("Period")
-                .role(AccessibilityRole::ColumnHeader)
-                .w(px(64.0))
-                .flex_shrink_0()
-                .truncate()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_muted()),
-        );
-
-    for name in &project_names {
-        header = header.child(
-            text(name.clone())
-                .role(AccessibilityRole::ColumnHeader)
+        .child(table_head().w(px(64.0)).child(table_col_header("Period")));
+    for project in &snap.project_tokens {
+        heading = heading.child(
+            table_head()
                 .flex_1()
                 .min_w(px(0.0))
-                .truncate()
-                .text_right()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_muted()),
+                .child(table_col_header(project.project_name.clone()).text_right()),
         );
     }
-
-    header = header.child(
-        text("Total")
-            .role(AccessibilityRole::ColumnHeader)
+    heading = heading.child(
+        table_head()
             .w(px(76.0))
-            .flex_shrink_0()
-            .text_right()
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette::text_muted()),
+            .child(table_col_header("Total").text_right()),
     );
 
-    let mut rows = view().role(AccessibilityRole::RowGroup);
+    let mut body = table_body();
     for (idx, bucket) in snap.buckets.iter().enumerate() {
-        let mut row = view()
-            .role(AccessibilityRole::Row)
-            .flex_row()
-            .items_center()
-            .py(px(7.0))
-            .child(
+        let mut row = table_row().items_center().py(px(7.0)).child(
+            table_cell().w(px(64.0)).child(
                 text(bucket.label.clone())
-                    .role(AccessibilityRole::Cell)
-                    .w(px(64.0))
-                    .flex_shrink_0()
                     .truncate()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette::text_primary()),
-            );
-
+            ),
+        );
         if idx + 1 < snap.buckets.len() {
             row = row.border_b_1().border_color(palette::divider_color());
         }
-
-        for name in &project_names {
-            let value = bucket
-                .segments
-                .iter()
-                .find(|s| &s.project_name == name)
-                .map(|s| s.tokens)
-                .unwrap_or(0);
+        for project in &snap.project_tokens {
+            let value = project_tokens_in(bucket, &project.project_name);
             row = row.child(
-                text(format_tokens(value))
-                    .role(AccessibilityRole::Cell)
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
+                table_cell().flex_1().min_w(px(0.0)).child(
+                    text(format_tokens(value))
+                        .label(format!(
+                            "{}, {}, {value} tokens",
+                            bucket.label, project.project_name
+                        ))
+                        .truncate()
+                        .text_right()
+                        .tabular_nums()
+                        .text_size(px(12.5))
+                        .text_color(palette::text_secondary()),
+                ),
+            );
+        }
+        row = row.child(
+            table_cell().w(px(76.0)).child(
+                text(format_tokens(bucket.total_tokens))
+                    .label(format!(
+                        "{}, total {} tokens",
+                        bucket.label, bucket.total_tokens
+                    ))
                     .text_right()
                     .tabular_nums()
                     .text_size(px(12.5))
-                    .text_color(palette::text_secondary()),
-            );
-        }
-
-        row = row.child(
-            text(format_tokens(bucket.total_tokens))
-                .role(AccessibilityRole::Cell)
-                .w(px(76.0))
-                .flex_shrink_0()
-                .text_right()
-                .tabular_nums()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::text_primary()),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary()),
+            ),
         );
-
-        rows = rows.child(row);
+        body = body.child(row);
     }
+    // Many project columns can scroll instead of squeezing amounts to zero.
+    scroll().horizontal().child(
+        table()
+            .accessibility_label("Token usage by period and project")
+            .min_w(px(140.0 + 92.0 * snap.project_tokens.len() as f32))
+            .flex_grow(1.0)
+            .child(table_header().child(heading))
+            .child(body),
+    )
+}
 
-    view()
-        .role(AccessibilityRole::Table)
-        .label("Token usage by period and project")
-        .child(header)
-        .child(rows)
+fn comparison_bar(value: u64, max: u64, color: AdaptiveColor) -> View {
+    view().accessibility_elements_hidden(true).child(
+        plot()
+            .h_full()
+            .interactive(false)
+            .data(Rows::from_columns(
+                1,
+                [("tokens".into(), vec![value as f64])],
+            ))
+            .x_scale(token_scale(max))
+            .y_scale(Scale::Band(BandScale::default()))
+            .child(
+                bar()
+                    .value(RowAccessor::key("tokens"))
+                    .corner_radii(BarCornerRadii::all(px(4.0)))
+                    .fill_color(color),
+            ),
+    )
 }
 
 // --- Row 2 Right: Tokens by project -----------------------------------------------------
@@ -883,14 +857,12 @@ fn tokens_by_project_card(snap: &DashboardSnapshot, stacked: Signal<bool>) -> im
 }
 
 fn project_token_bar_row(item: &ProjectTokens, max_tokens: u64) -> impl IntoElement {
-    let fraction = if item.tokens == 0 {
-        0.0
-    } else {
-        (item.tokens as f32 / max_tokens as f32).clamp(0.05, 1.0)
-    };
-
     view()
         .accessible(true)
+        .label(format!(
+            "{}, {} tokens, {}%",
+            item.project_name, item.tokens, item.share_pct
+        ))
         .gap(px(5.0))
         .child(
             view()
@@ -932,25 +904,19 @@ fn project_token_bar_row(item: &ProjectTokens, max_tokens: u64) -> impl IntoElem
                 ),
         )
         .child(
-            view().w_full().h(px(8.0)).flex_row().child(
-                view()
-                    .h_full()
-                    .w(relative(fraction))
-                    .rounded_full()
-                    .bg(palette::project_color(item.color)),
-            ),
+            comparison_bar(item.tokens, max_tokens, palette::project_color(item.color))
+                .w_full()
+                .h(px(8.0)),
         )
 }
 
 fn provider_usage_row(provider: &ProviderUsage, max_tokens: u64) -> impl IntoElement {
-    let fraction = if provider.tokens == 0 {
-        0.0
-    } else {
-        (provider.tokens as f32 / max_tokens as f32).clamp(0.05, 1.0)
-    };
-
     view()
         .accessible(true)
+        .label(format!(
+            "{}, {} tokens",
+            provider.provider_name, provider.tokens
+        ))
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -963,13 +929,10 @@ fn provider_usage_row(provider: &ProviderUsage, max_tokens: u64) -> impl IntoEle
                 .text_color(palette::text_secondary()),
         )
         .child(
-            view().flex_1().min_w(px(0.0)).h(px(7.0)).flex_row().child(
-                view()
-                    .h_full()
-                    .w(relative(fraction * 0.88))
-                    .rounded_full()
-                    .bg(palette::provider_bar_fill()),
-            ),
+            comparison_bar(provider.tokens, max_tokens, palette::provider_bar_fill())
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(7.0)),
         )
         .child(
             text(format_tokens(provider.tokens))
@@ -985,42 +948,70 @@ fn provider_usage_row(provider: &ProviderUsage, max_tokens: u64) -> impl IntoEle
 
 // --- Row 3 Left: Projects worked on -----------------------------------------------------
 
-fn projects_worked_on_card(snap: &DashboardSnapshot, stacked: Signal<bool>) -> impl IntoElement {
-    let mut rows = view();
-    if snap.project_rows.is_empty() {
-        rows = rows.child(
-            view().py(px(18.0)).items_center().child(
+fn projects_worked_on_card(
+    snap: Memo<Rc<DashboardSnapshot>>,
+    stacked: Signal<bool>,
+) -> impl IntoElement {
+    let rows = computed(move || snap.with(|snap| snap.project_rows.clone()));
+    let width = signal(0.0);
+    // Keep the keyboard selection by project identity across filter and live
+    // updates. Only a click or Enter changes the filter, not an arrow key.
+    let selected = signal(None::<String>);
+    let project_at = move |index: u32| {
+        rows.with_untracked(|rows| rows.get(index as usize).map(|r| r.project_name.clone()))
+    };
+    let activate = move |index| {
+        if let Some(name) = project_at(index) {
+            let clear = store::dashboard_project_filter().as_ref() == Some(&name);
+            selected.set(Some(name.clone()));
+            store::set_dashboard_project_filter((!clear).then_some(name));
+        }
+    };
+    let table = data_table("Projects worked on")
+        .test_id("dashboard-activity-table")
+        .row_height(px(36.0))
+        .header_height(px(28.0))
+        .h(move || px(28.0 + 36.0 * rows.with(Vec::len).clamp(1, 10) as f32))
+        .columns(move || activity_columns(width.get()))
+        .data(move || rows.with(|rows| activity_data(rows)))
+        .selection(move || {
+            let name = store::dashboard_project_filter().or_else(|| selected.get());
+            let mut selection = DataTableSelection::default();
+            selection.row = rows.with(|rows| {
+                rows.iter()
+                    .position(|row| Some(&row.project_name) == name.as_ref())
+                    .map(|i| i as u32)
+            });
+            Some(selection)
+        })
+        .on_selection_change(move |selection: &Option<DataTableSelection>| {
+            selected.set(selection.and_then(|s| s.row).and_then(project_at));
+        })
+        .on_row_press(move |press: &DataTablePress| activate(press.row))
+        .on_row_activate(move |row: &u32| activate(*row))
+        .render_header_cell(|header: &DataTableHeaderCell| {
+            let text = table_col_header(header.title.clone())
+                .w_full()
+                .test_id(&format!("dashboard-projects-heading-{}", header.key));
+            if header.column == 0 {
+                text
+            } else {
+                text.text_right()
+            }
+        })
+        .render_cell(move |cell: &DataTableCell| {
+            rows.with_untracked(|rows| {
+                rows.get(cell.row as usize)
+                    .map_or_else(|| view().into_element(), |row| activity_cell(row, cell))
+            })
+        })
+        .empty(
+            view().items_center().child(
                 text("No projects worked on yet.")
                     .text_size(px(12.5))
                     .text_color(palette::text_muted()),
             ),
         );
-    } else {
-        for (idx, row) in snap.project_rows.iter().enumerate() {
-            let is_last = idx + 1 == snap.project_rows.len();
-            rows = rows.child(project_activity_row(row, idx, is_last));
-        }
-    }
-
-    // The headings line up with the rows' cells: the same side padding, and the same columns.
-    let mut header = view()
-        .test_id("dashboard-projects-header")
-        .flex_row()
-        .items_center()
-        .px(px(4.0))
-        .pb(px(8.0))
-        .border_b_1()
-        .border_color(palette::divider_color())
-        .child(
-            table_col_header("Project")
-                .test_id("dashboard-projects-heading-project")
-                .flex_1()
-                .min_w(px(PROJECT_COLUMN_MIN_WIDTH)),
-        );
-    for column in NUMERIC_COLUMNS {
-        header = header.child(table_num_header(column));
-    }
-
     card()
         .test_id("dashboard-projects")
         .flex_1()
@@ -1035,8 +1026,11 @@ fn projects_worked_on_card(snap: &DashboardSnapshot, stacked: Signal<bool>) -> i
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         )
-        .child(header)
-        .child(rows)
+        .child(
+            view()
+                .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
+                .child(table),
+        )
         .child(
             text("Work items processed includes open and closed issues and pull requests. Each counts once if a run succeeded this period.")
                 .text_size(px(12.0))
@@ -1044,7 +1038,7 @@ fn projects_worked_on_card(snap: &DashboardSnapshot, stacked: Signal<bool>) -> i
         )
 }
 
-fn table_col_header(label: &'static str) -> Text {
+fn table_col_header(label: impl IntoReactive<SharedString>) -> Text {
     text(label)
         .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
@@ -1052,79 +1046,79 @@ fn table_col_header(label: &'static str) -> Text {
         .truncate()
 }
 
-/// Right-aligned heading over a numeric column, cut with an ellipsis when a narrow window leaves
-/// its column too little room for it.
-fn table_num_header(column: NumericColumn) -> Text {
-    numeric_column_width(table_col_header(column.heading), column)
-        .test_id(&format!("dashboard-projects-heading-{}", column.key))
-        .text_right()
+/// Reserve room for the source beside the project name. Shrink each
+/// numeric column toward its minimum before allowing horizontal scrolling.
+fn activity_columns(width: f32) -> Vec<DataTableColumn> {
+    let min: f32 = NUMERIC_COLUMNS.iter().map(|column| column.min_width).sum();
+    let full: f32 = NUMERIC_COLUMNS.iter().map(|column| column.width).sum();
+    let share = ((width - PROJECT_COLUMN_MIN_WIDTH - min) / (full - min)).clamp(0.0, 1.0);
+    let mut project = DataTableColumn::default();
+    project.key = "project".into();
+    project.title = Some("Project".into());
+    project.width = Some(px(PROJECT_COLUMN_MIN_WIDTH));
+    project.grow = Some(1.0);
+    let mut columns = vec![project];
+    for spec in NUMERIC_COLUMNS {
+        let mut column = DataTableColumn::default();
+        column.key = spec.key.into();
+        column.title = Some(spec.heading.into());
+        column.align = DataTableAlign::End;
+        column.width = Some(px(
+            (spec.min_width + share * (spec.width - spec.min_width)).floor()
+        ));
+        columns.push(column);
+    }
+    columns
 }
 
-/// Right-aligned numeric cell in the projects table.
-fn table_num_cell(value: String, column: NumericColumn) -> Text {
-    numeric_column_width(text(value), column)
-        .text_right()
-        .tabular_nums()
-        .text_size(px(12.5))
-        .text_color(palette::text_primary())
+fn activity_data(rows: &[ProjectActivityRow]) -> DataTableRows {
+    DataTableRows::new(rows.len())
+        .texts(
+            "project",
+            rows.iter()
+                .map(|row| format!("{} · {}", row.project_name, row.source)),
+        )
+        .numbers(
+            "work-items",
+            rows.iter().map(|row| f64::from(row.work_items_processed)),
+        )
+        .numbers("prs", rows.iter().map(|row| f64::from(row.prs_merged)))
+        .numbers("runs", rows.iter().map(|row| f64::from(row.runs)))
+        .numbers("chats", rows.iter().map(|row| f64::from(row.chats)))
+        .texts(
+            "succeeded",
+            rows.iter()
+                .map(|row| format!("{} · {}%", row.succeeded, row.success_rate_pct())),
+        )
+        .texts(
+            "cost",
+            rows.iter()
+                .map(|row| format_cost_cents(row.est_cost_cents, row.cost_is_estimate)),
+        )
 }
 
-/// Gives a heading or cell of a numeric column the column's width: `column.width` while its row
-/// has room, shrinking down to `column.min_width` in a narrower window, and cut with an ellipsis
-/// when what it says is wider than that.
-fn numeric_column_width(cell: Text, column: NumericColumn) -> Text {
-    cell.shrink_and_truncate()
-        .basis(px(column.width))
-        .min_w(px(column.min_width))
-}
-
-/// A project's row in "Projects worked on", the `index`th: its name and source, and a cell for
-/// each numeric column. A long name is cut with an ellipsis before its source, which stays whole.
-fn project_activity_row(row: &ProjectActivityRow, index: usize, is_last: bool) -> impl IntoElement {
-    let project_name = row.project_name.clone();
-    let toggle_filter = move || {
-        let current = store::dashboard_project_filter();
-        if current.as_deref() == Some(project_name.as_str()) {
-            store::set_dashboard_project_filter(None);
-        } else {
-            store::set_dashboard_project_filter(Some(project_name.clone()));
-        }
-    };
-
-    let succeeded_text = if row.runs == 0 {
-        "0 · 0%".to_owned()
-    } else {
-        format!("{} · {}%", row.succeeded, row.success_rate_pct())
-    };
-
-    // Bind the filter to the row. Reading dashboard state in the outer canvas would
-    // also rebuild the chart toggle and drop its keyboard focus when switching views.
-    let name = row.project_name.clone();
-    let selected = move || store::dashboard_project_filter().as_deref() == Some(name.as_str());
-    let cost = format_cost_cents(row.est_cost_cents, row.cost_is_estimate);
-    let test_id = format!("dashboard-project-{index}");
-    let mut container = button()
+fn activity_cell(row: &ProjectActivityRow, cell: &DataTableCell) -> AnyElement {
+    let test_id = format!("dashboard-project-{}", cell.row);
+    if cell.column > 0 {
+        let title = NUMERIC_COLUMNS[cell.column as usize - 1].heading;
+        return text(cell.text.clone())
+            .test_id(&format!("{test_id}-{}", cell.key))
+            .label(format!("{}, {title}, {}", row.project_name, cell.text))
+            .w_full()
+            .truncate()
+            .text_right()
+            .tabular_nums()
+            .text_size(px(12.5))
+            .text_color(palette::text_primary())
+            .into_element();
+    }
+    view()
         .test_id(&test_id)
-        .accessibility_label(format!("Filter by {}", row.project_name))
-        .accessibility_description(format!(
-            "{}, work items processed {}, pull requests merged {}, runs {}, chats {}, runs succeeded {}, cost {cost}",
-            row.source, row.work_items_processed, row.prs_merged, row.runs, row.chats, row.succeeded,
-        ))
-        .selected(selected)
-        .selected_style(|s| s.bg(palette::card_selected_bg()))
-        .on_press(toggle_filter)
-        .flex_row()
-        .items_center()
-        .py(px(10.0))
-        .px(px(4.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(palette::subtle_surface_bg()))
-        .active(|s| s.opacity(0.8))
+        .accessible(true)
+        .label(format!("Filter by {}, {}", row.project_name, row.source))
         .child(
             view()
                 .test_id(&format!("{test_id}-project"))
-                .flex_1()
-                .min_w(px(PROJECT_COLUMN_MIN_WIDTH))
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
@@ -1144,27 +1138,8 @@ fn project_activity_row(row: &ProjectActivityRow, index: usize, is_last: bool) -
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
-        );
-    let values = [
-        row.work_items_processed.to_string(),
-        row.prs_merged.to_string(),
-        row.runs.to_string(),
-        row.chats.to_string(),
-        succeeded_text,
-        cost,
-    ];
-    for (column, value) in NUMERIC_COLUMNS.into_iter().zip(values) {
-        container = container
-            .child(table_num_cell(value, column).test_id(&format!("{test_id}-{}", column.key)));
-    }
-
-    if !is_last {
-        container = container
-            .border_b_1()
-            .border_color(palette::divider_color());
-    }
-
-    container
+        )
+        .into_element()
 }
 
 // --- Row 3 Right: Highest token runs & chats --------------------------------------------

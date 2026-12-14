@@ -1611,6 +1611,11 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
         "id:prefs-claude-module-install-progress",
     );
     app.wait_for_within("50 MB of 100 MB (50%)", WAIT).unwrap();
+    app.wait_for_within(
+        "role:progressbar[Downloading claude-agent-acp, 50 MB of 100 MB (50%)]",
+        WAIT,
+    )
+    .unwrap();
     app.press("id:prefs-claude-module-install-cancel").unwrap();
     app.wait_for_within("Stopped installing Claude.", WAIT)
         .unwrap();
@@ -2930,13 +2935,28 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
         assert!(app.screen().shows("Thinking"));
         assert!(!app.screen().shows("fn login()"));
         assert!(!app.screen().matches("id:chat-tool-2-details").unwrap());
-        app.press("id:chat-tool-2").unwrap();
+        let tool = "id:chat-tool-2";
+        app.tab_to(tool);
+        assert_eq!(
+            app.screen().accessibility_state(tool).unwrap().expanded,
+            Some(false)
+        );
+        app.press_key("space").unwrap();
         app.wait_for("id:chat-tool-2-details").unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(tool).unwrap().expanded,
+            Some(true)
+        );
         assert!(app.screen().shows("file_path: src/auth.rs"));
         assert!(app.screen().shows("fn login()\n    check_password()"));
-        app.press("id:chat-tool-2").unwrap();
+        app.press_key("enter").unwrap();
         assert!(!app.screen().matches("id:chat-tool-2-details").unwrap());
-        app.press("id:chat-reasoning-1").unwrap();
+        let thinking = "id:chat-reasoning-1";
+        app.press(thinking).unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(thinking).unwrap().expanded,
+            Some(true)
+        );
         app.wait_for("Auth lives in src/auth.rs, check it first.")
             .unwrap();
         app.wait_for("Claude · 1 message · 1K tokens · $0.02")
@@ -2955,9 +2975,44 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
 
         // The agent's usage report says how full the window is; the panel shows it.
         app.wait_for("4.2K / 200K").unwrap();
+        // The headless screen exposes accessibilityValue.text. Check the
+        // numeric range received by the native progress bar in the mount.
+        let progress = Arc::new(Mutex::new(None));
+        let observed = progress.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let nsh_core::MountItem::ViewProps { props, .. } = item
+                    && props.test_id.as_deref() == Some("chat-context-progress")
+                {
+                    *observed.lock().unwrap() = props.accessibility.value.clone();
+                }
+            }
+        });
         app.press("id:chat-context-btn").unwrap();
         app.wait_for("4.2K of 200K tokens").unwrap();
-        assert!(app.screen().matches("id:chat-context-table").unwrap());
+        let meter = progress.lock().unwrap().clone().unwrap();
+        assert_eq!((meter.min, meter.max), (Some(0.), Some(100.)));
+        assert!((meter.now.unwrap() - 2.117).abs() < 0.001);
+        assert!(
+            app.screen()
+                .matches("role:table[Context window breakdown]")
+                .unwrap()
+        );
+        assert!(
+            app.screen()
+                .matches("id:chat-context-table >> role:columnheader[Portion]")
+                .unwrap()
+        );
+        assert!(
+            app.screen()
+                .matches("id:chat-context-table >> role:cell[Messages]")
+                .unwrap()
+        );
+        assert!(
+            app.screen()
+                .matches("role:progressbar[Context window, 4.2K of 200K tokens]")
+                .unwrap()
+        );
         assert!(
             app.screen()
                 .matches("id:chat-context-table-row-messages")
@@ -3562,7 +3617,17 @@ fn chat_list_prunes_merged_chat_worktrees_and_archives_their_chats() {
             .matches("role:button[Add release notes]")
             .unwrap()
     );
-    app.press("id:chat-archived-toggle").unwrap();
+    let archived = "id:chat-archived-toggle";
+    app.tab_to(archived);
+    assert_eq!(
+        app.screen().accessibility_state(archived).unwrap().expanded,
+        Some(false)
+    );
+    app.press_key("space").unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(archived).unwrap().expanded,
+        Some(true)
+    );
     app.press("role:button[Add release notes]").unwrap();
     app.wait_for("id:chat-archived-banner").unwrap();
     assert!(app.screen().shows("Committed the work"));
@@ -3764,16 +3829,44 @@ fn chat_changes_drawer_inspects_applies_and_commits_without_pr_controls() {
     assert!(app.screen().shows("README.md"));
     assert!(app.screen().shows("hello.rs"));
     assert!(app.screen().shows("New"));
-    assert!(app.screen().shows("+updated by agent"));
+    assert!(app.screen().shows("updated by agent"));
+    let readme = "role:button[Toggle diff for README.md]";
+    app.tab_to(readme);
+    assert_eq!(
+        app.screen().accessibility_state(readme).unwrap().expanded,
+        Some(true)
+    );
+    app.press_key("space").unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(readme).unwrap().expanded,
+        Some(false)
+    );
+    assert!(!app.screen().shows("updated by agent"));
+    let trigger = app.screen().id(readme).unwrap();
+    app.press("id:chat-changes-refresh").unwrap();
+    wait_for_chat_git_status(&mut app);
+    assert_eq!(app.screen().id(readme).unwrap(), trigger);
+    assert_eq!(
+        app.screen().accessibility_state(readme).unwrap().expanded,
+        Some(false)
+    );
+    app.tab_to(readme);
+    app.press_key("enter").unwrap();
+    app.wait_for("updated by agent").unwrap();
 
     // Collapse all and Expand all toggle every file card in the diff view.
     assert!(app.screen().shows("Collapse all"));
-    app.press("id:chat-diff-toggle-all").unwrap();
+    app.tab_to("id:chat-diff-toggle-all");
+    app.press_key("space").unwrap();
     app.wait_for("Expand all").unwrap();
-    assert!(!app.screen().shows("+updated by agent"));
-    app.press("id:chat-diff-toggle-all").unwrap();
+    assert!(!app.screen().shows("updated by agent"));
+    assert_eq!(
+        app.screen().accessibility_state(readme).unwrap().expanded,
+        Some(false)
+    );
+    app.press_key("space").unwrap();
     app.wait_for("Collapse all").unwrap();
-    assert!(app.screen().shows("+updated by agent"));
+    app.wait_for("updated by agent").unwrap();
 
     // Apply uncommitted worktree changes to the main project checkout.
     app.press("id:chat-changes-apply-btn").unwrap();
@@ -8892,10 +8985,11 @@ fn a_long_subagent_line_stays_inside_the_transcript_beside_the_changes_panel() {
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("payments");
     init_repo(&repo_dir);
-    // An uncommitted change for the Changes panel to show.
+    // More lines than Bruk saves in a preview. The full counts and
+    // original hunk header still belong to the whole change.
     std::fs::write(
         repo_dir.join("README.md"),
-        format!("demo\n{LOCKFILE_HASH}\n"),
+        format!("demo\n{LOCKFILE_HASH}\n{}", "updated\n".repeat(160)),
     )
     .unwrap();
     let error = "Permission denied: the sandbox keeps the agent out of ~/.ssh/known_hosts";
@@ -8954,8 +9048,11 @@ fn a_long_subagent_line_stays_inside_the_transcript_beside_the_changes_panel() {
     let panel = "id:chat-changes-panel";
     app.wait_for(panel).unwrap();
     wait_for_chat_git_status(&mut app);
-    let diff_line = format!("text:+{LOCKFILE_HASH}");
+    let diff_line = format!("id:diff-lines >> text:{LOCKFILE_HASH}");
     app.wait_for(&diff_line).unwrap();
+    assert!(app.screen().shows("+161"));
+    assert!(app.screen().shows("@@ -1 +1,162 @@"));
+    assert!(app.screen().shows("Preview · 120 lines"));
 
     // The subagent's line cuts its name and its status inside it, and ends before the panel.
     let line = "id:chat-subagent-1";
@@ -8977,10 +9074,25 @@ fn a_long_subagent_line_stays_inside_the_transcript_beside_the_changes_panel() {
     );
 
     // The diff line stays whole on one line, and the file's lines scroll sideways to its end.
-    let lines = "id:chat-diff-lines";
+    let lines = "id:diff-lines";
     layout.assert_one_line(&diff_line);
-    layout.assert_scrolls_sideways_to(lines, &diff_line);
     layout.assert_inside(lines, panel);
+    // DiffView owns the horizontal scroll inside its vertical viewport.
+    let nodes = app.screen().layout_nodes();
+    let mut id = app.screen().id(&diff_line).unwrap();
+    let root = app.screen().id(lines).unwrap();
+    loop {
+        assert_ne!(id, root, "the line has no horizontal scroll");
+        let node = nodes.iter().find(|n| n.id == id).unwrap();
+        if let Some(scroll) = &node.scroll
+            && scroll.horizontal
+        {
+            let reach = layout.edges(&diff_line).right - node.bounds.origin.x.0;
+            assert!(scroll.content_size.unwrap().width.0 >= reach);
+            break;
+        }
+        id = node.parent;
+    }
 
     // In a narrower window, the failed call's error in what the subagent did gives up room below
     // its cap, inside the list.

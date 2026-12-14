@@ -15,12 +15,14 @@ use factory_chat::{
 };
 use factory_storage::format_tokens;
 use factory_types::{
-    AgentProviderId, DiffFileChange, DiffLineKind, ProjectSandboxMode, SubagentStatus,
-    SubagentWait, current_unix_seconds, format_cost_cents,
+    AgentProviderId, ProjectSandboxMode, SubagentStatus, SubagentWait, current_unix_seconds,
+    format_cost_cents,
 };
-use factory_ui_common::controls::{button, focus_ring, input, select};
+use factory_ui_common::controls::{activity_progress, button, focus_ring, input, select};
+use factory_ui_common::diff::diff_file_card;
 use nsh_base::{
-    SelectEvent, SelectItem, SelectValue, TextViewPart, TextViewParts, text_view,
+    SelectEvent, SelectItem, SelectValue, TextViewPart, TextViewParts, collapsible, table,
+    table_body, table_cell, table_head, table_header, table_row, text_view,
     text_view::{MarkdownOptions, TextViewLinks},
     tooltip,
 };
@@ -32,7 +34,7 @@ use factory_store::{
 };
 use factory_ui_kit::{
     icons,
-    long_text::{TextInRow, mono_block, paragraphs, wrapping_mono_block},
+    long_text::{TextInRow, paragraphs, wrapping_mono_block},
     palette,
 };
 
@@ -318,12 +320,14 @@ fn archived_chats_section(
         )
     };
 
-    view()
+    collapsible()
+        .open(open)
         .pt(px(10.0))
         .gap(px(2.0))
         .child(
             button()
                 .test_id("chat-archived-toggle")
+                .expanded(move || Some(open()))
                 .accessibility_label("Archived chats")
                 .on_press(move || {
                     let (now_unfolded, now_folded_over) = press_archived_toggle(
@@ -355,13 +359,11 @@ fn archived_chats_section(
                         .text_color(palette::text_muted()),
                 ),
         )
-        .child(when(open, move || {
-            view().gap(px(2.0)).opacity(0.8).child(each(
-                move || archived.get(),
-                |chat: &ChatSessionSummary| chat.id.clone(),
-                move |chat, _| chat_list_row(chat, active_id),
-            ))
-        }))
+        .content(view().gap(px(2.0)).opacity(0.8).child(each(
+            move || archived.get(),
+            |chat: &ChatSessionSummary| chat.id.clone(),
+            move |chat, _| chat_list_row(chat, active_id),
+        )))
 }
 
 /// Whether the archived chats show: unfolded by hand, or one of them is open and the section
@@ -1793,12 +1795,9 @@ fn settings_change_banner(
                         )),
                 )
                 .child(dynamic(move || {
-                    let collapsed = collapsed_files.get();
                     let mut cards = view().gap(px(8.0));
                     for file in change.get().map(|c| c.diffs).unwrap_or_default() {
-                        let folded = collapsed.contains(&file.path);
-                        cards =
-                            cards.child(chat_diff_file_card(&file, false, folded, collapsed_files));
+                        cards = cards.child(diff_file_card(&file, false, collapsed_files, ""));
                     }
                     cards.into_element()
                 })),
@@ -2015,28 +2014,9 @@ fn context_button(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .active(|s| s.opacity(0.85))
         .child(dynamic(move || {
-            let fraction = context
-                .get()
-                .filter(|(_, window)| *window > 0)
-                .map(|(used, window)| (used as f32 / window as f32).clamp(0.0, 1.0))
-                .unwrap_or(0.0);
-            view()
+            context_utilization(context.get())
+                .test_id("chat-context-meter")
                 .w(px(30.0))
-                .h(px(5.0))
-                .rounded_full()
-                .overflow_hidden()
-                .flex_row()
-                .bg(palette::segmented_track_bg())
-                .child(
-                    view()
-                        .h_full()
-                        .w(relative(if fraction > 0.0 {
-                            fraction.max(0.06)
-                        } else {
-                            0.0
-                        }))
-                        .bg(fullness_color(fraction)),
-                )
                 .into_element()
         }))
         .child(
@@ -2052,6 +2032,18 @@ fn context_button(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette::text_secondary()),
         )
+}
+
+/// The compact gauge in the header and the full meter in the open panel.
+fn context_utilization(context: Option<(u64, u64)>) -> nsh_base::ProgressElement {
+    let (used, window) = context.unwrap_or_default();
+    let fraction = (window > 0).then(|| (used as f64 / window as f64).clamp(0.0, 1.0));
+    activity_progress(
+        format!("Context window, {}", context_total_label(used, window)),
+        fraction,
+        palette::segmented_track_bg(),
+        fullness_color(fraction.unwrap_or_default() as f32),
+    )
 }
 
 /// Blue while there is room, amber past 70%, red past 90%.
@@ -2250,6 +2242,10 @@ fn context_summary(usage: &ChatContextUsage, running: bool) -> impl IntoElement 
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         )
+        .child(
+            context_utilization(Some((usage.used_tokens, usage.window_tokens)))
+                .test_id("chat-context-progress"),
+        )
         .child(when(
             {
                 let shown = !detail.is_empty();
@@ -2337,16 +2333,18 @@ fn usage_table(
     rows: Vec<UsageRow>,
 ) -> impl IntoElement {
     const SHARE_COL: f32 = 44.0;
-    let header_cell = |label: &'static str| {
-        text(label)
-            .role(AccessibilityRole::ColumnHeader)
+    let header_cell = |label: &'static str, width: Option<f32>| {
+        let name = text(label)
             .text_size(px(11.0))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(palette::text_subdued())
+            .text_color(palette::text_subdued());
+        if let Some(w) = width {
+            table_head().w(px(w)).child(name.text_right())
+        } else {
+            table_head().flex_1().min_w(px(0.0)).child(name)
+        }
     };
-    let header = view()
-        .role(AccessibilityRole::Row)
-        .flex_row()
+    let header = table_row()
         .items_center()
         .gap(px(8.0))
         .px(px(8.0))
@@ -2354,20 +2352,19 @@ fn usage_table(
         .bg(palette::table_header_bg())
         .border_b_1()
         .border_color(palette::divider_color())
-        .child(header_cell(first_column).flex_1().min_w(px(0.0)))
-        .child(header_cell("Tokens").w(px(tokens_width)).text_right())
-        .child(header_cell("Share").w(px(SHARE_COL)).text_right());
+        .child(header_cell(first_column, None))
+        .child(header_cell("Tokens", Some(tokens_width)))
+        .child(header_cell("Share", Some(SHARE_COL)));
 
     let last = rows.len().saturating_sub(1);
-    let mut body = view().role(AccessibilityRole::RowGroup);
+    let mut body = table_body();
     for (index, row) in rows.into_iter().enumerate() {
         let weight = if row.total {
             FontWeight::SEMIBOLD
         } else {
             FontWeight::MEDIUM
         };
-        let mut name_cell = view()
-            .role(AccessibilityRole::Cell)
+        let mut name_cell = table_cell()
             .flex_1()
             .min_w(px(0.0))
             .flex_row()
@@ -2397,33 +2394,31 @@ fn usage_table(
                     palette::text_secondary()
                 }),
         );
-        let mut line = view()
+        let mut line = table_row()
             .test_id(&format!("{test_id}-row-{}", row.id))
-            .role(AccessibilityRole::Row)
-            .flex_row()
             .items_center()
             .gap(px(8.0))
             .px(px(8.0))
             .py(px(6.0))
             .child(name_cell)
             .child(
-                text(row.tokens)
-                    .role(AccessibilityRole::Cell)
-                    .w(px(tokens_width))
-                    .text_right()
-                    .tabular_nums()
-                    .text_size(px(12.0))
-                    .font_weight(weight)
-                    .text_color(palette::text_primary()),
+                table_cell().w(px(tokens_width)).child(
+                    text(row.tokens)
+                        .text_right()
+                        .tabular_nums()
+                        .text_size(px(12.0))
+                        .font_weight(weight)
+                        .text_color(palette::text_primary()),
+                ),
             )
             .child(
-                text(row.share)
-                    .role(AccessibilityRole::Cell)
-                    .w(px(SHARE_COL))
-                    .text_right()
-                    .tabular_nums()
-                    .text_size(px(11.5))
-                    .text_color(palette::text_subdued()),
+                table_cell().w(px(SHARE_COL)).child(
+                    text(row.share)
+                        .text_right()
+                        .tabular_nums()
+                        .text_size(px(11.5))
+                        .text_color(palette::text_subdued()),
+                ),
             );
         if row.total {
             line = line.bg(palette::table_header_bg());
@@ -2434,16 +2429,15 @@ fn usage_table(
         body = body.child(line);
     }
 
-    view()
+    table()
         .test_id(test_id)
-        .role(AccessibilityRole::Table)
-        .label(label)
+        .accessibility_label(label)
         .rounded(px(8.0))
         .border_1()
         .border_color(palette::border_color())
         .overflow_hidden()
         .bg(palette::card_bg())
-        .child(header)
+        .child(table_header().child(header))
         .child(body)
 }
 
@@ -2777,9 +2771,9 @@ fn subagent_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
     let open = signal(false);
     let first = row.get_untracked();
     let index = first.index;
-    let (label, child_id) = match &first.entry {
-        ChatEntry::Subagent { run } => (format!("Subagent {}", run.label()), run.child_id.clone()),
-        _ => (String::new(), String::new()),
+    let child_id = match first.entry {
+        ChatEntry::Subagent { run } => run.child_id,
+        _ => String::new(),
     };
     let run = move || match row.get().entry {
         ChatEntry::Subagent { run } => run,
@@ -2824,52 +2818,50 @@ fn subagent_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
                 ),
         );
 
-    view()
+    collapsible()
+        .open(move || open.get())
         .pl(px(34.0))
         .min_w(px(0.0))
         .gap(px(6.0))
         .child(step_header(
             &format!("chat-subagent-{index}"),
-            label,
+            move || Some(format!("Subagent {}", run().label()).into()),
             open,
             summary,
         ))
-        .child(when(
-            move || open.get(),
-            move || {
-                view()
-                    .test_id(&format!("chat-subagent-{index}-details"))
-                    .ml(px(22.0))
-                    .min_w(px(0.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(palette::divider_color())
-                    .bg(palette::card_inset_bg())
-                    .overflow_hidden()
-                    .child(step_section(
-                        &format!("chat-subagent-{index}-task-block"),
-                        || "Task",
-                        move || run().task,
-                        false,
-                    ))
-                    .child(dynamic(move || {
-                        subagent_activity(index, &run()).into_element()
-                    }))
-                    .child(when(
-                        move || run().status.is_over(),
-                        move || {
-                            view()
-                                .test_id(&format!("chat-subagent-{index}-report"))
-                                .child(step_section(
-                                    &format!("chat-subagent-{index}-report-block"),
-                                    || "Report",
-                                    move || run().report,
-                                    true,
-                                ))
-                        },
-                    ))
-            },
-        ))
+        .content(
+            view()
+                .test_id(&format!("chat-subagent-{index}-details"))
+                .ml(px(22.0))
+                .min_w(px(0.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(palette::divider_color())
+                .bg(palette::card_inset_bg())
+                .overflow_hidden()
+                .child(step_section(
+                    &format!("chat-subagent-{index}-task-block"),
+                    || "Task",
+                    move || run().task,
+                    false,
+                ))
+                .child(dynamic(move || {
+                    subagent_activity(index, &run()).into_element()
+                }))
+                .child(when(
+                    move || run().status.is_over(),
+                    move || {
+                        view()
+                            .test_id(&format!("chat-subagent-{index}-report"))
+                            .child(step_section(
+                                &format!("chat-subagent-{index}-report-block"),
+                                || "Report",
+                                move || run().report,
+                                true,
+                            ))
+                    },
+                )),
+        )
 }
 
 /// What a subagent did, in order: its replies, its reasoning's first line, its tool calls and how
@@ -3264,11 +3256,14 @@ fn provider_badge(provider: AgentProviderId) -> impl IntoElement {
 /// agent passed the tool and everything it gave back, so the step can be audited in full.
 fn tool_call_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
     let open = signal(false);
-    let first = row.get_untracked();
-    let index = first.index;
-    let label = match &first.entry {
-        ChatEntry::Tool { verb, target, .. } => format!("{verb} {target}").trim().to_owned(),
-        _ => String::new(),
+    let index = row.get_untracked().index;
+    let label = move || {
+        row.with(|row| match &row.entry {
+            ChatEntry::Tool { verb, target, .. } => Some(SharedString::from(
+                format!("{verb} {target}").trim().to_owned(),
+            )),
+            _ => None,
+        })
     };
     let tool = move || match row.get().entry {
         ChatEntry::Tool {
@@ -3327,7 +3322,8 @@ fn tool_call_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
             },
         ));
 
-    view()
+    collapsible()
+        .open(move || open.get())
         .pl(px(34.0))
         .min_w(px(0.0))
         .gap(px(6.0))
@@ -3337,59 +3333,56 @@ fn tool_call_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
             open,
             summary,
         ))
-        .child(when(
-            move || open.get(),
-            move || {
-                view()
-                    .test_id(&format!("chat-tool-{index}-details"))
-                    .ml(px(22.0))
-                    .min_w(px(0.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(palette::divider_color())
-                    .bg(palette::card_inset_bg())
-                    .overflow_hidden()
-                    .child(step_section(
-                        &format!("chat-tool-{index}-input-block"),
-                        move || {
-                            if is_command_tool(&tool().verb) {
-                                "Command"
-                            } else {
-                                "Input"
-                            }
-                        },
-                        move || {
-                            let tool = tool();
-                            if !tool.input.is_empty() {
-                                tool.input
-                            } else if !tool.target.is_empty() {
-                                // Older chats kept only this one-line summary.
-                                tool.target
-                            } else {
-                                "(none)".to_owned()
-                            }
-                        },
-                        false,
-                    ))
-                    .child(step_section(
-                        &format!("chat-tool-{index}-output-block"),
-                        || "Output",
-                        move || {
-                            let tool = tool();
-                            if !tool.output.is_empty() {
-                                tool.output
-                            } else if tool.status == ChatToolStatus::Running {
-                                "Running…".to_owned()
-                            } else if !tool.detail.is_empty() {
-                                tool.detail
-                            } else {
-                                "(no output)".to_owned()
-                            }
-                        },
-                        true,
-                    ))
-            },
-        ))
+        .content(
+            view()
+                .test_id(&format!("chat-tool-{index}-details"))
+                .ml(px(22.0))
+                .min_w(px(0.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(palette::divider_color())
+                .bg(palette::card_inset_bg())
+                .overflow_hidden()
+                .child(step_section(
+                    &format!("chat-tool-{index}-input-block"),
+                    move || {
+                        if is_command_tool(&tool().verb) {
+                            "Command"
+                        } else {
+                            "Input"
+                        }
+                    },
+                    move || {
+                        let tool = tool();
+                        if !tool.input.is_empty() {
+                            tool.input
+                        } else if !tool.target.is_empty() {
+                            // Older chats kept only this one-line summary.
+                            tool.target
+                        } else {
+                            "(none)".to_owned()
+                        }
+                    },
+                    false,
+                ))
+                .child(step_section(
+                    &format!("chat-tool-{index}-output-block"),
+                    || "Output",
+                    move || {
+                        let tool = tool();
+                        if !tool.output.is_empty() {
+                            tool.output
+                        } else if tool.status == ChatToolStatus::Running {
+                            "Running…".to_owned()
+                        } else if !tool.detail.is_empty() {
+                            tool.detail
+                        } else {
+                            "(no output)".to_owned()
+                        }
+                    },
+                    true,
+                )),
+        )
 }
 
 /// What a tool call row shows.
@@ -3434,39 +3427,37 @@ fn reasoning_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
                 .text_color(palette::text_muted()),
         );
 
-    view()
+    collapsible()
+        .open(move || open.get())
         .pl(px(34.0))
         .min_w(px(0.0))
         .gap(px(6.0))
         .child(step_header(
             &format!("chat-reasoning-{index}"),
-            "Thinking".to_owned(),
+            || Some("Thinking".into()),
             open,
             summary,
         ))
-        .child(when(
-            move || open.get(),
-            move || {
-                view()
-                    .test_id(&format!("chat-reasoning-{index}-details"))
-                    .ml(px(22.0))
-                    .min_w(px(0.0))
-                    .px(px(11.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(palette::divider_color())
-                    .bg(palette::card_inset_bg())
-                    .child(
-                        text(text_of)
-                            .w_full()
-                            .min_w(px(0.0))
-                            .selectable(true)
-                            .text_size(px(12.0))
-                            .text_color(palette::text_secondary()),
-                    )
-            },
-        ))
+        .content(
+            view()
+                .test_id(&format!("chat-reasoning-{index}-details"))
+                .ml(px(22.0))
+                .min_w(px(0.0))
+                .px(px(11.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(palette::divider_color())
+                .bg(palette::card_inset_bg())
+                .child(
+                    text(text_of)
+                        .w_full()
+                        .min_w(px(0.0))
+                        .selectable(true)
+                        .text_size(px(12.0))
+                        .text_color(palette::text_secondary()),
+                ),
+        )
 }
 
 fn first_line(text: &str) -> String {
@@ -3491,13 +3482,14 @@ fn step_summary() -> View {
 /// Pressing it opens or closes the step's details.
 fn step_header(
     test_id: &str,
-    label: String,
+    label: impl Fn() -> Option<SharedString> + 'static,
     open: Signal<bool>,
     summary: impl IntoElement + 'static,
 ) -> impl IntoElement {
     button()
         .test_id(test_id)
         .accessibility_label(label)
+        .expanded(move || Some(open.get()))
         .on_press(move || open.update(|open| *open = !*open))
         .flex_row()
         .items_center()
@@ -4299,6 +4291,9 @@ fn changes_button(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
 
 fn changes_panel() -> impl IntoElement {
     let changes = computed(store::active_chat_changes);
+    // Loading, actions and feedback can change while the same files are in
+    // view. Keep their disclosure buttons and scroll positions mounted.
+    let status = computed(move || changes.with(|data| data.as_ref()?.status.clone()));
     let scope = signal(ChatDiffScope::Uncommitted);
     let collapsed_files = signal(BTreeSet::<String>::new());
 
@@ -4392,21 +4387,17 @@ fn changes_panel() -> impl IntoElement {
                     .px(px(14.0))
                     .pb(px(16.0))
                     .gap(px(12.0))
-                    .child(dynamic(move || match changes.get() {
-                        Some(data) => {
-                            changes_panel_body(data, scope, collapsed_files).into_element()
-                        }
-                        None => view().into_element(),
+                    .child(dynamic(move || changes.get().map(changes_panel_actions)))
+                    .child(dynamic(move || {
+                        status
+                            .get()
+                            .map(|status| changes_panel_diffs(status, scope, collapsed_files))
                     })),
             ),
         )
 }
 
-fn changes_panel_body(
-    data: ActiveChatChanges,
-    scope: Signal<ChatDiffScope>,
-    collapsed_files: Signal<BTreeSet<String>>,
-) -> impl IntoElement {
+fn changes_panel_actions(data: ActiveChatChanges) -> impl IntoElement {
     let mut body = view().gap(px(10.0)).child(changes_action_bar(&data));
 
     // Feedback & error callouts
@@ -4448,7 +4439,7 @@ fn changes_panel_body(
         );
     }
 
-    let Some(status) = data.status else {
+    if data.status.is_none() {
         let msg = if data.loading {
             "Checking git status…".to_owned()
         } else if data.is_worktree && !data.working_dir.is_dir() {
@@ -4456,14 +4447,22 @@ fn changes_panel_body(
         } else {
             "No git status loaded yet.".to_owned()
         };
-        return body.child(
+        body = body.child(
             text(msg)
                 .test_id("chat-changes-empty")
                 .text_size(px(12.0))
                 .text_color(palette::text_subdued()),
         );
-    };
+    }
+    body
+}
 
+fn changes_panel_diffs(
+    status: ChatGitStatus,
+    scope: Signal<ChatDiffScope>,
+    collapsed_files: Signal<BTreeSet<String>>,
+) -> impl IntoElement {
+    let mut body = view().gap(px(10.0));
     // Commits ahead section
     if status.commits_ahead > 0 {
         body = body.child(commits_ahead_card(&status));
@@ -4526,13 +4525,25 @@ fn changes_file_list(
         );
     }
 
-    let collapsed = collapsed_files.get();
-    let all_collapsed = diffs.iter().all(|f| collapsed.contains(&f.path));
-    let all_paths: Vec<String> = diffs.iter().map(|f| f.path.clone()).collect();
-    let toggle_all_label = if all_collapsed {
-        "Expand all"
-    } else {
-        "Collapse all"
+    let scope = match effective_scope {
+        ChatDiffScope::Uncommitted => "working:",
+        ChatDiffScope::Branch => "branch:",
+    };
+    let paths = stored(
+        diffs
+            .iter()
+            .map(|f| format!("{scope}{}", f.path))
+            .collect::<Vec<_>>(),
+    );
+    let all_collapsed = computed(move || {
+        collapsed_files.with(|set| paths.with(|paths| paths.iter().all(|path| set.contains(path))))
+    });
+    let toggle_all_label = move || {
+        if all_collapsed.get() {
+            "Expand all"
+        } else {
+            "Collapse all"
+        }
     };
 
     let file_noun = if diffs.len() == 1 { "file" } else { "files" };
@@ -4581,18 +4592,19 @@ fn changes_file_list(
             .child(
                 button()
                     .test_id("chat-diff-toggle-all")
-                    .accessibility_label(toggle_all_label)
+                    .accessibility_label(move || Some(toggle_all_label().into()))
                     .on_press(move || {
+                        let expand = all_collapsed.get_untracked();
                         collapsed_files.update(|set| {
-                            if all_collapsed {
-                                for path in &all_paths {
-                                    set.remove(path);
+                            paths.with(|paths| {
+                                for path in paths.iter() {
+                                    if expand {
+                                        set.remove(path);
+                                    } else {
+                                        set.insert(path.clone());
+                                    }
                                 }
-                            } else {
-                                for path in &all_paths {
-                                    set.insert(path.clone());
-                                }
-                            }
+                            })
                         });
                     })
                     .px(px(6.5))
@@ -4614,13 +4626,7 @@ fn changes_file_list(
     for file in diffs {
         let is_untracked = effective_scope == ChatDiffScope::Uncommitted
             && status.untracked_paths.contains(&file.path);
-        let is_collapsed = collapsed.contains(&file.path);
-        body = body.child(chat_diff_file_card(
-            file,
-            is_untracked,
-            is_collapsed,
-            collapsed_files,
-        ));
+        body = body.child(diff_file_card(file, is_untracked, collapsed_files, scope));
     }
 
     body
@@ -4846,147 +4852,6 @@ fn scope_segment_button(
                     }
                 }),
         )
-}
-
-fn chat_diff_file_card(
-    file: &DiffFileChange,
-    is_untracked: bool,
-    collapsed: bool,
-    collapsed_files: Signal<BTreeSet<String>>,
-) -> impl IntoElement {
-    let toggle_path = file.path.clone();
-    let mut card = view()
-        .test_id("chat-diff-file-card")
-        .rounded(px(8.5))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_bg())
-        .overflow_hidden()
-        .child(
-            button()
-                .accessibility_label(format!("Toggle diff for {}", file.path))
-                .on_press(move || {
-                    collapsed_files.update(|set| {
-                        if !set.remove(&toggle_path) {
-                            set.insert(toggle_path.clone());
-                        }
-                    });
-                })
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(7.5))
-                .bg(palette::card_inset_bg())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(if collapsed {
-                            icons::chevron_right(palette::text_muted()).into_element()
-                        } else {
-                            icons::chevron_down(palette::text_muted()).into_element()
-                        })
-                        .child(
-                            text(file.path.clone())
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .app_class("font-mono")
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(when(
-                            move || is_untracked,
-                            || {
-                                view()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette::status_success_bg())
-                                    .child(
-                                        text("New")
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette::success_text()),
-                                    )
-                            },
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_shrink_0()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            text(format!("+{}", file.additions))
-                                .app_class("font-mono")
-                                .tabular_nums()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::diff_add_text()),
-                        )
-                        .child(
-                            text(format!("−{}", file.deletions))
-                                .app_class("font-mono")
-                                .tabular_nums()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::diff_del_text()),
-                        ),
-                ),
-        );
-
-    if !collapsed {
-        let mut lines_col = view();
-        if !file.hunk_header.is_empty() {
-            lines_col = lines_col.child(
-                text(file.hunk_header.clone())
-                    .px(px(10.0))
-                    .py(px(2.5))
-                    .app_class("font-mono")
-                    .text_size(px(10.5))
-                    .text_color(palette::text_muted()),
-            );
-        }
-        for line in &file.lines {
-            let (prefix, bg, fg) = match line.kind {
-                DiffLineKind::Context => {
-                    (" ", AdaptiveColor::TRANSPARENT, palette::text_secondary())
-                }
-                DiffLineKind::Added => ("+", palette::diff_add_bg(), palette::diff_add_text()),
-                DiffLineKind::Removed => ("-", palette::diff_del_bg(), palette::diff_del_text()),
-            };
-            lines_col = lines_col.child(
-                view().px(px(10.0)).py(px(1.5)).bg(bg).child(
-                    text(format!("{prefix}{}", line.text))
-                        .selectable(true)
-                        .app_class("font-mono")
-                        .text_size(px(11.0))
-                        .text_color(fg),
-                ),
-            );
-        }
-        // Each line stays whole, a lockfile's hash or a minified line too, and the lines scroll
-        // sideways to the end of one wider than the card (BRUK-239).
-        card = card.child(
-            view()
-                .border_t_1()
-                .border_color(palette::divider_color())
-                .py(px(5.0))
-                .child(mono_block(lines_col).test_id("chat-diff-lines")),
-        );
-    }
-
-    card
 }
 
 #[cfg(test)]
