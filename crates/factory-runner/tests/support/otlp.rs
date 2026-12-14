@@ -21,6 +21,9 @@ pub fn otlp_receiver() -> (String, impl FnOnce() -> Vec<Value>) {
                 }
                 return spans;
             };
+            // On Darwin an accepted connection can inherit the listener's
+            // nonblocking mode. The request can arrive in several writes.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();

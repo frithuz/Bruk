@@ -284,7 +284,7 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
         trace_links::verify(&mut app, &host, &db)?;
     }
     if let Some(probe) = probe {
-        probe.chat(&host, root, &repo, project.id)?;
+        probe.chat(&mut app, &host, root, &repo, project.id)?;
     }
     if check_modules {
         contributions::verify(&mut app, &host, root)?;

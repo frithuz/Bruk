@@ -271,6 +271,7 @@ impl Probe {
 
     pub(super) fn chat(
         &self,
+        app: &mut Headless,
         host: &Arc<ModuleHost>,
         root: &Path,
         repo: &Path,
@@ -309,6 +310,10 @@ impl Probe {
                 quiet_timeout: None,
             };
             let (tx, rx) = mpsc::channel();
+            let started = factory_types::system_time_now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| "fixture clock")?
+                .as_nanos() as u64;
             if execute_chat_turn_blocking(&request, &ChatTurnControl::new(), &tx)
                 != ChatSessionStatus::Idle
             {
@@ -326,6 +331,25 @@ impl Probe {
                 .sum();
             if total != 120 {
                 return Err("chat usage");
+            }
+            // Let the healthy receivers acknowledge work before measuring
+            // quit. A saturated builder can use up the entire 300 ms drain
+            // budget before a local HTTP thread gets scheduled. The outage
+            // cases still quit immediately while requests are outstanding.
+            if !matches!(
+                self.mode.as_str(),
+                "denied" | "slow" | "busy" | "offline" | "off" | "reset" | "viewer"
+            ) {
+                app.wait_until("chat delivery", LIMIT, |_| {
+                    [DIRECT_TRACES, DIRECT_METRICS, ID].into_iter().all(|id| {
+                        (self.mode == "split" && id == ID)
+                            || host
+                                .telemetry
+                                .health(id)
+                                .is_none_or(|h| h.last_success_ns.is_some_and(|ts| ts >= started))
+                    })
+                })
+                .map_err(|_| "chat delivery")?;
             }
         }
         if self.mode == "viewer" {
