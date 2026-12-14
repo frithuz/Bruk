@@ -7,28 +7,51 @@ use factory_module_api::{
         IssueSourceDescriptor, IssueSourceProvider, PullRequest, TrackerState, WorkKind,
         WorkTarget, standard,
     },
-    verification::OperationId,
+    verification::{Evidence, OperationId, OperationVerifier, Verification},
 };
 use factory_modules::IssueSourceInfo;
 use serde_json::Value;
+use std::{io::Write, sync::OnceLock};
 
-pub(super) struct Kit;
+#[derive(Default)]
+pub(super) struct Kit(OnceLock<PathBuf>);
 
 impl Module for Kit {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::new(ModuleId::from_static("acme.tracker"), "Tracker", "1")
             .with_capability(Capability::Secrets)
+            .with_capability(Capability::Storage)
             .with_capability(Capability::Notifications)
             .with_issue_source(IssueSourceId::from_static("boards"))
             .with_issue_source(IssueSourceId::from_static("reviews"))
     }
 
+    fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        self.0.set(ctx.storage().data_dir()?).unwrap();
+        Ok(())
+    }
+
     fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
-        vec![Arc::new(Tracker("boards")), Arc::new(Tracker("reviews"))]
+        let data = self.0.get().unwrap();
+        vec![
+            Arc::new(Tracker("boards", data.join("boards"))),
+            Arc::new(Tracker("reviews", data.join("reviews"))),
+        ]
     }
 }
 
-struct Tracker(&'static str);
+struct Tracker(&'static str, PathBuf);
+
+impl OperationVerifier for Tracker {
+    fn lookup(&self, id: OperationId, _: &CancelToken) -> Result<Option<Evidence>, ModuleError> {
+        // Each line is a posted comment. A missing receipt is inconclusive.
+        let posts = fs::read_to_string(&self.1).unwrap_or_default();
+        Ok(posts
+            .lines()
+            .map(|line| serde_json::from_str::<Evidence>(line).unwrap())
+            .find(|e| e.operation_id == id))
+    }
+}
 
 fn token(ctx: &ModuleContext, project: &IssueProject) -> Result<SecretString, ModuleError> {
     ctx.secrets()
@@ -98,6 +121,10 @@ fn item(board: &str, target: WorkTarget) -> Issue {
 }
 
 impl IssueSourceProvider for Tracker {
+    fn comment_verifier(&self) -> Option<&dyn OperationVerifier> {
+        (self.0 == "reviews").then_some(self)
+    }
+
     fn descriptor(&self) -> IssueSourceDescriptor {
         IssueSourceDescriptor::new(IssueSourceId::from_static(self.0), self.0, "Tk")
             .with_trusted_authors("team members")
@@ -257,7 +284,19 @@ impl IssueSourceProvider for Tracker {
         id: OperationId,
         _: &CancelToken,
     ) -> Result<(), ModuleError> {
-        self.record(ctx, project, target, json!(["operation", body, id]))
+        self.record(ctx, project, target, json!(["operation", body, id]))?;
+        let receipt = posted(id);
+        let mut posts = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.1)
+            .unwrap();
+        writeln!(&mut posts, "{}", json!(receipt)).unwrap();
+        if body == "Lose reply" {
+            // Exit the real SDK process after the tracker commits the write.
+            std::process::exit(42);
+        }
+        Ok(())
     }
 
     fn update_labels(
@@ -284,6 +323,13 @@ impl IssueSourceProvider for Tracker {
     }
 }
 
+fn posted(id: OperationId) -> Evidence {
+    Evidence::new(
+        id,
+        Verification::Completed(json!({"output":"posted","status":"ok","exit_code":0})),
+    )
+}
+
 struct Events(mpsc::Sender<Notification>);
 
 impl NotificationSink for Events {
@@ -305,10 +351,16 @@ fn writes(
         number: 1,
     };
     let id = OperationId::from_digest([0x9a; 32]);
+    assert_eq!(host.verify_comment("reviews", id, &cancel), None);
     host.comment_on_issue("boards", web, issue, "Ready", &cancel)
         .unwrap();
     host.comment_for_operation("reviews", api, pr, "Approved", id, &cancel)
         .unwrap();
+    assert_eq!(
+        host.verify_comment("reviews", id, &cancel),
+        Some(posted(id))
+    );
+    assert_eq!(host.verify_comment("boards", id, &cancel), None);
     host.update_issue_labels(
         "reviews",
         api,
@@ -333,6 +385,48 @@ fn writes(
         assert_eq!(seen.title, board);
         assert_eq!(serde_json::from_str::<Value>(&seen.body).unwrap(), expected);
     }
+}
+
+fn lose_reply(
+    host: &ModuleHost,
+    root: &Path,
+    project: &IssueProject,
+    events: &mpsc::Receiver<Notification>,
+    changed: mpsc::Receiver<()>,
+) {
+    let cancel = CancelToken::new();
+    let id = OperationId::from_digest([0xbe; 32]);
+    let revision = host.native_packages()[0].revision;
+    assert_eq!(
+        host.comment_for_operation(
+            "reviews",
+            project,
+            WorkTarget::issue(9),
+            "Lose reply",
+            id,
+            &cancel
+        ),
+        Err(HostError::Module(ModuleError::Interrupted))
+    );
+    assert_eq!(events.recv_timeout(WAIT).unwrap().title, "reviews/8/api");
+    loop {
+        changed.recv_timeout(WAIT).unwrap();
+        let row = &host.native_packages()[0];
+        if row.running && row.revision != revision {
+            break;
+        }
+    }
+    let posts = root.join("acme.tracker/data/reviews");
+    let before = fs::read_to_string(&posts).unwrap();
+    assert_eq!(before.lines().count(), 2); // Approved and Lose reply
+    for _ in 0..2 {
+        assert_eq!(
+            host.verify_comment("reviews", id, &cancel),
+            Some(posted(id))
+        );
+    }
+    assert_eq!(fs::read_to_string(posts).unwrap(), before);
+    assert!(events.try_recv().is_err());
 }
 
 fn cancellation(host: &ModuleHost, project: &IssueProject, events: &mpsc::Receiver<Notification>) {
@@ -365,17 +459,21 @@ fn exercise(remote: bool) -> Snapshot {
     let window = Arc::new(Window::default());
     let host = Arc::new(ModuleHost::start(
         ModuleHostConfig::new(root.path()).with_picked_secrets(window.clone()),
-        if remote { vec![] } else { vec![Arc::new(Kit)] },
+        if remote {
+            vec![]
+        } else {
+            vec![Arc::new(Kit::default())]
+        },
     ));
-    if remote {
-        install(&host, root.path(), "issues-peer", &Kit);
-        start_peer(&host);
-    }
+    let changed = remote.then(|| {
+        install(&host, root.path(), "issues-peer", &Kit::default());
+        start_peer(&host)
+    });
     let (send, events) = mpsc::channel();
     host.set_notification_sink(Some(Arc::new(Events(send))));
     let sources = host.issue_sources();
     assert_eq!(sources.len(), 2);
-    let id = Kit.manifest().id;
+    let id = Kit::default().manifest().id;
     for (source, name) in sources.iter().zip(["boards", "reviews"]) {
         assert_eq!(source.module_id, id);
         assert_eq!(source.descriptor.id, name);
@@ -383,7 +481,7 @@ fn exercise(remote: bool) -> Snapshot {
         for kind in [WorkKind::Issue, WorkKind::PullRequest] {
             assert_eq!(
                 source.qualifiers[&kind],
-                Tracker(name).filter_qualifiers(kind)
+                Tracker(name, PathBuf::new()).filter_qualifiers(kind)
             );
         }
     }
@@ -502,6 +600,9 @@ fn exercise(remote: bool) -> Snapshot {
     );
     assert_redacted(&format!("{failure:?}"));
     writes(&host, &web, &api, &events);
+    if let Some(changed) = changed {
+        lose_reply(&host, root.path(), &api, &events, changed);
+    }
     host.set_picked_secret(
         &id,
         SettingsScope::Project(api.id),

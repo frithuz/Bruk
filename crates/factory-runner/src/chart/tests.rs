@@ -3,7 +3,7 @@ use factory_module_api::definitions::DefinitionBundle;
 use factory_workflows::{catalog::Catalog, registry::Registry};
 
 #[derive(Default)]
-struct Memory(Mutex<Vec<Journal>>);
+pub(crate) struct Memory(Mutex<Vec<Journal>>);
 impl Store for Memory {
     fn commit(&self, journal: &Journal, events: &[String]) -> Result<(), String> {
         journal.verify()?;

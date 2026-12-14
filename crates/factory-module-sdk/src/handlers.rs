@@ -14,15 +14,18 @@ use std::{
 
 use factory_module_api::{
     AgentProviderId, CancelToken, IssueSourceId, Module, ModuleContext, ModuleError,
-    ModuleSettingsHandler,
+    ModuleSettingsHandler, StepTypeId,
     agent::AgentProvider,
     commands::CommandHandler,
     issues::IssueSourceProvider,
     settings::SettingsMap,
     steps::{StepTypeDescriptor, WorkflowStepHandler},
+    verification::OperationId,
     views::ViewProvider,
 };
-use factory_module_protocol::{MAX_ID, Offer, Peer, Registration, RpcError, VERIFY};
+use factory_module_protocol::{
+    MAX_ID, Offer, Peer, Registration, RpcError, VERIFY, validate_evidence,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -33,6 +36,8 @@ pub(crate) struct Handlers {
     agents: BTreeMap<AgentProviderId, Arc<dyn AgentProvider>>,
     sources: BTreeMap<IssueSourceId, Arc<dyn IssueSourceProvider>>,
     steps: Vec<(StepTypeDescriptor, Arc<dyn WorkflowStepHandler>)>,
+    step_verifiers: Vec<StepTypeId>,
+    comment_verifiers: Vec<IssueSourceId>,
     pub(crate) settings: Option<Arc<dyn ModuleSettingsHandler>>,
     pub(crate) commands: Option<Arc<dyn CommandHandler>>,
     pub(crate) views: Option<Arc<dyn ViewProvider>>,
@@ -47,7 +52,7 @@ impl Handlers {
         let agent_providers: Vec<_> = agents.iter().map(|a| a.descriptor()).collect();
         let sources = module.issue_sources();
         let issue_sources: Vec<_> = sources.iter().map(|s| s.descriptor()).collect();
-        let handlers = Self {
+        let mut handlers = Self {
             sessions: sessions::Sessions::default(),
             agents: agent_providers
                 .iter()
@@ -64,11 +69,27 @@ impl Handlers {
                 .into_iter()
                 .map(|step| (step.descriptor(), step))
                 .collect(),
+            step_verifiers: Vec::new(),
+            comment_verifiers: Vec::new(),
             settings: module.settings_handler(),
             commands: module.command_handler(),
             views: module.view_provider(),
         };
-        let mut registration = Registration {
+        // Freeze eligibility at registration. A handler that gains a verifier
+        // later cannot enable a method its peer never negotiated.
+        if selected.features.iter().any(|feature| feature == VERIFY) {
+            for (descriptor, step) in &handlers.steps {
+                if step.operation_verifier().is_some() {
+                    handlers.step_verifiers.push(descriptor.id.clone());
+                }
+            }
+            for (id, source) in &handlers.sources {
+                if source.comment_verifier().is_some() {
+                    handlers.comment_verifiers.push(id.clone());
+                }
+            }
+        }
+        let registration = Registration {
             agent_providers,
             issue_sources,
             step_types: handlers
@@ -80,21 +101,57 @@ impl Handlers {
             commands: handlers.commands.is_some(),
             views: handlers.views.is_some(),
             definitions: module.definitions(),
-            ..Default::default()
+            step_verifiers: handlers.step_verifiers.clone(),
+            comment_verifiers: handlers.comment_verifiers.clone(),
         };
-        if selected.features.iter().any(|feature| feature == VERIFY) {
-            for (descriptor, step) in &handlers.steps {
-                if step.operation_verifier().is_some() {
-                    registration.step_verifiers.push(descriptor.id.clone());
-                }
-            }
-            for (id, source) in &handlers.sources {
-                if source.comment_verifier().is_some() {
-                    registration.comment_verifiers.push(id.clone());
-                }
-            }
-        }
         Ok((handlers, registration))
+    }
+
+    /// Lookups never receive the module context, execution request, callback
+    /// handles or a connection on which to request services.
+    pub(crate) fn verify(&self, method: &str, params: &Value, cancel: &CancelToken) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Lookup {
+            id: String,
+            operation_id: OperationId,
+        }
+        let lookup = || object::<Lookup>(params);
+        let (verifier, operation_id, ports) = match method {
+            "step.verify" if !self.step_verifiers.is_empty() => {
+                let Lookup { id, operation_id } = lookup()?;
+                let (descriptor, step) = self
+                    .steps
+                    .iter()
+                    .find(|(d, _)| d.id.as_str() == id && self.step_verifiers.contains(&d.id))
+                    .ok_or_else(RpcError::invalid)?;
+                (
+                    step.operation_verifier(),
+                    operation_id,
+                    descriptor.outputs.as_slice(),
+                )
+            }
+            "issues.verify" if !self.comment_verifiers.is_empty() => {
+                let Lookup { id, operation_id } = lookup()?;
+                let source = self
+                    .sources
+                    .get(id.as_str())
+                    .filter(|_| self.comment_verifiers.iter().any(|i| i.as_str() == id))
+                    .ok_or_else(RpcError::invalid)?;
+                (source.comment_verifier(), operation_id, &[][..])
+            }
+            _ => return Err(RpcError::unknown()),
+        };
+        let result = verifier
+            .ok_or_else(RpcError::unknown)?
+            .lookup(operation_id, cancel);
+        if cancel.is_cancelled() {
+            return Err(RpcError::cancelled());
+        }
+        if let Ok(Some(receipt)) = &result {
+            validate_evidence(receipt, operation_id, ports)?;
+        }
+        reply(result)
     }
 
     pub(crate) fn dispatch(

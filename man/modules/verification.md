@@ -118,6 +118,33 @@ For a tracker, override `IssueSourceProvider::comment_for_operation` to send the
 [a lost comment acknowledgement](../../crates/factory-modules/src/issues_tests.rs) and
 [module step verification](../../crates/factory-modules/src/steps_tests.rs).
 
+## Offering a verifier from a local module
+
+Add `"operation.verify"` to the package's `features` array. For the Rust SDK, expose
+the reader through the trait methods above and start your module with
+`factory_module_sdk::run_with_features(module, &["operation.verify"], &[])`.
+The SDK registers the IDs that support lookup when the two sides negotiate the feature.
+Keep using ordinary execution methods on hosts without it.
+
+For the [direct protocol](protocol.md), return `step_verifiers` or `comment_verifiers`
+in `module.init` only for registered handlers with a reader. Bruk sends `step.verify` or
+`issues.verify` with exactly two parameters. The `id` is your step type or issue source
+ID. The `operation_id` is the same 32-byte array you received in `step.execute` or
+`issues.comment_for_operation`. The lookup gets no execution request, environment
+token, credential selection or log callback. Do not issue the original write here.
+
+Return `null` for missing evidence. Otherwise return the receipt's own `operation_id`
+and `outcome`. A completed step with a text output port named `reference` could return
+this outcome inside its receipt.
+
+```json
+{"Completed":{"status":"completed","exit_code":0,"output":"Posted","reference":"r-1"}}
+```
+
+Use the original workflow output fields, including every declared port. A missing field,
+a different operation ID or an unavailable module cannot establish that the first request
+failed. Bruk can restart a module automatically, but only **Recover Run** asks for evidence.
+
 ## Operator decisions
 
 - **Verified post.** Choose **Recover Run**. If the provider returns the original post and all

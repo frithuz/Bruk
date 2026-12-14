@@ -42,6 +42,7 @@ const OWNED: &str = "owned-token-0123456789";
 const PICKED: &str = "picked-key-9876543210";
 const PROJECT: SettingsScope = SettingsScope::Project(7);
 const WAIT: Duration = Duration::from_secs(5);
+const VERIFICATION: &[&str] = &[factory_module_protocol::VERIFY];
 
 fn main() {
     match env::args().nth(1).as_deref() {
@@ -58,10 +59,19 @@ fn main() {
         "agents-peer" => return factory_module_sdk::run(agents::Kit("4")).unwrap(),
         "agents-update" => return factory_module_sdk::run(agents::Kit("5")).unwrap(),
         "definitions-peer" => return factory_module_sdk::run(definitions::Kit).unwrap(),
-        "issues-peer" => return factory_module_sdk::run(issues::Kit).unwrap(),
+        "issues-peer" => {
+            return factory_module_sdk::run_with_features(
+                issues::Kit::default(),
+                VERIFICATION,
+                &[],
+            )
+            .unwrap();
+        }
         "process-peer" => return factory_module_sdk::run(process::Probe).unwrap(),
         "sessions-peer" => return factory_module_sdk::run(sessions::Kit).unwrap(),
-        "steps-peer" => return factory_module_sdk::run(steps::Kit).unwrap(),
+        "steps-peer" => {
+            return factory_module_sdk::run_with_features(steps::Kit, VERIFICATION, &[]).unwrap();
+        }
         "views-peer" => return factory_module_sdk::run(views::Probe).unwrap(),
         "window-peer" => return factory_module_sdk::run(window::Probe).unwrap(),
         "limited-peer" => return factory_module_sdk::run(Limited).unwrap(),
@@ -127,12 +137,13 @@ fn write_peer(dir: &Path, peer: &str, manifest: &ModuleManifest) {
     let declaration = json!({
         "entrypoint": peer,
         "protocol": factory_module_protocol::PROTOCOL,
+        "features": if matches!(peer, "issues-peer" | "steps-peer") { VERIFICATION } else { &[] },
         "manifest": manifest,
     });
     fs::write(dir.join("module.json"), declaration.to_string()).unwrap();
 }
 
-fn start_peer(host: &Arc<ModuleHost>) {
+fn start_peer(host: &Arc<ModuleHost>) -> mpsc::Receiver<()> {
     let (send, changed) = mpsc::channel();
     host.rescan_native(move || {
         let _ = send.send(());
@@ -144,6 +155,7 @@ fn start_peer(host: &Arc<ModuleHost>) {
         "{:?}",
         host.native_packages()
     );
+    changed
 }
 
 struct Services;

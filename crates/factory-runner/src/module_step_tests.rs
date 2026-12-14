@@ -19,6 +19,7 @@ use factory_module_api::{
         StepExecOutcome, StepExecRequest, StepLogSink, StepPort, StepTypeDescriptor,
         WorkflowStepHandler,
     },
+    verification::{Evidence, OperationId, OperationVerifier, Verification},
 };
 use factory_modules::{
     MemorySettings, ModuleHost, ModuleHostConfig, ModuleHostSlot, SettingsBackend,
@@ -48,6 +49,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Clone, Copy, PartialEq)]
 enum Behaviour {
     Post,
+    Interrupted {
+        never_executed: bool,
+    },
     Fail,
     LeakKey,
     ProviderError,
@@ -63,7 +67,27 @@ struct FakePost {
     requests: Mutex<Vec<StepExecRequest>>,
 }
 
+impl OperationVerifier for FakePost {
+    fn lookup(&self, id: OperationId, _: &CancelToken) -> Result<Option<Evidence>, ModuleError> {
+        // Only the operation rejected before posting has affirmative proof.
+        Ok(lock(&self.requests)
+            .iter()
+            .find(|req| req.step_id == "lost" && req.operation_id == Some(id))
+            .map(|_| Evidence::new(id, Verification::NeverExecuted)))
+    }
+}
+
 impl WorkflowStepHandler for FakePost {
+    fn operation_verifier(&self) -> Option<&dyn OperationVerifier> {
+        matches!(
+            *lock(&self.behaviour),
+            Behaviour::Interrupted {
+                never_executed: true
+            }
+        )
+        .then_some(self)
+    }
+
     fn descriptor(&self) -> StepTypeDescriptor {
         StepTypeDescriptor::new(StepTypeId::from_static("post"), "Post update", "PU")
             .with_input(StepPort::text("channel", "Channel").with_required(true))
@@ -81,7 +105,10 @@ impl WorkflowStepHandler for FakePost {
         lock(&self.requests).push(request.clone());
         let attempt = request.attempt.unwrap_or(1);
         match *lock(&self.behaviour) {
-            Behaviour::Post => {
+            Behaviour::Interrupted { .. } if request.step_id == "lost" => {
+                Err(ModuleError::Interrupted)
+            }
+            Behaviour::Post | Behaviour::Interrupted { .. } => {
                 log.info(&format!(
                     "Posting to {}",
                     request.text_input("channel").unwrap_or_default()
@@ -855,4 +882,104 @@ states:
     );
     assert_eq!(lock(&post.requests).len(), 1);
     assert!(lock(&post.requests)[0].operation_id.is_some());
+}
+
+#[test]
+fn recovering_a_writing_module_lane_never_replays_its_finished_sibling() {
+    use crate::{
+        chart::{self, Launch, tests::Memory},
+        recovery::Providers,
+    };
+    use factory_workflow_runtime::journal::Phase;
+
+    let lane = |id: &str| {
+        let (_, post) = post_step(id, "end", json!({"channel":id}));
+        json!({"initial":"send","states":{"send":post,"end":{"type":"final"}}})
+    };
+    for never_executed in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let (host, post) = chat_host(temp.path(), Behaviour::Interrupted { never_executed });
+        let parallel = json!({
+            "type":"parallel",
+            "states":{"one":lane("lost"),"two":lane("saved")},
+            "onDone":{"target":"done"}
+        });
+        let req = request(
+            &repo,
+            vec![("notify".into(), parallel)],
+            temp.path().join("rt"),
+            &host,
+        );
+        let events = run_with(req.clone(), |_, _| {});
+        assert_eq!(
+            finished(&events).0,
+            RunExecutionState::Interrupted,
+            "{events:?}"
+        );
+        let mut journal = chart::standalone_journal(&req).unwrap();
+        assert_eq!(journal.phase(), Phase::Interrupted);
+        assert_eq!(journal.issued().len(), 1);
+        let original = journal.issued()[0].operation_id();
+        let first = lock(&post.requests).clone();
+        assert_eq!(first.len(), 2);
+        assert_ne!(first[0].working_dir, first[1].working_dir);
+        let lost = first.iter().find(|r| r.step_id == "lost").unwrap();
+        assert_eq!(lost.operation_id, Some(original));
+
+        let store = Arc::new(Memory::default());
+        let cancel = CancelToken::new();
+        let access = Providers {
+            request: &req,
+            cancel: &cancel,
+        };
+        let registry = &req.catalog.charts.registry;
+        assert!(
+            journal
+                .confirm_retry(original, registry, &access, &*store)
+                .is_err()
+        );
+        journal.recover(registry, &access, &*store).unwrap();
+        if never_executed {
+            assert_eq!(
+                journal.issued()[0].evidence().unwrap().outcome,
+                Verification::NeverExecuted
+            );
+        } else {
+            assert_eq!(
+                journal.issued()[0].evidence().unwrap().outcome,
+                Verification::Unknown
+            );
+            assert!(journal.continue_run(registry, &access, &*store).is_err());
+            journal
+                .confirm_retry(original, registry, &access, &*store)
+                .unwrap();
+        }
+        journal.continue_run(registry, &access, &*store).unwrap();
+        assert_eq!(lock(&post.requests).len(), 2);
+        *lock(&post.behaviour) = Behaviour::Post;
+        let launch = Launch {
+            frozen: journal.checkpoint().frozen().clone(),
+            registry: registry.clone(),
+            journal: Some(journal),
+            store,
+            task: req.workflow.name.clone(),
+            input_keys: vec![],
+        };
+        let (_, events) = chart::spawn(req, launch);
+        let events = events.into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            finished(&events).0,
+            RunExecutionState::Succeeded,
+            "{events:?}"
+        );
+        let requests = lock(&post.requests);
+        assert_eq!(requests.len(), 3);
+        let retry = &requests[2];
+        assert_eq!(retry.step_id, "lost");
+        assert_eq!(retry.working_dir, lost.working_dir);
+        assert_eq!(retry.operation_id.unwrap() == original, never_executed);
+        assert_eq!(retry.attempt, Some(if never_executed { 1 } else { 2 }));
+    }
 }

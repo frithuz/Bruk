@@ -2269,6 +2269,8 @@ mod tests {
         (store, Arc::new(resolver))
     }
 
+    mod interrupted_comments;
+
     /// An issue source for the issue steps: it records what it's asked, fails a comment with
     /// `comment_error` and an added label with `label_error`.
     pub(super) struct FakeIssues {
@@ -2276,6 +2278,7 @@ mod tests {
         pub(super) calls: Mutex<Vec<String>>,
         comment_error: Option<String>,
         label_error: Option<String>,
+        receipts: Option<Arc<interrupted_comments::Receipts>>,
     }
 
     impl factory_module_api::issues::IssueSourceProvider for FakeIssues {
@@ -2309,6 +2312,33 @@ mod tests {
                 "board",
                 Vec::new(),
             ))
+        }
+
+        fn comment_for_operation(
+            &self,
+            ctx: &factory_module_api::ModuleContext,
+            project: &IssueProject,
+            target: WorkTarget,
+            body: &str,
+            id: factory_module_api::verification::OperationId,
+            cancel: &CancelToken,
+        ) -> Result<(), factory_module_api::ModuleError> {
+            self.comment_on_issue(ctx, project, target, body, cancel)?;
+            if let Some(receipts) = &self.receipts {
+                receipts
+                    .dispatched
+                    .lock()
+                    .unwrap()
+                    .insert(body.to_owned(), id);
+                return Err(factory_module_api::ModuleError::Interrupted);
+            }
+            Ok(())
+        }
+
+        fn comment_verifier(
+            &self,
+        ) -> Option<&dyn factory_module_api::verification::OperationVerifier> {
+            Some(self.receipts.as_deref()?)
         }
 
         fn comment_on_issue(
@@ -2404,6 +2434,7 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             comment_error: None,
             label_error: None,
+            receipts: None,
         })
     }
 
@@ -2459,6 +2490,7 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             comment_error: comment_error.map(str::to_owned),
             label_error: label_error.map(str::to_owned),
+            receipts: None,
         })
     }
 

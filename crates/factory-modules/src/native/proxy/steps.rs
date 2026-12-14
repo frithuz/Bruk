@@ -1,5 +1,5 @@
 //! Native workflow steps share input preparation, environment leases and
-//! redaction with built-ins. Only the form and execution cross the connection.
+//! redaction with built-ins. Receipt lookups have no execution context.
 
 use std::{
     sync::Arc,
@@ -13,32 +13,35 @@ use factory_module_api::{
         StepExecOutcome, StepExecRequest, StepLogEntry, StepLogSink, StepTypeDescriptor,
         StepValueType, WorkflowStepHandler,
     },
+    verification::{Evidence, OperationId, OperationVerifier},
 };
-use factory_module_protocol::{Peer, RpcError};
+use factory_module_protocol::{Peer, Registration};
 use serde_json::{Value, json};
 
-use super::{NativeModule, SHORT_TIMEOUT, module_error, with_callback};
+use super::{NativeModule, SHORT_TIMEOUT, execution_error, module_error, verify, with_callback};
 
 struct Step {
     native: Arc<NativeModule>,
     descriptor: StepTypeDescriptor,
     schema: SettingsSchema,
+    verifies: bool,
 }
 
 /// Fetch all forms on the registration worker under one deadline. Publishing
 /// the handlers and reading their metadata then require no remote calls.
 pub(super) fn prepare(
     native: &Arc<NativeModule>,
-    descriptors: &[StepTypeDescriptor],
+    registration: &Registration,
 ) -> Result<Vec<Arc<dyn WorkflowStepHandler>>, String> {
     let start = Instant::now();
     let mut handlers: Vec<Arc<dyn WorkflowStepHandler>> = Vec::new();
-    for descriptor in descriptors {
+    for descriptor in &registration.step_types {
         let schema = read_schema(native.peer(), descriptor, start)?;
         handlers.push(Arc::new(Step {
             native: native.clone(),
             descriptor: descriptor.clone(),
             schema,
+            verifies: registration.step_verifiers.contains(&descriptor.id),
         }));
     }
     Ok(handlers)
@@ -68,7 +71,28 @@ fn read_schema(
     Ok(schema)
 }
 
+impl OperationVerifier for Step {
+    fn lookup(
+        &self,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Result<Option<Evidence>, ModuleError> {
+        verify(
+            self.native.peer(),
+            "step.verify",
+            self.descriptor.id.as_str(),
+            id,
+            &self.descriptor.outputs,
+            cancel,
+        )
+    }
+}
+
 impl WorkflowStepHandler for Step {
+    fn operation_verifier(&self) -> Option<&dyn OperationVerifier> {
+        self.verifies.then_some(self)
+    }
+
     fn descriptor(&self) -> StepTypeDescriptor {
         self.descriptor.clone()
     }
@@ -120,15 +144,6 @@ fn execute(
     )
 }
 
-// A missing or unrecognizable reply cannot prove an operation failed. Only
-// the handler's typed error or an explicit cancellation settles the call.
-fn execution_error(error: RpcError) -> ModuleError {
-    if error.code == RpcError::cancelled().code {
-        return ModuleError::Cancelled;
-    }
-    error.decode().unwrap_or(ModuleError::Interrupted)
-}
-
 fn outcome(descriptor: &StepTypeDescriptor, reply: Value) -> Result<StepExecOutcome, ModuleError> {
     // The API defaults an absent status to success. A remote result must
     // explicitly attest to the outcome, even when there are no outputs.
@@ -162,6 +177,7 @@ fn outcome(descriptor: &StepTypeDescriptor, reply: Value) -> Result<StepExecOutc
 mod tests {
     use super::*;
     use factory_module_api::{StepTypeId, steps::StepPort};
+    use factory_module_protocol::RpcError;
     use std::{
         io,
         sync::{Mutex, mpsc},

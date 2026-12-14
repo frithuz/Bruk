@@ -5,12 +5,14 @@ mod callbacks;
 mod frame;
 mod registration;
 mod transport;
+mod verification;
 
 pub use callbacks::{Callback, Callbacks};
 use frame::Frame;
 pub use frame::{MAX_CHUNK, MAX_FRAME, MAX_ID, MAX_PENDING, RpcError, drain_stderr};
 pub use registration::Registration;
 pub use transport::Peer;
+pub use verification::{decode_evidence, validate_evidence};
 
 use factory_module_api::{API_VERSION, ApiVersion, ApiVersionMismatch, HostInfo, ModuleManifest};
 use serde::{Deserialize, Serialize};

@@ -51,9 +51,15 @@ for (const definitions of [
 }
 check("contributions", manifest, json("examples/contributions.json"));
 check("invalid contributions", manifest, json("examples/invalid-contributions.json"), false);
-for (const file of ["requests.ndjson", "invalid.ndjson"]) {
+const evidence = ajv.getSchema(`${schema.$id}#/$defs/evidence`);
+for (const [file, validate, valid] of [
+  ["requests.ndjson", rpc, true],
+  ["invalid.ndjson", rpc, false],
+  ["evidence.ndjson", evidence, true],
+  ["invalid-evidence.ndjson", evidence, false],
+]) {
   const frames = read(`examples/${file}`).split("\n");
-  frames.forEach((line, i) => check(`${file}:${i + 1}`, rpc, JSON.parse(line), file === "requests.ndjson"));
+  frames.forEach((line, i) => check(`${file}:${i + 1}`, validate, JSON.parse(line), valid));
 }
 
 const validatePackage = ajv.compile(json("package.schema.json"));

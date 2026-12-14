@@ -158,13 +158,17 @@ pub(crate) struct LaneScope {
     pub(crate) start: String,
 }
 
+/// The identity already committed by the coordinator. An issue source
+/// must still belong to the same module when the worker reserves it.
+pub(crate) struct StepDispatch {
+    pub(crate) id: factory_module_api::verification::OperationId,
+    pub(crate) module: Option<factory_module_api::ModuleId>,
+}
+
 /// What a step runs as besides its definition, as the runner gives it from where the run is in its
 /// statechart.
 pub(crate) struct StepInput<'a> {
-    pub(crate) machine: Option<(
-        &'a factory_workflows::machine::Work,
-        &'a factory_module_api::verification::OperationId,
-    )>,
+    pub(crate) machine: Option<(&'a factory_workflows::machine::Work, &'a StepDispatch)>,
     /// Its number in the run, which its events carry.
     pub(crate) index: usize,
     /// Its place in the workflow (BRUK-164), which its events carry beside its number.

@@ -67,8 +67,12 @@ states:
   closed: {type: final}
 "#;
 fn start(yaml: &str) -> (Session, Storage, Journal) {
+    start_with(yaml, Registry::default(), &Access::default())
+}
+
+fn start_with(yaml: &str, live: Registry, access: &Access) -> (Session, Storage, Journal) {
     let defs = DefinitionBundle::new().with_workflow("recover", yaml);
-    let catalog = Catalog::load(None, &defs, &[], Registry::default());
+    let catalog = Catalog::load(None, &defs, &[], live);
     let session = Session::start(
         catalog.freeze("recover").unwrap(),
         &catalog.registry,
@@ -87,7 +91,7 @@ fn start(yaml: &str) -> (Session, Storage, Journal) {
                 &session,
                 &host,
                 &job.id,
-                Destination::local(job).unwrap(),
+                access.destination(job).unwrap(),
                 &storage,
                 &[],
             )
@@ -98,6 +102,7 @@ fn start(yaml: &str) -> (Session, Storage, Journal) {
 
 #[derive(Default)]
 struct Access {
+    owner: Cell<Option<&'static str>>,
     revoked: Cell<bool>,
     calls: Cell<usize>,
     lookup_error: Cell<bool>,
@@ -127,9 +132,18 @@ impl RecoveryAccess for Access {
         }
     }
     fn destination(&self, work: &Work) -> Result<Destination, String> {
-        Destination::local(work)
+        let target = Destination::local(work)?;
+        Ok(match self.owner.get() {
+            Some(module) => target.with_module(ModuleId::from_static(module)),
+            None => target,
+        })
     }
-    fn lookup(&self, work: &Work, id: OperationId) -> Result<Option<Evidence>, String> {
+    fn lookup(
+        &self,
+        work: &Work,
+        id: OperationId,
+        _: &Destination,
+    ) -> Result<Option<Evidence>, String> {
         self.calls.set(self.calls.get() + 1);
         if self.unknown.get() {
             return Ok(None);
@@ -723,4 +737,93 @@ states:
     ] {
         assert!(records.iter().any(|(_, line)| line.contains(evidence)));
     }
+}
+
+#[test]
+fn a_different_owner_cannot_receive_a_saved_comment_id_and_legacy_ids_require_confirmation() {
+    let live = Registry::default();
+    let access = Access::default();
+    let (_, legacy_store, _) = start(TWO);
+    access.owner.set(Some("original.tracker"));
+    let (_, storage, _) = start_with(TWO, live.clone(), &access);
+    let mut journal = storage.reload();
+    access.owner.set(Some("other.tracker"));
+    assert!(journal.recover(&live, &access, &storage).is_err());
+    assert_eq!(access.calls.get(), 0);
+    access.owner.set(Some("original.tracker"));
+    journal.recover(&live, &access, &storage).unwrap();
+    assert_eq!(access.calls.get(), 2);
+    access.owner.set(Some("other.tracker"));
+    assert!(journal.continue_run(&live, &access, &storage).is_err());
+
+    let mut legacy = legacy_store.reload();
+    legacy.recover(&live, &access, &legacy_store).unwrap();
+    assert_eq!(access.calls.get(), 2);
+    assert!(legacy.issued().iter().all(Request::uncertain));
+    assert!(legacy.continue_run(&live, &access, &legacy_store).is_err());
+    for old in legacy.issued().to_vec() {
+        let replacement = legacy
+            .confirm_retry(old.operation_id(), &live, &access, &legacy_store)
+            .unwrap();
+        assert_ne!(replacement.attempt, old.work.attempt);
+    }
+    let session = legacy.continue_run(&live, &access, &legacy_store).unwrap();
+    assert_eq!(session.execution.pending().len(), 2);
+}
+
+#[test]
+fn a_replacement_cannot_change_the_shape_used_to_verify_or_deliver_an_old_result() {
+    use factory_module_api::{
+        StepTypeId,
+        steps::{StepPort, StepTypeDescriptor},
+    };
+    let registry = |extra: bool| {
+        let mut registry = Registry::default();
+        let mut step = StepTypeDescriptor::new(StepTypeId::from_static("post"), "Post", "P");
+        if extra {
+            step = step.with_output(StepPort::text("receipt", "Receipt"));
+        }
+        registry
+            .module(ModuleId::from_static("acme.chat"), &step, &[])
+            .unwrap();
+        registry
+    };
+    let source = r#"
+id: recover
+initial: posting
+states:
+  posting:
+    invoke: {id: post, src: module/acme.chat/post, onDone: {target: done}}
+  done: {type: final}
+"#;
+    let access = Access::default();
+    let simple = registry(false);
+    let extended = registry(true);
+    // The receipt contains only the common fields. Reinstalling a version
+    // which dropped the original output must not make that receipt valid.
+    let (_, storage, _) = start_with(source, extended.clone(), &access);
+    let mut journal = storage.reload();
+    assert!(
+        journal
+            .recover(&Registry::default(), &access, &storage)
+            .is_err()
+    );
+    journal.recover(&simple, &access, &storage).unwrap();
+    assert_eq!(access.calls.get(), 0);
+    assert!(journal.issued()[0].uncertain());
+    journal.recover(&extended, &access, &storage).unwrap();
+    assert_eq!(access.calls.get(), 1);
+    assert!(journal.issued()[0].uncertain());
+
+    let (_, storage, _) = start_with(source, simple.clone(), &access);
+    let mut journal = storage.reload();
+    journal.recover(&simple, &access, &storage).unwrap();
+    assert!(!journal.issued()[0].uncertain());
+    let mut journal = storage.reload();
+    assert!(journal.continue_run(&extended, &access, &storage).is_err());
+    let resumed = journal.continue_run(&simple, &access, &storage).unwrap();
+    assert_eq!(
+        resumed.execution.status(),
+        factory_workflows::machine::Status::Done
+    );
 }

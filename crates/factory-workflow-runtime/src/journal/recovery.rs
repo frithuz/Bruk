@@ -16,7 +16,14 @@ mod tests;
 pub trait RecoveryAccess {
     fn authorize(&self, session: &Session, host: &HostState) -> Result<(), String>;
     fn destination(&self, work: &Work) -> Result<Destination, String>;
-    fn lookup(&self, work: &Work, operation: OperationId) -> Result<Option<Evidence>, String>;
+    /// Check the original owner under the provider's reservation before
+    /// handing over the ID. A registration can change during authorization.
+    fn lookup(
+        &self,
+        work: &Work,
+        operation: OperationId,
+        destination: &Destination,
+    ) -> Result<Option<Evidence>, String>;
 
     /// The original uncertain attempt and its replacement share a timeline.
     fn retry_history(
@@ -88,14 +95,24 @@ impl Journal {
             .inspect_err(|_| self.refused("access_denied"))?;
         for request in &self.issued {
             let work = pending(&session, &request.work)?;
-            if access
+            let mut current = access
                 .destination(work)
-                .inspect_err(|_| self.refused("destination_unavailable"))?
-                .bind(work)?
-                != request.correlation
-            {
+                .inspect_err(|_| self.refused("destination_unavailable"))?;
+            // Older journals have no owner. Check their recorded destination
+            // so they can still be reviewed and explicitly retried. Never
+            // send such a lookup to whichever module now owns the source.
+            if request.destination.module.is_none() {
+                current.module = None;
+            }
+            if current.bind(work)? != request.correlation {
                 self.refused("destination_changed");
                 return Err("The original provider, account or target has changed".into());
+            }
+            if !request.uncertain()
+                && request.module_outputs
+                    != Request::module_outputs(session.execution.descriptor(&work.id)?)
+            {
+                return Err("Restore the original module's output fields before continuing".into());
             }
         }
         Ok(session)
@@ -129,8 +146,14 @@ impl Journal {
             let id = request.operation_id();
             let method = descriptor.verification_method();
             let evidence = match method {
+                VerificationMethod::Provider
+                    if request.module_outputs != Request::module_outputs(descriptor)
+                        || access.destination(work)?.bind(work)? != request.correlation =>
+                {
+                    Evidence::new(id, Verification::Unknown)
+                }
                 VerificationMethod::Provider => {
-                    let receipt = access.lookup(work, id).unwrap_or_else(|_| {
+                    let receipt = access.lookup(work, id, &request.destination).unwrap_or_else(|_| {
                         log::warn!(
                             target: "bruk::workflow",
                             "workflow.machine.verification_failed {} operation={id} reason=lookup_failed",

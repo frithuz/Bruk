@@ -54,7 +54,9 @@ fn published_payloads_decode_as_the_corresponding_api_types() {
             "step.execute" => {
                 serde_json::from_value::<StepExecRequest>(params["request"].clone()).unwrap();
             }
-            "step.verify" => {
+            "step.verify" | "issues.verify" => {
+                assert_eq!(params.as_object().unwrap().len(), 2);
+                assert!(params["id"].is_string());
                 serde_json::from_value::<OperationId>(params["operation_id"].clone()).unwrap();
             }
             "host.settings.load" => {

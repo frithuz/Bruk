@@ -217,18 +217,54 @@
       "items": {"type": "integer", "minimum": 0, "maximum": 255}
     },
     "evidence": {
-      "type": ["object", "null"],
+      "type": ["object", "null"], "additionalProperties": false,
       "required": ["operation_id", "outcome"],
       "properties": {
         "operation_id": {"$ref": "#/$defs/operationId"},
         "outcome": {
           "oneOf": [
             {"enum": ["NeverExecuted", "Unknown"]},
-            {"type": "object", "maxProperties": 1, "oneOf": [{"required": ["Completed"]}, {"required": ["Failed"]}]}
+            {
+              "type": "object", "required": ["Completed"], "additionalProperties": false,
+              "properties": {
+                "Completed": {
+                  "description": "The original workflow result. Include exactly the common fields and all declared step outputs.",
+                  "type": "object", "required": ["output", "status", "exit_code"],
+                  "properties": {
+                    "output": {"type": "string"}, "status": {"type": "string"}, "exit_code": {"type": "integer"}
+                  }
+                }
+              }
+            },
+            {
+              "type": "object", "required": ["Failed"], "additionalProperties": false,
+              "properties": {
+                "Failed": {
+                  "type": "object", "required": ["message"], "additionalProperties": false,
+                  "properties": {"message": {"type": "string", "pattern": "\\S"}, "code": {"type": "string"}}
+                }
+              }
+            }
           ]
         },
-        "usage": {"type": "object"}
-      }
+        "usage": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "scope": {"enum": ["turn", "session_total", "after_turn"]},
+            "input_tokens": {"type": "integer", "minimum": 0},
+            "output_tokens": {"type": "integer", "minimum": 0},
+            "cache_read_tokens": {"type": "integer", "minimum": 0},
+            "cache_write_tokens": {"type": "integer", "minimum": 0},
+            "reasoning_tokens": {"type": "integer", "minimum": 0},
+            "context_used_tokens": {"type": ["integer", "null"], "minimum": 0},
+            "context_window_tokens": {"type": ["integer", "null"], "minimum": 0},
+            "cost_micros": {"type": ["integer", "null"], "minimum": 0},
+            "cost_is_estimate": {"type": "boolean"},
+            "model": {"type": ["string", "null"]}
+          }
+        }
+      },
+      "not": {"type": "object", "required": ["usage"], "properties": {"outcome": {"const": "NeverExecuted"}}}
     },
     "contribution": {
       "type": "object",
@@ -308,9 +344,11 @@
           "properties": {
             "method": {"enum": ["step.verify", "issues.verify"]},
             "params": {
-              "$ref": "#/$defs/descriptor",
-              "type": "object", "required": ["operation_id"],
-              "properties": {"operation_id": {"$ref": "#/$defs/operationId"}}
+              "type": "object", "additionalProperties": false, "required": ["id", "operation_id"],
+              "properties": {
+                "id": {"$ref": "manifest.schema.json#/$defs/id"},
+                "operation_id": {"$ref": "#/$defs/operationId"}
+              }
             }
           }
         },

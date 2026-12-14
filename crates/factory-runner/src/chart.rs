@@ -2,7 +2,8 @@
 //! operations, once per durable attempt, using the normal step environment.
 use super::*;
 use crate::chart_lanes::ChartLanes;
-use factory_module_api::{steps::StepValueType, verification::OperationId};
+use crate::steps::StepDispatch;
+use factory_module_api::steps::StepValueType;
 use factory_workflow_runtime::{checkpoint::HostState, session::Session};
 use factory_workflows::{
     definitions::{
@@ -414,15 +415,17 @@ impl<'a> Driver<'a> {
             return Ok(());
         }
         self.snapshot_lanes()?;
-        let destination = match recovery::destination(env.request, &work) {
-            Ok(target) => target,
-            Err(message) => {
-                self.lanes.stopped(&work.id);
-                return self.reject_before_dispatch(index, work.id, "destination", &message);
-            }
-        };
+        let destination =
+            match recovery::destination_for(env.request, &work, &|| env.control.is_stopped()) {
+                Ok(target) => target,
+                Err(message) => {
+                    self.lanes.stopped(&work.id);
+                    return self.reject_before_dispatch(index, work.id, "destination", &message);
+                }
+            };
         self.flush_events()?;
-        let operation = self.journal.dispatch(
+        let module = destination.module().cloned();
+        let id = self.journal.dispatch(
             &self.session,
             &self.host,
             &work.id,
@@ -430,6 +433,7 @@ impl<'a> Driver<'a> {
             self.store,
             &self.batch,
         )?;
+        let operation = StepDispatch { id, module };
         self.batch.clear();
         // Count visits to this invocation, including re-entry and reissue.
         // Its opaque random attempt token remains the durable identity.

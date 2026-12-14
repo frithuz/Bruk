@@ -2,6 +2,7 @@ mod agents;
 mod issues;
 mod sessions;
 mod steps;
+mod verification;
 
 use std::{io, sync::mpsc, thread, time::Duration};
 
@@ -119,11 +120,18 @@ fn connect_module(
     module: impl Module + 'static,
     handler: impl Fn(&Peer, &str, Value, &CancelToken) -> Reply + Send + Sync + 'static,
 ) -> Peer {
+    connect_session(Session::new(module, &[], &[]), Offer::default(), handler).0
+}
+
+fn connect_session(
+    session: Session,
+    offer: Offer,
+    handler: impl Fn(&Peer, &str, Value, &CancelToken) -> Reply + Send + Sync + 'static,
+) -> (Peer, Registration) {
     let (host_in, module_out) = io::pipe().unwrap();
     let (module_in, host_out) = io::pipe().unwrap();
-    thread::spawn(move || Session::new(module, &[], &[]).serve(module_in, module_out));
+    thread::spawn(move || session.serve(module_in, module_out));
     let host = Peer::start(host_in, host_out, handler);
-    let offer = Offer::default();
     let hello: Hello = host
         .request("module.hello", json!(offer), &CancelToken::new(), WAIT)
         .unwrap();
@@ -131,9 +139,10 @@ fn connect_module(
         selected: offer.negotiate(&hello).unwrap(),
         host: HostInfo::new("1"),
     };
-    host.call("module.init", json!(init), &CancelToken::new(), WAIT)
+    let registration = host
+        .request("module.init", json!(init), &CancelToken::new(), WAIT)
         .unwrap();
-    host
+    (host, registration)
 }
 
 #[test]

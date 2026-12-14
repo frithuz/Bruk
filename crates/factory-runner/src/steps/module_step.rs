@@ -204,7 +204,7 @@ fn run_module_step(
         .with_environment(environment)
         .with_redactor(Arc::new(env.redactor.clone()));
     let request = match input.machine {
-        Some((_, id)) => request.with_operation_id(*id),
+        Some((_, dispatch)) => request.with_operation_id(dispatch.id),
         None => request,
     };
     let outcome = host.run_step(&uses, request, &log, env.control.agent_cancel());

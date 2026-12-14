@@ -8,16 +8,17 @@ use crate::{
     checkpoint::{Checkpoint, HostState},
     session::Session,
 };
+use factory_module_api::{ModuleId, steps::StepValueType};
 pub use factory_workflows::registry::verification::{Evidence, OperationId, Verification};
 use factory_workflows::{
     GateAnswer,
     machine::{Work, WorkId},
-    registry::verification::Correlation,
+    registry::{Descriptor, Operation, verification::Correlation},
 };
 pub use recovery::RecoveryAccess;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
@@ -43,6 +44,10 @@ pub struct Destination {
     provider: String,
     account: String,
     target: String,
+    // An issue source ID is not namespaced. A different module can
+    // register the same source after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    module: Option<ModuleId>,
 }
 
 impl Destination {
@@ -65,7 +70,17 @@ impl Destination {
             provider: provider.to_owned(),
             account: format!("{:x}", Sha256::digest(account)),
             target: format!("{:x}", Sha256::digest(target)),
+            module: None,
         })
+    }
+
+    pub fn with_module(mut self, module: ModuleId) -> Self {
+        self.module = Some(module);
+        self
+    }
+
+    pub fn module(&self) -> Option<&ModuleId> {
+        self.module.as_ref()
     }
 
     pub fn provider(&self) -> &str {
@@ -77,7 +92,11 @@ impl Destination {
     }
 
     fn bind(&self, work: &Work) -> Result<Correlation, String> {
-        Correlation::new(work, &self.provider, &self.account, &self.target)
+        let provider = match &self.module {
+            Some(owner) => format!("{owner}/{}", self.provider),
+            None => self.provider.clone(),
+        };
+        Correlation::new(work, &provider, &self.account, &self.target)
     }
 }
 
@@ -89,10 +108,24 @@ pub struct Request {
     pub work: WorkId,
     pub destination: Destination,
     correlation: Correlation,
+    // The live registry may describe another version on recovery. Keep
+    // only the original types, never a provider's form or settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    module_outputs: Option<BTreeMap<String, StepValueType>>,
     evidence: Option<Evidence>,
 }
 
 impl Request {
+    fn module_outputs(descriptor: &Descriptor) -> Option<BTreeMap<String, StepValueType>> {
+        matches!(descriptor.operation, Operation::Module(..)).then(|| {
+            descriptor
+                .outputs
+                .iter()
+                .map(|(key, port)| (key.clone(), port.value_type))
+                .collect()
+        })
+    }
+
     pub fn evidence(&self) -> Option<&Evidence> {
         self.evidence.as_ref()
     }
@@ -219,6 +252,7 @@ impl Journal {
             work: id.clone(),
             destination,
             correlation,
+            module_outputs: Request::module_outputs(session.execution.descriptor(id)?),
             evidence: None,
         });
         *self = next.save(store, events)?;

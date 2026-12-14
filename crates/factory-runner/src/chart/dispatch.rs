@@ -19,11 +19,11 @@ pub(super) fn dispatch(
     work: &Work,
     desc: &Descriptor,
     title: &str,
-    id: &OperationId,
+    operation: &StepDispatch,
     attempt: Option<u32>,
 ) -> StepResult {
     let input = StepInput {
-        machine: Some((work, id)),
+        machine: Some((work, operation)),
         index,
         path: work.id.path.clone(),
         attempt,

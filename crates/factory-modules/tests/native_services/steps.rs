@@ -14,7 +14,7 @@ use factory_module_api::{
         StepExecOutcome, StepExecRequest, StepLogEntry, StepLogSink, StepPort, StepTypeDescriptor,
         StepValueType, WorkflowStepHandler,
     },
-    verification::OperationId,
+    verification::{Evidence, OperationId, OperationVerifier, Verification},
 };
 use factory_module_openrouter::ModelCall;
 use factory_modules::{SessionEnvironment, StepRunRequest, StepTypeInfo};
@@ -45,9 +45,22 @@ impl Module for Kit {
 struct Build {
     stopped: CancelToken,
     tokens: Mutex<Vec<SessionEnvToken>>,
+    receipt: Mutex<Option<Evidence>>,
+}
+
+impl OperationVerifier for Build {
+    fn lookup(&self, _: OperationId, _: &CancelToken) -> Result<Option<Evidence>, ModuleError> {
+        // A provider returning its most recent receipt, even for another
+        // attempt. The host must check the ID on the receipt itself.
+        Ok(self.receipt.lock().unwrap().clone())
+    }
 }
 
 impl WorkflowStepHandler for Build {
+    fn operation_verifier(&self) -> Option<&dyn OperationVerifier> {
+        Some(self)
+    }
+
     fn descriptor(&self) -> StepTypeDescriptor {
         StepTypeDescriptor::new(StepTypeId::from_static("build"), "Build", "B")
             .with_input(StepPort::text("target", "Target").with_required(true))
@@ -78,6 +91,26 @@ impl WorkflowStepHandler for Build {
         let key = env.get("BUILD_KEY").unwrap();
         let target = request.text_input("target").unwrap();
         match target {
+            "accepted" | "rejected" | "blocked" | "unknown" | "leaked" => {
+                let id = request.operation_id.unwrap();
+                let outcome = match target {
+                    "accepted" | "leaked" => {
+                        let artifact = if target == "leaked" { key } else { "bundle" };
+                        fs::write(request.working_dir.join("build"), "bundle").unwrap();
+                        Verification::Completed(json!({
+                            "output":"built", "status":"ok", "exit_code":0,
+                            "artifact":artifact, "count":request.integer_input("jobs")
+                        }))
+                    }
+                    "rejected" => {
+                        Verification::Failed(json!({"message":"queue closed", "code":"offline"}))
+                    }
+                    "blocked" => Verification::NeverExecuted,
+                    _ => Verification::Unknown,
+                };
+                *self.receipt.lock().unwrap() = Some(Evidence::new(id, outcome));
+                return Err(ModuleError::Interrupted);
+            }
             "failed" => {
                 // An invocation after both lanes have ended must not inherit either token.
                 let tokens = self.tokens.lock().unwrap();
@@ -133,6 +166,55 @@ impl WorkflowStepHandler for Build {
             .with_output("count", jobs.to_string())
             .with_usage(UsageReport::default().with_input_tokens(5)))
     }
+}
+
+fn receipts(host: &ModuleHost, root: &Path) {
+    let cancel = CancelToken::new();
+    let first = OperationId::from_digest([1; 32]);
+    assert_eq!(host.verify_step(BUILD, first, &cancel), None);
+    let env = SessionEnvironment::new().with_secret("BUILD_KEY", OWNED);
+    let dispatch = |target, id| {
+        let request = StepRunRequest::new("check", root)
+            .with_inputs(SettingsMap::from([("target".into(), json!(target))]))
+            .with_operation_id(id)
+            .with_environment(env.clone());
+        assert_eq!(
+            host.run_step(BUILD, request, &|_| {}, &cancel),
+            Err(HostError::Module(ModuleError::Interrupted))
+        );
+    };
+    dispatch("accepted", first);
+    let complete = Evidence::new(
+        first,
+        Verification::Completed(json!({
+            "output":"built", "status":"ok", "exit_code":0, "artifact":"bundle", "count":2
+        })),
+    );
+    assert_eq!(host.verify_step(BUILD, first, &cancel), Some(complete));
+    assert_eq!(fs::read_to_string(root.join("build")).unwrap(), "bundle");
+    assert_eq!(host.verify_step(MODEL, first, &cancel), None);
+    for (n, target, outcome) in [
+        (
+            2,
+            "rejected",
+            Verification::Failed(json!({"message":"queue closed", "code":"offline"})),
+        ),
+        (3, "blocked", Verification::NeverExecuted),
+        (4, "unknown", Verification::Unknown),
+    ] {
+        let id = OperationId::from_digest([n; 32]);
+        dispatch(target, id);
+        assert_eq!(host.verify_step(BUILD, first, &cancel), None);
+        assert_eq!(
+            host.verify_step(BUILD, id, &cancel),
+            Some(Evidence::new(id, outcome))
+        );
+    }
+    let leaked = OperationId::from_digest([5; 32]);
+    dispatch("leaked", leaked);
+    host.with_redactor(Arc::new(env.redactor()), || {
+        assert_eq!(host.verify_step(BUILD, leaked, &cancel), None);
+    });
 }
 
 fn lanes(host: &ModuleHost, root: &Path) {
@@ -455,6 +537,7 @@ fn exercise(remote: bool) -> (Vec<StepTypeInfo>, StepExecOutcome) {
     assert!(!types[1].descriptor.writes);
     assert_eq!(host.step_type(MODEL).as_ref(), Some(&types[1]));
     lanes(&host, root.path());
+    receipts(&host, root.path());
     failures(&host, root.path(), remote);
     let reply = model(&host, root.path());
     assert_eq!(*window.reads.lock().unwrap(), ["router-key"]);

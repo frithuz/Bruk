@@ -30,6 +30,7 @@ struct Seen {
     filters: Vec<Vec<IssueFilterClause>>,
     calls: Vec<String>,
     receipts: Vec<Evidence>,
+    lookups: Vec<OperationId>,
     /// The project each time the settings page was drawn.
     pages: Vec<IssueProject>,
 }
@@ -72,11 +73,9 @@ impl OperationVerifier for Tracker {
         if cancel.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
-        Ok(lock(&self.seen)
-            .receipts
-            .iter()
-            .find(|r| r.operation_id == id)
-            .cloned())
+        let mut seen = lock(&self.seen);
+        seen.lookups.push(id);
+        Ok(seen.receipts.iter().find(|r| r.operation_id == id).cloned())
     }
 }
 
@@ -973,15 +972,36 @@ fn comment_receipts_survive_lost_acknowledgements_without_reposting_or_text_sear
     host.save_issue_source_settings("tracker", &project, &map(json!({"board":"acme/board"})))
         .unwrap();
     let id = OperationId::from_digest([8; 32]);
-    assert!(
-        host.comment_for_operation("tracker", &project, target, "Done", id, &cancel)
-            .is_err()
+    let other = ModuleId::from_static("acme.previous");
+    let owner = ModuleId::from_static("acme.tracker");
+    let post = |module| {
+        host.comment_for_module_operation(
+            ("tracker", module),
+            &project,
+            target,
+            "Done",
+            id,
+            &cancel,
+        )
+    };
+    assert!(matches!(
+        post(&other),
+        Err(HostError::Module(ModuleError::Denied { .. }))
+    ));
+    assert!(lock(&tracker.seen).calls.is_empty());
+    assert!(post(&owner).is_err());
+    assert_eq!(
+        host.verify_comment_for_module("tracker", &other, id, &cancel),
+        None
     );
+    assert!(lock(&tracker.seen).lookups.is_empty());
     assert!(
         host.verify_comment("tracker", OperationId::from_digest([9; 32]), &cancel)
             .is_none()
     );
-    let receipt = host.verify_comment("tracker", id, &cancel).unwrap();
+    let receipt = host
+        .verify_comment_for_module("tracker", &owner, id, &cancel)
+        .unwrap();
     assert_eq!(receipt.operation_id, id);
     assert!(matches!(receipt.outcome,Verification::Completed(ref v) if v["output"]=="posted"));
     assert_eq!(host.verify_comment("tracker", id, &cancel), Some(receipt));

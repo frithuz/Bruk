@@ -56,6 +56,20 @@ def render(request):
     return {"result": {"nodes": nodes}}
 
 
+def record(name, value):
+    with (Path("../..") / name).open("a", encoding="utf8") as log:
+        print(json.dumps(value), file=log)
+
+
+def dispatch(operation, output):
+    # Simulate an upstream store that answered before the module died.
+    record("posts", operation)
+    receipt = {"operation_id": operation, "outcome": {"Completed": output}}
+    Path("../../receipt").write_text(json.dumps(receipt), encoding="utf8")
+    if Path("../../lose-reply").exists():
+        sys.exit(1)
+
+
 for line in sys.stdin:
     frame = json.loads(line)
     if "method" not in frame:
@@ -69,8 +83,8 @@ for line in sys.stdin:
     # This state lives outside the installation, so each new process sees
     # the same outage. Record only the requests whose count matters.
     if Path("../../outage").exists() and method in ("module.init", "settings.invoke_setting_action"):
-        with Path("../../dispatches").open("a", encoding="utf8") as record:
-            print(method, file=record)
+        with Path("../../dispatches").open("a", encoding="utf8") as log:
+            print(method, file=log)
         print("private diagnostic 8096", file=sys.stderr, flush=True)
         sys.exit(17)
     if method == "module.hello":
@@ -88,6 +102,16 @@ for line in sys.stdin:
             reply["result"] = {"definitions": json.loads(Path("definitions.json").read_text(encoding="utf8"))}
         else:
             reply["result"] = {"commands": True, "views": True, "settings_pane": True}
+        if "operation.verify" in params["features"]:
+            kind = "step" if "step_types" in reply["result"] else "comment"
+            reply["result"][kind + "_verifiers"] = ["post" if kind == "step" else "notes"]
+            record("activations", kind)
+    elif method in ("step.verify", "issues.verify"):
+        assert set(params) == {"id", "operation_id"}
+        assert params["id"] == ("post" if method == "step.verify" else "notes")
+        record("lookups", params)
+        receipt = json.loads(Path("../../receipt").read_text(encoding="utf8"))
+        reply["result"] = receipt if receipt["operation_id"] == params["operation_id"] else None
     elif method == "agent.settings_schema":
         assert params["id"] == "scribe"
         reply["result"] = {"sections": []}
@@ -103,15 +127,19 @@ for line in sys.stdin:
         request = params["request"]
         assert params["id"] == "post" and params["log"] > 0
         assert request["project_name"] == "alpha" and request["project_id"] == 1
-        assert request["inputs"] == {"channel": "releases"} and request["attempt"] == 1
-        with Path("../../posts").open("a") as record:
-            print(json.dumps(request["operation_id"]), file=record)
-        if Path("../../lose-reply").exists():
-            sys.exit(1)
+        assert request["inputs"] == {"channel": "releases"}
+        record("attempts", request["attempt"])
+        dispatch(request["operation_id"], {
+            "status": "completed", "exit_code": 0, "output": "Posted", "reference": "r-1",
+        })
         reply["result"] = {"status": "succeeded", "summary": "Posted", "outputs": {"reference": "r-1"}}
     elif method.startswith("issues."):
         assert params["id"] == "notes"
-        if method in ("issues.settings_schema", "issues.settings_page"):
+        if method == "issues.comment_for_operation":
+            assert params["target"]["number"] == 7 and params["body"] == "Ready"
+            dispatch(params["operation_id"], {"status": "completed", "exit_code": 0, "output": "Posted"})
+            reply["result"] = None
+        elif method in ("issues.settings_schema", "issues.settings_page"):
             reply["result"] = {"sections": []}
         elif method in ("issues.filter_qualifiers", "issues.validate_settings"):
             reply["result"] = []

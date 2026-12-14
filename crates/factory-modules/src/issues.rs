@@ -162,8 +162,18 @@ impl ModuleHost {
         Ok(schema)
     }
 
-    fn prepare(&self, source: &str, project: &IssueProject) -> Result<Prepared, HostError> {
+    fn prepare(
+        &self,
+        source: &str,
+        project: &IssueProject,
+        owner: Option<&ModuleId>,
+    ) -> Result<Prepared, HostError> {
         let (loaded, busy) = self.loaded_issue_source(source, Some(project.id))?;
+        if owner.is_some_and(|module| module != &loaded.info.module_id) {
+            return Err(HostError::Module(ModuleError::denied(
+                "The module providing this issue source changed before dispatch.",
+            )));
+        }
         let stored = self.stored_issue_settings(&loaded.info.module_id, project.id)?;
         let with_stored = project.clone().with_settings(stored.clone());
         let schema = self.issue_source_schema(&loaded, &with_stored)?;
@@ -299,7 +309,7 @@ impl ModuleHost {
         kind: WorkKind,
         filters: &[IssueFilterClause],
     ) -> Result<Prepared, HostError> {
-        let prepared = self.prepare(source, project)?;
+        let prepared = self.prepare(source, project, None)?;
         let work = match kind {
             WorkKind::Issue => "issues",
             WorkKind::PullRequest => "pull requests",
@@ -403,6 +413,7 @@ impl ModuleHost {
         source: &str,
         project: &IssueProject,
         target: WorkTarget,
+        owner: Option<&ModuleId>,
     ) -> Result<Prepared, HostError> {
         if target.number >= ISSUE_NUMBER_LIMIT {
             return Err(HostError::Module(ModuleError::invalid_input(format!(
@@ -410,7 +421,7 @@ impl ModuleHost {
                 target.number
             ))));
         }
-        let prepared = self.prepare(source, project)?;
+        let prepared = self.prepare(source, project, owner)?;
         if !prepared.source.info.descriptor.supports(target.kind) {
             let kind = match target.kind {
                 WorkKind::Issue => "issue",
@@ -461,7 +472,7 @@ impl ModuleHost {
         target: WorkTarget,
         cancel: &CancelToken,
     ) -> Result<Option<Issue>, HostError> {
-        let prepared = self.prepare_target(source, project, target)?;
+        let prepared = self.prepare_target(source, project, target, None)?;
         let item = self.call("looking up work", || {
             prepared.source.provider.lookup_work(
                 &prepared.source.ctx,
@@ -486,7 +497,7 @@ impl ModuleHost {
     /// Provider messages can quote the submitted comment, labels or credentials.
     fn issue_write(
         &self,
-        source: &str,
+        (source, owner): (&str, Option<&ModuleId>),
         project: &IssueProject,
         target: WorkTarget,
         op: &str,
@@ -494,7 +505,7 @@ impl ModuleHost {
         write: impl FnOnce(&Prepared) -> Result<(), ModuleError>,
     ) -> Result<(), HostError> {
         let result = self
-            .prepare_target(source, project, target)
+            .prepare_target(source, project, target, owner)
             .and_then(|prepared| self.call(what, || write(&prepared)));
         let error = match &result {
             Ok(()) => "",
@@ -523,7 +534,7 @@ impl ModuleHost {
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
         self.issue_write(
-            source,
+            (source, None),
             project,
             target,
             "comment",
@@ -550,8 +561,34 @@ impl ModuleHost {
         id: OperationId,
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
+        self.post_operation((source, None), project, target, body, id, cancel)
+    }
+
+    /// Post only through the owner named in the durable operation. Reserve
+    /// that provider before loading any project settings or sending the body.
+    pub fn comment_for_module_operation(
+        &self,
+        (source, module): (&str, &ModuleId),
+        project: &IssueProject,
+        target: WorkTarget,
+        body: &str,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Result<(), HostError> {
+        self.post_operation((source, Some(module)), project, target, body, id, cancel)
+    }
+
+    fn post_operation(
+        &self,
+        provider: (&str, Option<&ModuleId>),
+        project: &IssueProject,
+        target: WorkTarget,
+        body: &str,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Result<(), HostError> {
         self.issue_write(
-            source,
+            provider,
             project,
             target,
             "comment",
@@ -569,14 +606,31 @@ impl ModuleHost {
         )
     }
 
-    /// Read the receipt for an already authorized recovery. Never search by comment text.
+    /// Read a receipt from the source's current owner. For recovery from a
+    /// saved operation use [Self::verify_comment_for_module] with its original owner.
     pub fn verify_comment(
         &self,
         source: &str,
         id: OperationId,
         cancel: &CancelToken,
     ) -> Option<Evidence> {
+        let owner = self.issue_source(source)?.module_id;
+        self.verify_comment_for_module(source, &owner, id, cancel)
+    }
+
+    /// Check the owner on the reserved provider before sharing the operation ID.
+    /// A source ID may have changed hands since recovery checked the destination.
+    pub fn verify_comment_for_module(
+        &self,
+        source: &str,
+        module: &ModuleId,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Option<Evidence> {
         let (loaded, _busy) = self.loaded_issue_source(source, None).ok()?;
+        if loaded.info.module_id != *module {
+            return None;
+        }
         self.lookup_operation(id, cancel, || loaded.provider.comment_verifier())
     }
 
@@ -591,7 +645,7 @@ impl ModuleHost {
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
         self.issue_write(
-            source,
+            (source, None),
             project,
             target,
             "labels",
@@ -619,7 +673,7 @@ impl ModuleHost {
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
         self.issue_write(
-            source,
+            (source, None),
             project,
             target,
             "status",

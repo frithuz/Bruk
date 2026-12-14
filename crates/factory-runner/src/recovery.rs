@@ -85,6 +85,14 @@ fn a_shell_no_longer_pending_still_blocks_recovery_until_it_exits() {
 }
 
 pub fn destination(request: &WorkflowRunRequest, work: &Work) -> Result<Destination, String> {
+    destination_for(request, work, &|| false)
+}
+
+pub(crate) fn destination_for(
+    request: &WorkflowRunRequest,
+    work: &Work,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Destination, String> {
     let project = request.project_id.to_string();
     let repository = request.project_root.to_string_lossy();
     match work.src.as_str() {
@@ -102,7 +110,22 @@ pub fn destination(request: &WorkflowRunRequest, work: &Work) -> Result<Destinat
             }
             let account = format!("{project}/{}", provider.source_id.as_str());
             let target = format!("{}/{}", key.kind.as_str(), key.number);
-            Destination::new(&provider.id, &account, &target)
+            let destination = Destination::new(&provider.id, &account, &target)?;
+            if work.src == "bruk.status" {
+                return Ok(destination);
+            }
+            let host = request
+                .agent_modules
+                .wait_for_issue_source(&provider.id, || {}, stopped)
+                .map_err(|err| match err {
+                    factory_modules::NoHost::Stopped => "Run stopped".into(),
+                    factory_modules::NoHost::Unavailable(reason) => reason,
+                    factory_modules::NoHost::NotProvided(why) => why.to_string(),
+                })?;
+            let owner = host
+                .issue_source(&provider.id)
+                .ok_or("Reconnect the original issue source")?;
+            Ok(destination.with_module(owner.module_id))
         }
         "bruk.agent" => Destination::new(
             work.input["provider"]
@@ -117,6 +140,7 @@ pub fn destination(request: &WorkflowRunRequest, work: &Work) -> Result<Destinat
 
 use crate::{RunStepStatus, RunnerEvent, chart::history, chart_lanes::ChartLanes};
 use factory_module_api::CancelToken;
+use factory_secrets::{CancellationToken, RunSecretsCache, SecretRedactor};
 use factory_workflow_runtime::{
     checkpoint::HostState,
     journal::{Evidence, OperationId, RecoveryAccess, Verification},
@@ -124,6 +148,7 @@ use factory_workflow_runtime::{
 };
 use factory_workflows::machine::WorkId;
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Used on the recovery worker only. These checks consult current app
 /// settings and provider registrations. They never invoke a step.
@@ -133,10 +158,29 @@ pub struct Providers<'a> {
 }
 
 impl Providers<'_> {
-    fn provider(
-        &self,
-        work: &Work,
-    ) -> Result<Option<std::sync::Arc<factory_modules::ModuleHost>>, String> {
+    // The execution redactor's lease ended with the worker. Rebuild it
+    // locally for receipt validation, without granting an environment.
+    fn redactor(&self) -> Result<Arc<SecretRedactor>, String> {
+        let Some(resolver) = &self.request.secret_resolver else {
+            return Ok(Arc::new(SecretRedactor::empty()));
+        };
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let _registration = self.cancel.on_cancel(move || stop.cancel());
+        let resolved = resolver.resolve_for_execution(
+            self.request.project_id,
+            &mut RunSecretsCache::new(),
+            &cancel,
+        );
+        if !resolved.failures.is_empty() {
+            return Err("Cannot check the receipt for project secrets".into());
+        }
+        Ok(Arc::new(SecretRedactor::from_secrets(
+            resolved.secret_values(),
+        )))
+    }
+
+    fn provider(&self, work: &Work) -> Result<Option<Arc<factory_modules::ModuleHost>>, String> {
         let modules = &self.request.agent_modules;
         let canceled = || self.cancel.is_cancelled();
         if matches!(work.src.as_str(), "bruk.comment" | "bruk.status")
@@ -203,22 +247,32 @@ impl RecoveryAccess for Providers<'_> {
     }
 
     fn destination(&self, work: &Work) -> Result<Destination, String> {
-        destination(self.request, work)
+        destination_for(self.request, work, &|| self.cancel.is_cancelled())
     }
 
-    fn lookup(&self, work: &Work, id: OperationId) -> Result<Option<Evidence>, String> {
+    fn lookup(
+        &self,
+        work: &Work,
+        id: OperationId,
+        destination: &Destination,
+    ) -> Result<Option<Evidence>, String> {
         let Some(host) = self.provider(work)? else {
             return Ok(None);
         };
-        if let Some(uses) = work.src.strip_prefix("module/") {
-            return Ok(host.verify_step(uses, id, self.cancel));
-        }
-        if work.src == "bruk.comment"
-            && let Some(source) = &self.request.issue_source
-        {
-            return Ok(host.verify_comment(&source.id, id, self.cancel));
-        }
-        Ok(None)
+        Ok(host.with_redactor(self.redactor()?, || {
+            if let Some(uses) = work.src.strip_prefix("module/") {
+                host.verify_step(uses, id, self.cancel)
+            } else if work.src == "bruk.comment" {
+                host.verify_comment_for_module(
+                    destination.provider(),
+                    destination.module()?,
+                    id,
+                    self.cancel,
+                )
+            } else {
+                None
+            }
+        }))
     }
 
     fn retry_history(

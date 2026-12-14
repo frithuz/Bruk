@@ -132,6 +132,10 @@ impl Session {
                     return Err(RpcError::invalid());
                 };
                 let (ctx, handlers) = active.as_ref();
+                // Validate the original parameters before extracting pick_context.
+                if matches!(method, "step.verify" | "issues.verify") {
+                    return handlers.verify(method, &params, cancel);
+                }
                 let mut params = params;
                 let scoped;
                 let ctx = if let Some(handle) = params

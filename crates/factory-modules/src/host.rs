@@ -1605,6 +1605,13 @@ impl ModuleHost {
         self.shared.redactors.set_app(redactor);
     }
 
+    /// Protect a run's logs and receipts during recovery, after the original
+    /// execution lease has ended. This grants the module no environment access.
+    pub fn with_redactor<T>(&self, redactor: Arc<SecretRedactor>, call: impl FnOnce() -> T) -> T {
+        let _lease = self.shared.redactors.register(redactor);
+        call()
+    }
+
     // -----------------------------------------------------------------------------------------
     // Agents: status, settings, installing and signing in
     // -----------------------------------------------------------------------------------------

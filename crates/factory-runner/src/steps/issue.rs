@@ -87,14 +87,19 @@ fn comment_on_issue(
             issue_source_host(env, step_index, node_path, source).and_then(|host| {
                 let cancel = env.control.agent_cancel();
                 match input.machine {
-                    Some((_, id)) => host.comment_for_operation(
-                        &source.id,
-                        &source.project,
-                        item,
-                        &body,
-                        *id,
-                        cancel,
-                    ),
+                    Some((_, dispatch)) => {
+                        let module = dispatch.module.as_ref().ok_or_else(|| {
+                            RunnerError::Process("Missing the original issue source module".into())
+                        })?;
+                        host.comment_for_module_operation(
+                            (&source.id, module),
+                            &source.project,
+                            item,
+                            &body,
+                            dispatch.id,
+                            cancel,
+                        )
+                    }
                     None => host.comment_on_issue(&source.id, &source.project, item, &body, cancel),
                 }
                 .map(|()| {
@@ -104,12 +109,22 @@ fn comment_on_issue(
                         source.name
                     )
                 })
-                .map_err(|err| RunnerError::Process(env.redactor.redact(&err.to_string())))
+                .map_err(|err| match err {
+                    factory_modules::HostError::Module(
+                        factory_module_api::ModuleError::Interrupted,
+                    ) if input.machine.is_some() => RunnerError::OperationInterrupted,
+                    err => RunnerError::Process(env.redactor.redact(&err.to_string())),
+                })
             })
         }
         Ok(None) => Ok(format!("Comment prepared (no linked issue): {body}")),
     };
 
+    // A lost reply leaves the dispatch pending. Only recovery can finish
+    // this row or take the workflow's error transition.
+    if matches!(outcome, Err(RunnerError::OperationInterrupted)) {
+        return Err(RunnerError::OperationInterrupted);
+    }
     let msg = finish_issue_step(env, step_index, node_path, started, outcome)?;
     Ok(StepOutput {
         outputs: step_outputs(&step.id, 0, &msg, "", &msg),

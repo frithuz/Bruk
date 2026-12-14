@@ -2,6 +2,8 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "module_packages_flows/verification.rs"]
+mod verification;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
 
@@ -833,6 +835,31 @@ fn external_definitions_follow_replacement_disable_and_removal_in_every_project(
     check_notes_catalogs(&mut app, None);
 }
 
+fn install_tracker(home: &Path, verify: bool) -> App {
+    let mut app = modules(home);
+    let installed = home.join("modules/external/acme.notes");
+    fs::create_dir_all(&installed).unwrap();
+    let mut package = notes_package();
+    package["entrypoint"] = json!("notes");
+    if verify {
+        package["features"] = json!(["operation.verify"]);
+    }
+    package["manifest"]["contributions"] = json!({"issue_sources":["notes"]});
+    fs::write(installed.join("module.json"), package.to_string()).unwrap();
+    write_fake_cli(
+        &installed,
+        "notes",
+        include_str!("module_packages_flows/notes.py"),
+    );
+    app.press(RESCAN).unwrap();
+    app.wait_for_within(ROW, WAIT).unwrap();
+    app.press(ROW).unwrap();
+    app.press(APPROVE).unwrap();
+    app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    app
+}
+
 #[test]
 fn a_saved_tracker_connection_survives_disable_and_failed_start() {
     use factory_config::{ProjectSettings, ProjectSources};
@@ -855,24 +882,8 @@ fn a_saved_tracker_connection_survives_disable_and_failed_start() {
     settings.intakes.add(intake).unwrap();
     db.save_project_settings(project.id, &settings).unwrap();
 
-    let mut app = modules(home);
     let installed = home.join("modules/external/acme.notes");
-    fs::create_dir_all(&installed).unwrap();
-    let mut package = notes_package();
-    package["entrypoint"] = json!("notes");
-    package["manifest"]["contributions"] = json!({"issue_sources":["notes"]});
-    fs::write(installed.join("module.json"), package.to_string()).unwrap();
-    write_fake_cli(
-        &installed,
-        "notes",
-        include_str!("module_packages_flows/notes.py"),
-    );
-    app.press(RESCAN).unwrap();
-    app.wait_for_within(ROW, WAIT).unwrap();
-    app.press(ROW).unwrap();
-    app.press(APPROVE).unwrap();
-    app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
-    app.press_window_close("preferences").unwrap();
+    let mut app = install_tracker(home, false);
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for_within("id:wq-header-sync", WAIT).unwrap();
     app.press("id:wq-header-sync").unwrap();
@@ -921,6 +932,10 @@ fn a_saved_tracker_connection_survives_disable_and_failed_start() {
 }
 
 fn posting_module(home: &Path) -> App {
+    posting_module_with_verifier(home, false)
+}
+
+fn posting_module_with_verifier(home: &Path, verify: bool) -> App {
     use factory_module_api::{
         StepTypeId,
         steps::{StepPort, StepTypeDescriptor},
@@ -953,6 +968,9 @@ states:
     let mut package = notes_package();
     package["entrypoint"] = json!("notes");
     package["manifest"]["contributions"] = json!({"step_types":["post"]});
+    if verify {
+        package["features"] = json!(["operation.verify"]);
+    }
     fs::write(installed.join("module.json"), package.to_string()).unwrap();
     let descriptor = StepTypeDescriptor::new(StepTypeId::from_static("post"), "Post update", "PU")
         .with_input(StepPort::text("channel", "Channel").with_required(true))
@@ -1009,6 +1027,10 @@ fn external_step_in_the_editor_and_runner_uses_the_same_ports() {
     assert_eq!(output["reference"], "r-1");
     let posts = fs::read_to_string(home.join("modules/posts")).unwrap();
     serde_json::from_str::<factory_module_api::verification::OperationId>(&posts).unwrap();
+    assert_eq!(
+        fs::read_to_string(home.join("modules/attempts")).unwrap(),
+        "1\n"
+    );
 }
 
 #[test]

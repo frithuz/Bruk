@@ -4,12 +4,12 @@ use factory_module_api::{
         IssueProject, IssueSourceDescriptor, PullRequest, TrackerState, WorkKind, WorkTarget,
     },
     settings::{FieldProblem, SettingsSection},
-    verification::OperationId,
+    verification::{Evidence, OperationId, OperationVerifier, Verification},
 };
 
 use super::*;
 
-struct Trackers(mpsc::Sender<CancelToken>);
+pub(super) struct Trackers(pub(super) mpsc::Sender<CancelToken>);
 
 impl Module for Trackers {
     fn manifest(&self) -> ModuleManifest {
@@ -45,7 +45,29 @@ fn pull_request() -> Issue {
         .with_completed_at("2026-12-01T12:00:00Z")
 }
 
+impl OperationVerifier for Source {
+    fn lookup(
+        &self,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Result<Option<Evidence>, ModuleError> {
+        assert_eq!(self.0, "beta");
+        self.1.send(cancel.clone()).unwrap();
+        if id == OperationId::from_digest([1; 32]) {
+            cancel.wait_timeout(WAIT);
+            return Err(ModuleError::Cancelled);
+        }
+        let outcome =
+            Verification::Completed(json!({"output":"posted","exit_code":0,"status":"completed"}));
+        Ok(Some(Evidence::new(id, outcome)))
+    }
+}
+
 impl IssueSourceProvider for Source {
+    fn comment_verifier(&self) -> Option<&dyn OperationVerifier> {
+        (self.0 == "beta").then_some(self)
+    }
+
     fn descriptor(&self) -> IssueSourceDescriptor {
         IssueSourceDescriptor::new(IssueSourceId::from_static(self.0), self.0, "T")
             .with_work_kinds([WorkKind::Issue, WorkKind::PullRequest])

@@ -10,13 +10,13 @@ use factory_module_api::{
         IssueSourceDescriptor, IssueSourceProvider, TrackerState, WorkKind, WorkTarget,
     },
     settings::{FieldProblem, SettingsSchema},
-    verification::OperationId,
+    verification::{Evidence, OperationId, OperationVerifier},
 };
-use factory_module_protocol::Peer;
+use factory_module_protocol::{Peer, Registration};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{ACTION_TIMEOUT, NativeModule, SHORT_TIMEOUT};
+use super::{ACTION_TIMEOUT, NativeModule, SHORT_TIMEOUT, execution_error, module_error, verify};
 
 type Qualifiers = BTreeMap<WorkKind, Vec<IssueFilterQualifier>>;
 
@@ -24,21 +24,23 @@ struct Source {
     native: Arc<NativeModule>,
     descriptor: IssueSourceDescriptor,
     qualifiers: Qualifiers,
+    verifies: bool,
 }
 
 /// Collect constant metadata on the registration worker before the host takes
 /// its publication locks. One deadline covers all sources and kinds.
 pub(super) fn prepare(
     native: &Arc<NativeModule>,
-    descriptors: &[IssueSourceDescriptor],
+    registration: &Registration,
 ) -> Result<Vec<Arc<dyn IssueSourceProvider>>, String> {
     let start = Instant::now();
     let mut providers: Vec<Arc<dyn IssueSourceProvider>> = Vec::new();
-    for descriptor in descriptors {
+    for descriptor in &registration.issue_sources {
         providers.push(Arc::new(Source {
             native: native.clone(),
             descriptor: descriptor.clone(),
             qualifiers: read_qualifiers(native.peer(), descriptor, start)?,
+            verifies: registration.comment_verifiers.contains(&descriptor.id),
         }));
     }
     Ok(providers)
@@ -66,6 +68,13 @@ fn read_qualifiers(
 }
 
 impl Source {
+    fn params(&self, project: &IssueProject, mut params: Value) -> Result<Value, ModuleError> {
+        params["id"] = json!(self.descriptor.id);
+        params["project"] = serde_json::to_value(project)
+            .map_err(|_| ModuleError::invalid_input("Cannot encode the issue project"))?;
+        Ok(params)
+    }
+
     /// The project carries settings and display data. The scoped host context
     /// determines which credential selections the provider may resolve.
     fn request<T: DeserializeOwned>(
@@ -73,12 +82,10 @@ impl Source {
         ctx: &ModuleContext,
         project: &IssueProject,
         method: &str,
-        mut params: Value,
+        params: Value,
         cancel: Option<&CancelToken>,
     ) -> Result<T, ModuleError> {
-        params["id"] = json!(self.descriptor.id);
-        params["project"] = serde_json::to_value(project)
-            .map_err(|_| ModuleError::invalid_input("Cannot encode the issue project"))?;
+        let params = self.params(project, params)?;
         match cancel {
             Some(cancel) => self
                 .native
@@ -91,7 +98,38 @@ impl Source {
     }
 }
 
+impl OperationVerifier for Source {
+    fn lookup(
+        &self,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Result<Option<Evidence>, ModuleError> {
+        verify(
+            self.native.peer(),
+            "issues.verify",
+            self.descriptor.id.as_str(),
+            id,
+            &[],
+            cancel,
+        )
+    }
+}
+
+fn post_comment(peer: &Peer, params: Value, cancel: &CancelToken) -> Result<(), ModuleError> {
+    peer.request(
+        "issues.comment_for_operation",
+        params,
+        cancel,
+        ACTION_TIMEOUT,
+    )
+    .map_err(execution_error)
+}
+
 impl IssueSourceProvider for Source {
+    fn comment_verifier(&self) -> Option<&dyn OperationVerifier> {
+        self.verifies.then_some(self)
+    }
+
     fn descriptor(&self) -> IssueSourceDescriptor {
         self.descriptor.clone()
     }
@@ -220,13 +258,15 @@ impl IssueSourceProvider for Source {
         id: OperationId,
         cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
-        self.request(
-            ctx,
+        let mut params = self.params(
             project,
-            "issues.comment_for_operation",
             json!({"target": target, "body": body, "operation_id": id}),
-            Some(cancel),
-        )
+        )?;
+        let _scope = self
+            .native
+            .bind_context(ctx, &mut params, cancel)
+            .map_err(module_error)?;
+        post_comment(self.native.peer(), params, cancel)
     }
 
     fn comment_on_issue(
@@ -280,6 +320,31 @@ impl IssueSourceProvider for Source {
             Some(cancel),
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_durable_comment_needs_a_null_acknowledgement_or_a_typed_error() {
+    let (read, write) = std::io::pipe().unwrap();
+    let peer = Peer::start(read, write, |_, method, params, _| {
+        assert_eq!(method, "issues.comment_for_operation");
+        if params["refuse"] == true {
+            return Err(factory_module_protocol::RpcError::typed(
+                &ModuleError::denied("closed"),
+            ));
+        }
+        Ok(params["reply"].clone())
+    });
+    let send = |params| post_comment(&peer, params, &CancelToken::new());
+    assert_eq!(send(json!({"reply": null})), Ok(()));
+    assert_eq!(
+        send(json!({"refuse":true})),
+        Err(ModuleError::denied("closed"))
+    );
+    for reply in [json!(true), json!([]), json!({}), json!("private text")] {
+        assert_eq!(send(json!({"reply":reply})), Err(ModuleError::Interrupted));
+    }
+    peer.close();
 }
 
 #[cfg(test)]

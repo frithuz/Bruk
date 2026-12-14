@@ -17,7 +17,8 @@ use factory_module_api::{
     definitions::DefinitionBundle,
     issues::IssueSourceProvider,
     settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
-    steps::WorkflowStepHandler,
+    steps::{StepPort, WorkflowStepHandler},
+    verification::{Evidence, OperationId},
     views::{ViewAction, ViewActionOutcome, ViewDocument, ViewProvider, ViewRequest},
 };
 use factory_module_protocol::{Offer, Peer, Registration, RpcError};
@@ -44,8 +45,8 @@ impl RemoteModuleProxy {
             native.selected(),
         )?;
         let agent_providers = agents::prepare(&native, &registration.agent_providers);
-        let issue_sources = issues::prepare(&native, &registration.issue_sources)?;
-        let step_handlers = steps::prepare(&native, &registration.step_types)?;
+        let issue_sources = issues::prepare(&native, &registration)?;
+        let step_handlers = steps::prepare(&native, &registration)?;
         Ok(Self {
             native,
             registration,
@@ -160,6 +161,32 @@ pub(super) fn module_error(error: RpcError) -> ModuleError {
     error
         .decode()
         .unwrap_or_else(|| ModuleError::other(error.to_string()))
+}
+
+// A missing or unrecognizable reply cannot prove an operation failed. Only
+// the handler's typed error or an explicit cancellation settles the call.
+fn execution_error(error: RpcError) -> ModuleError {
+    if error.code == RpcError::cancelled().code {
+        return ModuleError::Cancelled;
+    }
+    error.decode().unwrap_or(ModuleError::Interrupted)
+}
+
+// A lookup is never a scoped execution call. No project, pick context,
+// environment lease, log handle or original request crosses the connection.
+fn verify(
+    peer: &Peer,
+    method: &str,
+    id: &str,
+    operation_id: OperationId,
+    outputs: &[StepPort],
+    cancel: &CancelToken,
+) -> Result<Option<Evidence>, ModuleError> {
+    let params = json!({"id":id, "operation_id":operation_id});
+    let reply = peer
+        .call(method, params, cancel, ACTION_TIMEOUT)
+        .map_err(module_error)?;
+    factory_module_protocol::decode_evidence(reply, operation_id, outputs).map_err(module_error)
 }
 
 /// Keep a borrowed sink on the caller's thread. The peer acknowledges each
@@ -377,6 +404,45 @@ mod tests {
 
         let registration = checked_registration(&result, &manifest, &Offer::default()).unwrap();
         assert_eq!(registration.step_verifiers, ["save"]);
+    }
+
+    #[test]
+    fn verification_sends_only_ids_and_checks_the_original_receipt_without_the_sdk() {
+        use factory_module_api::verification::Verification;
+
+        let id = OperationId::from_digest([42; 32]);
+        let other = OperationId::from_digest([77; 32]);
+        let receipt = Evidence::new(id, Verification::NeverExecuted);
+        let (read, write) = std::io::pipe().unwrap();
+        let peer = Peer::start(read, write, move |_, method, params, _| {
+            let name = match method {
+                "step.verify" => "save",
+                "issues.verify" => "notes",
+                _ => return Err(RpcError::unknown()),
+            };
+            if params != json!({"id": name, "operation_id": id}) {
+                return Err(RpcError::invalid());
+            }
+            Ok(json!(Evidence::new(id, Verification::NeverExecuted)))
+        });
+        let cancel = CancelToken::new();
+        for (method, name) in [("step.verify", "save"), ("issues.verify", "notes")] {
+            assert_eq!(
+                verify(&peer, method, name, id, &[], &cancel),
+                Ok(Some(receipt.clone()))
+            );
+        }
+        peer.close();
+        for malformed in [
+            json!({"outcome":"NeverExecuted"}),
+            json!(Evidence::new(other, Verification::NeverExecuted)),
+            json!({"operation_id":id, "outcome":{"Completed":{"output":"partial"}}}),
+        ] {
+            let (read, write) = std::io::pipe().unwrap();
+            let peer = Peer::start(read, write, move |_, _, _, _| Ok(malformed.clone()));
+            assert!(verify(&peer, "issues.verify", "notes", id, &[], &cancel).is_err());
+            peer.close();
+        }
     }
 
     #[test]
