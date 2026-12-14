@@ -148,7 +148,7 @@ impl Launch {
         if sessions.len() >= MAX_LAUNCHES || !matches!(*phase, Phase::Pending) {
             return None;
         }
-        *phase = Phase::Active(Instant::now() + MAX_AGE);
+        *phase = Phase::Active(runtime.clock.now() + MAX_AGE);
         sessions.push(self.clone());
         let resource = Uuid::new_v4().simple().to_string();
         Some(NativeTrace {
@@ -159,13 +159,16 @@ impl Launch {
         })
     }
     fn live(&self) -> bool {
-        matches!(*lock(&self.phase),Phase::Active(end)|Phase::Draining(end) if Instant::now()<end)
+        let now = self.parent.telemetry.0.clock.now();
+        matches!(*lock(&self.phase), Phase::Active(end) | Phase::Draining(end) if now < end)
             && self.parent.captures(|c| c.native)
     }
     pub(crate) fn drain(&self) {
         let mut phase = lock(&self.phase);
         *phase = match *phase {
-            Phase::Active(end) => Phase::Draining(end.min(Instant::now() + DRAIN)),
+            Phase::Active(end) => {
+                Phase::Draining(end.min(self.parent.telemetry.0.clock.now() + DRAIN))
+            }
             _ => Phase::Closed,
         };
     }

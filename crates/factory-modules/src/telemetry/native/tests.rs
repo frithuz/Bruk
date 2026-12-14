@@ -1,7 +1,11 @@
 use super::*;
+use crate::clock::FakeClock;
 use serde_json::{Value, json};
 fn runtime() -> (Telemetry, Recording) {
-    let t = Telemetry::default();
+    runtime_with_clock(SharedClock::default())
+}
+fn runtime_with_clock(clock: SharedClock) -> (Telemetry, Recording) {
+    let t = Telemetry::new("test", Path::new(&Uuid::new_v4().to_string()), clock);
     let capture = Capture {
         native: true,
         ..Capture::default()
@@ -64,12 +68,9 @@ fn no_receiver_without_permissions_known_module_and_eligible_version() {
     assert!(ticket.listen().is_none());
 }
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Replay the observed real HTTP delivery offset after ACP completion"
-)]
 fn delayed_claude_batch_waits_for_real_ancestors_and_stops_on_reuse() {
-    let (t, recording) = runtime();
+    let clock = FakeClock::new();
+    let (t, recording) = runtime_with_clock(clock.clone().into());
     let no_native = t.record("host");
     let mut turn = t.start(Operation::Turn);
     let root = turn.context().context;
@@ -89,7 +90,7 @@ fn delayed_claude_batch_waits_for_real_ancestors_and_stops_on_reuse() {
     assert!(send(json!([request, request])).contains("200 OK"));
     assert_eq!(recording.spans().len(), 1);
     // BRUK-550's concurrent build observed a batch 751 ms after exit.
-    thread::sleep(Duration::from_millis(751));
+    clock.advance(Duration::from_millis(751));
     let ancestor = item(
         &root.trace_id,
         interaction,
@@ -163,25 +164,22 @@ fn binary(root: &SpanContext) -> Vec<u8> {
     field(1, &field(2, &field(2, &span)))
 }
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Replay the observed real HTTP delivery offset after ACP completion"
-)]
 fn delayed_codex_protobuf_excludes_other_profile_and_retains_attempts() {
-    let (t, recording) = runtime();
+    let clock = FakeClock::new();
+    let (t, recording) = runtime_with_clock(clock.clone().into());
     let mut turn = t.start(Operation::Turn);
     let ticket = turn.native_launch("bruk.codex", "codex").unwrap();
     let launch = ticket.listen().unwrap();
     let root = turn.context().context;
     turn.finish(Outcome::Interrupted);
     // BRUK-551 cancellation and metadata probe offsets from ACP EOF.
-    thread::sleep(Duration::from_millis(20));
+    clock.advance(Duration::from_millis(20));
     let send = |body: &[u8]| post(&launch, "application/x-protobuf", body);
     assert!(send(&[0xff]).contains("400 Bad Request"));
     let other = runtime().0.start(Operation::Turn).context().context;
     send(&binary(&other));
     assert_eq!(recording.spans().len(), 1);
-    thread::sleep(Duration::from_millis(8));
+    clock.advance(Duration::from_millis(8));
     assert!(send(&binary(&root)).contains("200 OK"));
     let spans = recording.spans();
     assert_eq!(spans.len(), 2);
@@ -194,6 +192,20 @@ fn delayed_codex_protobuf_excludes_other_profile_and_retains_attempts() {
     assert!(s.fields.usage.is_none() && s.fields.reported_model.is_none());
     assert!(t.native_losses() >= 2);
     t.remove("native");
+    assert!(!ticket.live());
+}
+
+#[test]
+fn late_delivery_window_ends_at_the_drain_deadline() {
+    let clock = FakeClock::new();
+    let (host, _) = runtime_with_clock(clock.clone().into());
+    let mut turn = host.start(Operation::Turn);
+    let ticket = turn.native_launch("bruk.claude", "claude").unwrap();
+    ticket.listen().unwrap();
+    turn.finish(Outcome::Success);
+    clock.advance(DRAIN - Duration::from_nanos(1));
+    assert!(ticket.live());
+    clock.advance(Duration::from_nanos(1));
     assert!(!ticket.live());
 }
 #[test]
