@@ -87,6 +87,7 @@ mod issues;
 #[cfg(test)]
 mod issues_tests;
 mod log;
+pub mod native;
 mod notification;
 pub mod packages;
 pub mod policy;

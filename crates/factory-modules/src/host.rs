@@ -490,6 +490,7 @@ struct Pane {
 /// Every call into a module may block; make them from worker threads, never the UI thread.
 pub struct ModuleHost {
     pub telemetry: crate::telemetry::Telemetry,
+    pub(crate) native: crate::native::Processes,
     pub(crate) shared: Arc<Shared>,
     pub(crate) modules: Vec<ModuleEntry>,
     failures: Vec<ModuleFailure>,
@@ -586,6 +587,7 @@ impl ModuleHost {
         });
         let mut host = Self {
             telemetry,
+            native: Default::default(),
             shared,
             modules: Vec::new(),
             failures: Vec::new(),
@@ -1246,6 +1248,7 @@ impl ModuleHost {
                 "host.copies_removed removed={removed} left={left}"
             );
         }
+        self.native.shutdown();
         self.shared.bruk_mcp.shut_down();
         for loaded in self.modules.iter().rev() {
             let id = &loaded.manifest.id;
