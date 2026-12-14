@@ -118,7 +118,7 @@ impl CodexAgent {
         request: Option<&SessionStartRequest>,
         cancel: &CancelToken,
     ) -> Result<Arc<AcpConnection>, AgentError> {
-        self.connect_with(ctx, home, request, TurnFailures::default(), cancel)
+        self.connect_with(ctx, home, request, TurnFailures::default(), None, cancel)
     }
 
     /// [`Self::connect`], its sessions' event filters leaving the error codex-acp ends a turn
@@ -131,6 +131,7 @@ impl CodexAgent {
         home: &LockedHome,
         request: Option<&SessionStartRequest>,
         failures: TurnFailures,
+        callbacks: Option<&dyn AgentSessionCallbacks>,
         cancel: &CancelToken,
     ) -> Result<Arc<AcpConnection>, AgentError> {
         let servers = match request {
@@ -138,8 +139,10 @@ impl CodexAgent {
             None => RepositoryServers::default(),
         };
         let launch = self.installer.launch(ctx)?;
-        home.write_config(request, &ctx.host().os)?;
-        let spec = home.process(launch.process_spec(), request, &servers)?;
+        let native =
+            callbacks.and_then(|cb| crate::native::for_launch(&launch, &home.path, ctx.host(), cb));
+        home.write_config(request, &ctx.host().os, native.as_ref())?;
+        let spec = home.process(launch.process_spec(), request, &servers, native.as_ref())?;
         // Codex gives each MCP server 30 s to start (its `startup_timeout_sec` default), but
         // `codex-acp` answers `session/new` without waiting for them unless asked to with
         // `_meta.mcpStartupAwaitTimeoutMs`, which Bruk doesn't send. So opening keeps the usual
@@ -467,7 +470,14 @@ impl AgentProvider for CodexAgent {
         let home = LockedHome::open(ctx, cancel)?;
         home.current_login(self.user_auth_file(ctx, &home).as_deref())?;
         let failures = TurnFailures::default();
-        let conn = self.connect_with(ctx, &home, Some(&request), failures.clone(), cancel)?;
+        let conn = self.connect_with(
+            ctx,
+            &home,
+            Some(&request),
+            failures.clone(),
+            Some(callbacks.as_ref()),
+            cancel,
+        )?;
         drop(home);
         let session = conn.open_session(&request, callbacks, SessionOptions::new(), cancel)?;
         Ok(Arc::new(CodexSession::new(session, failures)))

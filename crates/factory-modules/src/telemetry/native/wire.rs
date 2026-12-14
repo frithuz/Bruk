@@ -203,7 +203,10 @@ impl BinarySpan {
         let op = match self.name.as_str() {
             "model_client.stream_responses_api" => Operation::ModelRequest,
             "session_task.turn" | "turn/start" => Operation::Interaction,
-            "tool_call" | "tool_dispatch" | "dispatch_tool_call" => Operation::Tool,
+            "tool_call"
+            | "tool_dispatch"
+            | "dispatch_tool_call"
+            | "dispatch_tool_call_with_state" => Operation::Tool,
             _ => Operation::ProviderDetail,
         };
         let mut span = SpanData {
@@ -223,6 +226,30 @@ impl BinarySpan {
         span.fields.requested_model = ["gen_ai.request.model", "model", "model.slug"]
             .into_iter()
             .find_map(|k| string(&self.attributes, k).and_then(model));
+        if self.name == "run_turn"
+            && let Some(id) = string(&self.attributes, "conversation.id")
+        {
+            span.fields.session_id = Some(conversation(&span.context.trace_id, id));
+        }
+        if self.name == "session_task.turn" {
+            let count = |k: &str| {
+                integer(&self.attributes, &format!("codex.turn.token_usage.{k}"))
+                    .and_then(|n| u64::try_from(n).ok())
+            };
+            if let Some(total) = count("total_tokens") {
+                span.events.push(Event {
+                    time_ns: self.end,
+                    operation: Operation::Usage,
+                    outcome: span.outcome,
+                    source: Source::Native,
+                    tokens: Some(total),
+                    input_tokens: count("non_cached_input_tokens"),
+                    output_tokens: count("output_tokens"),
+                    cache_read_tokens: count("cached_input_tokens"),
+                    cache_write_tokens: count("cache_write_input_tokens"),
+                });
+            }
+        }
         for event in self.events.into_iter().take(64) {
             let attrs = &event.attributes;
             let name = string(attrs, "event.name").unwrap_or(&event.name);

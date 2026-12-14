@@ -33,6 +33,7 @@ pub use error::InstallError;
 pub use npm::{
     DEFAULT_NPM_INSTALL_TIMEOUT_SECS, NODE_DOWNLOAD_ESTIMATE_BYTES, NodeCheck, NpmAgentInstaller,
     NpmAgentSpec, NpmComponent, PNPM_DOWNLOAD_ESTIMATE_BYTES, RUNTIME_SECTION, VERSIONS_SECTION,
+    package_version,
 };
 pub use store::{
     InstallState, InstalledVersion, STATE_FILE, StagingDir, VERSIONS_DIR, VersionLease,

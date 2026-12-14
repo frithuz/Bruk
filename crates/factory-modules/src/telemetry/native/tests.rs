@@ -64,6 +64,10 @@ fn no_receiver_without_permissions_known_module_and_eligible_version() {
     assert!(ticket.listen().is_none());
 }
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Replay the observed real HTTP delivery offset after ACP completion"
+)]
 fn delayed_claude_batch_waits_for_real_ancestors_and_stops_on_reuse() {
     let (t, recording) = runtime();
     let no_native = t.record("host");
@@ -159,6 +163,10 @@ fn binary(root: &SpanContext) -> Vec<u8> {
     field(1, &field(2, &field(2, &span)))
 }
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Replay the observed real HTTP delivery offset after ACP completion"
+)]
 fn delayed_codex_protobuf_excludes_other_profile_and_retains_attempts() {
     let (t, recording) = runtime();
     let mut turn = t.start(Operation::Turn);
@@ -224,4 +232,57 @@ fn conflicting_out_of_order_ids_are_quarantined_and_stalls_cannot_delay_the_turn
     assert!(start.elapsed() < Duration::from_millis(300));
     assert!(!ticket.live());
     assert_eq!(records.spans().len(), 1);
+}
+
+#[test]
+fn codex_keeps_only_relevant_ancestors_and_separates_title_threads() {
+    let (t, records) = runtime();
+    let mut turn = t.start(Operation::Turn);
+    let ticket = turn.native_launch("bruk.codex", "codex").unwrap();
+    let _launch = ticket.listen().unwrap();
+    ticket.session_opened("main");
+    let root = &ticket.parent.context;
+    let node = |id: u64, parent: &str, operation, thread: Option<&str>| {
+        let mut span = wire::decode(Kind::Codex, binary(root)).unwrap().remove(0);
+        span.context.span_id = format!("{id:016x}");
+        span.parent_id = Some(parent.into());
+        span.operation = operation;
+        span.events.clear();
+        span.fields.session_id = thread.map(|v| conversation(&root.trace_id, v));
+        span.fields.requested_model = Some("gpt-5.6-luna".into());
+        span
+    };
+    let mut graph = Graph::default();
+    let mut send = |input| {
+        assert_eq!(
+            graph.accept(Kind::Codex, input, std::slice::from_ref(&ticket)),
+            0
+        )
+    };
+    send(
+        (1..1001)
+            .map(|i| node(i, &root.span_id, Operation::ProviderDetail, None))
+            .collect(),
+    );
+    assert!(records.spans().is_empty());
+    for (index, thread) in ["main", "automatic"].into_iter().enumerate() {
+        let n = index as u64 * 2 + 1001;
+        send(vec![node(
+            n,
+            "0000000000000001",
+            Operation::ProviderDetail,
+            Some(thread),
+        )]);
+        send(vec![node(
+            n + 1,
+            &format!("{n:016x}"),
+            Operation::ModelRequest,
+            None,
+        )]);
+    }
+    let spans = records.spans();
+    assert_eq!(spans.len(), 5);
+    assert_eq!(spans[2].operation, Operation::ModelRequest);
+    assert_eq!(spans[4].operation, Operation::Title);
+    assert!(spans.iter().all(|s| s.fields.session_id.is_none()));
 }

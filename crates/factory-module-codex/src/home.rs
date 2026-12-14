@@ -442,6 +442,7 @@ impl LockedHome {
         &self,
         request: Option<&SessionStartRequest>,
         os: &str,
+        native: Option<&factory_module_api::agent::NativeTrace>,
     ) -> Result<(), ModuleError> {
         let path = self.path.join("config.toml");
         let existing = match fs::read_to_string(&path) {
@@ -499,6 +500,9 @@ impl LockedHome {
             ),
         );
         config.insert("projects".into(), toml::Value::Table(projects));
+        if let Some(route) = native {
+            crate::native::configure(&mut config, route);
+        }
         let text = toml::to_string(&config).map_err(|err| ModuleError::other(err.to_string()))?;
         if text != existing {
             let mut staged = tempfile::NamedTempFile::new_in(&self.path).map_err(storage_error)?;
@@ -517,6 +521,7 @@ impl LockedHome {
         spec: ProcessSpec,
         request: Option<&SessionStartRequest>,
         servers: &RepositoryServers,
+        native: Option<&factory_module_api::agent::NativeTrace>,
     ) -> Result<ProcessSpec, ModuleError> {
         let mut exclude: Vec<String> =
             match request.and_then(|r| r.config_overrides.get(crate::settings::EXCLUDE)) {
@@ -530,6 +535,7 @@ impl LockedHome {
         if !exclude.iter().any(|name| name == "CODEX_CONFIG") {
             exclude.push("CODEX_CONFIG".into());
         }
+        let spec = crate::native::protect(spec, native, &mut exclude);
         let mut config = json!({
             "developer_instructions": "",
             "skills": {"include_instructions": false, "bundled": {"enabled": false}},

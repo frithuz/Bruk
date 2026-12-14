@@ -525,7 +525,7 @@ fn concurrent_worktrees_keep_their_canonical_trusted_entries() {
             .with_project_root(&f.workspace);
             scope.spawn(move || {
                 let home = LockedHome::open(&ctx, &CancelToken::new()).unwrap();
-                home.write_config(Some(&request), "macos").unwrap();
+                home.write_config(Some(&request), "macos", None).unwrap();
             });
         }
     });

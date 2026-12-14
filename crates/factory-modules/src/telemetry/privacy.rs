@@ -105,6 +105,7 @@ impl Telemetry {
                     | "claude-sonnet-4-6"
                     | "claude-opus-4-6"
                     | "gpt-5.5"
+                    | "gpt-5.6-luna"
                     | "gpt-6.2-sol"
                     | "gpt-6.2-astra"
                     | "gpt-6.1-terra"

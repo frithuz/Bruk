@@ -50,6 +50,7 @@ pub(crate) struct Launch {
     kind: Kind,
     parent: Context,
     phase: Arc<Mutex<Phase>>,
+    main: Arc<std::sync::OnceLock<String>>,
 }
 #[derive(Debug)]
 enum Phase {
@@ -73,12 +74,31 @@ impl Span {
             kind,
             parent,
             phase: Arc::new(Mutex::new(Phase::Pending)),
+            main: Arc::default(),
         };
         self.launch = Some(launch.clone());
         Some(launch)
     }
 }
+// Compare within the established trace only. Never publish either provider
+// identifier and never use this tag to infer or repair ancestry.
+fn conversation(trace: &str, session: &str) -> String {
+    format!(
+        "{:x}",
+        Sha256::new()
+            .chain_update(trace)
+            .chain_update(session)
+            .finalize()
+    )
+}
 impl Launch {
+    pub(crate) fn session_opened(&self, session: &str) {
+        if self.kind == Kind::Codex && !session.is_empty() {
+            let _ = self
+                .main
+                .set(conversation(&self.parent.context.trace_id, session));
+        }
+    }
     pub(crate) fn start(
         &self,
         adapter: &str,
@@ -168,7 +188,7 @@ impl Hub {
                     runtime
                         .receiver
                         .lost
-                        .fetch_add(graph.pending.len() as u64, Ordering::Relaxed);
+                        .fetch_add(graph.relevant().len() as u64, Ordering::Relaxed);
                     break;
                 }
             }
@@ -198,7 +218,9 @@ impl Hub {
                     };
                     let _ = write!(stream, "HTTP/1.1 {response}");
                 }
-                Err(_) => thread::sleep(Duration::from_millis(12)),
+                // A nonblocking socket keeps idle, revoked launches from
+                // pinning a listener indefinitely when the peer goes away.
+                Err(_) => thread::park_timeout(Duration::from_millis(12)),
             }
         }
     }
@@ -274,12 +296,31 @@ fn read(stream: &mut TcpStream, path: &str) -> Option<(Kind, Vec<u8>)> {
 struct Graph {
     pending: HashMap<String, (Kind, SpanData)>,
     // A released ID belongs to exactly one parent until its lease expires.
-    released: HashMap<String, String>,
+    released: HashMap<String, (String, bool)>,
     conflicts: BTreeSet<String>,
 }
 impl Graph {
+    // A Codex turn can emit thousands of low-level implementation spans.
+    // Preserve every edge on paths to observable work, including request
+    // events that arrive in a later batch, without flooding every exporter.
+    fn relevant(&self) -> BTreeSet<&str> {
+        let mut wanted = BTreeSet::new();
+        for (id, (_, span)) in &self.pending {
+            if span.operation == Operation::ProviderDetail && span.events.is_empty() {
+                continue;
+            }
+            let mut next = Some(id.as_str());
+            while let Some(key) = next
+                && let Some((_, node)) = self.pending.get(key)
+                && wanted.insert(key)
+            {
+                next = node.parent_id.as_deref();
+            }
+        }
+        wanted
+    }
     fn prune(&mut self, active: &[Launch], receiver: &Receiver) {
-        let before = self.pending.len();
+        let before = self.relevant().len();
         self.pending.retain(|_, (kind, s)| {
             active
                 .iter()
@@ -287,9 +328,9 @@ impl Graph {
         });
         receiver
             .lost
-            .fetch_add((before - self.pending.len()) as u64, Ordering::Relaxed);
+            .fetch_add((before - self.relevant().len()) as u64, Ordering::Relaxed);
         self.released
-            .retain(|_, id| active.iter().any(|a| a.parent.context.span_id == *id));
+            .retain(|_, (id, _)| active.iter().any(|a| a.parent.context.span_id == *id));
     }
     fn accept(&mut self, kind: Kind, input: Vec<SpanData>, active: &[Launch]) -> u64 {
         let mut losses = 0;
@@ -326,11 +367,12 @@ impl Graph {
         // Breadth first. Cycles and missing parents have no path from a
         // trusted root and expire without being sent to any subscriber.
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
-        for (id, (_, span)) in &self.pending {
+        for id in self.relevant() {
+            let span = &self.pending[id].1;
             children
                 .entry(span.parent_id.clone().unwrap())
                 .or_default()
-                .push(id.clone());
+                .push(id.to_owned());
         }
         for launch in active {
             let parent = &launch.parent;
@@ -339,7 +381,7 @@ impl Graph {
             ready.extend(
                 children
                     .keys()
-                    .filter(|id| self.released.get(*id) == Some(root))
+                    .filter(|id| self.released.get(*id).is_some_and(|(key, _)| key == root))
                     .cloned(),
             );
             while let Some(id) = ready.pop() {
@@ -355,6 +397,21 @@ impl Graph {
                         continue;
                     }
                     let native = span.fields;
+                    let auxiliary = self.released.get(&id).is_some_and(|(_, aux)| *aux)
+                        || (kind == Kind::Codex
+                            && launch
+                                .main
+                                .get()
+                                .zip(native.session_id.as_ref())
+                                .is_some_and(|(main, observed)| main != observed));
+                    // This pinned adapter uses a separate ephemeral thread
+                    // for title work. The model alone is insufficient.
+                    if auxiliary
+                        && span.operation == Operation::ModelRequest
+                        && native.requested_model.as_deref() == Some("gpt-5.6-luna")
+                    {
+                        span.operation = Operation::Title;
+                    }
                     let mut fields = parent.inherited.as_deref().cloned().unwrap_or_default();
                     fields.source = Some(Source::Native);
                     fields.confidence = Some(Confidence::Verified);
@@ -364,7 +421,8 @@ impl Graph {
                     fields.http_status = native.http_status;
                     span.fields = fields;
                     span.area = parent.area;
-                    self.released.insert(child.clone(), root.clone());
+                    self.released
+                        .insert(child.clone(), (root.clone(), auxiliary));
                     ready.push(child);
                     parent.emit(Record::Trace(Box::new(span)), None);
                 }

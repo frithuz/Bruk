@@ -953,7 +953,7 @@ fn entry_point(root: &Path, package: &str) -> Option<String> {
 /// The version of `package` that `from` gets, found the way Node.js finds it: in the
 /// `node_modules` folders above `from`'s real folder, which for pnpm are its siblings in
 /// `node_modules/.pnpm`. Never looks outside `root`.
-fn package_version(root: &Path, from: &str, package: &str) -> Option<String> {
+pub fn package_version(root: &Path, from: &str, package: &str) -> Option<String> {
     let root = fs::canonicalize(root).ok()?;
     let start = fs::canonicalize(root.join("node_modules").join(from)).ok()?;
     if !start.starts_with(&root) {

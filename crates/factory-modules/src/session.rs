@@ -2574,6 +2574,9 @@ impl ModuleHost {
             bruk_mcp.is_some()
         );
 
+        if let Some(launch) = &callbacks.native {
+            launch.session_opened(session.session_id());
+        }
         let inner = Arc::new(SessionInner {
             trace,
             session,
