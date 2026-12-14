@@ -31,7 +31,7 @@ use factory_config::mcp::ProjectMcpState;
 use factory_module_api::{
     ModuleId,
     agent::{BRUK_MCP_SERVER, ToolPolicy},
-    definitions::{DefinitionBundle, DefinitionKind, DefinitionSource},
+    definitions::{DefinitionBundle, DefinitionKind, is_definition_id},
 };
 use factory_types::{
     AgentProviderId, ClaudeModelOption, GateChoice, ProjectSandboxMode, ProviderLabel, WorkKind,
@@ -87,6 +87,8 @@ pub enum CatalogError {
     InvalidStepId(String),
     #[error("invalid namespace '{0}': reserved or malformed definition pack name")]
     InvalidModuleName(String),
+    #[error("{0}")]
+    InvalidBundleEntry(String),
     #[error("failed to read '{path}': {source}")]
     ReadFile {
         path: PathBuf,
@@ -213,9 +215,12 @@ impl DefinitionRef {
             return None;
         }
         if let Some((ns, id)) = trimmed.split_once('/') {
-            let ns = ns.trim();
-            let id = id.trim();
-            if ns.is_empty() || id.is_empty() || id.contains('/') {
+            let (ns, id) = (ns.trim(), id.trim());
+            // A pack name follows repository rules. An installed module can also
+            // use a dotted module ID. Neither may qualify another namespace.
+            if (validate_identifier(ns).is_err() && ModuleId::new(ns).is_err())
+                || validate_identifier(id).is_err()
+            {
                 return None;
             }
             Some(Self {
@@ -223,6 +228,7 @@ impl DefinitionRef {
                 id: id.to_owned(),
             })
         } else {
+            validate_identifier(trimmed).ok()?;
             Some(Self {
                 namespace: None,
                 id: trimmed.to_owned(),
@@ -255,6 +261,15 @@ impl Default for BrukManifest {
             schema_version: DEFAULT_MANIFEST_SCHEMA_VERSION,
             modules: Vec::new(),
         }
+    }
+}
+
+impl BrukManifest {
+    pub(crate) fn pack_namespaces(&self) -> impl Iterator<Item = &str> {
+        self.modules
+            .iter()
+            .map(|pack| pack.name.as_str())
+            .filter(|name| validate_module_name(name).is_ok())
     }
 }
 
@@ -1292,18 +1307,47 @@ impl ModuleDefinitions {
             bundle,
         }
     }
+
+    /// Reject ambiguous IDs before publishing any entry to the catalog or
+    /// composite registry. The same ID may occur once per kind.
+    pub(crate) fn sources(
+        &self,
+        kind: DefinitionKind,
+    ) -> impl Iterator<Item = (&str, Result<&str, CatalogError>)> {
+        let sources = self.bundle.of_kind(kind);
+        let mut counts = BTreeMap::new();
+        for source in sources {
+            *counts.entry(source.id.as_str()).or_insert(0) += 1;
+        }
+        sources.iter().filter_map(move |source| {
+            let id = source.id.as_str();
+            let count = counts.remove(id)?;
+            let result = if !is_definition_id(id) {
+                Err(CatalogError::InvalidBundleEntry(format!(
+                    "Invalid {kind} ID '{id}' in module bundle"
+                )))
+            } else if count > 1 {
+                Err(CatalogError::InvalidBundleEntry(format!(
+                    "Duplicate {kind} ID '{id}' in module bundle"
+                )))
+            } else {
+                Ok(source.source.as_str())
+            };
+            Some((id, result))
+        })
+    }
 }
 
 /// A definition read from a module, before it's added to the catalog.
 enum ModuleDefinition {
-    Agent(Box<AgentDef>),
+    Agent(Box<AgentDef>, Vec<String>),
     Skill(SkillDef),
 }
 
 impl ModuleDefinition {
     fn id(&self) -> &str {
         match self {
-            Self::Agent(agent) => &agent.id,
+            Self::Agent(agent, _) => &agent.id,
             Self::Skill(skill) => &skill.id,
         }
     }
@@ -1695,9 +1739,8 @@ impl BrukCatalog {
             let namespace = module.module_id.as_str();
             let taken_by_pack = self
                 .manifest
-                .modules
-                .iter()
-                .any(|pack| pack.name == namespace && validate_module_name(&pack.name).is_ok());
+                .pack_namespaces()
+                .any(|name| name == namespace);
             let reason = if namespace == BUILTIN_NAMESPACE || namespace == PROJECT_NAMESPACE {
                 Some(format!(
                     "'{namespace}' is a namespace Bruk keeps for itself"
@@ -1740,9 +1783,9 @@ impl BrukCatalog {
                 module_id: namespace.to_owned(),
                 module_name: module.module_name.clone(),
             };
-            for kind in DefinitionKind::ALL {
-                for source in module.bundle.of_kind(kind) {
-                    self.load_module_definition(kind, source, &origin, &module.module_name);
+            for kind in [DefinitionKind::Agent, DefinitionKind::Skill] {
+                for (id, source) in module.sources(kind) {
+                    self.load_module_definition(kind, id, source, &origin, &module.module_name);
                 }
             }
         }
@@ -1752,7 +1795,8 @@ impl BrukCatalog {
     fn load_module_definition(
         &mut self,
         kind: DefinitionKind,
-        source: &DefinitionSource,
+        id: &str,
+        source: Result<&str, CatalogError>,
         origin: &DefinitionOrigin,
         module_name: &str,
     ) {
@@ -1760,24 +1804,24 @@ impl BrukCatalog {
             "{}/{}/{}.{}",
             origin.namespace(),
             kind.folder(),
-            source.id,
+            id,
             kind.extension()
         );
-        let (id, text, origin) = (source.id.as_str(), source.source.as_str(), origin.clone());
         let namespace = origin.namespace().to_owned();
         let (unloaded_kind, parsed) = match kind {
             DefinitionKind::Agent => (
                 UnloadedKind::Agent,
-                AgentDef::parse_markdown_and_unknown_keys(id, text, origin, &path).map(
-                    |(agent, unknown_keys)| {
-                        self.push_unknown_agent_keys(&path, &agent, &unknown_keys);
-                        ModuleDefinition::Agent(Box::new(agent))
-                    },
-                ),
+                source
+                    .and_then(|text| {
+                        AgentDef::parse_markdown_and_unknown_keys(id, text, origin.clone(), &path)
+                    })
+                    .map(|(agent, keys)| ModuleDefinition::Agent(Box::new(agent), keys)),
             ),
             DefinitionKind::Skill => (
                 UnloadedKind::Skill,
-                SkillDef::parse_markdown(id, text, origin, &path).map(ModuleDefinition::Skill),
+                source
+                    .and_then(|text| SkillDef::parse_markdown(id, text, origin.clone(), &path))
+                    .map(ModuleDefinition::Skill),
             ),
             DefinitionKind::Composite | DefinitionKind::Workflow => return,
             other => {
@@ -1833,7 +1877,10 @@ impl BrukCatalog {
             return;
         }
         match definition {
-            ModuleDefinition::Agent(agent) => self.insert_agent(*agent),
+            ModuleDefinition::Agent(agent, keys) => {
+                self.push_unknown_agent_keys(&path, &agent, &keys);
+                self.insert_agent(*agent);
+            }
             ModuleDefinition::Skill(skill) => self.insert_skill(skill),
         }
     }
@@ -3165,6 +3212,59 @@ states:
     }
 
     #[test]
+    fn qualified_module_definitions_keep_their_badges_across_projects() {
+        let temp = TempDir::new().unwrap();
+        let project = project_with_pack(&temp);
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let pack = temp.path().join("acme-pack");
+        fs::create_dir(pack.join("workflows")).unwrap();
+        fs::write(
+            pack.join("workflows/fix-issue.yaml"),
+            "id: fix-issue\ninitial: done\nstates: {done: {type: final}}\n",
+        )
+        .unwrap();
+        let skills = project.join(BRUK_CONFIG_DIR).join("skills");
+        fs::create_dir(&skills).unwrap();
+        fs::write(skills.join("threat-model.md"), "Local rules").unwrap();
+
+        let modules = [review_kit()];
+        for (root, expected) in [
+            (project, ["acme", "project", "acme", "project"]),
+            (other, ["acme.review-kit"; 4]),
+        ] {
+            let catalog = BrukCatalog::load_for_project_with_modules(root, &modules);
+            assert!(catalog.validate().is_empty(), "{:?}", catalog.validate());
+            let origins = |prefix: &str| {
+                [
+                    &catalog
+                        .raw_agent(&format!("{prefix}security-reviewer"))
+                        .unwrap()
+                        .origin,
+                    &catalog
+                        .resolve_skill(&format!("{prefix}threat-model"))
+                        .unwrap()
+                        .origin,
+                    &catalog
+                        .resolve_workflow(&format!("{prefix}fix-issue"))
+                        .unwrap()
+                        .origin,
+                    &catalog
+                        .resolve_composite(&format!("{prefix}two-model-review"))
+                        .unwrap()
+                        .origin,
+                ]
+            };
+            assert_eq!(origins("").map(DefinitionOrigin::namespace), expected);
+            for origin in origins("acme.review-kit/") {
+                assert!(origin.is_installed_module());
+                assert_eq!(origin.badge_label(), "Module · Review Kit");
+            }
+            catalog.charts.freeze("acme.review-kit/fix-issue").unwrap();
+        }
+    }
+
+    #[test]
     fn later_modules_win_over_earlier_ones_and_extends_reaches_the_layer_below() {
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("repo");
@@ -3339,6 +3439,162 @@ states:
         assert_eq!(
             catalog.unloaded[4].reason,
             "'builtin' is a namespace Bruk keeps for itself"
+        );
+    }
+
+    #[test]
+    fn module_definitions_reject_ambiguous_ids_before_registration() {
+        let chart = "id: dup\ninitial: done\nstates: {done: {type: final}}\n";
+        let mut bundle = DefinitionBundle::new()
+            .with_agent("kept", "Valid")
+            .with_skill("kept", "Also valid")
+            .with_workflow("kept", chart.replace("dup", "kept"))
+            .with_composite("kept", chart.replace("dup", "kept"));
+        for _ in 0..2 {
+            bundle = bundle
+                .with_agent("dup", "Agent")
+                .with_skill("dup", "Skill")
+                .with_composite("dup", chart)
+                .with_workflow("dup", chart);
+        }
+        let catalog = BrukCatalog::builtin_with_modules(&[
+            module_definitions("team.tools", "Tools", bundle),
+            review_kit(),
+        ]);
+        assert_eq!(catalog.unloaded.len(), 4);
+        assert!(
+            catalog
+                .unloaded
+                .iter()
+                .all(|d| d.reason.contains("Duplicate") && d.id == "dup")
+        );
+        assert!(catalog.raw_agent("dup").is_none());
+        assert!(catalog.resolve_skill("dup").is_none());
+        assert!(catalog.charts.workflow("dup").is_none());
+        assert!(catalog.charts.composite("dup").is_none());
+        assert!(
+            catalog
+                .charts
+                .registry
+                .resolve("composite/team.tools/dup")
+                .is_err()
+        );
+        assert!(catalog.raw_agent("team.tools/kept").is_some());
+        assert!(catalog.resolve_skill("team.tools/kept").is_some());
+        assert!(catalog.resolve_workflow("team.tools/kept").is_some());
+        assert!(catalog.resolve_composite("team.tools/kept").is_some());
+        assert!(
+            catalog
+                .resolve_workflow("acme.review-kit/fix-issue")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn module_definitions_reject_bad_content_and_spoofed_ids_individually() {
+        let chart = "id: other\ninitial: done\nstates: {done: {type: final}}\n";
+        let broken = module_definitions(
+            "team.tools",
+            "Tools",
+            DefinitionBundle::new()
+                .with_agent("reviewer", "---\nid: reviewer\n")
+                .with_skill("bad", "---\nid: [\n---\n")
+                .with_skill("fake", "---\nid: other\n---\n")
+                .with_agent("project/planner", "No.")
+                .with_skill("a".repeat(65), "No.")
+                .with_workflow("renamed", chart)
+                .with_composite("renamed", chart)
+                .with_composite("qualified", chart.replace("other", "project/qualified"))
+                .with_workflow(
+                    "invalid",
+                    "id: invalid\ninitial: missing\nstates: {done: {type: final}}\n",
+                )
+                .with_skill("good", "Good"),
+        );
+        let catalog = BrukCatalog::builtin_with_modules(&[broken]);
+        assert_eq!(catalog.unloaded.len(), 9, "{:?}", catalog.unloaded);
+        assert!(catalog.unloaded.iter().all(|d| d.namespace == "team.tools"));
+        assert_eq!(
+            catalog.raw_agent("reviewer").unwrap().canonical_id(),
+            "builtin/reviewer"
+        );
+        assert!(catalog.resolve_skill("team.tools/good").is_some());
+        assert!(catalog.resolve_skill("other").is_none());
+        assert!(catalog.charts.workflow("other").is_none());
+        assert!(catalog.charts.composite("other").is_none());
+        assert!(
+            catalog
+                .charts
+                .registry
+                .resolve("composite/team.tools/other")
+                .is_err()
+        );
+        for invalid in [
+            "../reviewer",
+            "team.tools/a/b",
+            "Team/reviewer",
+            "team.tools/a.b",
+        ] {
+            assert!(DefinitionRef::parse(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn module_definitions_use_the_same_namespace_guards_for_markdown_and_charts() {
+        let temp = TempDir::new().unwrap();
+        let config = temp.path().join(BRUK_CONFIG_DIR);
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join(BRUK_MANIFEST_FILE),
+            "modules:\n  - {name: acme, source: {path: .}}\n  - {name: acme.review-kit, source: {path: .}}\n",
+        ).unwrap();
+        // Dots are valid in installed module IDs, but invalid in pack names.
+        let collision = |namespace| {
+            module_definitions(
+                namespace,
+                "Collision",
+                DefinitionBundle::new()
+                    .with_skill("bad", "No.")
+                    .with_workflow(
+                        "bad",
+                        "id: bad\ninitial: done\nstates: {done: {type: final}}\n",
+                    ),
+            )
+        };
+        let catalog = BrukCatalog::load_for_project_with_modules(
+            temp.path(),
+            &[
+                review_kit(),
+                collision("project"),
+                collision("builtin"),
+                collision("acme"),
+                collision("acme.review-kit"),
+            ],
+        );
+        assert_eq!(catalog.installed_modules, ["acme.review-kit"]);
+        assert!(catalog.resolve_skill("bad").is_none());
+        assert!(catalog.charts.workflow("bad").is_none());
+        assert!(
+            catalog
+                .resolve_skill("acme.review-kit/threat-model")
+                .is_some()
+        );
+        assert!(
+            catalog
+                .resolve_workflow("acme.review-kit/fix-issue")
+                .is_some()
+        );
+        assert!(
+            catalog
+                .resolve_composite("acme.review-kit/two-model-review")
+                .is_some()
+        );
+        assert_eq!(
+            catalog
+                .unloaded
+                .iter()
+                .filter(|d| d.kind == UnloadedKind::Module)
+                .count(),
+            4
         );
     }
 

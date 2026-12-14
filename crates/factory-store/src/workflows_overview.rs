@@ -553,7 +553,8 @@ pub(crate) fn reload_catalogs_for_modules() {
                             }
                         })
                     })
-                })
+                });
+                crate::chart_editor::refresh_registry();
             });
         },
     );

@@ -256,6 +256,13 @@ impl DefinitionsManifest {
         for kind in DefinitionKind::ALL {
             let mut listed: BTreeSet<&str> =
                 self.of_kind(kind).iter().map(String::as_str).collect();
+            if listed.len() != self.of_kind(kind).len()
+                || listed.iter().any(|id| !is_definition_id(id))
+            {
+                return invalid(format!(
+                    "module `{module}` lists an invalid or repeated {kind} id"
+                ));
+            }
             let mut seen = BTreeSet::new();
             for source in returned.map_or(&[][..], |bundle| bundle.of_kind(kind)) {
                 let id = source.id.as_str();

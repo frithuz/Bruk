@@ -48,6 +48,23 @@ definitions, each once. An ID contains 1 to 64 lowercase letters, digits, `-` or
 workflow or composite must have a root `id` matching the bundle ID. One ID may name one
 definition of each kind.
 
+## Sending definitions from a local package
+
+List the local IDs under `manifest.contributions.definitions` in `module.json`. For example,
+`{"skills":["notes"]}` declares one skill. The Rust SDK sends the text from your bundle.
+If you implement the [protocol](protocol.md) yourself, return the corresponding `definitions`
+object in the result of `module.init`. Send the complete file text in `source`.
+
+```json
+{"definitions":{"skills":[{"id":"notes","source":"Keep a list of findings."}]}}
+```
+
+The four lists are `agents`, `composites`, `workflows` and `skills`. Omit empty lists.
+Bruk rejects the registration if a list name is unknown or an ID is missing, repeated or
+undeclared. Each project then checks the files when loading its catalog. Check the project's
+definition diagnostics for invalid content or a chart ID that disagrees with the declaration.
+Updating, disabling or removing the module refreshes the available definitions in each project.
+
 ## Calling a bundled chart
 
 Contribute a complete [statechart](../workflows/statecharts.md) with states, transitions

@@ -1,4 +1,5 @@
 //! Run the same module in-process and over the SDK's real stdio transport.
+mod definitions;
 mod process;
 mod views;
 mod window;
@@ -48,6 +49,7 @@ fn main() {
             eprintln!("wire-only {PICKED}");
             return factory_module_sdk::run(Services).unwrap();
         }
+        "definitions-peer" => return factory_module_sdk::run(definitions::Kit).unwrap(),
         "process-peer" => return factory_module_sdk::run(process::Probe).unwrap(),
         "views-peer" => return factory_module_sdk::run(views::Probe).unwrap(),
         "window-peer" => return factory_module_sdk::run(window::Probe).unwrap(),
@@ -57,6 +59,7 @@ fn main() {
     // nextest discovers tests separately before launching each by name.
     let tests: &[(&str, fn())] = &[
         ("native_service_parity", service_parity),
+        ("native_definition_parity", definitions::parity),
         ("native_view_parity", views::parity),
         ("native_window_parity", window::parity),
         ("native_process_parity", process::parity),

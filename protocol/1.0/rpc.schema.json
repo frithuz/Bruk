@@ -87,6 +87,13 @@
         }
       }
     },
+    "definitionSources": {
+      "type": "array", "uniqueItems": true,
+      "items": {
+        "type": "object", "required": ["id", "source"],
+        "properties": {"id": {"$ref": "manifest.schema.json#/$defs/definitionId"}, "source": {"type": "string"}}
+      }
+    },
     "initResult": {
       "type": "object",
       "properties": {
@@ -94,10 +101,12 @@
         "commands": {"type": "boolean"},
         "views": {"type": "boolean"},
         "definitions": {
-          "type": ["object", "null"],
-          "additionalProperties": {
-            "type": "array",
-            "items": {"type": "object", "required": ["id", "source"], "properties": {"id": {"type": "string"}, "source": {"type": "string"}}}
+          "type": ["object", "null"], "additionalProperties": false,
+          "properties": {
+            "agents": {"$ref": "#/$defs/definitionSources"},
+            "composites": {"$ref": "#/$defs/definitionSources"},
+            "workflows": {"$ref": "#/$defs/definitionSources"},
+            "skills": {"$ref": "#/$defs/definitionSources"}
           }
         },
         "agent_providers": {

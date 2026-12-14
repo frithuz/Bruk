@@ -176,7 +176,16 @@ impl Catalog {
             registry,
             ..Default::default()
         };
-        catalog.bundle(builtins, DefinitionOrigin::BuiltIn);
+        for kind in [DefinitionKind::Workflow, DefinitionKind::Composite] {
+            for source in builtins.of_kind(kind) {
+                catalog.bundle_item(
+                    kind,
+                    &DefinitionOrigin::BuiltIn,
+                    &source.id,
+                    Ok(&source.source),
+                );
+            }
+        }
         let dir = root.map(|p| p.join(BRUK_CONFIG_DIR));
         let manifest = dir
             .as_deref()
@@ -198,10 +207,8 @@ impl Catalog {
             })
             .unwrap_or_default();
         let mut namespaces: BTreeSet<_> = manifest
-            .modules
-            .iter()
-            .map(|m| m.name.as_str())
-            .chain(["project", "builtin"])
+            .pack_namespaces()
+            .chain([crate::PROJECT_NAMESPACE, crate::BUILTIN_NAMESPACE])
             .collect();
         for module in modules {
             let id = module.module_id.as_str();
@@ -209,13 +216,15 @@ impl Catalog {
                 catalog.problem(id.into(), "Definition namespace is already in use".into());
                 continue;
             }
-            catalog.bundle(
-                &module.bundle,
-                DefinitionOrigin::InstalledModule {
-                    module_id: id.into(),
-                    module_name: module.module_name.clone(),
-                },
-            );
+            let origin = DefinitionOrigin::InstalledModule {
+                module_id: id.into(),
+                module_name: module.module_name.clone(),
+            };
+            for kind in [DefinitionKind::Workflow, DefinitionKind::Composite] {
+                for (id, source) in module.sources(kind) {
+                    catalog.bundle_item(kind, &origin, id, source);
+                }
+            }
         }
         if let (Some(root), Some(dir)) = (root, dir) {
             for pack in &manifest.modules {
@@ -292,14 +301,19 @@ impl Catalog {
         self.diagnostics.push(problem(subject, message));
     }
 
-    fn bundle(&mut self, bundle: &DefinitionBundle, origin: DefinitionOrigin) {
-        for kind in [DefinitionKind::Workflow, DefinitionKind::Composite] {
-            for def in bundle.of_kind(kind) {
-                let subject = origin.display_path(kind.folder(), &format!("{}.yaml", def.id));
-                if let Err(message) = self.add(kind, &def.source, origin.clone(), Some(&def.id)) {
-                    self.refused(kind, &origin, &def.id, subject, message);
-                }
-            }
+    fn bundle_item(
+        &mut self,
+        kind: DefinitionKind,
+        origin: &DefinitionOrigin,
+        id: &str,
+        source: Result<&str, crate::CatalogError>,
+    ) {
+        let result = source
+            .map_err(|e| e.to_string())
+            .and_then(|raw| self.add(kind, raw, origin.clone(), Some(id)));
+        if let Err(message) = result {
+            let subject = origin.display_path(kind.folder(), &format!("{id}.yaml"));
+            self.refused(kind, origin, id, subject, message);
         }
     }
 

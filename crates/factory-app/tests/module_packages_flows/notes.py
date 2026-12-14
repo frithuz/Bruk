@@ -69,7 +69,10 @@ for line in sys.stdin:
     if method == "module.hello":
         reply["result"] = hello
     elif method == "module.init":
-        reply["result"] = {"commands": True, "views": True, "settings_pane": True}
+        if "definitions" in hello["manifest"]["contributions"]:
+            reply["result"] = {"definitions": json.loads(Path("definitions.json").read_text(encoding="utf8"))}
+        else:
+            reply["result"] = {"commands": True, "views": True, "settings_pane": True}
     elif method == "settings.settings_schema":
         items = [
             {"item": "field", "id": "note", "label": "Note", "kind": {"type": "text"}},

@@ -616,3 +616,163 @@ fn failed_and_invalid_external_renders_can_be_retried_in_their_card() {
     app.press("id:wf-tab-diff").unwrap();
     app.wait_for("id:wf-run-diff-toggle-all").unwrap();
 }
+
+fn notes_definitions(source: &Path, version: &str, period: &str) {
+    use factory_module_api::definitions::DefinitionBundle;
+
+    let definitions = DefinitionBundle::new()
+        .with_agent(
+            "scribe",
+            "---\nname: Note taker\nprovider: claude\n---\nRecord decisions.\n",
+        )
+        .with_skill("minutes", "End with a list of action items.\n")
+        .with_composite(
+            "summarize",
+            r#"id: summarize
+initial: Write
+states:
+  Write:
+    invoke:
+      id: write
+      src: bruk.agent
+      input:
+        agent: acme.notes/scribe
+        skills: [acme.notes/minutes]
+        prompt: Write the minutes.
+      onDone: {target: done}
+  done: {type: final}
+"#,
+        )
+        .with_workflow(
+            period,
+            format!(
+                r#"id: {period}
+meta: {{bruk: {{name: Notes for the {period}}}}}
+initial: Summarize
+states:
+  Summarize:
+    invoke: {{id: summarize, src: composite/acme.notes/summarize, onDone: {{target: done}}}}
+  done: {{type: final}}
+"#
+            ),
+        );
+
+    let mut package = notes_package();
+    package["entrypoint"] = json!("notes");
+    package["manifest"]["version"] = json!(version);
+    package["manifest"]["capabilities"] = json!([]);
+    package["manifest"]["contributions"] = json!({"definitions": definitions.manifest()});
+    fs::create_dir_all(source).unwrap();
+    fs::write(source.join("module.json"), package.to_string()).unwrap();
+    fs::write(
+        source.join("definitions.json"),
+        json!(definitions).to_string(),
+    )
+    .unwrap();
+    write_fake_cli(
+        source,
+        "notes",
+        include_str!("module_packages_flows/notes.py"),
+    );
+}
+
+const SUMMARIZE: &str = "id:wfe-add-composite/acme.notes/summarize";
+
+fn check_notes_catalogs(app: &mut App, period: Option<&str>) {
+    for (id, name) in [(1, "alpha"), (2, "beta")] {
+        let workflows = format!("id:sidebar-workflows-{id}");
+        if !app.screen().matches(&workflows).unwrap() {
+            app.press(&format!("role:treeitem[{name}]")).unwrap();
+        }
+        app.press(&workflows).unwrap();
+        let count = if period.is_some() { 3 } else { 2 };
+        app.wait_for_within(&format!("{name} · {count} workflows · 0 running"), WAIT)
+            .unwrap();
+        assert!(app.shows("Built-in"));
+        if let Some(period) = period {
+            let row = format!("id:wfo-row-{period}");
+            app.wait_for(&format!("{row}-origin >> text:Module · Notes"))
+                .unwrap();
+            app.press(&row).unwrap();
+            app.press("id:wfo-inspector-edit").unwrap();
+            app.wait_for(SUMMARIZE).unwrap();
+            // Validation visits the composite and checks its qualified agent and skill.
+            app.press("id:wfe-header-validate").unwrap();
+            app.wait_for("text:/^0 errors/").unwrap();
+            app.press("id:wfe-header-back").unwrap();
+        } else {
+            assert!(!app.shows("Module · Notes"));
+        }
+        app.press(&format!("id:sidebar-chats-{id}")).unwrap();
+        app.press("id:chat-new-agent").unwrap();
+        app.wait_for("role:option[No agent]").unwrap();
+        let agent = "role:option[Note taker (Module · Notes)]";
+        assert_eq!(app.screen().matches(agent).unwrap(), period.is_some());
+        app.press("role:option[No agent]").unwrap();
+    }
+}
+
+#[test]
+fn external_definitions_follow_replacement_disable_and_removal_in_every_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let db = factory_core::ProjectDatabase::open(home.join("factory.db")).unwrap();
+    for name in ["alpha", "beta"] {
+        let project = home.join(name);
+        fs::create_dir(&project).unwrap();
+        db.register_project(name, project, "main", "").unwrap();
+    }
+    let source = home.join("download");
+    notes_definitions(&source, "1.2.0", "day");
+    let mut app = modules(home);
+    app.on_pick_paths(vec![source.clone()]).unwrap();
+    app.press(INSTALL).unwrap();
+    app.wait_for_within(APPROVE, WAIT).unwrap();
+    assert!(app.shows("Agents: scribe · Composites: summarize · Workflows: day · Skills: minutes"));
+    app.press(APPROVE).unwrap();
+    app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    check_notes_catalogs(&mut app, Some("day"));
+
+    notes_definitions(&source, "1.3.0", "week");
+    app.press_key("mod+,").unwrap();
+    app.wait_for(REPLACE).unwrap();
+    app.on_pick_paths(vec![source]).unwrap();
+    app.press(REPLACE).unwrap();
+    app.wait_for_within("1.3.0", WAIT).unwrap();
+    app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    check_notes_catalogs(&mut app, Some("week"));
+
+    // An open editor must stop offering the composite as soon as the package is off.
+    app.press("id:sidebar-workflows-2").unwrap();
+    app.press("id:wfo-row-fix-issue").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for(SUMMARIZE).unwrap();
+    app.press_key("mod+,").unwrap();
+    app.wait_for(SWITCH).unwrap();
+    app.press(SWITCH).unwrap();
+    app.wait_for_within("id:prefs-module-acme-notes-off", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(!app.screen().matches(SUMMARIZE).unwrap());
+    app.press("id:wfe-header-back").unwrap();
+    check_notes_catalogs(&mut app, None);
+
+    app.press_key("mod+,").unwrap();
+    app.wait_for(SWITCH).unwrap();
+    app.press(SWITCH).unwrap();
+    app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    check_notes_catalogs(&mut app, Some("week"));
+
+    app.press_key("mod+,").unwrap();
+    app.wait_for(UNINSTALL).unwrap();
+    app.press(UNINSTALL).unwrap();
+    app.press("id:prefs-module-acme-notes-confirm-uninstall")
+        .unwrap();
+    app.wait_for_gone(ROW, WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    check_notes_catalogs(&mut app, None);
+}

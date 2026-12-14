@@ -65,6 +65,11 @@ fn checked_manifest<'de, D: serde::Deserializer<'de>>(
 ) -> Result<ModuleManifest, D::Error> {
     use serde::de::Error;
     let raw = serde_json::Value::deserialize(input)?;
+    if let Some(groups) = raw.pointer("/contributions/definitions")
+        && !registration::definition_groups(groups)
+    {
+        return Err(D::Error::custom("invalid module definition groups"));
+    }
     let manifest = ModuleManifest::deserialize(&raw).map_err(D::Error::custom)?;
     if let Some(requests) = raw.get("capabilities").and_then(|v| v.as_array()) {
         for (request, capability) in requests.iter().zip(&manifest.capabilities) {

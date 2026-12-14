@@ -68,7 +68,7 @@ and other sessions to proceed.
 3. Bruk sends the selection and host information in
    [module.init](../../protocol/1.0/examples/init.json). Check the selection before initializing
    once and using services. Return the [registration](../../protocol/1.0/examples/init-result.json)
-   with descriptors by kind, booleans for handlers and the optional definition bundle. Omitted
+   with descriptors by kind, booleans for handlers and the optional [definition bundle](definitions.md#sending-definitions-from-a-local-package). Omitted
    lists are empty and omitted flags are false. Bruk checks every ID against the manifest,
    rejects collisions and publishes the whole registration together.
 

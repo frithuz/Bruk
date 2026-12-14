@@ -244,3 +244,91 @@ fn unsupported_versions_mismatched_work_and_corruption_cannot_resume() {
         Status::Done
     );
 }
+
+#[test]
+fn saved_module_run_keeps_both_charts_and_requires_the_original_operation() {
+    use factory_module_api::{ModuleId, StepTypeId, steps::StepTypeDescriptor};
+    use factory_workflows::ModuleDefinitions;
+
+    let register = |registry: &mut Registry, provider: &'static str| {
+        registry
+            .module(
+                ModuleId::from_static(provider),
+                &StepTypeDescriptor::new(StepTypeId::from_static("post"), "Post", "P"),
+                &[],
+            )
+            .unwrap();
+    };
+    let catalog = |provider| {
+        let workflow = r#"
+id: publish
+initial: review
+states:
+  review:
+    invoke: {id: check, src: composite/acme.pack/review, onDone: {target: done}}
+  done: {type: final}
+output: {publisher: PROVIDER}
+"#;
+        let composite = r#"
+id: review
+initial: wait
+states:
+  wait:
+    invoke: {id: approve, src: bruk.gate, onDone: {target: post}}
+  post:
+    invoke: {id: send, src: module/PROVIDER/post, onDone: {target: done}}
+  done: {type: final}
+"#;
+        let pack = ModuleDefinitions::new(
+            ModuleId::from_static("acme.pack"),
+            "Publishing",
+            DefinitionBundle::new()
+                .with_workflow("publish", workflow.replace("PROVIDER", provider))
+                .with_composite("review", composite.replace("PROVIDER", provider)),
+        );
+        let mut live = Registry::default();
+        register(&mut live, provider);
+        Catalog::load(None, &DefinitionBundle::new(), &[pack], live)
+    };
+    let original = catalog("acme.original");
+    let frozen = original.freeze("acme.pack/publish").unwrap();
+    let session = Session::start(frozen, &original.registry, "run.9", json!({}), 0).unwrap();
+    let gate = &session.execution.pending()[0];
+    let saved = Checkpoint::capture(&session, HostState::default()).unwrap();
+    let saved: Checkpoint = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let mut changed = catalog("acme.other");
+    let replacement = changed.freeze("acme.pack/publish").unwrap();
+    assert_ne!(saved.frozen().digest, replacement.digest);
+    let Err(error) = saved.restore(&changed.registry) else {
+        panic!("another module providing post must not replace the saved operation");
+    };
+    assert!(
+        error.contains("unavailable") && error.contains("module/acme.original/post"),
+        "{error}"
+    );
+
+    register(&mut changed.registry, "acme.original");
+    let mut live = Registry::default();
+    register(&mut live, "acme.original");
+    let gate_id = gate.gate_id().unwrap();
+    let answer = GateAnswer::Approve { note: None };
+    // Resume with the replacement installed and with the pack removed entirely.
+    for registry in [&changed.registry, &live] {
+        let mut restored = saved.restore(registry).unwrap();
+        assert_eq!(restored.execution.pending(), std::slice::from_ref(gate));
+        restored
+            .apply(gate.answer_gate(&gate_id, &answer, &[]).unwrap())
+            .unwrap();
+        let post = &restored.execution.pending()[0];
+        assert_eq!(post.src, "module/acme.original/post");
+        restored
+            .apply(Event::Completed(post.id.clone(), json!({})))
+            .unwrap();
+        assert_eq!(restored.execution.status(), Status::Done);
+        assert_eq!(
+            restored.execution.output(),
+            Some(&json!({"publisher":"acme.original"}))
+        );
+    }
+}

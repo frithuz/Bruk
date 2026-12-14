@@ -26,6 +26,19 @@ for (const name of ["hello", "init"]) {
   check(name, result, reply.result);
   check(name, result, { ...reply.result, manifest: {}, settings_pane: "yes" }, false);
 }
+const registration = ajv.getSchema(`${schema.$id}#/$defs/initResult`);
+const source = { id: "review", source: "Keep notes." };
+check("bundle", registration, {
+  definitions: { agents: [source], composites: [source], workflows: [source], skills: [source] },
+});
+for (const definitions of [
+  { skils: [source] },
+  { skills: [source, source] },
+  { skills: [{ ...source, id: "acme.kit/review" }] },
+  { skills: [{ ...source, source: 42 }] },
+]) {
+  check("invalid bundle", registration, { definitions }, false);
+}
 check("contributions", manifest, json("examples/contributions.json"));
 check("invalid contributions", manifest, json("examples/invalid-contributions.json"), false);
 for (const file of ["requests.ndjson", "invalid.ndjson"]) {

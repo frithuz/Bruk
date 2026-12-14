@@ -387,3 +387,38 @@ fn an_approved_installation_never_starts_implicitly_or_displaces_a_test_module()
     host.shutdown();
     assert!(!notes.directory.join("started").exists());
 }
+
+#[test]
+fn bad_definition_bundles_do_not_publish_partial_registrations() {
+    let root = tempdir().unwrap();
+    let host = empty_host(&root);
+    let ok = install(&host, fixture("acme.good", false).path());
+    approve(&host, &ok);
+    let notes = json!({"id": "notes", "source": "Take notes."});
+    let other = json!({"id":"other","source":"private source"});
+    let invalid = [
+        json!({"skills":[]}),
+        json!({"skills":[notes,other]}),
+        json!({"skills":[notes,{"id":"notes","source":"private source"}]}),
+        json!({"skills":[notes],"skils":[other]}),
+        json!({"skills":[["notes","private source"]]}),
+        json!({"skills":[{"id":"notes","source":{"text":"private source"}}]}),
+    ];
+    for (i, definitions) in invalid.iter().enumerate() {
+        let source = fixture(&format!("acme.bad{i}"), false);
+        let handlers = json!({"settings_pane":true, "definitions":definitions});
+        fs::write(source.path().join("handlers.json"), handlers.to_string()).unwrap();
+        approve(&host, &install(&host, source.path()));
+    }
+    rescan(&host, invalid.len() + 1);
+    for i in 0..invalid.len() {
+        let id = format!("acme.bad{i}");
+        let package = status(&host, &id);
+        assert!(!package.running);
+        assert!(!package.error.unwrap().contains("private source"));
+        assert!(host.module_settings_schema(&id).is_err());
+    }
+    assert!(host.module_settings_schema("acme.good").is_ok());
+    assert_eq!(host.definitions().len(), 1);
+    assert_eq!(host.definitions()[0].0.id.as_str(), "acme.good");
+}
