@@ -437,52 +437,20 @@ jobs:
         run: |
           keychain_path="${RUNNER_TEMP}/signing.keychain-db"
           dmg_stage="${RUNNER_TEMP}/dmg-stage"
-          dmg_rw="${RUNNER_TEMP}/Bruk-rw.dmg"
-          dmg_mount="${RUNNER_TEMP}/dmg-mount"
           dmg="dist/Bruk-${RELEASE_TAG}-macos-arm64.dmg"
 
-          rm -rf "$dmg_stage" "$dmg_mount" "$dmg_rw" "$dmg"
-          mkdir -p "$dmg_stage" "$dmg_mount" dist
+          rm -rf "$dmg_stage"
+          rm -f "$dmg"
+          mkdir -p "$dmg_stage" dist
           ditto ".nsh/out/Bruk.app" "$dmg_stage/Bruk.app"
           ln -s /Applications "$dmg_stage/Applications"
           bash scripts/make-dmg-volume-icon.sh "assets/icon.png" "$dmg_stage/.VolumeIcon.icns"
 
-          # Create a temporary read-write image to set the volume's custom-icon flag, then
-          # convert to read-only UDZO UDIF so the DMG embeds a checksum verified on mount.
-          hdiutil create \
-            -volname "Bruk" \
-            -srcfolder "$dmg_stage" \
-            -ov \
-            -format UDRW \
-            "$dmg_rw"
-
-          hdiutil attach "$dmg_rw" \
-            -readwrite \
-            -noverify \
-            -noautoopen \
-            -nobrowse \
-            -mountpoint "$dmg_mount"
-
-          xcrun SetFile -a C "$dmg_mount"
-          xcrun SetFile -a V "$dmg_mount/.VolumeIcon.icns"
-
-          detached=0
-          for _ in 1 2 3 4 5; do
-            if hdiutil detach "$dmg_mount"; then
-              detached=1
-              break
-            fi
-            sleep 2
-          done
-          if [ "$detached" -ne 1 ]; then
-            hdiutil detach "$dmg_mount" -force
-          fi
-
-          hdiutil convert "$dmg_rw" \
-            -format UDZO \
-            -imagekey zlib-level=9 \
-            -ov \
-            -o "$dmg"
+          # diskutil copies the staging folder's Finder flags to the volume root. Set the
+          # custom icon before creating the checksummed, read-only DMG to avoid a writable mount.
+          xcrun SetFile -a C "$dmg_stage"
+          xcrun SetFile -a V "$dmg_stage/.VolumeIcon.icns"
+          diskutil image create from --format UDZO --volumeName Bruk "$dmg_stage" "$dmg"
 
           codesign --force --timestamp \
             --sign "$SIGNING_IDENTITY" \
@@ -539,7 +507,8 @@ jobs:
           xcrun stapler validate -v "$dmg"
           codesign --verify --verbose=2 "$dmg"
           spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
-          hdiutil imageinfo -checksum "$dmg"
+          # diskutil reports the embedded checksum. hdiutil verify recomputes it from the image.
+          diskutil image info "$dmg"
           hdiutil verify -nocache "$dmg"
 
           (cd dist && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
@@ -577,13 +546,9 @@ jobs:
       - name: Clean up signing materials
         if: always()
         run: |
-          hdiutil detach "${RUNNER_TEMP}/dmg-mount" -force 2>/dev/null || true
           security delete-keychain "${RUNNER_TEMP}/signing.keychain-db" 2>/dev/null || true
-          rm -rf \
-            "${RUNNER_TEMP}/dmg-stage" \
-            "${RUNNER_TEMP}/dmg-mount"
+          rm -rf "${RUNNER_TEMP}/dmg-stage"
           rm -f \
-            "${RUNNER_TEMP}/Bruk-rw.dmg" \
             "${RUNNER_TEMP}/cert.p12" \
             "${RUNNER_TEMP}/AuthKey.p8" \
             "${RUNNER_TEMP}/updater.secret" \
