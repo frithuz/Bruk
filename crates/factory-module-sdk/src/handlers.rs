@@ -60,15 +60,29 @@ impl Handlers {
 
     pub(crate) fn dispatch(
         &self,
-        _ctx: &ModuleContext,
-        peer: &Peer,
+        ctx: &ModuleContext,
+        _peer: &Peer,
         method: &str,
         params: Value,
         _cancel: &CancelToken,
     ) -> Result<Value, RpcError> {
-        if method.starts_with("callback.") {
-            return peer.callbacks().dispatch(method, params);
+        let pane = || self.settings.as_ref().ok_or_else(RpcError::unknown);
+        match method {
+            "settings.settings_schema" => {
+                let schema = pane()?
+                    .settings_schema(ctx)
+                    .map_err(|e| RpcError::typed(&e))?;
+                serde_json::to_value(schema).map_err(|_| RpcError::protocol())
+            }
+            "settings.validate_settings" => {
+                let values = serde_json::from_value(params["values"].clone())
+                    .map_err(|_| RpcError::invalid())?;
+                let problems = pane()?
+                    .validate_settings(ctx, &values)
+                    .map_err(|e| RpcError::typed(&e))?;
+                serde_json::to_value(problems).map_err(|_| RpcError::protocol())
+            }
+            _ => Err(RpcError::unknown()),
         }
-        Err(RpcError::unknown())
     }
 }

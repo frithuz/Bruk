@@ -2,6 +2,8 @@
 //! module use the same [API](api). Reserve stdin and stdout for the protocol.
 
 mod handlers;
+mod http;
+mod services;
 
 use std::{
     collections::HashSet,
@@ -94,13 +96,17 @@ impl Session {
     }
 
     fn dispatch(&self, peer: &Peer, method: &str, params: Value, cancel: &CancelToken) -> Reply {
+        // Downloads can call back during init, when the phase is write-locked.
+        if method.starts_with("callback.") {
+            return peer.callbacks().dispatch(method, params);
+        }
         match method {
             "module.hello" | "module.init" => {
                 let mut phase = self.phase.try_write().map_err(|_| RpcError::invalid())?;
                 if matches!(*phase, Phase::Ready(_) | Phase::Closed(_)) {
                     return Err(RpcError::invalid());
                 }
-                let reply = guarded(|| self.start(&mut phase, method, params, cancel));
+                let reply = guarded(|| self.start(peer, &mut phase, method, params, cancel));
                 if let Err(error) = &reply {
                     let _ = self.close(&mut phase, Err(error.clone()));
                     peer.close_after_replies();
@@ -125,12 +131,36 @@ impl Session {
                     return Err(RpcError::invalid());
                 };
                 let (ctx, handlers) = active.as_ref();
+                let mut params = params;
+                let scoped;
+                let ctx = if let Some(handle) = params
+                    .as_object_mut()
+                    .and_then(|p| p.remove("pick_context"))
+                {
+                    let id = handle
+                        .as_u64()
+                        .filter(|id| (1..=factory_module_protocol::MAX_ID).contains(id))
+                        .ok_or_else(RpcError::invalid)?;
+                    let services = services::install(peer, ctx.services().clone(), Some(id));
+                    scoped =
+                        ModuleContext::new(ctx.module_id().clone(), ctx.host().clone(), services);
+                    &scoped
+                } else {
+                    ctx
+                };
                 handlers.dispatch(ctx, peer, method, params, cancel)
             }
         }
     }
 
-    fn start(&self, phase: &mut Phase, method: &str, params: Value, cancel: &CancelToken) -> Reply {
+    fn start(
+        &self,
+        peer: &Peer,
+        phase: &mut Phase,
+        method: &str,
+        params: Value,
+        cancel: &CancelToken,
+    ) -> Reply {
         match (method, &mut *phase) {
             (
                 "module.hello",
@@ -184,8 +214,9 @@ impl Session {
                     return Err(RpcError::cancelled());
                 }
                 let manifest = manifest.clone();
-                let ctx =
-                    ModuleContext::new(manifest.id.clone(), init.host, HostServices::unavailable());
+                let services = services::install(peer, HostServices::unavailable(), None)
+                    .with_http(Arc::new(http::Http(peer.clone())));
+                let ctx = ModuleContext::new(manifest.id.clone(), init.host, services);
                 *phase = Phase::Initializing;
                 self.module.init(&ctx).map_err(|e| RpcError::typed(&e))?;
                 let (handlers, registration) = Handlers::collect(&*self.module, &init.selected)?;
@@ -264,10 +295,13 @@ mod tests {
             );
             let mut phase = session.phase.write().unwrap();
             let cancel = CancelToken::new();
+            let peer = Peer::start(io::empty(), io::sink(), |_, _, _, _| {
+                Err(RpcError::unknown())
+            });
             let offer = Offer::default();
             let hello: Hello = serde_json::from_value(
                 session
-                    .start(&mut phase, "module.hello", json!(offer), &cancel)
+                    .start(&peer, &mut phase, "module.hello", json!(offer), &cancel)
                     .unwrap(),
             )
             .unwrap();
@@ -276,7 +310,7 @@ mod tests {
                 host: api::HostInfo::new("1"),
             };
             let result = session
-                .start(&mut phase, "module.init", json!(init), &cancel)
+                .start(&peer, &mut phase, "module.init", json!(init), &cancel)
                 .map(|_| ());
             let error = session.close(&mut phase, result).unwrap_err();
             assert_eq!(

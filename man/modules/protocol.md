@@ -113,6 +113,18 @@ and `ui_refresh`. Bruk identifies the module from the connection. A credential r
 doesn't grant access. A session environment token is an opaque string. Passing one to a process
 doesn't grant permission to read the environment.
 
+For project calls Bruk can supply a `pick_context` handle in the contribution parameters.
+Pass that handle as `context` with the `reference` in `host.secrets.get_picked`. Omit it for a
+global selection. Bruk checks the selection in that operation's context and retires the handle
+when the call or session ends. Sending a project ID cannot confer access.
+
+For `host.http.get` and `host.http.send`, put the API request under `request`. Body bytes
+are JSON arrays of integers. Allow for the encoded response size within the 8 MiB frame.
+For larger transfers use `host.http.download_file` with a `request` containing the URL and
+absolute `destination` under the module's data or cache directory, and a `progress` handle
+beside `request`. Bruk streams to disk, checks redirects and verifies the download before
+replacing the destination. Acknowledge each `callback.progress` with a null result.
+
 Use positive integer handles scoped to a connection, resource type and owner. Never reassign or
 persist them. The caller supplies callback handles for progress, sign-in, step logs or exit.
 Return `callback.progress`, `callback.sign_in`, `callback.step_log` or `callback.exit` requests

@@ -8,7 +8,7 @@
     "jsonrpc": {"const": "2.0"},
     "id": {"$ref": "#/$defs/id"},
     "method": {"type": "string"},
-    "params": {"type": "object"},
+    "params": {"type": "object", "properties": {"pick_context": {"$ref": "#/$defs/id"}}},
     "result": true,
     "error": {
       "type": "object",
@@ -254,7 +254,7 @@
         },
         {
           "properties": {
-            "method": {"enum": ["host.http.get", "host.http.send", "host.http.download_file"]},
+            "method": {"enum": ["host.http.get", "host.http.send"]},
             "params": {
               "type": "object", "required": ["request"],
               "properties": {
@@ -265,14 +265,29 @@
         },
         {
           "properties": {
-            "method": {"const": "host.secrets.get_picked"},
-            "params": {"type": "object", "required": ["reference"], "properties": {"reference": {"type": "string"}}}
+            "method": {"const": "host.http.download_file"},
+            "params": {
+              "type": "object", "required": ["request", "progress"],
+              "properties": {
+                "request": {
+                  "type": "object", "required": ["url", "destination"],
+                  "properties": {"url": {"type": "string"}, "destination": {"type": "string"}}
+                },
+                "progress": {"$ref": "#/$defs/id"}
+              }
+            }
           }
         },
         {
           "properties": {
-            "method": {"enum": ["host.secrets.get", "host.secrets.set", "host.secrets.delete"]},
-            "params": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "value": {"type": "string"}, "label": {"type": "string"}}}
+            "method": {"const": "host.secrets.get_picked"},
+            "params": {"type": "object", "required": ["reference"], "properties": {"reference": {"type": "string"}, "context": {"$ref": "#/$defs/id"}}}
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["host.secrets.get", "host.secrets.delete"]},
+            "params": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}
           }
         },
         {
@@ -300,11 +315,73 @@
         },
         {
           "properties": {
+            "method": {"const": "host.secrets.set"},
+            "params": {
+              "type": "object", "required": ["name", "label", "value"],
+              "properties": {"name": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "host.storage.create_temp_dir"},
+            "params": {
+              "type": "object", "required": ["prefix"],
+              "properties": {"prefix": {"type": "string"}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "host.log.log"},
+            "params": {
+              "type": "object", "required": ["level", "target", "message"],
+              "properties": {"level": {"enum": ["error", "warn", "info", "debug", "trace"]}, "target": {"type": "string"}, "message": {"type": "string"}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "host.notifications.notify"},
+            "params": {
+              "type": "object", "required": ["notification"],
+              "properties": {"notification": {"type": "object", "required": ["dedupe_key", "title", "body"]}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "host.notifications.clear"},
+            "params": {
+              "type": "object", "required": ["dedupe_key"],
+              "properties": {"dedupe_key": {"type": "string"}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "host.ui_refresh.refresh_view"},
+            "params": {
+              "type": "object", "required": ["view"],
+              "properties": {"view": {"type": "string"}}
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {"const": "host.workspace.step_output"},
+            "params": {
+              "type": "object", "required": ["step"],
+              "properties": {"step": {"type": "integer", "minimum": 0}}
+            }
+          }
+        },
+        {
+          "properties": {
             "method": {"enum": [
               "host.process.login_shell_path", "host.storage.data_dir", "host.storage.cache_dir",
-              "host.storage.create_temp_dir", "host.log.log", "host.notifications.notify",
-              "host.notifications.clear", "host.ui_refresh.refresh_view", "host.workspace.selected_project",
-              "host.workspace.active_run", "host.workspace.selected_step", "host.workspace.step_output", "host.workspace.run_diff"
+              "host.workspace.selected_project", "host.workspace.active_run",
+              "host.workspace.selected_step", "host.workspace.run_diff"
             ]}
           }
         }

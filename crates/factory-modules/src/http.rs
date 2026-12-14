@@ -8,7 +8,6 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
-    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -496,9 +495,8 @@ impl HostHttpService {
             Some(checksum) => Some(Verifier::new(checksum)?),
             None => None,
         };
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(io_error)?;
-        }
+        let parent = destination.parent().expect("a file inside module storage");
+        fs::create_dir_all(parent).map_err(io_error)?;
         let (final_url, response) = self.open(
             record,
             &request.url,
@@ -528,7 +526,12 @@ impl HostHttpService {
             });
         }
 
-        let part = part_path(&destination);
+        // Never follow a pre-existing .part symlink or share a partial file
+        // with another download. Dropping the tempfile cleans up any failure.
+        let mut part = tempfile::Builder::new()
+            .suffix(".part")
+            .tempfile_in(parent)
+            .map_err(io_error)?;
         let phase = format!(
             "Downloading {}",
             destination.file_name().map_or_else(
@@ -536,63 +539,48 @@ impl HostHttpService {
                 |name| name.to_string_lossy().into_owned()
             )
         );
-        let streamed = stream_to_file(
+        let bytes = stream_to_file(
             response.body,
-            &part,
+            part.as_file_mut(),
             &final_url,
             request.max_bytes,
             verifier.as_mut(),
             &mut |bytes| progress.report(ProgressReport::bytes(&phase, bytes, total)),
             cancel,
-        );
-        let result = streamed.and_then(|bytes| {
-            if let Some(expected) = request.expected_size
-                && expected != bytes
-            {
-                return Err(HttpError::SizeMismatch {
-                    url: final_url.clone(),
-                    expected,
-                    actual: bytes,
-                });
-            }
-            if let Some(verifier) = verifier {
-                verifier.verify(&final_url)?;
-            }
-            fs::rename(&part, &destination).map_err(io_error)?;
-            Ok(bytes)
-        });
-        match result {
-            Ok(bytes) => Ok(DownloadOutcome::new(destination, bytes)),
-            Err(err) => {
-                let _ = fs::remove_file(&part);
-                Err(err)
-            }
+        )?;
+        if let Some(expected) = request.expected_size
+            && expected != bytes
+        {
+            return Err(HttpError::SizeMismatch {
+                url: final_url,
+                expected,
+                actual: bytes,
+            });
         }
+        if let Some(verifier) = verifier {
+            verifier.verify(&final_url)?;
+        }
+        // The final progress acknowledgement may itself have cancelled the call.
+        if cancel.is_cancelled() {
+            return Err(HttpError::Cancelled);
+        }
+        part.persist(&destination)
+            .map_err(|err| io_error(err.error))?;
+        Ok(DownloadOutcome::new(destination, bytes))
     }
 }
 
-/// `<file>.part`, beside `destination`.
-fn part_path(destination: &Path) -> PathBuf {
-    let mut name = destination
-        .file_name()
-        .map(ToOwned::to_owned)
-        .unwrap_or_default();
-    name.push(".part");
-    destination.with_file_name(name)
-}
-
-/// Streams `body` into `part`, hashing and counting it, and reporting progress at most every
+/// Streams `body` into `file`, hashing and counting it, and reporting progress at most every
 /// [`PROGRESS_INTERVAL`]. Returns the byte count.
 fn stream_to_file(
     mut body: Box<dyn Read + Send>,
-    part: &Path,
+    file: &mut File,
     url: &str,
     max_bytes: Option<u64>,
     mut verifier: Option<&mut Verifier>,
     report: &mut dyn FnMut(u64),
     cancel: &CancelToken,
 ) -> Result<u64, HttpError> {
-    let mut file = File::create(part).map_err(io_error)?;
     let mut chunk = vec![0; CHUNK];
     let mut bytes = 0_u64;
     let mut last_report: Option<Instant> = None;
@@ -1192,6 +1180,57 @@ mod tests {
         assert_eq!(missing.status, 404);
     }
 
+    fn assert_no_partial_files(destination: &std::path::Path) {
+        for entry in fs::read_dir(destination.parent().unwrap()).unwrap() {
+            assert_ne!(entry.unwrap().path().extension(), Some("part".as_ref()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn downloads_do_not_follow_a_preexisting_partial_file_symlink() {
+        let f = fixture(&["cdn.example"]);
+        f.transport.reply("https://cdn.example/x", 200, b"new");
+        let outside = f._home.path().join("other");
+        fs::write(&outside, b"original").unwrap();
+        let cache = f.storage.cache_dir().unwrap();
+        std::os::unix::fs::symlink(&outside, cache.join("x.part")).unwrap();
+        f.service
+            .download_file(
+                DownloadRequest::new("https://cdn.example/x", cache.join("x")),
+                &NoProgress,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"original");
+        assert_eq!(fs::read(cache.join("x")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn cancelling_on_the_final_report_preserves_the_previous_file() {
+        let f = fixture(&["cdn.example"]);
+        // With an empty body the only progress reports are the first and last.
+        f.transport.reply("https://cdn.example/x", 200, b"");
+        let destination = f.storage.cache_dir().unwrap().join("x");
+        fs::write(&destination, b"original").unwrap();
+        let cancel = CancelToken::new();
+        let reports = Mutex::new(0);
+        let result = f.service.download_file(
+            DownloadRequest::new("https://cdn.example/x", &destination),
+            &|_| {
+                let mut reports = reports.lock().unwrap();
+                *reports += 1;
+                if *reports == 2 {
+                    cancel.cancel();
+                }
+            },
+            &cancel,
+        );
+        assert_eq!(result, Err(HttpError::Cancelled));
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+        assert_no_partial_files(&destination);
+    }
+
     #[test]
     fn downloads_are_verified_before_they_land() {
         let f = fixture(&["cdn.example"]);
@@ -1215,7 +1254,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.bytes, payload.len() as u64);
         assert_eq!(fs::read(&destination).unwrap(), payload);
-        assert!(!part_path(&destination).exists());
+        assert_no_partial_files(&destination);
         assert_eq!(
             reports.lock().unwrap().last(),
             Some(&(payload.len() as u64))
@@ -1233,7 +1272,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, HttpError::ChecksumMismatch { .. }), "{err}");
         assert!(!other.exists());
-        assert!(!part_path(&other).exists());
+        assert_no_partial_files(&other);
 
         let err = f
             .service
@@ -1315,7 +1354,7 @@ mod tests {
             Err(HttpError::Cancelled)
         ));
         assert!(!destination.exists());
-        assert!(!part_path(&destination).exists());
+        assert_no_partial_files(&destination);
     }
 
     #[test]

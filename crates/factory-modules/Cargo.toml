@@ -55,3 +55,10 @@ rustix.workspace = true
 [dev-dependencies]
 # The fake ACP agent and each agent's sandbox mapping, for the permission policy's end-to-end tests.
 factory-acp.workspace = true
+factory-module-sdk = { path = "../factory-module-sdk" }
+
+# The test executable doubles as a native module. Keep libtest off its protocol streams.
+[[test]]
+name = "native_services"
+path = "tests/native_services/main.rs"
+harness = false

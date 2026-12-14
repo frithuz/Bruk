@@ -8,24 +8,17 @@
 //! through [`PickedSecrets`], which the app gives the host. Every value a module keeps or reads is
 //! removed from what it logs and reports from then on.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 use factory_module_api::{
     ModuleError, ModuleId,
     secret::SecretString,
     services::{SecretsService, SettingsScope, check_secret_name},
 };
-use factory_secrets::{HandledSecrets, SecretRedactor, SecretStore};
+use factory_secrets::SecretStore;
 use secrecy::ExposeSecret;
 
-use crate::{
-    lock,
-    log::{ActiveRedactors, RedactorLease},
-    settings::SettingsBackend,
-};
+use crate::{log::ActiveRedactors, settings::SettingsBackend};
 
 /// Bruk's own secrets (Settings › Secrets), as modules read the ones people picked for them in
 /// a secret picker field
@@ -37,15 +30,7 @@ pub trait PickedSecrets: Send + Sync {
     fn resolve(&self, reference: &str) -> Result<Option<secrecy::SecretString>, String>;
 }
 
-#[derive(Default)]
-struct Redactions {
-    owned: BTreeMap<String, RedactorLease>,
-    // A module may still report the old value after someone rotates a picked secret.
-    picked: HandledSecrets,
-    picked_lease: Option<RedactorLease>,
-}
-
-/// [`SecretsService`] for one module. Scoped copies share redaction for the module's lifetime.
+/// [`SecretsService`] for one module. All copies share the host redactor.
 #[derive(Clone)]
 pub(crate) struct HostSecretsService {
     module_id: ModuleId,
@@ -55,7 +40,6 @@ pub(crate) struct HostSecretsService {
     /// Where secrets picked from Bruk's are read; `None` where Bruk has no secrets to pick from.
     picked: Option<Arc<dyn PickedSecrets>>,
     bindings: Option<(Arc<dyn SettingsBackend>, SettingsScope)>,
-    redacted: Arc<Mutex<Redactions>>,
 }
 
 impl HostSecretsService {
@@ -72,7 +56,6 @@ impl HostSecretsService {
             redactors,
             picked: None,
             bindings: None,
-            redacted: Arc::default(),
         }
     }
 
@@ -109,17 +92,7 @@ impl HostSecretsService {
         format!("{}:module:{}:{name}", self.namespace, self.module_id)
     }
 
-    fn redact(&self, name: &str, value: &str) {
-        let lease = self
-            .redactors
-            .register(Arc::new(SecretRedactor::from_raw_pairs([(
-                format!("{}:{name}", self.module_id),
-                value.to_owned(),
-            )])));
-        lock(&self.redacted).owned.insert(name.to_owned(), lease);
-    }
-
-    fn failed(&self, doing: &str, name: &str, err: factory_secrets::SecretError) -> ModuleError {
+    fn failed(&self, doing: &str, err: factory_secrets::SecretError) -> ModuleError {
         use factory_secrets::SecretError;
         let kind = match err {
             SecretError::Locked => "locked",
@@ -129,7 +102,7 @@ impl HostSecretsService {
         };
         log::warn!(
             target: "bruk::modules",
-            "module={} secret={name} {doing}_failed kind={kind}",
+            "module={} {doing}_failed kind={kind}",
             self.module_id
         );
         ModuleError::other(format!(
@@ -144,18 +117,18 @@ impl SecretsService for HostSecretsService {
         let value = self
             .store
             .get(&self.account(name))
-            .map_err(|err| self.failed("read", name, err))?;
+            .map_err(|err| self.failed("read", err))?;
         Ok(value.map(|value| {
-            let value = value.expose_secret();
-            self.redact(name, value);
-            SecretString::new(value)
+            self.redactors.module_values.add("module", &value);
+            SecretString::new(value.expose_secret())
         }))
     }
 
     fn set(&self, name: &str, label: &str, value: &SecretString) -> Result<(), ModuleError> {
         check_secret_name(name)?;
         // Redacted before it reaches the Keychain, so nothing logged meanwhile shows it.
-        self.redact(name, value.expose());
+        let secret = secrecy::SecretString::from(value.expose().to_owned());
+        self.redactors.module_values.add("module", &secret);
         let label = match label.trim() {
             "" => format!("Bruk: {name} ({})", self.module_id),
             label => format!("Bruk: {label}"),
@@ -163,19 +136,19 @@ impl SecretsService for HostSecretsService {
         self.store
             .set(
                 &self.account(name),
-                &label,
-                &secrecy::SecretString::from(value.expose().to_owned()),
+                &self.redactors.redact(&label),
+                &secret,
             )
-            .inspect(|_| log::info!(target: "bruk::secrets", "module_secret.kept module={} name={name}", self.module_id))
-            .map_err(|err| self.failed("keep", name, err))
+            .inspect(|_| log::info!(target: "bruk::secrets", "module_secret.kept module={}", self.module_id))
+            .map_err(|err| self.failed("keep", err))
     }
 
     fn delete(&self, name: &str) -> Result<(), ModuleError> {
         check_secret_name(name)?;
         self.store
             .delete(&self.account(name))
-            .inspect(|_| log::info!(target: "bruk::secrets", "module_secret.deleted module={} name={name}", self.module_id))
-            .map_err(|err| self.failed("delete", name, err))
+            .inspect(|_| log::info!(target: "bruk::secrets", "module_secret.deleted module={}", self.module_id))
+            .map_err(|err| self.failed("delete", err))
     }
 
     fn get_picked(&self, reference: &str) -> Result<Option<SecretString>, ModuleError> {
@@ -211,16 +184,16 @@ impl SecretsService for HostSecretsService {
         };
         // A Keychain prompt or secret manager may have blocked while the user replaced the pick.
         self.check_pick(reference)?;
-        let mut redacted = lock(&self.redacted);
-        redacted.picked.add("picked", &value);
-        redacted.picked_lease = Some(self.redactors.register(redacted.picked.redactor()));
+        self.redactors.module_values.add("picked", &value);
         Ok(Some(SecretString::new(value.expose_secret())))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::lock;
     use factory_secrets::MemoryStore;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::settings::{MemorySettings, SqliteSettings};

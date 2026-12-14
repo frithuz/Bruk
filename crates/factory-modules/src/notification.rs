@@ -187,6 +187,16 @@ impl NotificationService for HostNotificationService {
                 _ => {}
             }
         }
+        notification.dedupe_key = self.redactors.redact(&notification.dedupe_key);
+        if let Some(action) = &mut notification.action {
+            action.label = self.redactors.redact(&action.label);
+            // Never turn a credential-bearing link into a clickable URL.
+            if let ActionTarget::OpenUrl { url } = &action.target
+                && self.redactors.redact(url) != *url
+            {
+                notification.action = None;
+            }
+        }
         notification.title = self.redactors.redact(&notification.title);
         notification.body = self.redactors.redact(&notification.body);
         self.center.post(&self.module_id, notification);
@@ -194,7 +204,8 @@ impl NotificationService for HostNotificationService {
     }
 
     fn clear(&self, dedupe_key: &str) -> Result<(), ModuleError> {
-        self.center.clear(&self.module_id, dedupe_key);
+        self.center
+            .clear(&self.module_id, &self.redactors.redact(dedupe_key));
         Ok(())
     }
 }
@@ -325,6 +336,25 @@ mod tests {
                 .body
                 .contains("sk-secret")
         );
+
+        service
+            .notify(
+                Notification::new("sk-secret-0123456789", "Help", "")
+                    .with_inbox_setup(true)
+                    .with_action(NotificationAction::new(
+                        "Open",
+                        ActionTarget::OpenUrl {
+                            url: "https://example.test/sk-secret-0123456789".into(),
+                        },
+                    )),
+            )
+            .unwrap();
+        let posted = center.setup_items();
+        assert_eq!(posted.len(), 2);
+        assert!(!format!("{posted:?}").contains("sk-secret"));
+        assert!(posted.iter().all(|item| item.notification.action.is_none()));
+        service.clear("sk-secret-0123456789").unwrap();
+        assert_eq!(center.setup_items().len(), 1);
 
         let foreign = Notification::new("x", "Fix it", "").with_action(NotificationAction::new(
             "Open",

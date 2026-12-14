@@ -1718,6 +1718,7 @@ dependencies = [
  "factory-module-itsaplan",
  "factory-module-openrouter",
  "factory-module-protocol",
+ "factory-module-sdk",
  "factory-secrets",
  "factory-types",
  "log",

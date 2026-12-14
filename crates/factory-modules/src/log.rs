@@ -20,6 +20,8 @@ use crate::lock;
 #[derive(Default)]
 pub(crate) struct ActiveRedactors {
     next: AtomicU64,
+    // Keep both old and current credential values masked across reconnects.
+    pub(crate) module_values: HandledSecrets,
     sessions: Mutex<Vec<(u64, Arc<SecretRedactor>)>>,
     app: RwLock<Option<Arc<SecretRedactor>>>,
     /// The app secrets Bruk has read, each kept until it quits.
@@ -102,6 +104,7 @@ impl ActiveRedactors {
         {
             out = handled.redact(&out);
         }
+        out = self.module_values.redact(&out);
         for (_, redactor) in lock(&self.sessions).iter() {
             out = redactor.redact(&out);
         }
@@ -160,7 +163,9 @@ impl LogService for HostLogService {
             return;
         }
         let message = self.redactors.redact(message);
-        let part: String = target
+        let part: String = self
+            .redactors
+            .redact(target)
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
             .take(64)

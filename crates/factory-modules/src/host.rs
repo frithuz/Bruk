@@ -1396,6 +1396,7 @@ impl ModuleHost {
         let schema = self.call("describing its settings pane", || {
             pane.handler.settings_schema(&pane.ctx)
         })?;
+        let schema = self.shared.redactors.redact_value(schema);
         schema.validate().map_err(|err| {
             HostError::Module(ModuleError::invalid_input(format!(
                 "the settings pane of `{module}` is malformed: {err}"
@@ -1620,6 +1621,7 @@ impl ModuleHost {
         let schema = self.call("describing its settings", || {
             agent.provider.settings_schema(&agent.ctx)
         })?;
+        let schema = self.shared.redactors.redact_value(schema);
         schema.validate().map_err(|err| {
             HostError::Module(ModuleError::invalid_input(format!(
                 "the settings page of `{provider}` is malformed: {err}"

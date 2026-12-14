@@ -2,8 +2,10 @@
 //! match what the user reviewed before it can call even one host service.
 
 mod child;
+mod http;
 mod proxy;
 mod registry;
+mod services;
 pub use proxy::RemoteModuleProxy;
 pub use registry::PackageStatus;
 pub(crate) use registry::Registry;
@@ -236,12 +238,136 @@ fn startup_error(method: &str, err: &RpcError) -> String {
     format!("{method} failed. {err}. Check that the executable speaks the Bruk module protocol.")
 }
 
+const PICKED: &str = "host.secrets.get_picked";
+
+impl NativeModule {
+    /// Attach a host-selected credential context to an outgoing operation.
+    /// Keep the returned lease alive only for that call (or open session).
+    /// The guest cannot turn a project id in a service request into access.
+    pub fn bind_context(
+        &self,
+        ctx: &ModuleContext,
+        params: &mut Value,
+        cancel: &CancelToken,
+    ) -> Result<factory_module_protocol::Callback, RpcError> {
+        if ctx.module_id() != self.package().id() {
+            return Err(RpcError::invalid());
+        }
+        let args = params.as_object_mut().ok_or_else(RpcError::invalid)?;
+        let ctx = ctx.clone();
+        let lease = self
+            .peer()
+            .callbacks()
+            .register(PICKED, cancel, move |params| {
+                services::dispatch(&ctx, PICKED, params)
+            })?;
+        args.insert("pick_context".into(), json!(lease.id()));
+        Ok(lease)
+    }
+}
+
 fn dispatch(
-    _context: &ModuleContext,
-    _peer: &Peer,
-    _method: &str,
-    _params: Value,
-    _cancel: &CancelToken,
+    context: &ModuleContext,
+    peer: &Peer,
+    method: &str,
+    mut params: Value,
+    cancel: &CancelToken,
 ) -> Result<Value, RpcError> {
-    Err(RpcError::unknown())
+    if cancel.is_cancelled() {
+        return Err(RpcError::cancelled());
+    }
+    if peer.is_closed() {
+        return Err(RpcError::disconnected());
+    }
+    if method.starts_with("host.http.") {
+        return http::dispatch(context, peer, method, params, cancel);
+    }
+    if method == PICKED
+        && let Some(handle) = params.as_object_mut().and_then(|p| p.remove("context"))
+    {
+        return peer
+            .callbacks()
+            .dispatch(PICKED, json!({"handle":handle,"value":params}));
+    }
+    if method.starts_with("callback.") {
+        return peer.callbacks().dispatch(method, params);
+    }
+    services::dispatch(context, method, params)
+}
+
+#[cfg(test)]
+#[test]
+fn the_connection_only_resolves_project_selections_for_a_live_host_call() {
+    use crate::{ModuleHostConfig, PickedSecrets};
+    use factory_module_api::services::SettingsScope;
+    use std::{
+        fs,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Default)]
+    struct Picks(AtomicUsize);
+    impl PickedSecrets for Picks {
+        fn resolve(&self, _: &str) -> Result<Option<secrecy::SecretString>, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Some("test-value".into()))
+        }
+    }
+    let picks = Arc::new(Picks::default());
+    let temp = tempfile::tempdir().unwrap();
+    let host = Arc::new(ModuleHost::start(
+        ModuleHostConfig::new(temp.path()).with_picked_secrets(picks.clone()),
+        vec![],
+    ));
+    let cancel = CancelToken::new();
+    let example = host
+        .install_package(
+            std::path::Path::new("../../protocol/1.0/examples/acme.notes"),
+            &cancel,
+        )
+        .unwrap();
+    let file = example.directory.join("module.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    saved["manifest"]["capabilities"] = json!([{"kind":"secrets"}]);
+    fs::write(&file, saved.to_string()).unwrap();
+    let id = example.id();
+    host.rescan_native(|| {});
+    host.approve_package(&host.review_package(id).unwrap())
+        .unwrap();
+    let native = host
+        .start_native(id.clone())
+        .recv_timeout(Duration::from_secs(6))
+        .unwrap()
+        .unwrap();
+    host.set_picked_secret(
+        id,
+        SettingsScope::Project(13),
+        "test/key",
+        Some("credential"),
+    )
+    .unwrap();
+    let scoped = native.context.for_project(Some(13));
+    let mut params = json!({});
+    let lease = native.bind_context(&scoped, &mut params, &cancel).unwrap();
+    let read = |args| {
+        dispatch(
+            native.context(),
+            native.peer(),
+            PICKED,
+            args,
+            &CancelToken::new(),
+        )
+    };
+    assert!(read(json!({"reference":"credential"})).is_err());
+    assert!(read(json!({"reference":"credential","project_id":13})).is_err());
+    let request = json!({"reference":"credential","context":params["pick_context"]});
+    assert_eq!(read(request.clone()).unwrap(), "test-value");
+    drop(lease);
+    assert!(read(request.clone()).is_err());
+    let lease = native.bind_context(&scoped, &mut params, &cancel).unwrap();
+    assert!(read(request).is_err());
+    cancel.cancel();
+    assert!(read(json!({"reference":"credential","context":lease.id()})).is_err());
+    assert_eq!(picks.0.load(Ordering::Relaxed), 1);
+    host.shutdown();
 }
