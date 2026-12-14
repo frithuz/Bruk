@@ -30,7 +30,7 @@ use super::{
     error::{CallError, mentions},
     events::{self, EventState, ToolInfo},
     lock, permission,
-    usage::UsageTracker,
+    usage::{TurnTokens, UsageTracker},
 };
 use crate::{choices::SessionChoices, instructions};
 
@@ -99,6 +99,8 @@ enum Phase {
 }
 
 struct Turn {
+    snapshot: Option<TurnTokens>,
+    update_model: Option<String>,
     cancel_requested: bool,
     /// Wakes the thread waiting for the turn's answer.
     wake: Option<Box<dyn Fn() + Send>>,
@@ -315,6 +317,19 @@ impl SessionCore {
         let drop_history = state.phase == (Phase::Opening { drop_history: true });
         let mut events = match &update {
             acp::SessionUpdate::UsageUpdate(usage) => {
+                if let Some(turn) = state.turn.as_mut()
+                    && let Some(meta) = raw.get("_meta").and_then(Value::as_object)
+                {
+                    let adapter = &self.shared.adapter;
+                    if let Some(tokens) =
+                        adapter.turn_snapshot(meta).and_then(TurnTokens::from_json)
+                    {
+                        turn.snapshot = Some(tokens);
+                    }
+                    if let Some(model) = adapter.usage_model(Some(meta)) {
+                        turn.update_model = Some(model);
+                    }
+                }
                 let cost = usage
                     .cost
                     .as_ref()
@@ -556,18 +571,25 @@ impl SessionCore {
     /// `None` when no turn was running or the agent reported nothing about it.
     fn end_turn(&self, answer: Option<&Value>) -> Option<UsageReport> {
         let mut state = lock(&self.state);
-        state.turn.take()?;
+        let turn = state.turn.take()?;
         let meta = answer
             .and_then(|answer| answer.get("_meta"))
             .and_then(Value::as_object);
-        let model = self
-            .shared
-            .adapter
-            .usage_model(meta)
-            .or_else(|| state.option_value("model"));
-        let report = state
-            .usage
-            .finish_turn(answer.and_then(|answer| answer.get("usage")), model);
+        let configured = state.option_value("model");
+        let reported = self.shared.adapter.usage_model(meta).or(turn.update_model);
+        let final_tokens = answer
+            .and_then(|answer| answer.get("usage"))
+            .and_then(TurnTokens::from_json);
+        let tokens = final_tokens.or(turn.snapshot);
+        self.callbacks.on_acp_usage(
+            configured.as_deref(),
+            reported.as_deref(),
+            tokens.is_some(),
+            final_tokens.is_none() && turn.snapshot.is_some(),
+        );
+        // Retain Bruk's existing selector fallback in the Dashboard. Export
+        // only a provider-confirmed model as the response model.
+        let report = state.usage.finish_turn(tokens, reported.or(configured));
         let mut events = state
             .filter
             .as_mut()
@@ -1262,6 +1284,8 @@ impl AgentSession for AcpSession {
                 )));
             }
             state.turn = Some(Turn {
+                snapshot: None,
+                update_model: None,
                 cancel_requested: false,
                 wake: None,
             });

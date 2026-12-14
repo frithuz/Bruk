@@ -117,6 +117,9 @@ pub struct Fields {
     pub source: Option<Source>,
     pub confidence: Option<Confidence>,
     pub incomplete: bool,
+    /// False on cost-only or context-only observations, even if storage
+    /// uses zero in its mandatory numeric token fields.
+    pub tokens_reported: Option<bool>,
     pub usage: Option<UsageReport>,
     pub active_ns: Option<u64>,
     pub content: Content,

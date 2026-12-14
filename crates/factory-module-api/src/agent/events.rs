@@ -417,6 +417,17 @@ pub trait AgentSessionCallbacks: Send + Sync {
     /// ACP's stop before an adapter interprets provider-specific failure evidence.
     fn on_acp_stop(&self, _reason: super::StopReason) {}
 
+    /// Evidence for the prompt's report. The regular Usage event remains
+    /// the sole accounting source, including on a failed prompt.
+    fn on_acp_usage(
+        &self,
+        _configured: Option<&str>,
+        _reported: Option<&str>,
+        _tokens_reported: bool,
+        _snapshot_only: bool,
+    ) {
+    }
+
     /// Asks whether the agent may go ahead with a tool call, and blocks until the host decides
     /// (from the session's [`SandboxMode`](super::SandboxMode) and the project's network policy,
     /// or by asking the user, which can take minutes: call it off the thread that reads the

@@ -694,7 +694,7 @@ impl std::error::Error for TurnError {
 
 struct CallbackState {
     redactor: EventRedactor,
-    acp_stop: Option<StopReason>,
+    acp: observation::AcpEvidence,
     tools: Option<tools::Calls>,
     refusals: Vec<Refusal>,
     /// The latest [`UsageScope::Turn`] report of the prompt that is running.
@@ -810,7 +810,7 @@ impl HostCallbacks {
         self.activity.forget_calls(self.session_key);
         let mut state = lock(&self.state);
         state.refusals.clear();
-        state.acp_stop = None;
+        state.acp = observation::AcpEvidence::default();
         if parent.telemetry().enabled() {
             state.tools = Some(tools::Calls::new(parent));
         }
@@ -840,7 +840,7 @@ impl HostCallbacks {
         String,
         Vec<Refusal>,
         Option<UsageReport>,
-        Option<StopReason>,
+        observation::AcpEvidence,
     ) {
         let mut state = lock(&self.state);
         let (events, text) = state.redactor.finish_turn();
@@ -853,7 +853,7 @@ impl HostCallbacks {
             self.shown(&text),
             std::mem::take(&mut state.refusals),
             state.turn_usage.take(),
-            state.acp_stop.take(),
+            std::mem::take(&mut state.acp),
         );
         drop(state);
         if let Some(calls) = calls {
@@ -903,7 +903,21 @@ impl HostCallbacks {
 
 impl AgentSessionCallbacks for HostCallbacks {
     fn on_acp_stop(&self, reason: StopReason) {
-        lock(&self.state).acp_stop = Some(reason);
+        lock(&self.state).acp.stop = Some(reason);
+    }
+
+    fn on_acp_usage(
+        &self,
+        configured: Option<&str>,
+        reported: Option<&str>,
+        tokens_reported: bool,
+        snapshot_only: bool,
+    ) {
+        let mut state = lock(&self.state);
+        state.acp.configured = configured.map(str::to_owned);
+        state.acp.reported = reported.map(str::to_owned);
+        state.acp.tokens_reported = Some(tokens_reported);
+        state.acp.snapshot_only = snapshot_only;
     }
 
     fn session_key(&self) -> Option<u64> {
@@ -1825,8 +1839,7 @@ impl HostSession {
                     .as_ref()
                     .is_ok_and(|turn| turn.stop_reason == StopReason::Cancelled);
             let (text, refusals, reported_usage, wire) = inner.callbacks.finish_turn(cancelled);
-            attempt.fields().acp_stop = wire;
-            operation.fields().acp_stop = wire;
+            wire.apply(operation, &mut attempt);
             if attempt.context().captures(|c| c.replies) {
                 attempt.fields().content.reply = Some(text.clone());
             }
@@ -2425,7 +2438,7 @@ impl ModuleHost {
             }),
             state: Mutex::new(CallbackState {
                 redactor: EventRedactor::new(redactor),
-                acp_stop: None,
+                acp: observation::AcpEvidence::default(),
                 tools: None,
                 refusals: Vec::new(),
                 turn_usage: None,

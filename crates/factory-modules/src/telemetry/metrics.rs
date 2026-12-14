@@ -130,7 +130,9 @@ impl Subscription {
             ("output", usage.output_tokens),
             ("reasoning", usage.reasoning_tokens),
         ] {
-            if n > 0 || usage.total_tokens() == 0 && name == "input" {
+            if n > 0
+                || f.tokens_reported != Some(false) && usage.total_tokens() == 0 && name == "input"
+            {
                 point(
                     "bruk.usage.tokens",
                     "{token}",

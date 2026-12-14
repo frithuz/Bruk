@@ -348,8 +348,14 @@ pub trait AcpAdapter: Send + Sync {
         InputTokens::Detect
     }
 
-    /// The model a turn ran on, from the prompt response's `_meta` (Claude's `_claude/model`).
-    /// By default the session's current `model` option.
+    /// Cumulative turn tokens from a usage update. The prompt answer takes
+    /// precedence. Session occupancy must never be used as a fallback.
+    fn turn_snapshot<'a>(&self, _meta: &'a Map<String, Value>) -> Option<&'a Value> {
+        None
+    }
+
+    /// The model reported by the prompt response or an in-turn usage update.
+    /// The selected model alone is not evidence of the served model.
     fn usage_model(&self, _response_meta: Option<&Map<String, Value>>) -> Option<String> {
         None
     }

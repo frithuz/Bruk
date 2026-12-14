@@ -1781,6 +1781,7 @@ pub(crate) fn run_module_turn(
     for delta in &transcript.after_turn {
         let mut usage = trace.child(Operation::Usage);
         usage.fields().source = Some(Source::Module);
+        usage.fields().tokens_reported = Some(delta.total_tokens() > 0);
         usage.fields().usage = Some(delta.clone());
         usage.finish(Outcome::Success);
     }

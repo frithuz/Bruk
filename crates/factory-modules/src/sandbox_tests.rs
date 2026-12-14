@@ -119,6 +119,20 @@ impl Agent {
 struct Adapter(Agent);
 
 impl AcpAdapter for Adapter {
+    fn turn_snapshot<'a>(&self, meta: &'a Map<String, Value>) -> Option<&'a Value> {
+        match self.0 {
+            Agent::Antigravity => meta.get("antigravity")?.get("turnUsage"),
+            _ => None,
+        }
+    }
+
+    fn usage_model(&self, meta: Option<&Map<String, Value>>) -> Option<String> {
+        match self.0 {
+            Agent::Claude => meta?.get("_claude/model")?.as_str().map(str::to_owned),
+            _ => None,
+        }
+    }
+
     fn label(&self) -> &str {
         self.0.name()
     }

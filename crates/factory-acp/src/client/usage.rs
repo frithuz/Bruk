@@ -52,7 +52,18 @@ impl TurnTokens {
                 "cacheWriteTokens",
             ]),
         };
-        (tokens != Self::default()).then_some(tokens)
+        // A measured zero is different from an absent or empty usage object.
+        let measured = [
+            "totalTokens",
+            "total_tokens",
+            "inputTokens",
+            "input_tokens",
+            "outputTokens",
+            "output_tokens",
+        ]
+        .iter()
+        .any(|key| fields.get(*key).is_some_and(Value::is_u64));
+        (tokens != Self::default() || measured).then_some(tokens)
     }
 
     /// The input and output tokens as the module API counts them, so that no token is counted
@@ -139,6 +150,7 @@ pub(crate) struct UsageTracker {
     /// reopened one knows it from a `usage_update` during the reopen, or after its first turn.
     turn_start: Option<u64>,
     in_turn: bool,
+    cost_updated: bool,
     /// A turn has ended in this session: what the total goes up by between turns from then on is
     /// the agent's own work after it.
     turn_ended: bool,
@@ -165,6 +177,7 @@ impl UsageTracker {
             cost_total: None,
             turn_start,
             in_turn: false,
+            cost_updated: false,
             turn_ended: false,
             warned_currency: false,
             warned_decrease: false,
@@ -212,6 +225,7 @@ impl UsageTracker {
         {
             let total = micros(amount);
             self.cost_total = Some(total);
+            self.cost_updated = true;
             if !self.in_turn {
                 match self.turn_start {
                     // A reopened session's total, before its first turn (or after one whose start
@@ -244,20 +258,22 @@ impl UsageTracker {
 
     pub(crate) fn begin_turn(&mut self) {
         self.in_turn = true;
+        // An initial charge before the first prompt belongs to that prompt.
+        // A reopened baseline or a stale total from an earlier turn does not.
+        self.cost_updated = !self.turn_ended && self.cost_total > self.turn_start;
     }
 
     /// The turn's report from its prompt answer's `usage`, or `None` when the agent reported
     /// nothing about it.
     pub(crate) fn finish_turn(
         &mut self,
-        usage: Option<&Value>,
+        tokens: Option<TurnTokens>,
         model: Option<String>,
     ) -> Option<UsageReport> {
         self.in_turn = false;
         self.turn_ended = true;
-        let tokens = usage.and_then(TurnTokens::from_json);
         let cost = match (self.cost_total, self.turn_start) {
-            (Some(end), Some(start)) => Some(end.saturating_sub(start)),
+            (Some(end), Some(start)) if self.cost_updated => Some(end.saturating_sub(start)),
             _ => None,
         };
         // The next turn starts where this one ended, whether or not this one's start was known.
@@ -380,7 +396,7 @@ mod tests {
         usage.begin_turn();
         let turn = usage
             .finish_turn(
-                Some(&json!({
+                TurnTokens::from_json(&json!({
                     "totalTokens": 1300, "inputTokens": 600, "cachedReadTokens": 300,
                     "cachedWriteTokens": 100, "outputTokens": 300, "thoughtTokens": 200
                 })),
@@ -411,7 +427,9 @@ mod tests {
         assert_eq!(total.cost_micros, Some(1_160));
         let turn = usage
             .finish_turn(
-                Some(&json!({ "inputTokens": 10, "outputTokens": 5, "totalTokens": 15 })),
+                TurnTokens::from_json(
+                    &json!({ "inputTokens": 10, "outputTokens": 5, "totalTokens": 15 }),
+                ),
                 Some("haiku".into()),
             )
             .unwrap();
@@ -461,6 +479,20 @@ mod tests {
             usage.finish_turn(None, None).unwrap().cost_micros,
             Some(100_000)
         );
+    }
+
+    #[test]
+    fn a_reopened_estimate_needs_a_fresh_total_even_to_report_zero() {
+        let mut usage = UsageTracker::new(OpenKind::Resume, InputTokens::Detect, true, Some(1392));
+        for expected in [Some(1392), None, Some(0)] {
+            usage.begin_turn();
+            if expected.is_some() {
+                usage.on_update(400, 1000, Some((0.002784, "USD")));
+            }
+            let turn = usage.finish_turn(None, None).unwrap();
+            assert_eq!(turn.cost_micros, expected);
+            assert_eq!(turn.cost_is_estimate, expected.is_some());
+        }
     }
 
     #[test]

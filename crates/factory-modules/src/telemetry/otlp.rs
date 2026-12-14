@@ -38,6 +38,11 @@ fn attributes(value: Value) -> Vec<Value> {
 }
 fn span(s: &SpanData) -> Value {
     let mut fields = json!(s.fields);
+    if s.fields.tokens_reported == Some(false)
+        && let Some(usage) = fields["usage"].as_object_mut()
+    {
+        usage.retain(|name, _| !name.ends_with("_tokens"));
+    }
     fields["outcome"] = json!(s.outcome);
     fields["area"] = json!(s.area);
     let mut attrs = attributes(fields);

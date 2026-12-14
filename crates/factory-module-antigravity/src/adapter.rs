@@ -340,6 +340,10 @@ impl AcpAdapter for AntigravityAdapter {
         InputTokens::ExcludesCached
     }
 
+    fn turn_snapshot<'a>(&self, meta: &'a Map<String, Value>) -> Option<&'a Value> {
+        meta.get("antigravity")?.get("turnUsage")
+    }
+
     // The SDK's own wording for an MCP server that failed, should it ever come as an error rather
     // than in the reply; then the server's `-32000`s that signing in doesn't fix.
     fn classify_error(&self, error: &RpcError, context: &ErrorContext<'_>) -> Option<AgentError> {

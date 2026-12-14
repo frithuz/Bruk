@@ -4,6 +4,44 @@ use super::*;
 use crate::telemetry::{Confidence, Failure, Role, Source, Telemetry};
 use factory_module_api::agent::PromptContent;
 
+/// ACP usage metadata must survive even when prompt normalization converts
+/// the transport result into an error. It never owns a second charge.
+#[derive(Default)]
+pub(super) struct AcpEvidence {
+    pub stop: Option<StopReason>,
+    pub configured: Option<String>,
+    pub reported: Option<String>,
+    pub tokens_reported: Option<bool>,
+    pub snapshot_only: bool,
+}
+
+impl AcpEvidence {
+    pub(super) fn apply(self, operation: &mut Span, attempt: &mut Span) {
+        let f = attempt.fields();
+        f.acp_stop = self.stop;
+        let Some(tokens) = self.tokens_reported else {
+            return;
+        };
+        f.source = Some(Source::Acp);
+        f.configured_model = self.configured.clone();
+        f.reported_model = self.reported.clone();
+        f.incomplete = self.snapshot_only;
+
+        let f = operation.fields();
+        f.acp_stop = self.stop;
+        f.configured_model = self.configured;
+        // A recovered turn may have used different models. Each prompt
+        // retains its own evidence. Only a common model labels the sum.
+        if f.tokens_reported.is_none() {
+            f.reported_model = self.reported;
+        } else if f.reported_model != self.reported {
+            f.reported_model = None;
+        }
+        f.incomplete |= self.snapshot_only || !tokens;
+        f.tokens_reported = Some(tokens || f.tokens_reported == Some(true));
+    }
+}
+
 pub(super) struct SessionTrace {
     telemetry: Telemetry,
     pending: Mutex<Option<Span>>,
@@ -142,6 +180,7 @@ pub(super) fn complete(mut span: Span, result: &Result<TurnOutcome, TurnError>, 
             // response. Message text is never promoted to a provider error.
             let uncertain = stop == Outcome::Success
                 && (turn.usage.is_none()
+                    || f.incomplete
                     || f.provider.as_deref() == Some("antigravity")
                         && turn.message_text.contains("⚠ agent executor error:"));
             f.provider_outcome = Some(if uncertain { Outcome::Unknown } else { stop });
@@ -150,7 +189,7 @@ pub(super) fn complete(mut span: Span, result: &Result<TurnOutcome, TurnError>, 
             } else {
                 Confidence::Verified
             });
-            f.incomplete = uncertain || stop != Outcome::Success;
+            f.incomplete |= uncertain || stop != Outcome::Success;
             (status, turn.usage.as_ref())
         }
         Err(turn) => {
@@ -160,14 +199,17 @@ pub(super) fn complete(mut span: Span, result: &Result<TurnOutcome, TurnError>, 
         }
     };
     let f = span.fields();
-    f.source = Some(if f.acp_stop.is_some() {
+    f.source = Some(if f.tokens_reported.is_some() || f.acp_stop.is_some() {
         Source::Acp
     } else {
         Source::Module
     });
     f.usage = usage
         .filter(|usage| usage.scope == UsageScope::Turn)
+        .filter(|usage| f.tokens_reported != Some(false) || usage.cost_micros.is_some())
         .cloned();
-    f.reported_model = f.usage.as_ref().and_then(|u| u.model.clone());
+    if f.source == Some(Source::Module) {
+        f.reported_model = f.usage.as_ref().and_then(|u| u.model.clone());
+    }
     span.finish(status);
 }
