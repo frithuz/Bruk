@@ -48,6 +48,7 @@ mod costs;
 mod credentials;
 mod home;
 mod login;
+mod native;
 mod session;
 mod settings;
 #[cfg(test)]

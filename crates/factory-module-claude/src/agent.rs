@@ -609,10 +609,23 @@ impl AgentProvider for ClaudeAgent {
         let home = ClaudeHome::prepare(ctx)?;
         let scratch = Scratch::create(ctx)?;
         let spec = Self::session_spec(ctx, &launch, &home, &scratch, &request, &credentials);
+        let native = crate::native::for_launch(
+            &launch,
+            home.config_dir(),
+            ctx.host(),
+            method.as_deref(),
+            &request,
+            callbacks.as_ref(),
+            cancel,
+        );
+        let spec = match &native {
+            Some(env) => env.protect(spec),
+            None => spec,
+        };
         let estimate = login::cost_is_estimate(method.as_deref());
         // Claude makes the scratch folder (`CLAUDE_CODE_TMPDIR`) sandboxed commands' `TMPDIR`.
         let sandbox = Self::sandbox(ctx).with_temp_dir(scratch.path());
-        let adapter = Arc::new(ClaudeAdapter::new(sandbox, estimate));
+        let adapter = Arc::new(ClaudeAdapter::new(sandbox, estimate).with_native(native));
         let connection =
             AcpConnection::spawn(ctx, spec, Self::client_options(ctx), adapter, cancel)?;
 

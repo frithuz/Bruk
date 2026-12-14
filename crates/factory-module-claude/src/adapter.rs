@@ -19,6 +19,7 @@ pub(crate) const MODEL_META: &str = "_claude/model";
 pub(crate) struct ClaudeAdapter {
     sandbox: ClaudeSandbox,
     cost_is_estimate: bool,
+    native: Option<crate::native::Environment>,
 }
 
 impl ClaudeAdapter {
@@ -26,7 +27,13 @@ impl ClaudeAdapter {
         Self {
             sandbox,
             cost_is_estimate,
+            native: None,
         }
+    }
+
+    pub(crate) fn with_native(mut self, native: Option<crate::native::Environment>) -> Self {
+        self.native = native;
+        self
     }
 }
 
@@ -68,7 +75,11 @@ impl AcpAdapter for ClaudeAdapter {
     }
 
     fn session_meta(&self, open: &SessionOpen<'_>) -> Map<String, Value> {
-        match session_options(&self.sandbox, open.request) {
+        let mut options = session_options(&self.sandbox, open.request);
+        if let Some(native) = &self.native {
+            native.pin_options(&mut options);
+        }
+        match options {
             Value::Object(meta) => meta,
             _ => Map::new(),
         }

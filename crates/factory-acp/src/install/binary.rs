@@ -100,6 +100,18 @@ pub struct AgentLaunch {
 }
 
 impl AgentLaunch {
+    /// Verify a bundled binary against a build the provider tested, using
+    /// the same cancellable file digest as the installer.
+    pub fn matches_binary(&self, name: &str, expected: &str, cancel: &CancelToken) -> bool {
+        if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
+            return false;
+        }
+        let path = self.install_dir.join(name);
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= DEFAULT_MAX_DOWNLOAD_BYTES)
+            && crate::fsutil::sha256_file(&path, cancel).is_ok_and(|hash| hash == expected)
+    }
+
     /// Starts the program with the registry's arguments and variables. Add the working folder,
     /// the session's environment mode and the module's own variables.
     pub fn process_spec(&self) -> ProcessSpec {

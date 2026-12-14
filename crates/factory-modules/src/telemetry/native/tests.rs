@@ -312,3 +312,81 @@ fn split_native_request_respects_the_read_deadline_after_nonblocking_accept() {
     assert_eq!(body, b"{}");
     reader.join().unwrap();
 }
+
+/// Replay the BRUK-550 summary projection, including the two live-query
+/// prompts, delayed titles, a conflicting repository and disabled gates.
+#[test]
+fn recorded_claude_topologies_reach_only_their_expected_parent() {
+    let mut count = 0;
+    for line in include_str!("claude-0.117.1.jsonl").lines() {
+        let mut case: Value = serde_json::from_str(line).unwrap();
+        let (host, sink) = runtime();
+        let mut root = host.start(Operation::Turn);
+        let mut ticket = root.native_launch("bruk.claude", "claude").unwrap();
+        if let Some(parent) = case["parent"].as_str() {
+            let mut parts = parent.split('-').skip(1);
+            ticket.parent.context.trace_id = parts.next().unwrap().into();
+            ticket.parent.context.span_id = parts.next().unwrap().into();
+        }
+        *lock(&ticket.phase) = Phase::Active(Instant::now() + MAX_AGE);
+        let mut graph = Graph::default();
+        let kind = case["case"].as_str().unwrap().to_owned();
+        let rows = case["spans"].as_array_mut().unwrap();
+        for row in rows.iter_mut() {
+            row["startTimeUnixNano"] = json!("100");
+            row["endTimeUnixNano"] = json!("200");
+            row["status"] = json!({"code":row["status"]});
+            row["attributes"] = json!([
+                {"key":"query_source_safe","value":{"stringValue":row["query_source_safe"]}},
+                {"key":"success","value":{"boolValue":row["success"]}},
+                {"key":"attempt","value":{"intValue":row["attempt"]}},
+            ]);
+        }
+        count += rows.len();
+        let decoded = wire::decode(Kind::Claude, json_batch(json!(rows)));
+        assert_eq!(decoded.is_none(), rows.is_empty(), "{kind}");
+        for span in decoded.into_iter().flatten() {
+            graph.accept(Kind::Claude, vec![span], std::slice::from_ref(&ticket));
+        }
+        let visible = sink.spans();
+        let refused = matches!(kind.as_str(), "repo" | "meta");
+        assert_eq!(
+            visible.len(),
+            if refused { 0 } else { rows.len() },
+            "{kind}"
+        );
+        let mut connected = BTreeSet::from([ticket.parent.context.span_id.clone()]);
+        for span in &visible {
+            assert!(connected.contains(span.parent_id.as_ref().unwrap()));
+            connected.insert(span.context.span_id.clone());
+            assert_eq!(span.fields.source, Some(Source::Native));
+            assert_eq!(span.fields.usage, None);
+        }
+        let requests: Vec<_> = visible
+            .iter()
+            .filter(|s| s.operation == Operation::ModelRequest)
+            .collect();
+        match kind.as_str() {
+            "cancel" => assert!(requests.is_empty()),
+            "bad" => assert_eq!(requests[0].outcome, Outcome::Failure),
+            "retry" => {
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].fields.attempt, Some(2));
+            }
+            "options" | "late" => {
+                assert_eq!(requests.len(), 2);
+                assert_ne!(requests[0].parent_id, requests[1].parent_id);
+                assert_eq!(
+                    visible
+                        .iter()
+                        .filter(|s| s.operation == Operation::Title)
+                        .count(),
+                    2
+                );
+            }
+            _ => {}
+        }
+        root.suspend();
+    }
+    assert_eq!(count, 108);
+}
