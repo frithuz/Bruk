@@ -13,7 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check(work, step):
+def check(work, step, *extra_checks):
     print(f"Checking {step}", flush=True)
     env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"),
                CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_DEV_STRIP="none",
@@ -26,7 +26,7 @@ def check(work, step):
         "installed_manual_opens_each_public_page_and_every_repeated_heading")
     run("cargo", "build", "--locked", "-p", "factory-mcp", "--example", "help")
     run(sys.executable, "scripts/check-mcp.py", "target/debug/examples/help", "0.0.0",
-        "Protocol.test_resources", "Protocol.test_installed_manual")
+        "Protocol.test_resources", "Protocol.test_installed_manual", *extra_checks)
 
 
 def exercise(work):
@@ -37,9 +37,17 @@ def exercise(work):
     for name in (".pnpm", "node_modules"):
         (work / name).symlink_to(ROOT / name, target_is_directory=True)
 
+    examples = ("Protocol.test_list_examples", "Protocol.test_get_example", "Protocol.test_search")
+    check(work, "original", *examples)
+
+    charts = work / "man/workflows/statecharts.md"
+    source = charts.read_text()
+    charts.write_text(source.replace("id: greeting\n", "id: greeting\ndescription: Try retry-check next.\n", 1))
+    check(work, "earlier example match", *examples, "Protocol.fixture_earlier_example")
+    charts.write_text(source)
+
     about = work / "man/about/README.md"
     original = about.read_text()
-    check(work, "original")
     about.write_text(original + "\n## Offline fixture\n\nChanged in place.\n")
     check(work, "edit")
 

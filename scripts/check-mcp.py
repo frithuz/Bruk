@@ -247,14 +247,31 @@ class Protocol(unittest.TestCase):
 
     def test_get_example(self):
         for name in ["retry-check", "reviews"]:
-            example = self.client.call("get_example", id="manual/workflows/statecharts/" + name)
+            target = "manual/workflows/statecharts/" + name
+            example = self.client.call("get_example", id=target)
+            self.assertEqual(example["id"], target)
             section = example["source"]
+            if name == "retry-check":
+                self.assertEqual((section["page_id"], section["section_id"]),
+                                 ("workflows/statecharts", "failure-and-bounded-retries"))
             md = self.client.call("read_docs", page_id=section["page_id"], section_id=section["section_id"])["markdown"]
             self.assertIn("```yaml\n" + example["yaml"] + "```", md)
             self.assertTrue(example["operations"])
         composite = self.client.call("get_example", id="composite/builtin/fix-until-tests-pass")
         self.assertIn("plan", composite["inputs"])
         self.client.rejects("get_example", id="../../.env")
+
+    # Selected explicitly by check-manual-rebuild.py on its edited manual only.
+    def fixture_earlier_example(self):
+        matches = self.client.call("list_examples", topic="retry-check")["examples"]
+        ids = [e["id"] for e in matches]
+        greeting = "manual/workflows/statecharts/greeting"
+        retry = "manual/workflows/statecharts/retry-check"
+        self.assertIn(greeting, ids)
+        self.assertIn(retry, ids)
+        self.assertLess(ids.index(greeting), ids.index(retry), ids)
+        report = self.client.call("validate_workflow", yaml=self.client.chart("greeting"))
+        self.assertTrue(report["valid"], report)
 
     def test_validate_workflow(self):
         def check(yaml):
