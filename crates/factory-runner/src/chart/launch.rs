@@ -318,6 +318,7 @@ fn execute(
         started,
         start_ms,
         held,
+        uncertain: false,
         limit: request.parallel_steps,
     };
     d.save(Phase::Running)?;
@@ -351,6 +352,16 @@ impl Driver<'_> {
                 Phase::Stopped,
                 RunStatusEvent::Stopped,
                 format!("Stopped '{}' by operator", self.env.request.workflow.name),
+            )
+        } else if self.uncertain {
+            self.host
+                .gate_answers
+                .extend(self.env.control.kept_gate_answers());
+            (
+                Phase::Interrupted,
+                RunStatusEvent::Interrupted,
+                "A module did not return a valid reply. Use Recover Run to check what happened."
+                    .into(),
             )
         } else if let Some(h) = self.held.take() {
             let summary = held_summary(&h);
@@ -412,6 +423,7 @@ impl Driver<'_> {
         self.flush_events()?;
         let usage = &self.host.usage;
         let reason = match phase {
+            Phase::Interrupted => "missing_reply",
             Phase::Stopped => "operator_stop",
             Phase::Held if self.host.checkout_attempts.is_some() => "checkout",
             Phase::Held => "operational_hold",

@@ -28,6 +28,10 @@ pub enum ModuleError {
     Unsupported { operation: String },
     #[error("cancelled")]
     Cancelled,
+    /// Execution may have started but its outcome could not be determined.
+    /// A caller must verify a possible write before considering another attempt.
+    #[error("The module did not return a valid reply. The outcome is unknown.")]
+    Interrupted,
     #[error(transparent)]
     Process {
         #[from]
@@ -65,6 +69,7 @@ impl ModuleError {
             Self::NotFound { .. } => "not_found",
             Self::Unsupported { .. } => "unsupported",
             Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
             Self::Process { .. } => "process",
             Self::Storage { .. } => "storage",
             Self::Http { .. } => "http",

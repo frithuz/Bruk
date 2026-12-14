@@ -1,4 +1,5 @@
 mod issues;
+mod steps;
 
 use std::{io, sync::mpsc, thread, time::Duration};
 
@@ -187,6 +188,8 @@ fn unregistered_methods_are_unknown_even_if_the_arguments_are_missing() {
         "view.render_view",
         "view.on_view_action",
         "issues.list_issues",
+        "step.settings_schema",
+        "step.execute",
     ] {
         assert_eq!(
             handlers.dispatch(&ctx, &peer, method, json!({}), &CancelToken::new()),

@@ -69,12 +69,28 @@ for line in sys.stdin:
     if method == "module.hello":
         reply["result"] = hello
     elif method == "module.init":
-        if hello["manifest"]["contributions"].get("issue_sources"):
+        if hello["manifest"]["contributions"].get("step_types"):
+            step = json.loads(Path("step.json").read_text(encoding="utf8"))
+            reply["result"] = {"step_types": [step["descriptor"]]}
+        elif hello["manifest"]["contributions"].get("issue_sources"):
             reply["result"] = {"issue_sources": [{"id": "notes", "name": "Note board", "badge": "NB"}]}
         elif "definitions" in hello["manifest"]["contributions"]:
             reply["result"] = {"definitions": json.loads(Path("definitions.json").read_text(encoding="utf8"))}
         else:
             reply["result"] = {"commands": True, "views": True, "settings_pane": True}
+    elif method == "step.settings_schema":
+        assert params["id"] == "post"
+        reply["result"] = step["schema"]
+    elif method == "step.execute":
+        request = params["request"]
+        assert params["id"] == "post" and params["log"] > 0
+        assert request["project_name"] == "alpha" and request["project_id"] == 1
+        assert request["inputs"] == {"channel": "releases"} and request["attempt"] == 1
+        with Path("../../posts").open("a") as record:
+            print(json.dumps(request["operation_id"]), file=record)
+        if Path("../../lose-reply").exists():
+            sys.exit(1)
+        reply["result"] = {"status": "succeeded", "summary": "Posted", "outputs": {"reference": "r-1"}}
     elif method.startswith("issues."):
         assert params["id"] == "notes"
         if method in ("issues.settings_schema", "issues.settings_page"):

@@ -1,6 +1,7 @@
 //! Adapt a single, already initialized native connection to the host's Module API.
 
 mod issues;
+mod steps;
 
 use std::{sync::Arc, time::Duration};
 
@@ -10,6 +11,7 @@ use factory_module_api::{
     definitions::DefinitionBundle,
     issues::IssueSourceProvider,
     settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
+    steps::WorkflowStepHandler,
     views::{ViewAction, ViewActionOutcome, ViewDocument, ViewProvider, ViewRequest},
 };
 use factory_module_protocol::{Offer, Registration, RpcError};
@@ -24,6 +26,7 @@ pub struct RemoteModuleProxy {
     native: Arc<NativeModule>,
     registration: Registration,
     issue_sources: Vec<Arc<dyn IssueSourceProvider>>,
+    step_handlers: Vec<Arc<dyn WorkflowStepHandler>>,
 }
 
 impl RemoteModuleProxy {
@@ -34,10 +37,12 @@ impl RemoteModuleProxy {
             native.selected(),
         )?;
         let issue_sources = issues::prepare(&native, &registration.issue_sources)?;
+        let step_handlers = steps::prepare(&native, &registration.step_types)?;
         Ok(Self {
             native,
             registration,
             issue_sources,
+            step_handlers,
         })
     }
 }
@@ -55,10 +60,23 @@ fn checked_registration(
     })?;
 
     // Never publish a subset if one of the handlers lacks a host adapter.
-    if !registration.agent_providers.is_empty() || !registration.step_types.is_empty() {
+    if !registration.agent_providers.is_empty() {
         return Err(
             "This version of Bruk does not support all the requested native handlers.".into(),
         );
+    }
+    // Serde also accepts positional arrays for structs. Require named
+    // fields for descriptors (especially the write flag) and their ports.
+    for (index, step) in registration.step_types.iter().enumerate() {
+        let raw = &result["step_types"][index];
+        let invalid_ports = ["inputs", "outputs"].iter().any(|key| {
+            raw[key]
+                .as_array()
+                .is_some_and(|ports| ports.iter().any(|port| !port.is_object()))
+        });
+        if !raw.is_object() || invalid_ports || step.validate().is_err() {
+            return Err(format!("Invalid step type `{}` in module.init.", step.id));
+        }
     }
     Ok(registration)
 }
@@ -70,6 +88,10 @@ impl Module for RemoteModuleProxy {
 
     fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
         self.issue_sources.clone()
+    }
+
+    fn step_handlers(&self) -> Vec<Arc<dyn WorkflowStepHandler>> {
+        self.step_handlers.clone()
     }
 
     fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
@@ -301,10 +323,36 @@ mod tests {
         let error = checked_registration(&result, &manifest, &selected).unwrap_err();
         assert!(error.contains("negotiated features"));
 
-        // Even if the verifier was negotiated, the pane cannot be registered
-        // on its own until the host can also provide the step handler.
-        let error = checked_registration(&result, &manifest, &Offer::default()).unwrap_err();
-        assert!(error.contains("does not support"));
+        let registration = checked_registration(&result, &manifest, &Offer::default()).unwrap();
+        assert_eq!(registration.step_verifiers, ["save"]);
+    }
+
+    #[test]
+    fn validates_step_ids_ports_and_write_flags_before_requesting_forms() {
+        let manifest = manifest().with_step_type(StepTypeId::from_static("save"));
+        let check = |step: Value| {
+            let result = json!({"settings_pane": true, "step_types": [step]});
+            checked_registration(&result, &manifest, &Offer::default())
+        };
+        let mut step = json!({"id": "save", "title": "Save", "monogram": "S"});
+        assert!(check(step.clone()).unwrap().step_types[0].writes);
+        step["writes"] = json!(false);
+        assert!(!check(step.clone()).unwrap().step_types[0].writes);
+        for bad in [
+            json!({"id": "unknown"}),
+            json!({"writes": "no"}),
+            json!({"outputs": [["name", "Name"]]}),
+            json!({"outputs": [{"id":"output", "label":"Reserved"}]}),
+            json!({"inputs": [{"id":"a","label":"A"}, {"id":"a","label":"B"}]}),
+        ] {
+            let mut invalid = step.clone();
+            invalid
+                .as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            assert!(check(invalid).is_err());
+        }
+        assert!(check(json!(["save", "Save", "", "S", [], [], false])).is_err());
     }
 
     #[test]

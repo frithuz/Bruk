@@ -863,3 +863,118 @@ fn a_saved_tracker_connection_survives_disable_and_failed_start() {
         app.press("id:sidebar-work-queue-1").unwrap();
     }
 }
+
+fn posting_module(home: &Path) -> App {
+    use factory_module_api::{
+        StepTypeId,
+        steps::{StepPort, StepTypeDescriptor},
+    };
+    let repo = init_origin_repo(&home.join("alpha"));
+    let workflows = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&workflows).unwrap();
+    fs::write(
+        workflows.join("notify.yaml"),
+        r#"id: notify
+meta: {bruk: {name: Notify}}
+initial: Post
+states:
+  Post:
+    invoke:
+      id: post
+      src: module/acme.notes/post
+      input: {channel: releases}
+      onDone: {target: done}
+      onError: {target: done}
+  done: {type: final}
+"#,
+    )
+    .unwrap();
+    let db = factory_core::ProjectDatabase::open(home.join("factory.db")).unwrap();
+    db.register_project("alpha", &repo, "trunk", "").unwrap();
+    let mut app = modules(home);
+    let installed = home.join("modules/external/acme.notes");
+    fs::create_dir_all(&installed).unwrap();
+    let mut package = notes_package();
+    package["entrypoint"] = json!("notes");
+    package["manifest"]["contributions"] = json!({"step_types":["post"]});
+    fs::write(installed.join("module.json"), package.to_string()).unwrap();
+    let descriptor = StepTypeDescriptor::new(StepTypeId::from_static("post"), "Post update", "PU")
+        .with_input(StepPort::text("channel", "Channel").with_required(true))
+        .with_output(StepPort::text("reference", "Reference"))
+        .with_writes(false);
+    let step = json!({"descriptor":descriptor,"schema":descriptor.default_schema()});
+    fs::write(installed.join("step.json"), step.to_string()).unwrap();
+    write_fake_cli(
+        &installed,
+        "notes",
+        include_str!("module_packages_flows/notes.py"),
+    );
+    app.press(RESCAN).unwrap();
+    app.wait_for_within(ROW, WAIT).unwrap();
+    app.press(ROW).unwrap();
+    app.press(APPROVE).unwrap();
+    app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("id:wfo-row-notify", WAIT).unwrap();
+    app.press("id:wfo-row-notify").unwrap();
+    app
+}
+
+fn post(app: &mut App) {
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
+}
+
+#[test]
+fn external_step_in_the_editor_and_runner_uses_the_same_ports() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let mut app = posting_module(home);
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for_within("id:wfe-add-module/acme.notes/post", WAIT)
+        .unwrap();
+    app.press("id:wfe-state-Post").unwrap();
+    app.wait_for("id:wfe-module-step-post-channel").unwrap();
+    assert!(app.shows("Module · Notes"));
+    assert!(app.shows("steps.post.reference · text"));
+    app.press("id:wfe-header-validate").unwrap();
+    app.wait_for("text:/^0 errors/").unwrap();
+    app.press("id:wfe-header-back").unwrap();
+    post(&mut app);
+    let run = wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
+    let db = factory_core::ProjectDatabase::open(home.join("factory.db")).unwrap();
+    let journal = db.workflow_journal(1, &run).unwrap().unwrap();
+    let visit = &journal.checkpoint().state().snapshot.history()[0];
+    let factory_workflow_runtime::execution::VisitResult::Completed(output) = &visit.result else {
+        panic!("step did not supply outputs: {visit:?}");
+    };
+    assert_eq!(output["reference"], "r-1");
+    let posts = fs::read_to_string(home.join("modules/posts")).unwrap();
+    serde_json::from_str::<factory_module_api::verification::OperationId>(&posts).unwrap();
+}
+
+#[test]
+fn lost_reply_keeps_the_original_dispatch_even_with_an_error_transition() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let mut app = posting_module(home);
+    fs::write(home.join("modules/lose-reply"), "").unwrap();
+    post(&mut app);
+    app.wait_for_within("Recover Run", WAIT).unwrap();
+    let db = factory_core::ProjectDatabase::open(home.join("factory.db")).unwrap();
+    let saved = db.list_all_workflow_runs().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0].status,
+        factory_core::RunExecutionState::Interrupted
+    );
+    let journal = db.workflow_journal(1, &saved[0].id).unwrap().unwrap();
+    let posts = fs::read_to_string(home.join("modules/posts")).unwrap();
+    let operation: factory_module_api::verification::OperationId =
+        serde_json::from_str(&posts).unwrap();
+    assert_eq!(journal.issued().len(), 1);
+    assert!(journal.issued()[0].uncertain());
+    assert_eq!(journal.issued()[0].operation_id(), operation);
+}

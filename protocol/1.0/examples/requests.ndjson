@@ -1,6 +1,6 @@
 {"jsonrpc":"2.0","id":3,"method":"settings.settings_schema","params":{}}
 {"jsonrpc":"2.0","id":4,"method":"command.run_command","params":{"request":{"command":"notes","source":"palette","context":{}}}}
-{"jsonrpc":"2.0","id":5,"method":"step.execute","params":{"id":"summarize","request":{"step_id":"report","env_token":"env-34","attempt":1}}}
+{"jsonrpc":"2.0","id":5,"method":"step.execute","params":{"id":"summarize","log":17,"request":{"step_id":"report","env_token":"env-34","attempt":1}}}
 {"jsonrpc":"2.0","id":6,"method":"step.verify","params":{"id":"summarize","operation_id":[54,79,13,18,119,176,83,32,72,1,17,9,53,120,0,1,5,2,64,57,89,96,32,1,1,5,2,64,57,89,96,32]}}
 {"jsonrpc":"2.0","id":1,"method":"host.settings.load","params":{"scope":{"scope":"project","project_id":41}}}
 {"jsonrpc":"2.0","id":2,"method":"host.http.get","params":{"request":{"url":"https://example.org/"}}}
@@ -17,3 +17,4 @@
 {"jsonrpc":"2.0","id":10,"result":null}
 {"jsonrpc":"2.0","id":19,"method":"issues.list_pull_requests","params":{"id":"boards","project":{"id":41,"name":"api","root_path":"/work/api"},"filters":[{"qualifier":"label","value":"docs"}]}}
 {"jsonrpc":"2.0","id":20,"method":"issues.update_labels","params":{"id":"boards","project":{"id":41,"name":"api","root_path":"/work/api"},"target":{"kind":"pull_request","number":12},"add":["agent-working"],"remove":[]}}
+{"jsonrpc":"2.0","id":21,"method":"callback.step_log","params":{"handle":17,"value":{"message":"Received report","level":"info"}}}

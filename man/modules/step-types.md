@@ -160,15 +160,16 @@ could not be reached. Bruk then evaluates `invoke.onError`. Stop cancels the wor
 
 `with_output` accepts text. For a non-text port, supply the JSON encoding of its value.
 Returning `"12"` for an integer port yields the number 12. Include required outputs even on a
-negative result. Bruk drops undeclared outputs and logs a warning. The host reserves `output`,
+negative result. Bruk drops undeclared outputs from built-in handlers with a warning.
+An undeclared output from a local executable makes its reply invalid. The host reserves `output`,
 `exit_code`, `status`, `stdout` and `stderr`.
 
 ## Running a step
 
 `StepExecRequest` includes the invocation ID as `step_id`, display name, run ID, working directory,
 project information and any issue number. Use [`operation_id`](verification.md) to correlate a
-request with a provider receipt. To expose a chart's retry count, declare an integer input and
-map it from the chart's context.
+request with a provider receipt. The optional `attempt` counts visits to this invocation path
+starting at 1. Use the operation ID for deduplication, since a rewind can reuse a number.
 
 The call-scoped `env_token` grants access to the project's variables and "Agent and steps"
 secrets. Pass it to `ProcessEnvMode::Session` to supply the environment to a process. To read
@@ -177,6 +178,22 @@ it through `EnvironmentService::agent_env`, request `Capability::AgentEnvironmen
 `StepLogSink` lines appear in the run transcript. Bruk retains the first 120 lines and redacts
 known secrets in each line, summary, output and error. Avoid splitting a value across lines.
 The module stays busy during execution. On cancellation, stop work and return `ModuleError::Cancelled`.
+
+## Local step packages
+
+List step IDs in `manifest.contributions.step_types`. Bruk registers each under
+`module/<module id>/<step type id>`. The SDK returns your descriptors during initialization,
+then serves `step.settings_schema` for each step. Bruk checks forms before publishing the module.
+
+If you implement the [protocol](protocol.md) directly, read `params.id`, `params.request`
+and `params.log` on `step.execute`. Return each log line via `callback.step_log` using that
+log handle and a `value` with `message` and optional `level` (`info`, `warning` or `error`).
+Wait for a null acknowledgement. Keep the environment token, callbacks, workspace and
+cancellation separate for each call. Two lanes can use the same handler concurrently.
+
+Return an explicit `status` of `succeeded` or `failed`, plus the summary, declared outputs
+and any usage. An invalid or missing reply leaves the operation interrupted. Bruk keeps
+the original dispatch for **Recover Run** without following the chart's error transition.
 
 ## Workspace access
 

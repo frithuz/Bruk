@@ -1240,7 +1240,7 @@ fn start_machine(
                             summary: summary.clone(),
                             view: view_snapshot,
                             started_at,
-                            finished_at: Some(current_unix_seconds()),
+                            finished_at: (status != RunExecutionState::Interrupted).then(current_unix_seconds),
                         };
                         // The record is saved by whichever takes the run out of the runs still
                         // going: its end, here, or Bruk quitting during it, which has saved it as
@@ -1360,6 +1360,16 @@ fn start_machine(
                             .ok()
                             .and_then(|mut reg| reg.queue_items.remove(&run_id))
                             .map(|item| item.work_key);
+                        // The original operation still owns its work item, label
+                        // and checkout until explicit recovery or Stop.
+                        if status == RunExecutionState::Interrupted {
+                            if record_is_ours {
+                                super::recovery::keep_interrupted(s.core.db.as_ref(), s.held, persisted);
+                                s.shell.status_message = Some(summary.clone());
+                                s.run_views.background_run_views.remove(&run_id);
+                            }
+                            return;
+                        }
                         // A held run is still working on its issue.
                         if let Some(key) = queue_item.as_ref().filter(|_| held.is_none()) {
                             if status == RunExecutionState::Failed

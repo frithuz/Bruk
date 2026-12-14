@@ -27,6 +27,16 @@ for (const name of ["hello", "init"]) {
   check(name, result, { ...reply.result, manifest: {}, settings_pane: "yes" }, false);
 }
 const registration = ajv.getSchema(`${schema.$id}#/$defs/initResult`);
+const step = { id: "build", title: "Build", monogram: "B", writes: false };
+const port = { id: "count", label: "Count", value_type: "integer" };
+check("step", registration, { step_types: [{ ...step, outputs: [port] }] });
+for (const change of [{ writes: "no" }, { outputs: [{ ...port, id: "exit_code" }] }, { inputs: [{ ...port, value_type: "wat" }] }]) {
+  check("invalid step", registration, { step_types: [{ ...step, ...change }] }, false);
+}
+const outcome = ajv.getSchema(`${schema.$id}#/$defs/stepOutcome`);
+check("step outcome", outcome, { status: "succeeded", outputs: { count: "1" } });
+check("unconfirmed status", outcome, {}, false);
+check("non-string output", outcome, { status: "succeeded", outputs: { count: 1 } }, false);
 const source = { id: "review", source: "Keep notes." };
 check("bundle", registration, {
   definitions: { agents: [source], composites: [source], workflows: [source], skills: [source] },

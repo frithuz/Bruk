@@ -183,11 +183,12 @@ fn run_module_step(
         let lines = Arc::clone(&lines);
         let redactor = env.redactor.clone();
         move |entry: StepLogEntry| {
-            let line = module_step_log_line(entry, &redactor);
-            lines
+            let mut lines = lines
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(line);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if lines.len() < 120 {
+                lines.push(module_step_log_line(entry, &redactor));
+            }
         }
     };
     let request = StepRunRequest::new(step.id.clone(), env.working_dir.clone())
@@ -250,6 +251,10 @@ fn run_module_step(
                 cost_unreported: false,
             });
             return Err(RunnerError::Stopped);
+        }
+        Err(factory_modules::HostError::Module(factory_module_api::ModuleError::Interrupted)) => {
+            transcript(env, "interrupted", false, lines);
+            return Err(RunnerError::OperationInterrupted);
         }
         Err(err) => {
             let message = env.redactor.redact(&err.to_string());

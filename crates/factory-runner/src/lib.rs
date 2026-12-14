@@ -96,6 +96,9 @@ pub enum RunnerError {
     /// A step of a type a module contributes (`step.type`) failed, or couldn't run.
     #[error("{0}")]
     ModuleStep(String),
+    /// Keep the original dispatch in the journal until explicit recovery.
+    #[error("The operation's outcome is unknown")]
+    OperationInterrupted,
     /// The run stopped before a step: a step it will definitely reach uses an agent or model that
     /// can't be reached (BRUK-105, BRUK-169). Or it stopped at an agent step whose agent went quiet for the
     /// project's step timeout (BRUK-116), turned out to be signed out (BRUK-117), or moved its

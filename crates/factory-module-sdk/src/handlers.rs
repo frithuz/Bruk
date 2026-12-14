@@ -2,13 +2,18 @@
 //! at registration receive calls for the lifetime of the connection.
 
 mod issues;
+mod steps;
 
 use std::{collections::BTreeMap, sync::Arc};
 
 use factory_module_api::{
     CancelToken, IssueSourceId, Module, ModuleContext, ModuleError, ModuleSettingsHandler,
-    agent::AgentProvider, commands::CommandHandler, issues::IssueSourceProvider,
-    settings::SettingsMap, steps::WorkflowStepHandler, views::ViewProvider,
+    agent::AgentProvider,
+    commands::CommandHandler,
+    issues::IssueSourceProvider,
+    settings::SettingsMap,
+    steps::{StepTypeDescriptor, WorkflowStepHandler},
+    views::ViewProvider,
 };
 use factory_module_protocol::{Offer, Peer, Registration, RpcError, VERIFY};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -19,7 +24,7 @@ use crate::Reply;
 pub(crate) struct Handlers {
     pub(crate) agents: Vec<Arc<dyn AgentProvider>>,
     sources: BTreeMap<IssueSourceId, Arc<dyn IssueSourceProvider>>,
-    pub(crate) steps: Vec<Arc<dyn WorkflowStepHandler>>,
+    steps: Vec<(StepTypeDescriptor, Arc<dyn WorkflowStepHandler>)>,
     pub(crate) settings: Option<Arc<dyn ModuleSettingsHandler>>,
     pub(crate) commands: Option<Arc<dyn CommandHandler>>,
     pub(crate) views: Option<Arc<dyn ViewProvider>>,
@@ -39,7 +44,11 @@ impl Handlers {
                 .map(|s| s.id.clone())
                 .zip(sources)
                 .collect(),
-            steps: module.step_handlers(),
+            steps: module
+                .step_handlers()
+                .into_iter()
+                .map(|step| (step.descriptor(), step))
+                .collect(),
             settings: module.settings_handler(),
             commands: module.command_handler(),
             views: module.view_provider(),
@@ -47,7 +56,11 @@ impl Handlers {
         let mut registration = Registration {
             agent_providers: handlers.agents.iter().map(|a| a.descriptor()).collect(),
             issue_sources,
-            step_types: handlers.steps.iter().map(|s| s.descriptor()).collect(),
+            step_types: handlers
+                .steps
+                .iter()
+                .map(|(descriptor, _)| descriptor.clone())
+                .collect(),
             settings_pane: handlers.settings.is_some(),
             commands: handlers.commands.is_some(),
             views: handlers.views.is_some(),
@@ -55,7 +68,7 @@ impl Handlers {
             ..Default::default()
         };
         if selected.features.iter().any(|feature| feature == VERIFY) {
-            for (step, descriptor) in handlers.steps.iter().zip(&registration.step_types) {
+            for (descriptor, step) in &handlers.steps {
                 if step.operation_verifier().is_some() {
                     registration.step_verifiers.push(descriptor.id.clone());
                 }
@@ -72,7 +85,7 @@ impl Handlers {
     pub(crate) fn dispatch(
         &self,
         ctx: &ModuleContext,
-        _peer: &Peer,
+        peer: &Peer,
         method: &str,
         params: Value,
         cancel: &CancelToken,
@@ -95,6 +108,9 @@ impl Handlers {
             }
             "view.render_view" => reply(views()?.render_view(ctx, &request(&params)?)),
             "view.on_view_action" => reply(views()?.on_view_action(ctx, request(&params)?)),
+            "step.settings_schema" | "step.execute" if !self.steps.is_empty() => {
+                self.dispatch_step(ctx, peer, method, &params, cancel)
+            }
             _ if method.starts_with("issues.") => {
                 self.dispatch_issues(ctx, method, &params, cancel)
             }

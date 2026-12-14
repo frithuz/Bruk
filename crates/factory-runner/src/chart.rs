@@ -61,10 +61,17 @@ struct Driver<'a> {
     started: Instant,
     start_ms: u64,
     held: Option<Box<RunHeldAt>>,
+    uncertain: bool,
     limit: usize,
 }
 
 impl<'a> Driver<'a> {
+    // Drain other workers and preserve their results while an issued
+    // operation awaits verification. No chart transition can reissue it.
+    fn blocked(&self) -> bool {
+        self.uncertain || self.held.is_some()
+    }
+
     fn flush_events(&mut self) -> Result<(), String> {
         for event in self.events.try_iter() {
             self.batch
@@ -212,7 +219,7 @@ impl<'a> Driver<'a> {
                 if !self.active(id) {
                     self.lanes.cancel(id);
                     self.env.control.stop_step(job.index);
-                } else if self.held.is_some() {
+                } else if self.blocked() {
                     // Wake gates and sessions waiting for permission. Running
                     // processes may still finish and buffer their result.
                     self.env.control.hold_step(job.index);
@@ -224,7 +231,7 @@ impl<'a> Driver<'a> {
                     self.env.request.run_id.escape_debug());
                 was_paused = paused;
             }
-            if !paused && self.held.is_none() && self.session.execution.status() == Status::Active {
+            if !paused && !self.blocked() && self.session.execution.status() == Status::Active {
                 self.settle_buffered()?;
                 clock = clock.saturating_add(tick.elapsed().as_millis() as u64);
                 tick = Instant::now();
@@ -240,7 +247,7 @@ impl<'a> Driver<'a> {
                 }
                 for work in self.session.execution.pending().to_vec() {
                     if self.env.control.is_stopped()
-                        || self.held.is_some()
+                        || self.blocked()
                         || self.env.control.is_paused()
                     {
                         break;
@@ -258,7 +265,7 @@ impl<'a> Driver<'a> {
                 }
             }
             if self.running.is_empty()
-                && (self.held.is_some() || self.session.execution.status() != Status::Active)
+                && (self.blocked() || self.session.execution.status() != Status::Active)
             {
                 return Ok(());
             }
@@ -300,7 +307,7 @@ impl<'a> Driver<'a> {
                 }
                 let now = clock.saturating_add(tick.elapsed().as_millis() as u64);
                 if !self.env.control.is_paused()
-                    && self.held.is_none()
+                    && !self.blocked()
                     && self.session.execution.status() == Status::Active
                     && now > self.session.execution.now()
                     && !self.env.control.is_stopped()
@@ -424,6 +431,18 @@ impl<'a> Driver<'a> {
             &self.batch,
         )?;
         self.batch.clear();
+        // Count visits to this invocation, including re-entry and reissue.
+        // Its opaque random attempt token remains the durable identity.
+        let attempt = matches!(desc.operation, Operation::Module(..)).then(|| {
+            self.session
+                .execution
+                .history()
+                .iter()
+                .filter(|visit| visit.work.id.path == work.id.path)
+                .count()
+                .try_into()
+                .unwrap_or(u32::MAX)
+        });
         let id = work.id.clone();
         if gate {
             self.env.secrets_cache.clear_and_zeroize()
@@ -439,7 +458,7 @@ impl<'a> Driver<'a> {
                     if env.control.is_stopped() {
                         return Err(RunnerError::Stopped).into();
                     }
-                    dispatch(&mut env, index, &work, &desc, &title, &operation)
+                    dispatch(&mut env, index, &work, &desc, &title, &operation, attempt)
                 }));
                 let _ = done.send(Outcome {
                     work,
@@ -558,6 +577,12 @@ impl<'a> Driver<'a> {
             }
             self.host.pending_settings.push(change);
         }
+        if matches!(result.outcome, Err(RunnerError::OperationInterrupted)) {
+            self.uncertain = true;
+            log::warn!(target: "bruk::workflow",
+                "workflow.machine.interrupted {} reason=missing_reply", work.id.log_fields());
+            return self.save(Phase::Running);
+        }
         if result.outcome.is_err() {
             self.lanes.stopped(&work.id);
         }
@@ -619,7 +644,7 @@ impl<'a> Driver<'a> {
                 }
             },
         };
-        if self.env.control.is_paused() || self.held.is_some() {
+        if self.env.control.is_paused() || self.blocked() {
             self.journal.undispatched(&work.id);
             self.host.buffered.push((work.id,raw.map_err(|message|json!({"message":self.env.redactor.redact(&message),"code":"execution"}))));
             return self.save(Phase::Running);

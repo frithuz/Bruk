@@ -23,6 +23,37 @@ pub(crate) struct Interrupted {
     pub(crate) error: Option<String>,
 }
 
+/// A live runner can lose a reply without Bruk restarting. Expose the same
+/// recovery controls as startup, using only its already committed journal.
+pub(super) fn keep_interrupted(
+    db: Option<&Arc<std::sync::Mutex<ProjectDatabase>>>,
+    held: &mut HeldRuns,
+    saved: PersistedWorkflowRun,
+) {
+    let id = saved.id.clone();
+    let journal = db
+        .and_then(|db| db.lock().ok())
+        .and_then(|db| db.workflow_journal(saved.project_id, &id).ok().flatten())
+        .filter(|j| {
+            j.phase() == Phase::Interrupted && j.checkpoint().host().work_key == saved.work_key
+        });
+    let error = journal
+        .is_none()
+        .then(|| "Cannot read the interrupted operation. Check storage and reopen Bruk.".into());
+    held.failed.remove(&id);
+    held.runs.remove(&id);
+    held.interrupted.insert(
+        id,
+        Interrupted {
+            checking: None,
+            revision: journal.as_ref().map(Journal::revision),
+            saved,
+            journal: journal.map(Arc::new),
+            error,
+        },
+    );
+}
+
 /// Discover before requeuing work or starting automatic intake. An
 /// unreadable checkpoint still owns its work item and workspace.
 pub(super) fn discover(db: &ProjectDatabase, held: &mut HeldRuns) {

@@ -2,6 +2,7 @@
 mod definitions;
 mod issues;
 mod process;
+mod steps;
 mod views;
 mod window;
 
@@ -53,6 +54,7 @@ fn main() {
         "definitions-peer" => return factory_module_sdk::run(definitions::Kit).unwrap(),
         "issues-peer" => return factory_module_sdk::run(issues::Kit).unwrap(),
         "process-peer" => return factory_module_sdk::run(process::Probe).unwrap(),
+        "steps-peer" => return factory_module_sdk::run(steps::Kit).unwrap(),
         "views-peer" => return factory_module_sdk::run(views::Probe).unwrap(),
         "window-peer" => return factory_module_sdk::run(window::Probe).unwrap(),
         "limited-peer" => return factory_module_sdk::run(Limited).unwrap(),
@@ -63,6 +65,7 @@ fn main() {
         ("native_service_parity", service_parity),
         ("native_definition_parity", definitions::parity),
         ("native_issue_parity", issues::parity),
+        ("native_step_parity", steps::parity),
         ("native_view_parity", views::parity),
         ("native_window_parity", window::parity),
         ("native_process_parity", process::parity),

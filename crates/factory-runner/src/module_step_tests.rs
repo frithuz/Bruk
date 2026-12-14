@@ -604,6 +604,10 @@ fn the_same_failed_module_result_can_fail_or_repeat_by_guard() {
     assert_eq!(finished(&events).0, RunExecutionState::Succeeded);
     let requests = lock(&post.requests);
     assert_eq!(requests.len(), 2);
+    assert_eq!(
+        [requests[0].attempt, requests[1].attempt],
+        [Some(1), Some(2)]
+    );
     assert!(requests[0].operation_id.is_some());
     assert_ne!(requests[0].operation_id, requests[1].operation_id);
 }

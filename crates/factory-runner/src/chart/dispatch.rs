@@ -20,12 +20,13 @@ pub(super) fn dispatch(
     desc: &Descriptor,
     title: &str,
     id: &OperationId,
+    attempt: Option<u32>,
 ) -> StepResult {
     let input = StepInput {
         machine: Some((work, id)),
         index,
         path: work.id.path.clone(),
-        attempt: None,
+        attempt,
         max_attempts: None,
     };
     let mut result = || -> Result<StepResult, RunnerError> {

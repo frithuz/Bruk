@@ -106,6 +106,7 @@ impl RunStatusEvent {
             RunExecutionState::Succeeded => Some(Self::Succeeded),
             RunExecutionState::Failed => Some(Self::Failed),
             RunExecutionState::Stopped => Some(Self::Stopped),
+            RunExecutionState::Interrupted => Some(Self::Interrupted),
             held => RunHold::of(held).map(Self::Held),
         }
     }
@@ -385,6 +386,10 @@ mod tests {
         assert_eq!(RunStatusEvent::ended_as(S::Succeeded), Some(E::Succeeded));
         assert_eq!(RunStatusEvent::ended_as(S::Failed), Some(E::Failed));
         assert_eq!(RunStatusEvent::ended_as(S::Stopped), Some(E::Stopped));
+        assert_eq!(
+            RunStatusEvent::ended_as(S::Interrupted),
+            Some(E::Interrupted)
+        );
         for state in [S::Running, S::Paused, S::NeedsApproval] {
             assert_eq!(RunStatusEvent::ended_as(state), None, "{state:?}");
         }

@@ -377,7 +377,7 @@ pub struct StepPort {
     pub value_type: StepValueType,
     #[serde(default)]
     pub description: String,
-    /// An input the step can't run without. Means nothing for an output.
+    /// An input the step needs or an output it must return, even for a negative result.
     #[serde(default)]
     pub required: bool,
 }
@@ -694,7 +694,7 @@ pub struct StepExecRequest {
     /// The issue the run is for, when it's for one.
     #[serde(default)]
     pub issue_number: Option<u32>,
-    /// Optional display number. Chart invocations use `operation_id` for correlation.
+    /// One-based visit to this invocation path when available. Use `operation_id` for correlation.
     #[serde(default)]
     pub attempt: Option<u32>,
     /// The step's environment: the project's variables and "Agent and steps" secrets. Good only

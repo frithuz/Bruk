@@ -79,6 +79,7 @@ fn controlled(
         started: Instant::now(),
         start_ms: 0,
         held: None,
+        uncertain: false,
         limit: request.parallel_steps,
     };
     std::thread::scope(|scope| {
