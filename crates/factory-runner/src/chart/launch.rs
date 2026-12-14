@@ -14,19 +14,25 @@ pub(super) fn spawn_with_control(
     control: RunControlHandle,
 ) -> (RunControlHandle, mpsc::Receiver<RunnerEvent>) {
     let worker = control.clone();
-    let mut trace = trace::Trace::start(&request);
+    let resumed = launch.journal.is_some();
+    let mut trace = trace::Trace::start(&request, launch.journal.as_ref());
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name(format!("run-{}", request.run_id.escape_debug()))
         .spawn(move || {
+            // Keep the host available until interruption/error spans close,
+            // including in standalone mode where the request is its last owner.
+            let _modules = request.agent_modules.clone();
             let run_id = request.run_id.clone();
             let _run = factory_logging::Interval::run(&run_id);
             if let Err(message) = execute(request, launch, worker.clone(), &tx, &mut trace) {
-                trace.finish(if worker.is_interrupted() {
-                    End::Interrupted
+                if worker.is_interrupted() {
+                    trace.suspend(End::Interrupted);
+                } else if resumed {
+                    trace.suspend(End::Failure);
                 } else {
-                    End::Failure
-                });
+                    trace.finish(End::Failure);
+                }
                 // The error may contain provider, command or checkout text.
                 log::error!(target: "bruk::workflow",
                     "workflow.run.unavailable run_id={} reason=runner_error interrupted={}",
@@ -45,6 +51,8 @@ pub(super) fn spawn_with_control(
                         error: Some(message),
                     });
                 }
+            } else if worker.is_interrupted() {
+                trace.suspend(End::Interrupted);
             }
         })
         .expect("failed to start workflow runner");
@@ -151,6 +159,7 @@ fn execute(
         let values = inputs(&frozen, &request)?;
         let session = Session::start(frozen, &registry, &request.run_id, values, 0)?;
         let host = HostState {
+            trace: trace.state.clone(),
             task,
             input_keys,
             work_key: request.work_key.clone(),
@@ -495,7 +504,15 @@ impl Driver<'_> {
         lease
             .unlock()
             .map_err(|_| "Cannot release workflow lease")?;
-        self.trace.finish(outcome);
+        // RunFinished ends a UI segment. The journal can still be resumed:
+        // leave the logical root open and report the segment's outcome now.
+        if matches!(phase, Phase::Held | Phase::Interrupted)
+            || (phase == Phase::Failed && self.session.retry_point().is_some())
+        {
+            self.trace.suspend(outcome);
+        } else {
+            self.trace.terminal(outcome, self.host.elapsed_ms);
+        }
         let _ = self.live.send(end);
         Ok(())
     }

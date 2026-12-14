@@ -3,6 +3,7 @@
 
 mod event;
 mod request;
+pub mod telemetry;
 mod view;
 
 use factory_module_api::CancelToken;

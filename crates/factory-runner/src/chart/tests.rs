@@ -66,7 +66,7 @@ fn controlled(
     let host = HostState::default();
     let store = Memory::default();
     let journal = Journal::start(&session, &host, &store, &[]).unwrap();
-    let mut trace = trace::Trace::start(&request);
+    let mut trace = trace::Trace::start(&request, None);
     trace.executing(false);
     let mut d = Driver {
         trace: &mut trace,
@@ -383,13 +383,25 @@ fn resume_reopens_original_gate_and_cannot_apply_a_later_edit() {
     let store = Arc::new(Memory::default());
     let yaml = r#"
 id: test
-initial: gate
+initial: review
 states:
-  gate:
-    invoke:
-      id: approve
-      src: bruk.gate
-      onDone: {target: run}
+  review:
+    type: parallel
+    states:
+      pending:
+        initial: gate
+        states:
+          gate:
+            invoke:
+              id: approve
+              src: bruk.gate
+              onDone: {target: done}
+          done: {type: final}
+      finished:
+        initial: done
+        states:
+          done: {type: final}
+    onDone: {target: run}
   run:
     invoke:
       id: record
@@ -398,7 +410,8 @@ states:
       onDone: {target: done}
   done: {type: final}
 "#;
-    let (req, launch) = launch_for(dir.path(), yaml, &store);
+    let (mut req, launch) = launch_for(dir.path(), yaml, &store);
+    let first = record(&mut req);
     let (control, rx) = spawn(req, launch);
     let gate_id = loop {
         if let RunnerEvent::ApprovalRequested { gate_id, .. } =
@@ -411,6 +424,8 @@ states:
     let _: Vec<_> = rx.into_iter().collect();
     let journal = store.0.lock().unwrap().last().unwrap().clone();
     let checkpoint = journal.checkpoint();
+    assert!(first.spans().iter().all(|s| s.operation != Op::Run));
+    assert!(first.spans().iter().any(|s| s.outcome == End::Interrupted));
     assert!(!dir.path().join("record").exists());
     let session = checkpoint.restore(&Registry::default()).unwrap();
     let mut host = checkpoint.host().clone();
@@ -425,8 +440,31 @@ states:
     let (mut req, mut launch) = launch_for(dir.path(), &yaml.replace("original", "edited"), &store);
     req.resume = Some(resume_info(&host));
     launch.frozen = checkpoint.frozen().clone();
-    launch.journal = Some(held);
+    let second = record(&mut req);
+    let t = req.agent_modules.telemetry().unwrap();
+    let late = t.record("different-destination");
+    let failed = factory_runner_api::telemetry::recovery(&t, &held).unwrap();
+    failed.finish(End::Failure);
+    launch.journal = Some(serde_json::from_slice(&serde_json::to_vec(&held).unwrap()).unwrap());
     let events = launch_events(req, launch);
+    let spans = second.spans();
+    let root = spans.last().unwrap();
+    assert_eq!(root.operation, Op::Run);
+    assert_eq!(root.start_ns, host.trace.as_ref().unwrap().start_ns);
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.operation == Op::Recovery && s.outcome == End::Failure)
+    );
+    assert!(
+        first
+            .spans()
+            .iter()
+            .chain(spans.iter())
+            .all(|s| s.context.trace_id == root.context.trace_id)
+    );
+    assert!(late.records().is_empty());
+    assert_eq!(spans.iter().filter(|s| s.operation == Op::Lane).count(), 1);
     assert!(
         !events
             .iter()
@@ -482,6 +520,8 @@ states:
 "#;
     let mut retry = None;
     let mut attempts = std::collections::BTreeSet::new();
+    let mut spans = Vec::new();
+    let (endpoint, receiver) = otlp_receiver();
     for attempt in 0..3 {
         let (mut req, mut launch) = launch_for(dir.path(), yaml, &store);
         if attempt > 0 {
@@ -493,9 +533,33 @@ states:
         if attempt == 2 {
             fs::write(dir.path().join("allow"), "").unwrap()
         }
+        let host = Arc::new(factory_modules::ModuleHost::start(
+            factory_modules::ModuleHostConfig::new(req.runtime_root.join("modules")),
+            vec![],
+        ));
+        let sink = host.telemetry.record("test");
+        // The second execution has no direct export. Reconnecting must
+        // neither change the original identity nor replay the missed attempt.
+        if attempt != 1 {
+            host.direct_otlp(
+                &endpoint,
+                "test",
+                factory_modules::telemetry::Grant {
+                    traces: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        }
+        req.agent_modules =
+            AgentModules::new(factory_modules::ModuleHostSlot::running(host.clone()), []);
         let events = launch_events(req, launch);
+        host.telemetry.shutdown();
+        spans.extend(sink.spans());
         let saved = store.0.lock().unwrap().last().unwrap().clone();
         let host = saved.checkpoint().host();
+        assert!(!serde_json::to_string(host).unwrap().contains(&endpoint));
         assert!(attempts.insert(host.rows[&1].attempt.clone()));
         if attempt < 2 {
             assert_eq!(saved.phase(), Phase::Failed, "{:?}", events.last());
@@ -518,6 +582,41 @@ states:
             assert_eq!(host.rows[&1].path.id(), Some("check"));
         }
     }
+    let root = spans.last().unwrap();
+    assert_eq!(root.operation, Op::Run);
+    assert!(root.fields.active_ns.unwrap() <= root.end_ns - root.start_ns);
+    assert_eq!(spans.iter().filter(|s| s.operation == Op::Run).count(), 1);
+    assert_eq!(spans.iter().filter(|s| s.operation == Op::Shell).count(), 4);
+    assert_eq!(
+        spans
+            .iter()
+            .filter(
+                |s| matches!(s.operation, Op::Workflow | Op::Resume) && s.outcome == End::Failure
+            )
+            .count(),
+        2
+    );
+    assert!(
+        spans
+            .iter()
+            .all(|s| s.context.trace_id == root.context.trace_id)
+    );
+    let ids: std::collections::BTreeSet<_> = spans.iter().map(|s| &s.context.span_id).collect();
+    assert_eq!(ids.len(), spans.len());
+    let received = receiver();
+    assert!(
+        received
+            .iter()
+            .all(|s| s["traceId"] == root.context.trace_id)
+    );
+    assert!(received.iter().any(|s| s["spanId"] == root.context.span_id));
+    let sent_shells = spans
+        .iter()
+        .filter(|s| {
+            s.operation == Op::Shell && received.iter().any(|v| v["spanId"] == s.context.span_id)
+        })
+        .count();
+    assert_eq!(sent_shells, 3);
     assert_eq!(
         fs::read_to_string(dir.path().join("log")).unwrap(),
         "first\ncheck\ncheck\ncheck\n"
@@ -540,8 +639,11 @@ pub(crate) fn capture_logs(run: impl FnOnce()) -> Vec<(log::Level, String)> {
         }
 
         fn log(&self, record: &log::Record<'_>) {
+            // HTTP formatting can consult log::log_enabled! recursively.
+            // Never hold the recorder lock while formatting an argument.
+            let line = record.args().to_string();
             if let Some(records) = RECORDS.lock().unwrap().as_mut() {
-                records.push((record.level(), record.args().to_string()));
+                records.push((record.level(), line));
             }
         }
 
@@ -898,4 +1000,109 @@ fn telemetry_records_failure_before_the_first_machine_step() {
     assert!(!spans.iter().any(|s| s.operation == Op::Step));
     assert_eq!(spans.last().unwrap().operation, Op::Run);
     assert_eq!(spans.last().unwrap().outcome, End::Failure);
+}
+
+// A loopback OTLP/HTTP JSON receiver with no modules loaded. Each response
+// closes its connection. Stop the listener after draining both workers.
+fn otlp_receiver() -> (String, impl FnOnce() -> Vec<Value>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap();
+    let (stop, done) = mpsc::channel::<()>();
+    server.set_nonblocking(true).unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut spans = vec![];
+        loop {
+            let Ok((stream, _)) = server.accept() else {
+                if matches!(
+                    done.recv_timeout(Duration::from_millis(3)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    continue;
+                }
+                return spans;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = raw.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let payload: Value = serde_json::from_slice(&body).unwrap();
+            for span in payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .unwrap()
+            {
+                spans.push(span.clone());
+            }
+            reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+        }
+    });
+    (format!("http://{address}/v1/traces"), move || {
+        drop(stop);
+        worker.join().unwrap()
+    })
+}
+
+#[test]
+fn stop_saved_is_committed_once_and_legacy_journals_stay_unobserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Memory::default();
+    let (mut req, launch) = launch_for(
+        dir.path(),
+        "id: test\ninitial: done\nstates: {done: {type: final}}",
+        &Arc::new(Memory::default()),
+    );
+    let session =
+        Session::start(launch.frozen, &launch.registry, &req.run_id, json!({}), 0).unwrap();
+    let recording = record(&mut req);
+    let t = req.agent_modules.telemetry().unwrap();
+    t.remove("test");
+    let mut trace = trace::Trace::start(&req, None);
+    let mut host = HostState::default();
+    assert!(trace.state.is_none());
+    let legacy = Journal::start(&session, &host, &store, &[]).unwrap();
+    let json = serde_json::to_string(&legacy).unwrap();
+    assert!(!json.contains("\"trace\""));
+    let legacy: Journal = serde_json::from_str(&json).unwrap();
+    legacy.verify().unwrap();
+    let active = t.record("test");
+    trace.finish(End::Success);
+    trace::Trace::start(&req, Some(&legacy)).finish(End::Success);
+    assert!(active.records().is_empty() && recording.records().is_empty());
+    let mut trace = trace::Trace::start(&req, None);
+    host.trace = trace.state.clone();
+    let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    journal
+        .commit(&session, &host, Phase::Held, &store, &[])
+        .unwrap();
+    trace.suspend(End::Held);
+    assert!(active.spans().iter().all(|s| s.operation != Op::Run));
+    for _ in 0..2 {
+        if journal.stop_held(&store, &[]).is_ok() {
+            factory_runner_api::telemetry::stopped(&t, &journal);
+        }
+    }
+    assert_eq!(
+        active
+            .spans()
+            .iter()
+            .filter(|s| s.operation == Op::Run && s.outcome == End::Cancelled)
+            .count(),
+        1
+    );
+    let original = active.spans().last().unwrap().context.trace_id.clone();
+    req.run_id.push_str("-rerun");
+    trace::Trace::start(&req, None).finish(End::Success);
+    assert_ne!(original, active.spans().last().unwrap().context.trace_id);
 }

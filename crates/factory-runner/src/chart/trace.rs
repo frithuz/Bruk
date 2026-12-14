@@ -1,12 +1,15 @@
 //! One owner per live machine attempt. The announcements sent to the UI are
 //! deliberately not start signals: a loading agent announces the same step twice.
 use super::*;
-use factory_modules::telemetry::{Context, Operation as Op, Outcome as End, Span, SpanContext};
+use factory_modules::telemetry::{Context, Operation as Op, Outcome as End, Span};
+use factory_workflow_runtime::checkpoint::RunTrace;
 use factory_workflow_runtime::execution::{Execution, VisitResult};
 
 #[derive(Default)]
 pub(super) struct Trace {
+    pub(super) state: Option<RunTrace>,
     root: Option<Span>,
+    restoring: bool,
     preflight: Option<Span>,
     workflow: Option<Span>,
     scopes: BTreeMap<NodePath, Scope>,
@@ -23,22 +26,33 @@ struct Scope {
 }
 
 impl Trace {
-    pub(super) fn start(request: &WorkflowRunRequest) -> Self {
-        let Some(t) = request.agent_modules.telemetry().filter(|t| t.enabled()) else {
+    pub(super) fn start(request: &WorkflowRunRequest, previous: Option<&Journal>) -> Self {
+        let Some(t) = request.agent_modules.telemetry() else {
             return Self::default();
         };
-        let id = t.opaque("run", &request.run_id);
-        let mut root = t.resume(
-            SpanContext {
-                trace_id: id.clone(),
-                span_id: t.opaque("workflow.root", &request.run_id)[..16].into(),
-            },
-            Op::Run,
-            t.now_ns(),
+        let state = match previous {
+            // No retrospective grant for legacy or previously unobserved runs.
+            Some(saved) => saved.checkpoint().host().trace.clone(),
+            None => t.enabled().then(|| RunTrace {
+                start_ns: t.now_ns(),
+                workflow_id: t.opaque("workflow", &request.workflow.id),
+                routes: t.route_ids(),
+            }),
+        };
+        // Keep an explicitly restricted parent even when the grant is empty
+        // so nested agents cannot fall back to independent roots.
+        let root = factory_runner_api::telemetry::root(
+            &t,
+            &request.run_id,
+            state.as_ref().unwrap_or(&RunTrace {
+                start_ns: t.now_ns(),
+                workflow_id: String::new(),
+                routes: vec![],
+            }),
         );
-        root.fields().run_id = Some(id);
-        root.fields().workflow_id = Some(t.opaque("workflow", &request.workflow.id));
         Self {
+            state,
+            restoring: previous.is_some(),
             preflight: Some(root.child(Op::Preflight)),
             root: Some(root),
             ..Self::default()
@@ -82,6 +96,9 @@ impl Trace {
         let history = execution.history();
         let mut starts = BTreeMap::new();
         for (index, visit) in history.iter().enumerate().skip(self.seen) {
+            if self.restoring && !matches!(visit.result, VisitResult::Pending) {
+                continue;
+            }
             if matches!(
                 execution.frozen().bindings.get(&visit.work.src),
                 Some(Operation::Composite(_))
@@ -92,6 +109,7 @@ impl Trace {
                 );
             }
         }
+        self.restoring = false;
         self.seen = history.len();
         for work in execution.pending() {
             if let Ok(lanes) = execution.lane_stack(&work.id) {
@@ -198,6 +216,20 @@ impl Trace {
         if let Some(span) = self.workflow.take() {
             span.finish(end);
         }
+    }
+
+    pub(super) fn suspend(&mut self, end: End) {
+        self.executed(end);
+        if let Some(span) = self.root.take() {
+            span.suspend();
+        }
+    }
+
+    pub(super) fn terminal(&mut self, end: End, active_ms: u64) {
+        if let Some(span) = &mut self.root {
+            span.fields().active_ns = Some(active_ms.saturating_mul(1_000_000));
+        }
+        self.finish(end);
     }
 
     pub(super) fn finish(&mut self, end: End) {

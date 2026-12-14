@@ -198,6 +198,10 @@ fn begin(id: &str, action: Action) {
     run_in_background(
         "Checking an interrupted workflow",
         move || {
+            let span = request
+                .agent_modules
+                .telemetry()
+                .and_then(|t| factory_runner_api::telemetry::recovery(&t, &journal));
             let access = runner.recovery(&request, &worker);
             let result = if !idle(journal.run_id()) {
                 Err("The previous worker is still running.".into())
@@ -212,6 +216,16 @@ fn begin(id: &str, action: Action) {
                         .map(|_| ()),
                 }
             };
+            if let Some(span) = span {
+                use factory_modules::telemetry::Outcome;
+                span.finish(if worker.is_cancelled() {
+                    Outcome::Cancelled
+                } else if result.is_ok() {
+                    Outcome::Success
+                } else {
+                    Outcome::Failure
+                });
+            }
             (journal, result)
         },
         move |done| {

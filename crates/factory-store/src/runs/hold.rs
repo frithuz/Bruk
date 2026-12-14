@@ -1509,10 +1509,11 @@ fn end_saved_run(
             if let SavedRun::Interrupted(item) = run {
                 if let Some(journal) = &item.journal {
                     let store = factory_storage::JournalStore::new(db, saved.project_id);
-                    journal
-                        .as_ref()
-                        .clone()
-                        .stop_interrupted(&store, &history)?;
+                    let mut journal = journal.as_ref().clone();
+                    journal.stop_interrupted(&store, &history)?;
+                    if let Some(t) = core().with_untracked(|c| c.agent_modules().telemetry()) {
+                        factory_runner_api::telemetry::stopped(&t, &journal);
+                    }
                 } else {
                     db.lock()
                         .map_err(|_| "Run storage is unavailable")?
@@ -1533,6 +1534,9 @@ fn end_saved_run(
             if let Some(mut journal) = journal {
                 let store = factory_storage::JournalStore::new(db, saved.project_id);
                 journal.stop_held(&store, &history)?;
+                if let Some(t) = core().with_untracked(|c| c.agent_modules().telemetry()) {
+                    factory_runner_api::telemetry::stopped(&t, &journal);
+                }
             }
             Ok(())
         })();

@@ -24,6 +24,16 @@ use std::{
 const FORMAT: u32 = 1;
 const RUNTIME: &str = "8.0.1";
 
+/// Wall-clock origin and opaque fingerprints. No credentials, exporter
+/// handles, usage, or conversation data belong to the trace checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunTrace {
+    pub start_ns: u64,
+    pub workflow_id: String,
+    pub routes: Vec<String>,
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostState {
@@ -46,6 +56,9 @@ pub struct HostState {
     pub next_step_index: usize,
     pub rows: BTreeMap<usize, WorkId>,
     pub elapsed_ms: u64,
+    // Omitting an absent field preserves checksums of older checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<RunTrace>,
     pub usage: RunUsage,
     pub pending_settings: Vec<StepSettingsChange>,
     pub gate_answers: BTreeMap<String, GateAnswer>,
