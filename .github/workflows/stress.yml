@@ -35,7 +35,7 @@ jobs:
   stress:
     name: Stress UI Tests (macOS)
     # One macOS job a night: GitHub's macOS arm64 runners are short of capacity (see test.yml).
-    runs-on: xcode-27
+    runs-on: blacksmith-6vcpu-macos-27
     environment: CI Cache Read
     timeout-minutes: 90
     permissions:

@@ -190,7 +190,7 @@ jobs:
       !cancelled() &&
       needs.check-release.result == 'success' &&
       needs.check-release.outputs.should_release == 'true'
-    runs-on: xcode-27
+    runs-on: blacksmith-6vcpu-macos-27
     environment: Mac App Signing
     # nsh packages the app with full link-time optimization, which took the package step 45 minutes
     # on nsh 0.8.1. Signing and notarizing come after it.
