@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bruk.local/protocol/1.0/package.schema.json",
+  "title": "Bruk native module package (module.json)",
+  "$ref": "rpc.schema.json#/$defs/helloResult",
+  "type": "object",
+  "required": ["entrypoint"],
+  "properties": {
+    "entrypoint": {
+      "type": "string",
+      "description": "Executable relative to the package root, with no empty, dot or parent components.",
+      "pattern": "^(?!\\.{1,2}(?:/|$))(?!.*?/\\.{1,2}(?:/|$))[^/\\\\:\\u0000]+(?:/[^/\\\\:\\u0000]+)*$"
+    },
+    "manifest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "not": {"enum": ["external", "bruk.claude", "bruk.codex", "bruk.antigravity", "bruk.github", "bruk.itsaplan", "bruk.openrouter"]}
+        }
+      }
+    }
+  }
+}

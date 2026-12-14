@@ -32,3 +32,13 @@ for (const file of ["requests.ndjson", "invalid.ndjson"]) {
   const frames = read(`examples/${file}`).split("\n");
   frames.forEach((line, i) => check(`${file}:${i + 1}`, rpc, JSON.parse(line), file === "requests.ndjson"));
 }
+
+const validatePackage = ajv.compile(json("package.schema.json"));
+const notes = json("examples/acme.notes/module.json");
+check("package", validatePackage, notes);
+for (const entrypoint of ["", "/bin/notes", "../notes", "bin/../notes", "bin//notes", "bin\\notes", "bin/."]) {
+  check("invalid entrypoint", validatePackage, { ...notes, entrypoint }, false);
+}
+for (const id of ["external", "bruk.github", "bad/id"]) {
+  check("reserved or invalid id", validatePackage, { ...notes, manifest: { ...notes.manifest, id } }, false);
+}

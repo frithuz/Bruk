@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""A small settings pane with no callbacks or long-running work."""
+import json
+from pathlib import Path
+import sys
+
+package = Path(__file__).resolve().parents[1]
+hello = json.loads((package / "module.json").read_text(encoding="utf8"))
+del hello["entrypoint"]
+phase = "hello"
+limit = 8 * 1024 * 1024
+while line := sys.stdin.buffer.readline(limit + 1):
+    if not line.endswith(b"\n"):
+        sys.exit(1)
+    request = json.loads(line.decode("utf8"))
+    method = request["method"]
+    if method == "$/cancelRequest":
+        continue
+    params = request["params"]
+    reply = {"jsonrpc": "2.0", "id": request["id"]}
+    if method == "module.hello" and phase == "hello":
+        api = params["api_version"]
+        if params["protocol"]["major"] != 1 or api["major"] != 0 or api["minor"] < 6:
+            reply["error"] = {"code": -32602, "message": "Requires protocol 1 and API 0.6"}
+        else:
+            reply["result"] = hello
+            phase = "init"
+    elif method == "module.init" and phase == "init":
+        if (params["protocol"] != hello["protocol"] or params["features"]
+                or params["api_version"] != hello["manifest"]["api_version"]):
+            reply["error"] = {"code": -32602, "message": "Unexpected selection"}
+        else:
+            phase = "ready"
+            reply["result"] = {"settings_pane": True}
+    elif method == "settings.settings_schema" and phase == "ready":
+        field = {"item": "field", "id": "note", "label": "Note",
+                 "kind": {"type": "text", "multiline": True}}
+        reply["result"] = {"sections": [{"id": "notes", "title": "Notes", "items": [field]}]}
+    elif method == "settings.validate_settings" and phase == "ready":
+        reply["result"] = []
+    elif method == "module.shutdown":
+        reply["result"] = None
+    else:
+        reply["error"] = {"code": -32601, "message": "Method unavailable"}
+    print(json.dumps(reply), flush=True)
+    if method == "module.shutdown":
+        break

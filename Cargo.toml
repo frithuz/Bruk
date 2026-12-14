@@ -68,6 +68,7 @@ factory-logging = { path = "crates/factory-logging" }
 factory-machines = { path = "crates/factory-machines" }
 factory-acp = { path = "crates/factory-acp" }
 factory-module-api = { path = "crates/factory-module-api" }
+factory-module-protocol = { path = "crates/factory-module-protocol" }
 factory-module-claude = { path = "crates/factory-module-claude" }
 factory-module-codex = { path = "crates/factory-module-codex" }
 factory-module-antigravity = { path = "crates/factory-module-antigravity" }

@@ -948,6 +948,12 @@ impl ModuleHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Read the active profile's static packages on a worker. Review and
+    /// removal must work even when activation is disabled or has failed.
+    pub fn discover_packages(&self) -> crate::packages::Discovery {
+        crate::packages::discover(&self.shared.modules_dir)
+    }
+
     /// The manifests of the modules the host loaded, on or off, in load order.
     pub fn modules(&self) -> Vec<ModuleManifest> {
         self.modules

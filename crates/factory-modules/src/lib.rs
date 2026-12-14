@@ -88,6 +88,7 @@ mod issues;
 mod issues_tests;
 mod log;
 mod notification;
+pub mod packages;
 pub mod policy;
 mod process;
 mod redaction;

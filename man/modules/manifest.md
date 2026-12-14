@@ -23,3 +23,21 @@ runs, in tests as well.
 
 Ask for as little as you can. Settings › Modules shows people what each module asks for, under
 *Asks for*.
+
+## Native package layout
+
+Give the package folder the same name as the module ID. The
+[Notes example](../../protocol/1.0/examples/acme.notes/module.json) has a static
+`module.json` at the root and an executable `bin/notes` that uses Python 3.
+It adds one field in Settings. The [package schema](../../protocol/1.0/package.schema.json)
+adds an `entrypoint` to the declaration returned by
+[`module.hello`](protocol.md#before-registration). Keep both declarations in sync.
+
+Use a relative path with forward slashes. Include supporting files in the folder.
+Avoid links, parent paths and aliases. Give the executable permission to run.
+The name `external` and Bruk's built-in module IDs are reserved.
+
+Bruk reads packages from `<Bruk home>/modules/external/<module-id>/`. Inspection
+doesn't start the executable. A package that fails inspection has its own error
+and leaves other packages available. Keep writable files in the module's
+[storage](host-services.md) outside this folder so they survive replacement.
