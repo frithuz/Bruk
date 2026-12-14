@@ -9,3 +9,4 @@ pulldown-cmark.workspace = true
 
 [dev-dependencies]
 pulldown-cmark.workspace = true
+serde_json.workspace = true

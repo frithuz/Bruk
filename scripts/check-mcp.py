@@ -112,8 +112,47 @@ class Protocol(unittest.TestCase):
             result = self.client.request("resources/read", uri=uri)["result"]["contents"][0]
             self.assertEqual(result["mimeType"], "text/markdown")
             self.assertEqual(result["text"].encode(), path.read_bytes())
-        for uri in ["file:///tmp/x", "bruk://manual/../docs", "bruk://manual/missing"]:
+        for uri in ["file:///tmp/x", "bruk://manual/../docs", "bruk://manual/missing",
+                    "bruk://manual/AGENTS", "bruk://manual/docs/architecture"]:
             self.assertIn("error", self.client.request("resources/read", uri=uri))
+
+    def test_installed_manual(self):
+        # Get expectations directly from the Rust catalog the reader uses.
+        # Only the client needs a checkout. The server has already started
+        # in a disposable directory without a Bruk folder.
+        catalog = json.loads(subprocess.check_output([
+            "cargo", "run", "--quiet", "--locked", "--offline", "-p", "factory-manual",
+            "--example", "manual_catalog", "--", "intake settings",
+            "How do I retry a failed check?", "onDone", "ONDONE", "zzzzznotfound",
+        ], cwd=Path(__file__).resolve().parents[1]))
+        for query, expected in catalog["queries"].items():
+            hits = self.client.call("search_docs", query=query, limit=8)["matches"]
+            self.assertEqual([(h["page_id"], h["section_id"], h["excerpt"]) for h in hits],
+                             [tuple(hit) for hit in expected])
+
+        resources = self.client.request("resources/list")["result"]["resources"]
+        self.assertEqual([r["uri"] for r in resources], [p["uri"] for p in catalog["pages"]])
+        for page in catalog["pages"]:
+            key = page["id"]
+            resource = self.client.request("resources/read", uri=page["uri"])["result"]["contents"][0]
+            source = page["markdown"].encode()
+            self.assertEqual(resource["text"].encode(), source)
+            entries, offset = [], 0
+            while offset is not None:
+                directory = self.client.call("list_docs", page_id=key, limit=5, offset=offset)
+                entries.extend((item["type"], item.get("section_id", item["page_id"]))
+                               for item in directory["entries"])
+                offset = directory["next_offset"]
+            self.assertEqual(entries, [("page", child) for child in page["children"]] +
+                             [("heading", h[0]) for h in page["headings"]])
+            for section, start, end, uri in page["headings"]:
+                chunks, offset = [], 0
+                while offset is not None:
+                    part = self.client.call("read_docs", page_id=key, section_id=section, offset=offset)
+                    self.assertEqual(part["uri"] + "#" + part["section_id"], uri)
+                    chunks.append(part["markdown"])
+                    offset = part["next_offset"]
+                self.assertEqual("".join(chunks).encode(), source[start:end], uri)
 
     def test_search(self):
         def find(q):

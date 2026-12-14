@@ -488,10 +488,12 @@ name = "factory-mcp"
 factory-manual.workspace = true
 EOF
   printf '\n[dependencies.factory-mcp]\nworkspace = true\n' >>"$REPO/crates/factory-app/Cargo.toml"
-  commit manual
+  printf '\n[dependencies.factory-manual]\nworkspace = true\n' >>"$REPO/crates/factory-app/Cargo.toml"
+  commit manual crates/factory-app/tests/documentation_flows.rs "// Reader"
   plan_change man/README.md "# Manual"
   expect domain_test_args "-p factory-manual -p factory-mcp"
   expect macos_test_args "-p factory-app"
+  expect ui_stress_args "-p factory-app --test documentation_flows --test flows"
 
   plan_change scripts/check-mcp.py "# Protocol test"
   expect domain_test_args "-p factory-mcp"

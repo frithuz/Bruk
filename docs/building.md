@@ -133,6 +133,13 @@ tests, and in anything a test starts, never reads your global or system git conf
 needs a git setting sets it in its own repository. Headless tests don't start the system logger;
 run from a terminal with `RUST_LOG` set, the app also echoes matching log records to stderr.
 
+The Documentation flows exercise the reader against the installed catalog. The stdio checks
+compare the executable's responses with that same Rust API. `scripts/check-manual-rebuild.py`
+also rebuilds both consumers with a changing manual in a disposable workspace. Native checks
+still need a Mac with a display. `scripts/check-packaged-manual.sh` starts an isolated copy
+with network and checkout access denied for checking focus, scrolling and the clipboard,
+then checks the same executable over stdio after the desktop quits.
+
 A UI test acts on the screen as its last look showed it, and the engine takes the step without
 answering, so work that ends and draws that part of the window again in between leaves the step on
 a view that has gone. The start helpers in `tests/common` give an `App` whose steps first wait for

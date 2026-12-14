@@ -512,3 +512,83 @@ fn help_shortcuts_reuse_the_reader_and_preserve_search_and_history() {
         check_reference(&mut app, "bruk://manual/about/documentation");
     }
 }
+
+/// Also run against the temporary manual in scripts/check-manual-rebuild.py.
+/// Compare against the source independently so a stale build of the catalog
+/// cannot agree with a stale reader.
+#[test]
+fn installed_manual_opens_each_public_page_and_every_repeated_heading() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    for p in factory_manual::PAGES {
+        assert_eq!(
+            std::fs::read_to_string(format!("../../man/{}", p.source)).unwrap(),
+            p.markdown
+        );
+        paste_reference(&mut app, p.uri);
+        assert!(
+            app.screen()
+                .selected(&format!("id:docs-topic-{}", p.id))
+                .unwrap()
+        );
+        let nodes = app.screen().layout_nodes();
+        let groups = nodes
+            .iter()
+            .filter_map(|n| n.test_id.as_deref()?.strip_prefix("docs-heading-"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            groups,
+            p.headings.iter().map(|h| h.id).collect::<Vec<_>>(),
+            "{}",
+            p.id
+        );
+        let mut titles = std::collections::HashSet::new();
+        for h in p.headings {
+            if !titles.insert(h.text) {
+                let uri = p.reference(Some(h.id)).unwrap();
+                paste_reference(&mut app, &uri);
+                check_reference(&mut app, &uri);
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_pages_wrap_prose_and_scroll_tables_and_code_independently() {
+    use nsh_core::prelude::{Size, px};
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    resize_window_holding(&mut app, "id:docs-article", Size::new(px(760.), px(480.)));
+    let horizontal = |app: &App, text: &str| {
+        let nodes = app.screen().layout_nodes();
+        let mut node = nodes
+            .iter()
+            .find(|n| n.text.as_ref().is_some_and(|t| t.text.text.contains(text)))
+            .unwrap();
+        let inner = format!("view:{}", node.id);
+        while !node.scroll.as_ref().is_some_and(|s| s.horizontal) {
+            node = nodes
+                .iter()
+                .find(|n| n.id == node.parent)
+                .expect("a horizontal scroller around the text");
+        }
+        let layout = Layout::of(app.screen());
+        let scroller = format!("view:{}", node.id);
+        layout.assert_within_sides(&scroller, "id:docs-article");
+        layout.assert_scrolls_sideways_to(&scroller, &inner);
+    };
+    horizontal(&app, "What's in it");
+    paste_reference(
+        &mut app,
+        "bruk://manual/workflows/statecharts#failure-and-bounded-retries",
+    );
+    horizontal(&app, "id: retry-check");
+    Layout::of(app.screen())
+        .assert_wraps("id:docs-article >> text:/This command deliberately exits/");
+    app.scroll("id:docs-article", px(150.)).unwrap();
+    resize_window_holding(&mut app, "id:docs-article", Size::new(px(780.), px(520.)));
+    assert!(
+        heading_top(&app, "failure-and-bounded-retries")
+            < Layout::of(app.screen()).edges("id:docs-article").top
+    );
+}

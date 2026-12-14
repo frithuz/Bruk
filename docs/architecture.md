@@ -103,7 +103,7 @@ it only for the change itself, whose git calls are time-limited. A worktree is r
 lock with `--no-checkout`, then checked out and its `post-checkout` hook run without it, so a slow
 checkout, Git LFS download or hook never holds up a subagent's copy (BRUK-190).
 
-## Offline MCP help
+## Offline manual and MCP help
 
 Both entry points handle `Bruk mcp` before app startup. The `bruk-help` process runs a
 stdio server in `factory-mcp` independently of Bruk's private session relay. It uses the
@@ -115,6 +115,11 @@ transaction independent of setup, migrations and recovery.
 `factory-manual` embeds the public `man/` pages at build time and owns their directory,
 links, sections, source ranges and search ranking. A citation identifies a page and
 heading in that catalog. Pagination and transport belong to its callers.
+
+The Documentation window in `factory-app` reads this catalog in process, including during
+first-launch setup. It only renders the selected page. Each heading owns its text up to
+the next heading, so nested sections appear once and each heading has its own scroll target.
+The window keeps searches and reading positions in memory for the life of the app.
 
 ## Bruk's own MCP server
 

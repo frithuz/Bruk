@@ -1582,6 +1582,7 @@ name = "factory-manual"
 version = "0.0.0"
 dependencies = [
  "pulldown-cmark",
+ "serde_json",
 ]
 
 [[package]]
