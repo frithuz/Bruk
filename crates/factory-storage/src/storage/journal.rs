@@ -2,8 +2,10 @@
 //! one SQLite transaction. A revision check rejects late provider callbacks
 //! and simultaneous attempts to resume the same run.
 
+use super::audit::Trigger;
 use super::{PersistedWorkflowRun, ProjectDatabase, ProjectId, StorageError};
 use factory_types::current_unix_millis;
+use factory_workflow_runtime::audit::{Actor, Observation};
 use factory_workflow_runtime::journal::{Journal, Store};
 use factory_workflows::run_hold::HeldRunRecord;
 use rusqlite::{OptionalExtension, params};
@@ -14,6 +16,7 @@ pub struct JournalStore {
     db: Arc<Mutex<ProjectDatabase>>,
     project_id: ProjectId,
     initial: Option<Arc<PersistedWorkflowRun>>,
+    trigger: Trigger,
 }
 
 impl JournalStore {
@@ -22,7 +25,19 @@ impl JournalStore {
             db,
             project_id,
             initial: None,
+            trigger: Trigger::default(),
         }
+    }
+
+    pub fn with_trigger(mut self, actor: Actor, trigger: &str) -> Self {
+        self.trigger.actor = Some(actor);
+        self.trigger.source = trigger.to_owned();
+        self
+    }
+
+    pub fn with_requester(mut self, requester: Actor) -> Self {
+        self.trigger.requester = Some(requester);
+        self
     }
 
     /// Save the launch identity and initial view atomically with the first
@@ -34,6 +49,18 @@ impl JournalStore {
 }
 
 impl Store for JournalStore {
+    fn captures_audit(&self) -> bool {
+        true
+    }
+
+    fn observe(&self, run_id: &str, observation: &Observation) -> Result<(), String> {
+        self.db
+            .lock()
+            .map_err(|_| "Workflow storage is unavailable")?
+            .record_audit(run_id, observation)
+            .map_err(|e| e.diagnostic())
+    }
+
     fn commit(&self, journal: &Journal, events: &[String]) -> Result<(), String> {
         // Compute the large JSON payload away from the database lock.
         let data = serde_json::to_string(journal).map_err(|_| "Cannot encode workflow journal")?;
@@ -41,7 +68,7 @@ impl Store for JournalStore {
             .lock()
             .map_err(|_| "Workflow storage is unavailable")?
             .write_journal(
-                self.project_id,
+                (self.project_id, &self.trigger),
                 self.initial.as_deref(),
                 None,
                 journal,
@@ -70,7 +97,7 @@ impl ProjectDatabase {
 
     fn write_journal(
         &self,
-        project: ProjectId,
+        (project, trigger): (ProjectId, &Trigger),
         initial: Option<&PersistedWorkflowRun>,
         hold: Option<&HeldRunRecord>,
         journal: &Journal,
@@ -81,6 +108,14 @@ impl ProjectDatabase {
         let revision = i64::try_from(journal.revision())
             .map_err(|_| StorageError::Journal("Invalid journal revision".into()))?;
         self.in_transaction(|| {
+            let prior = if revision > 1 {
+                self.conn.query_row(
+                    "SELECT state_json FROM workflow_journals WHERE run_id=?1 AND project_id=?2 AND revision=?3-1",
+                    params![id, project as i64, revision], |row| row.get::<_, String>(0),
+                ).optional()?.and_then(|bytes| serde_json::from_str::<Journal>(&bytes).ok())
+            } else {
+                None
+            };
             // A revision > 1 must never re-create a deleted run. Comparing the
             // project as well as the revision prevents cross-project writes.
             let sql = if journal.revision() == 1 {
@@ -112,7 +147,12 @@ impl ProjectDatabase {
             if let Some(hold) = hold {
                 self.save_workflow_run_hold(id,Some(hold))?;
             }
-            self.insert_run_events(id, project, current_unix_millis(), events)
+            self.insert_run_events(id, project, current_unix_millis(), events)?;
+            self.journal_evidence(project, prior.as_ref(), journal, events, trigger)
+        }).inspect_err(|e| {
+            if !matches!(e, StorageError::Journal(_)) {
+                self.audit_failed(id);
+            }
         })
     }
 
@@ -140,7 +180,7 @@ impl ProjectDatabase {
             .answering(gate, answer)
             .map_err(StorageError::Journal)?;
         self.write_journal(
-            project,
+            (project, &Trigger::default()),
             None,
             Some(record),
             &next,
@@ -220,6 +260,7 @@ impl ProjectDatabase {
                 ));
             }
             self.save_workflow_run(saved)?;
+            self.audit_unreadable_stop(saved.project_id, &saved.id)?;
             self.insert_run_events(
                 &saved.id,
                 saved.project_id,

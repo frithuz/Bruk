@@ -36,6 +36,9 @@ use factory_types::{
 use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
 
+mod audit;
+mod delivery;
+pub use audit::AuditStatus;
 pub mod inspection;
 mod journal;
 pub use journal::JournalStore;
@@ -305,11 +308,14 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_credentials_of_any_kind,
     ProjectDatabase::keep_workflow_run_work_keys,
     ProjectDatabase::keep_workflow_journals,
+    ProjectDatabase::keep_audit_records,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("Workflow audit evidence: {0}")]
+    Audit(&'static str),
     #[error("workflow recovery: {0}")]
     Journal(String),
     #[error("project name cannot be empty")]
@@ -372,6 +378,8 @@ impl StorageError {
 /// Persistent SQLite store for tracking registered projects on this machine.
 pub struct ProjectDatabase {
     conn: Connection,
+    audit_key: std::sync::OnceLock<audit::Key>,
+    audit_keychain: bool,
     path: Option<PathBuf>,
     // Background saves may outlive the view. Retain ownership until SQLite closes.
     profile: Option<factory_config::profile::Profile>,
@@ -409,6 +417,8 @@ impl ProjectDatabase {
             conn,
             path: Some(path.clone()),
             profile: None,
+            audit_key: Default::default(),
+            audit_keychain: false,
         };
         db.init_schema()?;
         db.ensure_unique_project_names()?;
@@ -424,6 +434,8 @@ impl ProjectDatabase {
             conn,
             path: None,
             profile: None,
+            audit_key: Default::default(),
+            audit_keychain: false,
         };
         db.init_schema()?;
         db.ensure_unique_project_names()?;
@@ -1421,6 +1433,12 @@ impl ProjectDatabase {
 
     /// Inserts or updates a real workflow run snapshot and telemetry record in SQLite.
     pub fn save_workflow_run(&self, run: &PersistedWorkflowRun) -> Result<(), StorageError> {
+        if run.status == RunExecutionState::Interrupted && self.conn.is_autocommit() {
+            return self.in_transaction(|| self.save_workflow_run(run));
+        }
+        if run.status == RunExecutionState::Interrupted {
+            self.audit_interruption(run.project_id, &run.id)?;
+        }
         let status_json = serde_json::to_string(&run.status)?;
         let view_json = serde_json::to_string(&run.view)?;
         self.conn.execute(
@@ -4947,6 +4965,8 @@ mod tests {
             conn: Connection::open_in_memory().unwrap(),
             path: None,
             profile: None,
+            audit_key: Default::default(),
+            audit_keychain: false,
         };
 
         assert!(
