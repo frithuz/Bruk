@@ -4086,6 +4086,109 @@ fn with_system_log<T>(run: impl FnOnce() -> T) -> (T, String) {
 }
 
 #[test]
+fn opening_saving_and_reopening_old_settings_drops_only_the_retired_options() {
+    use factory_module_api::{ModuleId, services::SettingsScope};
+    use factory_modules::{SettingsBackend, SqliteSettings};
+    use serde_json::{Value, json};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let mut prefs = AppPreferences::empty();
+    prefs.advanced.log_retention_days = 90;
+    prefs.advanced.keep_worktrees_on_failure = false;
+    prefs.advanced.ssh_auth_sock = "/tmp/custom.sock".into();
+    let mut legacy = json!(prefs);
+    legacy["advanced"]["verbose_step_logs"] = true.into();
+    db.set_app_setting_raw("app_preferences", &legacy.to_string())
+        .unwrap();
+    let telemetry = ModuleId::from_static("bruk.telemetry");
+    let capture = [
+        ("traces.workflows".into(), json!(true)),
+        ("traces.tool_outputs".into(), json!(false)),
+    ]
+    .into();
+    SqliteSettings::open(&path)
+        .unwrap()
+        .save(&telemetry, SettingsScope::Global, &capture)
+        .unwrap();
+
+    let projects = [("web", true), ("api", false)];
+    for (name, enabled) in projects {
+        let root = temp.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        let project = db.register_project(name, &root, "main", "").unwrap();
+        let mut settings =
+            factory_config::ProjectSettings::empty(name, root.to_str().unwrap(), "main");
+        settings.auto_reload_workflows = enabled;
+        settings.step_timeout_minutes = 45;
+        settings.inherit_host_path = false;
+        settings.add_env_var("REGION", "west", false).unwrap();
+        let mut legacy = json!(settings);
+        legacy["comment_with_run_summary"] = enabled.into();
+        legacy["load_dotenv_local"] = (!enabled).into();
+        legacy["max_loop_attempts"] = 7.into();
+        legacy["require_approval_for_ci"] = enabled.into();
+        sql.execute(
+            "INSERT INTO project_settings (project_id, value_json, updated_at) VALUES (?1, ?2, 0)",
+            rusqlite::params![project.id as i64, legacy.to_string()],
+        )
+        .unwrap();
+    }
+    drop(db);
+    {
+        let mut state = state_for(&path);
+        for (name, _) in projects {
+            state
+                .settings
+                .persist_project_settings_by_name(&state.core, name);
+        }
+        state
+            .core
+            .persist_preferences(&mut state.prefs_window, &mut state.secrets);
+    }
+
+    let reopened = state_for(&path);
+    assert_eq!(reopened.core.preferences.advanced, prefs.advanced);
+    assert_eq!(
+        SqliteSettings::open(&path)
+            .unwrap()
+            .load(&telemetry, SettingsScope::Global)
+            .unwrap(),
+        capture
+    );
+    let raw: String = sql
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'app_preferences'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        serde_json::from_str::<Value>(&raw).unwrap()["advanced"]
+            .get("verbose_step_logs")
+            .is_none()
+    );
+    for (name, enabled) in projects {
+        let loaded = &reopened.settings.project_settings[name];
+        assert_eq!(loaded.auto_reload_workflows, enabled);
+        assert_eq!(loaded.step_timeout_minutes, 45);
+        assert!(!loaded.inherit_host_path);
+        assert_eq!(loaded.env_vars[0].value, "west");
+        let id = reopened.core.project_id_by_name(name).unwrap();
+        let raw: String = sql
+            .query_row(
+                "SELECT value_json FROM project_settings WHERE project_id = ?1",
+                [id as i64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), json!(loaded));
+    }
+}
+
+#[test]
 fn an_unreadable_settings_row_survives_remote_detection_and_later_saves() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("repo");
