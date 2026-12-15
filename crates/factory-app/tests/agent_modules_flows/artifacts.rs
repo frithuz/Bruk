@@ -3,7 +3,8 @@ use factory_module_api::artifact::{
     Contribution, Delivery, Destination, Exporter, Outcome, Reader,
 };
 
-struct Archive;
+#[derive(Clone, Default)]
+struct Archive(Option<std::sync::mpsc::Sender<String>>);
 
 impl Module for Archive {
     fn manifest(&self) -> ModuleManifest {
@@ -16,7 +17,7 @@ impl Module for Archive {
     }
 
     fn artifact_exporter(&self) -> Option<Arc<dyn Exporter>> {
-        Some(Arc::new(Self))
+        Some(Arc::new(self.clone()))
     }
 }
 
@@ -31,17 +32,27 @@ impl Exporter for Archive {
     fn export(
         &self,
         _: &ModuleContext,
-        _: &Delivery,
-        _: Option<Arc<dyn Reader>>,
-        _: &CancelToken,
+        item: &Delivery,
+        reader: Option<Arc<dyn Reader>>,
+        cancel: &CancelToken,
     ) -> Outcome {
-        panic!("reviewing access cannot publish a file")
+        let sent = self
+            .0
+            .as_ref()
+            .expect("reviewing access cannot publish a file");
+        assert_eq!(reader.unwrap().next_chunk().unwrap(), b"report");
+        sent.send(item.manifest.version_id.clone()).unwrap();
+        cancel.wait_timeout(WAIT * 2);
+        Outcome::Unknown {}
     }
 }
 
 #[test]
 fn artifact_consent_is_staged_per_project_and_history_needs_an_action() {
-    let _modules = with_modules(vec![Arc::new(FakeModule(Fake::ready())), Arc::new(Archive)]);
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(Fake::ready())),
+        Arc::new(Archive::default()),
+    ]);
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("factory.db");
     let db = ProjectDatabase::open(&path).unwrap();
@@ -93,4 +104,110 @@ fn artifact_consent_is_staged_per_project_and_history_needs_an_action() {
     app.wait_for_within("Inventory only · Individual sends only", WAIT)
         .unwrap();
     assert!(!app.screen().matches(revoke).unwrap());
+}
+
+// Exit after remote acceptance with the acknowledgement still outstanding.
+// The local result must be durable already. Restart through the real desktop
+// host and check that an uncertain write is never sent a second time.
+#[test]
+fn an_unreachable_archive_does_not_delay_a_run_or_repeat_an_uncertain_upload() {
+    use factory_modules::{ModuleHost, ModuleHostConfig, artifacts::Scope};
+    use factory_storage::ArtifactProgress;
+    use std::{fs, sync::mpsc};
+
+    const CHILD: &str = "BRUK_TEST_ARCHIVE_CHILD";
+    let (tx, received) = mpsc::channel();
+    let archive = Arc::new(Archive(Some(tx)));
+    let _modules = with_modules(vec![Arc::new(FakeModule(Fake::ready())), archive.clone()]);
+    if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+        let repo = root.join("checkout");
+        let workflows = repo.join(".agents/bruk/workflows");
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(
+            workflows.join("report.yaml"),
+            r#"id: report
+meta: {bruk: {name: Report}}
+initial: build
+states:
+  build:
+    invoke:
+      id: build
+      src: bruk.shell
+      input:
+        artifacts:
+          outputs:
+            report: {path: report.txt, media_type: text/plain, max_bytes: 64}
+        command: printf report > "$BRUK_OUTPUT_DIR/report.txt"
+      onDone: {target: done}
+  done: {type: final}
+"#,
+        )
+        .unwrap();
+        let path = root.join("bruk.db");
+        let db = ProjectDatabase::open(&path).unwrap();
+        db.register_project("checkout", &repo, "main", "").unwrap();
+        let config = ModuleHostConfig::for_home(&factory_core::BrukHome::at(&root))
+            .unwrap()
+            .with_secret_store(
+                Arc::new(factory_core::MemoryStore::new()),
+                db.ensure_db_instance_id().unwrap(),
+            );
+        let host = ModuleHost::start(config, vec![archive]);
+        host.set_module_enabled("test.archive", true).unwrap();
+        let review = host.review_artifacts(1, "test.archive").unwrap();
+        host.set_artifact_access(
+            &review,
+            Some(Scope {
+                automatic: true,
+                text: true,
+                contents: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        host.shutdown();
+
+        let mut app = start_with_claude(path.clone());
+        wait_until(&mut app, "checking the test agent", || {
+            saved_check(&path) == Some(ready_as("me@example.com"))
+        });
+        start_run(&mut app, "report");
+        let run = wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
+        let version = received.recv_timeout(WAIT).unwrap();
+        assert_eq!(db.read_artifact(1, &run, &version).unwrap(), b"report");
+        assert_eq!(
+            db.artifact_transfers(1).unwrap()[0].progress,
+            ArtifactProgress::Sending
+        );
+        std::process::exit(72);
+    }
+
+    let temp = TempDir::new().unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "artifacts::an_unreachable_archive_does_not_delay_a_run_or_repeat_an_uncertain_upload",
+            "--nocapture",
+        ])
+        .env(CHILD, temp.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(72),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let path = temp.path().join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let mut app = start_with_db(path);
+    wait_until(&mut app, "reviewing the interrupted delivery", || {
+        db.artifact_transfers(1).unwrap()[0].progress == ArtifactProgress::Unknown
+    });
+    assert_eq!(
+        db.list_all_workflow_runs().unwrap()[0].status,
+        factory_core::RunExecutionState::Succeeded
+    );
+    assert!(received.try_recv().is_err());
 }

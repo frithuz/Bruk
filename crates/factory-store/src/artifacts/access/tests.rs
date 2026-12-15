@@ -32,6 +32,9 @@ struct Archive {
     id: &'static str,
     sent: mpsc::Sender<Received>,
     endpoint: Arc<Mutex<String>>,
+    token: &'static str,
+    replies: Arc<Mutex<std::collections::VecDeque<Outcome>>>,
+    block: Arc<Mutex<Option<mpsc::Sender<bool>>>>,
 }
 
 impl Module for Archive {
@@ -55,7 +58,7 @@ impl Module for Archive {
 impl Exporter for Archive {
     fn destination(&self, ctx: &ModuleContext) -> Result<Option<Destination>, ModuleError> {
         ctx.secrets()
-            .set("key", "Test key", &SecretString::from(TOKEN))?;
+            .set("key", "Test key", &SecretString::from(self.token))?;
         Ok(Some(Destination {
             id: "sample".into(),
             label: "Test".into(),
@@ -70,7 +73,10 @@ impl Exporter for Archive {
         reader: Option<Arc<dyn Reader>>,
         cancel: &CancelToken,
     ) -> Outcome {
-        assert_eq!(ctx.secrets().get("key").unwrap().unwrap().expose(), TOKEN);
+        assert_eq!(
+            ctx.secrets().get("key").unwrap().unwrap().expose(),
+            self.token
+        );
         ctx.log().warn("private", "private-file.txt");
         let endpoint = item.destination.endpoint.as_ref().unwrap();
         for url in [
@@ -85,7 +91,7 @@ impl Exporter for Archive {
             ));
         }
         let receipt = reader.is_some().then(|| Receipt("object-123".into()));
-        let bytes = reader.map(|reader| reader.next_chunk().unwrap());
+        let bytes = reader.as_ref().map(|reader| reader.next_chunk().unwrap());
         self.sent
             .send(Received {
                 module: self.id,
@@ -93,6 +99,17 @@ impl Exporter for Archive {
                 bytes,
             })
             .unwrap();
+        if self.id == FILE {
+            if let Some(stopped) = self.block.lock().unwrap().take() {
+                let closed = cancel.wait_timeout(WAIT)
+                    && reader.is_some_and(|reader| reader.next_chunk().is_err());
+                let _ = stopped.send(closed);
+                return Outcome::Cancelled {};
+            }
+            if let Some(reply) = self.replies.lock().unwrap().pop_front() {
+                return reply;
+            }
+        }
         Outcome::Confirmed { receipt }
     }
 }
@@ -104,17 +121,24 @@ struct Fixture {
     host: Arc<ModuleHost>,
     endpoint: Arc<Mutex<String>>,
     events: mpsc::Receiver<Received>,
+    slot: ModuleHostSlot,
+    archive: Archive,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let home = tempfile::tempdir().unwrap();
+        Self::open(tempfile::tempdir().unwrap(), TOKEN)
+    }
+
+    fn open(home: tempfile::TempDir, token: &'static str) -> Self {
         let path = home.path().join("bruk.db");
         let db = ProjectDatabase::open(&path).unwrap();
         for name in ["private-project", "other"] {
             let repo = home.path().join(name);
-            std::fs::create_dir(&repo).unwrap();
-            db.register_project(name, repo, "main", "").unwrap();
+            if !repo.exists() {
+                std::fs::create_dir(&repo).unwrap();
+                db.register_project(name, repo, "main", "").unwrap();
+            }
         }
         let sql = Connection::open(&path).unwrap();
         let db = Arc::new(Mutex::new(db));
@@ -141,6 +165,9 @@ impl Fixture {
             id: FILE,
             sent,
             endpoint: endpoint.clone(),
+            token,
+            replies: Arc::default(),
+            block: Arc::default(),
         };
         let inventory = Archive {
             id: INVENTORY,
@@ -149,12 +176,15 @@ impl Fixture {
         };
         let host = Arc::new(ModuleHost::start(
             config,
-            vec![Arc::new(archive), Arc::new(inventory)],
+            vec![Arc::new(archive.clone()), Arc::new(inventory)],
         ));
         for id in [FILE, INVENTORY] {
             host.set_module_enabled(id, true).unwrap();
         }
-        watch(&db, ModuleHostSlot::running(host.clone()));
+        let slot = ModuleHostSlot::new();
+        let start = slot.begin_start();
+        watch(&db, slot.clone(), start, &host);
+        slot.started(start, host.clone());
         Self {
             _home: home,
             db,
@@ -162,6 +192,8 @@ impl Fixture {
             host,
             endpoint,
             events,
+            archive,
+            slot,
         }
     }
 
@@ -275,10 +307,7 @@ fn fresh_captures_apply_independent_file_and_inventory_grants() {
         version: old.clone(),
     };
     let job = selected.admit(f.db.clone(), &f.host, false).unwrap();
-    assert_eq!(
-        job.dispatch(&f.host, &CancelToken::new()),
-        Outcome::Confirmed { receipt: None }
-    );
+    assert_eq!(job.enqueue(), Ok("Delivery queued."));
     f.next(FILE, &old);
     let saved: String = f
         .sql
@@ -396,10 +425,10 @@ fn changed_destination_scope_and_revocation_cannot_redirect_an_existing_job() {
             .is_err()
     );
     let cancelled = |job: &Job| {
-        assert_eq!(
-            job.dispatch(&f.host, &CancelToken::new()),
-            Outcome::Cancelled {}
-        )
+        assert!(matches!(
+            job.authorize(&f.host, &CancelToken::new(), Uuid::new_v4()),
+            Err(Progress::Cancelled)
+        ))
     };
     cancelled(&job);
     let renewed = f.approve(FILE, manual);
@@ -436,3 +465,5 @@ fn changed_destination_scope_and_revocation_cannot_redirect_an_existing_job() {
     cancelled(&job);
     assert!(f.events.try_recv().is_err());
 }
+
+mod transfers;

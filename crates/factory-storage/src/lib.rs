@@ -16,9 +16,9 @@ pub use secrets_migration::{
     mcp_only_secrets_notice_body, migrate_plaintext_secrets, take_mcp_only_secrets_for_notice,
 };
 pub use storage::{
-    ArtifactAttempt, ArtifactOutcome, ArtifactRemoval, ArtifactReview, ArtifactUsage,
-    ArtifactVersion, AuditPreferences, AuditStatus, ChatUsageRecord, JournalStore,
-    PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, SavedRunEvent, StorageError,
-    TwoStoreSecrets, WorkflowRunFilter, WorkflowRunSummary, WorkflowRunSummaryPage,
-    run_matches_search,
+    ArtifactAttempt, ArtifactOutcome, ArtifactProgress, ArtifactRecipient, ArtifactRemoval,
+    ArtifactReview, ArtifactTransfer, ArtifactUsage, ArtifactVersion, AuditPreferences,
+    AuditStatus, ChatUsageRecord, JournalStore, MAX_PENDING_ARTIFACTS, PersistedChatUsage,
+    PersistedWorkflowRun, ProjectDatabase, SavedRunEvent, StorageError, TwoStoreSecrets,
+    WorkflowRunFilter, WorkflowRunSummary, WorkflowRunSummaryPage, run_matches_search,
 };

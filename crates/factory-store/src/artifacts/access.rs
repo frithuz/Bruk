@@ -2,14 +2,21 @@
 //! path. The workflow can supply neither a grant nor a historical version.
 use super::{Database, File, UNAVAILABLE, spawn_blocking_task};
 use crate::host::{is_current_host, module_host_slot};
-use factory_module_api::{CancelToken, artifact::Outcome};
+use factory_module_api::{CancelRegistration, CancelToken, artifact::Outcome};
+use factory_modules::artifacts::Approval;
 pub use factory_modules::artifacts::Scope;
 use factory_modules::{
     HostState, ModuleHost, ModuleHostSlot,
     artifacts::{Grant, Review},
 };
+use factory_storage::{
+    ArtifactProgress as Progress, ArtifactRecipient, ArtifactTransfer, StorageError,
+};
 use std::sync::{Arc, Weak, mpsc};
 use uuid::Uuid;
+
+mod queue;
+pub(crate) use queue::watch;
 
 const CHANGED: &str = "Access or destination changed. Review this project again.";
 
@@ -19,54 +26,11 @@ struct Candidate {
     version: String,
 }
 
-/// Never call module code on the workflow thread. Only committed versions
-/// wake the worker. In particular, opening a profile never scans its history.
-pub(crate) fn watch(db: &Database, slot: ModuleHostSlot) {
-    let (tx, rx) = mpsc::sync_channel::<Candidate>(128);
-    let database = Arc::downgrade(db);
-    let current = slot.clone();
-    let worker = std::thread::Builder::new()
-        .name("artifact publishing".into())
-        .spawn(move || {
-            while let Ok(item) = rx.recv() {
-                let Some(db) = database.upgrade() else { break };
-                let HostState::Ready(host) = current.state() else {
-                    continue;
-                };
-                if let Ok(job) = item.admit(db, &host, true) {
-                    job.dispatch(&host, &CancelToken::new());
-                }
-            }
-        });
-    if worker.is_err() {
-        log::warn!(target: "bruk::artifacts", "delivery.unavailable");
-        return;
-    }
-    if let Ok(mut db) = db.lock() {
-        db.on_artifact_ready(move |project, run, version, media| {
-            let HostState::Ready(host) = slot.state() else {
-                return;
-            };
-            for grant in host.automatic_artifact_grants(project, media) {
-                let item = Candidate {
-                    grant,
-                    run: run.into(),
-                    version: version.into(),
-                };
-                if tx.try_send(item).is_err() {
-                    log::warn!(target: "bruk::artifacts", "delivery.busy");
-                }
-            }
-        });
-    }
-}
-
 /// A job has passed the grant and destination checks. Keep the same grant
-/// revision, delivery ID and immutable version through dispatch.
+/// revision and immutable version through dispatch.
 struct Job {
     grant: Grant,
     file: File,
-    id: Uuid,
 }
 
 impl Candidate {
@@ -84,9 +48,12 @@ impl Candidate {
                 .ok_or(UNAVAILABLE)?
         };
         let scope = self.grant.scope();
+        if scope.contents && record.expired_at.is_some() {
+            return Err(UNAVAILABLE);
+        }
         if (automatic && !scope.automatic)
             || !scope.includes(&record.media_type)
-            || (scope.contents && (record.sensitive || record.expired_at.is_some()))
+            || (scope.contents && record.sensitive)
         {
             return Err(CHANGED);
         }
@@ -99,33 +66,109 @@ impl Candidate {
                 record,
                 previous: None,
             },
-            id: Uuid::new_v4(),
         })
     }
 }
 
 impl Job {
-    fn dispatch(&self, host: &ModuleHost, cancel: &CancelToken) -> Outcome {
+    fn enqueue(&self) -> Result<&'static str, &'static str> {
+        let db = self.file.db.lock().map_err(|_| UNAVAILABLE)?;
+        match db.queue_artifact(self.file.version(), &queue::recipient(&self.grant), false) {
+            Ok(Progress::Confirmed) => Ok("Delivery already confirmed."),
+            Ok(Progress::Queued | Progress::Sending) => Ok("Delivery queued."),
+            Ok(Progress::Unknown | Progress::Partial) => {
+                Err("Check the destination. Some or all of this version may already have arrived.")
+            }
+            Ok(_) => Err("This delivery stopped. Check access and the original file."),
+            Err(StorageError::Artifact(message)) => Err(message),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
+    fn authorize(
+        &self,
+        host: &ModuleHost,
+        cancel: &CancelToken,
+        id: Uuid,
+    ) -> Result<(Approval, CancelRegistration), Progress> {
         let scope = self.grant.scope();
         if cancel.is_cancelled()
             || self.file.record.project_id != self.grant.project()
             || !scope.includes(&self.file.record.media_type)
         {
-            return Outcome::Cancelled {};
+            return Err(Progress::Cancelled);
         }
-        let Ok(offer) = host.granted_artifact_offer(&self.grant) else {
-            return Outcome::Cancelled {};
-        };
-        let Ok(approval) = self
+        let offer = host
+            .granted_artifact_offer(&self.grant)
+            .map_err(|_| Progress::Cancelled)?;
+        let approval = self
             .file
-            .approve_delivery(host, &offer, scope.access(), self.id)
-        else {
-            return Outcome::Rejected {};
+            .approve_delivery(host, &offer, scope.access(), id)
+            .map_err(|_| Progress::Rejected)?;
+        let revoke = host
+            .bind_artifact_approval(&self.grant, &approval)
+            .map_err(|_| Progress::Cancelled)?;
+        Ok((approval, revoke))
+    }
+
+    fn dispatch(
+        &self,
+        host: &ModuleHost,
+        item: &mut ArtifactTransfer,
+        cancel: &CancelToken,
+    ) -> Result<Progress, StorageError> {
+        if self.file.digest() != item.sha256 {
+            return Ok(Progress::Unavailable);
+        }
+        let Ok(id) = Uuid::parse_str(&item.id) else {
+            return Ok(Progress::Rejected);
         };
-        let Ok(_revoke) = host.bind_artifact_approval(&self.grant, &approval) else {
-            return Outcome::Cancelled {};
+        let (approval, _revoke) = match self.authorize(host, cancel, id) {
+            Ok(authorized) => authorized,
+            Err(progress) => return Ok(progress),
         };
-        self.file.deliver(host, &approval, cancel)
+        let key = approval.receipt_key();
+        if approval.contents() {
+            match host.confirmed_artifact_delivery(&key) {
+                Ok(Some(_)) => return Ok(Progress::Confirmed),
+                Ok(None) => (),
+                Err(_) => return Ok(Progress::Unknown),
+            }
+        }
+        let bytes = match self.file.delivery_source(host, &approval, cancel) {
+            Ok(bytes) => bytes,
+            Err(Outcome::Cancelled {}) => return Ok(Progress::Cancelled),
+            Err(_) => return Ok(Progress::Unavailable),
+        };
+        let progress = self
+            .file
+            .db
+            .lock()
+            .map_err(|_| StorageError::Artifact(UNAVAILABLE))?
+            .begin_artifact_transfer(
+                item,
+                &approval.delivery().destination.id,
+                &key,
+                factory_types::current_unix_millis(),
+            )?;
+        if progress != Progress::Sending {
+            return Ok(progress);
+        }
+        item.progress = progress;
+        item.attempts += 1;
+        Ok(match host.deliver_artifact(&approval, bytes, cancel) {
+            Outcome::Confirmed { .. } => Progress::Confirmed,
+            Outcome::Retryable {} => Progress::Retryable,
+            Outcome::Rejected {} => Progress::Rejected,
+            Outcome::Partial {} => Progress::Partial,
+            Outcome::Unknown {} => Progress::Unknown,
+            // Local cancellation can win the race with a remote acknowledgement.
+            // Preserve this write across a renewed grant to the same destination.
+            Outcome::Cancelled {} if cancel.is_cancelled() || !approval.active(host) => {
+                Progress::Unknown
+            }
+            Outcome::Cancelled {} => Progress::Cancelled,
+        })
     }
 }
 
@@ -245,18 +288,9 @@ impl Page {
             run: version.run,
             version: version.version,
         };
-        spawn_blocking_task(move || {
-            let job = item.admit(db, &host, false)?;
-            match job.dispatch(&host, &CancelToken::new()) {
-                Outcome::Confirmed { .. } => Ok("Delivery confirmed."),
-                Outcome::Cancelled {} => {
-                    Err("Delivery stopped. Check access before sending again.")
-                }
-                _ => Err("Delivery unconfirmed. Check the destination before sending again."),
-            }
-        })
-        .await
-        .map_err(|_| UNAVAILABLE)?
+        spawn_blocking_task(move || item.admit(db, &host, false)?.enqueue())
+            .await
+            .map_err(|_| UNAVAILABLE)?
     }
 }
 

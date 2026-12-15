@@ -38,8 +38,8 @@ use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunVi
 
 mod artifacts;
 pub use artifacts::{
-    ArtifactAttempt, ArtifactOutcome, ArtifactRemoval, ArtifactReview, ArtifactUsage,
-    ArtifactVersion,
+    ArtifactAttempt, ArtifactOutcome, ArtifactProgress, ArtifactRecipient, ArtifactRemoval,
+    ArtifactReview, ArtifactTransfer, ArtifactUsage, ArtifactVersion, MAX_PENDING_ARTIFACTS,
 };
 mod audit;
 mod delivery;
@@ -321,6 +321,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_artifact_attempts,
     ProjectDatabase::keep_artifact_retention,
     ProjectDatabase::keep_artifact_export_fields,
+    ProjectDatabase::keep_artifact_transfers,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -1219,6 +1220,9 @@ impl ProjectDatabase {
         match outcome {
             Ok(deleted) => {
                 self.conn.execute_batch("COMMIT")?;
+                if deleted && let Some(listener) = &self.artifact_ready {
+                    (listener.removed)(id);
+                }
                 if deleted && self.reconcile_artifacts().is_err() {
                     log::warn!(target: "bruk::storage", "db.artifact_cleanup_deferred");
                 }

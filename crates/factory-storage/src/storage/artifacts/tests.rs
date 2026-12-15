@@ -446,3 +446,53 @@ states:
 }
 
 mod retention;
+
+#[test]
+fn full_archive_queue_stays_bounded_and_never_fails_local_capture() {
+    let (_temp, mut db, work) = fixture();
+    let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+    let recipient = |n| ArtifactRecipient {
+        module: format!("test.archive{n}"),
+        grant: Uuid::new_v4().to_string(),
+        binding: Uuid::new_v4().simple().to_string(),
+        destination: Some("example".into()),
+        contents: true,
+    };
+    db.on_artifact_ready(
+        move |_, _| (0..=MAX_PENDING_ARTIFACTS).map(recipient).collect(),
+        |_| {},
+        tx,
+    );
+    let first = db.capture_artifact(1, capture(&work)).unwrap();
+    let second = db
+        .capture_artifact(
+            1,
+            Capture {
+                name: "other",
+                ..capture(&work)
+            },
+        )
+        .unwrap();
+    assert_eq!(db.read_artifact(1, "run", &second).unwrap(), b"<private/>");
+    assert!(db.queue_artifact(&second, &recipient(0), false).is_err());
+    let rows = db.pending_artifact_transfers().unwrap();
+    assert_eq!(rows.len(), MAX_PENDING_ARTIFACTS);
+    assert!(rows.iter().all(|t| t.version == first));
+    assert_eq!(
+        db.queue_artifact(&first, &rows[0].recipient, false)
+            .unwrap(),
+        ArtifactProgress::Queued
+    );
+    assert!(
+        db.finish_artifact_transfer(&rows[0], ArtifactProgress::Cancelled, 0)
+            .unwrap()
+    );
+    assert_eq!(
+        db.queue_artifact(&second, &recipient(0), false).unwrap(),
+        ArtifactProgress::Queued
+    );
+    assert_eq!(
+        db.pending_artifact_transfers().unwrap().len(),
+        MAX_PENDING_ARTIFACTS
+    );
+}

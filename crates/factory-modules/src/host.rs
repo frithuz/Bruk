@@ -1425,6 +1425,7 @@ impl ModuleHost {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.stop_artifact_delivery();
         self.telemetry.shutdown();
         self.quit.cancel();
         for agent in self.agents_ref().values() {

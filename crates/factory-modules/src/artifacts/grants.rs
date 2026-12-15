@@ -51,9 +51,22 @@ pub struct Grant {
     revision: String,
     scope: Scope,
     binding: String,
+    // Older approvals only kept the binding. An active offer fills the
+    // public ID at dispatch in that case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<String>,
 }
 
 impl Grant {
+    /// Opaque, profile-specific commitment to this exact recipient and scope.
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    pub fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
+    }
+
     pub fn revision(&self) -> &str {
         &self.revision
     }
@@ -78,6 +91,7 @@ pub(crate) struct Grants {
     // reads this snapshot. Workers check persistent state and the live offer.
     live: Mutex<BTreeMap<Key, (Grant, CancelToken)>>,
     changes: Mutex<()>,
+    pub(super) stopped: CancelToken,
 }
 
 fn load(
@@ -109,6 +123,7 @@ impl Grants {
         Self {
             live: Mutex::new(live),
             changes: Mutex::default(),
+            stopped: CancelToken::new(),
         }
     }
 }
@@ -158,6 +173,12 @@ impl ModuleHost {
     }
 
     fn artifact_binding(&self, grant: &Grant, offer: &Offer) -> Result<String, HostError> {
+        if grant
+            .destination()
+            .is_some_and(|id| id != offer.destination.id)
+        {
+            return Err(denied());
+        }
         let entry = self.entry(&grant.module)?;
         let trace = if grant.scope.executions {
             Some(
@@ -224,7 +245,7 @@ impl ModuleHost {
         scope: Option<Scope>,
     ) -> Result<(), HostError> {
         let key = (review.project, review.module.clone());
-        if review.profile != self.artifact_profile() || self.quit.is_cancelled() {
+        if review.profile != self.artifact_profile() || self.artifact_delivery_stopped() {
             return Err(denied());
         }
         let grant = if let Some(scope) = scope {
@@ -243,6 +264,7 @@ impl ModuleHost {
                 revision: Uuid::new_v4().to_string(),
                 scope,
                 binding: String::new(),
+                destination: Some(offer.destination.id.clone()),
             };
             grant.binding = self.artifact_binding(&grant, offer)?;
             Some(grant)
@@ -281,9 +303,37 @@ impl ModuleHost {
         Ok(())
     }
 
+    /// At startup external packages register after the built-in modules.
+    pub fn artifact_exporter_ready(&self, module: &str) -> bool {
+        self.artifact_registration(module)
+            .is_some_and(|token| !token.is_cancelled())
+    }
+
+    /// Lookup only. Admission and dispatch must check the saved grant and
+    /// live destination before opening the version.
+    pub fn artifact_grant(&self, project: u64, module: &str) -> Option<Grant> {
+        lock(&self.artifact_grants.live)
+            .get(&(project, module.to_owned()))
+            .map(|(grant, _)| grant.clone())
+    }
+
+    /// The project and its grants have already cascaded out of SQLite.
+    /// Close live readers without affecting another project's approvals.
+    pub fn forget_artifact_project(&self, project: u64) {
+        let retired: Vec<_> = lock(&self.artifact_grants.live)
+            .extract_if(.., |(id, _), _| *id == project)
+            .collect();
+        for (_, (_, token)) in retired {
+            token.cancel();
+        }
+    }
+
     /// Local notifications only. Capture cannot select a recipient or grant
     /// itself permission. A newly installed module receives no older versions.
     pub fn automatic_artifact_grants(&self, project: u64, media: &str) -> Vec<Grant> {
+        if self.artifact_delivery_stopped() {
+            return vec![];
+        }
         let mut candidates: Vec<_> = lock(&self.artifact_grants.live)
             .values()
             .filter(|(g, _)| g.project == project && g.scope.automatic && g.scope.includes(media))
@@ -292,8 +342,7 @@ impl ModuleHost {
         // Delivery can be backlogged until after a module is switched on
         // again. Do not admit versions captured while access was paused.
         candidates.retain(|g| {
-            self.artifact_registration(&g.module)
-                .is_some_and(|token| !token.is_cancelled())
+            self.artifact_exporter_ready(&g.module)
                 && (!g.scope.executions || self.telemetry.workflow_trace_route(&g.module).is_some())
         });
         candidates

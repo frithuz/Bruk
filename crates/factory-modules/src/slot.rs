@@ -49,6 +49,7 @@ struct State {
     replacing: Option<Arc<ModuleHost>>,
     /// Counts starts, so a start that a newer one overtook doesn't put its host in place.
     starts: u64,
+    stop_artifacts: bool,
 }
 
 /// Where the host stands, as [`ModuleHostSlot::state`] reads it without waiting.
@@ -143,11 +144,40 @@ impl ModuleHostSlot {
     pub fn begin_start(&self) -> HostStart {
         let mut state = lock(&self.inner.state);
         state.starts += 1;
+        state.stop_artifacts = false;
+        let start = HostStart(state.starts);
         if let HostState::Ready(host) = std::mem::replace(&mut state.host, HostState::Starting) {
+            state.replacing = Some(host.clone());
+            drop(state);
+            host.stop_artifact_delivery();
             host.telemetry.stop_delivery();
-            state.replacing = Some(host);
         }
-        HostStart(state.starts)
+        start
+    }
+
+    /// Reset and profile replacement must not wait for existing agent
+    /// sessions or even a pending host start to stop file delivery.
+    pub fn stop_artifact_delivery(&self) {
+        let host = {
+            let mut state = lock(&self.inner.state);
+            state.stop_artifacts = true;
+            if let HostState::Ready(host) = &state.host {
+                Some(host.clone())
+            } else {
+                state.replacing.clone()
+            }
+        };
+        if let Some(host) = host {
+            host.stop_artifact_delivery();
+        }
+    }
+
+    /// A slow start must not replace the newer host's capture listener.
+    pub fn can_start_artifact_delivery(&self, start: HostStart) -> bool {
+        let state = lock(&self.inner.state);
+        state.starts == start.0
+            && matches!(state.host, HostState::Starting)
+            && !state.stop_artifacts
     }
 
     /// Puts `host` in place once it is up, wakes the work waiting for it, and shuts down the
@@ -156,6 +186,9 @@ impl ModuleHostSlot {
         let retired = {
             let mut state = lock(&self.inner.state);
             if start.0 == state.starts {
+                if state.stop_artifacts {
+                    host.stop_artifact_delivery();
+                }
                 state.host = HostState::Ready(host);
                 state.replacing.take()
             } else {
@@ -438,6 +471,8 @@ mod tests {
         let slot = ModuleHostSlot::new();
         let first = slot.begin_start();
         let second = slot.begin_start();
+        assert!(!slot.can_start_artifact_delivery(first));
+        assert!(slot.can_start_artifact_delivery(second));
         let newer = host(&dir);
         slot.started(second, Arc::clone(&newer));
         let older = host(&dir);
@@ -446,6 +481,23 @@ mod tests {
         assert!(older.shut_down.load(Ordering::SeqCst));
         assert!(Arc::ptr_eq(&slot.current().unwrap(), &newer));
         assert!(matches!(slot.state(), HostState::Ready(_)));
+    }
+
+    #[test]
+    fn stopping_artifacts_during_start_prevents_delivery_until_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = ModuleHostSlot::new();
+        let start = slot.begin_start();
+        slot.stop_artifact_delivery();
+        assert!(!slot.can_start_artifact_delivery(start));
+        let late = host(&dir);
+        slot.started(start, late.clone());
+        assert!(late.artifact_delivery_stopped());
+        let next = slot.begin_start();
+        assert!(slot.can_start_artifact_delivery(next));
+        let fresh = host(&dir);
+        slot.started(next, fresh.clone());
+        assert!(!fresh.artifact_delivery_stopped());
     }
 
     #[test]

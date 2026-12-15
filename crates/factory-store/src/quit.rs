@@ -55,6 +55,7 @@ impl Drop for OpenBruk {
 /// and this one's runs have already been stopped.
 pub fn shut_down_for_quit() {
     let host = module_host_slot();
+    host.stop_artifact_delivery();
     // Terminating the children below must not be mistaken for a crash.
     if let Some(current) = host.current() {
         current.cancel_native_restarts();

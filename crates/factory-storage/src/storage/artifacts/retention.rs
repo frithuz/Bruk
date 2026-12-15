@@ -202,6 +202,11 @@ impl ProjectDatabase {
                     [&version.version_id],
                 )?;
                 self.conn.execute(
+                    "UPDATE workflow_artifact_transfers SET progress='unavailable'
+                     WHERE version_id=?1 AND contents=1 AND progress='queued'",
+                    [&version.version_id],
+                )?;
+                self.conn.execute(
                     "UPDATE workflow_artifacts SET expired_at=?2 WHERE version_id=?1",
                     params![version.version_id, now],
                 )?;

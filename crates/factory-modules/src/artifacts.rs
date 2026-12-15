@@ -93,7 +93,7 @@ impl Approval {
         self.contents
     }
 
-    fn receipt_key(&self) -> String {
+    pub fn receipt_key(&self) -> String {
         let manifest = &self.delivery.manifest;
         // A new label may require a fresh approval, but the same destination
         // can still recover its receipt without another upload.
@@ -112,7 +112,7 @@ impl Approval {
     pub fn active(&self, host: &ModuleHost) -> bool {
         !self.revoked.is_cancelled()
             && !self.retired.is_cancelled()
-            && !host.quit.is_cancelled()
+            && !host.artifact_delivery_stopped()
             && self.host.ptr_eq(&Arc::downgrade(&host.shared))
             && self.trace_route.as_ref().is_none_or(|(generation, _)| {
                 host.telemetry
@@ -127,8 +127,18 @@ fn denied() -> HostError {
 }
 
 impl ModuleHost {
+    /// A retiring host may keep unrelated sessions open. Close readers and
+    /// prevent new transfers immediately, independently of host shutdown.
+    pub fn stop_artifact_delivery(&self) {
+        self.artifact_grants.stopped.cancel();
+    }
+
+    pub fn artifact_delivery_stopped(&self) -> bool {
+        self.artifact_grants.stopped.is_cancelled() || self.quit.is_cancelled()
+    }
+
     pub fn uses_artifact_database(&self, path: &std::path::Path) -> bool {
-        !self.quit.is_cancelled() && self.shared.settings.uses_database(path)
+        !self.artifact_delivery_stopped() && self.shared.settings.uses_database(path)
     }
 
     pub(crate) fn invalidate_artifact_access(&self, id: &str) {
@@ -144,6 +154,9 @@ impl ModuleHost {
     }
 
     pub fn artifact_offer(&self, id: &str) -> Result<Option<Offer>, HostError> {
+        if self.artifact_delivery_stopped() {
+            return Err(denied());
+        }
         let entry = self.entry(id)?;
         let Some(contribution) = entry.manifest.contributions.artifact_exporter else {
             return Ok(None);
@@ -157,12 +170,13 @@ impl ModuleHost {
         };
         entry.ctx.check_active()?;
         let ctx = entry.ctx.base.clone();
-        let Some(destination) =
-            bounded(&[&retired, &self.quit], Duration::from_secs(5), move |_| {
-                handler.destination(&ctx)
-            })
-            .map_err(|_| denied())?
-            .map_err(|_| denied())?
+        let Some(destination) = bounded(
+            &[&retired, &self.artifact_grants.stopped, &self.quit],
+            Duration::from_secs(5),
+            move |_| handler.destination(&ctx),
+        )
+        .map_err(|_| denied())?
+        .map_err(|_| denied())?
         else {
             return Ok(None);
         };
@@ -326,7 +340,13 @@ impl ModuleHost {
         let snapshot = bytes.map(Arc::new);
         let source = snapshot.as_ref().map(Arc::downgrade);
         let result = bounded(
-            &[cancel, &approval.revoked, &approval.retired, &self.quit],
+            &[
+                cancel,
+                &approval.revoked,
+                &approval.retired,
+                &self.artifact_grants.stopped,
+                &self.quit,
+            ],
             DEADLINE,
             move |stop| {
                 let scope = Arc::new(());
@@ -384,6 +404,18 @@ impl ModuleHost {
         receipt.valid() && self.shared.redactors.redact(&receipt.0) == receipt.0
     }
 
+    /// Recover the acknowledgement without exposing the receipt or calling
+    /// the exporter. This also works before a native package has started.
+    pub fn confirmed_artifact_delivery(&self, key: &str) -> Result<Option<String>, HostError> {
+        let Some((id, value)) = self.shared.settings.artifact_receipt(key)? else {
+            return Ok(None);
+        };
+        if !artifact::valid_uuid(&id) || !self.clean_receipt(&Receipt(value)) {
+            return Err(denied());
+        }
+        Ok(Some(id))
+    }
+
     /// Replay only a confirmed content receipt to its original module.
     /// A fresh approval may narrow the manifest after a restart.
     pub fn restore_artifact_receipt(&self, approval: &Approval) -> Result<bool, HostError> {
@@ -405,7 +437,12 @@ impl ModuleHost {
         let mut delivery = approval.delivery.clone();
         delivery.delivery_id = id;
         bounded(
-            &[&approval.revoked, &approval.retired, &self.quit],
+            &[
+                &approval.revoked,
+                &approval.retired,
+                &self.artifact_grants.stopped,
+                &self.quit,
+            ],
             Duration::from_secs(5),
             move |stop| {
                 delivery.with_export_context(&entry.ctx, stop, |ctx| {

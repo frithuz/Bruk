@@ -175,7 +175,7 @@ pub(crate) fn start_module_host() {
             crate::issue_sources::move_github_settings(&host, github_settings);
             crate::agent_pages::remember_agent_names(&host);
             if let Some(db) = db {
-                crate::artifacts::access::watch(&db, slot.clone());
+                crate::artifacts::access::watch(&db, slot.clone(), start, &host);
             }
             log::info!(
                 target: "bruk::modules",

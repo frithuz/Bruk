@@ -318,6 +318,8 @@ pub(crate) fn update_app_state(f: impl FnOnce(&mut AppStateMut<'_>)) {
 
 /// Puts `loaded` in the domains' signals, in one batch.
 pub(crate) fn set_app_state(loaded: AppState) {
+    // A copied profile awaiting a decision may never start a replacement host.
+    crate::host::module_host_slot().stop_artifact_delivery();
     batch(|| {
         core().set(loaded.core);
         shell().set(loaded.shell);

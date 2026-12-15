@@ -107,18 +107,18 @@ impl File {
 
     /// Re-read by the approved version and digest, even if a newer version
     /// now exists. Release SQLite before entering any module code.
-    pub(super) fn deliver(
+    pub(super) fn delivery_source(
         &self,
         host: &ModuleHost,
         approval: &Approval,
         cancel: &CancelToken,
-    ) -> Outcome {
+    ) -> Result<Option<Vec<u8>>, Outcome> {
         if cancel.is_cancelled() || !approval.active(host) {
-            return Outcome::Cancelled {};
+            return Err(Outcome::Cancelled {});
         }
         let approved = &approval.delivery().manifest;
         if approved.version_id != self.version() || approved.sha256 != self.digest() {
-            return Outcome::Rejected {};
+            return Err(Outcome::Rejected {});
         }
         let source = || {
             let db = self.db.lock().ok()?;
@@ -145,9 +145,18 @@ impl File {
                 .ok()
                 .map(Some)
         };
-        let Some(bytes) = source() else {
-            return Outcome::Rejected {};
-        };
-        host.deliver_artifact(approval, bytes, cancel)
+        source().ok_or(Outcome::Rejected {})
+    }
+
+    #[cfg(test)]
+    pub(super) fn deliver(
+        &self,
+        host: &ModuleHost,
+        approval: &Approval,
+        cancel: &CancelToken,
+    ) -> Outcome {
+        self.delivery_source(host, approval, cancel)
+            .map(|bytes| host.deliver_artifact(approval, bytes, cancel))
+            .unwrap_or_else(|outcome| outcome)
     }
 }

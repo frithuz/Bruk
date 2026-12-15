@@ -42,6 +42,26 @@ secrets and cannot determine whether text or binary data is private. Inspect
 sensitive files locally and use individual sends when you need to check
 each one. A module with permission to read a file can retain a copy.
 
+## If delivery stops
+
+**Send version** queues the exact version you selected. Each destination has
+its own delivery record. A workflow can finish and OpenTelemetry can send
+its batches while an archive is offline. Bruk sends one version at a time
+and keeps at most 128 pending deliveries per profile. If the queue fills,
+additional versions stay local. You can select them again when space opens.
+
+Reopening the profile resumes queued deliveries. Bruk checks the destination
+and your approval again, uses the current credential and verifies each file
+against its original checksum. A temporary failure that accepted nothing
+gets up to three retries. An expired or changed file cannot be sent in place
+of the original.
+
+After an interruption, Bruk checks for a saved confirmation. It skips
+confirmed versions and leaves uncertain or partial deliveries for review.
+Revoking access during an upload can leave its outcome uncertain if
+the destination accepted the file before Bruk received confirmation.
+Check what reached the destination before trying to send another copy.
+
 ## Change or stop access
 
 Choose **Revoke access** to stop further sends and close active readers.

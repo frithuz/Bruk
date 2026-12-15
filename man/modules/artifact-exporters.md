@@ -94,6 +94,14 @@ leaves the remote outcome uncertain.
 | `cancelled` | The operation stopped on cancellation. |
 | `unknown` | Acceptance is uncertain. Verify before repeating a write. |
 
+Bruk tracks each recipient and version separately. Only `retryable`
+requests an automatic retry. Bruk waits 1, 5 and 30 seconds before the
+three retries, keeping the same delivery ID across restarts. Resolve
+credentials afresh for each call. For an ambiguous network failure,
+check the destination for the exact version and digest before confirming.
+If you cannot tell what arrived, return `unknown`. A lost acknowledgement
+without a saved receipt never triggers a blind repeat.
+
 ## Recover a receipt
 
 A confirmed file reply may include `receipt`, an opaque identifier of

@@ -299,6 +299,7 @@ fn stop_and_delete(sign_out: bool) {
     let store = secrets().with_untracked(|secrets| Arc::clone(&secrets.secret_store));
     let opened = opened_from();
     let slot = module_host_slot();
+    slot.stop_artifact_delivery();
     if let Some(current) = slot.current() {
         current.cancel_native_restarts();
     }
