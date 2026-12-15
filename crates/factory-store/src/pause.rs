@@ -112,7 +112,10 @@ fn request() {
         let registry = runner_registry().lock().expect("run registry");
         for (id, run) in &registry.active_runs {
             let record = &run.record;
-            if !record.started_in(s.core.db.as_ref()) || run.control.is_stopped() {
+            if !record.started_in(s.core.db.as_ref())
+                || run.control.is_stopped()
+                || run.control.is_paused()
+            {
                 continue;
             }
             let key = (record.project_name.clone(), record.workflow_name.clone());
@@ -122,9 +125,6 @@ fn request() {
                 s.run_views.background_run_views.get_mut(id)
             };
             if let Some(view) = view {
-                if view.execution_state == RunExecutionState::Pausing {
-                    continue;
-                }
                 let _ = view.change_status(RunStatusEvent::PauseRequested);
             }
             scope.runs.insert(id.clone());
@@ -233,6 +233,12 @@ fn confirm() {
         };
         let result = save().and_then(|()| {
             scope.confirmed = !s.held.recovery_read_failed
+                && !scope.chats.iter().any(|id| {
+                    s.chats
+                        .chat_sessions
+                        .get(id)
+                        .is_some_and(|chat| chat.status == factory_chat::ChatSessionStatus::Failed)
+                })
                 && !scope
                     .runs
                     .iter()
@@ -352,10 +358,13 @@ impl ProfilePause {
         if let Some(error) = &self.error {
             return Some(format!("Pause could not be saved. Do not quit. {error}"));
         }
-        self.scope.as_ref().map(|scope| if scope.confirmed {
-            "Paused · progress saved. Safe to quit Bruk.".into()
-        } else {
-            "Work is blocked. Pause was interrupted. Review interrupted runs and chats before continuing.".into()
+        self.scope.as_ref().map(|scope| {
+            if scope.confirmed {
+                "Paused · progress saved. Safe to quit Bruk.".into()
+            } else {
+                "Work is blocked. Review failed or interrupted runs and chats before continuing."
+                    .into()
+            }
         })
     }
 

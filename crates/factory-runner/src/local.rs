@@ -61,6 +61,10 @@ impl RunControl for RunControlHandle {
         self.is_stopped()
     }
 
+    fn is_paused(&self) -> bool {
+        self.is_paused()
+    }
+
     fn pause(&self) {
         self.pause();
     }

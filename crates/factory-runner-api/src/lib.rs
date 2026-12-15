@@ -51,6 +51,8 @@ pub trait RunControl: Send + Sync {
     fn stop(&self);
     fn is_stopped(&self) -> bool;
     fn pause(&self);
+    /// True as soon as an operator has requested this segment to pause.
+    fn is_paused(&self) -> bool;
     /// Returns false for a stale gate or a decision the gate doesn't offer.
     fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool;
     fn push_steering(&self, note: String);
