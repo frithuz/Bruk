@@ -1359,6 +1359,7 @@ fn recovery_prompt(refusals: &[Refusal], mode: SandboxMode) -> String {
 }
 
 pub(crate) struct SessionInner {
+    child: bool,
     trace: SessionTrace,
     session: Arc<dyn AgentSession>,
     agent: LoadedAgent,
@@ -1885,6 +1886,9 @@ impl HostSession {
                 .disconnected()
                 .map(|_| inner.callbacks.watch_cancel(cancel));
             let result = guard("running a prompt", || match request {
+                // A delegated turn owes its parent a final report. Fence
+                // follow-ups, but drain the issued prompt to completion.
+                Some(request) if inner.child => inner.session.prompt(request, cancel),
                 Some(request) => inner.session.prompt_with_pause(request, cancel, pause),
                 None => inner.session.resume_turn(cancel, pause),
             })
@@ -1926,7 +1930,8 @@ impl HostSession {
             let result = result.map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)));
             let result = result.and_then(|turn| {
                 if turn.stop_reason == StopReason::Suspended
-                    && (!pause.is_cancelled()
+                    && (inner.child
+                        || !pause.is_cancelled()
                         || cancelled
                         || !self.agent().capabilities.supports_session_load
                         || self.session_id().trim().is_empty())
@@ -2624,6 +2629,7 @@ impl ModuleHost {
             launch.session_opened(session.session_id());
         }
         let inner = Arc::new(SessionInner {
+            child: request.subagent_id.is_some(),
             trace,
             session,
             agent,

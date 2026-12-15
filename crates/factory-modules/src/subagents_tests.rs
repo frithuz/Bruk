@@ -501,7 +501,10 @@ fn pause_releases_a_queued_wait_and_drains_the_running_child_once() {
     let pause = CancelToken::new();
     let _watch = f.subagents.on_pause(&pause);
     let first = f.start("delegate_to_reviewer", "hold");
-    assert!(f.seen.wait_until(SURE, || !lock(&f.seen.starts).is_empty()));
+    assert!(
+        f.seen
+            .wait_until(SURE, || f.seen.holding.load(Ordering::SeqCst))
+    );
     let queued = f.start("delegate_to_reviewer", "hold");
     std::thread::scope(|scope| {
         let wait = scope.spawn(|| f.wait(&[&queued]));

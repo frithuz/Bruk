@@ -572,6 +572,7 @@ impl State {
 }
 
 struct Inner {
+    pause: CancelToken,
     parent: OnceLock<u64>,
     prompt: Mutex<Option<Context>>,
     host: Arc<ModuleHost>,
@@ -621,6 +622,7 @@ impl Subagents {
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
+                pause: CancelToken::new(),
                 parent: OnceLock::new(),
                 prompt: Mutex::default(),
                 host,
@@ -710,6 +712,7 @@ impl Subagents {
     pub fn on_pause(&self, pause: &CancelToken) -> factory_module_api::CancelRegistration {
         let inner = self.inner.clone();
         pause.on_cancel(move || {
+            inner.pause.cancel();
             let queued = {
                 let mut state = lock(&inner.state);
                 state.pausing = true;
@@ -1125,8 +1128,15 @@ impl Inner {
             session.close();
             return not_started(child);
         }
-        let result = session.prompt(PromptRequest::text(child.task.clone()), cancel);
+        let result = session.prompt_pausable(
+            Some(PromptRequest::text(child.task.clone())),
+            cancel,
+            &self.pause,
+        );
         session.close();
+        if result.as_ref().is_ok_and(|turn| turn.deferred) {
+            return not_started(child);
+        }
         // Read once, before the finding: it stops every child, this one among them, and a child
         // whose own turn failed for a sign-in still failed rather than was stopped.
         let stopped = cancel.is_cancelled();
