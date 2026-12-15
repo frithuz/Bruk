@@ -16,6 +16,7 @@ use factory_workflows::{
 use serde_json::{Value, json};
 
 mod controls;
+pub(super) mod events;
 mod trace;
 pub use controls::agents;
 use factory_modules::telemetry::{Operation as Op, Outcome as End};
@@ -52,6 +53,7 @@ struct Outcome<'a> {
 /// Only the coordinator mutates the interpreter. Workers have a forked
 /// environment, a copy of the bound arguments and one operation ID.
 struct Driver<'a> {
+    logs: Option<events::Logs>,
     trace: &'a mut trace::Trace,
     diagram: factory_workflows::chart::diagram::Diagram,
     lanes: ChartLanes,
@@ -119,6 +121,7 @@ impl<'a> Driver<'a> {
         self.flush_events()?;
         self.journal
             .commit(&self.session, &self.host, phase, self.store, &self.batch)?;
+        self.committed();
         self.batch.clear();
         Ok(())
     }
@@ -132,6 +135,9 @@ impl<'a> Driver<'a> {
                 Event::External(_) => return Err("Unexpected external event during pause".into()),
             };
             self.journal.undispatched(&id);
+            if let Some(logs) = &mut self.logs {
+                logs.buffer(&mut self.host, &id);
+            }
             self.host.buffered.push((id, result));
             return self.save(Phase::Running);
         }
@@ -184,6 +190,9 @@ impl<'a> Driver<'a> {
         for (id, job) in &mut self.running {
             if !self.session.execution.pending().iter().any(|w| &w.id == id) {
                 job.timed_out = true;
+                if let Some(logs) = &mut self.logs {
+                    logs.completed(id, &job.trace);
+                }
             }
         }
     }
@@ -251,9 +260,17 @@ impl<'a> Driver<'a> {
         loop {
             self.flush_events()?;
             match self.env.control.run_stop() {
-                Some(RunStop::Interrupt) => return Ok(()),
+                Some(RunStop::Interrupt) => {
+                    for job in std::mem::take(&mut self.running).into_values() {
+                        job.trace.suspend(End::Interrupted);
+                    }
+                    return Ok(());
+                }
                 Some(RunStop::Operator) if self.session.execution.status() == Status::Active => {
                     self.host.buffered.clear();
+                    if let Some(saved) = &mut self.host.workflow_logs {
+                        saved.buffered.clear();
+                    }
                     self.session.execution.stop()?;
                     self.save(Phase::Running)?;
                 }
@@ -398,9 +415,14 @@ impl<'a> Driver<'a> {
         &mut self,
         index: usize,
         id: WorkId,
+        trace: trace::Attempt,
         code: &str,
         message: &str,
     ) -> Result<(), String> {
+        if let Some(logs) = &mut self.logs {
+            logs.completed(&id, &trace);
+        }
+        trace.finish(End::Failure);
         self.env.control.end_step(index);
         self.failed(&id, index, code);
         let message = self.env.redactor.redact(message);
@@ -471,9 +493,12 @@ impl<'a> Driver<'a> {
             work.id.run_id.escape_debug(), work.id.path.to_string().escape_debug(), work.src.escape_debug(),
             work.id.attempt.escape_debug(),
             lanes.as_ref().ok().and_then(|stack| stack.last()).map_or("-", |l| l.id.as_str()).escape_debug());
-        let trace = self
-            .trace
-            .attempt(&work, &desc.operation, &self.session.execution);
+        let trace = self.trace.attempt(
+            &work,
+            &desc.operation,
+            &self.session.execution,
+            self.logs.is_some(),
+        );
         if service {
             return self.service(work, index, trace);
         }
@@ -483,8 +508,7 @@ impl<'a> Driver<'a> {
         if let Err(message) =
             lanes.and_then(|stack| self.lanes.prepare(stack, &work, index, &desc, &mut env))
         {
-            trace.finish(End::Failure);
-            return self.reject_before_dispatch(index, work.id, "workspace", &message);
+            return self.reject_before_dispatch(index, work.id, trace, "workspace", &message);
         }
         if let Some(hold) = self.check_access(&work, &env)? {
             trace.finish(End::Held);
@@ -497,20 +521,25 @@ impl<'a> Driver<'a> {
             Ok(area) => area,
             Err(message) => {
                 self.lanes.stopped(&work.id);
-                trace.finish(End::Failure);
-                return self.reject_before_dispatch(index, work.id, "artifact_input", message);
+                return self.reject_before_dispatch(
+                    index,
+                    work.id,
+                    trace,
+                    "artifact_input",
+                    message,
+                );
             }
         };
         self.snapshot_lanes()?;
-        let destination =
-            match recovery::destination_for(env.request, &work, &|| env.control.is_stopped()) {
-                Ok(target) => target,
-                Err(message) => {
-                    self.lanes.stopped(&work.id);
-                    trace.finish(End::Failure);
-                    return self.reject_before_dispatch(index, work.id, "destination", &message);
-                }
-            };
+        let destination = match recovery::destination_for(env.request, &work, &|| {
+            env.control.is_stopped()
+        }) {
+            Ok(target) => target,
+            Err(message) => {
+                self.lanes.stopped(&work.id);
+                return self.reject_before_dispatch(index, work.id, trace, "destination", &message);
+            }
+        };
         if self.env.control.is_paused() || self.env.control.is_stopped() {
             self.env.control.end_step(index);
             self.lanes.stopped(&work.id);
@@ -531,6 +560,7 @@ impl<'a> Driver<'a> {
             &self.batch,
         )?;
         let operation = StepDispatch { id, module, files };
+        self.committed();
         self.batch.clear();
         // Count visits to this invocation, including re-entry and reissue.
         // Its opaque random attempt token remains the durable identity.
@@ -600,6 +630,7 @@ impl<'a> Driver<'a> {
             self.store,
             &self.batch,
         )?;
+        self.committed();
         self.batch.clear();
         if self.env.control.is_paused() || self.env.control.is_stopped() {
             self.journal.undispatched(&work.id);
@@ -607,6 +638,11 @@ impl<'a> Driver<'a> {
             return self.save(Phase::Running);
         }
         let result = self.lanes.service(&self.session.execution, &work);
+        if let Some(logs) = &mut self.logs
+            && !matches!(result, Ok(None))
+        {
+            logs.completed(&work.id, &trace);
+        }
         trace.finish(match &result {
             Ok(Some(_)) => End::Success,
             Ok(None) => End::Held,
@@ -672,6 +708,8 @@ impl<'a> Driver<'a> {
                 "workflow.machine.stale {} reason=withdrawn", work.id.log_fields());
             job.trace.finish(if job.timed_out {
                 End::Timeout
+            } else if self.env.control.is_interrupted() {
+                End::Interrupted
             } else {
                 End::Cancelled
             });
@@ -722,7 +760,7 @@ impl<'a> Driver<'a> {
                 return Ok(());
             }
             Err(RunnerError::Held(mut hold)) => {
-                job.trace.finish(if hold.quiet.is_some() {
+                job.trace.suspend(if hold.quiet.is_some() {
                     End::Timeout
                 } else {
                     End::Held
@@ -787,6 +825,9 @@ impl<'a> Driver<'a> {
                 }
             },
         };
+        if let Some(logs) = &mut self.logs {
+            logs.completed(&work.id, &job.trace);
+        }
         job.trace.completed(&raw, &desc.operation, waited_ns);
         let event = match raw {
             Ok(value) => Event::Completed(work.id, value),

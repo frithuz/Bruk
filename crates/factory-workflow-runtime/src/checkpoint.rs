@@ -22,7 +22,7 @@ use std::{
 };
 
 const FORMAT: u32 = 1;
-const RUNTIME: &str = "8.0.1";
+pub const RUNTIME: &str = "8.0.1";
 
 /// Wall-clock origin and opaque fingerprints. No credentials, exporter
 /// handles, usage, or conversation data belong to the trace checkpoint.
@@ -32,6 +32,25 @@ pub struct RunTrace {
     pub start_ns: u64,
     pub workflow_id: String,
     pub routes: Vec<String>,
+}
+
+/// A single, immutable launch observation. The only operation evidence
+/// carried across a pause belongs to results awaiting interpreter delivery.
+/// Completed events and exporter queues do not belong in the journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowLogs {
+    pub metadata: factory_workflows::events::Record,
+    pub routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub buffered: BTreeMap<String, OperationObservation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationObservation {
+    pub occurred_ns: u64,
+    pub execution: factory_workflows::events::Execution,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +86,8 @@ pub struct HostState {
     // Omitting an absent field preserves checksums of older checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<RunTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_logs: Option<Box<WorkflowLogs>>,
     pub usage: RunUsage,
     pub pending_settings: Vec<StepSettingsChange>,
     pub gate_answers: BTreeMap<String, GateAnswer>,

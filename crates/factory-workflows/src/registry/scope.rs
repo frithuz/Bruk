@@ -48,6 +48,11 @@ pub(super) fn scopes(view: &Arc<Projection>) -> BTreeMap<String, Scope> {
 }
 
 impl Scope {
+    pub(super) fn lane_visit(&self, raw: &Value) -> Option<u64> {
+        let (key, _) = self.lane.as_ref()?;
+        raw[key]["visit"].as_u64()
+    }
+
     // Eventless guards in *every* active region are evaluated with the event
     // that triggered the turn. Identify its origin before exposing any data.
     fn sibling_event(&self, event: &Value) -> bool {

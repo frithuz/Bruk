@@ -15,7 +15,7 @@ use factory_workflows::{
     machine::{Work, WorkId},
     registry::{Descriptor, Operation, verification::Correlation},
 };
-pub use recovery::RecoveryAccess;
+pub use recovery::{RecoveryAccess, RecoveryEvents};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

@@ -11,9 +11,19 @@ use serde_json::Value;
 #[cfg(test)]
 mod tests;
 
+/// A Continue action can commit a *new* transition from verified evidence.
+/// Observe just that turn, never the verification or restored history.
+pub trait RecoveryEvents {
+    fn bindings(&self) -> std::sync::Arc<dyn factory_workflows::events::BindingPolicy>;
+    fn committed(&mut self, session: &mut Session, revision: u64);
+}
+
 /// No dispatch capability. Implementations check current permissions and
 /// resolve the original provider before performing a read-only receipt lookup.
 pub trait RecoveryAccess {
+    fn workflow_events(&self, _journal: &Journal) -> Option<Box<dyn RecoveryEvents>> {
+        None
+    }
     fn authorize(&self, session: &Session, host: &HostState) -> Result<(), String>;
     fn destination(&self, work: &Work) -> Result<Destination, String>;
     /// Check the original owner under the provider's reservation before
@@ -275,7 +285,11 @@ impl Journal {
             self.refused("verification_incomplete");
             return Err("Complete verification or decide each uncertain operation first".into());
         }
-        let mut session = self.authorized(live, access)?;
+        let mut observer = access.workflow_events(self);
+        let observed = observer
+            .as_ref()
+            .map(|o| live.clone().with_event_bindings(o.bindings()));
+        let mut session = self.authorized(observed.as_ref().unwrap_or(live), access)?;
         if let Some(files) = store.artifact_store() {
             session.execution.bind_artifact_store(files);
         }
@@ -329,9 +343,15 @@ impl Journal {
         access
             .authorize(&session, &host)
             .inspect_err(|_| self.refused("access_denied"))?;
+        if let Some(logs) = &mut host.workflow_logs {
+            logs.buffered.clear();
+        }
         let mut next = self.update(&session, &host, Phase::Running)?;
         next.issued.clear();
         *self = next.save(store, &events)?;
+        if let Some(observer) = &mut observer {
+            observer.committed(&mut session, self.revision());
+        }
         log::info!(
             target: "bruk::workflow",
             "workflow.machine.recovery_continued run_id={} revision={} pending={}",

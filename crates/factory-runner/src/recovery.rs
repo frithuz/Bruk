@@ -207,6 +207,13 @@ impl Providers<'_> {
 }
 
 impl RecoveryAccess for Providers<'_> {
+    fn workflow_events(
+        &self,
+        journal: &factory_workflow_runtime::journal::Journal,
+    ) -> Option<Box<dyn factory_workflow_runtime::journal::RecoveryEvents>> {
+        crate::chart::events::recovery(&self.request.agent_modules.telemetry()?, journal)
+    }
+
     fn authorize(&self, session: &Session, host: &HostState) -> Result<(), String> {
         let request = self.request;
         if self.cancel.is_cancelled() {

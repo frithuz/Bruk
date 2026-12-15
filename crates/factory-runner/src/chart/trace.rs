@@ -1,9 +1,30 @@
 //! One owner per live machine attempt. The announcements sent to the UI are
 //! deliberately not start signals: a loading agent announces the same step twice.
 use super::*;
-use factory_modules::telemetry::{Context, Operation as Op, Outcome as End, Span};
+use factory_modules::telemetry::{
+    Context, Operation as Op, Outcome as End, Span, WorkflowEvidence,
+};
 use factory_workflow_runtime::checkpoint::RunTrace;
-use factory_workflow_runtime::execution::{Execution, VisitResult};
+use factory_workflow_runtime::execution::{Execution, Visit, VisitResult};
+
+pub(super) fn attempt_number(history: &[Visit], id: &WorkId) -> u32 {
+    history
+        .iter()
+        .filter(|v| v.work.id.path == id.path)
+        .count()
+        .try_into()
+        .unwrap_or(u32::MAX)
+}
+
+pub(super) fn outcome(value: &Value, operation: &Operation) -> End {
+    if *operation == Operation::Gate && value["choice"] == "request_changes" {
+        End::Denied
+    } else if value["exit_code"].as_i64().is_some_and(|n| n != 0) {
+        End::Failure
+    } else {
+        End::Success
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Trace {
@@ -27,6 +48,10 @@ struct Scope {
 }
 
 impl Trace {
+    pub(super) fn root_context(&self) -> Option<Context> {
+        self.root.as_ref().map(Span::context)
+    }
+
     pub(super) fn start(request: &WorkflowRunRequest, previous: Option<&Journal>) -> Self {
         let Some(t) = request.agent_modules.telemetry() else {
             return Self::default();
@@ -161,7 +186,12 @@ impl Trace {
             } else {
                 Op::Lane
             };
-            if let Some(span) = self.at(&path, op) {
+            if let Some(mut span) = self.at(&path, op) {
+                if let Some(index) = visit {
+                    span.bind_step_attempt(&entry);
+                    span.fields().step_attempt =
+                        Some(attempt_number(&history[..=index], &history[index].work.id));
+                }
                 self.scopes.insert(path, Scope { span, visit, entry });
             }
         }
@@ -186,18 +216,17 @@ impl Trace {
         work: &Work,
         operation: &Operation,
         execution: &Execution,
+        observe: bool,
     ) -> Attempt {
         let mut step = self.at(&work.id.path, Op::Step);
         if let Some(span) = &mut step {
-            let count = execution
-                .history()
-                .iter()
-                .filter(|visit| visit.work.id.path == work.id.path)
-                .count();
-            let attempt = Some(count.try_into().unwrap_or(u32::MAX));
+            let attempt = Some(attempt_number(execution.history(), &work.id));
             span.fields().attempt = attempt;
             span.fields().step_attempt = attempt;
             span.bind_step_attempt(&work.id.attempt);
+            if observe {
+                span.observe_workflow();
+            }
             if execution
                 .history()
                 .iter()
@@ -228,7 +257,11 @@ impl Trace {
             span.finish(end);
         }
         for (_, scope) in std::mem::take(&mut self.scopes).into_iter().rev() {
-            scope.span.finish(end);
+            if scope.visit.is_some() && matches!(end, End::Interrupted | End::Held) {
+                scope.span.suspend();
+            } else {
+                scope.span.finish(end);
+            }
         }
         if let Some(span) = self.workflow.take() {
             span.finish(end);
@@ -263,6 +296,11 @@ pub(super) struct Attempt {
 }
 
 impl Attempt {
+    pub(super) fn observation(&self) -> Option<(u64, WorkflowEvidence)> {
+        let step = self.step.as_ref()?;
+        Some((step.start_ns(), step.workflow_evidence()?))
+    }
+
     pub(super) fn context(&self) -> Option<Context> {
         self.action
             .as_ref()
@@ -270,8 +308,24 @@ impl Attempt {
             .map(Span::context)
     }
 
+    // A hold or shutdown leaves the same durable attempt pending. Report
+    // the action segment, but reserve its parent ID for the single step
+    // span closed by the committed result, possibly after a restart.
+    pub(super) fn suspend(self, end: End) {
+        if let Some(action) = self.action {
+            action.finish(end);
+        }
+        if let Some(step) = self.step {
+            step.suspend();
+        }
+    }
+
     pub(super) fn finish(self, end: End) {
-        self.close(end, None, 0);
+        if matches!(end, End::Held | End::Interrupted) {
+            self.suspend(end);
+        } else {
+            self.close(end, None, 0);
+        }
     }
 
     pub(super) fn completed(
@@ -285,14 +339,9 @@ impl Attempt {
             .ok()
             .and_then(|v| v["exit_code"].as_i64())
             .and_then(|n| n.try_into().ok());
-        let end = match result {
-            Err(_) => End::Failure,
-            Ok(value) if *operation == Operation::Gate && value["choice"] == "request_changes" => {
-                End::Denied
-            }
-            Ok(_) if code.is_some_and(|n| n != 0) => End::Failure,
-            _ => End::Success,
-        };
+        let end = result
+            .as_ref()
+            .map_or(End::Failure, |value| outcome(value, operation));
         self.close(end, code, waited_ns);
     }
 

@@ -124,6 +124,11 @@ impl Driver<'_> {
         if self.host.buffered.is_empty() {
             return Ok(());
         }
+        if let Some(logs) = &mut self.logs {
+            logs.restore_buffer(&mut self.host);
+        } else if let Some(saved) = &mut self.host.workflow_logs {
+            saved.buffered.clear();
+        }
         for (id, result) in std::mem::take(&mut self.host.buffered) {
             if !self.active(&id) {
                 continue;

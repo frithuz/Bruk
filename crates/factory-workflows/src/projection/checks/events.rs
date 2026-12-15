@@ -4,7 +4,7 @@
 //! routes. An observation cannot introduce a new route.
 use super::*;
 use crate::{
-    events::{self, Attachment, Field, FieldType, OccurrenceKind},
+    events::{self, Attachment, Field, FieldType, OccurrenceKind, Provenance},
     step_context::is_untrusted_run_input,
 };
 use serde_json::Value;
@@ -216,12 +216,35 @@ impl Reads<'_> {
                 }
             }
             if view.errors.len() == before {
+                // Provenance comes from the resolved sources. A later
+                // comparison of an agent's output is still a claim. Never
+                // promote an authored category or formula to a host fact.
+                let sources = bindings
+                    .values()
+                    .flat_map(Expression::references)
+                    .filter_map(|path| (path.first()?.as_str() == "steps").then(|| path[1].clone()))
+                    .chain(completed.map(str::to_owned))
+                    .filter_map(|id| self.descriptors.get(id.as_str()).map(|d| &d.operation))
+                    .collect::<Vec<_>>();
+                let provenance = if sources.contains(&&Operation::Agent) {
+                    Provenance::AgentClaim
+                } else if sources.contains(&&Operation::Gate) {
+                    Provenance::OperatorChoice
+                } else if kind == OccurrenceKind::Completion
+                    && bindings.is_empty()
+                    && sources.contains(&&Operation::Shell)
+                {
+                    Provenance::HostObservation
+                } else {
+                    Provenance::WorkflowAssertion
+                };
                 view.attachments.push(Attachment {
                     state: site.state.clone(),
                     pointer,
                     target: site.pointer.clone(),
                     invoke: invoke.map(str::to_owned),
                     kind,
+                    provenance,
                     name: name.clone(),
                     declaration: spec.clone(),
                     bindings,

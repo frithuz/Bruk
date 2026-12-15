@@ -1670,6 +1670,13 @@ fn run_agent_step(
             sandbox: None,
         },
     )?;
+    if let Some(context) = &env.telemetry
+        && let Some(agent) = &bundle.agent
+    {
+        context.observe_agent_revision(|| {
+            factory_workflows::events::agent_sha256(&env.request.catalog, agent)
+        });
+    }
     // The built-in reviewer has file tools but no shell. Give it the actual
     // proposal, even when the author's branch doesn't exist on origin.
     if env.request.pull_request.is_some()

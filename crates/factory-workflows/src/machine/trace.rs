@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     events::Observation,
-    projection::{Projection, Transition},
+    projection::{Projection, StateKind, Transition},
 };
 
 const TARGET: &str = "bruk::workflow";
@@ -16,6 +16,8 @@ pub(super) struct Trace {
     observer: Option<Arc<dyn crate::registry::SimulationObserver>>,
     policy: Option<Arc<dyn crate::events::BindingPolicy>>,
     parent: NodePath,
+    invocation: Option<String>,
+    enclosing_lane: Option<String>,
 }
 
 impl Machine {
@@ -30,8 +32,28 @@ impl Machine {
             observer,
             policy,
             parent: NodePath::new(),
+            invocation: None,
+            enclosing_lane: None,
         });
         self
+    }
+
+    /// A child can complete without dispatching a single worker. Carry
+    /// its caller's lane into both fresh and restored child machines.
+    pub fn under_call(&self, caller: &Run, call: &Work) -> Self {
+        let mut machine = self.under(&call.id.path);
+        if let Some(trace) = &mut machine.trace
+            && trace.policy.is_some()
+            && let Some(parent) = &caller.trace
+            && let Some(mut state) = parent.view.invocations.get(&call.invoke_id).cloned()
+        {
+            state.pop();
+            trace.invocation = Some(call.id.attempt.clone());
+            trace.enclosing_lane = parent.lane_id(&state, caller.run_id(), |block| {
+                caller.parallel_visit(block)
+            });
+        }
+        machine
     }
 }
 
@@ -39,10 +61,30 @@ impl Trace {
     pub(super) fn under(&self, parent: &NodePath) -> Self {
         Self {
             parent: parent.clone(),
-            observer: self.observer.clone(),
-            policy: self.policy.clone(),
-            view: self.view.clone(),
+            ..self.clone()
         }
+    }
+
+    fn lane_id(
+        &self,
+        state: &NodePath,
+        run: &str,
+        visit: impl FnOnce(&NodePath) -> Option<u64>,
+    ) -> Option<String> {
+        let policy = self.policy.as_ref()?;
+        let Some(block) = self
+            .view
+            .states
+            .iter()
+            .filter(|s| s.kind == StateKind::Parallel && state.is_within(&s.path))
+            .max_by_key(|s| s.path.ids().len())
+        else {
+            return self.enclosing_lane.clone();
+        };
+        let lane = block.path.child(&state.ids()[block.path.ids().len()]);
+        let key =
+            serde_json::to_string(&(run, &self.invocation, lane, visit(&block.path)?)).ok()?;
+        Some(policy.opaque("workflow.lane", &key))
     }
 
     fn bind_observation(
@@ -67,8 +109,10 @@ impl Trace {
             state: site.state.clone(),
             pointer: site.pointer.clone(),
             work,
+            lane_id: self.lane_id(&site.state, run_id, |_| event["visit"].as_u64()),
             name: site.name.clone(),
             kind: site.kind,
+            provenance: site.provenance,
             fields: site.bind(&event["fields"], run_id, policy.as_ref()),
         })
     }

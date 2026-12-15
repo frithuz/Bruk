@@ -107,8 +107,10 @@ pub struct Observation {
     pub state: NodePath,
     pub pointer: String,
     pub work: Option<WorkId>,
+    pub lane_id: Option<String>,
     pub name: String,
     pub kind: OccurrenceKind,
+    pub provenance: Provenance,
     pub fields: Result<BTreeMap<String, Attribute>, &'static str>,
 }
 
@@ -120,6 +122,7 @@ pub(crate) struct Attachment {
     pub invoke: Option<String>,
     pub name: String,
     pub kind: OccurrenceKind,
+    pub provenance: Provenance,
     pub declaration: Declaration,
     pub bindings: BTreeMap<String, Expression>,
 }

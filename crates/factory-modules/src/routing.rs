@@ -92,6 +92,19 @@ impl AgentModules {
         }
     }
 
+    /// Snapshot only the loaded versions. No discovery, provider calls or
+    /// access to credentials when a workflow freezes its configuration.
+    pub fn module_versions(&self) -> Vec<(String, String)> {
+        match self.host.state() {
+            HostState::Ready(host) => host
+                .modules()
+                .into_iter()
+                .map(|module| (module.id.to_string(), module.version))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// No agents and no host.
     pub fn none() -> Self {
         Self::default()

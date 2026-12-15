@@ -61,7 +61,18 @@ impl Disk {
 
 const FLOW: &str = r#"
 id: review
-meta: {bruk: {name: Review}}
+meta:
+  bruk:
+    name: Review
+    telemetry:
+      schema_version: 1
+      workflow_id: example.review
+      steps: {work/main/lead/lead: example.lead, ask/ask: example.ask}
+      events:
+        example.reviewed: {fields: {work_unit: {type: reference}}}
+        example.joined: {fields: {}}
+        example.rechecked: {fields: {work_unit: {type: reference}}}
+        example.called: {fields: {work_unit: {type: reference}}}
 initial: work
 states:
   work:
@@ -71,6 +82,7 @@ states:
         initial: lead
         states:
           lead:
+            meta: {bruk: {on_completion: {lead: {example.reviewed: {work_unit: item_private}}}}}
             invoke:
               id: lead
               src: bruk.agent
@@ -81,15 +93,23 @@ states:
         initial: check
         states:
           check:
+            meta: {bruk: {on_completion: {inspect: {example.reviewed: {work_unit: item_private}}}}}
             invoke:
               id: inspect
               src: bruk.agent
               input: {agent: helper, provider: claude, prompt: Review.}
               onDone: {target: done}
           done: {type: final}
-    onDone: {target: approve}
+    onDone: {target: approve, meta: {bruk: {emit: {example.joined: {}}}}}
   approve:
-    invoke: {id: approve, src: bruk.gate, onDone: {target: probe}}
+    invoke: {id: approve, src: bruk.gate, onDone: {target: recheck}}
+  recheck:
+    meta: {bruk: {on_completion: {verify: {example.rechecked: {work_unit: item_private}}}}}
+    invoke:
+      id: verify
+      src: bruk.agent
+      input: {agent: helper, provider: claude, prompt: Confirm.}
+      onDone: {target: probe}
   probe:
     invoke:
       id: check
@@ -103,6 +123,7 @@ states:
     after:
       30ms: {target: probe}
   ask:
+    meta: {bruk: {on_completion: {ask: {example.called: {work_unit: item_private}}}}}
     invoke:
       id: ask
       src: module/bruk.openrouter/model_call
@@ -153,6 +174,8 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
     );
     let disk = Arc::new(Disk(home.join("journal.json")));
     let mut records = vec![];
+    let mut workflow = vec![];
+    let mut revised = None;
     let receiver = OtlpReceiver::default();
     for reopen in [false, true] {
         let host = Arc::new(ModuleHost::start(
@@ -167,6 +190,7 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
         ));
         assert!(host.failures().is_empty(), "{:?}", host.failures());
         let sink = host.telemetry.record("workflow");
+        let logs = host.telemetry.record_workflow("workflow-logs");
         host.direct_otlp(
             OtlpReceiver::TRACES,
             "fixture",
@@ -177,7 +201,18 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
             None,
         )
         .unwrap();
+        if reopen {
+            let file = fixture.repo.join(BRUK_CONFIG_DIR).join("agents/helper.md");
+            let source = fs::read_to_string(&file).unwrap();
+            fs::write(file, format!("{source}PRIVATE_AGENT_CANARY\n")).unwrap();
+        }
         let mut req = fixture.request(Duration::from_secs(10));
+        if reopen {
+            revised = factory_workflows::events::agent_sha256(
+                &req.catalog,
+                &req.catalog.resolve_agent("helper").unwrap(),
+            );
+        }
         req.agent_modules = AgentModules::new(
             ModuleHostSlot::running(host.clone()),
             [AgentProviderId::from_static("claude")],
@@ -263,12 +298,13 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
                 Some((
                     RunExecutionState::Succeeded,
                     None,
-                    STEP_TOKENS + 3 * CHILD_TOKENS + 17,
+                    STEP_TOKENS + 4 * CHILD_TOKENS + 17,
                     123
                 ))
             );
         }
         records.extend(sink.records());
+        workflow.extend(logs.records());
         host.telemetry.shutdown_and_wait_for_tests();
     }
     assert_eq!(services.http().requests().len(), 1);
@@ -337,6 +373,75 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
         .find(|s| s.operation == Op::ModelRequest)
         .unwrap();
     assert_ne!(model.fields.reported_model, model.fields.requested_model);
+    use factory_workflows::events::{Data, Provenance};
+    assert_eq!(workflow.len(), 6, "{workflow:?}");
+    let Data::Metadata(launch) = &workflow[0].data else {
+        panic!()
+    };
+    assert_eq!(launch.models.len(), 4);
+    assert!(revised.is_some());
+    assert!(launch.agents.iter().all(|a| a.sha256 != revised));
+    let requested = launch
+        .models
+        .iter()
+        .find(|m| m.step_id.as_deref() == Some("example.ask"))
+        .unwrap();
+    assert_eq!(requested.provider, model.fields.provider);
+    assert_eq!(requested.model, model.fields.requested_model);
+    assert!(launch.agents.len() >= 2);
+    assert!(
+        launch
+            .modules
+            .iter()
+            .any(|m| m.id.as_deref() == Some("bruk.openrouter"))
+    );
+    let mut lanes = std::collections::BTreeSet::new();
+    let mut units = Vec::new();
+    for record in &workflow[1..] {
+        let Data::Event(event) = &record.data else {
+            panic!()
+        };
+        let context = &event.execution;
+        assert_eq!(record.run_id, root.context.trace_id);
+        if event.name == "example.joined" {
+            assert!(context.step_execution_id.is_none());
+            continue;
+        }
+        units.push(&event.fields["work_unit"]);
+        let span = spans
+            .iter()
+            .find(|s| s.operation == Op::Step && record.trace.as_ref() == Some(&s.context))
+            .unwrap();
+        assert_eq!(span.fields.step_execution_id, context.step_execution_id);
+        assert!(context.duration_ns.is_some());
+        assert!(context.environment.is_none());
+        if event.name == "example.called" {
+            assert_eq!(context.reported_model, model.fields.reported_model);
+            assert!(context.reported_model.is_some());
+            assert_eq!(context.step_execution_id, model.fields.step_execution_id);
+        } else if event.name == "example.rechecked" {
+            assert_eq!(event.provenance, Provenance::AgentClaim);
+            assert_eq!(context.agent_sha256, revised);
+            assert!(context.lane_id.is_none());
+        } else {
+            assert_eq!(event.provenance, Provenance::AgentClaim);
+            assert!(lanes.insert(context.lane_id.as_ref().unwrap()));
+            assert!(context.agent_sha256.is_some());
+            assert!(
+                launch
+                    .agents
+                    .iter()
+                    .any(|a| a.sha256 == context.agent_sha256)
+            );
+        }
+    }
+    assert_eq!(lanes.len(), 2);
+    assert_eq!(units.len(), 4);
+    assert!(units.iter().all(|unit| *unit == units[0]));
+    let bytes = serde_json::to_string(&workflow).unwrap();
+    for private in ["CANARY", "item_private", "cost_micros", "tokens"] {
+        assert!(!bytes.contains(private));
+    }
     assert_eq!(model.fields.usage.as_ref().unwrap().cost_micros, Some(123));
     let tokens: f64 = records
         .iter()
@@ -345,6 +450,6 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
             _ => None,
         })
         .sum();
-    assert_eq!(tokens, (STEP_TOKENS + 3 * CHILD_TOKENS + 17) as f64);
+    assert_eq!(tokens, (STEP_TOKENS + 4 * CHILD_TOKENS + 17) as f64);
     assert!(!serde_json::to_string(&records).unwrap().contains("CANARY"));
 }

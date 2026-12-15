@@ -110,13 +110,20 @@ fn execute(
     let lease = crate::recovery::worker_lease(&request)?;
     let Launch {
         frozen,
-        registry,
+        mut registry,
         journal,
         store,
         task,
         input_keys,
     } = launch;
     let resumed = journal.is_some();
+    let mut logs = events::Logs::prepare(
+        &frozen,
+        &request.run_id,
+        &mut registry,
+        journal.as_ref(),
+        trace,
+    );
     let retried = request
         .resume
         .as_ref()
@@ -181,8 +188,11 @@ fn execute(
             return Err("Missing workflow checkpoint".into());
         }
         let values = inputs(&frozen, &request)?;
-        let session = Session::start(frozen, &registry, &request.run_id, values, 0)?;
+        let mut session = Session::start(frozen, &registry, &request.run_id, values, 0)?;
         let host = HostState {
+            workflow_logs: logs
+                .as_ref()
+                .and_then(|events| events.freeze(session.execution.frozen(), &request)),
             trace: trace.state.clone(),
             task,
             input_keys,
@@ -194,6 +204,9 @@ fn execute(
             ..Default::default()
         };
         let journal = Journal::start(&session, &host, &*store, &[])?;
+        if let Some(events) = &mut logs {
+            events.launched(&host, &mut session, journal.revision());
+        }
         (session, host, journal)
     };
     session.execution.bind_artifact_store(store.clone());
@@ -368,6 +381,7 @@ fn execute(
     };
     lanes.acknowledged_after_recovery();
     let mut d = Driver {
+        logs,
         trace,
         diagram,
         lanes,
@@ -526,6 +540,7 @@ impl Driver<'_> {
             .push(end.to_history_json().map_err(|e| e.to_string())?);
         self.journal
             .commit(&self.session, &self.host, phase, self.store, &self.batch)?;
+        self.committed();
         if phase == Phase::Paused && self.env.control.run_stop() == Some(RunStop::Operator) {
             self.batch.clear();
             return self.terminal(None, lease);

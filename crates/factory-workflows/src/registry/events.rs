@@ -55,7 +55,12 @@ pub(super) fn instrument(
                 return Ok(Value::Null);
             }
             let fields = attachment.evaluate(&scope.read(raw, event));
-            Ok(json!({"type":"bruk.observation","index":index,"fields":fields}))
+            // A transition can leave and immediately re-enter a parallel
+            // state. Read this occurrence's visit before the next entry.
+            Ok(
+                json!({"type":"bruk.observation","index":index,"fields":fields,
+                "visit":scope.lane_visit(raw)}),
+            )
         });
     }
 }

@@ -435,7 +435,7 @@ impl Execution {
                         log_composite_failure(&job.id, "missing_definition");
                         "Missing composite definition"
                     })?
-                    .under(&path);
+                    .under_call(self.frame(&parent).ok_or("Missing composite caller")?, &job);
                 let input = match self.child_input(&parent, &job, descriptor, None) {
                     Ok(input) => input,
                     Err(message) => {

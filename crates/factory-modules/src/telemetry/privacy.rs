@@ -110,7 +110,7 @@ impl Telemetry {
     pub fn capture(&self) -> Capture {
         lock(&self.0.routes).capture
     }
-    fn label(&self, label: &mut Option<String>, kind: &str) {
+    pub(super) fn label(&self, label: &mut Option<String>, kind: &str) {
         if let Some(value) = label {
             let known = matches!(
                 value.as_str(),

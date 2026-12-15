@@ -178,6 +178,22 @@ for operations and accounting. Keep occurrence IDs out of metric labels.
   string, integer or boolean value. The type wrapper in the logical record
   distinguishes references and categories before encoding.
 
+### Match a decision to its operation
+
+A gate can stay open through a restart. Only its committed answer produces
+an occurrence. A completion and its selected transition can each produce a
+record with a different event ID and the same step execution ID. A parallel
+join can have no single producing step. Restoring history emits nothing.
+When **Continue** commits a previously unconfirmed result, an attached event
+can appear then, with the original attempt ID and an unknown duration.
+
+To attribute usage, start with distinct pairs of `run_id` and
+`step_execution_id` for a work unit. Match those pairs to the accounting
+spans, including any that arrive later. A step attached to several work units
+has shared usage. Count each billable observation once across those units.
+Logs alone tell you which route ran and which model the provider reported
+when available. Missing accounting spans leave the cost unknown.
+
 ## Compare launch conditions
 
 Use the single host-owned [run.metadata snapshot](../../examples/workflow-events/metadata.json)
@@ -202,6 +218,16 @@ unknown reading with zero. The example omits GPU details and thermal state.
 | `repository` | Base commit (40 or 64 hex digits), dirty flag and optional SHA-256 of the full-index Git diff against that base, including untracked files, without color, external diff or text conversion. Omit an unknown revision. |
 | `system` | OS name, version and build, architecture, hardware model, CPU or chip model, physical, logical, performance and efficiency core counts, GPU model and core count. Core counts fit in 16 bits. |
 | `conditions` | Observation time in Unix nanoseconds, installed and available memory in bytes, memory pressure (`normal`, `warning`, `critical`), power (`ac`, `battery`, `ups`), low-power mode and thermal state (`nominal`, `fair`, `serious`, `critical`). |
+
+Machine readings describe the host running Bruk. A provider call may run
+elsewhere. On macOS, available memory estimates the bytes in free and
+inactive pages. Linux uses `MemAvailable`. Later conditions are sampled at
+operation completion, independently of the launch snapshot. A timed-out
+machine or repository check leaves the affected readings unknown. Bruk
+omits the dirty snapshot hash when the diff exceeds 4 MiB. For an isolated
+worktree, the snapshot can identify the base commit before checkout. It
+excludes uncommitted changes in the parent checkout. A pull request fetched
+after launch starts with an unknown revision.
 
 Digests use 64 lowercase hexadecimal digits. Machine, module, build, model
 and provider tokens have a 96-character limit and restricted ASCII spelling.

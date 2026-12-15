@@ -111,7 +111,7 @@ impl Execution {
                         .machines
                         .get(id)
                         .ok_or("Missing child definition")?
-                        .under(&prefix)
+                        .under_call(run.frame(&path).ok_or("Missing composite caller")?, &work)
                         .restore(snapshot)?;
                     if child.run_id() != saved.run_id()
                         || child.status() != Status::Active

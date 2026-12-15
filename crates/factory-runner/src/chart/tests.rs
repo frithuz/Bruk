@@ -1,6 +1,8 @@
 use super::*;
+mod workflow_events;
 use factory_module_api::definitions::DefinitionBundle;
 use factory_modules::testing::OtlpReceiver;
+use factory_workflows::events::{Data, Provenance};
 use factory_workflows::{catalog::Catalog, registry::Registry};
 
 #[derive(Default)]
@@ -71,6 +73,7 @@ fn controlled(
     let mut trace = trace::Trace::start(&request, None);
     trace.executing(false);
     let mut d = Driver {
+        logs: None,
         trace: &mut trace,
         diagram: history::diagram(&session, &registry).unwrap(),
         lanes: ChartLanes::new(request.runtime_root(), request.project_root.clone()),
@@ -447,6 +450,14 @@ fn resume_reopens_original_gate_and_cannot_apply_a_later_edit() {
     let store = Arc::new(Memory::default());
     let yaml = r#"
 id: test
+meta:
+  bruk:
+    telemetry:
+      schema_version: 1
+      workflow_id: publishing.review
+      steps: {review/pending/gate/approve: publishing.signoff}
+      events:
+        publishing.approved: {fields: {}}
 initial: review
 states:
   review:
@@ -459,7 +470,7 @@ states:
             invoke:
               id: approve
               src: bruk.gate
-              onDone: {target: done}
+              onDone: {target: done, meta: {bruk: {emit: {publishing.approved: {}}}}}
           done: {type: final}
       finished:
         initial: done
@@ -476,6 +487,11 @@ states:
 "#;
     let (mut req, launch) = launch_for(dir.path(), yaml, &store);
     let first = record(&mut req);
+    let initial_logs = req
+        .agent_modules
+        .telemetry()
+        .unwrap()
+        .record_workflow("local");
     let (control, rx) = spawn(req, launch);
     let gate_id = loop {
         if let RunnerEvent::ApprovalRequested { gate_id, .. } =
@@ -488,6 +504,23 @@ states:
     let _: Vec<_> = rx.into_iter().collect();
     let journal = store.0.lock().unwrap().last().unwrap().clone();
     let checkpoint = journal.checkpoint();
+    let metadata = initial_logs.records();
+    assert_eq!(metadata.len(), 1, "a held gate has no answer yet");
+    assert_eq!(
+        metadata[0],
+        checkpoint.host().workflow_logs.as_ref().unwrap().metadata
+    );
+    let Data::Metadata(snapshot) = &metadata[0].data else {
+        panic!()
+    };
+    assert_eq!(
+        snapshot.workflow.as_ref().unwrap().source_sha256.as_ref(),
+        Some(&checkpoint.frozen().workflow.revision)
+    );
+    assert_eq!(
+        snapshot.frozen_execution_sha256.as_ref(),
+        Some(&checkpoint.frozen().digest)
+    );
     assert!(first.spans().iter().all(|s| s.operation != Op::Run));
     assert!(first.spans().iter().any(|s| s.outcome == End::Interrupted));
     assert!(!dir.path().join("record").exists());
@@ -503,10 +536,13 @@ states:
         .unwrap();
     let (mut req, mut launch) = launch_for(dir.path(), &yaml.replace("original", "edited"), &store);
     req.resume = Some(resume_info(&host));
+    assert_ne!(launch.frozen.digest, checkpoint.frozen().digest);
     launch.frozen = checkpoint.frozen().clone();
     let second = record(&mut req);
     let t = req.agent_modules.telemetry().unwrap();
     let late = t.record("different-destination");
+    let logs = t.record_workflow("local");
+    let new_logs = t.record_workflow("different-destination");
     let failed = factory_runner_api::telemetry::recovery(&t, &held).unwrap();
     failed.finish(End::Failure);
     launch.journal = Some(serde_json::from_slice(&serde_json::to_vec(&held).unwrap()).unwrap());
@@ -553,6 +589,46 @@ states:
     let last = guard.last().unwrap();
     assert_eq!(last.phase(), Phase::Completed);
     assert_eq!(last.checkpoint().host().rows.len(), 2);
+    assert_eq!(
+        last.checkpoint()
+            .host()
+            .workflow_logs
+            .as_ref()
+            .unwrap()
+            .metadata,
+        metadata[0]
+    );
+    assert!(new_logs.records().is_empty());
+    let logs = logs.records();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].run_id, metadata[0].run_id);
+    let Data::Event(answer) = &logs[0].data else {
+        panic!()
+    };
+    assert_eq!(answer.name, "publishing.approved");
+    assert_eq!(answer.provenance, Provenance::OperatorChoice);
+    assert_eq!(
+        answer.execution.step_id.as_deref(),
+        Some("publishing.signoff")
+    );
+    assert_eq!(
+        answer.execution.workflow_id.as_deref(),
+        Some("publishing.review")
+    );
+    assert_eq!(
+        answer.execution.step_execution_id,
+        Some(t.step_execution_id(&work.id.attempt))
+    );
+    assert_eq!(
+        answer.execution.gate_id,
+        Some(t.opaque("gate", &work.gate_id().unwrap()))
+    );
+    assert!(answer.execution.lane_id.is_some());
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.operation == Op::Step && Some(&s.context) == logs[0].trace.as_ref())
+    );
 }
 
 #[test]
@@ -561,6 +637,14 @@ fn retry_after_restart_preserves_row_and_replaces_the_attempt() {
     let store = Arc::new(Memory::default());
     let yaml = r#"
 id: test
+meta:
+  bruk:
+    telemetry:
+      schema_version: 1
+      steps: {check/check: example.check}
+      events:
+        example.checked: {fields: {}}
+        example.failed: {fields: {}}
 initial: first
 states:
   first:
@@ -570,6 +654,7 @@ states:
       input: {command: 'echo first >> log'}
       onDone: {target: check}
   check:
+    meta: {bruk: {on_completion: {check: {example.checked: {}}}}}
     invoke:
       id: check
       src: bruk.shell
@@ -578,6 +663,7 @@ states:
         - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
           target: done
         - target: failure
+          meta: {bruk: {emit: {example.failed: {}}}}
   failure:
     invoke: {id: error, src: bruk.fail, input: {message: denied}}
   done: {type: final}
@@ -585,6 +671,7 @@ states:
     let mut retry = None;
     let mut attempts = std::collections::BTreeSet::new();
     let mut spans = Vec::new();
+    let mut records = Vec::new();
     let receiver = OtlpReceiver::default();
     for attempt in 0..3 {
         let (mut req, mut launch) = launch_for(dir.path(), yaml, &store);
@@ -604,6 +691,7 @@ states:
             vec![],
         ));
         let sink = host.telemetry.record("test");
+        let logs = host.telemetry.record_workflow("local");
         // The second execution has no direct export. Reconnecting must
         // neither change the original identity nor replay the missed attempt.
         if attempt != 1 {
@@ -623,6 +711,7 @@ states:
         let events = launch_events(req, launch);
         host.telemetry.shutdown_and_wait_for_tests();
         spans.extend(sink.spans());
+        records.extend(logs.records());
         let saved = store.0.lock().unwrap().last().unwrap().clone();
         let host = saved.checkpoint().host();
         assert!(
@@ -631,6 +720,7 @@ states:
                 .contains(OtlpReceiver::TRACES)
         );
         assert!(attempts.insert(host.rows[&1].attempt.clone()));
+        assert_eq!(host.workflow_logs.as_ref().unwrap().metadata, records[0]);
         if attempt < 2 {
             assert_eq!(saved.phase(), Phase::Failed, "{:?}", events.last());
             let report = events
@@ -650,6 +740,56 @@ states:
             assert_eq!(host.rows.len(), 2, "{:?}", host.rows);
             assert_eq!(host.next_step_index, 3);
             assert_eq!(host.rows[&1].path.id(), Some("check"));
+        }
+    }
+    assert_eq!(
+        records.iter().map(|r| r.event_name()).collect::<Vec<_>>(),
+        [
+            "run.metadata",
+            "example.checked",
+            "example.failed",
+            "example.checked",
+            "example.failed",
+            "example.checked"
+        ]
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    let mut executions = std::collections::BTreeSet::new();
+    for (i, record) in records.iter().enumerate() {
+        assert!(ids.insert(&record.event_id));
+        assert_eq!(record.run_id, records[0].run_id);
+        assert!(record.observed_ns >= record.occurred_ns);
+        let Data::Event(event) = &record.data else {
+            continue;
+        };
+        let span = spans
+            .iter()
+            .find(|s| s.operation == Op::Step && Some(&s.context) == record.trace.as_ref())
+            .unwrap();
+        assert_eq!(
+            event.execution.step_execution_id,
+            span.fields.step_execution_id
+        );
+        assert_eq!(event.execution.step_id.as_deref(), Some("example.check"));
+        assert_eq!(event.execution.step_attempt, Some((i as u32).div_ceil(2)));
+        assert_eq!(
+            event.execution.outcome,
+            Some(if i < 5 { End::Failure } else { End::Success })
+        );
+        assert_eq!(
+            event.execution.environment,
+            Some(factory_workflows::events::Environment::Local)
+        );
+        assert_eq!(
+            event.execution.conditions.as_ref().unwrap().observed_ns,
+            record.occurred_ns
+        );
+        if i % 2 == 1 {
+            assert_eq!(event.provenance, Provenance::HostObservation);
+            assert!(executions.insert(&event.execution.step_execution_id));
+        } else {
+            assert_eq!(event.provenance, Provenance::WorkflowAssertion);
+            assert_eq!(record.trace, records[i - 1].trace);
         }
     }
     let root = spans.last().unwrap();

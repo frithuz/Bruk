@@ -23,6 +23,13 @@ impl OperationVerifier for Receipts {
 
 const PARALLEL: &str = r#"
 id: fix
+meta:
+  bruk:
+    telemetry:
+      schema_version: 1
+      events:
+        example.posted: {fields: {}}
+        example.failed: {fields: {}}
 initial: notifications
 states:
   notifications:
@@ -39,6 +46,7 @@ states:
               onDone:
                 - guard: {type: bruk.when, params: {expr: "event.output.output == 'posted'"}}
                   target: done
+                  meta: {bruk: {emit: {example.posted: {}}}}
           done: {type: final}
       notify:
         initial: post
@@ -48,7 +56,7 @@ states:
               id: second
               src: bruk.comment
               input: {body: Notify}
-              onError: {target: done}
+              onError: {target: done, meta: {bruk: {emit: {example.failed: {}}}}}
           done: {type: final}
     onDone: {target: done}
   done: {type: final}
@@ -65,6 +73,7 @@ fn lost_comment_replies_keep_each_lane_pending_until_its_own_receipt_is_safe() {
     let mut issues = fake_issues(None, None);
     Arc::get_mut(&mut issues).unwrap().receipts = Some(receipts.clone());
     let host = with_issue_source(&mut req, temp.path(), issues.clone());
+    let logs = host.telemetry.record_workflow("local");
     let (_store, resolver) = api_key_resolver(KEY);
     req.secret_resolver = Some(resolver);
     let events = run_to_end(req.clone());
@@ -133,7 +142,28 @@ fn lost_comment_replies_keep_each_lane_pending_until_its_own_receipt_is_safe() {
         .unwrap()
         .insert(notify, error("original error"));
     saved.recover(registry, &access, &store).unwrap();
+    assert_eq!(logs.records().len(), 1);
     let resumed = saved.continue_run(registry, &access, &store).unwrap();
+    assert!(saved.continue_run(registry, &access, &store).is_err());
+    let records = logs.records();
+    assert_eq!(records.len(), 3);
+    assert!(!serde_json::to_string(&records).unwrap().contains(KEY));
+    let mut lanes = std::collections::BTreeSet::new();
+    for record in &records[1..] {
+        let factory_workflows::events::Data::Event(event) = &record.data else {
+            panic!()
+        };
+        assert!(lanes.insert(event.execution.lane_id.as_ref().unwrap()));
+        assert!(event.execution.duration_ns.is_none());
+        assert_eq!(
+            event.execution.outcome,
+            Some(match event.name.as_str() {
+                "example.posted" => factory_modules::telemetry::Outcome::Success,
+                "example.failed" => factory_modules::telemetry::Outcome::Failure,
+                _ => panic!(),
+            })
+        );
+    }
     assert_eq!(resumed.execution.status(), Status::Done);
     assert!(resumed.execution.history().iter().any(|v| matches!(
         &v.result, VisitResult::Failed(e) if e["message"] == "original error"

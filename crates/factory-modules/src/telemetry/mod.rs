@@ -6,6 +6,8 @@ pub use delivery::{DIRECT_METRICS, DIRECT_TRACES, Health, valid_endpoint};
 pub use links::Viewer;
 mod exporters;
 mod metrics;
+mod workflow_logs;
+pub use workflow_logs::{WorkflowEvidence, WorkflowRecording};
 pub(crate) mod native;
 mod otlp;
 pub use exporters::{Offer, endpoint_host};
@@ -39,6 +41,7 @@ struct Runtime {
 }
 #[derive(Default)]
 struct Routes {
+    workflows: BTreeMap<String, WorkflowRecording>,
     closed: bool,
     // Stop is immediate, even while a settings worker is blocked on
     // Keychain or an exporter. Only a newly opened page may resume.
@@ -213,6 +216,9 @@ impl Telemetry {
         sink
     }
     pub fn remove(&self, name: &str) {
+        lock(&self.0.routes)
+            .workflows
+            .remove(&self.opaque("workflow.logs", name));
         self.retire_exporter(name);
     }
     /// Report whether this exporter also supports artifact links. A chat-only
@@ -243,6 +249,7 @@ impl Telemetry {
         };
         let generation = lock(&self.0.routes).generation;
         Context {
+            workflow: None,
             context,
             telemetry: self.clone(),
             area,
@@ -261,6 +268,7 @@ fn span_id() -> String {
 
 #[derive(Clone)]
 pub struct Context {
+    workflow: Option<Arc<Mutex<WorkflowEvidence>>>,
     pub context: SpanContext,
     telemetry: Telemetry,
     area: Area,
@@ -465,6 +473,7 @@ impl Span {
     fn close_at(&mut self, outcome: Outcome, end_ns: u64) {
         if let Some(mut data) = self.data.take() {
             data.outcome = outcome;
+            self.parent.observe_provider(&data);
             data.end_ns = end_ns
                 .min(self.parent.telemetry.now_ns())
                 .max(data.start_ns);

@@ -242,6 +242,12 @@ impl Execution {
         })
     }
 
+    /// Recheck a bound version against a declared producing visit in this
+    /// run. The scoped binding separately checks visibility at the event.
+    pub fn produced_version(&self, version: &str) -> bool {
+        self.original(version).is_ok()
+    }
+
     fn original(&self, version: &str) -> Result<(&WorkId, String), &'static str> {
         // The public name can change at every boundary. Recover the
         // original producing attempt, not a child or caller's alias.
