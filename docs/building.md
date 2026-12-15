@@ -5,13 +5,9 @@
 - macOS 14 or later, on Apple silicon (arm64). macOS is the only platform the app targets and arm64
   its only architecture: the toolchain, the tasks and the release workflow build for nothing else.
 - Releases are signed and notarized.
-- The domain and module crates don't depend on AppKit, so CI tests them on Linux. On a pull
-  request it tests only the crates the change affects and those that depend on them: the domain
-  and module crates on Linux, and on macOS the app's crates and the few domain crates with
-  macOS-only code that `scripts/ci-affected-crates.sh` names. So most domain and module crates
-  run on Linux only. Pushes to `main`, and pull requests that change the workspace's manifests,
-  lock files, toolchain, pnpm setup or CI setup, test every domain and module crate on Linux and
-  the whole workspace on macOS.
+- Every pull request and push to `main` runs workspace Clippy and the full test suite on macOS.
+  Linux runs the platform-independent lint checks and Clippy for the domain and module crates
+  to cover their Linux-specific code.
 
 ## Build identity
 
