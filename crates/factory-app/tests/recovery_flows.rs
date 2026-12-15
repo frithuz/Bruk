@@ -568,6 +568,60 @@ fn recovery_actions_remain_in_reach_with_many_pending_gates() {
 }
 
 #[test]
+fn reloading_an_active_workflow_and_composite_only_changes_the_next_run() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_approval_flow(root, "old");
+    let path = root.join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    db.register_project("checkout", root.join("checkout"), "main", "")
+        .unwrap();
+    let mut app = start_with_db(path);
+    start_approvals(&mut app);
+    for row in [1, 2] {
+        app.wait_for(&format!("id:wf-step-card-{row} >> text:Needs approval"))
+            .unwrap();
+    }
+    app.press("id:sidebar-workflows-1").unwrap();
+    write_approval_flow(root, "new");
+    let file = root.join("checkout/.agents/bruk/workflows/approve.yaml");
+    let new = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        new.replace("name: Approve", "name: Updated approval"),
+    )
+    .unwrap();
+    app.wait_for("Updated approval").unwrap();
+    app.press("id:wfo-header-reload").unwrap();
+    app.press("id:sidebar-inbox-btn").unwrap();
+    for _ in 0..2 {
+        app.wait_for("id:inbox-approve-review").unwrap();
+        app.press("id:inbox-approve-review").unwrap();
+    }
+    wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
+    let outcome = root.join("checkout/outcome");
+    assert_eq!(
+        fs::read_to_string(&outcome).unwrap(),
+        "old-child\nold-parent\n"
+    );
+    assert_eq!(db.list_all_workflow_runs().unwrap().len(), 1);
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.press("id:wfo-row-approve").unwrap();
+    app.wait_for("id:wfo-recent-run-1").unwrap();
+
+    // A later automatic reload keeps the history under the same workflow ID.
+    write_approval_flow(root, "latest");
+    app.wait_for("id:wfo-inspector >> text:Approve").unwrap();
+    assert!(app.screen().matches("id:wfo-recent-run-1").unwrap());
+    start_approvals(&mut app);
+    wait_for_run_saved(&mut app, 2, RunExecutionState::Succeeded);
+    assert_eq!(
+        fs::read_to_string(outcome).unwrap(),
+        "old-child\nold-parent\nlatest-child\nlatest-parent\n"
+    );
+}
+
+#[test]
 fn recovery_restores_only_the_unanswered_gate_and_uses_the_frozen_closure() {
     let temp = TempDir::new().unwrap();
     let root = temp.path();

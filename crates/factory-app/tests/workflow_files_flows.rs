@@ -440,6 +440,63 @@ fn automatic_reload_follows_git_checkout_and_directory_replacement() {
 }
 
 #[test]
+fn automatic_reload_revalidates_dependencies_and_preserves_unsaved_changes() {
+    let temp = TempDir::new().unwrap();
+    let (db, dir) = project(temp.path(), "validate");
+    let root = dir.parent().unwrap();
+    let path = dir.join("plan.yaml");
+    let workflow = r#"id: plan
+meta: {bruk: {name: Make plans}}
+initial: Plan
+states:
+  Plan:
+    invoke: {id: plan, src: bruk.agent, input: {agent: scout, prompt: Plan the change}, onDone: {target: done}}
+  done: {type: final}
+"#;
+    fs::write(&path, workflow).unwrap();
+    let mut app = overview(&db);
+    app.press("id:wfo-row-plan").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.press("id:wfe-header-validate").unwrap();
+    app.wait_for("id:wfe-message >> text:/scout/").unwrap();
+    fs::create_dir_all(root.join("agents")).unwrap();
+    fs::write(
+        root.join("agents/scout.md"),
+        "---\nname: Scout\nskills: [inspect]\n---\nMake plans.",
+    )
+    .unwrap();
+    app.wait_for("text:/requires unknown skill 'inspect'/")
+        .unwrap();
+    let skill = root.join("skills/inspect/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, "---\nname: Inspect\n---\nRead the files.").unwrap();
+    app.wait_for("text:/^0 errors/").unwrap();
+    fs::remove_file(skill).unwrap();
+    app.wait_for("text:/requires unknown skill 'inspect'/")
+        .unwrap();
+
+    // Follow a clean revision and then keep applied changes on the next refresh.
+    fs::write(&path, workflow.replace("Make plans", "Saved title")).unwrap();
+    app.wait_for("Saved title").unwrap();
+    edit(&mut app, "/meta/bruk/name", "Local title");
+    app.press("id:wfe-apply").unwrap();
+    let external = workflow.replace("Make plans", "Another title");
+    fs::write(&path, &external).unwrap();
+    app.wait_for("text:/changed outside the editor/").unwrap();
+    assert!(app.screen().shows("Local title"));
+    app.press("id:wfe-toggle-source").unwrap();
+    app.wait_for("id:wfe-external").unwrap();
+    assert!(
+        app.screen()
+            .input_text("id:wfe-yaml")
+            .unwrap()
+            .unwrap()
+            .contains("Local title")
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), external);
+}
+
+#[test]
 fn manual_reload_preserves_unapplied_fields_and_reports_the_new_source() {
     let temp = TempDir::new().unwrap();
     let (db, dir) = project(temp.path(), "editing");
@@ -606,9 +663,15 @@ fn queued_work_respects_drafts_renames_intake_validation_and_the_project_switch(
             .unwrap();
         app.wait_until_idle().unwrap();
         assert!(db.list_all_workflow_runs().unwrap().is_empty());
+        fs::write(&file, &draft).unwrap();
+        app.wait_for("id:wq-card-github-issue-13-waits").unwrap();
+        fs::write(&file, TRIAGE).unwrap();
+        app.wait_for_gone("id:wq-card-github-issue-13-waits", RUN_WAIT)
+            .unwrap();
+        app.wait_until_idle().unwrap();
+        assert!(db.list_all_workflow_runs().unwrap().is_empty());
         fs::write(&file, draft).unwrap();
-        app.press("id:sidebar-workflows-1").unwrap();
-        app.press("id:wfo-header-reload").unwrap();
+        app.wait_for("id:wq-card-github-issue-13-waits").unwrap();
         app.press_key("mod+shift+,").unwrap();
         app.press("id:ps-tab-workflows").unwrap();
         app.press("id:ps-workflow-switch-review-work").unwrap();
