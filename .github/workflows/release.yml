@@ -1,9 +1,10 @@
 name: Release
 
 on:
+  schedule:
+    - cron: "0 23 * * *"
+      timezone: "America/New_York"
   push:
-    branches:
-      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -28,8 +29,9 @@ on:
         default: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}
-  cancel-in-progress: false
+  # Manual and nightly runs share the rolling draft. Keep each tag push independent.
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref_name || 'rolling' }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 permissions: {}
 
@@ -38,49 +40,46 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  lint:
-    name: Lint
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    permissions:
-      contents: read
-    uses: $/.github/workflows/lint.yml
-    with:
-      cache_write: ${{ github.ref == 'refs/heads/main' }}
-    secrets:
-      PNPR_TOKEN: ${{ secrets.PNPR_TOKEN }}
-
-  test:
-    name: Test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    permissions:
-      contents: read
-    uses: $/.github/workflows/test.yml
-    with:
-      cache_write: ${{ github.ref == 'refs/heads/main' }}
-    secrets:
-      PNPR_TOKEN: ${{ secrets.PNPR_TOKEN }}
-
   check-release:
     name: Check release (Linux)
-    # Doesn't wait for Lint and Test, so the macOS build runs beside them; the
-    # publish job waits for both before it syncs the release.
     runs-on: ubuntu-slim
     environment: GitHub Release
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read # look up the CI run for the scheduled commit
     outputs:
-      should_release: ${{ steps.plan.outputs.should_release }}
+      should_release: ${{ steps.plan.outputs.should_release || 'false' }}
       bump: ${{ steps.plan.outputs.bump }}
       release_mode: ${{ steps.plan.outputs.release_mode }}
     steps:
+      - name: Check CI for the scheduled commit
+        if: github.event_name == 'schedule'
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Check the latest run, even if an older run succeeded.
+          passed_sha="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --branch main --event push --commit "$GITHUB_SHA" --limit 1 \
+            --json headSha,status,conclusion \
+            --jq '.[0] | select(.status == "completed" and .conclusion == "success") | .headSha')"
+          if [ "$passed_sha" = "$GITHUB_SHA" ]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "CI has not passed for $GITHUB_SHA. Skipping nightly release."
+          fi
+
       - name: Checkout repository
+        if: github.event_name != 'schedule' || steps.ci.outputs.passed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
+      # Tag pushes and manual releases still rely on the v* tag ruleset.
       - name: Determine release eligibility
+        if: github.event_name != 'schedule' || steps.ci.outputs.passed == 'true'
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -190,7 +189,7 @@ jobs:
       !cancelled() &&
       needs.check-release.result == 'success' &&
       needs.check-release.outputs.should_release == 'true'
-    runs-on: blacksmith-6vcpu-macos-27
+    runs-on: blacksmith-6vcpu-macos-27${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     environment: Mac App Signing
     # nsh packages the app with full link-time optimization, which took the package step 45 minutes
     # on nsh 0.8.1. Signing and notarizing come after it.
@@ -579,21 +578,7 @@ jobs:
 
   publish:
     name: Sync GitHub Release (Linux)
-    needs: [lint, test, check-release, build]
-    # Lint and Test only run on main pushes, and must pass before a main push
-    # syncs its draft. Tag pushes and manual dispatches rely on the v* tag
-    # ruleset, which requires the targeted Lint and Test checks (Checks, Clippy
-    # Domain, Test Domain, Clippy and Test macOS) to have passed on the tagged
-    # commit before the release tag can be created.
-    if: >-
-      !cancelled() &&
-      needs.check-release.result == 'success' &&
-      needs.build.result == 'success' &&
-      (
-        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.lint.result == 'success' && needs.test.result == 'success') ||
-        (github.event_name == 'push' && github.ref_type == 'tag') ||
-        github.event_name == 'workflow_dispatch'
-      )
+    needs: [check-release, build]
     runs-on: ubuntu-slim
     environment: GitHub Release
     timeout-minutes: 15

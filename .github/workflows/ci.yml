@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+jobs:
+  lint:
+    name: Lint
+    permissions:
+      contents: read
+    uses: $/.github/workflows/lint.yml
+    with:
+      cache_write: true
+    secrets:
+      PNPR_TOKEN: ${{ secrets.PNPR_TOKEN }}
+
+  test:
+    name: Test
+    permissions:
+      contents: read
+    uses: $/.github/workflows/test.yml
+    with:
+      cache_write: true
+    secrets:
+      PNPR_TOKEN: ${{ secrets.PNPR_TOKEN }}
