@@ -1,0 +1,315 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bruk workflow event declarations and logical Logs v1",
+  "description": "Structural validation only. Also check total bytes, references, category membership, the frozen declaration, host provenance and recipient permissions.",
+  "oneOf": [{"$ref":"#/$defs/declarations"},{"$ref":"#/$defs/record"}],
+  "$defs": {
+    "declarations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version","events"],
+      "properties": {
+        "schema_version": {"const":1},
+        "workflow_id": {"$ref":"#/$defs/sharedId"},
+        "steps": {
+          "type": "object",
+          "maxProperties": 128,
+          "propertyNames": {"$ref":"#/$defs/path"},
+          "additionalProperties": {"$ref":"#/$defs/sharedId"}
+        },
+        "events": {
+          "type": "object",
+          "maxProperties": 64,
+          "propertyNames": {"$ref":"#/$defs/eventName"},
+          "additionalProperties": {"$ref":"#/$defs/declaration"}
+        }
+      }
+    },
+    "path": {
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^[^/\\u0000-\\u001f\\u007f-\\u009f]+(?:/[^/\\u0000-\\u001f\\u007f-\\u009f]+)*$"
+    },
+    "sharedId": {"type":"string","maxLength":64,"pattern":"^(?![a-f0-9]{32}$)[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*$"},
+    "eventName": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(?!(?:run|bruk|otel|trace|span|resource|service|log|audit|error|gen_ai|workflow)\\.)[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$"
+    },
+    "fieldName": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "not": {
+        "enum": [
+          "event_id", "event_name", "schema_version", "kind", "run_id", "metadata", "trace",
+          "trace_id", "span_id", "trace_flags", "traceparent", "tracestate", "workflow_id",
+          "workflow_version", "step_id", "step_execution_id", "step_attempt", "attempt",
+          "attempt_id", "execution_id", "composite_path", "lane_id", "gate_id", "outcome",
+          "failure", "error_type", "provenance", "source", "confidence", "verified",
+          "verification", "independently_verified", "severity", "body", "timestamp",
+          "observed_timestamp", "occurred_ns", "observed_ns", "duration_ns", "provider",
+          "reported_model", "agent_sha256", "environment", "conditions", "destination", "endpoint", "recipient",
+          "exporter", "routing", "payload"
+        ]
+      }
+    },
+    "declaration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fields"],
+      "properties": {
+        "fields": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {"$ref":"#/$defs/fieldName"},
+          "additionalProperties": {"$ref":"#/$defs/field"}
+        }
+      }
+    },
+    "field": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type","values"],
+          "properties": {
+            "type": {"const":"category"},
+            "optional": {"type":"boolean"},
+            "values": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {"$ref":"#/$defs/sharedId"},
+              "uniqueItems": true,
+              "minItems": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": {"enum":["count","boolean","reference","artifact_version"]},
+            "optional": {"type":"boolean"},
+            "values": {"type":"array","maxItems":0}
+          }
+        }
+      ]
+    },
+    "id": {"type":"string","pattern":"^(?!0{32}$)[a-f0-9]{32}$"},
+    "span": {"type":"string","pattern":"^(?!0{16}$)[a-f0-9]{16}$"},
+    "sha256": {"type":"string","pattern":"^(?!0{64}$)[a-f0-9]{64}$"},
+    "identity": {"anyOf":[{"$ref":"#/$defs/id"},{"$ref":"#/$defs/sharedId"}]},
+    "version": {
+      "type": "string",
+      "pattern": "^(?!0{8}(-0{4}){3}-0{12}$)[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
+    },
+    "token": {"type":"string","maxLength":96,"pattern":"^[a-zA-Z0-9][a-zA-Z0-9._+-]*$"},
+    "model": {
+      "type": "string",
+      "maxLength": 96,
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._+-]*(?::[a-zA-Z0-9][a-zA-Z0-9._+-]*)*(?:/[a-zA-Z0-9][a-zA-Z0-9._+-]*(?::[a-zA-Z0-9][a-zA-Z0-9._+-]*)*)?$"
+    },
+    "hardware": {"type":"string","maxLength":96,"pattern":"^[a-zA-Z0-9][a-zA-Z0-9 .,_()+-]*$"},
+    "positive": {"type":"integer","minimum":1,"maximum":4294967295},
+    "nanos": {"type":"integer","minimum":1,"maximum":18446744073709551615},
+    "signed": {"type":"integer","minimum":0,"maximum":9223372036854775807},
+    "cores": {"type":"integer","minimum":1,"maximum":65535},
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version","event_id","run_id","occurred_ns","observed_ns","data"],
+      "properties": {
+        "schema_version": {"const":1},
+        "event_id": {"$ref":"#/$defs/id"},
+        "run_id": {"$ref":"#/$defs/id"},
+        "occurred_ns": {"$ref":"#/$defs/nanos"},
+        "observed_ns": {"$ref":"#/$defs/nanos"},
+        "trace": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["trace_id","span_id"],
+          "properties": {"trace_id":{"$ref":"#/$defs/id"},"span_id":{"$ref":"#/$defs/span"}}
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"run.metadata":{"$ref":"#/$defs/metadata"},"event":{"$ref":"#/$defs/occurrence"}},
+          "minProperties": 1,
+          "maxProperties": 1
+        }
+      }
+    },
+    "occurrence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name","kind","provenance","execution","fields"],
+      "properties": {
+        "name": {"$ref":"#/$defs/eventName"},
+        "kind": {"enum":["completion","transition"]},
+        "provenance": {"enum":["workflow_assertion","agent_claim","operator_choice","host_observation"]},
+        "execution": {"$ref":"#/$defs/execution"},
+        "fields": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {"$ref":"#/$defs/fieldName"},
+          "additionalProperties": {"$ref":"#/$defs/attribute"}
+        }
+      }
+    },
+    "attribute": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "category": {"$ref":"#/$defs/sharedId"},
+        "count": {"type":"integer","minimum":0,"maximum":4294967295},
+        "boolean": {"type":"boolean"},
+        "reference": {"$ref":"#/$defs/id"},
+        "artifact_version": {"$ref":"#/$defs/version"}
+      },
+      "minProperties": 1,
+      "maxProperties": 1
+    },
+    "execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workflow_id": {"$ref":"#/$defs/identity"},
+        "workflow_version": {"$ref":"#/$defs/id"},
+        "step_id": {"$ref":"#/$defs/identity"},
+        "step_execution_id": {"$ref":"#/$defs/span"},
+        "step_attempt": {"$ref":"#/$defs/positive"},
+        "composite_path": {"type":"array","maxItems":32,"items":{"$ref":"#/$defs/identity"}},
+        "lane_id": {"$ref":"#/$defs/id"},
+        "gate_id": {"$ref":"#/$defs/id"},
+        "outcome": {
+          "enum": [
+            "success", "failure", "cancelled", "timeout", "denied", "skipped", "held",
+            "interrupted", "unknown", "retry", "refused"
+          ]
+        },
+        "failure": {
+          "enum": [
+            "authentication", "quota", "timeout", "refusal", "process", "protocol", "unavailable",
+            "mcp", "workspace", "other"
+          ]
+        },
+        "provider": {"$ref":"#/$defs/token"},
+        "reported_model": {"$ref":"#/$defs/model"},
+        "agent_sha256": {"$ref":"#/$defs/sha256"},
+        "duration_ns": {"$ref":"#/$defs/signed"},
+        "environment": {"enum":["local","remote"]},
+        "conditions": {"$ref":"#/$defs/conditions"}
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["partial"],
+      "properties": {
+        "partial": {"type":"boolean"},
+        "workflow": {"$ref":"#/$defs/chart"},
+        "composites": {"type":"array","maxItems":64,"items":{"$ref":"#/$defs/chart"}},
+        "frozen_execution_sha256": {"$ref":"#/$defs/sha256"},
+        "agents": {"type":"array","maxItems":64,"items":{"$ref":"#/$defs/revision"}},
+        "skills": {"type":"array","maxItems":64,"items":{"$ref":"#/$defs/revision"}},
+        "models": {"type":"array","maxItems":64,"items":{"$ref":"#/$defs/configuredModel"}},
+        "settings": {"$ref":"#/$defs/settings"},
+        "modules": {"type":"array","maxItems":64,"items":{"$ref":"#/$defs/module"}},
+        "bruk_version": {"$ref":"#/$defs/token"},
+        "bruk_build": {"$ref":"#/$defs/token"},
+        "runtime_version": {"$ref":"#/$defs/token"},
+        "repository": {"$ref":"#/$defs/repository"},
+        "system": {"$ref":"#/$defs/system"},
+        "conditions": {"$ref":"#/$defs/conditions"}
+      }
+    },
+    "chart": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref":"#/$defs/identity"},
+        "source_sha256": {"$ref":"#/$defs/sha256"},
+        "execution_sha256": {"$ref":"#/$defs/sha256"}
+      }
+    },
+    "revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"id":{"$ref":"#/$defs/identity"},"sha256":{"$ref":"#/$defs/sha256"}}
+    },
+    "configuredModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "step_id": {"$ref":"#/$defs/identity"},
+        "provider": {"$ref":"#/$defs/token"},
+        "model": {"$ref":"#/$defs/model"}
+      }
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_parallel_steps": {"$ref":"#/$defs/positive"},
+        "max_concurrent_subagents": {"$ref":"#/$defs/positive"},
+        "step_timeout_seconds": {"$ref":"#/$defs/positive"},
+        "isolated_worktree": {"type":"boolean"}
+      }
+    },
+    "module": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"id":{"$ref":"#/$defs/token"},"version":{"$ref":"#/$defs/token"}}
+    },
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "base_commit": {
+          "anyOf": [{"type":"string","pattern":"^(?!0{40}$)[a-f0-9]{40}$"},{"$ref":"#/$defs/sha256"}]
+        },
+        "dirty": {"type":"boolean"},
+        "snapshot_sha256": {"$ref":"#/$defs/sha256"}
+      },
+      "not": {
+        "type": "object",
+        "required": ["dirty","snapshot_sha256"],
+        "properties": {"dirty":{"const":false},"snapshot_sha256":{}}
+      }
+    },
+    "system": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "os_name": {"$ref":"#/$defs/hardware"},
+        "os_version": {"$ref":"#/$defs/hardware"},
+        "os_build": {"$ref":"#/$defs/hardware"},
+        "architecture": {"$ref":"#/$defs/hardware"},
+        "hardware_model": {"$ref":"#/$defs/hardware"},
+        "cpu_model": {"$ref":"#/$defs/hardware"},
+        "physical_cores": {"$ref":"#/$defs/cores"},
+        "logical_cores": {"$ref":"#/$defs/cores"},
+        "performance_cores": {"type":"integer","minimum":0,"maximum":65535},
+        "efficiency_cores": {"type":"integer","minimum":0,"maximum":65535},
+        "gpu_model": {"$ref":"#/$defs/hardware"},
+        "gpu_cores": {"$ref":"#/$defs/cores"}
+      }
+    },
+    "conditions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observed_ns"],
+      "properties": {
+        "observed_ns": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+        "installed_bytes": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+        "available_bytes": {"$ref":"#/$defs/signed"},
+        "memory_pressure": {"enum":["normal","warning","critical"]},
+        "power_source": {"enum":["ac","battery","ups"]},
+        "low_power_mode": {"type":"boolean"},
+        "thermal_state": {"enum":["nominal","fair","serious","critical"]}
+      }
+    }
+  }
+}

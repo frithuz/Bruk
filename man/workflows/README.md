@@ -7,6 +7,8 @@ Follow a [two-slice example](artifact-cycle.md), [review the files behind a deci
 or [export and verify selected versions offline](exporting-artifacts.md).
 To publish through a module, [choose what an archive can receive](publishing-artifacts.md).
 
+To compare occurrences across runs, see the [workflow event format](events.md).
+
 ## Sharing a workflow
 
 Select a workflow on the project's **Workflows** page. Choose **More › Export JSON…** in

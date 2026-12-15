@@ -67,6 +67,29 @@ fn load(root: &str, outer: &str, inner: &str) -> Catalog {
 }
 
 #[test]
+fn launch_metadata_uses_frozen_digests_and_only_explicit_ids() {
+    let frozen = load(ROOT, OUTER, INNER).freeze("build").unwrap();
+    let snapshot = frozen.launch_metadata(|d| match d.canonical_id.as_str() {
+        "builtin/build" => Some("example.build".into()),
+        _ => None,
+    });
+    snapshot.validate().unwrap();
+    let workflow = snapshot.workflow.as_ref().unwrap();
+    assert_eq!(workflow.id.as_deref(), Some("example.build"));
+    assert_eq!(workflow.source_sha256, Some(hash(ROOT)));
+    assert_eq!(
+        workflow.execution_sha256,
+        Some(Document::parse(ROOT).unwrap().digest())
+    );
+    assert_eq!(snapshot.composites.len(), 2);
+    assert_eq!(snapshot.composites[0].source_sha256, Some(hash(INNER)));
+    assert_eq!(snapshot.composites[1].source_sha256, Some(hash(OUTER)));
+    assert_eq!(snapshot.frozen_execution_sha256, Some(frozen.digest));
+    let encoded = serde_json::to_string(&snapshot).unwrap();
+    assert!(!encoded.contains("builtin/") && !encoded.contains("inputs.cmd"));
+}
+
+#[test]
 fn static_preflight_follows_frozen_children_without_a_live_catalog() {
     let frozen = load(ROOT, OUTER, INNER).freeze("build").unwrap();
     let live = Registry::default();

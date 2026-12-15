@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "workflow_id": "delivery.two_slices",
+  "steps": {
+    "plan/write": "planning.write",
+    "review/security/inspect": "review.security",
+    "green/check": "tests.check"
+  },
+  "events": {
+    "delivery.plan_written": {
+      "fields": {
+        "plan": { "type": "reference" },
+        "version": { "type": "reference" },
+        "revision": { "type": "count" }
+      }
+    },
+    "delivery.plan_revised": {
+      "fields": {
+        "plan": { "type": "reference" },
+        "version": { "type": "reference" },
+        "revision": { "type": "count" },
+        "reason": { "type": "category", "values": ["review", "scope"] }
+      }
+    },
+    "delivery.plan_approved": {
+      "fields": {
+        "plan": { "type": "reference" },
+        "version": { "type": "reference" },
+        "file": { "type": "artifact_version", "optional": true }
+      }
+    },
+    "delivery.review_completed": {
+      "fields": {
+        "review": { "type": "reference" },
+        "reviewer": { "type": "category", "values": ["security", "correctness"] },
+        "findings": { "type": "count" }
+      }
+    },
+    "delivery.finding_reported": {
+      "fields": {
+        "review": { "type": "reference" },
+        "reviewer": { "type": "category", "values": ["security", "correctness"] },
+        "finding": { "type": "reference" },
+        "work_unit": { "type": "reference" }
+      }
+    },
+    "delivery.finding_disposition": {
+      "fields": {
+        "finding": { "type": "reference" },
+        "verdict": { "type": "category", "values": ["valid", "invalid", "unknown"] },
+        "disposition": { "type": "category", "values": ["fixed", "dismissed", "unresolved"] }
+      }
+    },
+    "delivery.red_baseline": {
+      "fields": {
+        "work_unit": { "type": "reference" },
+        "baseline": { "type": "reference" }
+      }
+    },
+    "delivery.green_test_comparison": {
+      "fields": {
+        "work_unit": { "type": "reference" },
+        "baseline": { "type": "reference" },
+        "comparison": { "type": "category", "values": ["edited", "unchanged", "unavailable"] },
+        "added_tests": { "type": "count", "optional": true }
+      }
+    },
+    "delivery.slice_transition": {
+      "fields": {
+        "work_unit": { "type": "reference" },
+        "phase": { "type": "category", "values": ["red", "green", "done"] },
+        "reason": { "type": "category", "values": ["start", "advance", "reopen", "retry"] }
+      }
+    },
+    "delivery.criterion_rework": {
+      "fields": {
+        "work_unit": { "type": "reference" },
+        "rework": { "type": "reference" },
+        "criterion": { "type": "category", "values": ["coverage", "correctness", "security"] },
+        "reason": { "type": "category", "values": ["defect", "scope_change", "omission"] }
+      }
+    },
+    "delivery.plan_comparison": {
+      "fields": {
+        "work_unit": { "type": "reference" },
+        "plan": { "type": "reference" },
+        "version": { "type": "reference" },
+        "file": { "type": "artifact_version", "optional": true },
+        "assessment": { "type": "category", "values": ["matches", "deviates", "unassessed"] }
+      }
+    }
+  }
+}

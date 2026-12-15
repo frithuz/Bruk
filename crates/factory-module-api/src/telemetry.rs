@@ -3,6 +3,8 @@
 use crate::agent::UsageReport;
 use serde::{Deserialize, Serialize};
 
+pub mod workflow;
+
 pub const SCHEMA_VERSION: u16 = 1;
 pub const SCOPE: &str = "dev.bruk";
 

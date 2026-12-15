@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "event_id": "77777777777777777777777777777777",
+  "run_id": "11111111111111111111111111111111",
+  "occurred_ns": 1770000000000000000,
+  "observed_ns": 1770000000001000000,
+  "data": {
+    "run.metadata": {
+      "partial": true,
+      "workflow": {
+        "id": "publishing.documents",
+        "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "execution_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "composites": [{
+        "id": "publishing.preflight",
+        "source_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "execution_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      }],
+      "frozen_execution_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "agents": [{ "id": "editor", "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" }],
+      "skills": [{ "id": "citations", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }],
+      "models": [{ "step_id": "publishing.check", "provider": "example", "model": "editor-v1" }],
+      "settings": { "max_parallel_steps": 2, "step_timeout_seconds": 900 },
+      "modules": [{ "id": "example.editor", "version": "1.2.3" }],
+      "bruk_version": "0.9.0",
+      "bruk_build": "dev",
+      "runtime_version": "8.0.1",
+      "repository": {
+        "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "dirty": true,
+        "snapshot_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "system": {
+        "os_name": "macOS", "os_version": "15.5", "os_build": "24F74",
+        "architecture": "arm64", "hardware_model": "Mac16,1", "cpu_model": "Apple M4",
+        "physical_cores": 10, "logical_cores": 10, "performance_cores": 4, "efficiency_cores": 6
+      },
+      "conditions": {
+        "observed_ns": 1770000000000000000,
+        "installed_bytes": 17179869184, "available_bytes": 8589934592,
+        "memory_pressure": "normal", "power_source": "battery", "low_power_mode": false
+      }
+    }
+  }
+}

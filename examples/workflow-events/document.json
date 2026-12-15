@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "workflow_id": "publishing.documents",
+  "steps": { "quality/check": "publishing.check" },
+  "events": {
+    "publishing.quality_checked": {
+      "fields": {
+        "criterion": { "type": "category", "values": ["readability", "citations"] },
+        "passed": { "type": "boolean" },
+        "issues": { "type": "count", "optional": true }
+      }
+    }
+  }
+}

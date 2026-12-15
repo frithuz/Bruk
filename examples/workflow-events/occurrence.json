@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "event_id": "88888888888888888888888888888888",
+  "run_id": "11111111111111111111111111111111",
+  "occurred_ns": 1770000001000000000,
+  "observed_ns": 1770000001001000000,
+  "trace": {
+    "trace_id": "11111111111111111111111111111111",
+    "span_id": "2222222222222222"
+  },
+  "data": {
+    "event": {
+      "name": "publishing.quality_checked",
+      "kind": "completion",
+      "provenance": "workflow_assertion",
+      "execution": {
+        "workflow_id": "publishing.documents",
+        "workflow_version": "ffffffffffffffffffffffffffffffff",
+        "step_id": "publishing.check",
+        "step_execution_id": "2222222222222222",
+        "step_attempt": 1,
+        "outcome": "success",
+        "duration_ns": 900000000,
+        "environment": "local"
+      },
+      "fields": {
+        "criterion": { "category": "citations" },
+        "passed": { "boolean": true }
+      }
+    }
+  }
+}
