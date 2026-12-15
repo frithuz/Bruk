@@ -9,7 +9,8 @@ For a copy you can share without a module, use [offline export](exporting-artifa
 
 1. In **Settings › Modules**, enable an artifact exporter you trust. Configure
    its destination in that module's settings. Use the credential picker when
-   the module requires a secret.
+   the module requires a secret. For an S3 bucket, see
+   [Langfuse S3 publishing](../costs/langfuse.md#publish-artifacts-to-s3).
 2. Under **Artifact access**, select the project. Check the profile, project,
    module, destination, recipient ID and endpoint. Repeat the review for
    each project and destination.

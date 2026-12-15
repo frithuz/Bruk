@@ -73,7 +73,9 @@ jobs:
       # Run each suite even if Clippy or another suite failed.
       - name: Run automated tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: cargo nextest run --workspace --locked --no-fail-fast
+        run: |
+          pnpm exec rustfs --version
+          cargo nextest run --workspace --locked --no-fail-fast
 
       - name: Check the headless help server
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}

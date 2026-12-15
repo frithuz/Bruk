@@ -87,6 +87,8 @@ mod http;
 mod issues;
 #[cfg(test)]
 mod issues_tests;
+#[cfg(all(test, feature = "langfuse"))]
+mod langfuse_s3_tests;
 mod log;
 pub mod native;
 mod notification;

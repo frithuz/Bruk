@@ -182,6 +182,7 @@ settings:
   excludeLinksFromLockfile: false
   ghReleaseTools:
     longbridge/nsh: sha256-4T+8E2iQkWlfhrMQsfPaEnyPo4XnsxXp2X54WuBLAU8=
+    rustfs/rustfs: sha256-TOwOCBEuC0TOr2h1rAbKLCQN0IVlLBx5cHpmfl2eKq0=
 
 importers:
 
@@ -214,6 +215,9 @@ importers:
       nsh:
         specifier: gh-release:longbridge/nsh@0.9.0
         version: gh-release:longbridge/nsh@0.9.0
+      rustfs:
+        specifier: gh-release:rustfs/rustfs@1.0.7
+        version: gh-release:rustfs/rustfs@1.0.7
       sccache:
         specifier: gh-release:mozilla/sccache@0.20.1
         version: gh-release:mozilla/sccache@0.20.1
@@ -646,6 +650,43 @@ packages:
     resolution: {integrity: sha512-Xf0nWe6RseziFMu+Ap9biiUbmplq6S9/p+7w7YXP/JBHhrUDDUhwa+vANyubuqfZWTveU//DYVGsDG7RKL/vEw==}
     engines: {node: '>=0.10.0'}
 
+  rustfs@gh-release:rustfs/rustfs@1.0.7:
+    resolution:
+      type: variations
+      variants:
+        - resolution:
+            archive: zip
+            bin:
+              rustfs: rustfs
+            integrity: sha256-TNLuVbdffLfJNe6yD4wi8X4UUwCc8a8f+LQveYbLogE=
+            type: binary
+            url: https://github.com/rustfs/rustfs/releases/download/1.0.7/rustfs-linux-x86_64-gnu-v1.0.7.zip
+          targets:
+            - cpu: x64
+              os: linux
+        - resolution:
+            archive: zip
+            bin:
+              rustfs: rustfs
+            integrity: sha256-FH71YHm+cSokLE20OGarJppkQaFCFNZrrH7SLvXbQZ4=
+            type: binary
+            url: https://github.com/rustfs/rustfs/releases/download/1.0.7/rustfs-linux-aarch64-gnu-v1.0.7.zip
+          targets:
+            - cpu: arm64
+              os: linux
+        - resolution:
+            archive: zip
+            bin:
+              rustfs: rustfs
+            integrity: sha256-S4x88GybHGQL9I79uS8KtoV8rCg29ZHzZCyB0tLwgT8=
+            type: binary
+            url: https://github.com/rustfs/rustfs/releases/download/1.0.7/rustfs-macos-aarch64-v1.0.7.zip
+          targets:
+            - cpu: arm64
+              os: darwin
+    version: 1.0.7
+    hasBin: true
+
   sccache@gh-release:mozilla/sccache@0.20.1:
     resolution:
       type: variations
@@ -794,6 +835,8 @@ snapshots:
   nsh@gh-release:longbridge/nsh@0.9.0: {}
 
   require-from-string@2.0.2: {}
+
+  rustfs@gh-release:rustfs/rustfs@1.0.7: {}
 
   sccache@gh-release:mozilla/sccache@0.20.1: {}
 

@@ -1,5 +1,5 @@
-//! Settings select a project and a Keychain reference. Access to traces is
-//! separately approved in Bruk's destination grant, shared by all exporters.
+//! Connections are configured here. Bruk owns both independent grants.
+use super::s3::Bucket;
 use super::*;
 use factory_module_api::{
     services::HttpError,
@@ -14,6 +14,7 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub(super) struct Pane {
     checked: Mutex<Option<Connection>>,
+    bucket_checked: Mutex<Option<Bucket>>,
 }
 
 impl ModuleSettingsHandler for Pane {
@@ -67,13 +68,14 @@ impl ModuleSettingsHandler for Pane {
             NoticeTone::Info,
             "Approve this destination in Settings › Advanced › OpenTelemetry",
             "Limit workflows, chat, tool activity, native spans and optional content there. \
-             Shared capture settings remain the upper limit. This exporter sends traces only. \
+             Shared capture settings remain the upper limit. This permission covers traces only. \
              Antigravity native spans are unavailable. Transcript access requires separate permission. \
              Check delivery health in OpenTelemetry settings or turn off this module to stop delivery.",
         );
         Ok(SettingsSchema::new()
             .with_section(destination)
-            .with_section(SettingsSection::new("access", "Trace access").with_item(access)))
+            .with_section(SettingsSection::new("access", "Trace access").with_item(access))
+            .with_section(self.s3_section(ctx)?))
     }
 
     fn validate_settings(
@@ -81,10 +83,14 @@ impl ModuleSettingsHandler for Pane {
         _: &ModuleContext,
         settings: &SettingsMap,
     ) -> Result<Vec<FieldProblem>, ModuleError> {
-        Ok(match Connection::parse(settings) {
-            Ok(_) => vec![],
-            Err((field, message)) => vec![FieldProblem::new(field, message)],
-        })
+        Ok([
+            Connection::parse(settings).err(),
+            Bucket::parse(settings).err(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(field, message)| FieldProblem::new(field, message))
+        .collect())
     }
 
     fn invoke_setting_action(
@@ -93,6 +99,26 @@ impl ModuleSettingsHandler for Pane {
         action: &str,
         settings: &SettingsMap,
     ) -> Result<SettingActionOutcome, ModuleError> {
+        if action == "test_s3" {
+            self.bucket_checked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let bucket = Bucket::parse(settings)
+                .map_err(|(_, message)| ModuleError::invalid_input(message))?
+                .filter(|b| Bucket::saved(ctx).ok().flatten().as_ref() == Some(b))
+                .ok_or_else(|| {
+                    ModuleError::invalid_input(
+                        "Save an S3 endpoint, bucket, region and credential before testing.",
+                    )
+                })?;
+            bucket.test(ctx)?;
+            self.bucket_checked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(bucket);
+            return Ok(SettingActionOutcome::RefreshSchema);
+        }
         if action != "test" {
             return Err(ModuleError::unsupported("Unknown connection action."));
         }
@@ -118,6 +144,60 @@ impl ModuleSettingsHandler for Pane {
             .unwrap_or_else(|e| e.into_inner())
             .replace(connection);
         Ok(SettingActionOutcome::RefreshSchema)
+    }
+}
+
+impl Pane {
+    fn s3_section(&self, ctx: &ModuleContext) -> Result<SettingsSection, ModuleError> {
+        let mut section = SettingsSection::new("s3", "S3 artifact publishing")
+            .with_item(
+                Field::new("s3_enabled", "Enable S3 publishing", FieldKind::Bool)
+                    .with_default(false)
+                    .with_description("No Langfuse project required. Choose a project under Artifact access to approve inventory and any file contents separately."),
+            )
+            .with_item(
+                Field::new("s3_endpoint", "S3 endpoint", FieldKind::text())
+                    .with_description("Enter the HTTPS service URL without a bucket. Use path-style S3. Local tests can use http://127.0.0.1 with a port."),
+            )
+            .with_item(Field::new("s3_bucket", "Bucket", FieldKind::text()))
+            .with_item(
+                Field::new("s3_region", "Signing region", FieldKind::text())
+                    .with_default(json!("us-east-1")),
+            )
+            .with_item(
+                Field::new("s3_prefix", "Key prefix", FieldKind::text())
+                    .with_description("Optional. Use a dedicated folder such as team/reviews. The endpoint, bucket, region and prefix are public settings."),
+            )
+            .with_item(
+                Field::new("s3_credential", "S3 credential", FieldKind::secret_picker())
+                    .with_description("Choose a dedicated API key credential saved as ACCESS_KEY_ID:SECRET_ACCESS_KEY in Settings › Secrets."),
+            )
+            .with_item(
+                SettingAction::new("test_s3", "Test bucket connection")
+                    .with_description("Writes and reads a fixed connection.txt marker under this prefix. The marker stays in the bucket. No artifacts or traces are sent."),
+            );
+        if let Some(bucket) = Bucket::saved(ctx)? {
+            let destination = bucket.destination();
+            section = section.with_item(InfoRow::new(
+                "s3_target",
+                "S3 destination",
+                destination.label,
+            ));
+            if self
+                .bucket_checked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                == Some(&bucket)
+            {
+                section = section.with_item(InfoRow::new(
+                    "s3_verified",
+                    "Last bucket test",
+                    "Bucket access verified",
+                ));
+            }
+        }
+        Ok(section)
     }
 }
 

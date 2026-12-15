@@ -1,13 +1,13 @@
-//! An optional destination for traces already approved by the host. All
-//! connection state, credentials and HTTP requests stay in the module context.
+//! Independent destinations for approved traces and workflow artifacts.
 #[cfg(test)]
 mod fixtures;
 mod pane;
+mod s3;
 mod wire;
 
 use factory_module_api::{
     CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
-    ModuleSettingsHandler,
+    ModuleSettingsHandler, artifact,
     exporter::{Ack, Batch, Contribution, Destination, Exporter, Link},
     services::{HttpRequest, HttpResponse, SettingsScope},
     settings::SettingsMap,
@@ -30,7 +30,7 @@ pub struct Langfuse;
 impl Module for Langfuse {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::new(ModuleId::from_static(MODULE_ID), "Langfuse", env!("CARGO_PKG_VERSION"))
-            .with_description("Send approved traces to one Langfuse project. Configure access in OpenTelemetry settings.")
+            .with_description("Send approved traces to Langfuse or publish approved workflow artifacts to S3. Configure each independently.")
             .with_homepage_url("https://langfuse.com")
             // Self-hosted installations may use a custom host and base path.
             .with_capability(Capability::Network { hosts: vec![] })
@@ -38,6 +38,11 @@ impl Module for Langfuse {
             .with_capability(Capability::Secrets)
             .with_settings_pane()
             .with_exporter(TRACES)
+            .with_capability(Capability::ArtifactExport)
+            .with_artifact_exporter(artifact::Contribution {
+                version: artifact::VERSION,
+                contents: true,
+            })
     }
 
     fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
@@ -46,6 +51,10 @@ impl Module for Langfuse {
 
     fn exporter(&self) -> Option<Arc<dyn Exporter>> {
         Some(Arc::new(Self))
+    }
+
+    fn artifact_exporter(&self) -> Option<Arc<dyn artifact::Exporter>> {
+        Some(Arc::new(s3::Publisher))
     }
 }
 
@@ -189,7 +198,11 @@ impl Connection {
             .secrets()
             .get_picked(&self.reference)?
             .ok_or_else(|| ModuleError::invalid_input("Pick an available Langfuse secret key."))?;
-        if key.expose().is_empty() || !key.expose().bytes().all(|b| b.is_ascii_graphic()) {
+        // Never treat a picked S3 access-key pair as a bearer token.
+        if key.expose().is_empty()
+            || key.expose().contains(':')
+            || !key.expose().bytes().all(|b| b.is_ascii_graphic())
+        {
             return Err(ModuleError::invalid_input(
                 "Check the selected Langfuse secret key.",
             ));

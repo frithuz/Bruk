@@ -7,7 +7,10 @@
 - Releases are signed and notarized.
 - Every pull request and push to `main` runs workspace Clippy and the full test suite on macOS.
   Linux runs the platform-independent lint checks and Clippy for the domain and module crates
-  to cover their Linux-specific code.
+  to cover their Linux-specific code. Both platforms exercise Langfuse artifact
+  publishing with the RustFS binary pinned by pnpm. The tests start a loopback
+  server on a temporary volume with disposable credentials and use the system
+  curl with SigV4 support to retrieve and verify the copies independently.
 
 ## Build identity
 

@@ -1,8 +1,9 @@
 # Langfuse
 
 Use the optional Langfuse module to follow a workflow or chat turn in
-a trace viewer. It starts off and accepts **traces only**. You can
-keep another [OpenTelemetry destination](opentelemetry.md) for metrics
+a trace viewer, [publish selected workflow artifacts to S3](#publish-artifacts-to-s3),
+or both. Each starts off and needs a separate approval. You can keep
+another [OpenTelemetry destination](opentelemetry.md) for metrics
 or send traces to multiple services with separate access choices.
 
 ## Connect a project
@@ -38,6 +39,67 @@ separate collector, for example `http://127.0.0.1:4318/v1/metrics`.
 Choose **Send metrics**, configure access for that receiver and apply.
 Use its own Authorization header if required. Leave **OTLP/HTTP traces**
 off unless you also want a second copy of your traces.
+
+## Publish artifacts to S3
+
+You can publish files without a Langfuse project, trace credential or
+OpenTelemetry delivery. Enabling traces alone leaves all files local.
+
+1. Ask the storage administrator for an existing bucket, a dedicated prefix,
+   the service endpoint and signing region, and a key pair for that prefix.
+2. In **Settings › Secrets › Credentials**, add an **API key**. Save the
+   access key ID and secret access key together as
+   `ACCESS_KEY_ID:SECRET_ACCESS_KEY`. Use a different credential for traces.
+3. Enable **Settings › Modules › Langfuse**. Under **S3 artifact publishing**,
+   enter the endpoint without the bucket, for example
+   `https://s3.us-east-1.amazonaws.com`. Use HTTPS. HTTP is limited to
+   numeric loopback. Set **Bucket**, **Signing region** and **Key prefix**,
+   for example `team/reviews`. Choose the **S3 credential**. Keep private
+   names and secrets out of the public destination fields.
+4. Choose **Test bucket connection**. This attempts a conditional write of
+   a fixed `connection.txt` marker under that prefix and reads it back.
+   The marker stays there. No file, trace or project data is used.
+5. Turn on **Enable S3 publishing**. Under **Artifact access**, choose a
+   project and check the exact endpoint, bucket, prefix and region. Follow
+   [the access review](../workflows/publishing-artifacts.md) to approve
+   inventory or include original file contents. Changes to the destination
+   require another review. Automatic delivery is a separate choice.
+
+### Read a delivery
+
+Under the approved prefix, open `manifests/<delivery-id>.json`. Each
+manifest describes one version. Check its `coverage` field before relying
+on a copy.
+
+| Coverage | Meaning |
+| --- | --- |
+| `inventory_only` | Only the approved inventory was requested. There is no file key. |
+| `incomplete` | Delivery started but the copy is unconfirmed. A file may already exist. |
+| `verified` | Bruk read back the object and checked its size and SHA-256. |
+
+For a verified copy, download the exact `object_key` from that bucket.
+It already includes the prefix. Compare its size with `artifact.byte_count`
+and its SHA-256 with `artifact.sha256`. The key uses the opaque version ID.
+When you allow media types, supported formats get an extension such as
+`.md`, `.json` or `.pdf`. Other files use `.bin`. Retrying checks an
+existing object before writing. Conflicting bytes stop delivery. Earlier
+versions keep their own keys.
+
+### Storage administration
+
+The endpoint must support path-style S3, Signature Version 4, single-object
+GET and PUT, conditional writes (`If-None-Match` and `If-Match`) and ETags.
+Grant `s3:GetObject` and `s3:PutObject` on the chosen prefix, including the
+marker, `manifests/` and `objects/`. Bruk never needs to create a bucket,
+list its contents, change ACLs or delete objects. Use a static key pair.
+Session tokens and redirects are unsupported.
+
+The storage administrator controls who can read, replace or delete copies,
+encryption and when objects expire. Keep the bucket private. Set retention
+for both manifests and files, including any incomplete deliveries.
+Verification records what reached the bucket at delivery time. It cannot
+guarantee future availability. Revoking access or disabling publishing stops
+new sends and leaves remote copies under the bucket's rules.
 
 ## Inspect a run or conversation
 
