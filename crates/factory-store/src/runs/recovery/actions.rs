@@ -187,6 +187,15 @@ fn begin(id: &str, action: Action) {
             return;
         }
     };
+    use crate::runs::audit;
+    let event = match action {
+        Action::Verify => audit::request("verify", "recovery"),
+        Action::Retry(id) => {
+            audit::request("retry", "recovery").field("operation_id", id.to_string())
+        }
+        Action::Continue => audit::request("continue", "recovery"),
+    };
+    audit::record(id, event);
     let cancel = CancelToken::new();
     let worker = cancel.clone();
     let runner = crate::state::runner();

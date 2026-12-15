@@ -109,6 +109,7 @@ fn request() {
             runs: std::mem::take(&mut s.core.pause.waiting),
             ..Scope::default()
         };
+        let mut pausing = Vec::new();
         let registry = runner_registry().lock().expect("run registry");
         for (id, run) in &registry.active_runs {
             let record = &run.record;
@@ -128,9 +129,14 @@ fn request() {
                 let _ = view.change_status(RunStatusEvent::PauseRequested);
             }
             scope.runs.insert(id.clone());
-            run.control.pause();
+            pausing.push((id.clone(), run.control.clone()));
         }
         drop(registry);
+        for (id, control) in pausing {
+            use crate::runs::audit;
+            audit::record_in(s.core.db.as_ref(), &id, audit::request("pause_all", "run"));
+            control.pause();
+        }
         let registry = chat_registry().lock().expect("chat registry");
         for (id, turn) in &registry.active {
             if s.chats.chat_sessions.contains_key(id) || s.chats.deleted_chat_turns.contains_key(id)

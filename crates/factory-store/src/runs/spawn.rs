@@ -20,6 +20,7 @@ use factory_types::{
     AgentProviderId, Project, ProviderLabel, WorkKey, WorkKind, current_unix_seconds,
     default_provider,
 };
+use factory_workflow_runtime::audit::{Actor, sha256};
 use factory_workflows::{
     BrukCatalog, HeldRunRecord, RecentRunStatus, RunExecutionState, RunOutcomeDot, RunResume,
     RunStatusEvent, RunStepStatus, StepAgent, StepAgentDefaults, WorkflowDef, WorkflowRunViewData,
@@ -92,12 +93,39 @@ pub(crate) enum RunValue {
 /// What a run of a workflow is started with: what its inputs are given.
 #[derive(Clone, Debug)]
 pub(crate) enum RunInputs {
-    /// Intake supplies one work item to the matching input.
+    /// Starting one item manually from the queue.
     Issue(WorkKey, factory_types::CheckoutRetrySettings),
+    /// Automatic intake is distinct from Start on a queued item.
+    Intake(
+        WorkKey,
+        factory_types::CheckoutRetrySettings,
+        Option<factory_types::IntakeId>,
+    ),
     /// Run… supplies text and selected work keys by input name.
     Given(BTreeMap<String, RunValue>),
     /// Restart Fresh's: the inputs an earlier run was started with, for the same issue.
     Again(Box<RunStart>),
+}
+
+impl RunInputs {
+    fn trigger(&self) -> (&'static str, Actor) {
+        match self {
+            Self::Intake(_, _, id) => (
+                "intake",
+                id.map_or_else(
+                    || Actor::new("service", "bruk", "auto_start", "observed"),
+                    |id| Actor::new("rule", &id.to_string(), "intake", "observed"),
+                ),
+            ),
+            Self::Issue(..) => ("manual_queue", Actor::local()),
+            Self::Given(_) => ("manual", Actor::local()),
+            Self::Again(_) => ("restart_fresh", Actor::local()),
+        }
+    }
+
+    fn is_from_queue(&self) -> bool {
+        matches!(self, Self::Issue(..) | Self::Intake(..))
+    }
 }
 
 /// A run's inputs, worked out from what they were given (see [`resolve_run_inputs`]).
@@ -107,6 +135,9 @@ pub(crate) struct RunStart {
     inputs: BTreeMap<String, String>,
     /// Selected issues and pull requests by input name, including private fetch metadata.
     issues: Vec<(String, Issue)>,
+    /// The tracker-supplied author of the primary work item is a claim,
+    /// distinct from the person or rule that starts a run.
+    requester: Option<Actor>,
     input_keys: Vec<WorkKey>,
     /// The item the run is for. A pull request determines the checkout when both kinds are supplied.
     pub(crate) work_key: Option<WorkKey>,
@@ -131,6 +162,7 @@ impl RunStart {
         Self {
             inputs,
             issues: Vec::new(),
+            requester: None,
             input_keys: Vec::new(),
             work_key,
             pull_request,
@@ -160,7 +192,7 @@ pub(crate) fn resolve_run_inputs(
     let mut checkout_retry = Default::default();
     let values = match given {
         RunInputs::Again(start) => return Ok(*start),
-        RunInputs::Issue(key, retry) => {
+        RunInputs::Issue(key, retry) | RunInputs::Intake(key, retry, _) => {
             checkout_retry = retry;
             if let Some(reason) = workflow.intake_problem(key.kind) {
                 return Err(NotStarted::Incompatible {
@@ -178,6 +210,7 @@ pub(crate) fn resolve_run_inputs(
     let mut start = RunStart {
         inputs: BTreeMap::new(),
         issues: Vec::new(),
+        requester: None,
         input_keys: Vec::new(),
         work_key: None,
         pull_request: None,
@@ -217,6 +250,18 @@ pub(crate) fn resolve_run_inputs(
             || key.kind == WorkKind::PullRequest && start.pull_request.is_none()
         {
             start.work_key = Some(key.clone());
+            start.requester = Some(
+                found
+                    .author
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|author| !author.is_empty())
+                    .map_or_else(Actor::unknown, |author| {
+                        let source = key.source_id.as_str();
+                        let id = sha256(format!("{source}\0{author}"));
+                        Actor::new("requester", &id, "issue_source", "unverified")
+                    }),
+            );
             start.pull_request = found.pull_request.clone();
             start.issue_key = found.key.clone();
             start.task = one_line(&found.title);
@@ -377,7 +422,8 @@ pub(crate) fn spawn_real_workflow_run(
                             NotStarted::SwitchedOff(workflow.name)
                         }));
                     }
-                    let from_queue = matches!(inputs, RunInputs::Issue(..));
+                    let from_queue = inputs.is_from_queue();
+                    let trigger = inputs.trigger();
                     let start = match resolve_run_inputs(&workflow, inputs, |key| {
                         queues().with_untracked(|queues| {
                             queues.work_queues.get(project_name).and_then(|queue| {
@@ -425,6 +471,8 @@ pub(crate) fn spawn_real_workflow_run(
                     };
 
                     Some(Ok(RunLaunch {
+                        trigger: Some(trigger),
+                        requester: start.requester,
                         input_keys: start.input_keys,
                         request,
                         task,
@@ -519,6 +567,8 @@ pub(crate) fn spawn_real_workflow_run(
 
 /// What a run is launched with, besides its request.
 pub(crate) struct RunLaunch {
+    trigger: Option<(&'static str, Actor)>,
+    requester: Option<Actor>,
     input_keys: Vec<WorkKey>,
     pub(crate) request: WorkflowRunRequest,
     from_queue: bool,
@@ -761,6 +811,8 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                             view
                         });
                     Some(Ok(RunLaunch {
+                        trigger: None,
+                        requester: None,
                         input_keys: start.input_keys,
                         request,
                         task: held.record.task.clone(),
@@ -802,6 +854,12 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
     let config =
         machine::prepare(&launch, Some(journal)).inspect_err(|_| refuse("machine_setup_failed"))?;
 
+    let action = if retried { "retry" } else { "resume" };
+    super::audit::record(
+        &saved.id,
+        super::audit::request(action, "run")
+            .field("step_index", held.record.before_step.index.to_string()),
+    );
     if let Some(key) = queues()
         .with_untracked(|queues| held.queue_key(queues.work_queues.get(&saved.project_name)?))
         && (!retried || retry_queue_item(&saved.project_name, &key, saved.run_number))
@@ -882,6 +940,7 @@ fn start_machine(
         started_at,
         db,
         view: resumed_view,
+        ..
     } = launch;
     let work_key = request.work_key.clone();
     let held_workflow = request.workflow.clone();
@@ -1646,6 +1705,47 @@ mod tests {
     use crate::tests::{state_for, workflow_from};
 
     #[test]
+    fn audit_distinguishes_a_queue_start_an_intake_rule_and_the_tracker_requester() {
+        use factory_types::{ProjectIntake, ProjectSourceId};
+        let source = ProjectSourceId::new("tracker");
+        let intake = ProjectIntake::new("private rule title", source.clone(), WorkKind::Issue);
+        let key = WorkKey::new(source, WorkKind::Issue, 48);
+        let manual = RunInputs::Issue(key.clone(), Default::default());
+        let automatic = RunInputs::Intake(key.clone(), Default::default(), Some(intake.id));
+        assert_eq!(manual.trigger(), ("manual_queue", Actor::local()));
+        let (trigger, actor) = automatic.trigger();
+        assert_eq!(trigger, "intake");
+        assert_eq!(actor.kind, "rule");
+        assert_eq!(actor.id, intake.id.to_string());
+        let workflow = workflow_from(
+            "id: wf\nmeta: {bruk: {name: Fix, inputs: {issue: {type: issue, required: true}}}}\ninitial: done\nstates: {done: {type: final}}",
+        );
+        let issue = Issue::new(48, "Secret title", "").with_author("Secret author");
+        let resolve = |inputs| {
+            resolve_run_inputs(&workflow, inputs, |_| Some(issue.clone()))
+                .unwrap()
+                .requester
+                .unwrap()
+        };
+        let requester = resolve(automatic);
+        assert_eq!(requester, resolve(manual));
+        assert_eq!(requester.id, sha256("tracker\0Secret author"));
+        assert_eq!(requester.verification, "unverified");
+        assert_ne!(requester, actor);
+        assert!(
+            !serde_json::to_string(&requester)
+                .unwrap()
+                .contains("Secret")
+        );
+        let missing =
+            resolve_run_inputs(&workflow, RunInputs::Issue(key, Default::default()), |_| {
+                Some(Issue::new(48, "Title", ""))
+            })
+            .unwrap();
+        assert_eq!(missing.requester, Some(Actor::unknown()));
+    }
+
+    #[test]
     fn intake_and_run_bind_the_same_pull_request_without_launching_on_the_project() {
         use factory_types::ProjectSourceId;
 
@@ -1786,7 +1886,7 @@ states:
             ),
             (5, RunInputs::Given(BTreeMap::new()), "Review"),
         ] {
-            let from_queue = matches!(given, RunInputs::Issue(..));
+            let from_queue = given.is_from_queue();
             let start = resolve_run_inputs(&workflow, given, |key| {
                 let item = Issue::new(key.number, *items.get(key)?, "");
                 Some(if key.kind == WorkKind::PullRequest {
@@ -1828,6 +1928,8 @@ states:
             assert_eq!(request.pull_request, start.pull_request);
             assert_eq!(request.pull_request.is_some(), number == 3);
             let launch = RunLaunch {
+                trigger: None,
+                requester: None,
                 input_keys: start.input_keys,
                 request,
                 task: start.task,

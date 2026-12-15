@@ -103,6 +103,8 @@ pub(crate) fn resume_recovered(
             .is_some_and(|item| item.run_number == Some(number))
     });
     let launch = RunLaunch {
+        trigger: None,
+        requester: None,
         input_keys: host.input_keys.clone(),
         request,
         from_queue,
@@ -139,6 +141,12 @@ pub(super) fn prepare(launch: &RunLaunch, saved: Option<Journal>) -> Result<Laun
             registry.clone(),
         );
         let frozen = catalog.freeze(&req.workflow.canonical_id())?;
+        if let Some((source, actor)) = &launch.trigger {
+            store = store.with_trigger(actor.clone(), source);
+        }
+        if let Some(requester) = &launch.requester {
+            store = store.with_requester(requester.clone());
+        }
         store = store.with_initial(PersistedWorkflowRun {
             id: req.run_id.clone(),
             project_id: req.project_id,

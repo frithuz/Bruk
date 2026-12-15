@@ -352,8 +352,13 @@ fn start_selected_issue(key: &WorkKey, next: bool) {
         })
     });
     if let Some(project_name) = real_run {
-        start_queue_item_run(&project_name, key, true);
+        start_queue_item_run(&project_name, key, QueueStart::Manual);
     }
+}
+
+enum QueueStart {
+    Manual,
+    Automatic,
 }
 
 /// Starts the workflow run for a work queue item the queue has just moved to In progress, the
@@ -362,7 +367,8 @@ fn start_selected_issue(key: &WorkKey, next: bool) {
 /// label. When the run can't start, the item is held in Needs setup with the reason instead of
 /// holding a slot with nothing running; when its workflow is switched off, can't take issues or
 /// is held back (BRUK-106), it goes back to wait in Ready for agents.
-pub(crate) fn start_queue_item_run(project_name: &str, key: &WorkKey, announce: bool) {
+fn start_queue_item_run(project_name: &str, key: &WorkKey, trigger: QueueStart) {
+    let announce = matches!(trigger, QueueStart::Manual);
     let assignment = queues().with_untracked(|s| {
         s.work_queues
             .get(project_name)?
@@ -385,7 +391,12 @@ pub(crate) fn start_queue_item_run(project_name: &str, key: &WorkKey, announce: 
     let result = spawn_real_workflow_run(
         project_name,
         &workflow_name,
-        RunInputs::Issue(key.clone(), checkout_retry.unwrap_or_default()),
+        match trigger {
+            QueueStart::Manual => RunInputs::Issue(key.clone(), checkout_retry.unwrap_or_default()),
+            QueueStart::Automatic => {
+                RunInputs::Intake(key.clone(), checkout_retry.unwrap_or_default(), intake_id)
+            }
+        },
         false,
     );
     batch(|| {
@@ -515,7 +526,7 @@ pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<&Work
     }
     for issue in started {
         log_action("auto_start", project_name, &issue, "slot_available");
-        start_queue_item_run(project_name, &issue, false);
+        start_queue_item_run(project_name, &issue, QueueStart::Automatic);
     }
 }
 
@@ -711,7 +722,10 @@ pub fn stop_work_queue_issue(key: &WorkKey) {
             .iter()
             .find(|(_, item)| item.is(db.as_ref(), &project_name, key))
             .map(|(run_id, _)| run_id.clone())?;
-        reg.active_runs.get(&run_id).cloned()
+        reg.active_runs
+            .get(&run_id)
+            .cloned()
+            .map(|run| (run_id, run))
     });
     log::info!(
         target: "bruk::work_queue",
@@ -719,7 +733,11 @@ pub fn stop_work_queue_issue(key: &WorkKey) {
         control.is_some()
     );
     match control {
-        Some(run) => run.stop(),
+        Some((run_id, run)) => {
+            use crate::runs::audit;
+            audit::record(&run_id, audit::request("stop", "run"));
+            run.stop();
+        }
         None => spawn_working_label_update(&project_name, key, false),
     }
 }

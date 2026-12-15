@@ -1255,6 +1255,12 @@ pub fn keep_held_run_lane_version(run_id: &str, lane: &str) {
         return;
     };
     let run_number = run.saved.run_number;
+    use super::audit;
+    audit::record(
+        run_id,
+        audit::request("keep_lane", "conflict")
+            .field("lane_id", factory_workflow_runtime::audit::sha256(lane)),
+    );
     match crate::state::runner().keep_lane_version(conflict, lane) {
         Ok(files) => log::info!(
             target: "bruk::workflow",
@@ -1316,6 +1322,12 @@ fn settle_held_run_settings(run_id: &str, undo: bool) {
         return;
     }
     let run_number = run.saved.run_number;
+    use super::audit;
+    audit::record(
+        run_id,
+        audit::request("settings_decision", "hold")
+            .field("choice", if undo { "undo" } else { "keep" }),
+    );
     let settled = match run.settle_settings(undo) {
         Ok(settled) => settled,
         Err(err) => {
@@ -1391,6 +1403,8 @@ fn restart_confirmed(run_id: &str) {
         return;
     };
     let saved = &run.saved;
+    use super::audit;
+    audit::record(run_id, audit::request("restart_fresh", "run"));
     let started = spawn_real_workflow_run(
         &saved.project_name,
         &saved.workflow_id,
@@ -1409,6 +1423,11 @@ fn restart_confirmed(run_id: &str) {
         target: "bruk::workflow",
         "workflow.run.restart_fresh run_id={run_id} run_number={} new_run_id={new_run_id} new_run_number={new_number}",
         saved.run_number
+    );
+    audit::record(
+        run_id,
+        factory_workflow_runtime::audit::Observation::new("restart_fresh", "run", "confirmed")
+            .field("replacement_run_id", new_run_id.clone()),
     );
     // The new run is the work queue item's run now.
     if let Some(key) = crate::work_queue::queues()
@@ -1443,6 +1462,7 @@ fn restart_confirmed(run_id: &str) {
 pub fn stop_held_run(run_id: &str) -> bool {
     if let Some(run) = held_runs().with_untracked(|held| held.interrupted.get(run_id).cloned()) {
         if let Some(checking) = &run.checking {
+            super::audit::record(run_id, super::audit::request("cancel", "recovery"));
             checking.cancel();
             return true;
         }
@@ -1510,6 +1530,7 @@ fn end_saved_run(
         SavedRun::Interrupted(item) => (item.saved.clone(), None),
     };
     let run_id = saved.id.clone();
+    super::audit::record(&run_id, super::audit::request("stop", "run"));
     let usage = saved.view.usage.clone();
     let end = RunnerEvent::RunFinished {
         workflow_started: false,

@@ -331,6 +331,25 @@ fn refuse_more_than_once() -> bool {
 /// the host no longer waits for (answered already, timed out, or its step ended) is recorded as
 /// such and lets nothing through.
 fn answer_inbox_permission(id: &str, answer: PermissionAnswer) {
+    // The runner records whether the prompt was still open when this
+    // answer arrived. A click alone does not prove permission was granted.
+    if let Some(run_id) = runner_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.live_permissions.get(id).cloned())
+    {
+        use crate::runs::audit;
+        let choice = match answer {
+            PermissionAnswer::AllowOnce => "allow_once",
+            PermissionAnswer::Deny => "deny",
+        };
+        audit::record(
+            &run_id,
+            audit::request("permission_answer", "permission")
+                .field("choice", choice)
+                .field("prompt_id", factory_workflow_runtime::audit::sha256(id)),
+        );
+    }
     let taken = module_host().is_some_and(|host| host.answer_permission(id, answer));
     if let Ok(mut reg) = runner_registry().lock() {
         // The run whose agent took the answer is busy in its Bruk's work in flight until the

@@ -946,7 +946,7 @@ fn launch_sync(job: SyncJob) {
             note_sync_ended(&key);
 
             for key in auto_started_issues {
-                start_queue_item_run(&project_name, &key, false);
+                start_queue_item_run(&project_name, &key, super::QueueStart::Automatic);
             }
         },
     );

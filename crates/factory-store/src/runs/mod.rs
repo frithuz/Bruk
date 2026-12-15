@@ -1,6 +1,7 @@
 //! Workflow runs: the ones still going, their views, starting them, Retry Step on one that failed,
 //! the run folders they leave, and a project's Run history.
 
+pub(crate) mod audit;
 pub(crate) mod cleanup;
 pub(crate) mod held_back;
 pub(crate) mod history;

@@ -15,6 +15,7 @@ use factory_workflows::{
 use nsh_core::prelude::*;
 
 use crate::inbox::inbox;
+use crate::runs::audit;
 use crate::runs::hold::{held_runs, open_held_run, stop_held_run};
 use crate::runs::registry::{ActiveRun, runner_registry};
 use crate::runs::spawn::resolve_runner_gate_by_id;
@@ -500,8 +501,14 @@ pub fn toggle_pause_workflow_run() {
                 let run = views.ensure_workflow_run_mut(core, &project, &workflow);
                 if let Some(active) = active {
                     if run.execution_state.can_pause() && run.toggle_pause() {
+                        let number = run.run_number;
+                        if let Some(id) =
+                            views.workflow_run_slots.get(&views.active_workflow_run_key)
+                        {
+                            audit::record_in(core.db.as_ref(), id, audit::request("pause", "run"));
+                        }
                         active.control.pause();
-                        set_status_message(format!("Pausing run #{} ({workflow})", run.run_number));
+                        set_status_message(format!("Pausing run #{number} ({workflow})"));
                     }
                 } else if core.demo_mode && run.toggle_pause() {
                     let event = if run.execution_state == RunExecutionState::Pausing {
@@ -558,6 +565,7 @@ pub fn stop_workflow_run_by_id(run_id: &str) -> bool {
         );
         set_status_message(format!("Stopped run #{run_no} ({workflow})"));
     });
+    audit::record(run_id, audit::request("stop", "run"));
     run.stop();
     true
 }
@@ -581,11 +589,11 @@ pub fn stop_workflow_run() {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 run_views().update(|run_views| {
-                    control = run_views.active_run();
                     let run_id = run_views
                         .workflow_run_slots
                         .get(&run_views.active_workflow_run_key)
                         .cloned();
+                    control = run_id.clone().zip(run_views.active_run());
                     let (project, workflow) = run_views.active_workflow_run_key.clone();
                     let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
                     if run.stop() {
@@ -601,7 +609,8 @@ pub fn stop_workflow_run() {
             })
         })
     });
-    if let Some(run) = control {
+    if let Some((id, run)) = control {
+        audit::record(&id, audit::request("stop", "run"));
         run.stop();
     }
 }
@@ -616,7 +625,11 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 run_views().update(|run_views| {
-                    let active_control = run_views.active_run().map(|run| run.control);
+                    let active_control = run_views
+                        .workflow_run_slots
+                        .get(&run_views.active_workflow_run_key)
+                        .cloned()
+                        .zip(run_views.active_run().map(|run| run.control));
                     let step_index = run_views.workflow_run_selected_step;
                     let (project, workflow) = run_views.active_workflow_run_key.clone();
                     let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
@@ -636,7 +649,12 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
                     }
                     match run.steer_step(step_index, instruction) {
                         Ok(()) => {
-                            control = active_control;
+                            let target = to_step.or_else(|| {
+                                run.steps
+                                    .iter()
+                                    .position(|step| step.status == RunStepStatus::Running)
+                            });
+                            control = active_control.map(|(id, handle)| (id, handle, target));
                             run_views.workflow_run_tab = RunDetailTab::Output;
                             shell.status_message = Some(format!(
                                 "Sent steering instruction to step {}",
@@ -652,7 +670,12 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
             })
         })
     });
-    if sent && let Some(handle) = control {
+    if let Some((id, handle, target)) = control {
+        let mut event = audit::request("steer", "step");
+        if let Some(index) = target {
+            event = event.field("step_index", index.to_string());
+        }
+        audit::record(&id, event);
         match to_step {
             Some(step_index) => handle.push_steering_to(step_index, instruction.to_owned()),
             None => handle.push_steering(instruction.to_owned()),
@@ -922,6 +945,17 @@ fn answer_start_gate(
             .get(&views.active_workflow_run_key)?;
         let gate = views.run_start_gates.get(run_id)?.get(&step_index)?;
         let message = status(&gate.why)?;
+        let choice = match (&gate.why, &decision) {
+            (StartGateReason::OpenTimedOut { .. }, _) => "retry",
+            (_, GateDecision::StartWithout { .. }) => "skip_one",
+            _ => "skip_all",
+        };
+        audit::record(
+            run_id,
+            audit::request("start_gate", "step")
+                .field("choice", choice)
+                .field("step_index", step_index.to_string()),
+        );
         resolve_runner_gate_by_id(&gate.gate_id, decision).then(|| (run_id.clone(), message))
     })?;
     batch(|| {
