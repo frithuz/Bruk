@@ -11,6 +11,7 @@
     "package": "bash scripts/package-app.sh",
     "package:run": "bash scripts/package-app.sh --open",
     "test": "bash scripts/nextest.sh --workspace",
+    "test:audit": "bash scripts/test-audit.sh",
     "test:core": "bash scripts/nextest.sh $(bash scripts/ci-affected-crates.sh --full --print domain_test_args)",
     "test:ui": "bash scripts/nextest.sh -p factory-app --tests",
     "test:self-host": "python3 scripts/self-host.py",

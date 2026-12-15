@@ -5384,22 +5384,60 @@ fn review_and_open_pr_returns_one_url_only_after_approval_in_an_isolated_worktre
     exercise_builtin_pr("review-and-open-pr", false);
 }
 
-#[derive(Default)]
 struct AuditRun {
     lose_result: &'static str,
-    saved: Mutex<Option<factory_workflow_runtime::journal::Journal>>,
+    database: Arc<Mutex<factory_storage::ProjectDatabase>>,
+    store: factory_storage::JournalStore,
     facts: Mutex<Vec<factory_workflow_runtime::audit::Observation>>,
+}
+
+impl AuditRun {
+    fn new(repo: &Path, lose_result: &'static str) -> Self {
+        let db = factory_storage::ProjectDatabase::open_in_memory().unwrap();
+        let project = db.register_project("fixture", repo, "main", "").unwrap();
+        let database = Arc::new(Mutex::new(db));
+        Self {
+            lose_result,
+            store: factory_storage::JournalStore::new(database.clone(), project.id),
+            database,
+            facts: Mutex::default(),
+        }
+    }
+
+    fn export(&self, run_id: &str, outcome: &str) -> Vec<serde_json::Value> {
+        use serde_json::Value;
+        let bytes = lock(&self.database).audit_export(run_id).unwrap();
+        let raw = std::str::from_utf8(&bytes).unwrap();
+        for excluded in ["synthetic-secret", "test@example.com", "echo unexpected"] {
+            assert!(!raw.contains(excluded));
+        }
+        let package: Value = serde_json::from_str(raw).unwrap();
+        let manifest: Value =
+            serde_json::from_str(package["manifest"]["body"].as_str().unwrap()).unwrap();
+        assert_eq!(manifest["state"], "sealed");
+        assert_eq!(manifest["outcome"], outcome);
+        package["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|raw| {
+                let record: Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+                let event: Value = serde_json::from_str(record["event"].as_str().unwrap()).unwrap();
+                assert_eq!(event["run_id"], run_id);
+                event
+            })
+            .collect()
+    }
 }
 
 impl factory_workflow_runtime::journal::Store for AuditRun {
     fn commit(
         &self,
         journal: &factory_workflow_runtime::journal::Journal,
-        _: &[String],
+        events: &[String],
     ) -> Result<(), String> {
         journal.verify()?;
-        *lock(&self.saved) = Some(journal.clone());
-        Ok(())
+        self.store.commit(journal, events)
     }
 
     fn captures_audit(&self) -> bool {
@@ -5408,12 +5446,13 @@ impl factory_workflow_runtime::journal::Store for AuditRun {
 
     fn observe(
         &self,
-        _: &str,
+        id: &str,
         fact: &factory_workflow_runtime::audit::Observation,
     ) -> Result<(), String> {
         if fact.action == self.lose_result {
             return Err("simulated lost result".into());
         }
+        self.store.observe(id, fact)?;
         lock(&self.facts).push(fact.clone());
         Ok(())
     }
@@ -5531,10 +5570,22 @@ esac
     chart["states"]["urls"]["invoke"]["input"]["env"] =
         json!({"FIRST":first_url,"AGAIN":"{{ steps.again.pr_url }}"});
     req.workflow = definition(chart);
-    let branch = format!("agent/{}-run-1", req.workflow.id);
+    let branch = if builtin == "fix-issue" {
+        "agent/issue-7-run-1".to_owned()
+    } else {
+        format!("agent/{}-run-1", req.workflow.id)
+    };
     let calls = temp.path().join("calls");
     let mut gates = 0;
-    let store = Arc::new(AuditRun::default());
+    let store = Arc::new(AuditRun::new(&repo, ""));
+    let run_id = req.run_id.clone();
+    if builtin == "fix-issue" {
+        req.work_key = Some(factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("tracker"),
+            factory_types::WorkKind::Issue,
+            7,
+        ));
+    }
     let frozen = req.catalog.charts.freeze_document(&req.workflow).unwrap();
     let launch = crate::chart::Launch {
         frozen,
@@ -5577,6 +5628,7 @@ esac
             break;
         }
     }
+    let signed = store.export(&run_id, if isolated { "succeeded" } else { "failed" });
     let facts = lock(&store.facts);
     assert!(!format!("{facts:?}").contains("synthetic-secret"));
     assert!(!format!("{facts:?}").contains(TITLE));
@@ -5599,7 +5651,31 @@ esac
         let push = by_action("git.push.result");
         let create = by_action("pr.create.result");
         let reuse = by_action("pr.reuse");
+        assert_eq!(push.fields["remote_ref"], format!("refs/heads/{branch}"));
         assert_eq!(push.fields["pushed_commit"], create.fields["pr_head"]);
+        assert!(signed.iter().any(|e| e["action"] == "pr.create.result"
+            && e["actor"]["id"] == "937"
+            && e["fields"]["pr_head"] == push.fields["pushed_commit"]
+            && e["fields"]["operation_id"] == push.fields["operation_id"]));
+        let decisions: Vec<_> = signed
+            .iter()
+            .filter(|e| e["action"] == "gate.answer")
+            .collect();
+        assert_eq!(decisions.len(), gates);
+        if builtin == "fix-issue" {
+            assert!(
+                signed
+                    .iter()
+                    .any(|e| e["action"] == "run.start" && e["fields"]["work_number"] == "7")
+            );
+            assert_eq!(decisions[0]["fields"]["choice"], "request_changes");
+            assert_eq!(decisions[1]["fields"]["choice"], "approve");
+            assert!(
+                signed
+                    .iter()
+                    .any(|e| e["action"] == "shell.result" && e["fields"]["exit_code"] == "7")
+            );
+        }
         assert_eq!(push.fields["operation_id"], create.fields["operation_id"]);
         assert_ne!(
             push.fields["suboperation_id"],
@@ -5785,10 +5861,7 @@ esac
                 shell("publish", "done", body),
             ],
         ));
-        let store = Arc::new(AuditRun {
-            lose_result: lost,
-            ..Default::default()
-        });
+        let store = Arc::new(AuditRun::new(&repo, lost));
         let registry = &request.catalog.charts.registry;
         let launch = |journal| Launch {
             frozen: request
@@ -5808,7 +5881,13 @@ esac
             run_finished(&events).0
         };
         assert_eq!(run(None), RunExecutionState::Interrupted);
-        let mut saved = lock(&store.saved).clone().unwrap();
+        let mut saved = {
+            let db = lock(&store.database);
+            let project = db.list_projects().unwrap()[0].id;
+            db.workflow_journal(project, &request.run_id)
+                .unwrap()
+                .unwrap()
+        };
         let operation = saved.issued()[0].operation_id();
         let cancel = CancelToken::new();
         let access = Providers {
@@ -5837,6 +5916,15 @@ esac
                 .find(|f| f.action == name)
                 .unwrap_or_else(|| panic!("missing {name}"))
         };
+        let signed = store.export(&request.run_id, "succeeded");
+        assert!(signed.iter().any(|e| e["action"] == "git.push.reconcile"
+            && e["outcome"] == "unknown"
+            && e["fields"]["operation_id"] == operation.to_string()));
+        assert!(
+            !signed
+                .iter()
+                .any(|e| e["action"] == "gate.answer" || e["action"] == lost)
+        );
         let push = find("git.push.dispatch");
         let observed = find("git.push.reconcile");
         // A local origin cannot inherit the GitHub CLI's default PR repository.
