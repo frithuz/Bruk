@@ -18,8 +18,13 @@ settings**. You can do this without a Git origin or administrator setup.
   include those details only in local evidence and files you export.
 - **Send signed evidence to an OpenTelemetry Logs receiver** sends new
   records with their checkpoints. These can identify accounts, projects,
-  runs, work items, revisions, decisions and outcomes. They include Git
-  names and email addresses only if you enable the first switch.
+  runs, work items, revisions, decisions and outcomes. For declared files,
+  records can include [version IDs and digests](audit-format.md#match-a-file-to-a-signed-event).
+  They include Git names and email addresses only if you enable the first switch.
+
+Audit delivery never grants access to files. Authorizing a
+[file destination](publishing-artifacts.md) leaves audit delivery off
+unless you or your organization enable it separately.
 
 For delivery, enter your receiver's full OTLP/HTTP JSON URL in **Logs
 endpoint**, for example `https://collector.example/v1/logs`. Use HTTPS.

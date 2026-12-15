@@ -53,6 +53,22 @@ omissions. To try the failure case, duplicate the package and remove a `.bin`
 file from the duplicate. Running the same check there reports the missing file
 and returns a nonzero exit status. Editing a file also fails verification.
 
+To check an approval, first [verify the signed evidence](audit-format.md#verify-coverage-and-signatures)
+with your organization's trusted keys. Find the exact `gate.answer` with
+`decision_kind` set to `approval` and `choice` set to `approve`. Copy one
+[file reference](audit-format.md#match-a-file-to-a-signed-event) such as
+`artifact_review_1` into the following command in place of the example.
+
+```sh
+python3 -I verify-package.py "/path/to/bruk-artifacts-example" --reference "original:44cd73af-caa6-46e0-940e-233f15401c17:sha256:3301a407c2dd1665ce10293387c8f609497a7d23deeb8ad1655e930aee57cc43"
+```
+
+The script requires an included original with both the expected version
+ID and SHA-256 digest. A missing, omitted, expired or transformed copy
+cannot pass this check. A match establishes that the bytes agree with
+the reference. The script cannot authenticate a signature, identify a
+reviewer, or show whether they read the file.
+
 Discard a folder with `INCOMPLETE` or without a valid `COMPLETE` marker.
 After an interruption or a full disk, select a writable folder with sufficient
 space and export again. Copies you save outside Bruk survive project removal
@@ -65,7 +81,7 @@ Each line of `manifest.jsonl` is one JSON object with `manifest_version` 1.
 identify the project in this profile, run, producing step, visit and output.
 `version_id` identifies the original version. `review_refs` lists answered
 review occurrences pinned to that version. An empty list means no such
-reference was recorded. Review answers and original filenames stay local.
+reference was recorded. The manifest omits answers and original filenames.
 
 `media_type` is the declared type, withheld for sensitive matches.
 `schema_version` is null if no schema version was recorded.
@@ -81,4 +97,5 @@ reference was recorded. Review answers and original filenames stay local.
 Only originals are included. For all omissions, `file` and `representation`
 are null. A checksum match shows that bytes agree with the manifest. Anyone
 able to replace the package can replace its checksums too. Use independent
-[audit evidence](audit-evidence.md) when you need to establish who approved a file.
+[audit evidence](audit-evidence.md) to match a file to a recorded approval
+and check the account attribution.

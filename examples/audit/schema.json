@@ -22,6 +22,10 @@
   },
   "$defs": {
     "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "artifactReference": {
+      "type": "string",
+      "pattern": "^(missing|withheld|original:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}:sha256:[0-9a-f]{64})$"
+    },
     "positive": { "type": "integer", "minimum": 1 },
     "outcome": { "enum": ["succeeded", "failed", "stopped", null] },
     "actor": {
@@ -55,7 +59,13 @@
         "action": { "type": "string" },
         "target": { "type": "string" },
         "outcome": { "type": "string" },
-        "fields": { "type": "object", "additionalProperties": { "type": "string" } },
+        "fields": {
+          "type": "object",
+          "patternProperties": {
+            "^artifact_(input|output|review)_([1-9]|1[0-6])$": { "$ref": "#/$defs/artifactReference" }
+          },
+          "additionalProperties": { "type": "string" }
+        },
         "trace_id": { "type": "string", "pattern": "^[0-9a-fA-F]{32}$" },
         "span_id": { "type": "string", "pattern": "^[0-9a-fA-F]{16}$" }
       }

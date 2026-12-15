@@ -5,7 +5,21 @@ use factory_workflow_runtime::{
     journal::{Phase, Store},
 };
 use factory_workflows::{GateAnswer, machine::Event};
-use serde_json::json;
+use serde_json::{Value, json};
+
+fn audit_events(db: &ProjectDatabase) -> Vec<Value> {
+    let bytes = db.audit_export("run-tools").unwrap();
+    let package: Value = serde_json::from_slice(&bytes).unwrap();
+    package["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| {
+            let record: Value = serde_json::from_str(record.as_str().unwrap()).unwrap();
+            serde_json::from_str(record["event"].as_str().unwrap()).unwrap()
+        })
+        .collect()
+}
 
 const PARALLEL: &str = r#"
 id: fix
@@ -258,6 +272,39 @@ states:
         assert!(attempts[2].scope.inputs.as_ref().unwrap().is_empty());
         assert_eq!(attempts[2].exit_code, Some(0));
         assert_eq!(db.artifact_versions(1, "run-tools").unwrap().len(), 1);
+        let evidence = audit_events(&db);
+        let event = |index: usize, action: &str| {
+            evidence
+                .iter()
+                .find(|e| {
+                    e["action"] == action && e["fields"]["attempt"] == attempts[index].attempt
+                })
+                .unwrap()
+        };
+        let failed = event(0, "operation.result");
+        assert_eq!(failed["fields"]["service"], "bruk.shell");
+        assert_eq!(
+            failed["fields"]["artifact_output_1"],
+            format!(
+                "original:{}:sha256:{}",
+                attempts[0].outputs["report"],
+                sha256(b"first\n")
+            )
+        );
+        let check = event(0, "shell.result");
+        assert_eq!(
+            check["fields"]["operation_id"],
+            failed["fields"]["operation_id"]
+        );
+        assert_eq!(check["fields"]["exit_code"], "7");
+        assert_eq!(
+            event(1, "operation.result")["fields"]["artifact_output_1"],
+            "missing"
+        );
+        assert_eq!(
+            event(2, "operation.dispatch")["fields"]["artifact_input_1"],
+            "missing"
+        );
         assert!(
             session.execution.context()["steps"]["check"]
                 .get("artifacts")
@@ -437,19 +484,22 @@ states:
 }
 
 #[test]
-fn a_reopened_review_keeps_both_decisions_and_verifies_exact_versions() {
+fn a_reopened_review_keeps_both_decisions_and_verifies_exact_versions_in_audit() {
     use crate::GateDecision;
     let yaml = r#"
 id: fix
+context: {round: 0}
 initial: draft
 states:
   draft:
+    entry: {type: bruk.increment, params: {field: round}}
     invoke:
       id: draft
       src: bruk.shell
       input:
-        command: 'echo proposal > "$BRUK_OUTPUT_DIR/plan"'
-        artifacts: {outputs: {plan: {path: plan, media_type: text/plain}}}
+        env: {ROUND: "{{ context.round }}"}
+        command: 'echo proposal-$ROUND > "$BRUK_OUTPUT_DIR/private-draft.txt"'
+        artifacts: {outputs: {plan: {path: private-draft.txt, media_type: text/plain}}}
       onDone: {target: review}
   review:
     invoke:
@@ -534,7 +584,7 @@ states:
     let store = JournalStore::new(Arc::new(Mutex::new(open())), project);
     assert!(store.commit(&held, &[]).is_err());
     assert!(saved().checkpoint().host().gate_answers.is_empty());
-    fs::write(&file, b"proposal\n").unwrap();
+    fs::write(&file, b"proposal-2\n").unwrap();
 
     let (control, rx) = start(Some(saved()));
     loop {
@@ -543,11 +593,11 @@ states:
                 assert_eq!(gate_id, second);
                 let approve = || GateDecision::Approve { note: None };
                 assert!(!control.resolve_gate(&first, approve()));
-                fs::write(&file, b"tampered\n").unwrap();
+                fs::write(&file, b"proposal-1\n").unwrap();
                 assert!(!control.resolve_gate(&second, approve()));
                 fs::remove_file(&file).unwrap();
                 assert!(!control.resolve_gate(&second, approve()));
-                fs::write(&file, b"proposal\n").unwrap();
+                fs::write(&file, b"proposal-2\n").unwrap();
                 assert!(control.resolve_gate(&second, approve()));
                 assert!(!control.resolve_gate(&second, approve()));
             }
@@ -561,6 +611,16 @@ states:
     fs::remove_dir_all(repo).unwrap();
     let attempts = open().artifact_attempts(project, "run-tools").unwrap();
     assert_eq!(attempts.len(), 4);
+    let signed = audit_events(&open());
+    assert_ne!(versions[0].sha256, versions[1].sha256);
+    for excluded in ["proposal-", "private-draft.txt", "private feedback"] {
+        assert!(!format!("{signed:?}").contains(excluded));
+    }
+    let decisions: Vec<_> = signed
+        .iter()
+        .filter(|e| e["action"] == "gate.answer")
+        .collect();
+    assert_eq!(decisions.len(), 2);
     assert!(
         !serde_json::to_string(&attempts)
             .unwrap()
@@ -578,8 +638,20 @@ states:
         assert_eq!(version, &versions[index].version_id);
         assert_eq!(
             open().read_artifact(project, "run-tools", version).unwrap(),
-            b"proposal\n"
+            format!("proposal-{}\n", index + 1).as_bytes()
         );
+        let reference = format!("original:{version}:sha256:{}", versions[index].sha256);
+        let decision = &decisions[index]["fields"];
+        assert_eq!(decision["gate_id"], id);
+        assert_eq!(decision["attempt"], attempt.attempt);
+        assert_eq!(decision["choice"], choice);
+        assert_eq!(decision["artifact_review_1"], reference);
+        assert!(signed.iter().any(|e| e["action"] == "operation.dispatch"
+            && e["fields"]["gate_id"] == id
+            && e["fields"]["artifact_review_1"] == reference));
+        assert!(signed.iter().any(|e| e["action"] == "operation.result"
+            && e["fields"]["attempt"] == versions[index].attempt
+            && e["fields"]["artifact_output_1"] == reference));
         let journal = saved();
         let visit = &journal.checkpoint().state().snapshot.history()[index * 2 + 1];
         let VisitResult::Completed(output) = &visit.result else {
@@ -587,4 +659,6 @@ states:
         };
         assert_eq!(output["review_id"], attempt.attempt);
     }
+    fs::remove_file(&file).unwrap();
+    assert_eq!(audit_events(&open()), signed);
 }

@@ -8,6 +8,8 @@ use factory_workflow_runtime::{
 use factory_workflows::{GateAnswer, catalog::Catalog, machine::Event, registry::Registry};
 use serde_json::json;
 
+mod artifact_evidence;
+
 fn launch() -> Session {
     let defs = DefinitionBundle::new().with_workflow(
         "review",

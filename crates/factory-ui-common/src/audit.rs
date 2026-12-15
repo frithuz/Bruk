@@ -87,7 +87,7 @@ fn run(id: String, phase: Memo<Option<RunExecutionState>>) -> impl IntoElement {
                     .child(text("Export Audit Evidence").text_size(px(17.)).font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()))
                     .child(text(format!("Run {id}")).text_size(px(12.)).text_color(palette::text_secondary()))
-                    .child(text("Review the exact JSON snapshot before sharing. Account references and repository details may identify people or work. Choose a new .json file.")
+                    .child(text("Review the JSON before sharing. Account references, repository details and file digests may identify people or work. Choose a new .json file.")
                         .text_size(px(12.5)).text_color(palette::text_secondary()))
                     .child(dynamic(move || match preview.get() {
                         None => text("Preparing snapshot…").into_element(),

@@ -83,7 +83,7 @@ fn storage_error(error: io::Error) -> StorageError {
     })
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
 }
 

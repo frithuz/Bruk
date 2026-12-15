@@ -280,6 +280,16 @@ states:
     );
     let steps = &run.context()["steps"];
     let id = steps["design"]["artifacts"]["draft"].as_str().unwrap();
+    let audit = String::from_utf8(db.audit_export("run-module").unwrap()).unwrap();
+    let telemetry = serde_json::to_string(&recording.records()).unwrap();
+    let plan = format!(
+        "original:{id}:sha256:{}",
+        factory_workflow_runtime::audit::sha256(b"PRIVATE-plan-PRIVATE-tail")
+    );
+    assert!(audit.contains(&plan) && !audit.contains("PRIVATE-"));
+    for field in [plan.as_str(), "bruk.checkpoint.v1", "bruk.event.v1"] {
+        assert!(!telemetry.contains(field));
+    }
     assert_eq!(steps["design"]["output"], "");
     assert_eq!(
         db.read_artifact(1, "run-module", id).unwrap(),

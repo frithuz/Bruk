@@ -1,14 +1,11 @@
 //! Project the accepted revision, never the UI's later copy. A rewind
 //! replaces machine history but cannot erase an earlier attempt here.
-use super::*;
+use super::{artifacts::Bindings, *};
 use factory_workflow_runtime::{
-    execution::VisitResult,
+    execution::{Visit, VisitResult},
     journal::{Journal, Phase, Verification},
 };
-use factory_workflows::{
-    GateAnswer,
-    machine::{Work, WorkId},
-};
+use factory_workflows::{GateAnswer, machine::WorkId};
 use serde_json::Value;
 
 impl Trigger {
@@ -243,22 +240,30 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn correlate(&self, mut fact: Observation, id: &WorkId) -> Observation {
-        fact = fact
-            .field("node_path", id.path.to_string())
-            .field("attempt", &id.attempt);
-        if let Some(work) = self
-            .journal
+    fn visit(&self, id: &WorkId) -> Option<&Visit> {
+        self.journal
             .checkpoint()
             .state()
             .snapshot
             .history()
             .iter()
             .find(|v| v.work.id == *id)
-        {
+    }
+
+    fn correlate(&self, mut fact: Observation, id: &WorkId) -> Observation {
+        fact = fact
+            .field("node_path", id.path.to_string())
+            .field("attempt", &id.attempt);
+        if let Some(visit) = self.visit(id) {
+            let work = &visit.work;
             fact = fact
-                .field("invocation", &work.work.invoke_id)
-                .field("service", &work.work.src);
+                .field("invocation", &work.invoke_id)
+                .field("service", &work.src);
+            if work.review_id().is_some()
+                && let Some(gate) = work.gate_id()
+            {
+                fact = fact.field("gate_id", gate);
+            }
         }
         if let Some((&index, _)) = self
             .journal
@@ -308,7 +313,11 @@ impl Context<'_> {
                 if let Some(module) = req.destination.module() {
                     event = event.field("module_id", module.to_string());
                 }
-                writer.append(&self.correlate(event, &req.work), None)?;
+                writer.append_with_files(
+                    &self.correlate(event, &req.work),
+                    None,
+                    self.visit(&req.work).map(Bindings::Inputs),
+                )?;
             }
             if let Some(evidence) = req.evidence()
                 && previous.and_then(|r| r.evidence()) != Some(evidence)
@@ -334,9 +343,10 @@ impl Context<'_> {
     fn decision(
         &self,
         writer: &mut Writer<'_>,
-        work: &Work,
+        visit: &Visit,
         choice: &str,
     ) -> Result<(), StorageError> {
+        let work = &visit.work;
         let Some(gate) = work.gate_id() else {
             return Ok(());
         };
@@ -365,7 +375,11 @@ impl Context<'_> {
                 },
             )
             .field("choice", choice);
-        writer.append(&self.correlate(fact, &work.id), Some(&gate))
+        writer.append_with_files(
+            &self.correlate(fact, &work.id),
+            Some(&gate),
+            Some(Bindings::Inputs(visit)),
+        )
     }
 
     fn decisions_and_outcomes(&self, writer: &mut Writer<'_>) -> Result<(), StorageError> {
@@ -389,7 +403,7 @@ impl Context<'_> {
             {
                 self.decision(
                     writer,
-                    work,
+                    visit,
                     match answer {
                         GateAnswer::Approve { .. } => "approve",
                         GateAnswer::RequestChanges { .. } => "request_changes",
@@ -411,12 +425,13 @@ impl Context<'_> {
                     }
                 }
                 VisitResult::Canceled => {
-                    writer.append(
+                    writer.append_with_files(
                         &self.correlate(
                             Observation::new("operation.result", "step", "cancelled"),
                             &work.id,
                         ),
                         None,
+                        Some(Bindings::Result(visit, None)),
                     )?;
                     continue;
                 }
@@ -426,7 +441,7 @@ impl Context<'_> {
             if let Ok(value) = result
                 && let Some(choice) = value["choice"].as_str()
             {
-                self.decision(writer, work, choice)?;
+                self.decision(writer, visit, choice)?;
             }
             let code = result.ok().and_then(|value| value["exit_code"].as_i64());
             let failed = result.is_err() || code.is_some_and(|code| code != 0);
@@ -439,7 +454,11 @@ impl Context<'_> {
                 fact = fact.field("exit_code", code.to_string());
             }
             let unique = format!("result:{}", work.id.attempt);
-            writer.append(&self.correlate(fact, &work.id), Some(&unique))?;
+            writer.append_with_files(
+                &self.correlate(fact, &work.id),
+                Some(&unique),
+                Some(Bindings::Result(visit, result.ok())),
+            )?;
         }
         Ok(())
     }

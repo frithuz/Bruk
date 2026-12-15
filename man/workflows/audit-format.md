@@ -117,6 +117,34 @@ independently.
   name, when available, is a hint. It cannot replace a stable ID.
   Trace and span IDs are optional correlation aids.
 
+## Match a file to a signed event
+
+Events for steps with declared files can include the following optional
+strings in `fields`. Each suffix `N` starts at 1 and follows sorted port
+names within that group in the frozen definition. The names stay private.
+
+| Field | Meaning |
+| --- | --- |
+| `artifact_output_N` on `operation.result` | The original captured for this producer and attempt and returned in its result. For a version forwarded by a composite, look up the original producer's result. |
+| `artifact_input_N` on `operation.dispatch` | Bruk supplied this verified input to the attempt. A dispatch alone cannot show whether the step read it. A composite or a step without a dispatch can carry input fields on `operation.result`. |
+| `artifact_review_N` on `operation.dispatch` and `gate.answer` | The file bound to this review. Match the `gate_id` and `attempt` with the presentation and decision. Only the answer records the choice. |
+
+A reference has the form `original:<version_id>:sha256:<digest>`. Match
+the lowercase UUID and the 64 lowercase hexadecimal digits to
+`version_id` and `sha256` in the [file manifest](exporting-artifacts.md#read-the-manifest).
+Use the signed run ID and attempt to check the manifest's `run_ref` and
+`attempt_ref` for the producer. For an answer, check the gate attempt in
+`review_refs`. Bruk preserves canonical UUIDs and run IDs of the form
+`run-<uuid>`. For other IDs the manifest uses lowercase hex SHA-256 of
+the UTF-8 string `bruk.execution.v1:<id>`.
+
+`missing` means Bruk could not establish the binding, including when an
+optional file was absent. `withheld` means the capture was flagged as
+sensitive. An absent field, including in older evidence, establishes no
+link. Never fill a gap with another attempt's version. The signed digest
+covers the original bytes. Track any conversion or redaction separately
+with its own digest. Expiry leaves earlier signed references intact.
+
 ## Actors and privacy
 
 Each actor has a kind, reference, source and verification status.

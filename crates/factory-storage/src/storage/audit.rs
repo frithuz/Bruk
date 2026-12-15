@@ -8,6 +8,7 @@ use rusqlite::{OptionalExtension, params};
 use signing::{Event, GENESIS, Record};
 use std::collections::BTreeMap;
 
+mod artifacts;
 mod export;
 mod project;
 mod signing;
@@ -251,6 +252,15 @@ impl<'a> Writer<'a> {
     }
 
     fn append(&mut self, fact: &Observation, unique: Option<&str>) -> Result<(), StorageError> {
+        self.append_with_files(fact, unique, None)
+    }
+
+    fn append_with_files(
+        &mut self,
+        fact: &Observation,
+        unique: Option<&str>,
+        files: Option<artifacts::Bindings<'_>>,
+    ) -> Result<(), StorageError> {
         if let Some(mark) = unique
             && self.db.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM audit_events WHERE run_id=?1 AND fact=?2)",
@@ -266,6 +276,11 @@ impl<'a> Writer<'a> {
             self.gap("Keychain unavailable. A temporary signing key was used.")?;
         }
         let mut fields = allowed_fields(fact, self.settings.git_identity);
+        // Only the accepted journal projection can add these fields. Never
+        // take a reference from a callback, runner event or observation bag.
+        if let Some(files) = files {
+            files.add_allowed_fields(self, &mut fields);
+        }
         let event = Event {
             format: "bruk.event.v1".into(),
             event_id: sha256(format!("bruk.event.v1/{}/{seq}", self.id)),

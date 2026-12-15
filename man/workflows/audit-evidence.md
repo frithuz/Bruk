@@ -77,6 +77,21 @@ ignored files and external dependencies may escape it. Compare the
 snapshot at review with the one at publication. A change request, an
 approval to open a PR and permission to merge are distinct decisions.
 
+For a gate with [local files](reviewing-artifacts.md), follow the
+[version references](audit-format.md#match-a-file-to-a-signed-event) on
+each signed answer. A request for changes keeps its reference to the
+earlier plan even after the file expires. Compare the approved version
+with the input supplied to the next step. An agent's report records what
+the agent supplied. Use a matching `shell.result` to establish the exit
+status Bruk observed. A workflow log named `gate.answer` cannot establish
+a signed decision.
+
+If your organization needs the original files, keep a separate
+[verified copy](exporting-artifacts.md#verify-a-package), its manifest,
+the frozen definition and the signed evidence with its trusted keys and
+checkpoints. An evidence export contains no artifact bytes and adds no
+approval or retention requirement.
+
 Use a dedicated, locked-down Mac with isolated worktrees and trusted
 Git and GitHub CLI installations. Restrict access to its account, hooks,
 shell environment, repository and publishing credentials. Your organization

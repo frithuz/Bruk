@@ -215,7 +215,7 @@ fn editor(form: Form) -> impl IntoElement {
             toggle_row_with_id(
                 Some("ps-audit-delivery".into()),
                 "Send signed evidence to an OpenTelemetry Logs receiver",
-                "New records sent from this Mac include run, repository and account identifiers, revisions, decisions, outcomes and any Git details enabled above.",
+                "New records can include run, repository and account IDs, revisions, decisions, outcomes, file version IDs and digests, and any Git details enabled above. File contents stay out of evidence.",
                 form.sending.get(),
                 move || {
                     form.feedback.set(None);
