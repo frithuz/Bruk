@@ -61,8 +61,8 @@ impl RunControl for RunControlHandle {
         self.is_stopped()
     }
 
-    fn set_paused(&self, paused: bool) {
-        self.set_paused(paused);
+    fn pause(&self) {
+        self.pause();
     }
 
     fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool {

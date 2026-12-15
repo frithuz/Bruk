@@ -178,14 +178,67 @@ states:
 }
 
 #[test]
+fn pause_cannot_acknowledge_a_failed_save_or_beat_stop() {
+    struct Boundary {
+        control: RunControlHandle,
+        stop: bool,
+        memory: Arc<Memory>,
+    }
+    impl Store for Boundary {
+        fn commit(&self, journal: &Journal, events: &[String]) -> Result<(), String> {
+            if journal.phase() == Phase::Paused {
+                if self.stop {
+                    self.control.stop();
+                } else {
+                    return Err("disk full".into());
+                }
+            }
+            self.memory.commit(journal, events)
+        }
+    }
+    let yaml = r#"
+id: test
+initial: a
+states:
+  a:
+    invoke: {id: once, src: bruk.shell, input: {command: touch wrong}, onDone: {target: done}}
+  done: {type: final}
+"#;
+    for stop in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = Arc::new(Memory::default());
+        let (req, mut launch) = launch_for(dir.path(), yaml, &memory);
+        let control = RunControlHandle::new();
+        control.pause();
+        launch.store = Arc::new(Boundary {
+            control: control.clone(),
+            stop,
+            memory: memory.clone(),
+        });
+        let (_, rx) = launch::spawn_with_control(req, launch, control);
+        let Some(RunnerEvent::RunFinished {
+            status, summary, ..
+        }) = rx.into_iter().last()
+        else {
+            panic!("missing acknowledgement");
+        };
+        assert!(!dir.path().join("wrong").exists());
+        let phase = memory.0.lock().unwrap().last().unwrap().phase();
+        if stop {
+            assert_eq!(status, RunExecutionState::Stopped);
+            assert_eq!(phase, Phase::Stopped);
+        } else {
+            assert_eq!(status, RunExecutionState::Interrupted);
+            assert!(summary.contains("disk full"));
+            assert_eq!(phase, Phase::Running);
+        }
+    }
+}
+
+#[test]
 fn pause_queues_a_real_gate_answer_until_unpaused() {
     let dir = tempfile::tempdir().unwrap();
-    let request =
-        crate::tests::tool_only_request(dir.path(), crate::tests::NO_WORK, dir.path().join("rt"));
-    let (session, held) = controlled(
-        request,
-        Registry::default(),
-        r#"
+    let yaml = r#"
 id: test
 initial: gate
 states:
@@ -200,36 +253,45 @@ states:
   action:
     invoke: {id: record, src: bruk.shell, input: {command: touch record}, onDone: {target: done}}
   done: {type: final}
-"#,
-        |control, rx| {
-            let control: factory_runner_api::RunHandle = Arc::new(control);
-            while let Ok(event) = rx.recv_timeout(Duration::from_secs(3)) {
-                if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
-                    control.set_paused(true);
-                    assert!(control.resolve_gate(
-                        &gate_id,
-                        GateDecision::RequestChanges {
-                            note: Some("revise".into())
-                        }
-                    ));
-                    let deadline = Instant::now() + Duration::from_millis(75);
-                    while let Ok(next) =
-                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    {
-                        assert!(!matches!(next, RunnerEvent::StepStarted { .. }));
-                    }
-                    let ran = dir.path().join("record").exists();
-                    control.set_paused(false);
-                    assert!(!ran);
-                    return;
-                }
-            }
-            control.stop();
-            panic!("Missing gate")
-        },
+"#;
+    let store = Arc::new(Memory::default());
+    let (req, launch) = launch_for(dir.path(), yaml, &store);
+    let (control, rx) = spawn(req, launch);
+    let gate = loop {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } =
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        {
+            control.pause();
+            break gate_id;
+        }
+    };
+    assert!(matches!(
+        rx.into_iter().last(),
+        Some(RunnerEvent::RunFinished {
+            status: RunExecutionState::Paused,
+            ..
+        })
+    ));
+    assert!(!dir.path().join("record").exists());
+    let journal = store.0.lock().unwrap().last().unwrap().clone();
+    assert_eq!(journal.phase(), Phase::Paused);
+    assert!(journal.issued().is_empty());
+    let journal = journal
+        .answering(
+            &gate,
+            &GateAnswer::RequestChanges {
+                note: Some("revise".into()),
+            },
+        )
+        .unwrap();
+    let (req, mut launch) = launch_for(dir.path(), yaml, &store);
+    launch.journal = Some(journal);
+    let events = launch_events(req, launch);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RunnerEvent::ApprovalRequested { .. }))
     );
-    assert!(held.is_none());
-    assert_eq!(session.execution.status(), Status::Done);
     assert!(dir.path().join("record").exists());
 }
 

@@ -114,6 +114,17 @@ impl<'a> Driver<'a> {
     }
 
     fn apply(&mut self, event: Event) -> Result<(), String> {
+        if self.env.control.is_paused() || self.blocked() {
+            let (id, result) = match event {
+                Event::Completed(id, value) => (id, Ok(value)),
+                Event::Failed(id, error) => (id, Err(error)),
+                Event::Time(_) => return Ok(()),
+                Event::External(_) => return Err("Unexpected external event during pause".into()),
+            };
+            self.journal.undispatched(&id);
+            self.host.buffered.push((id, result));
+            return self.save(Phase::Running);
+        }
         self.transition(event)?;
         self.save(Phase::Running)
     }
@@ -242,14 +253,30 @@ impl<'a> Driver<'a> {
                 if !self.active(id) {
                     self.lanes.cancel(id);
                     self.env.control.stop_step(job.index);
-                } else if self.blocked() {
+                } else if self.blocked() || self.env.control.is_paused() {
                     // Wake gates and sessions waiting for permission. Running
                     // processes may still finish and buffer their result.
                     self.env.control.hold_step(job.index);
                 }
             }
             let paused = self.env.control.is_paused();
-            if paused != was_paused {
+            if paused && !was_paused {
+                // The interpreter clock normally moves only at deadlines and
+                // completions. Record progress up to the request, without firing
+                // a timer or counting time spent waiting for workers.
+                let requested = *self.env.control.shared.paused.get().unwrap();
+                let at = clock
+                    .saturating_add(requested.saturating_duration_since(tick).as_millis() as u64);
+                let now = self
+                    .session
+                    .execution
+                    .next_deadline()
+                    .map_or(at, |due| at.min(due.saturating_sub(1)));
+                if now > self.session.execution.now()
+                    && self.session.execution.status() == Status::Active
+                {
+                    self.transition(Event::Time(now))?;
+                }
                 log::debug!(target:"bruk::workflow", "workflow.machine.pause run_id={} paused={paused} reason=operator",
                     self.env.request.run_id.escape_debug());
                 was_paused = paused;
@@ -288,7 +315,7 @@ impl<'a> Driver<'a> {
                 }
             }
             if self.running.is_empty()
-                && (self.blocked() || self.session.execution.status() != Status::Active)
+                && (paused || self.blocked() || self.session.execution.status() != Status::Active)
             {
                 return Ok(());
             }
@@ -454,6 +481,12 @@ impl<'a> Driver<'a> {
                     return self.reject_before_dispatch(index, work.id, "destination", &message);
                 }
             };
+        if self.env.control.is_paused() || self.env.control.is_stopped() {
+            self.env.control.end_step(index);
+            self.lanes.stopped(&work.id);
+            trace.finish(End::Held);
+            return Ok(());
+        }
         self.flush_events()?;
         let module = destination.module().cloned();
         let id = self.journal.dispatch(
@@ -492,6 +525,9 @@ impl<'a> Driver<'a> {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if env.control.is_stopped() {
                         return Err(RunnerError::Stopped).into();
+                    }
+                    if env.control.is_paused() {
+                        return Err(RunnerError::HeldAtGate).into();
                     }
                     dispatch(&mut env, index, &work, &desc, &title, &operation, attempt)
                 }));
@@ -532,6 +568,11 @@ impl<'a> Driver<'a> {
             &self.batch,
         )?;
         self.batch.clear();
+        if self.env.control.is_paused() || self.env.control.is_stopped() {
+            self.journal.undispatched(&work.id);
+            trace.finish(End::Held);
+            return self.save(Phase::Running);
+        }
         let result = self.lanes.service(&self.session.execution, &work);
         trace.finish(match &result {
             Ok(Some(_)) => End::Success,
@@ -702,11 +743,6 @@ impl<'a> Driver<'a> {
             },
         };
         job.trace.completed(&raw, &desc.operation, waited_ns);
-        if self.env.control.is_paused() || self.blocked() {
-            self.journal.undispatched(&work.id);
-            self.host.buffered.push((work.id,raw.map_err(|message|json!({"message":self.env.redactor.redact(&message),"code":"execution"}))));
-            return self.save(Phase::Running);
-        }
         let event = match raw {
             Ok(value) => Event::Completed(work.id, value),
             Err(message) => Event::Failed(

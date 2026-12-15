@@ -245,7 +245,7 @@ struct ControlShared {
     // Publish cancellation and its cause together. Only an operator Stop
     // may discard pending work from the recovery checkpoint.
     stop: OnceLock<RunStop>,
-    paused: AtomicBool,
+    paused: OnceLock<Instant>,
     cancel: CancellationToken,
     /// Cancelled on Stop: stops an agent module session that is still starting, and a running
     /// shell command the moment Stop is pressed.
@@ -356,12 +356,13 @@ impl RunControlHandle {
     pub fn is_interrupted(&self) -> bool {
         self.run_stop() == Some(RunStop::Interrupt)
     }
-    /// Suspend machine time and dispatch. Workers already started can finish.
-    pub fn set_paused(&self, paused: bool) {
-        self.shared.paused.store(paused, Ordering::SeqCst)
+    /// End this segment at a safe point. Resume always starts a new segment
+    /// from the committed checkpoint, even in the same process.
+    pub fn pause(&self) {
+        self.shared.paused.get_or_init(Instant::now);
     }
     pub fn is_paused(&self) -> bool {
-        self.shared.paused.load(Ordering::SeqCst)
+        self.shared.paused.get().is_some()
     }
 
     pub fn new() -> Self {
@@ -370,7 +371,7 @@ impl RunControlHandle {
             test_hooks: TestHooks::default(),
             shared: Arc::new(ControlShared {
                 stop: OnceLock::new(),
-                paused: AtomicBool::new(false),
+                paused: OnceLock::new(),
                 cancel: CancellationToken::new(),
                 agent_cancel: CancelToken::new(),
                 gates: Mutex::default(),

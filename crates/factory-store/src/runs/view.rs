@@ -501,7 +501,7 @@ pub fn toggle_pause_workflow_run() {
                     let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
                     if run.toggle_pause() {
                         if let Some(control) = control {
-                            control.set_paused(run.execution_state == RunExecutionState::Paused);
+                            control.pause();
                         }
                         let state_label = if run.execution_state == RunExecutionState::Paused {
                             "Paused"

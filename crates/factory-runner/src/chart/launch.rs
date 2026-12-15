@@ -40,14 +40,16 @@ pub(super) fn spawn_with_control(
                 if !worker.is_interrupted() {
                     let _ = tx.send(RunnerEvent::RunFinished {
                         workflow_started: false,
-                        status: RunExecutionState::Failed,
+                        status: if worker.is_paused() { RunExecutionState::Interrupted } else { RunExecutionState::Failed },
                         total_duration_ms: 0,
                         total_tokens: 0,
                         total_cost_micros: 0,
                         cost_is_estimate: false,
                         estimated_cost_micros: 0,
                         cost_unreported: false,
-                        summary: message.clone(),
+                        summary: if worker.is_paused() {
+                            format!("Pause could not be saved. Review the run before continuing. {message}")
+                        } else { message.clone() },
                         error: Some(message),
                     });
                 }
@@ -115,7 +117,10 @@ fn execute(
     let (session, mut host, mut journal) = if let Some(journal) = journal {
         journal.verify()?;
         let saved = journal.checkpoint();
-        if !(matches!(journal.phase(), Phase::Held | Phase::Running) && !retried
+        if !(matches!(
+            journal.phase(),
+            Phase::Held | Phase::Paused | Phase::Running
+        ) && !retried
             || journal.phase() == Phase::Failed && retried)
             || !journal.issued().is_empty()
             || saved.run_id() != request.run_id
@@ -187,7 +192,7 @@ fn execute(
     fs::create_dir_all(&root).map_err(|e| format!("Cannot access the run directory: {e}"))?;
     let mut held = controls::preflight(&request, &session, &host)?;
     let mut failure = None;
-    let checkout = if held.is_some() {
+    let checkout = if held.is_some() || control.is_paused() {
         request
             .resume
             .as_ref()
@@ -350,7 +355,7 @@ fn execute(
         limit: request.parallel_steps,
     };
     d.save(Phase::Running)?;
-    if d.held.is_none() && failure.is_none() {
+    if d.held.is_none() && failure.is_none() && !d.env.control.is_paused() {
         if let Err(e) = preflight_workflow_secrets(&mut d.env, d.session.execution.frozen()) {
             failure = Some(e.to_string())
         } else {
@@ -424,6 +429,18 @@ impl Driver<'_> {
                 report: Box::new(report),
             });
             (Phase::Held, RunStatusEvent::Held(held_as), summary)
+        } else if self.env.control.is_paused()
+            && error.is_none()
+            && self.session.execution.status() == Status::Active
+        {
+            self.host
+                .gate_answers
+                .extend(self.env.control.kept_gate_answers());
+            (
+                Phase::Paused,
+                RunStatusEvent::Paused,
+                "Paused. This run is saved and can resume after you quit Bruk.".into(),
+            )
         } else if self.session.execution.status() == Status::Done && error.is_none() {
             (Phase::Completed, RunStatusEvent::Succeeded, {
                 let count = self.host.rows.len();
@@ -453,6 +470,7 @@ impl Driver<'_> {
         self.flush_events()?;
         let usage = &self.host.usage;
         let reason = match phase {
+            Phase::Paused => "operator_pause",
             Phase::Interrupted => "missing_reply",
             Phase::Stopped => "operator_stop",
             Phase::Held if self.host.checkout_attempts.is_some() => "checkout",
@@ -477,6 +495,10 @@ impl Driver<'_> {
             .push(end.to_history_json().map_err(|e| e.to_string())?);
         self.journal
             .commit(&self.session, &self.host, phase, self.store, &self.batch)?;
+        if phase == Phase::Paused && self.env.control.run_stop() == Some(RunStop::Operator) {
+            self.batch.clear();
+            return self.terminal(None, lease);
+        }
         log::info!(target:"bruk::workflow",
             "workflow.machine.end run_id={} phase={phase:?} reason={reason} hold={:?} retryable={} revision={}",
             self.env.request.run_id.escape_debug(), self.host.held_reason,
@@ -485,7 +507,7 @@ impl Driver<'_> {
             Phase::Stopped => End::Cancelled,
             Phase::Interrupted => End::Interrupted,
             Phase::Completed => End::Success,
-            Phase::Held => End::Held,
+            Phase::Held | Phase::Paused => End::Held,
             _ => End::Failure,
         };
         self.trace.executed(outcome);
@@ -507,7 +529,7 @@ impl Driver<'_> {
             .map_err(|_| "Cannot release workflow lease")?;
         // RunFinished ends a UI segment. The journal can still be resumed:
         // leave the logical root open and report the segment's outcome now.
-        if matches!(phase, Phase::Held | Phase::Interrupted)
+        if matches!(phase, Phase::Held | Phase::Paused | Phase::Interrupted)
             || (phase == Phase::Failed && self.session.retry_point().is_some())
         {
             self.trace.suspend(outcome);
