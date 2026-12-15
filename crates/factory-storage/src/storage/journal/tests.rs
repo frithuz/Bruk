@@ -454,3 +454,266 @@ fn sealed_checkpoints_retain_the_workspace_until_the_view_is_reconciled() {
     assert!(db.workflow_journal_candidates().unwrap().is_empty());
     assert_eq!(db.list_run_events("run").unwrap().len(), 3);
 }
+
+fn unpack(bytes: &[u8]) -> (serde_json::Value, Vec<String>, Vec<serde_json::Value>) {
+    let package: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(package["format"], "bruk.audit.v1");
+    let manifest = serde_json::from_str(package["manifest"]["body"].as_str().unwrap()).unwrap();
+    let signed: Vec<String> = serde_json::from_value(package["records"].clone()).unwrap();
+    let events = signed
+        .iter()
+        .map(|bytes| {
+            let record: serde_json::Value = serde_json::from_str(bytes).unwrap();
+            serde_json::from_str(record["event"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    (manifest, signed, events)
+}
+
+#[test]
+fn audit_offline_parallel_hold_reopen_and_stop_keep_the_original_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db
+        .register_project("api", "/work/api", "main", "")
+        .unwrap()
+        .id;
+    let store =
+        JournalStore::new(Arc::new(Mutex::new(db)), project).with_initial(initial_run(project));
+    let mut session = launch();
+    let mut host = HostState {
+        task: "SECRET task".into(),
+        ..Default::default()
+    };
+    let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    let comment = session
+        .execution
+        .pending()
+        .iter()
+        .find(|w| w.src == "bruk.comment")
+        .unwrap()
+        .clone();
+    let gate = session
+        .execution
+        .pending()
+        .iter()
+        .find(|w| w.src == "bruk.gate")
+        .unwrap()
+        .clone();
+    host.row(&comment.id);
+    host.row(&gate.id);
+    let op = journal
+        .dispatch(
+            &session,
+            &host,
+            &comment.id,
+            Destination::new("tracker", "SECRET credential", "SECRET endpoint").unwrap(),
+            &store,
+            &[],
+        )
+        .unwrap();
+    let late = Observation::new("agent.tool", "tool", "unknown")
+        .field("attempt", &comment.id.attempt)
+        .field("operation_id", op.to_string());
+    store.observe("run", &late).unwrap();
+    session
+        .apply(Event::Completed(
+            comment.id.clone(),
+            json!({"output":"SECRET output"}),
+        ))
+        .unwrap();
+    journal
+        .commit(&session, &host, Phase::Paused, &store, &[])
+        .unwrap();
+    assert!(store.observe("run", &late).is_err());
+    let key = gate.gate_id().unwrap();
+    let answer = GateAnswer::Approve {
+        note: Some("SECRET review".into()),
+    };
+    let held = journal.answering(&key, &answer).unwrap();
+    store.commit(&held, &[]).unwrap();
+    let (_, _, before) = unpack(&store.db.lock().unwrap().audit_export("run").unwrap());
+    let decision = before
+        .iter()
+        .find(|e| e["action"] == "gate.answer")
+        .unwrap();
+    assert_eq!(decision["fields"]["choice"], "approve");
+    drop(store);
+    let db = ProjectDatabase::open(&path).unwrap();
+    let mut resumed = db.workflow_journal(project, "run").unwrap().unwrap();
+    let store = JournalStore::new(Arc::new(Mutex::new(db)), project).with_trigger(
+        Actor::new("local", "different-uid", "macos.euid", "os_observed"),
+        "manual",
+    );
+    let mut restored = resumed.checkpoint().restore(&Registry::default()).unwrap();
+    restored
+        .apply(gate.answer_gate(&key, &answer, &[]).unwrap())
+        .unwrap();
+    resumed
+        .commit(&restored, &host, Phase::Running, &store, &[])
+        .unwrap();
+    resumed
+        .commit(&restored, &host, Phase::Stopped, &store, &[])
+        .unwrap();
+    let db = store.db.lock().unwrap();
+    let bytes = db.audit_export("run").unwrap();
+    let (manifest, _, events) = unpack(&bytes);
+    assert_eq!(manifest["state"], "sealed");
+    assert_eq!(manifest["outcome"], "stopped");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["action"] == "gate.answer")
+            .collect::<Vec<_>>(),
+        [decision]
+    );
+    assert!(!String::from_utf8_lossy(&bytes).contains("SECRET"));
+    #[cfg(target_os = "macos")]
+    assert!(
+        db.audit_status("run")
+            .unwrap()
+            .summary
+            .contains("also approved")
+    );
+    assert_eq!(
+        db.conn
+            .query_row("SELECT COUNT(*) FROM audit_delivery", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let target = root.path().join("kept.json");
+    db.save_audit_export("run", &bytes, &target).unwrap();
+    assert!(
+        db.save_audit_export("run", &bytes, &root.path().join("missing/export.json"))
+            .is_err()
+    );
+    assert_eq!(
+        db.conn
+            .query_row("SELECT COUNT(*) FROM audit_exports", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(db.audit_status("run").unwrap().count, events.len() as u64);
+    db.delete_project(project).unwrap();
+    assert!(!db.audit_status("run").unwrap().available);
+    let (after, _, saved) = unpack(&std::fs::read(target).unwrap());
+    assert_eq!(after, manifest);
+    assert_eq!(saved, events);
+}
+
+#[test]
+fn audit_enrollment_delivers_the_exact_signed_file_records_after_restart() {
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("bruk.db");
+    let checkout = root.path().join("linked");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let receiver = crate::storage::delivery::fixture::enroll(&db, &checkout);
+    let project = db
+        .register_project("api", &checkout, "main", "")
+        .unwrap()
+        .id;
+    let store = JournalStore::new(Arc::new(Mutex::new(db)), project)
+        .with_trigger(Actor::new("rule", "7", "intake", "observed"), "intake")
+        .with_requester(Actor::unknown());
+    let session = launch();
+    let mut host = HostState {
+        work_key: Some(WorkKey::new(
+            ProjectSourceId::new("tracker"),
+            WorkKind::Issue,
+            637,
+        )),
+        task: "SECRET task".into(),
+        ..Default::default()
+    };
+    let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    let work = &session.execution.pending()[0];
+    host.row(&work.id);
+    let operation = journal
+        .dispatch(
+            &session,
+            &host,
+            &work.id,
+            Destination::local(work).unwrap(),
+            &store,
+            &[],
+        )
+        .unwrap();
+    let action = |name, outcome| {
+        Observation::new(name, "shell", outcome)
+            .field("operation_id", operation.to_string())
+            .field("attempt", &work.id.attempt)
+    };
+    let candidate = "a".repeat(40);
+    store
+        .observe(
+            "run",
+            &action("shell.result", "failed")
+                .field("command", "SECRET args")
+                .field("exit_code", "1")
+                .field("output", "SECRET output"),
+        )
+        .unwrap();
+    store
+        .observe(
+            "run",
+            &action("git.commit", "confirmed")
+                .field("author_name", "Example Git author")
+                .field("committer_name", "Example committer")
+                .field("candidate_revision", &candidate)
+                .field("git_identity_verification", "self_declared"),
+        )
+        .unwrap();
+    store
+        .observe(
+            "run",
+            &action("git.push.dispatch", "unknown").actor(Actor::unknown()),
+        )
+        .unwrap();
+    journal
+        .commit(&session, &host, Phase::Interrupted, &store, &[])
+        .unwrap();
+    let bytes = store.db.lock().unwrap().audit_export("run").unwrap();
+    let (manifest, _, _) = unpack(&bytes);
+    assert_eq!(manifest["state"], "interrupted");
+    drop(store);
+    let db = ProjectDatabase::open(&path).unwrap();
+    db.record_audit(
+        "run",
+        &action("pr.create", "confirmed")
+            .actor(Actor::new("publisher", "53", "github.com", "authenticated"))
+            .field("pr_head", &candidate)
+            .field("pull_request", "65"),
+    )
+    .unwrap();
+    let bytes = db.audit_export("run").unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("SECRET"));
+    let (_, signed, events) = unpack(&bytes);
+    assert_eq!(events[0]["configuration"], "org@1");
+    assert_eq!(events[0]["fields"]["repository_id"], "42");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["actor"]["kind"] == "rule" && e["fields"]["work_number"] == "637")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["fields"]["author_name"] == "Example Git author")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["actor"]["kind"] == "unknown" && e["outcome"] == "unknown")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["actor"]["kind"] == "publisher" && e["fields"]["pr_head"] == candidate)
+    );
+    assert_eq!(receiver.collect(&db), signed);
+    assert!(receiver.collect(&db).is_empty());
+}
