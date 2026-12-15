@@ -299,6 +299,24 @@ impl Editor {
                         }
                     }
                 } else {
+                    if site.kind == Kind::Invoke
+                        && site.value["src"] == "bruk.shell"
+                        && let Some(inputs) = value["artifacts"]["inputs"].as_object()
+                    {
+                        for (name, spec) in inputs {
+                            if let Some(source) = spec["from"].as_str() {
+                                let mut text = source.to_owned();
+                                Expression::parse(source)
+                                    .map_err(error)?
+                                    .rename_step(&mut text, 0, old, id)
+                                    .map_err(error)?;
+                                if text != source {
+                                    let at = child(&format!("{field}/artifacts/inputs"), name);
+                                    doc = doc.set(&child(&at, "from"), json!(text))?;
+                                }
+                            }
+                        }
+                    }
                     let template = Template::parse(value).map_err(error)?;
                     for (sub, text) in template.rename_step(old, id).map_err(error)? {
                         doc = doc.set(&format!("{field}{sub}"), json!(text))?;

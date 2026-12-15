@@ -49,6 +49,30 @@ impl JournalStore {
 }
 
 impl Store for JournalStore {
+    fn artifact_input(
+        &self,
+        input: factory_workflow_runtime::artifact::Input<'_>,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| "Workflow storage is unavailable")?;
+        let record = db
+            .artifact_version(self.project_id, &input.work.run_id, input.version)
+            .map_err(|_| "Cannot look up artifact")?
+            .filter(|record| {
+                record.name == input.name
+                    && record.invocation.rsplit('/').next() == Some(input.source)
+                    && record.media_type.eq_ignore_ascii_case(input.media_type)
+            })
+            .ok_or("Invalid artifact reference")?;
+        if record.byte_count > input.max_bytes {
+            return Err("Artifact exceeds its size limit");
+        }
+        db.verified_artifact(&record)
+            .map_err(|_| "Cannot verify artifact")
+    }
+
     fn capture_artifact(
         &self,
         artifact: factory_workflow_runtime::artifact::Capture<'_>,

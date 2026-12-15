@@ -1,45 +1,146 @@
-//! Literal shell output declarations. The path is a file name inside an
-//! empty directory provided by the runner for just this invocation.
+//! File contracts are literals in a frozen chart. A source selects one
+//! visible version ID. File bytes never enter the expression evaluator.
+use crate::{chart::child, expressions::Expression};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_FILES: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
 pub struct Artifacts {
-    pub outputs: BTreeMap<String, FileOutput>,
+    pub inputs: BTreeMap<String, FileSpec>,
+    pub outputs: BTreeMap<String, FileSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FileOutput {
+pub struct FileSpec {
     pub path: String,
     pub media_type: String,
     #[serde(default = "default_limit")]
     pub max_bytes: u64,
+    #[serde(default = "required")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Schema>,
 }
 
 fn default_limit() -> u64 {
     MAX_BYTES
 }
 
-impl Artifacts {
-    pub fn output(&self) -> Result<(&str, &FileOutput), &'static str> {
-        let mut entries = self.outputs.iter();
-        let (Some((name, output)), None) = (entries.next(), entries.next()) else {
-            return Err("expected exactly one named file output");
+fn required() -> bool {
+    true
+}
+
+/// A versioned JSON object contract. Only local property types and
+/// required fields are supported. No external schema resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schema {
+    pub version: u32,
+    pub properties: BTreeMap<String, Property>,
+    #[serde(default)]
+    pub required: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Property {
+    pub r#type: JsonType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JsonType {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Object,
+    Array,
+    Null,
+}
+
+impl Schema {
+    fn valid(&self) -> bool {
+        let mut names = BTreeSet::new();
+        self.version > 0
+            && !self.properties.is_empty()
+            && self
+                .required
+                .iter()
+                .all(|key| names.insert(key) && self.properties.contains_key(key))
+    }
+
+    fn accepts(&self, value: &Value) -> bool {
+        let Some(fields) = value.as_object() else {
+            return false;
         };
-        if name.len() > 128 || crate::validate_identifier(name).is_err() {
-            return Err("invalid artifact name");
+        self.required.iter().all(|key| fields.contains_key(key))
+            && self.properties.iter().all(|(key, property)| {
+                fields.get(key).is_none_or(|value| match property.r#type {
+                    JsonType::String => value.is_string(),
+                    JsonType::Integer => value.is_i64() || value.is_u64(),
+                    JsonType::Number => value.is_number(),
+                    JsonType::Boolean => value.is_boolean(),
+                    JsonType::Object => value.is_object(),
+                    JsonType::Array => value.is_array(),
+                    JsonType::Null => value.is_null(),
+                })
+            })
+    }
+}
+
+impl FileSpec {
+    pub fn source(&self) -> Option<(String, String)> {
+        Expression::parse(self.from.as_deref()?)
+            .ok()?
+            .artifact_source()
+    }
+
+    fn json(&self) -> bool {
+        let media = self.media_type.to_ascii_lowercase();
+        media == "application/json" || media.ends_with("+json")
+    }
+
+    pub fn validate_bytes(&self, bytes: &[u8]) -> Result<(), &'static str> {
+        if bytes.len() as u64 > self.max_bytes {
+            return Err("Artifact exceeds its size limit");
         }
-        if output.path.is_empty()
-            || output.path.len() > 255
-            || matches!(output.path.as_str(), "." | "..")
-            || output.path.contains(['/', '\\', ':'])
-            || output.path.chars().any(char::is_control)
+        if self.json() {
+            let value =
+                serde_json::from_slice::<Value>(bytes).map_err(|_| "Invalid JSON artifact")?;
+            if self.schema.as_ref().is_some_and(|s| !s.accepts(&value)) {
+                return Err("Artifact does not match its JSON schema");
+            }
+        } else if self.media_type.to_ascii_lowercase().starts_with("text/") {
+            std::str::from_utf8(bytes).map_err(|_| "Invalid UTF-8 text artifact")?;
+        }
+        Ok(())
+    }
+
+    fn validate(&self, at: &str, input: bool) -> Result<(), String> {
+        if input && self.source().is_none() {
+            return Err(format!(
+                "{at}/from: expected steps.<invocation>.artifacts.<name>"
+            ));
+        }
+        if !input && self.from.is_some() {
+            return Err(format!("{at}/from: only inputs may name a source"));
+        }
+        if self.path.trim().is_empty()
+            || self.path.len() > 255
+            || matches!(self.path.as_str(), "." | "..")
+            || self.path.contains(['/', '\\', ':'])
+            || self.path.chars().any(char::is_control)
         {
-            return Err("expected a single file name within the output directory");
+            return Err(format!("{at}/path: expected a single file name"));
         }
         let token = |s: &str| {
             !s.is_empty()
@@ -47,16 +148,84 @@ impl Artifacts {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
         };
-        if !output
+        if !self
             .media_type
             .split_once('/')
             .is_some_and(|(a, b)| token(a) && token(b))
         {
-            return Err("expected a media type such as application/xml");
+            return Err(format!(
+                "{at}/media_type: expected a media type such as application/xml"
+            ));
         }
-        if !(1..=MAX_BYTES).contains(&output.max_bytes) {
-            return Err("expected max_bytes between 1 and 8388608");
+        if !(1..=MAX_BYTES).contains(&self.max_bytes) {
+            return Err(format!(
+                "{at}/max_bytes: expected an integer between 1 and {MAX_BYTES}"
+            ));
         }
-        Ok((name, output))
+        if self
+            .schema
+            .as_ref()
+            .is_some_and(|s| !self.json() || !s.valid())
+        {
+            return Err(format!(
+                "{at}/schema: expected a positive JSON schema version, typed properties and distinct required property names"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Artifacts {
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        // Serde also accepts positional sequences for structs. The editor and
+        // source diagnostics address named fields, so require mappings here.
+        if !value.is_object() {
+            return Err("/artifacts: expected named input and output mappings".into());
+        }
+        let mut spec = serde_json::from_value::<Self>(value.clone()).map_err(|_| {
+            for group in ["inputs", "outputs"] {
+                if let Some(entries) = value[group].as_object() {
+                    for (name, file) in entries {
+                        if serde_json::from_value::<FileSpec>(file.clone()).is_err() {
+                            let at = child(&format!("/artifacts/{group}"), name);
+                            return format!("{at}: expected a file with path, media_type and valid optional fields");
+                        }
+                    }
+                }
+            }
+            "/artifacts: expected named input and output mappings".into()
+        })?;
+        for (group, files) in [("inputs", &mut spec.inputs), ("outputs", &mut spec.outputs)] {
+            let base = format!("/artifacts/{group}");
+            if files.len() > MAX_FILES {
+                return Err(format!("{base}: too many artifacts (maximum {MAX_FILES})"));
+            }
+            let mut paths = BTreeSet::new();
+            for (name, file) in files {
+                let at = child(&base, name);
+                let raw = &value[group][name];
+                if !raw.is_object() {
+                    return Err(format!("{at}: expected a file mapping"));
+                }
+                if name.len() > 128 || crate::validate_identifier(name).is_err() {
+                    return Err(format!("{at}: invalid artifact name"));
+                }
+                file.validate(&at, group == "inputs")?;
+                if let Some(schema) = &mut file.schema {
+                    if !raw["schema"]["properties"]
+                        .as_object()
+                        .is_some_and(|props| props.values().all(Value::is_object))
+                    {
+                        return Err(format!("{at}/schema: expected named property mappings"));
+                    }
+                    // Required properties form a set when comparing contracts.
+                    schema.required.sort_unstable();
+                }
+                if !paths.insert(file.path.to_lowercase()) {
+                    return Err(format!("{at}/path: duplicate artifact path"));
+                }
+            }
+        }
+        Ok(spec)
     }
 }

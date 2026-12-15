@@ -278,3 +278,94 @@ states:
     view.validate().unwrap();
     assert_eq!(view.warnings[0].pointer, "/states/end/invoke/input/prompt");
 }
+
+#[test]
+fn artifact_contracts_are_checked_at_the_declaration_or_use_site() {
+    let source = r#"
+id: files
+initial: write
+states:
+  write:
+    invoke:
+      id: produce
+      src: bruk.shell
+      input:
+        command: writer
+        artifacts:
+          outputs:
+            data: {path: out, media_type: application/json, schema: {version: 1, properties: {status: {type: string}}}}
+      onDone: {target: read}
+  read:
+    invoke:
+      id: consume
+      src: bruk.shell
+      input:
+        command: reader
+        artifacts:
+          inputs:
+            item: {from: steps.produce.artifacts.data, path: in, media_type: application/json, schema: {version: 1, properties: {status: {type: string}}}}
+      onDone: {target: done}
+  done: {type: final}
+"#;
+    let registry = Registry::default();
+    let check = |s: &str| Projection::build(&Document::parse(s).unwrap(), &registry);
+    check(source).validate().unwrap();
+    let reordered = source
+        .replace("properties: {status: {type: string}}", "properties: {status: {type: string}, count: {type: integer}}, required: [status, count]")
+        .replacen("[status, count]", "[count, status]", 1);
+    check(&reordered).validate().unwrap();
+    for (broken, suffix) in [
+        (source.replace("{path: out, media_type: application/json, schema: {version: 1, properties: {status: {type: string}}}}", "[out, application/json]"), "/outputs/data"),
+        (source.replacen("{type: string}", "[string]", 1), "/outputs/data/schema"),
+        (source.replace("steps.produce", "steps.unknown"), "/item/from"),
+        (source.replace("artifacts.data", "artifacts.absent"), "/item/from"),
+        (source.replace("steps.produce.artifacts.data", "context.forged"), "/item/from"),
+        (source.replace("steps.produce.artifacts.data", "steps.produce.artifacts.data ?? 'id'"), "/item/from"),
+        (source.replacen("version: 1", "version: 2", 1), "/item/from"),
+        (source.replace("path: in", "path: ../in"), "/item/path"),
+        (source.replacen("application/json", "text/markdown", 1), "/data/schema"),
+        (source.replace("item: {from", "other: {path: IN, media_type: application/json, from: steps.produce.artifacts.data}\n            item: {from"), "/other/path"),
+    ] {
+        let view = check(&broken);
+        assert!(view.errors.iter().any(|e| e.pointer.ends_with(suffix) && e.line > 1), "{suffix}: {:#?}", view.errors);
+    }
+    let duplicate = source.replace("data: {path:", "data: {}\n            data: {path:");
+    let err = Document::parse(&duplicate).unwrap_err();
+    assert!(err.pointer.ends_with("/outputs/data"));
+    assert!(err.message.contains("duplicate"));
+}
+
+#[test]
+fn an_artifact_binding_cannot_cross_parallel_regions_before_the_join() {
+    let doc = Document::parse(r#"
+id: regions
+initial: split
+states:
+  split:
+    type: parallel
+    states:
+      one:
+        invoke:
+          id: write
+          src: bruk.shell
+          input:
+            command: writer
+            artifacts: {outputs: {plan: {path: plan, media_type: text/markdown}}}
+      two:
+        invoke:
+          id: read
+          src: bruk.shell
+          input:
+            command: reader
+            artifacts: {inputs: {plan: {path: plan, media_type: text/markdown, from: steps.write.artifacts.plan}}}
+"#).unwrap();
+    let view = Projection::build(&doc, &Registry::default());
+    assert!(
+        view.errors
+            .iter()
+            .any(|d| d.message.contains("before the join")
+                && d.pointer.ends_with("/inputs/plan/from")),
+        "{:?}",
+        view.errors
+    );
+}

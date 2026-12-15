@@ -17,6 +17,15 @@ pub struct Capture<'a> {
     pub snapshot_sha256: Option<&'a str>,
 }
 
+pub struct Input<'a> {
+    pub work: &'a WorkId,
+    pub version: &'a str,
+    pub source: &'a str,
+    pub name: &'a str,
+    pub media_type: &'a str,
+    pub max_bytes: u64,
+}
+
 /// Pin the parent before running a command. Neither a link in the output
 /// slot nor a later replacement of its parent can redirect a read.
 pub struct Directory(File);
@@ -50,10 +59,21 @@ impl Directory {
     }
 
     pub fn read(&self, name: &str, limit: u64) -> Result<Vec<u8>, &'static str> {
+        self.read_optional(name, limit)?
+            .ok_or("Required artifact is missing")
+    }
+
+    pub fn read_optional(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>, &'static str> {
         const INVALID: &str = "Artifact must be a regular, unlinked file";
         const LARGE: &str = "Artifact exceeds its size limit";
         const READ: &str = "Cannot read artifact";
         let name = filename(name).map_err(|_| INVALID)?;
+        match at::stat(&self.0, name, at::FollowSymlinks::No) {
+            Ok(meta) if !meta.is_file() => return Err(INVALID),
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(READ),
+        }
         let mut options = at::OpenOptions::new();
         options
             .read(true)
@@ -90,7 +110,7 @@ impl Directory {
         {
             return Err("Artifact changed while reading");
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     /// Hold through reservation and publication. Closing the directory

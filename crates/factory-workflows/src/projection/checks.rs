@@ -1,6 +1,7 @@
 use super::{Projection, StateKind};
 use crate::{
     NodePath,
+    artifacts::Artifacts,
     chart::{Document, child},
     expressions::{Expression, Template},
     registry::{Descriptor, Kind, Operation, Registry, Site, helpers::Action, parameter_port},
@@ -14,6 +15,7 @@ impl Projection {
     pub(super) fn check(&mut self, doc: &Document, registry: &Registry, sites: &[Site<'_>]) {
         let mut declarations = BTreeMap::new();
         let mut descriptors = BTreeMap::new();
+        let mut artifacts = BTreeMap::new();
         for site in sites.iter().filter(|s| s.kind == Kind::Invoke) {
             let Some(id) = site.value["id"].as_str() else {
                 continue;
@@ -27,6 +29,12 @@ impl Projection {
             let src = site.value["src"].as_str().unwrap_or_default();
             if let Ok(descriptor) = registry.resolve(src) {
                 descriptors.insert(id, descriptor);
+                if descriptor.operation == Operation::Shell
+                    && let Some(raw) = site.value["input"].get("artifacts")
+                    && let Ok(spec) = Artifacts::parse(raw)
+                {
+                    artifacts.insert(id, spec);
+                }
             }
         }
         let guaranteed = self.guaranteed_results();
@@ -42,6 +50,7 @@ impl Projection {
         let reads = Reads {
             doc,
             descriptors,
+            artifacts,
             guaranteed,
         };
         for site in sites {
@@ -61,7 +70,10 @@ impl Projection {
                     }
                     continue;
                 }
-                Kind::Invoke => ("/input", &site.value["input"]),
+                Kind::Invoke => {
+                    reads.check_artifacts(self, site);
+                    ("/input", &site.value["input"])
+                }
                 Kind::Action => ("/params/value", &site.value["params"]["value"]),
                 Kind::Output => ("", site.value),
                 _ => continue,
@@ -198,10 +210,64 @@ fn region<'a>(parallel: &NodePath, path: &'a NodePath) -> Option<&'a str> {
 struct Reads<'a> {
     doc: &'a Document,
     descriptors: BTreeMap<&'a str, &'a Descriptor>,
+    artifacts: BTreeMap<&'a str, Artifacts>,
     guaranteed: Guaranteed,
 }
 
 impl Reads<'_> {
+    fn check_artifacts(&self, view: &mut Projection, site: &Site<'_>) {
+        let Some(id) = site.value["id"].as_str() else {
+            return;
+        };
+        let Some(files) = self.artifacts.get(id) else {
+            return;
+        };
+        for (name, input) in &files.inputs {
+            let Some((step, output)) = input.source() else {
+                continue;
+            };
+            let at = format!("{}/input/artifacts/inputs/{name}/from", site.pointer);
+            let path = [
+                "steps".into(),
+                step.clone(),
+                "artifacts".into(),
+                output.clone(),
+            ];
+            self.check(view, site, &at, &path);
+            let Some(source) = self
+                .artifacts
+                .get(step.as_str())
+                .and_then(|s| s.outputs.get(&output))
+            else {
+                if self
+                    .descriptors
+                    .get(step.as_str())
+                    .is_some_and(|d| d.operation != Operation::Shell)
+                {
+                    view.errors.push(
+                        self.doc
+                            .diagnostic(&at, "Source has no declared artifact output"),
+                    );
+                }
+                continue;
+            };
+            if !input.media_type.eq_ignore_ascii_case(&source.media_type) {
+                view.errors.push(
+                    self.doc
+                        .diagnostic(&at, "Incompatible artifact media types"),
+                );
+            }
+            if let (Some(a), Some(b)) = (&input.schema, &source.schema)
+                && a != b
+            {
+                view.errors.push(
+                    self.doc
+                        .diagnostic(&at, "Incompatible artifact schemas or versions"),
+                );
+            }
+        }
+    }
+
     fn check(
         &self,
         view: &mut Projection,
@@ -284,6 +350,21 @@ impl Reads<'_> {
         };
         let descriptor = self.descriptors.get(id)?;
         let field = rest.first()?;
+        if field == "artifacts" && descriptor.operation == Operation::Shell && rest.len() > 1 {
+            if rest.len() != 2
+                || !self
+                    .artifacts
+                    .get(id)
+                    .is_some_and(|f| f.outputs.contains_key(&rest[1]))
+            {
+                view.errors.push(self.doc.diagnostic(
+                    at,
+                    "Expected a declared artifact version on this invocation",
+                ));
+                return None;
+            }
+            return Some(Type::Text);
+        }
         let Some(port) = descriptor.outputs.get(field) else {
             if matches!(descriptor.operation, Operation::Composite(_)) {
                 view.errors.push(

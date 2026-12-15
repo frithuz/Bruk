@@ -121,12 +121,32 @@ impl ProjectDatabase {
             .artifact_version(project, run, version)?
             .filter(|_| valid_id(version))
             .ok_or(Artifact(INVALID))?;
-        let dir = Directory::open(&self.artifacts_dir()?).map_err(storage_error)?;
-        let bytes = dir.read(version, record.byte_count).map_err(Artifact)?;
+        self.verified_artifact(&record)?
+            .ok_or(Artifact("Required artifact is missing"))
+    }
+
+    pub(super) fn verified_artifact(
+        &self,
+        record: &ArtifactVersion,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        if !valid_id(&record.version_id) {
+            return Err(Artifact(INVALID));
+        }
+        let dir = match Directory::open(&self.artifacts_dir()?) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(storage_error(e)),
+        };
+        let Some(bytes) = dir
+            .read_optional(&record.version_id, record.byte_count)
+            .map_err(Artifact)?
+        else {
+            return Ok(None);
+        };
         if bytes.len() as u64 != record.byte_count || sha256(&bytes) != record.sha256 {
             return Err(Artifact(INVALID));
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     pub(super) fn capture_artifact(

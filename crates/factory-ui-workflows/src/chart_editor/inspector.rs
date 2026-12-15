@@ -230,6 +230,9 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
             }
             let mut heading = false;
             for (name, arg) in &d.inputs {
+                if d.operation == Operation::Shell && name == "artifacts" {
+                    continue;
+                }
                 if module
                     .as_ref()
                     .is_some_and(|info| info.schema.field(name).is_some())
@@ -266,6 +269,9 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
                 if inputs.get(name).is_some() && !arg.port.required {
                     body = body.child(remove(&at, "Unset argument"));
                 }
+            }
+            if d.operation == Operation::Shell {
+                body = body.child(artifacts(editor, site, &child(&input, "artifacts")));
             }
             if !d.outputs.is_empty() {
                 body = body.child(title("Outputs"));
@@ -312,4 +318,146 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
     }
     body.child(remove(pointer, "Remove invocation"))
         .into_element()
+}
+
+fn artifacts(editor: &Editor, site: &Site<'_>, at: &str) -> AnyElement {
+    let mut body = view().gap(px(6.)).child(title("Local files"));
+    for (kind, heading, variable, hint, add) in [
+        (
+            "outputs",
+            "Output files",
+            "BRUK_OUTPUT_DIR",
+            "Output name",
+            "Add output file",
+        ),
+        (
+            "inputs",
+            "Input files",
+            "BRUK_INPUT_DIR",
+            "Input name",
+            "Add input file",
+        ),
+    ] {
+        let base = child(at, kind);
+        body = body.child(label(format!("{heading} · ${variable}")));
+        if let Some(files) = site.value["input"]["artifacts"][kind].as_object() {
+            for (name, spec) in files {
+                let file = child(&base, name);
+                let mut group = view().gap(px(6.)).child(title(name));
+                if kind == "inputs" {
+                    group = group
+                        .child(artifact_picker(editor, site, &file))
+                        .child(field(editor, &child(&file, "from"), "Source", Type::Text));
+                }
+                group = group
+                    .child(field(
+                        editor,
+                        &child(&file, "path"),
+                        "File name",
+                        Type::Text,
+                    ))
+                    .child(field(
+                        editor,
+                        &child(&file, "media_type"),
+                        "Media type",
+                        Type::Text,
+                    ))
+                    .child(toggle(
+                        &child(&file, "required"),
+                        "Required",
+                        Some(spec["required"].as_bool().unwrap_or(true)),
+                    ))
+                    .child(field(
+                        editor,
+                        &child(&file, "max_bytes"),
+                        "Maximum bytes (default 8388608)",
+                        Type::Integer,
+                    ));
+                if spec.get("max_bytes").is_some() {
+                    group =
+                        group.child(remove(&child(&file, "max_bytes"), "Use default size limit"));
+                }
+                if spec.get("schema").is_some()
+                    || spec["media_type"]
+                        .as_str()
+                        .is_some_and(|m| m.to_ascii_lowercase().ends_with("json"))
+                {
+                    group = group.child(field(
+                        editor,
+                        &child(&file, "schema"),
+                        "JSON schema (optional)",
+                        Type::Json,
+                    ));
+                    if spec.get("schema").is_some() {
+                        group = group.child(remove(&child(&file, "schema"), "Remove schema"));
+                    }
+                }
+                body = body.child(group.child(remove(&file, "Remove file")));
+            }
+        }
+        let name = signal(String::new());
+        body = body
+            .child(draft(&format!("wfe-file-name{base}"), hint, name))
+            .child(action(&format!("wfe-file-add{base}"), add, move || {
+                model::edit(|editor| {
+                    let name = name.get();
+                    let ptr = child(&base, &name);
+                    if factory_workflows::validate_identifier(&name).is_err()
+                        || editor.document().authored().pointer(&ptr).is_some()
+                    {
+                        return Err(editor.document().diagnostic(
+                            &ptr,
+                            "Choose a distinct file name using lowercase letters, digits, _ or -",
+                        ));
+                    }
+                    let mut file = json!({"path": name, "media_type": "application/octet-stream"});
+                    if kind == "inputs" {
+                        file["from"] = json!("");
+                    }
+                    editor.set(&ptr, file)
+                })
+            }));
+    }
+    body.into_element()
+}
+
+fn artifact_picker(editor: &Editor, site: &Site<'_>, file: &str) -> AnyElement {
+    let mut types = BTreeMap::new();
+    let mut options = Vec::new();
+    for other in sites(editor.document().machine()) {
+        if other.kind != Kind::Invoke
+            || other.pointer == site.pointer
+            || other.value["src"] != "bruk.shell"
+        {
+            continue;
+        }
+        let (Some(id), Some(outputs)) = (
+            other.value["id"].as_str(),
+            other.value["input"]["artifacts"]["outputs"].as_object(),
+        ) else {
+            continue;
+        };
+        for (name, output) in outputs {
+            let Some(media) = output["media_type"].as_str() else {
+                continue;
+            };
+            let source = format!("steps[{}].artifacts[{}]", json!(id), json!(name));
+            types.insert(source.clone(), media.to_owned());
+            options.push((source, format!("{id}.{name} · {media}")));
+        }
+    }
+    let at = file.to_owned();
+    regions::picker(
+        &format!("wfe-file-source{file}"),
+        "Choose an output file",
+        options,
+        move |source| {
+            model::edit(|e| {
+                e.edit(|doc| {
+                    doc.set(&child(&at, "from"), json!(source))?
+                        .set(&child(&at, "media_type"), json!(types[source]))
+                })
+            })
+        },
+    )
 }

@@ -802,3 +802,79 @@ states:
     assert_eq!(args["prompt"], "Review the changes.\nApprove this build?");
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn shell_file_contracts_round_trip_through_canvas_yaml_save_and_export() {
+    let fixture = Fixture::new(
+        r#"id: ship
+initial: check
+states:
+  check:
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: 'printf ok > "$BRUK_OUTPUT_DIR/report"'}
+      onDone: {target: inspect}
+  inspect:
+    invoke:
+      id: inspect
+      src: bruk.shell
+      input: {command: 'test -s "$BRUK_INPUT_DIR/copy"'}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
+    let mut app = fixture.start();
+    app.press("id:wfe-state-check").unwrap();
+    let outputs = "/states/check/invoke/input/artifacts/outputs";
+    app.type_text(&format!("id:wfe-file-name{outputs}"), "report")
+        .unwrap();
+    app.press(&format!("id:wfe-file-add{outputs}")).unwrap();
+    let media = format!("id:wfe-field{outputs}/report/media_type");
+    app.clear(&media).unwrap();
+    app.type_text(&media, "text/markdown").unwrap();
+    app.press("id:wfe-apply").unwrap();
+    app.press("id:wfe-state-inspect").unwrap();
+    let inputs = "/states/inspect/invoke/input/artifacts/inputs";
+    app.type_text(&format!("id:wfe-file-name{inputs}"), "copy")
+        .unwrap();
+    app.press(&format!("id:wfe-file-add{inputs}")).unwrap();
+    app.press(&format!("id:wfe-file-source{inputs}/copy"))
+        .unwrap();
+    app.press("text:check.report · text/markdown").unwrap();
+    app.press(&format!("id:wfe-toggle{inputs}/copy/required"))
+        .unwrap();
+    app.press("id:wfe-toggle-source").unwrap();
+    app.wait_for("id:wfe-yaml").unwrap();
+    let yaml = app
+        .screen()
+        .input_text("id:wfe-yaml")
+        .unwrap()
+        .unwrap()
+        .to_owned();
+    assert!(yaml.contains("text/markdown"), "{yaml}");
+    app.clear("id:wfe-yaml").unwrap();
+    app.type_text("id:wfe-yaml", &yaml.replace("text/markdown", "text/plain"))
+        .unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    let doc = fixture.read();
+    let spec = doc.authored().pointer(&format!("{inputs}/copy")).unwrap();
+    assert_eq!(spec["media_type"], "text/plain");
+    assert_eq!(spec["required"], false);
+    assert_eq!(spec["from"], r#"steps["check"].artifacts["report"]"#);
+    drop(app);
+    let mut app = fixture.start();
+    let export = fixture.db.with_file_name("ship.json");
+    app.on_pick_save_path(Some(export.clone())).unwrap();
+    app.press("id:wfe-header-export").unwrap();
+    app.press("id:wfe-export-full").unwrap();
+    app.wait_for("Exported workflow JSON").unwrap();
+    let bytes = fs::read_to_string(export).unwrap();
+    assert!(!bytes.contains(fixture._temp.path().to_str().unwrap()));
+    assert!(!bytes.contains("artifact_versions"));
+    assert_eq!(
+        &serde_json::from_str::<serde_json::Value>(&bytes).unwrap(),
+        doc.authored()
+    );
+}

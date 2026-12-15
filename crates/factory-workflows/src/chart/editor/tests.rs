@@ -224,3 +224,52 @@ fn appending_a_second_invocation_keeps_the_first_invocation_comments_and_notes()
         "bruk.gate"
     );
 }
+
+#[test]
+fn editing_and_renaming_file_declarations_leaves_frozen_versions_unchanged() {
+    let tmp = tempdir().unwrap();
+    let cat = catalog(tmp.path());
+    let mut editor = Editor::open(cat.workflow("build").unwrap(), &cat.registry);
+    editor
+        .set(
+            "/states/build/invoke/input/artifacts/outputs/report",
+            json!({"path":"report.json","media_type":"application/json","max_bytes":1234}),
+        )
+        .unwrap();
+    editor.set("/states/ok", json!({"invoke":{"id":"inspect","src":"bruk.shell","input":{
+        "command":"verify", "artifacts":{"inputs":{"data":{"path":"in","from":"steps.compile.artifacts.report","media_type":"application/json"}}}
+    },"onDone":{"target":"failed"}}})).unwrap();
+    editor
+        .rename_invocation("/states/build/invoke", "check")
+        .unwrap();
+    assert!(editor.errors().is_empty(), "{:?}", editor.errors());
+    assert_eq!(
+        editor.document().machine()["states"]["ok"]["invoke"]["input"]["artifacts"]["inputs"]["data"]
+            ["from"],
+        "steps.check.artifacts.report"
+    );
+    editor
+        .save(tmp.path(), &cat, DefinitionKind::Workflow)
+        .unwrap();
+    let saved = catalog(tmp.path());
+    let frozen = saved.freeze("build").unwrap();
+    editor
+        .replace_source(&editor.source().replace("1234", "5678"))
+        .unwrap();
+    editor
+        .save(tmp.path(), &saved, DefinitionKind::Workflow)
+        .unwrap();
+    let changed = catalog(tmp.path());
+    assert_ne!(frozen.digest, changed.freeze("build").unwrap().digest);
+    let run = frozen
+        .registry(&changed.registry)
+        .unwrap()
+        .compile(&frozen.workflow.document().unwrap())
+        .unwrap()
+        .start("run", json!({}), 0)
+        .unwrap();
+    assert_eq!(
+        run.pending()[0].input["artifacts"]["outputs"]["report"]["max_bytes"],
+        1234
+    );
+}

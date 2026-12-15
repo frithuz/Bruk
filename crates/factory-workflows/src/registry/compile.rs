@@ -162,6 +162,16 @@ impl Registry {
                 descriptor
                     .validate(&input, trusted)
                     .map_err(|e| format!("/input{e}"))?;
+                let mut files = Vec::new();
+                if descriptor.operation == super::Operation::Shell
+                    && let Some(raw) = input.get("artifacts")
+                {
+                    for (name, file) in crate::artifacts::Artifacts::parse(raw)?.inputs {
+                        if let Some((step, output)) = file.source() {
+                            files.push((name, step, output));
+                        }
+                    }
+                }
                 let template = Template::parse(&input).map_err(|e| {
                     if e.starts_with('/') {
                         format!("/input{e}")
@@ -173,10 +183,20 @@ impl Registry {
                 let at = format!("{ptr}/input");
                 node["input"] = code(&at);
                 bindings.expr(at.clone(), move |ctx, event, _| {
-                    template
-                        .evaluate(&scope.read(ctx, event))
+                    let visible = scope.read(ctx, event);
+                    let mut args = template
+                        .evaluate(&visible)
                         .and_then(|v| descriptor.bind(v))
-                        .map_err(|e| format!("{at}: {e}"))
+                        .map_err(|e| format!("{at}: {e}"))?;
+                    // Persist only visible IDs in pending work. A skipped step
+                    // is handled by invoke.onError at dispatch, not as a
+                    // template evaluation error in the statechart.
+                    for (name, step, output) in &files {
+                        if let Some(id) = visible["steps"][step]["artifacts"][output].as_str() {
+                            args["artifact_versions"][name] = json!(id);
+                        }
+                    }
+                    Ok(args)
                 });
             }
             Kind::Output => {

@@ -190,9 +190,16 @@ fn run_shell_step(
     let mut area = step
         .artifacts
         .as_ref()
+        .filter(|spec| !spec.outputs.is_empty())
         .map(super::artifacts::OutputArea::new)
         .transpose()?;
     let mut command = command;
+    if let Some(inputs) = input
+        .machine
+        .and_then(|(_, dispatch)| dispatch.inputs.as_ref())
+    {
+        command = super::artifacts::expose(env, command, "BRUK_INPUT_DIR", inputs);
+    }
     if audit.is_some() || area.is_some() {
         let dispatch =
             super::revision::capture(env, Observation::new("shell.dispatch", "shell", "unknown"));
@@ -343,8 +350,8 @@ fn run_shell_step(
     if env.control.is_stopped() {
         return Err(RunnerError::Stopped);
     }
-    if let Some((key, version)) = artifact? {
-        outputs.insert(key, version);
+    if let Some(versions) = artifact? {
+        outputs.extend(versions);
     }
     Ok(StepOutput {
         capture: StepOutputCapture {

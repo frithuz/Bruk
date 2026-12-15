@@ -188,12 +188,7 @@ impl Descriptor {
         match &self.operation {
             Operation::Shell => {
                 if let Some(value) = values.get("artifacts") {
-                    let spec: crate::artifacts::Artifacts = serde_json::from_value(value.clone())
-                        .map_err(
-                        |_| "/artifacts: expected named outputs with path and media_type",
-                    )?;
-                    spec.output()
-                        .map_err(|e| format!("/artifacts/outputs: {e}"))?;
+                    crate::artifacts::Artifacts::parse(value)?;
                 }
                 if let Some(env) = values.get("env") {
                     for (name, value) in env.as_object().ok_or("/env: expected an object")? {

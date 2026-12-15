@@ -21,7 +21,7 @@ use crate::{RunControlHandle, RunnerError, RunnerEvent, WorkflowRunRequest, git:
 
 mod agent;
 mod approval_gate;
-mod artifacts;
+pub(crate) mod artifacts;
 mod audit;
 
 mod issue;
@@ -200,6 +200,7 @@ pub(crate) struct LaneScope {
 pub(crate) struct StepDispatch {
     pub(crate) id: factory_module_api::verification::OperationId,
     pub(crate) module: Option<factory_module_api::ModuleId>,
+    pub(crate) inputs: Option<tempfile::TempDir>,
 }
 
 /// What a step runs as besides its definition, as the runner gives it from where the run is in its

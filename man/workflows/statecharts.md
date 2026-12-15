@@ -149,6 +149,108 @@ allows 4,096 operations across its fields. Parsing and evaluation each have a 1 
 Keep complex rules, large transformations and external calls in a registered operation.
 Expressions cannot run scripts, call the host or loop.
 
+## Local file artifacts
+
+Choose a shell invocation on the canvas. In **Details → Local files**, enter a logical name such
+as `report` and choose **Add output file**. Set the file name and media type. On a later shell
+invocation, choose **Add input file**, then **Choose an output file** to bind a producer.
+The picker fills in its media type. The input can use a different file name. Switch to YAML to
+see the same declarations. Saving and exporting a definition keeps those declarations. The files,
+version IDs and temporary directories belong to a run.
+
+This example preserves a Markdown plan and a JSON test report when the test exits with code 7.
+The second command checks both files. The optional binary log was never written, so the command
+sees no log file.
+
+```yaml
+id: local-files
+initial: test
+states:
+  test:
+    invoke:
+      id: check
+      src: bruk.shell
+      input:
+        command: |
+          printf '# Plan\n' > "$BRUK_OUTPUT_DIR/plan.md"
+          printf '{"passed":false}' > "$BRUK_OUTPUT_DIR/report.json"
+          exit 7
+        artifacts:
+          outputs:
+            plan: {path: plan.md, media_type: text/markdown}
+            report:
+              path: report.json
+              media_type: application/json
+              max_bytes: 4096
+              schema:
+                version: 1
+                properties: {passed: {type: boolean}}
+                required: [passed]
+            log: {path: log.bin, media_type: application/octet-stream, required: false}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 7}}
+          target: inspect
+        - target: failed
+      onError: {target: failed}
+  inspect:
+    invoke:
+      id: read_files
+      src: bruk.shell
+      input:
+        artifacts:
+          inputs:
+            plan: {from: steps.check.artifacts.plan, path: plan.md, media_type: text/markdown}
+            result: {from: steps.check.artifacts.report, path: result.json, media_type: application/json}
+            log: {from: steps.check.artifacts.log, path: log.bin, media_type: application/octet-stream, required: false}
+        command: |
+          test -s "$BRUK_INPUT_DIR/plan.md" &&
+          test -s "$BRUK_INPUT_DIR/result.json" &&
+          test ! -e "$BRUK_INPUT_DIR/log.bin"
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - target: failed
+      onError: {target: failed}
+  failed:
+    invoke: {id: failed, src: bruk.fail, input: {message: "Check the local files."}}
+  done: {type: final}
+```
+
+To try a binary log, add `printf '\000\377' > "$BRUK_OUTPUT_DIR/log.bin"` before `exit 7`
+and change the last test from `test ! -e` to `test -s`.
+
+Write each output to one file directly under `$BRUK_OUTPUT_DIR`. Read input copies under
+`$BRUK_INPUT_DIR`. Use up to 16 files in each direction. Give each a distinct name and file
+name within its group. Names use lowercase letters, digits, underscores and hyphens. Use a
+single file name for `path`. Directories and links are rejected. Each file has an 8 MiB limit.
+Set `max_bytes` to a smaller positive integer to tighten it.
+
+An input's `from` is a direct reference in the same machine. Use
+`steps["run-tests"].artifacts.report` for a hyphenated invocation ID. The usual parallel
+visibility rules apply. In expressions, `steps.check.artifacts.report` is an opaque version ID.
+Use `exists(steps.check.artifacts.log)` to check presence. The declaration gives neither
+expressions nor telemetry access to the file's fields. Files stay local. Shell commands still
+run with normal shell access and anything printed goes to the transcript.
+
+Files are required by default. Set `required: false` separately on the output and input to
+allow absence. A missing required input, including one skipped on a branch, takes `onError`
+before the command starts. Bruk checks outputs before `onDone` even for a nonzero exit.
+An unreadable, oversized or invalid file takes `onError`, including an optional file that
+exists but fails verification. Handle retry or recovery in the chart.
+
+Use `text/markdown` for a UTF-8 plan and `application/octet-stream` for arbitrary bytes.
+Bruk checks JSON syntax for `application/json` and media types ending in `+json`. An optional
+`schema` checks a JSON object. Give it a positive integer `version` and named `properties` of
+type `string`, `integer`, `number`, `boolean`, `"null"`, `array` or `object`. List any mandatory
+properties in `required`. Extra properties are allowed. The producer and consumer must agree
+on media type and, when both declare a schema, on that schema and version.
+
+To check the example offline in [Bruk Help](../agents/bruk-help.md), get
+`manual/workflows/statecharts/local-files` with `get_example` and pass its YAML to
+`validate_workflow`. Try replacing `steps.check.artifacts.report` with
+`steps.check.artifacts.plan` on the JSON input. Validation reports the incompatible media
+type at `from`. Change it back to validate successfully. Validation reads no run files.
+
 ## Failure and bounded retries
 
 This command deliberately exits with code 1. Try changing it to 0. Both are completed processes

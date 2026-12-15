@@ -107,6 +107,24 @@ impl Expression {
         refs
     }
 
+    /// An artifact source is exactly one literal selector. A transformation,
+    /// fallback or data supplied by the workflow cannot stand in for the ID.
+    pub(crate) fn artifact_source(&self) -> Option<(String, String)> {
+        let Node::Path(path) = &self.node else {
+            return None;
+        };
+        let [
+            Key::Field(root),
+            Key::Field(step),
+            Key::Field(field),
+            Key::Field(name),
+        ] = path.as_slice()
+        else {
+            return None;
+        };
+        (root == "steps" && field == "artifacts").then(|| (step.clone(), name.clone()))
+    }
+
     fn collect(&self, refs: &mut Vec<Vec<String>>) {
         match &self.node {
             Node::Path(path) => refs.push(

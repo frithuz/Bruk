@@ -82,6 +82,7 @@ fn run(root: &Path, repo: &Path, yaml: &str) -> (ProjectDatabase, Session) {
         let event = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let diagnostic = format!("{event:?}");
         assert!(!diagnostic.contains("bruk-output-"), "{diagnostic}");
+        assert!(!diagnostic.contains("bruk-input-"), "{diagnostic}");
         assert!(!diagnostic.contains("PRIVATE-REPORT"), "{diagnostic}");
         if let RunnerEvent::RunFinished { status, error, .. } = event {
             assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
@@ -210,4 +211,105 @@ states:
     assert_eq!(result["stdout"], "diagnostic");
     assert!(result.get("artifacts").is_none());
     assert!(!db.profile().unwrap().home().artifacts_dir().exists());
+}
+
+fn manual() -> String {
+    include_str!("../../../../../man/workflows/statecharts.md")
+        .split_once("```yaml\nid: local-files\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .map(|(source, _)| format!("id: fix\n{source}"))
+        .unwrap()
+}
+
+#[test]
+fn manual_file_example_validates_before_dispatch_and_keeps_skipped_optional_files_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, repo) = repo_with_origin(temp.path());
+    let (db, session) = run(temp.path(), &repo, &manual());
+    let history = session.execution.history();
+    let VisitResult::Completed(check) = &history[0].result else {
+        panic!("{history:?}")
+    };
+    assert_eq!(check["exit_code"], 7);
+    assert!(check["artifacts"].get("log").is_none());
+    assert_eq!(history[1].work.invoke_id, "read_files");
+    let bound = &history[1].work.input["artifact_versions"];
+    assert_eq!(bound["result"], check["artifacts"]["report"]);
+    assert_eq!(bound["plan"], check["artifacts"]["plan"]);
+    assert!(bound.get("log").is_none());
+    assert_eq!(
+        db.read_artifact(1, "run-tools", bound["result"].as_str().unwrap())
+            .unwrap(),
+        br#"{"passed":false}"#
+    );
+    assert_eq!(
+        fs::read_dir(db.profile().unwrap().home().artifacts_dir())
+            .unwrap()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn invalid_json_reports_and_schema_mismatches_take_on_error_even_after_nonzero_exit() {
+    for (text, message) in [
+        ("{", "Invalid JSON"),
+        (r#"{"passed":"false"}"#, "schema"),
+        ("{}", "schema"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, repo) = repo_with_origin(temp.path());
+        let yaml = manual()
+            .replace(r#"{"passed":false}"#, text)
+            .replace("onError: {target: failed}", "onError: {target: done}");
+        let (_, session) = run(temp.path(), &repo, &yaml);
+        let history = session.execution.history();
+        assert_eq!(history.len(), 1);
+        let VisitResult::Failed(error) = &history[0].result else {
+            panic!("{history:?}")
+        };
+        assert!(error["message"].as_str().unwrap().contains(message));
+        assert!(session.execution.context()["steps"].get("check").is_none());
+    }
+}
+
+#[test]
+fn required_skipped_oversized_or_schema_invalid_inputs_reject_before_starting_command() {
+    let yaml = manual()
+        .replace("onError: {target: failed}", "onError: {target: done}")
+        .replace("test -s \"$BRUK_INPUT_DIR/plan.md\"", "touch started");
+    for source in [
+        yaml.replace("initial: test", "initial: inspect"),
+        yaml.replace("path: result.json,", "path: result.json, max_bytes: 1,"),
+        yaml.replace("              schema:\n                version: 1\n                properties: {passed: {type: boolean}}\n                required: [passed]\n", "")
+            .replace("path: result.json,", "path: result.json, schema: {version: 1, properties: {passed: {type: integer}}},"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, repo) = repo_with_origin(temp.path());
+        let (_, session) = run(temp.path(), &repo, &source);
+        let last = session.execution.history().last().unwrap();
+        assert_eq!(last.work.invoke_id, "read_files");
+        let VisitResult::Failed(error) = &last.result else { panic!("{last:?}") };
+        assert_eq!(error["code"], "artifact_input");
+        assert!(!repo.join("started").exists());
+    }
+}
+
+#[test]
+fn an_optional_binary_file_keeps_its_exact_bytes_when_present() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, repo) = repo_with_origin(temp.path());
+    let yaml = manual()
+        .replace(
+            "          exit 7",
+            "          printf '\\000\\377' > \"$BRUK_OUTPUT_DIR/log.bin\"\n          exit 7",
+        )
+        .replace("test ! -e", "test -s");
+    let (db, session) = run(temp.path(), &repo, &yaml);
+    let version = session.execution.history()[1].work.input["artifact_versions"]["log"]
+        .as_str()
+        .unwrap();
+    assert_eq!(db.read_artifact(1, "run-tools", version).unwrap(), [0, 255]);
 }

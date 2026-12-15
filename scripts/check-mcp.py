@@ -236,7 +236,7 @@ class Protocol(unittest.TestCase):
 
     def test_list_examples(self):
         examples = self.client.call("list_examples")["examples"]
-        self.assertEqual(len(examples), 14)
+        self.assertEqual(len(examples), 15)
         for key in ["revision", "reviews", "retry-check", "fix-issue", "fix-until-tests-pass"]:
             self.assertTrue(any(e["id"].endswith("/" + key) for e in examples))
         self.assertTrue(all("yaml" not in e for e in examples))
@@ -299,6 +299,12 @@ class Protocol(unittest.TestCase):
     def test_validate_workflow(self):
         def check(yaml):
             return self.client.call("validate_workflow", yaml=yaml)
+        files = self.client.chart("local-files")
+        self.assertTrue(check(files)["valid"])
+        for bad in ["steps.check.artifacts.plan", "steps.check.artifacts.missing", "inputs.report"]:
+            report = check(files.replace("steps.check.artifacts.report", bad))
+            self.assertFalse(report["valid"], report)
+            self.assertTrue(report["errors"][0]["pointer"].endswith("/inputs/result/from"), report)
         source = self.client.chart("retry-check")
         broken = source.replace("bruk.shell", "bruk.shel")
         for draft in ["[", broken, source.replace("command:", "wrong:"),

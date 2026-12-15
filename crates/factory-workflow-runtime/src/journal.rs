@@ -144,6 +144,14 @@ impl Request {
 /// The implementation must reject a stale revision, persist checkpoint and
 /// events together, and return success only after the transaction commits.
 pub trait Store: Send + Sync {
+    /// Check ownership and media type before opening a bound version.
+    fn artifact_input(
+        &self,
+        _input: crate::artifact::Input<'_>,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        Err("Local artifact storage is unavailable")
+    }
+
     /// Return the durable version ID only after verifying the stored bytes.
     /// Standalone execution without a profile cannot satisfy a declaration.
     fn capture_artifact(

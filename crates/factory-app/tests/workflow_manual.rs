@@ -43,7 +43,7 @@ fn examples() -> (Catalog, Registry) {
             ids.push(id);
         }
     }
-    assert_eq!(ids.len(), 10);
+    assert_eq!(ids.len(), 11);
     let catalog = Catalog::load(None, &definitions, &[], registry.clone());
     assert!(catalog.diagnostics.is_empty(), "{:#?}", catalog.diagnostics);
     for id in ids {

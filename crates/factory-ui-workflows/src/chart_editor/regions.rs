@@ -39,7 +39,7 @@ fn destinations(editor: &Editor, id: &str, value: Signal<String>) -> AnyElement 
     })
 }
 
-fn picker(
+pub(super) fn picker(
     id: &str,
     caption: &str,
     options: Vec<(String, String)>,
