@@ -118,14 +118,13 @@ jobs:
         run: sccache --show-stats
 
   macos:
-    name: Clippy and Test (macOS, 12 vCPU, sccache ${{ matrix.sccache }})
+    name: Clippy and Test (macOS)
     needs: [plan]
-    strategy:
-      fail-fast: false
-      matrix:
-        sccache: ["false", "true"]
+    # Clippy and the tests share one macOS job. GitHub's macOS arm64 runners are
+    # short of capacity, and a job that no runner picks up within 15 minutes fails
+    # the whole run, so each push and pull request asks for as few as it can.
     if: needs.plan.outputs.run_macos_clippy == 'true' || needs.plan.outputs.run_macos_test == 'true'
-    runs-on: blacksmith-12vcpu-macos-27
+    runs-on: blacksmith-6vcpu-macos-27
     environment: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'CI Cache Write' || 'CI Cache Read' }}
     timeout-minutes: 60
     permissions:
@@ -140,7 +139,6 @@ jobs:
         id: setup
         uses: $/.github/actions/setup-rust
         with:
-          enable-sccache: ${{ matrix.sccache }}
           pnpr-token: ${{ secrets.PNPR_TOKEN }}
           sccache-rw-mode: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'READ_WRITE' || 'READ_ONLY' }}
 
@@ -150,7 +148,7 @@ jobs:
           CARGO_ARGS: ${{ needs.plan.outputs.macos_clippy_args }}
         run: |
           read -r -a cargo_args <<< "$CARGO_ARGS"
-          time cargo clippy "${cargo_args[@]}" --all-targets --locked -- -D warnings
+          cargo clippy "${cargo_args[@]}" --all-targets --locked -- -D warnings
 
       - name: Run automated tests
         # Also after Clippy fails, so one run reports both.
@@ -162,17 +160,17 @@ jobs:
           CARGO_ARGS: ${{ needs.plan.outputs.macos_test_args }}
         run: |
           read -r -a cargo_args <<< "$CARGO_ARGS"
-          time cargo nextest run "${cargo_args[@]}" --locked --no-fail-fast --no-tests=pass
+          cargo nextest run "${cargo_args[@]}" --locked --no-fail-fast --no-tests=pass
 
       - name: Test core telemetry without linking the optional exporter
         if: contains(needs.plan.outputs.macos_test_args, 'factory-modules') || contains(needs.plan.outputs.macos_test_args, '--workspace')
         run: |
-          time cargo test --locked -p factory-modules --no-default-features --lib telemetry::
+          cargo test --locked -p factory-modules --no-default-features --lib telemetry::
 
       - name: Check the desktop help server
         if: contains(needs.plan.outputs.macos_test_args, 'factory-app') || contains(needs.plan.outputs.macos_test_args, '--workspace')
         run: |
-          time cargo build --locked -p factory-desktop
+          cargo build --locked -p factory-desktop
           python3 scripts/check-mcp.py target/debug/factory-desktop
           python3 scripts/check-channel-startup.py target/debug/factory-desktop dev "$(jq -r .version nsh.json)"
 
