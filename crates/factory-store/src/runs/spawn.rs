@@ -732,20 +732,28 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                         Err(message) => return Some(Err(message)),
                     };
                     request.resume = held.record.resume.clone();
-                    let view = request.resume.as_ref().map(|_| {
-                        let mut view = saved.view.clone();
-                        if retried {
-                            let _ = view.change_status(RunStatusEvent::Retried);
-                            view.subtitle = format!(
-                                "Retrying step '{}' of run #{}…",
-                                held.record.before_step.title, saved.run_number
-                            );
-                        } else {
-                            let _ = view.change_status(RunStatusEvent::Resumed);
-                            view.subtitle = format!("Resuming run #{}…", saved.run_number);
-                        }
-                        view
-                    });
+                    let view = (request.resume.is_some()
+                        || saved.status == RunExecutionState::Paused)
+                        .then(|| {
+                            let mut view = saved.view.clone();
+                            if retried {
+                                let _ = view.change_status(RunStatusEvent::Retried);
+                                view.subtitle = format!(
+                                    "Retrying step '{}' of run #{}…",
+                                    held.record.before_step.title, saved.run_number
+                                );
+                            } else {
+                                let _ = view.change_status(
+                                    if saved.status == RunExecutionState::Paused {
+                                        RunStatusEvent::ResumeRequested
+                                    } else {
+                                        RunStatusEvent::Resumed
+                                    },
+                                );
+                                view.subtitle = format!("Resuming run #{}…", saved.run_number);
+                            }
+                            view
+                        });
                     Some(Ok(RunLaunch {
                         input_keys: start.input_keys,
                         request,
@@ -936,7 +944,7 @@ fn start_machine(
                         if open_run_view {
                             run_views.workflow_run_selected_step = selected_step;
                             shell.status_message = Some(if resuming {
-                                format!("Resumed run #{run_number} ({wf_name})")
+                                format!("Resuming run #{run_number} ({wf_name})")
                             } else {
                                 format!("Started run #{run_number} ({wf_name})")
                             });
@@ -1249,7 +1257,7 @@ fn start_machine(
                             summary: summary.clone(),
                             view: view_snapshot,
                             started_at,
-                            finished_at: (status != RunExecutionState::Interrupted).then(current_unix_seconds),
+                            finished_at: (!matches!(status, RunExecutionState::Interrupted | RunExecutionState::Paused)).then(current_unix_seconds),
                         };
                         // The record is saved by whichever takes the run out of the runs still
                         // going: its end, here, or Bruk quitting during it, which has saved it as
@@ -1293,6 +1301,20 @@ fn start_machine(
                                     merge_conflict: report.merge_conflict,
                                 },
                             });
+                        let held = if status == RunExecutionState::Paused {
+                            let paused = s.core.db.as_ref()
+                                .and_then(|db| db.lock().ok())
+                                .and_then(|db| super::recovery::paused_record(&db, &persisted));
+                            if paused.is_none() {
+                                // The journal still owns the queue item and files.
+                                s.held.recovery_read_failed = true;
+                                s.shell.status_message = Some("Cannot read the saved pause. Check storage and reopen Bruk.".into());
+                                return;
+                            }
+                            paused
+                        } else {
+                            held
+                        };
                         // A run that failed at a step that can run again keeps where that step
                         // started, for Retry Step (BRUK-250), but isn't held.
                         let retryable = retry_report
@@ -1497,6 +1519,11 @@ fn start_machine(
                             }
                             keep
                         });
+                    }
+                    // Stop can arrive after the runner commits but before this
+                    // batch reaches the UI. Stop the saved segment in that case.
+                    if control_for_gates.is_stopped() && matches!(event, RunnerEvent::RunFinished { status: RunExecutionState::Paused, .. }) {
+                        super::hold::stop_held_run(&run_id);
                     }
                     // A question whose settling didn't arrive before the run's end doesn't wait
                     // any more either.

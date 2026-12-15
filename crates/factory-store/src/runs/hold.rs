@@ -245,6 +245,19 @@ impl HeldRun {
             };
         }
         match self.locked_step(core) {
+            None if self.saved.status == RunExecutionState::Paused => HeldRunBanner {
+                run_id: self.saved.id.clone(),
+                state: self.saved.status,
+                message: self.saved.summary.clone(),
+                action: None,
+                can_resume: true,
+                offers_restart_fresh: false,
+                retries_checkout: false,
+                retries_step: false,
+                settings_diffs: Vec::new(),
+                offers_keep_or_undo: false,
+                keep_lane_versions: Vec::new(),
+            },
             None if let Some(quiet_secs) = self.record.quiet_secs => HeldRunBanner {
                 run_id: self.saved.id.clone(),
                 state: self.saved.status,
@@ -1196,7 +1209,7 @@ pub fn resume_held_run(run_id: &str) {
             ),
         )
     } else {
-        ("Resumed", format!("Resumed run #{run_number}"))
+        ("Resumed", format!("Resuming run #{run_number}"))
     };
     go_on_with(run, run_id, outcome, status);
 }

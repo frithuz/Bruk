@@ -226,7 +226,8 @@ impl RunViews {
         let shown = self
             .workflow_runs_detail
             .get(&self.active_workflow_run_key)?;
-        if !shown.execution_state.is_held() {
+        // A saved operator pause stays paused even if credentials change.
+        if shown.execution_state == RunExecutionState::Paused || !shown.execution_state.is_held() {
             return None;
         }
         held_runs().with(|held| self.live_held_state(core, held))
@@ -476,47 +477,44 @@ pub fn toggle_workflow_run_inspector() {
     });
 }
 
-/// Pause dispatch and the machine clock together with the run view.
+/// A real pause ends the runner segment. Resume uses the same held-run
+/// path here and on the first launch after a restart.
 pub fn toggle_pause_workflow_run() {
     if !factory_flags::run_pause() {
         return;
     }
+    let paused = run_views().with_untracked(|views| {
+        held_runs().with_untracked(|held| {
+            views
+                .shown_held_run(held)
+                .filter(|run| run.saved.status == RunExecutionState::Paused)
+                .map(|run| run.saved.id.clone())
+        })
+    });
+    if let Some(id) = paused {
+        super::hold::resume_held_run(&id);
+        return;
+    }
     batch(|| {
         core().with_untracked(|core| {
-            shell().update(|shell| {
-                run_views().update(|run_views| {
-                    let (project, workflow) = run_views.active_workflow_run_key.clone();
-                    let run_id = run_views
-                        .workflow_run_slots
-                        .get(&run_views.active_workflow_run_key)
-                        .cloned();
-                    let control = run_id.as_ref().and_then(|id| {
-                        runner_registry()
-                            .lock()
-                            .ok()?
-                            .active_runs
-                            .get(id)
-                            .map(|r| r.control.clone())
-                    });
-                    let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
-                    if run.toggle_pause() {
-                        if let Some(control) = control {
-                            control.pause();
-                        }
-                        let state_label = if run.execution_state == RunExecutionState::Paused {
-                            "Paused"
-                        } else {
-                            "Resumed"
-                        };
-                        let run_no = run.run_number;
-                        log::info!(
-                            target: "bruk::workflow",
-                            "workflow.run.toggle_pause run_id={} run_number={run_no} state={state_label}",
-                            run_id.as_deref().unwrap_or("demo")
-                        );
-                        shell.status_message = Some(format!("{state_label} run #{run_no} ({workflow})"));
+            run_views().update(|views| {
+                let (project, workflow) = views.active_workflow_run_key.clone();
+                let active = views.active_run();
+                let run = views.ensure_workflow_run_mut(core, &project, &workflow);
+                if let Some(active) = active {
+                    if run.execution_state.can_pause() && run.toggle_pause() {
+                        active.control.pause();
+                        set_status_message(format!("Pausing run #{} ({workflow})", run.run_number));
                     }
-                })
+                } else if core.demo_mode && run.toggle_pause() {
+                    let event = if run.execution_state == RunExecutionState::Pausing {
+                        RunStatusEvent::Held(RunHold::Operator)
+                    } else {
+                        RunStatusEvent::Resumed
+                    };
+                    let _ = run.change_status(event);
+                    run.settle_status();
+                }
             })
         })
     });
