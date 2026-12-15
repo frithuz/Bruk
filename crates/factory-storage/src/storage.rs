@@ -39,6 +39,7 @@ use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunVi
 mod audit;
 mod delivery;
 pub use audit::AuditStatus;
+pub use delivery::AuditPreferences;
 pub mod inspection;
 mod journal;
 pub use journal::JournalStore;
@@ -309,6 +310,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_workflow_run_work_keys,
     ProjectDatabase::keep_workflow_journals,
     ProjectDatabase::keep_audit_records,
+    ProjectDatabase::keep_personal_audit_preferences,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -2191,6 +2193,10 @@ impl ProjectDatabase {
                 self.set_app_setting_raw(SECRET_STORE_LAST_PATH_KEY, &current.to_string_lossy())?;
             }
             self.conn.execute("DELETE FROM secret_tombstones", [])?;
+            // A copied profile has no consent or Keychain items of its own.
+            self.conn.execute("DELETE FROM audit_preferences", [])?;
+            self.conn
+                .execute("DELETE FROM audit_retired_credentials", [])?;
             self.conn.execute(
                 "UPDATE secrets SET state = 'needs_value', updated_at = unixepoch()
                  WHERE detail_json LIKE '%\"source\":\"keychain\"%'",
@@ -2817,6 +2823,18 @@ pub trait TwoStoreSecrets {
         step: impl FnOnce(&ProjectDatabase) -> Result<T, StorageError>,
     ) -> Result<T, StorageError>;
 
+    /// Save the receiver credential outside the database lock. The project
+    /// and its enrollment are checked again before activating the change.
+    fn save_audit_preferences(
+        &self,
+        project: ProjectId,
+        git_identity: bool,
+        destination: Option<String>,
+        authorization: SecretString,
+    ) -> Result<AuditPreferences, StorageError> {
+        delivery::personal::save(self, project, git_identity, destination, authorization)
+    }
+
     /// Two-store consistent **Create** for a Keychain-backed secret (§5):
     /// 1. Insert SQLite row as `needs_value` (verifying cross-store uniqueness)
     /// 2. Write Keychain item + read back & verify exact byte equality
@@ -3049,6 +3067,7 @@ pub trait TwoStoreSecrets {
         store: &dyn SecretStore,
         allow_memory: bool,
     ) -> Result<usize, StorageError> {
+        delivery::personal::sweep(self)?;
         let tombstones = self.sqlite_step(|db| db.list_tombstones())?;
         if tombstones.is_empty() {
             return Ok(0);
@@ -3122,6 +3141,9 @@ pub trait TwoStoreSecrets {
                 .transpose()
         })?;
         if let Some((store, account)) = audit {
+            if let Some(id) = &instance_id {
+                delivery::personal::reset(store.as_ref(), id)?;
+            }
             store.delete(&account)?;
             self.sqlite_step(|db| {
                 db.audit_key.take();

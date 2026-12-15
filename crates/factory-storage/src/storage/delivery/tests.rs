@@ -460,3 +460,5 @@ fn a_disconnected_receiver_does_not_block_new_records_or_other_destinations() {
     let status = status(&db);
     assert!(status.contains("Receiver unavailable") && status.contains("queued"));
 }
+
+mod personal;

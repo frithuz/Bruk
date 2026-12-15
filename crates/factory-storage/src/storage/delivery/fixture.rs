@@ -78,10 +78,9 @@ pub(in crate::storage) fn enroll(db: &ProjectDatabase, checkout: &Path) -> Recei
             "https://github.com/acme/test.git",
         ],
     );
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let url = format!("http://{}/v1/logs", listener.local_addr().unwrap());
-    install(db, &policy(&url, 1), 7);
-    Receiver { url, listener }
+    let receiver = Receiver::new();
+    install(db, &policy(&receiver.url, 1), 7);
+    receiver
 }
 
 pub(super) fn credential(batch: &Batch, value: &str) -> MemoryStore {
@@ -97,6 +96,12 @@ pub(super) fn credential(batch: &Batch, value: &str) -> MemoryStore {
 }
 
 impl Receiver {
+    pub(super) fn new() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+        Self { url, listener }
+    }
+
     #[allow(
         clippy::disallowed_methods,
         reason = "nonblocking TCP accept has no deadline, poll until a real HTTP request or timeout"
@@ -148,7 +153,11 @@ impl Receiver {
             write!(conn,"HTTP/1.1 {status} OTLP\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             serde_json::from_slice(&bytes).unwrap()
         });
-        let ack = batch.send(&credential(batch, token), || batch.allowed(db));
+        let ack = if batch.personal_credential.is_some() {
+            batch.send(db.audit_keychain.as_deref().unwrap(), || batch.allowed(db))
+        } else {
+            batch.send(&credential(batch, token), || batch.allowed(db))
+        };
         (server.join().unwrap(), ack)
     }
 

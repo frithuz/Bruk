@@ -24,6 +24,7 @@ pub(in crate::storage) struct Settings {
     pub host: Option<String>,
     pub(super) issuer: String,
     pub(super) profile: String,
+    pub(super) personal_credential: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -236,17 +237,16 @@ fn origin(root: &Path) -> Option<(String, String)> {
     (component(host) && alias(name)).then(|| (host.to_ascii_lowercase(), name.to_owned()))
 }
 
-fn load(db: &ProjectDatabase, project: ProjectId) -> Checked<Option<Settings>> {
+pub(super) fn organization(db: &ProjectDatabase, project: ProjectId) -> Checked<Option<Settings>> {
     let Some(parent) = db.path().and_then(Path::parent) else {
         return Ok(None);
     };
     let root = parent.join("Evidence");
     let path = root.join("settings.json");
-    if !path
-        .try_exists()
-        .map_err(|_| "Cannot read evidence settings")?
-    {
-        return Ok(None);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Cannot read evidence settings"),
+        Ok(_) => {}
     }
     if !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
         return Err("Invalid evidence settings folder");
@@ -267,6 +267,15 @@ fn load(db: &ProjectDatabase, project: ProjectId) -> Checked<Option<Settings>> {
     }) else {
         return Ok(None);
     };
+    // When a project becomes managed, never let old personal choices
+    // silently resume after a rename, transfer or removal from the roster.
+    db.conn
+        .execute(
+            "UPDATE audit_preferences SET git_identity=0,destination=NULL,credential=NULL,
+         revision=revision+1 WHERE project_id=?1 AND (git_identity OR destination IS NOT NULL)",
+            [project as i64],
+        )
+        .map_err(|_| "Cannot retire personal evidence settings")?;
     Ok(Some(Settings {
         version: format!("{}@{}", policy.issuer, policy.revision),
         issuer: policy.issuer,
@@ -278,40 +287,46 @@ fn load(db: &ProjectDatabase, project: ProjectId) -> Checked<Option<Settings>> {
             .ensure_db_instance_id()
             .map_err(|_| "Unknown evidence profile")?,
         problem: None,
+        personal_credential: None,
     }))
 }
 
 pub(in crate::storage) fn settings(db: &ProjectDatabase, project: ProjectId) -> Settings {
-    match load(db, project) {
-        Ok(Some(valid)) => valid,
-        Ok(None) => Settings {
-            version: "local".into(),
-            ..Settings::default()
-        },
-        Err(reason) => Settings {
+    organization(db, project)
+        .and_then(|managed| match managed {
+            Some(signed) => Ok(signed),
+            None => personal::settings(db, project),
+        })
+        .unwrap_or_else(|reason| Settings {
             version: "invalid".into(),
             problem: Some(reason.into()),
             ..Settings::default()
-        },
-    }
+        })
 }
 
 impl ProjectDatabase {
     pub fn audit_configuration(&self, project: ProjectId) -> String {
-        let settings = settings(self, project);
-        if let Some(problem) = settings.problem {
+        settings(self, project).summary()
+    }
+}
+
+impl Settings {
+    pub(super) fn summary(&self) -> String {
+        if let Some(problem) = &self.problem {
             return format!(
-                "{problem}. Local only. Ask the administrator to check the signed settings and repository."
+                "{problem}. Local only. Git identity off. Check the evidence settings and repository."
             );
         }
-        match (settings.host, settings.repository_id) {
-            (Some(host), Some(id)) => format!(
-                "{} · {host} repository {id} · {}",
-                settings.version,
-                settings.destination.as_deref().unwrap_or("Local only")
-            ),
-            _ => "Local only".to_owned(),
-        }
+        let owner = match (&self.host, &self.repository_id) {
+            (Some(host), Some(id)) => {
+                format!("Managed by {} · {host} repository {id}", self.version)
+            }
+            _ if self.git_identity || self.destination.is_some() => "Personal".to_owned(),
+            _ => return "Local only".to_owned(),
+        };
+        let identity = if self.git_identity { "on" } else { "off" };
+        let destination = self.destination.as_deref().unwrap_or("Local only");
+        format!("{owner} · Git identity {identity} · {destination}")
     }
 }
 
@@ -324,6 +339,19 @@ pub(in crate::storage) fn run_settings(
 ) -> Result<Settings, StorageError> {
     let current = settings(db, project);
     let (Some(host), Some(id)) = (&current.host, &current.repository_id) else {
+        if (current.git_identity || current.destination.is_some())
+            && db.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit_enrollments WHERE run_id=?1)",
+                [run],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(Settings {
+                version: "invalid".into(),
+                problem: Some("Organization settings unavailable for this run".into()),
+                ..Settings::default()
+            });
+        }
         return Ok(current);
     };
     db.conn.execute(

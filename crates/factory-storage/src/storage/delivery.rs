@@ -15,8 +15,10 @@ use uuid::Uuid;
 #[cfg(test)]
 pub(in crate::storage) mod fixture;
 mod otlp;
+pub(in crate::storage) mod personal;
 mod policy;
 mod status;
+pub use personal::AuditPreferences;
 use policy::settings;
 pub(super) use policy::{Settings, run_settings};
 
@@ -79,8 +81,8 @@ pub(super) fn enqueue(
                 settings.profile,
                 destination,
                 settings.issuer,
-                settings.host,
-                settings.repository_id,
+                settings.host.as_deref().unwrap_or_default(),
+                settings.repository_id.as_deref().unwrap_or_default(),
                 settings.git_identity,
                 current_unix_seconds(),
                 sha256(signed)
@@ -100,6 +102,7 @@ struct Batch {
     issuer: String,
     host: String,
     repository: String,
+    personal_credential: Option<String>,
     git_identity: bool,
     attempts: u32,
     denied_key: Option<String>,
@@ -115,21 +118,44 @@ enum Response {
     Retry(&'static str, u64),
 }
 
+impl Settings {
+    fn permits(
+        &self,
+        profile: &str,
+        destination: &str,
+        issuer: &str,
+        host: &str,
+        repository: &str,
+        git_identity: bool,
+    ) -> bool {
+        self.profile == profile
+            && self.issuer == issuer
+            && self.destination.as_deref() == Some(destination)
+            && self.repository_id.as_deref().unwrap_or_default() == repository
+            && self.host.as_deref().unwrap_or_default() == host
+            && (!git_identity || self.git_identity)
+    }
+}
+
 impl Batch {
     fn credential(&self) -> String {
-        format!("logs:{}:{}", self.profile, sha256(&self.destination))
+        self.personal_credential
+            .clone()
+            .unwrap_or_else(|| format!("logs:{}:{}", self.profile, sha256(&self.destination)))
     }
 
-    // Re-read the current signed settings just before transmission. Even
+    // Re-read the current settings just before transmission. Even
     // previously queued data requires authorization for that exact route.
     fn allowed(&self, db: &ProjectDatabase) -> bool {
         let cfg = settings(db, self.project);
-        self.profile == cfg.profile
-            && self.issuer == cfg.issuer
-            && cfg.destination.as_ref() == Some(&self.destination)
-            && cfg.repository_id.as_ref() == Some(&self.repository)
-            && cfg.host.as_ref() == Some(&self.host)
-            && (!self.git_identity || cfg.git_identity)
+        cfg.permits(
+            &self.profile,
+            &self.destination,
+            &self.issuer,
+            &self.host,
+            &self.repository,
+            self.git_identity,
+        ) && cfg.personal_credential == self.personal_credential
             && db
                 .conn
                 .query_row(
@@ -153,12 +179,7 @@ impl Batch {
             return Response::Retry("authorization", 30);
         }
         let key = store.get(&self.credential()).ok().flatten();
-        let Some(key) = key.filter(|key| {
-            let text = key.expose_secret();
-            !text.trim().is_empty()
-                && text.len() <= 8192
-                && text.bytes().all(|b| matches!(b, 32..=126))
-        }) else {
+        let Some(key) = key.filter(|key| valid_authorization(key.expose_secret())) else {
             return Response::Retry("credential", 30);
         };
         let fingerprint = sha256(key.expose_secret());
@@ -234,10 +255,13 @@ impl ProjectDatabase {
         // Honor receiver backoff across all runs, including records that
         // arrived after the failure. Other destinations stay eligible.
         const NEXT: &str = "
-            SELECT d.run_id,r.project_id,d.seq,profile,destination,issuer,
-                   host,repository_id,git_identity,attempts,denied_key
+            SELECT d.run_id,r.project_id,d.seq,profile,d.destination,issuer,
+                   host,repository_id,d.git_identity,attempts,denied_key,p.credential
             FROM audit_delivery d JOIN audit_runs r USING(run_id)
+            LEFT JOIN audit_preferences p ON p.project_id=r.project_id AND d.issuer=''
             WHERE d.state IN ('pending','unauthorized') AND d.due<=?1
+              AND (d.issuer<>'' OR (p.destination=d.destination
+                   AND (d.git_identity=0 OR p.git_identity=1)))
               AND NOT EXISTS (
                   SELECT 1 FROM audit_delivery blocked
                   WHERE blocked.state='pending' AND blocked.reason IN ('offline','throttled')
@@ -260,6 +284,7 @@ impl ProjectDatabase {
                     git_identity: r.get(8)?,
                     attempts: r.get(9)?,
                     denied_key: r.get(10)?,
+                    personal_credential: r.get(11)?,
                     records: Vec::new(),
                 })
             })
@@ -371,6 +396,10 @@ impl ProjectDatabase {
         )?;
         Ok(())
     }
+}
+
+fn valid_authorization(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 8192 && value.bytes().all(|b| matches!(b, 32..=126))
 }
 
 #[cfg(test)]

@@ -15,15 +15,15 @@ impl ProjectDatabase {
         else {
             return Ok("No delivery history".into());
         };
-        let mut lines = vec![format!(
-            "Current settings · {}",
-            self.audit_configuration(project as u64)
-        )];
+        let current = settings(self, project as u64);
+        let mut lines = vec![format!("Current settings · {}", current.summary())];
         let mut groups = self.conn.prepare(
             "SELECT destination,state,MIN(seq),MAX(seq),COUNT(*),MIN(queued_at),
-                    MAX(attempts),MAX(rejected),MAX(due),reason,batch
+                    MAX(attempts),MAX(rejected),MAX(due),reason,batch,
+                    profile,issuer,host,repository_id,git_identity
              FROM audit_delivery WHERE run_id=?1
-             GROUP BY destination,state,reason,CASE WHEN state='accepted' THEN NULL ELSE batch END
+             GROUP BY destination,state,reason,profile,issuer,host,repository_id,git_identity,
+                      CASE WHEN state='accepted' THEN NULL ELSE batch END
              ORDER BY MIN(seq)",
         )?;
         let now = current_unix_seconds();
@@ -65,6 +65,19 @@ impl ProjectDatabase {
                 lines.push(format!(
                     "{destination} · Receiver accepted {count} records."
                 ));
+                continue;
+            }
+            if matches!(state.as_str(), "pending" | "unauthorized")
+                && !current.permits(
+                    &row.get::<_, String>(11)?,
+                    &endpoint,
+                    &row.get::<_, String>(12)?,
+                    &row.get::<_, String>(13)?,
+                    &row.get::<_, String>(14)?,
+                    row.get(15)?,
+                )
+            {
+                lines.push(format!("{destination} · Sequences {first}–{last} · Paused. Current settings do not authorize delivery of these {count} records. {reason}").trim_end().to_owned());
                 continue;
             }
             let status = match state.as_str() {
