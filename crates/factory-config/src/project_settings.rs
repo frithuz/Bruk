@@ -161,7 +161,6 @@ pub struct ProjectSettings {
     /// [`DEFAULT_ISSUE_CHECK_MINUTES`].
     #[serde(default = "default_issue_check_minutes")]
     pub issue_check_minutes: u32,
-    pub comment_with_run_summary: bool,
 
     // Providers
     /// A provider Bruk no longer offers (such as the removed OpenRouter) loads as Claude.
@@ -306,7 +305,6 @@ impl ProjectSettings {
             max_parallel_steps: None,
             auto_start_matching_work: false,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
-            comment_with_run_summary: true,
 
             default_provider: default_provider(),
             model_override: String::new(),
@@ -388,7 +386,6 @@ impl ProjectSettings {
             max_parallel_steps: None,
             auto_start_matching_work: true,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
-            comment_with_run_summary: true,
 
             default_provider: default_provider(),
             model_override: String::new(),
@@ -782,6 +779,37 @@ mod tests {
     }
 
     #[test]
+    fn older_project_settings_drop_obsolete_keys_and_keep_the_rest() {
+        for enabled in [true, false] {
+            let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+            assert!(settings.auto_reload_workflows);
+            settings.auto_reload_workflows = enabled;
+            settings
+                .sources
+                .first_settings_mut()
+                .unwrap()
+                .add_working_label = true;
+            let mut second =
+                crate::ProjectSource::new(factory_types::ProjectSourceId::new("other"), "other");
+            second.settings.add_working_label = false;
+            settings.sources.add(second).unwrap();
+
+            let expected = serde_json::to_value(&settings).unwrap();
+            let mut legacy = expected.clone();
+            legacy["comment_with_run_summary"] = enabled.into();
+
+            let loaded: ProjectSettings = serde_json::from_value(legacy).unwrap();
+            let saved = serde_json::to_value(loaded).unwrap();
+            assert!(saved.get("comment_with_run_summary").is_none());
+            assert_eq!(saved, expected);
+            assert_eq!(
+                serde_json::from_value::<ProjectSettings>(saved).unwrap(),
+                settings
+            );
+        }
+    }
+
+    #[test]
     fn settings_saved_before_subagents_ran_follow_preferences_for_how_many_run_at_once() {
         let mut json =
             serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
@@ -914,7 +942,6 @@ mod tests {
         assert_eq!(settings.max_concurrent_runs, 2);
         assert!(settings.auto_start_matching_work);
         assert!(settings.sources.first().unwrap().settings.add_working_label);
-        assert!(settings.comment_with_run_summary);
     }
 
     #[test]

@@ -299,7 +299,7 @@ fn module_source_details(editor: SourceEditor) -> impl IntoElement {
         if editing {
             details = details
                 .child(trusted_authors_card(source))
-                .child(update_issue_fieldset(&settings, source))
+                .child(update_issue_fieldset(source))
                 .child(source_removal(editor, &settings, source, &title));
         }
     }
@@ -1187,12 +1187,9 @@ fn project_controls() -> impl IntoElement {
         ))
 }
 
-fn update_issue_fieldset(
-    settings: &factory_config::ProjectSettings,
-    source: &factory_config::ProjectSource,
-) -> impl IntoElement {
+fn update_issue_fieldset(source: &factory_config::ProjectSource) -> impl IntoElement {
     let id = source.id.clone();
-    let mut fields = view()
+    let fields = view()
         .rounded(px(10.0))
         .border_1()
         .border_color(palette::border_color())
@@ -1207,15 +1204,6 @@ fn update_issue_fieldset(
             source.settings.add_working_label,
             move || store::toggle_project_add_working_label(&id),
         ));
-    // Saved, but runs don't post this comment yet.
-    if factory_flags::pending_settings() {
-        fields = fields.child(checkbox_line(
-            "ps-update-comment-summary",
-            "Comment with the run link and the final summary",
-            settings.comment_with_run_summary,
-            store::toggle_project_comment_summary,
-        ));
-    }
     view().relative().pt(px(9.0)).child(fields).child(
         view()
             .absolute()

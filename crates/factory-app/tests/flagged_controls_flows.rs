@@ -79,15 +79,15 @@ fn project_settings_and_preferences_offer_the_pending_settings() {
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
 
-    // Issues & intake: the issue comment option.
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("api-gateway · Issues & intake").unwrap();
     app.press("id:ps-source-edit-github").unwrap();
     assert!(
-        app.screen()
-            .shows("Comment with the run link and the final summary")
+        !app.screen()
+            .matches("id:ps-update-comment-summary")
+            .unwrap()
     );
-    app.press("id:ps-update-comment-summary").unwrap();
+    app.press("id:ps-update-working-label").unwrap();
 
     // Workflows: only the reload toggle.
     app.press("id:ps-tab-workflows").unwrap();

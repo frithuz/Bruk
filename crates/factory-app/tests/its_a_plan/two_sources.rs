@@ -169,7 +169,6 @@ states:
         db.save_preferences(&prefs).unwrap();
         settings.github_repo = format!("acme/{name}");
         settings.auto_start_matching_work = true;
-        settings.comment_with_run_summary = false;
         settings
             .sources
             .add(ProjectSource::new(
@@ -400,6 +399,7 @@ fn review_hands_off_by_label_and_only_the_trackers_finish_the_work() {
         assert_eq!(run.work_key.as_ref(), Some(&pr));
         check(WorkedOn, WorkedOn, number);
     }
+    assert!(!root.join("comments").exists());
     let pull = root.join("pull.json");
     let mut pulls: serde_json::Value = serde_json::from_slice(&fs::read(&pull).unwrap()).unwrap();
     assert_eq!(pulls[0]["labels"][0]["name"], "reviewed");

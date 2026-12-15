@@ -6732,7 +6732,6 @@ esac
     settings.github_repo = "acme/audit".into();
     settings.auto_start_matching_work = true;
     settings.max_concurrent_runs = 2;
-    settings.comment_with_run_summary = false;
     settings
         .sources
         .first_settings_mut()

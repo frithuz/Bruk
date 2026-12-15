@@ -886,16 +886,6 @@ pub fn toggle_project_add_working_label(source_id: &ProjectSourceId) {
     });
 }
 
-pub fn toggle_project_comment_summary() {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            settings.comment_with_run_summary = !settings.comment_with_run_summary;
-            settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
 pub fn set_project_default_branch(branch: &str) {
     let branch = branch.to_owned();
     core().with_untracked(|core| {
