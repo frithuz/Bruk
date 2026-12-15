@@ -37,6 +37,11 @@ pub struct RunTrace {
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostState {
+    /// Only turns that explicitly acknowledged durable suspension, by row.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub suspended: BTreeMap<usize, SuspendedTurn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steering: Vec<(Option<usize>, String)>,
     pub task: String,
     pub inputs: BTreeMap<String, String>,
     pub issue_key: Option<String>,
@@ -67,6 +72,15 @@ pub struct HostState {
     pub buffered: Vec<(WorkId, Result<serde_json::Value, serde_json::Value>)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuspendedTurn {
+    pub provider: String,
+    pub module: String,
+    pub session: String,
+    pub output: String,
+    pub usage: RunUsage,
+}
+
 impl HostState {
     /// Reserve a row at first presentation. A restored gate or held
     /// attempt keeps its row, while a repeated visit gets a new one.
@@ -86,6 +100,15 @@ impl HostState {
         let issued: BTreeSet<_> = visits.history().iter().map(|v| &v.work.id).collect();
         if issued.len() != visits.history().len() || self.next_step_index == usize::MAX {
             return Err("Duplicate execution attempt or invalid row counter".into());
+        }
+        for (index, turn) in &self.suspended {
+            if !self.rows.contains_key(index)
+                || turn.session.trim().is_empty()
+                || turn.provider.is_empty()
+                || turn.module.is_empty()
+            {
+                return Err("Invalid suspended agent turn".into());
+            }
         }
         for (&index, id) in &self.rows {
             if index >= self.next_step_index

@@ -111,6 +111,8 @@ pub enum RunnerError {
     /// waits again, as the same step, once the run goes on.
     #[error("the run was held while this gate waited")]
     HeldAtGate,
+    #[error("The agent saved its turn")]
+    Suspended(Box<factory_workflow_runtime::checkpoint::SuspendedTurn>),
 }
 
 /// Where a run stopped before a step it can't go on to, as [`RunnerError::Held`] carries it up
@@ -329,6 +331,7 @@ impl Drop for SteeringWake {
 /// waits at is its own, and steering notes for it go to it alone.
 #[derive(Clone)]
 pub struct RunControlHandle {
+    suspended: Option<Arc<factory_workflow_runtime::checkpoint::SuspendedTurn>>,
     shared: Arc<ControlShared>,
     #[cfg(test)]
     test_hooks: TestHooks,
@@ -384,6 +387,7 @@ impl RunControlHandle {
                 steps: Mutex::default(),
             }),
             step: None,
+            suspended: None,
             opened: Arc::default(),
         }
     }
@@ -721,6 +725,7 @@ impl RunControlHandle {
             test_hooks: self.test_hooks.clone(),
             shared: Arc::clone(&self.shared),
             step: Some((index, step)),
+            suspended: None,
             opened: Arc::default(),
         }
     }

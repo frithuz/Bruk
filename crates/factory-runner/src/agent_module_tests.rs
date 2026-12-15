@@ -235,6 +235,12 @@ impl AgentSession for FakeSession {
         })
     }
 
+    fn resume_turn(&self, _: &CancelToken, _: &CancelToken) -> Result<PromptOutcome, AgentError> {
+        self.callbacks.on_event(AgentEvent::message("continued"));
+        Ok(PromptOutcome::new(StopReason::EndTurn)
+            .with_usage(UsageReport::new(UsageScope::Turn).with_input_tokens(9)))
+    }
+
     fn steer(&self, note: &str) -> Result<(), AgentError> {
         lock(&self.rec.steered).push(note.to_owned());
         self.rec.steered_cv.notify_all();
@@ -495,6 +501,70 @@ fn run_cost_unreported(events: &[RunnerEvent]) -> bool {
             _ => None,
         })
         .unwrap()
+}
+
+#[test]
+fn a_saved_turn_resumes_without_a_second_prompt_and_a_completed_turn_stays_completed() {
+    for suspend in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let control = RunControlHandle::new();
+        let pause = control.clone();
+        let script: Arc<Script> = Arc::new(move |turn| {
+            turn.send(AgentEvent::message("first"));
+            pause.pause();
+            let stop = if suspend {
+                StopReason::Suspended
+            } else {
+                StopReason::EndTurn
+            };
+            Ok(PromptOutcome::new(stop)
+                .with_usage(UsageReport::new(UsageScope::Turn).with_input_tokens(7)))
+        });
+        let (host, recorded) = fake_host(temp.path(), caps().with_session_load(true), script);
+        let request = || {
+            module_request(
+                &repo,
+                vec![agent_step("one", "done", None, "First", &[])],
+                temp.path().join("rt"),
+                modules(&host),
+            )
+        };
+        let events = run_with_control(request(), control, |_, _| {});
+        assert_eq!(
+            run_finished(&events).0,
+            RunExecutionState::Paused,
+            "{events:?}"
+        );
+        let mut req = request();
+        let journal = crate::chart::standalone_journal(&req).unwrap();
+        let saved = journal.checkpoint().host();
+        assert_eq!(saved.usage.tokens, 7);
+        assert_eq!(saved.suspended.len(), usize::from(suspend));
+        assert_eq!(saved.buffered.len(), usize::from(!suspend));
+        req.resume = Some(crate::chart::resume_info(saved));
+        let events = run_with(req, |_, _| {});
+        assert_eq!(
+            run_finished(&events).0,
+            RunExecutionState::Succeeded,
+            "{events:?}"
+        );
+        assert_eq!(recorded.prompt_texts().len(), 1);
+        let starts = lock(&recorded.starts);
+        assert_eq!(starts.len(), 1 + usize::from(suspend));
+        if suspend {
+            assert_eq!(starts[1].resume_session_id.as_deref(), Some("fake-session"));
+            assert_eq!(step_finished(&events, 0).1, 16);
+            assert!(matches!(
+                events.last(),
+                Some(RunnerEvent::RunFinished {
+                    total_tokens: 16,
+                    ..
+                })
+            ));
+        }
+    }
 }
 
 #[test]
@@ -1206,7 +1276,7 @@ fn a_step_waits_when_a_server_it_needs_fails_and_starts_again_without_it() {
     assert_eq!(blocked(&events), [(0, vec!["proj".to_owned()])]);
     assert_eq!(
         paused,
-        Some((RunExecutionState::Paused, RunStepStatus::Paused)),
+        Some((RunExecutionState::WaitingForSetup, RunStepStatus::Paused)),
         "the run shows it's waiting"
     );
     let starts = lock(&rec.starts).clone();

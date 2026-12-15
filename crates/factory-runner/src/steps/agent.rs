@@ -607,6 +607,7 @@ impl ChildLog {
 
 /// Turns a session's events into the step's transcript and MCP reports.
 struct StepTranscript<'a> {
+    session_id: String,
     step_index: usize,
     node_path: &'a NodePath,
     step_name: &'a str,
@@ -1196,6 +1197,12 @@ fn run_session(
         let _ = went_quiet.send(Signal::WentQuiet);
     });
     let cancel = env.control.agent_cancel().clone();
+    let request = match &env.control.suspended {
+        Some(turn) => request
+            .with_resume_session_id(&turn.session)
+            .with_replay_history(false),
+        None => request,
+    };
     let opened = host.open_session(request, sink, &cancel);
     drain(env, &rx, transcript);
     let session = match opened {
@@ -1219,6 +1226,14 @@ fn run_session(
             return SessionEnd::NotOpened(err);
         }
     };
+    transcript.session_id = session.session_id().into();
+    if let Some(turn) = &env.control.suspended
+        && turn.session != transcript.session_id
+    {
+        close_children(transcript);
+        session.close();
+        return SessionEnd::Turn(None);
+    }
     if !transcript.mcp_blocking.is_empty() {
         // A server the step needs failed while the session opened: don't let the agent start.
         transcript.finish(env, false);
@@ -1247,13 +1262,18 @@ fn run_session(
     let turn_cancel = CancelToken::new();
     let worker_session = Arc::clone(&session);
     let worker_cancel = turn_cancel.clone();
-    let prompt = PromptRequest::text(prompt.to_owned());
+    let prompt = env
+        .control
+        .suspended
+        .is_none()
+        .then(|| PromptRequest::text(prompt.to_owned()));
+    let pause = env.control.shared.pause_signal.clone();
     let spawned = std::thread::Builder::new()
         .name("bruk-agent-step".to_owned())
         .spawn(move || {
             // The step waits for `Done`, so it has to come even if the turn panics.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                worker_session.prompt(prompt, &worker_cancel)
+                worker_session.prompt_pausable(prompt, &worker_cancel, &pause)
             }))
             .unwrap_or_else(|_| {
                 Err(
@@ -1584,7 +1604,11 @@ fn run_agent_step(
     let started = Instant::now();
 
     let mut effective_step = step.clone();
-    let steering = env.control.drain_steering();
+    let steering = if env.control.suspended.is_none() {
+        env.control.drain_steering()
+    } else {
+        vec![]
+    };
     if !steering.is_empty() {
         effective_step.prompt.push_str("\n\nOperator steering:\n");
         for note in &steering {
@@ -1988,7 +2012,18 @@ fn run_through_module(
         );
     }
 
+    let saved = env.control.suspended.clone();
+    if let Some(turn) = &saved
+        && (turn.provider != provider.as_str()
+            || module.as_deref() != Some(&turn.module)
+            || !agent
+                .as_ref()
+                .is_some_and(|a| a.descriptor.capabilities.supports_session_load))
+    {
+        return Err(RunnerError::OperationInterrupted);
+    }
     let mut transcript = StepTranscript {
+        session_id: String::new(),
         step_index,
         node_path,
         step_name: &step.name,
@@ -2030,7 +2065,14 @@ fn run_through_module(
         .then(|| AgentSettingsSnapshot::take(&env.working_dir));
 
     let mut resolved = resolved;
-    let mut used = StepUsage::default();
+    let mut used = saved
+        .as_ref()
+        .map_or_else(StepUsage::default, |turn| StepUsage {
+            tokens: turn.usage.tokens,
+            cost_micros: turn.usage.spent_micros,
+            cost_is_estimate: turn.usage.cost_is_estimate,
+            cost_unreported: turn.usage.cost_unreported,
+        });
     let mut waits = 0;
     let end = loop {
         if env.control.is_paused() && !env.control.is_stopped() {
@@ -2087,7 +2129,11 @@ fn run_through_module(
             break end;
         }
         if env.control.is_paused() && matches!(end, SessionEnd::Blocked) {
+            env.control.requeue_steering(steering.to_vec());
             return Err(RunnerError::HeldAtGate);
+        }
+        if saved.is_some() && !matches!(end, SessionEnd::Turn(Some(Ok(_)))) {
+            return Err(RunnerError::OperationInterrupted);
         }
         // A session that didn't open in time can be tried again, unless the agent reported that a
         // server the step needs failed meanwhile: then the step can start again without it.
@@ -2216,6 +2262,35 @@ fn run_through_module(
     }
 
     let label = provider.label();
+    if !stopped
+        && let SessionEnd::Turn(Some(Ok(outcome))) = &end
+        && outcome.stop_reason == StopReason::Suspended
+        && outcome.failure().is_none()
+    {
+        if outcome.deferred {
+            env.control.requeue_steering(steering.to_vec());
+            return Err(RunnerError::HeldAtGate);
+        }
+        return Err(RunnerError::Suspended(Box::new(
+            factory_workflow_runtime::checkpoint::SuspendedTurn {
+                provider: provider.to_string(),
+                module: module.ok_or(RunnerError::OperationInterrupted)?,
+                session: transcript.session_id,
+                output: format!(
+                    "{}{}",
+                    saved.as_ref().map_or("", |turn| turn.output.as_str()),
+                    outcome.message_text
+                ),
+                usage: factory_workflows::workflow_run::RunUsage {
+                    tokens: used.tokens,
+                    spent_micros: used.cost_micros,
+                    cost_is_estimate: used.cost_is_estimate,
+                    cost_unreported: used.cost_unreported,
+                    ..Default::default()
+                },
+            },
+        )));
+    }
     let (message_text, failure) = match end {
         SessionEnd::NotOpened(err) if !stopped && transcript.mcp_blocking.is_empty() => {
             let reason = match &err {
@@ -2253,7 +2328,11 @@ fn run_through_module(
                 }
                 _ => None,
             });
-            (outcome.message_text, failure)
+            let mut text = saved
+                .as_ref()
+                .map_or_else(String::new, |turn| turn.output.clone());
+            text.push_str(&outcome.message_text);
+            (text, failure)
         }
         SessionEnd::Turn(Some(Err(err))) => {
             let failure = match err.error {

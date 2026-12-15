@@ -310,6 +310,16 @@ fn execute(
         estimated_cost_micros: host.usage.estimated_micros,
         cost_unreported: host.usage.cost_unreported,
     };
+    control
+        .shared
+        .steering_queue
+        .lock()
+        .expect("steering")
+        .extend(
+            host.steering
+                .drain(..)
+                .map(|(step, text)| SteeringNote { step, text }),
+        );
     let env = StepEnv {
         telemetry: None,
         waited_ns: 0,

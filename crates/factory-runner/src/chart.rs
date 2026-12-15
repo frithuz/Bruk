@@ -84,6 +84,16 @@ impl<'a> Driver<'a> {
                 .push(event.to_history_json().map_err(|e| e.to_string())?);
             let _ = self.live.send(event);
         }
+        self.host.steering = self
+            .env
+            .control
+            .shared
+            .steering_queue
+            .lock()
+            .expect("steering")
+            .iter()
+            .map(|note| (note.step, self.env.redactor.redact(&note.text)))
+            .collect();
         let used = self.env.usage;
         self.host.usage = RunUsage {
             tokens: used.tokens,
@@ -458,6 +468,7 @@ impl<'a> Driver<'a> {
         }
         let mut env = self.env.fork(self.env.control.for_step(index));
         env.telemetry = trace.context();
+        env.control.suspended = self.host.suspended.get(&index).cloned().map(Arc::new);
         if let Err(message) =
             lanes.and_then(|stack| self.lanes.prepare(stack, &work, index, &desc, &mut env))
         {
@@ -673,6 +684,12 @@ impl<'a> Driver<'a> {
                 "workflow.machine.interrupted {} reason=missing_reply", work.id.log_fields());
             return self.save(Phase::Running);
         }
+        if !matches!(
+            result.outcome,
+            Err(RunnerError::Held(_) | RunnerError::HeldAtGate)
+        ) {
+            self.host.suspended.remove(&job.index);
+        }
         if result.outcome.is_err() {
             self.lanes.stopped(&work.id);
         }
@@ -690,6 +707,12 @@ impl<'a> Driver<'a> {
                 });
                 hold.ahead = controls::agents(self.env.request, &self.session)?;
                 self.held.get_or_insert(hold);
+                self.journal.undispatched(&work.id);
+                return self.save(Phase::Running);
+            }
+            Err(RunnerError::Suspended(turn)) => {
+                job.trace.finish(End::Held);
+                self.host.suspended.insert(job.index, *turn);
                 self.journal.undispatched(&work.id);
                 return self.save(Phase::Running);
             }
