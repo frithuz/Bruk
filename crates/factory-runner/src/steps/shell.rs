@@ -128,7 +128,6 @@ fn run_shell_step(
     // and a command that would prompt on the terminal Bruk was started from fails instead.
     let mut command = ChildCommand::new("/bin/sh")
         .arg("-c")
-        .arg(&rendered_cmd)
         .current_dir(&env.working_dir)
         .new_session();
     #[cfg(unix)]
@@ -178,7 +177,15 @@ fn run_shell_step(
             Observation::new("shell.dispatch", "shell", "unknown"),
         ))?;
     }
-    let output = match command.run_with_cancel(env.control.agent_cancel()) {
+    let result = match (&audit, super::publication::script(&rendered_cmd)) {
+        (Some(audit), Some(script)) if !run_branch.is_empty() => {
+            super::publication::publish(env, &command, script, audit)?
+        }
+        _ => command
+            .arg(&rendered_cmd)
+            .run_with_cancel(env.control.agent_cancel()),
+    };
+    let output = match result {
         Ok(output) => output,
         Err(ChildError::Cancelled) => return Err(RunnerError::Stopped),
         Err(err) => {

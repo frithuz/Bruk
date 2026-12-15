@@ -44,6 +44,10 @@ impl StepInput<'_> {
 }
 
 impl Audit {
+    pub(super) fn operation_id(&self) -> &str {
+        &self.fields["operation_id"]
+    }
+
     pub(super) fn record(&self, mut fact: Observation) -> Result<(), RunnerError> {
         fact.fields.extend(self.fields.clone());
         self.store.observe(&self.run, &fact).map_err(|_| {

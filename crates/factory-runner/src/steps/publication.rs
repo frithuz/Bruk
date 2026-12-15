@@ -1,0 +1,346 @@
+//! The shipped publisher is an ordinary standalone shell script. Run its
+//! exact sections under the original environment, cancellation and lease
+//! so each mutation has a durable dispatch. No inference from a step's
+//! name, a custom command, a log message or an agent's claimed success.
+use super::{StepEnv, audit::Audit, revision};
+use crate::RunnerError;
+use factory_module_api::CancelToken;
+use factory_types::{ChildCommand, ChildError, ChildOutput};
+use factory_workflow_runtime::audit::{Actor, Observation, sha256};
+use factory_workflows::definitions::BrukCatalog;
+use serde::Deserialize;
+use std::{sync::LazyLock, time::Duration};
+
+pub(super) struct Script {
+    command: String,
+    legacy: String,
+    guard: String,
+    commit: String,
+    push: String,
+    lookup: String,
+    create: String,
+    print: String,
+}
+
+impl Script {
+    fn builtin() -> Option<Self> {
+        let catalog = BrukCatalog::builtin_only();
+        let document = catalog.resolve_workflow("fix-issue")?.document().ok()?;
+        let command =
+            document.machine()["states"]["publish"]["invoke"]["input"]["command"].as_str()?;
+        let (guard, rest) = command.split_once("# bruk:publication commit\n")?;
+        let (commit, rest) = rest.split_once("# bruk:publication push\n")?;
+        let (push, rest) = rest.split_once("# bruk:publication lookup\n")?;
+        let (lookup, rest) = rest.split_once("# bruk:publication create\n")?;
+        let (create, print) = rest.split_once("# bruk:publication print\n")?;
+        Some(Self {
+            command: command.into(),
+            legacy: [guard, commit, push, lookup, create, print].concat(),
+            guard: guard.into(),
+            commit: commit.into(),
+            push: push.into(),
+            lookup: lookup.into(),
+            create: create.into(),
+            print: print.into(),
+        })
+    }
+}
+
+pub(super) fn script(command: &str) -> Option<&'static Script> {
+    static BUILTIN: LazyLock<Option<Script>> = LazyLock::new(Script::builtin);
+    if !command.contains("BRUK_RUN_BRANCH") {
+        return None;
+    }
+    let builtin = BUILTIN.as_ref()?;
+    (command == builtin.command || command == builtin.legacy).then_some(builtin)
+}
+
+fn stage(
+    action: &'static str,
+    stage: &'static str,
+    outcome: &'static str,
+    operation: &str,
+    branch: &str,
+) -> Observation {
+    Observation::new(action, stage, outcome)
+        .field(
+            "suboperation_id",
+            sha256(format!("bruk.publication.v1/{operation}/{stage}")),
+        )
+        .field("publication_stage", stage)
+        .field("remote_ref", format!("refs/heads/{branch}"))
+}
+
+struct Commands<'a> {
+    shell: &'a ChildCommand,
+    cancel: &'a CancelToken,
+    script: &'a Script,
+}
+
+impl Commands<'_> {
+    fn command(&self, body: &str) -> ChildCommand {
+        // Repeat the isolated-worktree guard before each command. Never
+        // interpolate a title, URL or other tool output into shell code.
+        self.shell
+            .clone()
+            .arg(format!("{}{body}", self.script.guard))
+    }
+
+    fn query(&self, command: ChildCommand) -> Option<String> {
+        let out = command
+            .timeout(Duration::from_secs(8))
+            .run_with_cancel(self.cancel)
+            .ok()?;
+        (out.success() && !out.output_incomplete).then(|| out.stdout_text().trim().to_owned())
+    }
+
+    fn remote_head(&self) -> Option<String> {
+        let head = self.query(self.command(
+            r#"
+[ "$(git remote get-url --all origin)" = "$(git remote get-url --push --all origin)" ] || exit 1
+git ls-remote --refs origin "refs/heads/$branch"
+"#,
+        ))?;
+        let (oid, _) = head.split_once('\t')?;
+        revision::oid(oid).map(str::to_owned)
+    }
+
+    fn repository(&self) -> Option<Repository> {
+        let json = self.query(self.command("gh repo view --json id,url"))?;
+        let repo: Repository = serde_json::from_str(&json).ok()?;
+        repo.host()?;
+        valid_id(&repo.id).then_some(repo)
+    }
+
+    fn publisher(&self, repository: Option<&Repository>) -> Actor {
+        let Some(host) = repository.and_then(Repository::host) else {
+            return Actor::unknown();
+        };
+        let id = self.query(
+            self.command(r#"gh api --hostname "$BRUK_GH_HOST" user --jq .id"#)
+                .env("BRUK_GH_HOST", host),
+        );
+        match id.and_then(|id| id.parse::<u64>().ok()) {
+            Some(id) if id != 0 => {
+                Actor::new("publisher", &id.to_string(), "gh.api.user", "authenticated")
+            }
+            _ => Actor::unknown(),
+        }
+    }
+
+    fn pull_request(&self, url: &str, mut fact: Observation) -> Observation {
+        let Some((host, number)) = pr_number(url) else {
+            return fact;
+        };
+        fact = fact
+            .field("pull_request", number.to_string())
+            .field("repository_host", host);
+        let Some(json) = self.query(
+            self.command(r#"gh pr view "$BRUK_PR" --json url,headRefOid,headRepository"#)
+                .env("BRUK_PR", number.to_string()),
+        ) else {
+            return fact;
+        };
+        let Ok(pr) = serde_json::from_str::<PullRequest>(&json) else {
+            return fact;
+        };
+        if pr.url == url
+            && let Some(oid) = revision::oid(&pr.head_ref_oid)
+        {
+            fact = fact.field("pr_head", oid);
+            if let Some(repo) = pr.head_repository
+                && valid_id(&repo.id)
+            {
+                fact = fact.field("pr_repository_id", repo.id);
+            }
+        }
+        fact
+    }
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 160
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-=".contains(&c))
+}
+
+fn host(url: &str) -> Option<&str> {
+    let name = url.strip_prefix("https://")?.split_once('/')?.0;
+    (!name.is_empty()
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')))
+    .then_some(name)
+}
+
+fn pr_number(url: &str) -> Option<(&str, u64)> {
+    let (_, number) = url.rsplit_once("/pull/")?;
+    Some((host(url)?, number.parse().ok()?))
+}
+
+#[derive(Deserialize)]
+struct Repository {
+    id: String,
+    url: String,
+}
+
+impl Repository {
+    fn host(&self) -> Option<&str> {
+        host(&self.url)
+    }
+    fn attach(&self, fact: Observation) -> Observation {
+        fact.field("repository_id", &self.id)
+            .field("repository_host", self.host().unwrap_or("unknown"))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullRequest {
+    url: String,
+    head_ref_oid: String,
+    head_repository: Option<HeadRepository>,
+}
+
+#[derive(Deserialize)]
+struct HeadRepository {
+    id: String,
+}
+
+type Output = Result<ChildOutput, ChildError>;
+
+pub(super) fn publish(
+    env: &StepEnv<'_>,
+    shell: &ChildCommand,
+    script: &Script,
+    audit: &Audit,
+) -> Result<Output, RunnerError> {
+    let cmd = Commands {
+        shell,
+        script,
+        cancel: env.control.agent_cancel(),
+    };
+    let mut diagnostics = vec![];
+    let mut incomplete = false;
+    let fact =
+        |action, kind, outcome| stage(action, kind, outcome, audit.operation_id(), env.branch_name);
+    // Preserve stdout as the single PR URL and collect all diagnostics
+    // for the ordinary (redacted) step transcript only.
+    let mut run = |body: &str| {
+        let mut out = cmd.command(body).run_with_cancel(cmd.cancel)?;
+        diagnostics.append(&mut out.stderr);
+        out.stderr.clone_from(&diagnostics);
+        incomplete |= out.output_incomplete;
+        out.output_incomplete = incomplete;
+        Ok::<_, ChildError>(out)
+    };
+    let before = revision::tip(&env.working_dir, "HEAD");
+    audit.record(fact("git.prepare", "commit", "unknown"))?;
+    let prepared = run(&script.commit);
+    let candidate = revision::tip(&env.working_dir, "HEAD");
+    let result = match &prepared {
+        Ok(out) if out.success() && before != candidate => "confirmed",
+        Ok(out) if out.success() => "unchanged",
+        Ok(_) => "failed",
+        Err(_) => "unknown",
+    };
+    let mut commit = fact("git.commit", "commit", result);
+    if let Some(head) = &candidate {
+        commit = revision::commit(&env.working_dir, head, &env.redactor, commit)
+            .field("candidate_revision", head);
+    }
+    audit.record(commit)?;
+    if !prepared.as_ref().is_ok_and(ChildOutput::success) {
+        return Ok(prepared);
+    }
+    let head = candidate.as_deref().unwrap_or("unknown");
+    let push = |action, outcome| {
+        fact(action, "push", outcome)
+            .field("candidate_revision", head)
+            .actor(Actor::unknown())
+    };
+    // A resumed operation can have crashed immediately after a successful
+    // push. The server's ref can prove the desired state, never who set it.
+    if env.request.resume.is_some() && candidate.is_some() && cmd.remote_head() == candidate {
+        audit.record(push("git.push.reuse", "confirmed").field("remote_head", head))?;
+    } else {
+        audit.record(push("git.push.dispatch", "unknown"))?;
+        let pushed = run(&script.push);
+        let successful = pushed.as_ref().is_ok_and(ChildOutput::success);
+        let mut observed = push(
+            "git.push.result",
+            if successful { "confirmed" } else { "unknown" },
+        );
+        if let Ok(out) = &pushed
+            && let Some(code) = out.status.code()
+        {
+            observed = observed.field("exit_code", code.to_string());
+        }
+        if successful && candidate.is_some() && revision::tip(&env.working_dir, "HEAD") == candidate
+        {
+            observed = observed.field("pushed_commit", head);
+        }
+        audit.record(observed)?;
+        if !successful {
+            return Ok(pushed);
+        }
+    }
+    let repository = cmd.repository();
+    let pr = |action, outcome| {
+        let mut event = fact(action, "pull_request", outcome)
+            .field("candidate_revision", head)
+            .actor(Actor::unknown());
+        if let Some(repo) = &repository {
+            event = repo.attach(event);
+        }
+        event
+    };
+    audit.record(pr("pr.lookup", "unknown"))?;
+    let lookup = run(&format!("{}printf '%s' \"$url\"", script.lookup));
+    let Ok(out) = &lookup else { return Ok(lookup) };
+    if !out.success() {
+        return Ok(lookup);
+    }
+    let create = out.stdout.is_empty();
+    let mut publisher = Actor::unknown();
+    let output = if create {
+        publisher = cmd.publisher(repository.as_ref());
+        let mut request = pr("pr.create.dispatch", "unknown").actor(publisher.clone());
+        if let Some(host) = repository.as_ref().and_then(Repository::host) {
+            request = request.field("publisher_host", host);
+        }
+        audit.record(request)?;
+        run(&format!("url=''\n{}{}", script.create, script.print))
+    } else {
+        // The value is data, not a fragment of shell code.
+        let mut printed = cmd
+            .command(&script.print)
+            .env("url", out.stdout_text().as_ref())
+            .run_with_cancel(cmd.cancel);
+        if let Ok(out) = &mut printed {
+            out.stderr.splice(..0, diagnostics);
+            out.output_incomplete |= incomplete;
+        }
+        printed
+    };
+    let action = if create {
+        "pr.create.result"
+    } else {
+        "pr.reuse"
+    };
+    let mut observed = if let Ok(out) = &output
+        && out.success()
+    {
+        cmd.pull_request(out.stdout_text().trim(), pr(action, "confirmed"))
+    } else {
+        pr(action, "unknown")
+    };
+    if create && let Some(host) = repository.as_ref().and_then(Repository::host) {
+        observed = observed.field("publisher_host", host);
+    }
+    audit.record(observed.actor(publisher))?;
+    Ok(output)
+}

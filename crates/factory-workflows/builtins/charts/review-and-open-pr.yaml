@@ -43,16 +43,21 @@ states:
           command -v gh >/dev/null || { echo "Opening a pull request requires the GitHub CLI (gh)." >&2; exit 127; }
           export GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
           title=${PR_TITLE:-Automated workflow changes}
+          # bruk:publication commit
           changes=$(git status --porcelain)
           if [ -n "$changes" ]; then
             git add -A >&2
             git commit -m "$title" >&2
           fi
+          # bruk:publication push
           git push -u origin "refs/heads/$branch:refs/heads/$branch" >&2
+          # bruk:publication lookup
           url=$(gh pr list --head "$branch" --state open --limit 1 --json url --jq '.[0].url // empty')
+          # bruk:publication create
           if [ -z "$url" ]; then
             url=$(gh pr create --head "$branch" --title "$title" --body "Automated changes prepared by Bruk.")
           fi
+          # bruk:publication print
           printf '%s\n' "$url" | awk '
             /^https?:\/\/[^[:space:]]+$/ { url = $0 }
             END { if (url == "") exit 1; print url }

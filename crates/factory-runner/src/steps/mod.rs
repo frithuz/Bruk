@@ -25,6 +25,7 @@ mod audit;
 
 mod issue;
 mod module_step;
+pub(crate) mod publication;
 mod revision;
 mod shell;
 

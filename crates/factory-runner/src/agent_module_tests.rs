@@ -5384,6 +5384,34 @@ fn review_and_open_pr_returns_one_url_only_after_approval_in_an_isolated_worktre
     exercise_builtin_pr("review-and-open-pr", false);
 }
 
+#[derive(Default)]
+struct AuditRun {
+    facts: Mutex<Vec<factory_workflow_runtime::audit::Observation>>,
+}
+
+impl factory_workflow_runtime::journal::Store for AuditRun {
+    fn commit(
+        &self,
+        journal: &factory_workflow_runtime::journal::Journal,
+        _: &[String],
+    ) -> Result<(), String> {
+        journal.verify()
+    }
+
+    fn captures_audit(&self) -> bool {
+        true
+    }
+
+    fn observe(
+        &self,
+        _: &str,
+        fact: &factory_workflow_runtime::audit::Observation,
+    ) -> Result<(), String> {
+        lock(&self.facts).push(fact.clone());
+        Ok(())
+    }
+}
+
 fn exercise_builtin_pr(builtin: &str, isolated: bool) {
     use crate::tests::{git_ok, login_shell_path_with, repo_with_origin, write_fake_cli};
 
@@ -5412,6 +5440,13 @@ fn exercise_builtin_pr(builtin: &str, isolated: bool) {
         r#"#!/bin/sh
 set -eu
 echo "diagnostic from gh" >&2
+case "$1/$2" in
+  repo/view) echo '{"id":"R_ship","url":"https://example.test/repo"}'; exit ;;
+  api/--hostname) [ "$3" = example.test ] && echo 937; exit ;;
+  pr/view)
+    printf '{"url":"%s","headRefOid":"%s","headRepository":{"id":"R_ship"}}\n' "$EXPECTED_URL" "$(git rev-parse HEAD)"
+    exit ;;
+esac
 [ "$1" = pr ] && [ "$3" = --head ] && [ "$4" = "$BRUK_RUN_BRANCH" ] || exit 1
 git show "origin/$4:status.txt" | grep -qx fixed
 echo "$2" >> "$FIXTURE/calls"
@@ -5445,7 +5480,11 @@ esac
         // A project variable must never authorize a push from the project checkout.
         ("BRUK_RUN_BRANCH".into(), "main".into()),
     ]);
-    let edit = "echo fixed > status.txt";
+    let edit = if builtin == "fix-issue" && isolated {
+        r#"if [ ! -f "$FIXTURE/tested" ]; then touch "$FIXTURE/tested"; echo "synthetic-secret" >&2; exit 7; fi; echo fixed > status.txt"#
+    } else {
+        "echo fixed > status.txt"
+    };
     let review = |id: &str, next: &str| {
         invoke(
             id,
@@ -5488,7 +5527,21 @@ esac
     let branch = format!("agent/{}-run-1", req.workflow.id);
     let calls = temp.path().join("calls");
     let mut gates = 0;
-    let events = run_with(req, |control, event| {
+    let store = Arc::new(AuditRun::default());
+    let frozen = req.catalog.charts.freeze_document(&req.workflow).unwrap();
+    let launch = crate::chart::Launch {
+        frozen,
+        registry: req.catalog.charts.registry.clone(),
+        task: TITLE.into(),
+        journal: None,
+        store: store.clone(),
+        input_keys: vec![],
+    };
+    let worktree = req.runtime_root.join(crate::RUN_WORKTREE_DIR);
+    let (control, rx) = crate::chart::spawn(req, launch);
+    let mut events = vec![];
+    while let Ok(event) = rx.recv_timeout(Duration::from_secs(30)) {
+        let event = &event;
         if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
             if gates == 0 {
                 assert!(!calls.exists());
@@ -5499,9 +5552,27 @@ esac
                 assert_eq!(git_ok(&repo, &["rev-list", "--count", "--all"]), "1");
             }
             gates += 1;
-            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+            let answer = if builtin == "fix-issue" && isolated && gates == 1 {
+                GateDecision::RequestChanges {
+                    note: Some("synthetic-secret".into()),
+                }
+            } else {
+                if builtin == "fix-issue" && isolated && gates == 2 {
+                    // The worktree changes between presentation and publication.
+                    fs::write(worktree.join("another.txt"), "extra").unwrap();
+                }
+                GateDecision::Approve { note: None }
+            };
+            assert!(control.resolve_gate(gate_id, answer));
         }
-    });
+        events.push(event.clone());
+        if matches!(event, RunnerEvent::RunFinished { .. }) {
+            break;
+        }
+    }
+    let facts = lock(&store.facts);
+    assert!(!format!("{facts:?}").contains("synthetic-secret"));
+    assert!(!format!("{facts:?}").contains(TITLE));
     assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]), base);
     assert_eq!(git_ok(&origin, &["rev-parse", "main"]), base);
     let (status, error, ..) = run_finished(&events);
@@ -5511,7 +5582,70 @@ esac
             RunExecutionState::Succeeded,
             "{error:?} {events:#?}"
         );
-        assert_eq!(gates, 2);
+        assert_eq!(gates, if builtin == "fix-issue" { 3 } else { 2 });
+        let by_action = |name| {
+            facts
+                .iter()
+                .find(|f| f.action == name)
+                .unwrap_or_else(|| panic!("Missing {name}: {facts:?}"))
+        };
+        let push = by_action("git.push.result");
+        let create = by_action("pr.create.result");
+        let reuse = by_action("pr.reuse");
+        assert_eq!(push.fields["pushed_commit"], create.fields["pr_head"]);
+        assert_eq!(push.fields["operation_id"], create.fields["operation_id"]);
+        assert_ne!(
+            push.fields["suboperation_id"],
+            create.fields["suboperation_id"]
+        );
+        assert_eq!(push.actor.kind, "unknown");
+        assert_eq!(create.actor.kind, "publisher");
+        assert_eq!(create.actor.id, "937");
+        assert_eq!(create.fields["repository_id"], "R_ship");
+        assert_eq!(create.fields["pr_repository_id"], "R_ship");
+        assert_eq!(create.fields["pull_request"], "9");
+        assert_eq!(reuse.actor.kind, "unknown");
+        assert_eq!(reuse.fields["pull_request"], "9");
+        assert_eq!(
+            by_action("review.snapshot").fields["candidate_revision"],
+            "unknown"
+        );
+        assert_eq!(
+            by_action("git.commit").fields["author_email"],
+            "test@example.com"
+        );
+        if builtin == "fix-issue" {
+            let checks: Vec<_> = facts
+                .iter()
+                .filter(|f| f.action == "shell.result" && f.fields["invocation"] == "run_tests")
+                .collect();
+            assert_eq!(checks.len(), 2);
+            assert_eq!(checks[0].fields["exit_code"], "7");
+            assert_eq!(checks[1].fields["exit_code"], "0");
+            assert_ne!(checks[0].fields["attempt"], checks[1].fields["attempt"]);
+            assert_eq!(checks[0].outcome, "failed");
+            let gates: Vec<_> = facts
+                .iter()
+                .filter(|f| f.action == "review.snapshot")
+                .collect();
+            assert_ne!(gates[0].fields["gate_id"], gates[1].fields["gate_id"]);
+            let publishing = facts
+                .iter()
+                .find(|f| f.action == "shell.dispatch" && f.fields["invocation"] == "open_pr")
+                .unwrap();
+            assert_ne!(
+                gates[1].fields["snapshot_sha256"],
+                publishing.fields["snapshot_sha256"]
+            );
+            assert!(
+                by_action("agent.session")
+                    .fields
+                    .contains_key("agent_revision")
+            );
+        } else {
+            // The PR's head is available to join with CI despite no local test step.
+            assert!(!facts.iter().any(|f| f.fields["invocation"] == "run_tests"));
+        }
         assert_eq!(
             fs::read_to_string(calls).unwrap(),
             "pre-commit\npre-push\nlist\ncreate\npre-push\nlist\n"
@@ -5536,6 +5670,7 @@ esac
         assert_eq!(urls.unwrap(), &format!("{URL}\n{URL}"));
     } else {
         assert_eq!(status, RunExecutionState::Failed, "{error:?}");
+        assert!(!facts.iter().any(|f| f.action.starts_with("pr.")));
         assert_eq!(gates, 1);
         assert!(format!("{events:?}").contains("requires this run's isolated worktree"));
         assert!(!calls.exists());
