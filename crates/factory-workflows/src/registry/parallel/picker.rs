@@ -102,7 +102,9 @@ pub(super) fn bind(
         bindings.expr(ptr, move |raw, event, _| {
             let selected = selection(&scope.read(raw, event), &field)
                 .ok_or("Expected a successful lane ID")?;
-            Ok(scope.write(raw, format!("field/{field}"), &selected))
+            let mut patch = scope.write(raw, format!("field/{field}"), &selected);
+            super::super::scope::artifacts::pick_files(raw, &mut patch, &field, &selected);
+            Ok(patch)
         });
     }
     Ok(())

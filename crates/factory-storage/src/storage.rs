@@ -37,7 +37,7 @@ use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
 
 mod artifacts;
-pub use artifacts::ArtifactVersion;
+pub use artifacts::{ArtifactAttempt, ArtifactOutcome, ArtifactVersion};
 mod audit;
 mod delivery;
 pub use audit::AuditStatus;
@@ -315,6 +315,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_audit_records,
     ProjectDatabase::keep_personal_audit_preferences,
     ProjectDatabase::keep_workflow_artifacts,
+    ProjectDatabase::keep_artifact_attempts,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.

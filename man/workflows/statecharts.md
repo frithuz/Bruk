@@ -291,6 +291,26 @@ and media type. Give it a text output named `notes`. If the composite invocation
 `inspect`, the caller sees `steps.inspect.artifacts.review`. Only declared ports cross
 each boundary. The version ID stays the same through nested calls.
 
+### Repeated visits and parallel results
+
+Each attempt keeps its own files. To group related attempts, put
+`group: "{{ context.slice }}"` beside `inputs` and `outputs` in the invocation's
+`artifacts` mapping. Use a short local label such as a slice number or ID. Bruk records
+it when the invocation starts. Returning to a slice or choosing **Retry Step** creates
+another attempt even when the label, command, and report bytes are identical.
+
+When a check runs again, an omitted optional file stays absent. A missing required file
+takes `onError`. Neither outcome brings back the previous report. The earlier report stays
+in local history, including one saved before a nonzero exit. Use an explicit saved version
+to refer to it. Pausing and reopening a run preserves pending inputs. Bruk checks those
+versions again before giving a step its files. A file captured just before an interruption
+doesn't establish that the operation succeeded.
+
+Two parallel lanes can both produce `report` under different invocation IDs. A lane can use
+its own files before the join. Outside the block, only lanes kept by `bruk.join` publish
+their files. With `policy: pick`, the files become available after `bruk.pick` selects a lane.
+A failed join publishes no files. Saving a version ID in context cannot bypass the selection.
+
 ## Failure and bounded retries
 
 This command deliberately exits with code 1. Try changing it to 0. Both are completed processes

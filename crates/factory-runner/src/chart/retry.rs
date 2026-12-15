@@ -25,7 +25,13 @@ pub(super) fn rewind(
             retry: None,
         },
     )?;
-    let fresh = restored.execution.reissue(&point.id)?;
+    let previous = session
+        .execution
+        .history()
+        .iter()
+        .find(|visit| visit.work.id == point.id)
+        .ok_or("Missing failed attempt")?;
+    let fresh = restored.execution.retry_failed(previous)?;
     host.rows.insert(index, fresh);
     let history = restored.execution.history();
     host.rows

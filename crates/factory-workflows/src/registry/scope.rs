@@ -3,7 +3,8 @@
 //! Each slot holds only the latest write. On parallel entry take a single
 //! read snapshot, then a region sees just its own subsequent updates.
 
-use super::{Kind, Site};
+pub(super) mod artifacts;
+use super::{Kind, Registry, Site};
 use crate::{
     NodePath,
     machine::Bindings,
@@ -137,6 +138,7 @@ impl Scope {
             // A completion guard runs before its transition actions.
             result["steps"][id] = event["output"].clone();
         }
+        self.filter_files(raw, &mut result["steps"]);
         result["event"] = event;
         result
     }
@@ -181,6 +183,7 @@ pub(super) fn with_action(list: &mut Value, code: &Value, before: bool) {
 }
 
 pub(super) fn instrument(
+    registry: &Registry,
     sites: &[Site<'_>],
     scopes: &BTreeMap<String, Scope>,
     chart: &mut Value,
@@ -217,9 +220,37 @@ pub(super) fn instrument(
                 });
             }
             Kind::Invoke => {
-                let key = format!("step/{}", site.value["id"].as_str().unwrap());
+                let id = site.value["id"].as_str().unwrap().to_owned();
+                let key = format!("step/{id}");
+                let files = site.value["src"]
+                    .as_str()
+                    .and_then(|src| registry.resolve(src).ok())
+                    .and_then(|d| d.artifacts(&site.value["input"]).ok().flatten())
+                    .is_some_and(|f| !f.outputs.is_empty());
+                if files {
+                    // A new visit withdraws the implicit binding even if it
+                    // fails, times out or is canceled without an onDone.
+                    let parent = site.pointer.rsplit_once("/invoke").unwrap().0;
+                    let entry = &mut chart.pointer_mut(parent).unwrap()["entry"];
+                    let clear = format!("clear{}", site.pointer);
+                    with_action(entry, &super::compile::code(&clear), false);
+                    let (key, scope) = (key.clone(), scope.clone());
+                    bindings.expr(clear, move |raw, _, _| {
+                        let mut prior = raw[&key][2].clone();
+                        if let Some(output) = prior.as_object_mut()
+                            && output.remove("artifacts").is_some()
+                        {
+                            return Ok(scope.write(raw, key.clone(), &prior));
+                        }
+                        Ok(json!({"context":{}}))
+                    });
+                }
                 bindings.expr(&site.pointer, move |raw, event, _| {
-                    Ok(scope.write(raw, key.clone(), &event["output"]))
+                    let mut patch = scope.write(raw, key.clone(), &event["output"]);
+                    if files {
+                        scope.record_files(raw, &id, &event["output"], &mut patch);
+                    }
+                    Ok(patch)
                 });
                 let done = &mut chart.pointer_mut(&site.pointer).unwrap()["onDone"];
                 // Retain a completed result even when no transition takes it.

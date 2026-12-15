@@ -155,7 +155,16 @@ pub(super) fn bind(
             }
             bindings.expr(ptr, move |raw, _, _| {
                 let joined = block.join(raw, policy, complete);
-                Ok(scope.write(raw, format!("field/{field}"), &joined))
+                let mut patch = scope.write(raw, format!("field/{field}"), &joined);
+                super::scope::artifacts::join_files(
+                    raw,
+                    &mut patch,
+                    &block.path,
+                    &field,
+                    &joined,
+                    matches!(policy, Policy::Pick),
+                );
+                Ok(patch)
             });
         }
         _ => return Ok(false),

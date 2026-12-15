@@ -128,10 +128,7 @@ impl Driver<'_> {
             if !self.active(&id) {
                 continue;
             }
-            let event = match result {
-                Ok(output) => Event::Completed(id, output),
-                Err(error) => Event::Failed(id, error),
-            };
+            let event = self.session.execution.replay_result(id, result, self.store);
             self.transition(event)?;
         }
         self.save(Phase::Running)

@@ -3,6 +3,7 @@
 //! outcomes of the operations exposed by `pending`.
 
 mod artifacts;
+pub use artifacts::ArtifactVisit;
 mod lanes;
 pub use lanes::Lane;
 mod preflight;
@@ -28,6 +29,8 @@ pub struct Visit {
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
     pub result: VisitResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<ArtifactVisit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +284,19 @@ impl Execution {
         Ok(replacement)
     }
 
+    /// Retry Step restores a pending checkpoint. Preserve the actual prior
+    /// outcome (including nonzero exits) in place of the synthetic withdrawal.
+    pub fn retry_failed(&mut self, previous: &Visit) -> Result<WorkId, String> {
+        let id = &previous.work.id;
+        let index = *self.outstanding.get(id).ok_or("Missing retry attempt")?;
+        if previous.ended_ms.is_none() || self.history[index].work != previous.work {
+            return Err("Invalid previous attempt".into());
+        }
+        let fresh = self.reissue(id)?;
+        self.history[index] = previous.clone();
+        Ok(fresh)
+    }
+
     pub fn stop(&mut self) -> Result<(), String> {
         self.root.stop()?;
         self.sync()
@@ -381,12 +397,14 @@ impl Execution {
                 if !self.outstanding.contains_key(&job.id) {
                     log::trace!(target:"bruk::workflow",
                         "workflow.machine.pending {} src={}", job.id.log_fields(), job.src.escape_debug());
+                    let artifacts = self.artifact_visit(&parent, &job, descriptor)?;
                     self.outstanding.insert(job.id.clone(), self.history.len());
                     self.history.push(Visit {
                         work: job.clone(),
                         started_ms: self.root.now(),
                         ended_ms: None,
                         result: VisitResult::Pending,
+                        artifacts,
                     });
                 }
                 let Operation::Composite(canonical) = &descriptor.operation else {
@@ -424,6 +442,9 @@ impl Execution {
                         break;
                     }
                 };
+                if let Some(files) = &mut self.history[self.outstanding[&job.id]].artifacts {
+                    files.inputs = Some(artifacts::versions(&input["artifacts"]));
+                }
                 match machine.start(&job.id.run_id, input, self.root.now()) {
                     Ok(mut run) => {
                         self.collect(&path, run.take_emitted());

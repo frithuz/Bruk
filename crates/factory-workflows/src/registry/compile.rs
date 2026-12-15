@@ -123,7 +123,7 @@ impl Registry {
         }
         view.validate()?;
         super::trace::instrument(&view, &mut chart);
-        super::scope::instrument(&declarations, &scopes, &mut chart, &mut bindings);
+        super::scope::instrument(self, &declarations, &scopes, &mut chart, &mut bindings);
         Machine::compile(&chart, &bindings)
             .map(|m| m.with_projection(view, self.observer.clone()))
             .map_err(|e| doc.diagnostic("", e))
@@ -183,7 +183,12 @@ impl Registry {
                     // is handled by invoke.onError at dispatch, not as a
                     // template evaluation error in the statechart.
                     for (name, spec) in &files {
-                        if let Some(id) = spec.select(&visible) {
+                        if let Some(id) = spec.select(&visible)
+                            && (spec.version.is_none()
+                                || spec.source().is_some_and(|(step, _)| {
+                                    scope.visible_file(ctx, &step, id, true)
+                                }))
+                        {
                             args["artifact_versions"][name] = json!(id);
                         }
                     }

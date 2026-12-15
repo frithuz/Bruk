@@ -56,6 +56,56 @@ fn roundtrip(session: &Session, host: HostState) -> Session {
     run
 }
 
+#[test]
+fn restoring_a_visit_without_artifact_metadata_keeps_the_original_input_pin() {
+    let mut session = launch(
+        r#"
+id: test
+initial: write
+states:
+  write:
+    invoke:
+      id: write
+      src: bruk.shell
+      input:
+        command: write
+        artifacts: {outputs: {plan: {path: plan, media_type: text/plain}}}
+      onDone: {target: read}
+  read:
+    invoke:
+      id: read
+      src: bruk.shell
+      input:
+        command: read
+        artifacts:
+          inputs: {plan: {from: steps.write.artifacts.plan, path: plan, media_type: text/plain}}
+"#,
+        json!({}),
+    );
+    let id = session.execution.pending()[0].id.clone();
+    session
+        .apply(Event::Completed(
+            id,
+            json!({"artifacts":{"plan":"original"}}),
+        ))
+        .unwrap();
+    let mut saved = Checkpoint::capture(&session, HostState::default()).unwrap();
+    let mut old = serde_json::to_value(&saved.state).unwrap();
+    for visit in old["snapshot"]["history"].as_array_mut().unwrap() {
+        visit.as_object_mut().unwrap().remove("artifacts");
+    }
+    saved.state = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&saved.state).unwrap(), old);
+    saved.checksum = saved.digest().unwrap();
+    let run = saved.restore(&Registry::default()).unwrap().execution;
+    assert_eq!(run.pending(), session.execution.pending());
+    assert_eq!(
+        run.pending()[0].input["artifact_versions"]["plan"],
+        "original"
+    );
+    assert!(run.history()[1].artifacts.is_some());
+}
+
 const RETRY: &str = r#"
 id: test
 meta:

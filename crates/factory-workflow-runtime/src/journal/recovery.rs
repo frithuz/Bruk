@@ -276,25 +276,35 @@ impl Journal {
             return Err("Complete verification or decide each uncertain operation first".into());
         }
         let mut session = self.authorized(live, access)?;
+        if let Some(files) = store.artifact_store() {
+            session.execution.bind_artifact_store(files);
+        }
         let mut host = self.checkpoint.host().clone();
         let mut events = vec![];
         // Results accepted before a pause retain their original order and
         // accounting. A winning transition can cancel a later result.
         for (id, result) in std::mem::take(&mut host.buffered) {
             if pending(&session, &id).is_ok() {
-                let event = match result {
-                    Ok(output) => Event::Completed(id, output),
-                    Err(error) => Event::Failed(id, error),
-                };
+                let event = session.execution.replay_result(id, result, store);
                 events.extend(replay(&mut session, &mut host, access, event)?);
             }
         }
         for request in &self.issued {
             let evidence = request.evidence().ok_or("Missing verified result")?;
             let id = request.work.clone();
+            let mut recovered = evidence.clone();
             let event = match &evidence.outcome {
                 Verification::NeverExecuted => continue,
-                Verification::Completed(value) => Event::Completed(id.clone(), value.clone()),
+                Verification::Completed(value) => {
+                    let event =
+                        session
+                            .execution
+                            .replay_result(id.clone(), Ok(value.clone()), store);
+                    if let Event::Failed(_, error) = &event {
+                        recovered.outcome = Verification::Failed(error.clone());
+                    }
+                    event
+                }
                 Verification::Failed(error) => Event::Failed(id.clone(), error.clone()),
                 _ => return Err("The original operation has an uncertain outcome".into()),
             };
@@ -312,7 +322,7 @@ impl Journal {
                 }
             }
             if let Ok(work) = pending(&session, &id).cloned() {
-                events.extend(access.history(&session, &mut host, &work, evidence)?);
+                events.extend(access.history(&session, &mut host, &work, &recovered)?);
                 events.extend(replay(&mut session, &mut host, access, event)?);
             }
         }

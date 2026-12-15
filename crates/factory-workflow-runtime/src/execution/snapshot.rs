@@ -95,6 +95,11 @@ impl Execution {
                 }
                 count += 1;
                 let descriptor = run.registry.resolve(&work.src)?;
+                // Older checkpoints contain the same pinned work, without
+                // the optional visit metadata used by the local index.
+                if run.history[index].artifacts.is_none() {
+                    run.history[index].artifacts = run.artifact_visit(&path, &work, descriptor)?;
+                }
                 if let Operation::Composite(id) = &descriptor.operation {
                     let prefix = work.id.path.clone();
                     let snapshot = saved

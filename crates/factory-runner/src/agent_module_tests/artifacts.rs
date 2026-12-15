@@ -293,6 +293,18 @@ states:
         .find(|v| v.work.invoke_id == "apply")
         .unwrap();
     assert_eq!(apply.work.input["artifact_versions"]["plan"], id);
+    let attempts = db.artifact_attempts(1, "run-module").unwrap();
+    assert_eq!(attempts[3].invocation, "build/build/apply/work/work/apply");
+    assert_eq!(
+        attempts[3].scope.parent_attempt.as_ref(),
+        Some(&attempts[2].attempt)
+    );
+    assert_eq!(
+        attempts[2].scope.parent_attempt.as_ref(),
+        Some(&attempts[1].attempt)
+    );
+    assert_eq!(attempts[3].scope.inputs.as_ref().unwrap()["plan"], id);
+    assert_eq!(attempts[1].outputs["report"], attempts[3].outputs["patch"]);
     let VisitResult::Completed(result) = &apply.result else {
         panic!()
     };

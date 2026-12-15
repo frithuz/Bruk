@@ -49,6 +49,10 @@ impl JournalStore {
 }
 
 impl Store for JournalStore {
+    fn artifact_store(&self) -> Option<Arc<dyn Store>> {
+        Some(Arc::new(self.clone()))
+    }
+
     fn artifact_input(
         &self,
         input: factory_workflow_runtime::artifact::Input<'_>,
@@ -202,6 +206,7 @@ impl ProjectDatabase {
             if let Some(hold) = hold {
                 self.save_workflow_run_hold(id,Some(hold))?;
             }
+            self.record_artifact_attempts(project, prior.as_ref(), journal)?;
             self.insert_run_events(id, project, current_unix_millis(), events)?;
             self.journal_evidence(project, prior.as_ref(), journal, events, trigger)
         }).inspect_err(|e| {
@@ -314,6 +319,10 @@ impl ProjectDatabase {
                     "The interrupted run has changed".into(),
                 ));
             }
+            self.conn.execute(
+                "UPDATE workflow_artifact_attempts SET issued=0 WHERE project_id=?1 AND run_id=?2",
+                params![saved.project_id as i64, saved.id],
+            )?;
             self.save_workflow_run(saved)?;
             self.audit_unreadable_stop(saved.project_id, &saved.id)?;
             self.insert_run_events(

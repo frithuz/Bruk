@@ -32,6 +32,7 @@ fn area(prefix: &str) -> Result<(TempDir, Directory), &'static str> {
 pub(crate) struct BoundFiles {
     spec: Artifacts,
     pub(super) inputs: Option<TempDir>,
+    pub(crate) supplied: Vec<String>,
 }
 
 /// Run before journal dispatch or starting an executor. The chart has
@@ -48,9 +49,13 @@ pub(crate) fn inputs(
         return Ok(BoundFiles::default());
     };
     if spec.inputs.is_empty() {
-        return Ok(BoundFiles { spec, inputs: None });
+        return Ok(BoundFiles {
+            spec,
+            ..Default::default()
+        });
     }
     let (temporary, directory) = area("bruk-input-")?;
+    let mut supplied = vec![];
     for (name, file) in &spec.inputs {
         let Some(bytes) = execution.read_input(&work.id, name)? else {
             continue;
@@ -59,10 +64,12 @@ pub(crate) fn inputs(
             .create(&file.path)
             .and_then(|mut file| file.write_all(&bytes))
             .map_err(|_| "Cannot prepare artifact input")?;
+        supplied.push(name.clone());
     }
     Ok(BoundFiles {
         spec,
         inputs: Some(temporary),
+        supplied,
     })
 }
 

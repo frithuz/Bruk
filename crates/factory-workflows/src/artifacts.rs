@@ -11,6 +11,9 @@ pub const MAX_FILES: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct Artifacts {
+    /// Local history label evaluated once, alongside the pinned inputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub inputs: BTreeMap<String, FileSpec>,
     pub outputs: BTreeMap<String, FileSpec>,
 }
@@ -265,6 +268,14 @@ impl Artifacts {
             }
             "/artifacts: expected named input and output mappings".into()
         })?;
+        if let Some(group) = &spec.group
+            && (kind == Contract::Interface
+                || group.trim().is_empty()
+                || group.len() > 128
+                || group.chars().any(char::is_control))
+        {
+            return Err("/artifacts/group: expected a short, nonempty invocation label".into());
+        }
         for (group, files) in [("inputs", &mut spec.inputs), ("outputs", &mut spec.outputs)] {
             let base = format!("/artifacts/{group}");
             if files.len() > MAX_FILES {

@@ -80,7 +80,15 @@ impl Execution {
         id: &WorkId,
         read_only_agent: impl Fn(Option<&str>) -> bool,
     ) -> Result<Vec<Lane>, String> {
-        let mut prefix = self.owner(id)?;
+        self.lanes_in_frame(id, self.owner(id)?, read_only_agent)
+    }
+
+    pub(super) fn lanes_in_frame(
+        &self,
+        id: &WorkId,
+        mut prefix: NodePath,
+        read_only_agent: impl Fn(Option<&str>) -> bool,
+    ) -> Result<Vec<Lane>, String> {
         let mut stack = vec![];
         loop {
             let frame = self.children.get(&prefix);

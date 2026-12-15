@@ -12,6 +12,9 @@ use rusqlite::{OptionalExtension, params};
 use std::{fs, io, io::Write, path::PathBuf};
 use uuid::Uuid;
 
+mod history;
+pub use history::{ArtifactAttempt, ArtifactOutcome};
+
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +35,29 @@ pub struct ArtifactVersion {
     pub sha256: String,
     pub revision: Option<String>,
     pub snapshot_sha256: Option<String>,
+}
+
+impl ArtifactVersion {
+    fn from_row(
+        project_id: ProjectId,
+        run: &str,
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<Self> {
+        Ok(Self {
+            project_id,
+            run_id: run.into(),
+            invocation: row.get(0)?,
+            attempt: row.get(1)?,
+            name: row.get(2)?,
+            media_type: row.get(3)?,
+            byte_count: row.get::<_, u32>(4)?.into(),
+            created_at_ms: row.get(5)?,
+            sha256: row.get(6)?,
+            revision: row.get(7)?,
+            snapshot_sha256: row.get(8)?,
+            version_id: row.get(9)?,
+        })
+    }
 }
 
 fn storage_error(error: io::Error) -> StorageError {
@@ -75,6 +101,25 @@ impl ProjectDatabase {
         Ok(BrukHome::with_database_path(path).artifacts_dir())
     }
 
+    /// All captured versions, including diagnostics from unsuccessful
+    /// attempts. Check artifact_attempts for the accepted output bindings.
+    pub fn artifact_versions(
+        &self,
+        project: ProjectId,
+        run: &str,
+    ) -> Result<Vec<ArtifactVersion>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT invocation, attempt, name, media_type, byte_count, created_at_ms,
+                    sha256, revision, snapshot_sha256, version_id
+               FROM workflow_artifacts
+              WHERE project_id=?1 AND run_id=?2 AND ready=1 ORDER BY rowid",
+        )?;
+        let versions = statement.query_map(params![project as i64, run], |row| {
+            ArtifactVersion::from_row(project, run, row)
+        })?;
+        Ok(versions.collect::<Result<_, _>>()?)
+    }
+
     pub fn artifact_version(
         &self,
         project: ProjectId,
@@ -85,26 +130,11 @@ impl ProjectDatabase {
             .conn
             .query_row(
                 "SELECT invocation, attempt, name, media_type, byte_count, created_at_ms,
-                    sha256, revision, snapshot_sha256
+                    sha256, revision, snapshot_sha256, version_id
                FROM workflow_artifacts
               WHERE project_id=?1 AND run_id=?2 AND version_id=?3 AND ready=1",
                 params![project as i64, run, version],
-                |row| {
-                    Ok(ArtifactVersion {
-                        project_id: project,
-                        run_id: run.into(),
-                        invocation: row.get(0)?,
-                        attempt: row.get(1)?,
-                        name: row.get(2)?,
-                        version_id: version.into(),
-                        media_type: row.get(3)?,
-                        byte_count: row.get::<_, u32>(4)?.into(),
-                        created_at_ms: row.get(5)?,
-                        sha256: row.get(6)?,
-                        revision: row.get(7)?,
-                        snapshot_sha256: row.get(8)?,
-                    })
-                },
+                |row| ArtifactVersion::from_row(project, run, row),
             )
             .optional()?)
     }
@@ -212,7 +242,9 @@ impl ProjectDatabase {
             "INSERT INTO workflow_artifacts
                  (project_id, run_id, invocation, attempt, name, version_id, media_type,
                   byte_count, created_at_ms, sha256, revision, snapshot_sha256, ready)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0)
+             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0
+             WHERE EXISTS (SELECT 1 FROM workflow_artifact_attempts
+                     WHERE project_id=?1 AND run_id=?2 AND invocation=?3 AND attempt=?4 AND issued=1)
              ON CONFLICT(project_id,run_id,invocation,attempt,name) DO NOTHING",
             params![
                 project as i64,

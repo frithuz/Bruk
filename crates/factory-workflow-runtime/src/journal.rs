@@ -144,6 +144,12 @@ impl Request {
 /// The implementation must reject a stale revision, persist checkpoint and
 /// events together, and return success only after the transaction commits.
 pub trait Store: Send + Sync {
+    /// Keep the same profile available while replay opens or closes child
+    /// workflows. In-memory simulations can omit local file access.
+    fn artifact_store(&self) -> Option<std::sync::Arc<dyn Store>> {
+        None
+    }
+
     /// Check ownership and media type before opening a bound version.
     fn artifact_input(
         &self,

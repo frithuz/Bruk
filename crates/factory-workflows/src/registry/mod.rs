@@ -198,6 +198,12 @@ impl Descriptor {
                 }
             }
         }
+        if self.accepts_artifacts()
+            && let Some(group) = values.get_mut("artifacts").and_then(|f| f.get_mut("group"))
+            && (group.is_i64() || group.is_u64())
+        {
+            *group = Value::String(group.to_string());
+        }
         self.check(&input, None)?;
         parallel::picker::filter(&self.operation, &mut input)?;
         Ok(input)
@@ -217,11 +223,21 @@ impl Descriptor {
                 }
                 continue;
             };
-            if trusted.is_some()
-                && arg.binding == Binding::Literal
-                && value.to_string().contains("{{")
-            {
-                return Err(format!("/{name}: expected a literal value"));
+            if trusted.is_some() && arg.binding == Binding::Literal {
+                // Only the history label can be templated. In particular paths,
+                // source names and saved version selectors remain literals.
+                let dynamic = if name == "artifacts"
+                    && let Some(files) = value.as_object()
+                {
+                    files
+                        .iter()
+                        .any(|(k, v)| k != "group" && v.to_string().contains("{{"))
+                } else {
+                    value.to_string().contains("{{")
+                };
+                if dynamic {
+                    return Err(format!("/{name}: expected a literal value"));
+                }
             }
             if let Some(trusted) = trusted
                 && let Some(s) = value.as_str().filter(|s| s.contains("{{"))

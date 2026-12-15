@@ -508,6 +508,9 @@ impl<'a> Driver<'a> {
         }
         self.flush_events()?;
         let module = destination.module().cloned();
+        self.session
+            .execution
+            .supplied_artifacts(&work.id, &files.supplied)?;
         let id = self.journal.dispatch(
             &self.session,
             &self.host,

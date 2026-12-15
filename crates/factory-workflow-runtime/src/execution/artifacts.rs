@@ -8,11 +8,123 @@ use std::sync::Arc;
 const INVALID: &str = "Invalid artifact reference";
 const MISSING: &str = "Required artifact input is missing";
 
+/// The invocation path names the composite sites. The parent token and
+/// lane visits distinguish calls to those sites across loops and retries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactVisit {
+    pub parent_attempt: Option<String>,
+    pub lanes: Vec<Lane>,
+    pub group: Option<String>,
+    /// Pinned candidates are in the pending work. Only verified inputs
+    /// actually supplied to this attempt appear here.
+    pub inputs: Option<BTreeMap<String, String>>,
+}
+
+pub(super) fn versions(value: &Value) -> BTreeMap<String, String> {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, id)| Some((name.clone(), id.as_str()?.to_owned())))
+        .collect()
+}
+
 impl Execution {
+    pub(super) fn artifact_visit(
+        &self,
+        frame: &NodePath,
+        work: &Work,
+        desc: &Descriptor,
+    ) -> Result<Option<ArtifactVisit>, String> {
+        let Some(files) = desc.artifacts(&work.input)? else {
+            return Ok(None);
+        };
+        Ok(Some(ArtifactVisit {
+            parent_attempt: self
+                .children
+                .get(frame)
+                .map(|child| child.invocation.id.attempt.clone()),
+            lanes: self.lanes_in_frame(&work.id, frame.clone(), |_| false)?,
+            group: files.group,
+            inputs: None,
+        }))
+    }
+
+    /// Called immediately before committing dispatch, after the runner has
+    /// copied each available input into its private directory.
+    pub fn supplied_artifacts(&mut self, id: &WorkId, supplied: &[String]) -> Result<(), String> {
+        let index = *self.outstanding.get(id).ok_or(INVALID)?;
+        let visit = &mut self.history[index];
+        if let Some(files) = &mut visit.artifacts {
+            let mut inputs = versions(&visit.work.input["artifact_versions"]);
+            inputs.retain(|name, _| supplied.contains(name));
+            if inputs.len() != supplied.len()
+                || files.inputs.as_ref().is_some_and(|prior| *prior != inputs)
+            {
+                return Err(INVALID.into());
+            }
+            files.inputs = Some(inputs);
+        }
+        Ok(())
+    }
+
     /// Simulators do not open run files. A real host also verifies bytes
     /// when crossing a composite boundary, before any child work starts.
     pub fn bind_artifact_store(&mut self, store: Arc<dyn Store>) {
         self.artifact_store = Some(store);
+    }
+
+    /// Before consuming a buffered result or verified provider receipt, check
+    /// that this exact worker supplied every required local output. Never
+    /// infer a successful completion from a file left by an interrupted write.
+    pub fn replay_result(
+        &self,
+        id: WorkId,
+        result: Result<Value, Value>,
+        store: &dyn Store,
+    ) -> Event {
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => return Event::Failed(id, error),
+        };
+        match self.verify_outputs(&id, &output, store) {
+            Ok(()) => Event::Completed(id, output),
+            Err(message) => Event::Failed(id, json!({"code":"artifact_output","message":message})),
+        }
+    }
+
+    fn verify_outputs(
+        &self,
+        id: &WorkId,
+        output: &Value,
+        store: &dyn Store,
+    ) -> Result<(), &'static str> {
+        let desc = self.descriptor(id).map_err(|_| INVALID)?;
+        let work = &self.history[self.outstanding[id]].work;
+        let Some(files) = desc.artifacts(&work.input).map_err(|_| INVALID)? else {
+            return Ok(());
+        };
+        for (name, spec) in files.outputs {
+            let Some(version) = output["artifacts"][&name].as_str() else {
+                if spec.required {
+                    return Err("Required artifact output is missing");
+                }
+                continue;
+            };
+            let reference = Input {
+                work: id,
+                producer: id,
+                version,
+                name,
+                media_type: &spec.media_type,
+                max_bytes: spec.max_bytes,
+            };
+            checked(store, reference, &spec).map_err(|message| match message {
+                MISSING => "Required artifact output is missing",
+                other => other,
+            })?;
+        }
+        Ok(())
     }
 
     /// The caller selects only a pending attempt and a declared port. Get
@@ -32,6 +144,19 @@ impl Execution {
             .map_err(|_| INVALID)?
             .ok_or(INVALID)?;
         let spec = files.inputs.get(name).ok_or(INVALID)?;
+        let prior = self.history[self.outstanding[id]]
+            .artifacts
+            .as_ref()
+            .and_then(|visit| visit.inputs.as_ref());
+        if let Some(inputs) = prior {
+            // An optional input can be absent on the original dispatch.
+            // Once supplied, it is part of this attempt's exact input set.
+            match inputs.get(name) {
+                None if !spec.required => return Ok(None),
+                Some(pin) if work.input["artifact_versions"][name] == *pin => {}
+                _ => return Err(INVALID),
+            }
+        }
         let Some(version) = work.input["artifact_versions"][name].as_str() else {
             return if spec.required {
                 Err(MISSING)
@@ -44,7 +169,11 @@ impl Execution {
             .artifact_store
             .as_deref()
             .ok_or("Local artifact storage is unavailable")?;
-        checked(store, reference, spec)
+        let bytes = checked(store, reference, spec)?;
+        if prior.is_some() && bytes.is_none() {
+            return Err("Previously supplied artifact input is missing");
+        }
+        Ok(bytes)
     }
 
     fn reference<'a>(
