@@ -1,5 +1,6 @@
 //! Project Settings view inside the main panel with section sidebar and detail panes.
 
+mod audit;
 mod completion;
 mod intake_dialog;
 
@@ -1222,28 +1223,6 @@ fn update_issue_fieldset(source: &factory_config::ProjectSource) -> impl IntoEle
 
 // --- General Tab ------------------------------------------------------------------------
 
-fn evidence_settings() -> impl IntoElement {
-    let selected = computed(|| store::selected_project().map(|project| project.id));
-    let message = signal(String::new());
-    effect(move || {
-        if let Some(id) = selected.get() {
-            message.set("Reading evidence settings…".into());
-            spawn(async move {
-                message.set(store::audit::configuration(id).await);
-            });
-        }
-    });
-    grouped_card("Audit evidence")
-        .test_id("ps-audit-settings")
-        .child(card_divider())
-        .child(
-            text(move || message.get())
-                .p(px(14.))
-                .text_size(px(12.5))
-                .text_color(palette::text_secondary()),
-        )
-}
-
 fn general_tab() -> impl IntoElement {
     let token_editor_open = signal(false);
     let draft_token = signal(String::new());
@@ -1260,7 +1239,7 @@ fn general_tab() -> impl IntoElement {
                 draft_token_expiry,
             ))
             .child(settings_messages_strip())
-            .child(evidence_settings())
+            .child(audit::section())
             .child(dynamic(|| {
                 let settings = store::active_project_settings();
 

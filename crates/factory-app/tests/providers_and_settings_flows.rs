@@ -612,6 +612,144 @@ fn project_settings_refuses_a_branch_prefix_git_cant_name_a_branch_with() {
     assert_eq!(saved_prefix().as_deref(), Some("bot-"));
 }
 
+fn open_audit_settings(app: &mut App, project: u64) {
+    app.press(&format!("id:sidebar-project-{project}")).unwrap();
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("id:ps-tab-general").unwrap();
+    app.press("id:ps-tab-general").unwrap();
+    app.wait_for("id:ps-audit-save").unwrap();
+}
+
+#[test]
+fn personal_audit_settings_are_explicit_per_project_and_persist_without_a_git_origin() {
+    use nsh_core::Checked::{False, True};
+    const IDENTITY: &str = "id:ps-audit-identity";
+    const DELIVERY: &str = "id:ps-audit-delivery";
+    const ENDPOINT: &str = "id:ps-audit-endpoint";
+    const AUTH: &str = "id:ps-audit-authorization";
+    const URL: &str = "https://logs.example.org/v1/logs";
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("bruk.db");
+    {
+        let db = factory_core::ProjectDatabase::open(&path).unwrap();
+        for name in ["first", "second"] {
+            let root = temp.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            db.register_project(name, root, "main", "").unwrap();
+        }
+    }
+    let checked = |app: &App, id| {
+        app.screen()
+            .accessibility_state(id)
+            .unwrap()
+            .checked
+            .unwrap()
+    };
+    let save = |app: &mut App| {
+        app.press("id:ps-audit-save").unwrap();
+        app.wait_for("id:ps-audit-saved").unwrap();
+    };
+    {
+        let mut app = start_with_db(path.clone());
+        open_audit_settings(&mut app, 1);
+        assert_eq!(checked(&app, IDENTITY), False);
+        assert_eq!(checked(&app, DELIVERY), False);
+        assert!(!app.screen().matches(ENDPOINT).unwrap());
+        app.press(IDENTITY).unwrap();
+        assert!(app.screen().shows("Local only"));
+        save(&mut app);
+        app.wait_for("Personal · Git identity on · Local only")
+            .unwrap();
+        app.press(IDENTITY).unwrap();
+        app.press(DELIVERY).unwrap();
+        app.wait_for(AUTH).unwrap();
+        app.type_text(ENDPOINT, "http://insecure.example.org")
+            .unwrap();
+        app.type_text(AUTH, "Bearer synthetic-secret").unwrap();
+        assert!(!app.screen().shows("Bearer synthetic-secret"));
+        app.press("id:ps-audit-save").unwrap();
+        app.wait_for("id:ps-audit-error").unwrap();
+        assert!(app.screen().texts().iter().any(|s| s.contains("/v1/logs")));
+        assert_eq!(app.screen().input_text(AUTH).unwrap(), Some(""));
+        app.clear(ENDPOINT).unwrap();
+        app.type_text(ENDPOINT, URL).unwrap();
+        app.press("id:ps-audit-save").unwrap();
+        app.wait_for("id:ps-audit-error").unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|s| s.contains("complete Authorization"))
+        );
+        app.type_text(AUTH, "Bearer synthetic-secret").unwrap();
+        save(&mut app);
+        app.wait_for(&format!("Personal · Git identity off · {URL}"))
+            .unwrap();
+        assert_eq!(app.screen().input_text(AUTH).unwrap(), Some(""));
+        app.type_text(AUTH, "Bearer replacement").unwrap();
+        save(&mut app);
+        assert_eq!(app.screen().input_text(AUTH).unwrap(), Some(""));
+        // A blank header keeps the saved credential for an unchanged endpoint.
+        app.press(IDENTITY).unwrap();
+        save(&mut app);
+        app.type_text(AUTH, "Bearer unsaved").unwrap();
+        open_audit_settings(&mut app, 2);
+        assert_eq!(checked(&app, IDENTITY), False);
+        assert_eq!(checked(&app, DELIVERY), False);
+        app.press(DELIVERY).unwrap();
+        assert_eq!(app.screen().input_text(ENDPOINT).unwrap(), Some(""));
+        assert_eq!(app.screen().input_text(AUTH).unwrap(), Some(""));
+    }
+    {
+        let mut app = start_with_db(path.clone());
+        open_audit_settings(&mut app, 1);
+        assert_eq!(checked(&app, IDENTITY), True);
+        assert_eq!(checked(&app, DELIVERY), True);
+        assert_eq!(app.screen().input_text(ENDPOINT).unwrap(), Some(URL));
+        assert_eq!(app.screen().input_text(AUTH).unwrap(), Some(""));
+        app.press(DELIVERY).unwrap();
+        save(&mut app);
+        app.wait_for("Personal · Git identity on · Local only")
+            .unwrap();
+    }
+    let mut app = start_with_db(path);
+    open_audit_settings(&mut app, 1);
+    assert_eq!(checked(&app, IDENTITY), True);
+    assert_eq!(checked(&app, DELIVERY), False);
+    app.press(DELIVERY).unwrap();
+    assert_eq!(app.screen().input_text(ENDPOINT).unwrap(), Some(""));
+}
+
+#[test]
+fn invalid_organization_settings_supersede_an_open_personal_audit_editor() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("bruk.db");
+    factory_core::ProjectDatabase::open(&path)
+        .unwrap()
+        .register_project("app", temp.path(), "main", "")
+        .unwrap();
+    let mut app = start_with_db(path);
+    open_audit_settings(&mut app, 1);
+    app.press("id:ps-audit-identity").unwrap();
+    let evidence = temp.path().join("Evidence");
+    std::fs::create_dir_all(&evidence).unwrap();
+    std::fs::write(evidence.join("settings.json"), "{}").unwrap();
+    app.press("id:ps-audit-save").unwrap();
+    app.wait_for("id:ps-audit-managed").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.contains("Invalid evidence settings"))
+    );
+    assert!(!app.screen().matches("id:ps-audit-delivery").unwrap());
+    assert!(!app.screen().matches("id:ps-audit-save").unwrap());
+    std::fs::remove_file(evidence.join("settings.json")).unwrap();
+    app.press("id:ps-audit-reload").unwrap();
+    app.wait_for("id:ps-audit-save").unwrap();
+    assert!(app.screen().shows("Local only"));
+}
+
 #[test]
 fn secrets_preferences_and_project_environment_flows() {
     let temp = TempDir::new().unwrap();

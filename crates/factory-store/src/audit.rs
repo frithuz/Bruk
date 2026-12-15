@@ -1,8 +1,9 @@
-//! Read-only run evidence views. A preview owns the signed bytes and
+//! Project evidence preferences and run views. A preview owns the signed bytes and
 //! originating database so a change of run or profile cannot redirect it.
 use std::sync::{Arc, Mutex};
 
-use factory_storage::ProjectDatabase;
+pub use factory_storage::AuditPreferences as Preferences;
+use factory_storage::{ProjectDatabase, StorageError, TwoStoreSecrets};
 use factory_types::ProjectId;
 use nsh_core::{
     file_dialog::{FileFilter, SaveDialog},
@@ -67,13 +68,34 @@ pub async fn status(id: String) -> Status {
         })
 }
 
-pub async fn configuration(project: ProjectId) -> String {
-    let db = database();
-    spawn_blocking_task(move || Some(db?.lock().ok()?.audit_configuration(project)))
+const UNAVAILABLE: &str = "Cannot read evidence settings. Check local storage.";
+
+pub async fn preferences(project: ProjectId) -> Result<Preferences, &'static str> {
+    let db = database().ok_or(UNAVAILABLE)?;
+    spawn_blocking_task(move || db.lock().ok().map(|db| db.audit_preferences(project)))
         .await
         .ok()
         .flatten()
-        .unwrap_or_else(|| "Cannot read evidence settings. Check local storage.".into())
+        .ok_or(UNAVAILABLE)
+}
+
+pub async fn save_preferences(
+    project: ProjectId,
+    git_identity: bool,
+    destination: Option<String>,
+    authorization: String,
+) -> Result<Preferences, &'static str> {
+    let authorization = secrecy::SecretString::from(authorization);
+    let db = database().ok_or(UNAVAILABLE)?;
+    spawn_blocking_task(move || {
+        db.save_audit_preferences(project, git_identity, destination, authorization)
+            .map_err(|err| match err {
+                StorageError::Audit(message) => message,
+                _ => "Cannot save evidence settings. Check local storage and try again.",
+            })
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
 }
 
 /// Recheck at the destructive action, even if the run view was never opened.

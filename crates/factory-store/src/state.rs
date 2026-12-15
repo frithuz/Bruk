@@ -167,7 +167,10 @@ impl OpenedFrom {
         match self {
             Self::Desktop(launch) => AppState::from_launch(launch, path_lookup, store),
             Self::Database(path) => AppState::from_database_result_with_path(
-                ProjectDatabase::open(&path),
+                ProjectDatabase::open(&path).map(|mut db| {
+                    db.enable_in_memory_audit_store();
+                    db
+                }),
                 Some(BrukHome::with_database_path(path)),
                 path_lookup,
                 store,
