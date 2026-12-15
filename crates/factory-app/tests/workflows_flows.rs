@@ -9711,16 +9711,21 @@ states:
     };
 
     {
-        let mut app = start_with_db(db_path.clone());
-        app.press("id:dashboard-empty-register-project").unwrap();
-        app.wait_for("Add a project").unwrap();
-        app.press("id:register-mode-link").unwrap();
-        app.type_text("text:Project name", "diagram-repo").unwrap();
-        app.type_text("text:Repository path", &repo_dir.display().to_string())
+        // The machine's guard allows two attempts even if an old project saved one.
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("diagram-repo", &repo_dir, "main", "")
             .unwrap();
-        app.press("role:button[Link Project]").unwrap();
-        app.wait_for("Registered project 'diagram-repo'").unwrap();
-
+        let mut legacy = serde_json::to_value(factory_config::ProjectSettings::empty(
+            "diagram-repo",
+            repo_dir.to_str().unwrap(),
+            "main",
+        ))
+        .unwrap();
+        legacy["max_loop_attempts"] = 1.into();
+        db.save_project_settings(project.id, &serde_json::from_value(legacy).unwrap())
+            .unwrap();
+        let mut app = start_with_db(db_path.clone());
         app.press("id:sidebar-workflows-1").unwrap();
         app.wait_for("id:wfo-row-retry").unwrap();
         app.press("id:wfo-row-retry").unwrap();

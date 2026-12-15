@@ -181,7 +181,6 @@ pub struct ProjectSettings {
     pub inherit_host_path: bool,
 
     // Agents & limits
-    pub max_loop_attempts: u32,
     pub step_timeout_minutes: u32,
     // Settings saved before Bruk dropped spending limits (BRUK-159) can also hold
     // `per_run_budget_cents`, `monthly_budget_cents` and `pause_on_budget_limit`, which are
@@ -316,7 +315,6 @@ impl ProjectSettings {
             excluded_app_secrets: BTreeSet::new(),
             inherit_host_path: true,
 
-            max_loop_attempts: 5,
             step_timeout_minutes: DEFAULT_STEP_TIMEOUT_MINUTES,
             require_approval_for_ci: true,
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
@@ -457,7 +455,6 @@ impl ProjectSettings {
             excluded_app_secrets: BTreeSet::new(),
             inherit_host_path: true,
 
-            max_loop_attempts: 5,
             step_timeout_minutes: 15,
             require_approval_for_ci: true,
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
@@ -781,6 +778,10 @@ mod tests {
             let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
             assert!(settings.auto_reload_workflows);
             settings.auto_reload_workflows = enabled;
+            settings.step_timeout_minutes = 55;
+            settings.max_concurrent_runs = 3;
+            settings.max_concurrent_subagents = Some(2);
+            settings.max_parallel_steps = Some(4);
             settings.inherit_host_path = !enabled;
             settings.add_env_var("REGION", "west", false).unwrap();
             settings
@@ -801,11 +802,13 @@ mod tests {
             let mut legacy = expected.clone();
             legacy["comment_with_run_summary"] = enabled.into();
             legacy["load_dotenv_local"] = enabled.into();
+            legacy["max_loop_attempts"] = 1.into();
 
             let loaded: ProjectSettings = serde_json::from_value(legacy).unwrap();
             let saved = serde_json::to_value(loaded).unwrap();
             assert!(saved.get("comment_with_run_summary").is_none());
             assert!(saved.get("load_dotenv_local").is_none());
+            assert!(saved.get("max_loop_attempts").is_none());
             assert_eq!(saved, expected);
             assert_eq!(
                 serde_json::from_value::<ProjectSettings>(saved).unwrap(),

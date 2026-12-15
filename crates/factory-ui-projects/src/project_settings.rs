@@ -2421,65 +2421,47 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     ));
                 }
 
-                // Saved, but runs neither bound loops by them nor ask before CI changes yet.
                 let pending_settings = factory_flags::pending_settings();
 
-                let concurrency_card = {
-                    let mut concurrency_card = grouped_card("Concurrency & timeouts")
-                        .child(card_divider())
-                        .child(runs_at_once_row())
-                        .child(card_divider())
-                        .child(setting_row(
-                            "Subagents at once",
-                            "How many subagents one agent step or chat reply runs at the same time in this project; more wait their turn. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
-                            integer_setting(
-                                "Project subagents at once",
-                                || store::active_project_settings().max_concurrent_subagents.unwrap_or_else(|| store::preferences().general.max_concurrent_subagents),
-                                0..=factory_config::MAX_SUBAGENTS_AT_ONCE,
-                                1,
-                                store::step_project_max_concurrent_subagents,
-                            ).w(px(164.0)).prefix(default_hint(|| store::active_project_settings().max_concurrent_subagents.is_none())),
-                        ))
-                        .child(card_divider())
-                        .child(setting_row(
-                            "Steps at once",
-                            "How many steps of a run run at the same time in its parallel blocks' lanes in this project; more wait their turn, in the order the workflow lists them. An approval gate waiting for you doesn't count. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
-                            integer_setting(
-                                "Project steps at once",
-                                || store::active_project_settings().max_parallel_steps.unwrap_or_else(|| store::preferences().general.max_parallel_steps),
-                                0..=factory_config::MAX_PARALLEL_STEPS,
-                                1,
-                                store::step_project_max_parallel_steps,
-                            ).w(px(164.0)).prefix(default_hint(|| store::active_project_settings().max_parallel_steps.is_none())),
-                        ))
-                        .child(card_divider())
-                        .child(setting_row(
-                            "Step timeout",
-                            "Stop an agent step or chat reply once its agent and subagents have sent nothing for this long. Time spent waiting for your answer to a question doesn't count. A stopped step holds its run as Timed out, to retry the step or stop the run.",
-                            integer_setting(
-                                "Step timeout in minutes",
-                                || store::active_project_settings().step_timeout_minutes,
-                                factory_config::MIN_STEP_TIMEOUT_MINUTES..=factory_config::MAX_STEP_TIMEOUT_MINUTES,
-                                5,
-                                store::step_project_step_timeout,
-                            ).suffix(minutes()),
-                        ));
-                    if pending_settings {
-                        concurrency_card = concurrency_card.child(card_divider()).child(setting_row(
-                            "Max loop attempts per step",
-                            "Retry limit for fix-until-tests-pass loops before pausing for human help.",
-                            integer_setting(
-                                "Max loop attempts per step",
-                                || store::active_project_settings().max_loop_attempts,
-                                1..=20,
-                                1,
-                                store::step_project_max_loop_attempts,
-                            ),
-                        ));
-                    }
-
-                    concurrency_card
-                };
+                let concurrency_card = grouped_card("Concurrency & timeouts")
+                    .child(card_divider())
+                    .child(runs_at_once_row())
+                    .child(card_divider())
+                    .child(setting_row(
+                        "Subagents at once",
+                        "How many subagents one agent step or chat reply runs at the same time in this project; more wait their turn. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
+                        integer_setting(
+                            "Project subagents at once",
+                            || store::active_project_settings().max_concurrent_subagents.unwrap_or_else(|| store::preferences().general.max_concurrent_subagents),
+                            0..=factory_config::MAX_SUBAGENTS_AT_ONCE,
+                            1,
+                            store::step_project_max_concurrent_subagents,
+                        ).w(px(164.0)).prefix(default_hint(|| store::active_project_settings().max_concurrent_subagents.is_none())),
+                    ))
+                    .child(card_divider())
+                    .child(setting_row(
+                        "Steps at once",
+                        "How many steps of a run run at the same time in its parallel blocks' lanes in this project; more wait their turn, in the order the workflow lists them. An approval gate waiting for you doesn't count. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
+                        integer_setting(
+                            "Project steps at once",
+                            || store::active_project_settings().max_parallel_steps.unwrap_or_else(|| store::preferences().general.max_parallel_steps),
+                            0..=factory_config::MAX_PARALLEL_STEPS,
+                            1,
+                            store::step_project_max_parallel_steps,
+                        ).w(px(164.0)).prefix(default_hint(|| store::active_project_settings().max_parallel_steps.is_none())),
+                    ))
+                    .child(card_divider())
+                    .child(setting_row(
+                        "Step timeout",
+                        "Stop an agent step or chat reply once its agent and subagents have sent nothing for this long. Time spent waiting for your answer to a question doesn't count. A stopped step holds its run as Timed out, to retry the step or stop the run.",
+                        integer_setting(
+                            "Step timeout in minutes",
+                            || store::active_project_settings().step_timeout_minutes,
+                            factory_config::MIN_STEP_TIMEOUT_MINUTES..=factory_config::MAX_STEP_TIMEOUT_MINUTES,
+                            5,
+                            store::step_project_step_timeout,
+                        ).suffix(minutes()),
+                    ));
 
                 let guardrails_card = pending_settings.then(|| dynamic(|| {
                     let settings = store::active_project_settings();
@@ -2525,7 +2507,7 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     .child(section_heading(
                         "Agents & limits",
                         if pending_settings {
-                            "Concurrency caps, timeouts, retry bounds, guardrails, and sandbox permissions for this project."
+                            "Concurrency caps, timeouts, guardrails, and sandbox permissions for this project."
                         } else {
                             "Concurrency caps, timeouts, and sandbox permissions for this project."
                         },

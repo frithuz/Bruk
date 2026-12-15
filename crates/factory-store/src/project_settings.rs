@@ -1083,17 +1083,6 @@ pub fn step_project_max_parallel_steps(delta: i32) {
     });
 }
 
-pub fn step_project_max_loop_attempts(delta: i32) {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            settings.max_loop_attempts =
-                (settings.max_loop_attempts as i32 + delta).clamp(1, 20) as u32;
-            settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
 pub fn step_project_step_timeout(delta: i32) {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {

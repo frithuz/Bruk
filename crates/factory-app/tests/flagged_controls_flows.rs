@@ -103,10 +103,10 @@ fn project_settings_and_preferences_offer_the_pending_settings() {
     assert!(!app.screen().shows("Load .env.local from repository root"));
     assert!(app.screen().shows("Inherit host PATH and toolchain shims"));
 
-    // Agents & limits: loop attempts, step timeout and CI approval, and no monthly budget.
+    // Agents & limits: step timeout and CI approval, and no monthly budget.
     app.press("id:ps-tab-agents-limits").unwrap();
     app.wait_for("Concurrency & timeouts").unwrap();
-    assert!(app.screen().shows("Max loop attempts per step"));
+    assert!(!app.screen().shows("Max loop attempts per step"));
     assert!(app.screen().shows("Step timeout"));
     assert!(app.screen().shows("Guardrails"));
     assert!(
