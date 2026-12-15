@@ -378,8 +378,8 @@ impl StorageError {
 /// Persistent SQLite store for tracking registered projects on this machine.
 pub struct ProjectDatabase {
     conn: Connection,
-    audit_key: std::sync::OnceLock<audit::Key>,
-    audit_keychain: bool,
+    audit_key: std::cell::RefCell<Option<std::sync::Arc<audit::Key>>>,
+    audit_keychain: Option<std::sync::Arc<dyn SecretStore>>,
     audit_failures: std::cell::RefCell<BTreeSet<String>>,
     path: Option<PathBuf>,
     // Background saves may outlive the view. Retain ownership until SQLite closes.
@@ -419,7 +419,7 @@ impl ProjectDatabase {
             path: Some(path.clone()),
             profile: None,
             audit_key: Default::default(),
-            audit_keychain: false,
+            audit_keychain: None,
             audit_failures: Default::default(),
         };
         db.init_schema()?;
@@ -437,7 +437,7 @@ impl ProjectDatabase {
             path: None,
             profile: None,
             audit_key: Default::default(),
-            audit_keychain: false,
+            audit_keychain: None,
             audit_failures: Default::default(),
         };
         db.init_schema()?;
@@ -2172,6 +2172,7 @@ impl ProjectDatabase {
         if let Some(current) = self.path() {
             self.set_app_setting_raw(SECRET_STORE_LAST_PATH_KEY, &current.to_string_lossy())?;
         }
+        self.audit_key.take();
         Ok(())
     }
 
@@ -2182,6 +2183,10 @@ impl ProjectDatabase {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let res = (|| -> Result<(), StorageError> {
             self.set_app_setting_raw(SECRET_STORE_INSTANCE_ID_KEY, &new_id)?;
+            self.conn.execute(
+                "UPDATE audit_key SET account='signing:' || lower(hex(randomblob(16)))",
+                [],
+            )?;
             if let Some(current) = self.path() {
                 self.set_app_setting_raw(SECRET_STORE_LAST_PATH_KEY, &current.to_string_lossy())?;
             }
@@ -2196,6 +2201,7 @@ impl ProjectDatabase {
         match res {
             Ok(()) => {
                 self.conn.execute_batch("COMMIT")?;
+                self.audit_key.take();
                 Ok(new_id)
             }
             Err(err) => {
@@ -3104,7 +3110,25 @@ pub trait TwoStoreSecrets {
                 db.list_tombstones()?,
             ))
         })?;
-        // A database with no id yet has made no items.
+        // The signing key is in a dedicated service and independent of
+        // workflow credentials. A copied profile gets a new reference.
+        let audit = self.sqlite_step(|db| {
+            db.audit_keychain
+                .as_ref()
+                .map(|store| {
+                    db.audit_signing_account()
+                        .map(|account| (store.clone(), account))
+                })
+                .transpose()
+        })?;
+        if let Some((store, account)) = audit {
+            store.delete(&account)?;
+            self.sqlite_step(|db| {
+                db.audit_key.take();
+                Ok(())
+            })?;
+        }
+        // A database with no id yet has made no workflow secret items.
         let Some(instance_id) = instance_id.filter(|id| !id.trim().is_empty()) else {
             return Ok(0);
         };
@@ -4969,7 +4993,7 @@ mod tests {
             path: None,
             profile: None,
             audit_key: Default::default(),
-            audit_keychain: false,
+            audit_keychain: None,
             audit_failures: Default::default(),
         };
 

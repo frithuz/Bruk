@@ -285,7 +285,7 @@ impl<'a> Writer<'a> {
             span_id: fields.remove("span_id"),
             fields,
         };
-        let (signed, head) = Record::create(key, &event, &self.state, self.outcome.as_deref())?;
+        let (signed, head) = Record::create(&key, &event, &self.state, self.outcome.as_deref())?;
         self.db.conn.execute(
             "INSERT INTO audit_events(run_id,seq,signed,fact) VALUES(?1,?2,?3,?4)",
             params![self.id, seq as i64, signed, unique],

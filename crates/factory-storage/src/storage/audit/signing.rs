@@ -5,7 +5,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use factory_workflow_runtime::audit::{Actor, sha256};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use zeroize::Zeroizing;
 
 pub(super) const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -53,14 +53,10 @@ impl Key {
         Ok(seed)
     }
 
-    fn persistent(account: &str) -> Result<Self, StorageError> {
-        if !account
-            .strip_prefix("signing:")
-            .is_some_and(|id| decode::<16>(id).is_some())
-        {
-            return Err(StorageError::Audit("Invalid signing key reference"));
-        }
-        let store = factory_secrets::store::audit_secret_store();
+    fn persistent(
+        store: &dyn factory_secrets::SecretStore,
+        account: &str,
+    ) -> Result<Self, StorageError> {
         if let Some(secret) = store.get(account)? {
             let seed = Zeroizing::new(
                 decode(secret.expose_secret()).ok_or(StorageError::Audit("Invalid signing key"))?,
@@ -88,32 +84,46 @@ impl ProjectDatabase {
     /// Only persistent desktop profiles use the platform secret store.
     /// Memory-only test and demo sessions cannot touch the login Keychain.
     pub fn enable_audit_keychain(&mut self) {
-        self.audit_keychain = true;
+        self.audit_keychain = Some(factory_secrets::store::audit_secret_store());
     }
 
-    pub(super) fn audit_key(&self) -> Result<&Key, StorageError> {
-        if let Some(key) = self.audit_key.get() {
-            return Ok(key);
+    pub(in crate::storage) fn audit_signing_account(&self) -> Result<String, StorageError> {
+        let account: String = self
+            .conn
+            .query_row("SELECT account FROM audit_key", [], |r| r.get(0))?;
+        if !account
+            .strip_prefix("signing:")
+            .is_some_and(|id| decode::<16>(id).is_some())
+        {
+            return Err(StorageError::Audit("Invalid signing key reference"));
         }
-        // Never touch the login Keychain for previews or temporary profiles.
-        let persistent =
-            self.audit_keychain && self.profile.as_ref().is_some_and(|p| !p.is_fresh());
-        let key = if persistent {
-            let account: String =
-                self.conn
-                    .query_row("SELECT account FROM audit_key", [], |r| r.get(0))?;
-            match Key::persistent(&account) {
-                Ok(key) => key,
-                Err(_) => {
-                    // Do not silently claim continuity when Keychain is locked.
-                    log::warn!("audit.signing temporary_key=true");
-                    Key::new(&*Key::generate()?, true)
+        Ok(account)
+    }
+
+    pub(super) fn audit_key(&self) -> Result<Arc<Key>, StorageError> {
+        if let Some(key) = &*self.audit_key.borrow() {
+            return Ok(key.clone());
+        }
+        let key = if let Some(store) = &self.audit_keychain {
+            // Until the user identifies a move vs a copy, never access
+            // the source profile's Keychain item.
+            if self.check_database_path_change()?.is_some() {
+                Key::new(&*Key::generate()?, true)
+            } else {
+                match Key::persistent(store.as_ref(), &self.audit_signing_account()?) {
+                    Ok(key) => key,
+                    Err(_) => {
+                        log::warn!("audit.signing temporary_key=true");
+                        Key::new(&*Key::generate()?, true)
+                    }
                 }
             }
         } else {
             Key::new(&*Key::generate()?, false)
         };
-        Ok(self.audit_key.get_or_init(|| key))
+        let key = Arc::new(key);
+        self.audit_key.replace(Some(key.clone()));
+        Ok(key)
     }
 }
 
@@ -231,4 +241,41 @@ impl Record {
             && serde_json::to_string(&record).ok()? == input)
             .then_some((event, cp))
     }
+}
+
+#[test]
+fn copied_profiles_and_reset_never_reuse_or_delete_the_source_signer() {
+    use crate::TwoStoreSecrets;
+    let tmp = tempfile::tempdir().unwrap();
+    let keys = Arc::new(factory_secrets::MemoryStore::new());
+    let open = |name: &str| {
+        let mut db = ProjectDatabase::open(tmp.path().join(name)).unwrap();
+        db.audit_keychain = Some(keys.clone());
+        db
+    };
+    let source = open("source.db");
+    source.ensure_db_instance_id().unwrap();
+    let original = source.audit_key().unwrap();
+    let src = source.audit_signing_account().unwrap();
+    drop(source);
+    std::fs::copy(tmp.path().join("source.db"), tmp.path().join("copy.db")).unwrap();
+    let other = open("copy.db");
+    assert!(other.audit_key().unwrap().temporary);
+    assert_eq!(keys.len(), 1);
+    other.confirm_database_cloned().unwrap();
+    assert_ne!(other.audit_signing_account().unwrap(), src);
+    assert_ne!(other.audit_key().unwrap().id, original.id);
+    assert_eq!(keys.len(), 2);
+    other
+        .delete_every_keychain_item(&factory_secrets::MemoryStore::new())
+        .unwrap();
+    assert_eq!(keys.keys(), [src]);
+    let source = open("source.db");
+    assert_eq!(source.audit_key().unwrap().id, original.id);
+    drop(source);
+    std::fs::rename(tmp.path().join("source.db"), tmp.path().join("moved.db")).unwrap();
+    let moved = open("moved.db");
+    assert!(moved.audit_key().unwrap().temporary);
+    moved.confirm_database_moved().unwrap();
+    assert_eq!(moved.audit_key().unwrap().id, original.id);
 }

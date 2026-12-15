@@ -138,7 +138,7 @@ fn retained_checkpoints_detect_edits_omissions_substitution_and_truncation() {
 #[test]
 fn an_unavailable_key_at_export_cannot_appear_to_be_the_original_signer() {
     use crate::storage::audit::Observation;
-    let mut db = ProjectDatabase::open_in_memory().unwrap();
+    let db = ProjectDatabase::open_in_memory().unwrap();
     let project = db
         .register_project("test", "/work/test", "main", "")
         .unwrap();
@@ -165,8 +165,8 @@ fn an_unavailable_key_at_export_cannot_appear_to_be_the_original_signer() {
     );
     let original = db.audit_export("run").unwrap();
     let before: Package = serde_json::from_slice(&original).unwrap();
-    let _ = db.audit_key.take();
-    let _ = db.audit_key.set(Key::new(&[5; 32], true));
+    db.audit_key
+        .replace(Some(std::sync::Arc::new(Key::new(&[5; 32], true))));
     let after: Package = serde_json::from_slice(&db.audit_export("run").unwrap()).unwrap();
     let manifest: Manifest = serde_json::from_str(&after.manifest.body).unwrap();
     assert_eq!(before.records, after.records);
