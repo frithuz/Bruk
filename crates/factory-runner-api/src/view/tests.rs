@@ -408,3 +408,66 @@ fn a_run_starting_gives_each_step_its_id_and_kind() {
     .unwrap();
     assert_eq!(old.step_kind, "");
 }
+
+#[test]
+fn pausing_tracks_both_lanes_until_the_saved_end_and_resume_acknowledgements() {
+    use RunExecutionState as State;
+    use factory_workflows::RunStepStatus as Step;
+    let mut view = WorkflowRunViewData::starting("project", "workflow", 4);
+    for title in ["Compile", "Review"] {
+        view.steps.push(RunStepDetail {
+            title: title.into(),
+            status: Step::Running,
+            ..Default::default()
+        });
+    }
+    let changed = |index, status| RunnerEvent::StepStatusChanged {
+        step_index: index,
+        node_path: path("job"),
+        planned: None,
+        status,
+        output_preview: String::new(),
+    };
+    assert!(view.toggle_pause());
+    assert!(view.footer_summary().contains("Compile, Review"));
+    apply_runner_event_to_view_data(&mut view, &changed(0, Step::Done));
+    assert_eq!(view.execution_state, State::Pausing);
+    assert!(!view.footer_summary().contains("Compile"));
+    assert!(view.footer_summary().contains("Review"));
+    apply_runner_event_to_view_data(&mut view, &changed(1, Step::Done));
+    assert_eq!(view.execution_state, State::Pausing);
+    assert!(!view.toggle_pause());
+    apply_runner_event_to_view_data(
+        &mut view,
+        &RunnerEvent::RunFinished {
+            workflow_started: true,
+            status: State::Paused,
+            total_duration_ms: 101,
+            total_tokens: 12,
+            total_cost_micros: 0,
+            cost_is_estimate: false,
+            estimated_cost_micros: 0,
+            cost_unreported: false,
+            summary: "Saved".into(),
+            error: None,
+        },
+    );
+    assert_eq!(view.execution_state, State::Paused);
+    apply_runner_event_to_view_data(&mut view, &changed(0, Step::Done));
+    assert_eq!(view.execution_state, State::Paused);
+    assert!(view.toggle_pause());
+    assert_eq!(view.execution_state, State::Resuming);
+    assert!(!view.toggle_pause());
+    apply_runner_event_to_view_data(
+        &mut view,
+        &RunnerEvent::RunResumed {
+            step_index: 1,
+            node_path: path("job"),
+            branch_name: "main".into(),
+            retried: false,
+        },
+    );
+    assert_eq!(view.execution_state, State::Running);
+    assert_eq!(view.usage.tokens, 12);
+    assert!(view.steps.iter().all(|step| step.status == Step::Done));
+}

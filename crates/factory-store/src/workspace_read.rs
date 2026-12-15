@@ -191,7 +191,10 @@ pub fn watch_window_for_module_views() {
 
 fn run_state(state: RunExecutionState) -> RunState {
     match state {
-        RunExecutionState::Running => RunState::Running,
+        RunExecutionState::Running
+        | RunExecutionState::Pausing
+        | RunExecutionState::Resuming
+        | RunExecutionState::WaitingForSetup => RunState::Running,
         RunExecutionState::Paused => RunState::Paused,
         RunExecutionState::NeedsApproval => RunState::NeedsApproval,
         RunExecutionState::Succeeded => RunState::Succeeded,

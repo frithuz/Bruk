@@ -40,6 +40,9 @@ impl RunDetailTab {
 pub enum RunExecutionState {
     /// No worker remains. Only explicit recovery or Stop may move this run.
     Interrupted,
+    Pausing,
+    Resuming,
+    WaitingForSetup,
     Running,
     Paused,
     NeedsApproval,
@@ -70,6 +73,13 @@ pub enum RunExecutionState {
 }
 
 impl RunExecutionState {
+    pub fn can_pause(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::NeedsApproval | Self::WaitingForSetup
+        )
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Stopped)
     }
@@ -79,7 +89,8 @@ impl RunExecutionState {
     pub fn is_held(self) -> bool {
         matches!(
             self,
-            Self::Frozen
+            Self::Paused
+                | Self::Frozen
                 | Self::NeedsSignIn
                 | Self::TimedOut
                 | Self::SettingsChanged
@@ -91,6 +102,9 @@ impl RunExecutionState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Interrupted => "Interrupted",
+            Self::Pausing => "Pausing",
+            Self::Resuming => "Resuming",
+            Self::WaitingForSetup => "Waiting for setup",
             Self::Running => "Running",
             Self::Paused => "Paused",
             Self::NeedsApproval => "Needs approval",
@@ -133,7 +147,7 @@ impl RunStepStatus {
         match self {
             Self::Done => "Done",
             Self::Running => "Running",
-            Self::Paused => "Paused",
+            Self::Paused => "Waiting for setup",
             Self::NeedsApproval => "Needs approval",
             Self::Queued => "Queued",
             Self::Failed => "Failed",
@@ -1261,7 +1275,10 @@ impl WorkflowRunViewData {
                 }
                 None => format!("Running · step {step_num} of {total}"),
             },
-            RunExecutionState::Paused => format!("Paused · step {step_num} of {total}"),
+            RunExecutionState::Paused
+            | RunExecutionState::Pausing
+            | RunExecutionState::Resuming
+            | RunExecutionState::WaitingForSetup => self.execution_state.label().into(),
             RunExecutionState::NeedsApproval => {
                 format!("Needs approval · step {step_num} of {total}")
             }
@@ -1317,10 +1334,24 @@ impl WorkflowRunViewData {
                 "{} running in worktree {} on {}{}",
                 self.active_provider_name, self.worktree_name, self.branch_name, suffix
             ),
-            RunExecutionState::Paused => format!(
-                "{} paused in worktree {} on {}{}",
-                self.active_provider_name, self.worktree_name, self.branch_name, suffix
-            ),
+            RunExecutionState::Pausing => {
+                let active = self
+                    .steps
+                    .iter()
+                    .filter(|s| s.status == RunStepStatus::Running)
+                    .map(|s| s.title.as_str())
+                    .collect::<Vec<_>>();
+                if active.is_empty() {
+                    "Waiting for workers and saving progress…".into()
+                } else {
+                    format!("Finishing {} before saving progress", active.join(", "))
+                }
+            }
+            RunExecutionState::Resuming => "Checking the workspace and agent access…".into(),
+            RunExecutionState::WaitingForSetup => "Waiting for a session setup decision".into(),
+            RunExecutionState::Paused => {
+                "Progress saved. You can quit Bruk and resume this run later.".into()
+            }
             RunExecutionState::NeedsApproval => format!(
                 "Waiting for your approval in worktree {} on {}",
                 self.worktree_name, self.branch_name
@@ -1400,7 +1431,7 @@ impl WorkflowRunViewData {
         if !matches!(
             self.execution_state,
             RunExecutionState::Running
-                | RunExecutionState::Paused
+                | RunExecutionState::WaitingForSetup
                 | RunExecutionState::NeedsApproval
         ) {
             return;
@@ -1411,27 +1442,21 @@ impl WorkflowRunViewData {
         } else if waiting(RunStepStatus::NeedsApproval) {
             RunStatusEvent::ApprovalRequested
         } else if waiting(RunStepStatus::Paused) {
-            RunStatusEvent::Paused
+            RunStatusEvent::SetupRequested
         } else {
             return;
         };
         let _ = self.change_status(event);
     }
 
-    /// Toggles pause/resume for a running workflow.
+    /// A request leaves every worker row alone until the runner reports back.
     pub fn toggle_pause(&mut self) -> bool {
-        let (event, step_status) = if self.execution_state == RunExecutionState::Paused {
-            (RunStatusEvent::Unpaused, RunStepStatus::Running)
+        let event = if self.execution_state == RunExecutionState::Paused {
+            RunStatusEvent::ResumeRequested
         } else {
-            (RunStatusEvent::Paused, RunStepStatus::Paused)
+            RunStatusEvent::PauseRequested
         };
-        if self.change_status(event) != Ok(true) {
-            return false;
-        }
-        if let Some(step) = self.steps.get_mut(self.active_step_index) {
-            step.status = step_status;
-        }
-        true
+        self.change_status(event) == Ok(true)
     }
 
     /// Stops a run that hasn't ended, and the step it is at. False for one that has.
@@ -1927,12 +1952,17 @@ mod tests {
         let mut run = WorkflowRunViewData::for_workflow("api-gateway", "Release prep");
 
         assert!(run.toggle_pause());
-        assert_eq!(run.execution_state, RunExecutionState::Paused);
-        assert_eq!(run.status_pill_label(), "Paused · step 3 of 5");
-        assert_eq!(run.steps[2].status, RunStepStatus::Paused);
-
+        assert_eq!(run.execution_state, RunExecutionState::Pausing);
+        assert_eq!(run.status_pill_label(), "Pausing");
+        assert!(!run.toggle_pause());
+        run.settle_status();
+        assert_eq!(run.execution_state, RunExecutionState::Pausing);
+        run.change_status(RunStatusEvent::Held(crate::RunHold::Operator))
+            .unwrap();
         assert!(run.toggle_pause());
-        assert_eq!(run.execution_state, RunExecutionState::Running);
+        assert_eq!(run.execution_state, RunExecutionState::Resuming);
+        assert!(!run.toggle_pause());
+        run.change_status(RunStatusEvent::Resumed).unwrap();
         assert_eq!(run.steps[2].status, RunStepStatus::Running);
 
         let before = run.steps[2].transcript.len();
@@ -1956,8 +1986,8 @@ mod tests {
     fn the_run_views_controls_refuse_what_makes_no_sense() {
         let mut run = WorkflowRunViewData::for_workflow("api-gateway", "Fix issue");
         assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
-        assert!(!run.toggle_pause());
-        assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
+        assert!(run.toggle_pause());
+        assert_eq!(run.execution_state, RunExecutionState::Pausing);
         assert!(run.stop());
         assert_eq!(run.execution_state, RunExecutionState::Stopped);
         assert_eq!(run.steps[3].status, RunStepStatus::Stopped);

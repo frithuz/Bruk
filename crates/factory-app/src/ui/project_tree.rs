@@ -383,7 +383,9 @@ fn workflow(link: View, id: ProjectId, entry: &TreeEntry, data: Memo<Projects>) 
         let show_running_ring = is_active
             && matches!(
                 store::active_workflow_run_state(),
-                RunExecutionState::Running | RunExecutionState::Paused
+                RunExecutionState::Running
+                    | RunExecutionState::Pausing
+                    | RunExecutionState::Resuming
             );
         let held = store::held_runs_for_workflow(id, &name);
         let trailing: AnyElement = if show_running_ring {

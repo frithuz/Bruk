@@ -377,7 +377,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         | RunnerEvent::SecretProblem { .. }
         | RunnerEvent::McpServerFailed { .. }
         | RunnerEvent::McpServersReady { .. } => {}
-        // The run shows paused once no other step runs (BRUK-175).
+        // Setup waits are independent of an operator pause.
         RunnerEvent::McpServersBlocked { step_index, .. }
         | RunnerEvent::SessionOpenTimedOut { step_index, .. } => {
             if let Some(step) = view.steps.get_mut(*step_index) {
@@ -519,7 +519,9 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     view.execution_state
                 ),
             }
-            end_machine_wait(view);
+            if *status != factory_workflows::RunExecutionState::Paused {
+                end_machine_wait(view);
+            }
             view.total_elapsed = format_duration_ms(*total_duration_ms);
             view.usage = RunUsage {
                 tokens: *total_tokens,

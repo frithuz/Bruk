@@ -15,6 +15,7 @@ use crate::workflow_run::RunExecutionState;
 /// What a held run waits for: one for each held [`RunExecutionState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunHold {
+    Operator,
     /// An agent or model a step ahead uses can't be reached, or a read-only step moved its
     /// checkout ([`RunExecutionState::Frozen`]).
     Frozen,
@@ -32,6 +33,7 @@ impl RunHold {
     /// The state of a run held this way.
     pub fn state(self) -> RunExecutionState {
         match self {
+            Self::Operator => RunExecutionState::Paused,
             Self::Frozen => RunExecutionState::Frozen,
             Self::NeedsSignIn => RunExecutionState::NeedsSignIn,
             Self::TimedOut => RunExecutionState::TimedOut,
@@ -43,6 +45,8 @@ impl RunHold {
     /// How a run in `state` is held, or `None` when `state` isn't a held one.
     pub fn of(state: RunExecutionState) -> Option<Self> {
         match state {
+            RunExecutionState::Paused => Some(Self::Operator),
+            RunExecutionState::Pausing | RunExecutionState::Resuming => None,
             RunExecutionState::Frozen => Some(Self::Frozen),
             RunExecutionState::NeedsSignIn => Some(Self::NeedsSignIn),
             RunExecutionState::TimedOut => Some(Self::TimedOut),
@@ -50,7 +54,7 @@ impl RunHold {
             RunExecutionState::MergeConflict => Some(Self::MergeConflict),
             RunExecutionState::Interrupted
             | RunExecutionState::Running
-            | RunExecutionState::Paused
+            | RunExecutionState::WaitingForSetup
             | RunExecutionState::NeedsApproval
             | RunExecutionState::Succeeded
             | RunExecutionState::Failed
@@ -75,11 +79,11 @@ pub enum RunStatusEvent {
     Retried,
     /// One of its steps started.
     StepStarted,
-    /// Someone paused it in the run view, or its step waits for them before its session opens
-    /// (MCP servers the step needs didn't start, or its session didn't open in time).
-    Paused,
-    /// Someone resumed it in the run view, or the step that waited before its session opened
-    /// goes on.
+    PauseRequested,
+    ResumeRequested,
+    /// Waiting for a decision before opening a session.
+    SetupRequested,
+    /// The operator settled the session setup question.
     Unpaused,
     /// A step waits for someone's approval.
     ApprovalRequested,
@@ -100,7 +104,7 @@ pub enum RunStatusEvent {
 impl RunStatusEvent {
     /// What happened to a run whose runner ended leaving it `state`
     /// (`RunnerEvent::RunFinished`): it succeeded, failed, stopped or was held. `None` for a
-    /// state no run ends in: running, paused or waiting for approval.
+    /// state no run ends in, such as running or waiting for approval.
     pub fn ended_as(state: RunExecutionState) -> Option<Self> {
         match state {
             RunExecutionState::Succeeded => Some(Self::Succeeded),
@@ -126,9 +130,8 @@ impl RunExecutionState {
     ///
     /// - A run that succeeded or failed is over: nothing changes it, except Retry Step running
     ///   again the step a run failed at, when that step can run again (BRUK-250).
-    /// - A run that is running, paused or waiting for approval takes what its runner says it does
-    ///   next. A pause someone asked for in the run view doesn't hold the run up, so its runner's
-    ///   next word ends it.
+    /// - During a pause or resume, step events can update the individual
+    ///   rows but only the runner can acknowledge a new run state.
     /// - A stopped run takes only the end its runner reports, as the run view stops a run at once
     ///   and its runner may have ended otherwise before it saw the stop. It takes its runner
     ///   starting it too, as a view with no run yet shows stopped.
@@ -137,26 +140,36 @@ impl RunExecutionState {
     pub fn after(self, event: RunStatusEvent) -> Result<Self, RunStatusRefused> {
         use RunExecutionState as State;
         use RunStatusEvent as Event;
-        let live = matches!(self, State::Running | State::Paused | State::NeedsApproval);
-        let going = matches!(self, State::Running | State::Paused);
+        let live = matches!(
+            self,
+            State::Running | State::WaitingForSetup | State::NeedsApproval
+        );
+        let going = matches!(self, State::Running | State::WaitingForSetup);
+        let active = live || matches!(self, State::Pausing | State::Resuming);
         let next = match event {
-            Event::Interrupted if live || self == State::Interrupted => Some(State::Interrupted),
+            Event::PauseRequested if live => Some(State::Pausing),
+            Event::ResumeRequested if self == State::Paused => Some(State::Resuming),
+            Event::Interrupted if active || self == State::Interrupted => Some(State::Interrupted),
             Event::Recovered if self == State::Interrupted => Some(State::Running),
-            Event::Started if going || self == State::Stopped || self.is_held() => {
+            Event::Started
+                if going || matches!(self, State::Stopped | State::Resuming) || self.is_held() =>
+            {
                 Some(State::Running)
             }
-            Event::Resumed if going || self.is_held() => Some(State::Running),
+            Event::Resumed if going || self == State::Resuming || self.is_held() => {
+                Some(State::Running)
+            }
             Event::Retried if going || self == State::Failed => Some(State::Running),
             Event::StepStarted if live => Some(State::Running),
-            Event::Paused if going => Some(State::Paused),
+            Event::SetupRequested if going => Some(State::WaitingForSetup),
             Event::Unpaused if going => Some(State::Running),
             Event::ApprovalRequested if live => Some(State::NeedsApproval),
             Event::Approved if live => Some(State::Succeeded),
-            Event::Held(hold) if live || self == State::Stopped || self.is_held() => {
+            Event::Held(hold) if active || self == State::Stopped || self.is_held() => {
                 Some(hold.state())
             }
-            Event::Succeeded if live || self == State::Stopped => Some(State::Succeeded),
-            Event::Failed if live || self == State::Stopped => Some(State::Failed),
+            Event::Succeeded if active || self == State::Stopped => Some(State::Succeeded),
+            Event::Failed if active || self == State::Stopped => Some(State::Failed),
             Event::Stopped if !matches!(self, State::Succeeded | State::Failed) => {
                 Some(State::Stopped)
             }
@@ -203,9 +216,9 @@ mod tests {
     use RunStatusEvent as E;
 
     /// Every state, in the order of the columns of [`expected`].
-    const STATES: [S; 12] = [
+    const STATES: [S; 15] = [
         S::Running,
-        S::Paused,
+        S::WaitingForSetup,
         S::NeedsApproval,
         S::Succeeded,
         S::Failed,
@@ -216,6 +229,9 @@ mod tests {
         S::SettingsChanged,
         S::MergeConflict,
         S::Interrupted,
+        S::Paused,
+        S::Pausing,
+        S::Resuming,
     ];
 
     /// Where `state` is in [`STATES`]. A state added to [`RunExecutionState`] doesn't build until
@@ -223,7 +239,7 @@ mod tests {
     fn column(state: S) -> usize {
         match state {
             S::Running => 0,
-            S::Paused => 1,
+            S::WaitingForSetup => 1,
             S::NeedsApproval => 2,
             S::Succeeded => 3,
             S::Failed => 4,
@@ -234,12 +250,18 @@ mod tests {
             S::SettingsChanged => 9,
             S::MergeConflict => 10,
             S::Interrupted => 11,
+            S::Paused => 12,
+            S::Pausing => 13,
+            S::Resuming => 14,
         }
     }
 
+    const PA: Option<S> = Some(S::Paused);
+    const PG: Option<S> = Some(S::Pausing);
+    const RE: Option<S> = Some(S::Resuming);
     const I: Option<S> = Some(S::Interrupted);
     const R: Option<S> = Some(S::Running);
-    const P: Option<S> = Some(S::Paused);
+    const P: Option<S> = Some(S::WaitingForSetup);
     const A: Option<S> = Some(S::NeedsApproval);
     const OK: Option<S> = Some(S::Succeeded);
     const F: Option<S> = Some(S::Failed);
@@ -255,39 +277,57 @@ mod tests {
     /// What each event does to a run in each state, in the order of [`STATES`]: the state it goes
     /// to, or [`NO`] when it's refused. An event added to [`RunStatusEvent`] doesn't build until
     /// it has a row.
-    fn expected(event: E) -> [Option<S>; 12] {
+    fn expected(event: E) -> [Option<S>; 15] {
         match event {
-            // Running, paused, approval, terminal states, holds, interrupted.
-            E::Interrupted => [I, I, I, NO, NO, NO, NO, NO, NO, NO, NO, I],
-            E::Recovered => [NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, R],
-            E::Started => [R, R, NO, NO, NO, R, R, R, R, R, R, NO],
-            E::Resumed => [R, R, NO, NO, NO, NO, R, R, R, R, R, NO],
-            E::Retried => [R, R, NO, NO, R, NO, NO, NO, NO, NO, NO, NO],
-            E::StepStarted => [R, R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::Paused => [P, P, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::Unpaused => [R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::ApprovalRequested => [A, A, A, NO, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::Approved => [OK, OK, OK, NO, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::Held(RunHold::Frozen) => [FZ, FZ, FZ, NO, NO, FZ, FZ, FZ, FZ, FZ, FZ, NO],
-            E::Held(RunHold::NeedsSignIn) => [SI, SI, SI, NO, NO, SI, SI, SI, SI, SI, SI, NO],
-            E::Held(RunHold::TimedOut) => [TO, TO, TO, NO, NO, TO, TO, TO, TO, TO, TO, NO],
-            E::Held(RunHold::SettingsChanged) => [SC, SC, SC, NO, NO, SC, SC, SC, SC, SC, SC, NO],
-            E::Held(RunHold::MergeConflict) => [MC, MC, MC, NO, NO, MC, MC, MC, MC, MC, MC, NO],
-            E::Succeeded => [OK, OK, OK, NO, NO, OK, NO, NO, NO, NO, NO, NO],
-            E::Failed => [F, F, F, NO, NO, F, NO, NO, NO, NO, NO, NO],
-            E::Stopped => [X, X, X, NO, NO, X, X, X, X, X, X, X],
+            // Running, setup, approval, terminal, holds, interrupted, paused, pausing, resuming.
+            E::PauseRequested => [PG, PG, PG, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::ResumeRequested => [NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, RE, NO, NO],
+            E::Held(RunHold::Operator) => {
+                [PA, PA, PA, NO, NO, PA, PA, PA, PA, PA, PA, NO, PA, PA, PA]
+            }
+            E::Interrupted => [I, I, I, NO, NO, NO, NO, NO, NO, NO, NO, I, NO, I, I],
+            E::Recovered => [NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, R, NO, NO, NO],
+            E::Started => [R, R, NO, NO, NO, R, R, R, R, R, R, NO, R, NO, R],
+            E::Resumed => [R, R, NO, NO, NO, NO, R, R, R, R, R, NO, R, NO, R],
+            E::Retried => [R, R, NO, NO, R, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::StepStarted => [R, R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::SetupRequested => [P, P, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Unpaused => [R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::ApprovalRequested => [A, A, A, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Approved => [OK, OK, OK, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Held(RunHold::Frozen) => {
+                [FZ, FZ, FZ, NO, NO, FZ, FZ, FZ, FZ, FZ, FZ, NO, FZ, FZ, FZ]
+            }
+            E::Held(RunHold::NeedsSignIn) => {
+                [SI, SI, SI, NO, NO, SI, SI, SI, SI, SI, SI, NO, SI, SI, SI]
+            }
+            E::Held(RunHold::TimedOut) => {
+                [TO, TO, TO, NO, NO, TO, TO, TO, TO, TO, TO, NO, TO, TO, TO]
+            }
+            E::Held(RunHold::SettingsChanged) => {
+                [SC, SC, SC, NO, NO, SC, SC, SC, SC, SC, SC, NO, SC, SC, SC]
+            }
+            E::Held(RunHold::MergeConflict) => {
+                [MC, MC, MC, NO, NO, MC, MC, MC, MC, MC, MC, NO, MC, MC, MC]
+            }
+            E::Succeeded => [OK, OK, OK, NO, NO, OK, NO, NO, NO, NO, NO, NO, NO, OK, OK],
+            E::Failed => [F, F, F, NO, NO, F, NO, NO, NO, NO, NO, NO, NO, F, F],
+            E::Stopped => [X, X, X, NO, NO, X, X, X, X, X, X, X, X, X, X],
         }
     }
 
     /// Every event, each hold included.
-    const EVENTS: [E; 18] = [
+    const EVENTS: [E; 21] = [
+        E::PauseRequested,
+        E::ResumeRequested,
+        E::Held(RunHold::Operator),
         E::Interrupted,
         E::Recovered,
         E::Started,
         E::Resumed,
         E::Retried,
         E::StepStarted,
-        E::Paused,
+        E::SetupRequested,
         E::Unpaused,
         E::ApprovalRequested,
         E::Approved,
@@ -355,10 +395,10 @@ mod tests {
         );
         assert_eq!(state, S::NeedsApproval);
         assert_eq!(
-            state.change(E::Paused, "run_id=run-1"),
+            state.change(E::SetupRequested, "run_id=run-1"),
             Err(RunStatusRefused {
                 from: S::NeedsApproval,
-                event: E::Paused,
+                event: E::SetupRequested,
             })
         );
         assert_eq!(state, S::NeedsApproval);
@@ -390,11 +430,11 @@ mod tests {
             RunStatusEvent::ended_as(S::Interrupted),
             Some(E::Interrupted)
         );
-        for state in [S::Running, S::Paused, S::NeedsApproval] {
+        for state in [S::Running, S::WaitingForSetup, S::NeedsApproval] {
             assert_eq!(RunStatusEvent::ended_as(state), None, "{state:?}");
         }
         // What a run's end leaves it as is what it ended as, from any state still going.
-        for state in [S::Running, S::Paused, S::NeedsApproval] {
+        for state in [S::Running, S::WaitingForSetup, S::NeedsApproval] {
             for end in [
                 S::Succeeded,
                 S::Failed,

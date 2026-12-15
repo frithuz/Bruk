@@ -1767,7 +1767,11 @@ fn recent_run_row(workflow_name: &str, run: &WorkflowRecentRun) -> impl IntoElem
     let run_id = run.run_id.clone();
     let run_test_id = format!("wfo-recent-run-{}", run.run_number);
     let status_color = match run.status {
-        RecentRunStatus::Running => palette::link_blue(),
+        RecentRunStatus::Running
+        | RecentRunStatus::Pausing
+        | RecentRunStatus::Paused
+        | RecentRunStatus::Resuming
+        | RecentRunStatus::WaitingForSetup => palette::link_blue(),
         RecentRunStatus::NeedsYou => palette::workflow_now_amber(),
         RecentRunStatus::Done => palette::success_text(),
         RecentRunStatus::Failed => palette::destructive_text(),

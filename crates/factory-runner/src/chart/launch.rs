@@ -438,7 +438,7 @@ impl Driver<'_> {
                 .extend(self.env.control.kept_gate_answers());
             (
                 Phase::Paused,
-                RunStatusEvent::Paused,
+                RunStatusEvent::Held(RunHold::Operator),
                 "Paused. This run is saved and can resume after you quit Bruk.".into(),
             )
         } else if self.session.execution.status() == Status::Done && error.is_none() {

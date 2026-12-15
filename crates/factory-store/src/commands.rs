@@ -242,7 +242,10 @@ pub fn command_context() -> CommandContext {
         && let Some(state) = crate::runs::view::active_workflow_run_open_state()
     {
         context = context.with_run_state(match state {
-            RunExecutionState::Running => RunState::Running,
+            RunExecutionState::Running
+            | RunExecutionState::Pausing
+            | RunExecutionState::Resuming
+            | RunExecutionState::WaitingForSetup => RunState::Running,
             RunExecutionState::Paused => RunState::Paused,
             RunExecutionState::NeedsApproval => RunState::NeedsApproval,
             RunExecutionState::Succeeded => RunState::Succeeded,

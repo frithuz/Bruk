@@ -78,6 +78,21 @@ fn explain(saved: &Saved, a: Run) -> Result<Value, &'static str> {
             "Open the live run to check current progress.",
             "#a-runs-view",
         ),
+        Some(Pausing) => (
+            "pausing",
+            "Wait until saving finishes before quitting.",
+            "/held-runs#pausing-work",
+        ),
+        Some(Resuming) => (
+            "resuming",
+            "Wait for Bruk to check run access.",
+            "/held-runs#pausing-work",
+        ),
+        Some(WaitingForSetup) => (
+            "setup",
+            "Resolve the session setup question in Bruk.",
+            "/held-runs",
+        ),
         Some(Paused) => (
             "paused",
             "Review the paused run before resuming.",

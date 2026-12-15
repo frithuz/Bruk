@@ -80,10 +80,7 @@ pub(crate) fn current_menu_snapshot() -> MenuSnapshot {
     let has_queued_issues = store::has_queued_work_issues();
     let (can_pause_run, workflow_run_paused, can_stop_run, can_approve_step) = if on_workflow_run {
         let run_state = store::active_workflow_run_state();
-        let can_pause = matches!(
-            run_state,
-            RunExecutionState::Running | RunExecutionState::Paused
-        );
+        let can_pause = run_state.can_pause() || run_state == RunExecutionState::Paused;
         let paused = run_state == RunExecutionState::Paused;
         let can_stop = !run_state.is_terminal();
         let can_approve = !run_state.is_terminal()

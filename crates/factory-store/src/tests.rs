@@ -760,7 +760,7 @@ fn the_workspace_counts_the_runs_that_need_watching() {
     };
     let counts = WorkspaceRunCounts::of(&[
         run(ProjectRunKind::Live, RunExecutionState::Running),
-        run(ProjectRunKind::Live, RunExecutionState::Paused),
+        run(ProjectRunKind::Live, RunExecutionState::Pausing),
         run(ProjectRunKind::Live, RunExecutionState::NeedsApproval),
         run(ProjectRunKind::Live, RunExecutionState::Succeeded),
         run(ProjectRunKind::Held, RunExecutionState::Frozen),

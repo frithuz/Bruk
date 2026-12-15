@@ -346,10 +346,8 @@ fn workflow_run_pause_button() -> impl IntoElement {
             ))
         })
         .disabled(|| {
-            !matches!(
-                store::active_workflow_run_state(),
-                RunExecutionState::Running | RunExecutionState::Paused
-            )
+            let state = store::active_workflow_run_state();
+            !state.can_pause() && state != RunExecutionState::Paused
         })
         .on_press(store::toggle_pause_workflow_run)
         .w(px(32.0))
@@ -1051,6 +1049,9 @@ fn run_footer_summary() -> impl IntoElement {
                 palette::provider_dot_green()
             }
             RunExecutionState::Paused
+            | RunExecutionState::Pausing
+            | RunExecutionState::Resuming
+            | RunExecutionState::WaitingForSetup
             | RunExecutionState::NeedsApproval
             | RunExecutionState::Frozen
             | RunExecutionState::NeedsSignIn

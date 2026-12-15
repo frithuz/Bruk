@@ -45,6 +45,9 @@ pub(crate) fn run_worktree_goes(
         // a merge conflict (BRUK-176) keeps its worktree to go on in.
         RunExecutionState::Running
         | RunExecutionState::Paused
+        | RunExecutionState::Pausing
+        | RunExecutionState::Resuming
+        | RunExecutionState::WaitingForSetup
         | RunExecutionState::NeedsApproval
         | RunExecutionState::Frozen
         | RunExecutionState::NeedsSignIn

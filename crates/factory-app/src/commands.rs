@@ -178,7 +178,11 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
         commands.push(
             BuiltinCommand::new(
                 "pause",
-                "Pause or Resume Run",
+                if snapshot.workflow_run_paused {
+                    "Resume Run"
+                } else {
+                    "Pause Run"
+                },
                 store::toggle_pause_workflow_run,
             )
             .shortcut("mod+."),

@@ -76,6 +76,9 @@ impl RunsStatusFilter {
             Self::Active => vec![
                 State::Running,
                 State::Paused,
+                State::Pausing,
+                State::Resuming,
+                State::WaitingForSetup,
                 State::NeedsApproval,
                 State::Frozen,
                 State::NeedsSignIn,

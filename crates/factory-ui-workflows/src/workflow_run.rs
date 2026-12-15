@@ -277,9 +277,18 @@ fn run_header(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
             run_number: run.run_number,
             execution_state: run.execution_state,
             pill: run.status_pill_label(),
-            subtitle: match &run.work_key {
-                Some(key) => format!("{} · {}", key.label(), run.subtitle),
-                None => run.subtitle.clone(),
+            subtitle: if matches!(
+                run.execution_state,
+                RunExecutionState::Pausing
+                    | RunExecutionState::Resuming
+                    | RunExecutionState::WaitingForSetup
+            ) {
+                run.footer_summary()
+            } else {
+                match &run.work_key {
+                    Some(key) => format!("{} · {}", key.label(), run.subtitle),
+                    None => run.subtitle.clone(),
+                }
             },
         })
     });
@@ -289,7 +298,11 @@ fn run_header(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
 fn run_header_view(run: &HeaderShown) -> AnyElement {
     let (pill_bg, pill_fg) = match run.execution_state {
         RunExecutionState::Running => (palette::status_running_bg(), palette::link_blue()),
-        RunExecutionState::Paused | RunExecutionState::NeedsApproval => {
+        RunExecutionState::Paused
+        | RunExecutionState::Pausing
+        | RunExecutionState::Resuming
+        | RunExecutionState::WaitingForSetup
+        | RunExecutionState::NeedsApproval => {
             (palette::status_warning_bg(), palette::review_amber())
         }
         RunExecutionState::Succeeded => (palette::status_success_bg(), palette::success_text()),
@@ -310,7 +323,10 @@ fn run_header_view(run: &HeaderShown) -> AnyElement {
 
     let pill_icon = match run.execution_state {
         RunExecutionState::Running => icons::status_running(pill_fg).into_element(),
-        RunExecutionState::Paused => icons::pause(pill_fg).into_element(),
+        RunExecutionState::Paused
+        | RunExecutionState::Pausing
+        | RunExecutionState::Resuming
+        | RunExecutionState::WaitingForSetup => icons::pause(pill_fg).into_element(),
         RunExecutionState::NeedsApproval => icons::shield_approval(pill_fg).into_element(),
         RunExecutionState::Succeeded => icons::status_merged(pill_fg).into_element(),
         RunExecutionState::Failed

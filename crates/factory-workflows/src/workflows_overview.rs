@@ -102,6 +102,9 @@ impl RunOutcomeDot {
             State::Succeeded => Self::Succeeded,
             State::Failed | State::Stopped => Self::FailedOrStopped,
             State::Running
+            | State::Pausing
+            | State::Resuming
+            | State::WaitingForSetup
             | State::Paused
             | State::NeedsApproval
             | State::Frozen
@@ -127,6 +130,10 @@ pub enum WorkflowNowTone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecentRunStatus {
+    Pausing,
+    Paused,
+    Resuming,
+    WaitingForSetup,
     Running,
     NeedsYou,
     Done,
@@ -147,6 +154,10 @@ pub enum RecentRunStatus {
 impl RecentRunStatus {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Pausing => "Pausing",
+            Self::Paused => "Paused",
+            Self::Resuming => "Resuming",
+            Self::WaitingForSetup => "Waiting for setup",
             Self::Running => "Running",
             Self::NeedsYou => "Needs you",
             Self::Done => "Done",
@@ -167,7 +178,11 @@ impl RecentRunStatus {
             State::Succeeded => Self::Done,
             State::Failed | State::Stopped => Self::Failed,
             State::NeedsApproval => Self::NeedsYou,
-            State::Running | State::Paused => Self::Running,
+            State::Running => Self::Running,
+            State::Paused => Self::Paused,
+            State::Resuming => Self::Resuming,
+            State::Pausing => Self::Pausing,
+            State::WaitingForSetup => Self::WaitingForSetup,
             State::Frozen => Self::Frozen,
             State::NeedsSignIn => Self::NeedsSignIn,
             State::TimedOut => Self::TimedOut,
