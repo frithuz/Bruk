@@ -202,7 +202,7 @@ impl ProjectDatabase {
                     [&version.version_id],
                 )?;
                 self.conn.execute(
-                    "UPDATE workflow_artifact_transfers SET progress='unavailable'
+                    "UPDATE workflow_artifact_transfers SET progress=COALESCE(previous_outcome,'unavailable'),previous_outcome=NULL
                      WHERE version_id=?1 AND contents=1 AND progress='queued'",
                     [&version.version_id],
                 )?;

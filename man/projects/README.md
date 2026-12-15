@@ -38,6 +38,9 @@ line says where it still is. Removing the project deletes its run history,
 project secrets, local [audit evidence](../workflows/audit-evidence.md) and delivery
 queue. Bruk asks before removal if it detects unresolved deliveries or recording
 problems. Export any records you need before choosing **Remove**.
+Bruk also warns about queued or active [archive deliveries](../workflows/publishing-artifacts.md#check-one-version).
+Removing the project stops those deliveries. Copies already delivered stay at
+the destination.
 
 Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
 

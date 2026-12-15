@@ -3091,6 +3091,11 @@ fn confirm_reset_bruk(trigger: ElementRef, surface: Signal<Size<Points>>) -> imp
                 .role(AccessibilityRole::Alert)
                 .text_size(px(12.5)).text_color(palette::destructive_text())
         }))
+        .child(store::artifacts::access::status::deletion_warning(None).map(|warning| {
+            text(warning).test_id("prefs-reset-archive-warning")
+                .role(AccessibilityRole::Alert)
+                .text_size(px(12.5)).text_color(palette::destructive_text())
+        }))
         .child(reset_list("Deleted", "prefs-reset-bruk-goes", goes))
         .child(reset_list("Kept", "prefs-reset-bruk-stays", stays))
         .child(

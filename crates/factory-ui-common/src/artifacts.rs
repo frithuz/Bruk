@@ -4,7 +4,9 @@ use factory_store::artifacts::{self, File, Row, Source};
 use factory_ui_kit::{long_text::wrapping_mono_block, palette};
 use nsh_core::prelude::*;
 
+mod archive;
 mod export;
+pub use archive::archive;
 
 pub fn panel(source: Source, blocked: Signal<bool>) -> AnyElement {
     let prefix = match &source {
@@ -65,6 +67,7 @@ pub fn panel(source: Source, blocked: Signal<bool>) -> AnyElement {
             );
         match rows {
             Ok(rows) => {
+                let selection = artifacts::access::status::Selection::step(&rows);
                 for (index, row) in rows.into_iter().enumerate() {
                     body = body.child(file_row(row, &format!("{prefix}-artifact-{index}")));
                 }
@@ -77,6 +80,9 @@ pub fn panel(source: Source, blocked: Signal<bool>) -> AnyElement {
                         policy.days
                     )
                 }));
+                if let Some(selection) = selection {
+                    body = body.child(archive(selection, prefix));
+                }
             }
             Err(message) => body = body.child(problem(message)),
         }

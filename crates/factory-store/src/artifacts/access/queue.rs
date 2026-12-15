@@ -124,14 +124,7 @@ fn drain(db: &Database, host: &ModuleHost) -> Result<bool, StorageError> {
             } else {
                 Progress::Unknown
             }
-        } else if let Some(grant) = host
-            .artifact_grant(item.project, &item.recipient.module)
-            .filter(|grant| {
-                grant.revision() == item.recipient.grant
-                    && grant.binding() == item.recipient.binding
-                    && grant.scope().contents == item.recipient.contents
-            })
-        {
+        } else if let Some(grant) = status::grant_for(host, &item) {
             // External packages register after built-ins at startup.
             if item.next_attempt_ms > current_unix_millis()
                 || !host.artifact_exporter_ready(&item.recipient.module)
@@ -160,6 +153,7 @@ fn drain(db: &Database, host: &ModuleHost) -> Result<bool, StorageError> {
         }
         let mut next = 0;
         if progress == Progress::Retryable
+            && item.previous_outcome.is_none()
             && let Some(delay) = BACKOFF_MS.get(item.attempts.saturating_sub(1) as usize)
         {
             progress = Progress::Queued;

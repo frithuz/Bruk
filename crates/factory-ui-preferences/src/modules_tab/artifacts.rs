@@ -46,7 +46,18 @@ fn editor(module: String, project: u64) -> AnyElement {
     view()
         .child(card_divider())
         .child(dynamic(move || match loaded.get() {
-            Some(Ok(page)) => choices(page, message, loaded, updating),
+            Some(Ok(page)) => {
+                let selection = access::status::Selection::destination(&page);
+                view()
+                    .child(choices(page, message, loaded, updating))
+                    .child(card_divider())
+                    .child(view().p(px(16.)).child(dynamic(move || {
+                        // Reload as soon as an individual send returns.
+                        message.get();
+                        factory_ui_common::artifacts::archive(selection.clone(), "prefs")
+                    })))
+                    .into_element()
+            }
             Some(Err(error)) => muted_row(error).into_element(),
             None => muted_row("Checking destination and access…").into_element(),
         }))

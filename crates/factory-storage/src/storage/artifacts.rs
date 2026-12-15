@@ -17,7 +17,9 @@ mod retention;
 mod transfers;
 pub use history::{ArtifactAttempt, ArtifactOutcome, ArtifactReview};
 pub use retention::{ArtifactRemoval, ArtifactUsage};
-pub use transfers::{ArtifactProgress, ArtifactRecipient, ArtifactTransfer, MAX_PENDING_ARTIFACTS};
+pub use transfers::{
+    ArchivedVersion, ArtifactProgress, ArtifactRecipient, ArtifactTransfer, MAX_PENDING_ARTIFACTS,
+};
 
 #[cfg(test)]
 mod tests;

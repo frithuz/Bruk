@@ -43,6 +43,33 @@ secrets and cannot determine whether text or binary data is private. Inspect
 sensitive files locally and use individual sends when you need to check
 each one. A module with permission to read a file can retain a copy.
 
+## Check one version
+
+Open the step's **Output** in a run, or pick the project under **Artifact
+access** in the module's settings. **Archive delivery** shows the version ID,
+module, recipient ID, payload and last attempt in UTC. Match the recipient
+ID with the destination you reviewed. **Refresh** checks local records
+without sending anything. If you change the recipient or endpoint, Settings
+marks earlier deliveries to it as **Previous destination**.
+
+Only **Confirmed** means the archive acknowledged the listed delivery.
+**Inventory only** says nothing about the file contents. A completed run,
+an OpenTelemetry acknowledgement or delivered audit evidence cannot confirm
+an archive copy.
+
+- **Local only** means Bruk has no delivery record for this selection.
+  Use **Choose an existing version…** to send it after reviewing access.
+- **Queued** and **In progress** let you **Cancel delivery**. A request
+  already in progress may have reached the destination.
+- For **Rejected**, **Retries exhausted** or **Cancelled**, check access,
+  credentials and the destination. **Retry** queues just that item with
+  its original delivery ID. Bruk rechecks permission and the source.
+- For **Partial** or **Unknown**, check what arrived first. **Review retry…**
+  explains the risk. **Go back** leaves the delivery alone. **Send again**
+  authorizes another attempt, which could create a duplicate.
+- For **Unavailable**, check the original file. An expired file cannot be
+  retried. Expiration leaves earlier delivery confirmations intact.
+
 ## If delivery stops
 
 **Send version** queues the exact version you selected. Each destination has

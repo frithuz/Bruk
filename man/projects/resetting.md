@@ -27,6 +27,9 @@ choice and any staged Bruk update in place. Shared provider logins stay signed i
   Bruk asks active providers and built-in modules to sign out Bruk-only accounts first.
 - Everything in `runs/` and `chats/` that isn't a worktree, such as step bundles and attachments.
 - The open profile's local workflow artifacts, including versions set to keep forever.
+  Bruk shows how many [archive deliveries](../workflows/publishing-artifacts.md#check-one-version)
+  are queued or in progress before deleting the queue. Reset cannot recall copies
+  already delivered.
 - In the official app, the saved folder choice and downloaded updates.
 - Bruk's icon on the Bruk folder. An icon you gave the folder yourself stays.
 

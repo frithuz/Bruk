@@ -179,6 +179,15 @@ states:
             db.artifact_transfers(1).unwrap()[0].progress,
             ArtifactProgress::Sending
         );
+        app.press("role:button[Register Project]").unwrap();
+        let warning = app
+            .open_alert("id:register-tracked-project-1-actions >> role:button[Remove]")
+            .message
+            .unwrap();
+        assert!(warning.contains("1 pending archive delivery"));
+        assert!(warning.contains("cannot recall copies already delivered"));
+        app.choose_alert("Cancel");
+        assert_eq!(db.list_projects().unwrap().len(), 1);
         std::process::exit(72);
     }
 
@@ -209,5 +218,75 @@ states:
         db.list_all_workflow_runs().unwrap()[0].status,
         factory_core::RunExecutionState::Succeeded
     );
+    assert!(received.try_recv().is_err());
+
+    // Opening a saved step, including its retry review, stays local.
+    let item = &db.artifact_transfers(1).unwrap()[0];
+    let label = format!(
+        "Unknown · test.archive · sample · File and inventory · Version {} · Last attempt {}",
+        item.version,
+        item.last_attempt_utc().unwrap(),
+    );
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("id:wfo-row-report", WAIT).unwrap();
+    app.press("id:wfo-row-report").unwrap();
+    app.press("id:wfo-recent-run-1").unwrap();
+    app.press("id:wf-step-card-1").unwrap();
+    app.wait_for_within(&label, WAIT).unwrap();
+    let review = format!("role:button[Review retry… · {label}]");
+    app.wait_for(&review).unwrap();
+    app.tab_to(&review);
+    app.press_key("space").unwrap();
+    app.wait_for("text:/could create a duplicate/").unwrap();
+    app.press("id:wf-archive-0-back").unwrap();
+    assert!(received.try_recv().is_err());
+
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within("id:prefs-tab-modules", WAIT).unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-test-archive", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-row-test-archive").unwrap();
+    let project = "id:prefs-module-test-archive-artifact-project-1";
+    app.wait_for_within(project, WAIT).unwrap();
+    app.press(project).unwrap();
+    app.wait_for_within("id:prefs-archive-0-review", WAIT)
+        .unwrap();
+    app.wait_for(&format!("id:prefs-archive >> {label}"))
+        .unwrap();
+    app.press(&format!("id:prefs-archive >> {review}")).unwrap();
+    assert!(received.try_recv().is_err());
+    app.press(&format!(
+        "id:prefs-archive >> role:button[Send again despite possible duplication · {label}]"
+    ))
+    .unwrap();
+    app.wait_for_within("id:prefs-archive-0-cancel", WAIT)
+        .unwrap();
+    assert_eq!(received.recv_timeout(WAIT).unwrap(), item.version);
+    let retry = &db.artifact_transfers(1).unwrap()[0];
+    assert_eq!(item.id, retry.id);
+    assert_eq!(retry.attempts, 2);
+    app.press("id:prefs-tab-advanced").unwrap();
+    app.press("id:prefs-reset-bruk").unwrap();
+    app.wait_for("id:prefs-reset-archive-warning").unwrap();
+    app.wait_for("text:/lose 1 pending archive delivery/")
+        .unwrap();
+    app.press("id:prefs-reset-bruk-cancel").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-test-archive", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-row-test-archive").unwrap();
+    app.wait_for_within(project, WAIT).unwrap();
+    app.press(project).unwrap();
+    app.wait_for_within("id:prefs-archive-0-cancel", WAIT)
+        .unwrap();
+    app.press("id:prefs-archive-0-cancel").unwrap();
+    app.wait_for_within("id:prefs-archive-0-review", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-test-archive-artifact-revoke")
+        .unwrap();
+    app.wait_for_within("text:/Original access unavailable/", WAIT)
+        .unwrap();
+    assert!(!app.screen().matches("id:prefs-archive-0-review").unwrap());
     assert!(received.try_recv().is_err());
 }

@@ -659,10 +659,21 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                 .child(
                     button()
                         .on_press(move || {
-                            if let Some(warning) = store::audit::deletion_warning(Some(id)) {
+                            let archive =
+                                store::artifacts::access::status::deletion_warning(Some(id));
+                            let audit = store::audit::deletion_warning(Some(id));
+                            if archive.is_some() || audit.is_some() {
                                 factory_ui_common::confirmation::confirm_destructive(
-                                    "Remove project and local evidence?",
-                                    warning,
+                                    if audit.is_some() {
+                                        "Remove project and local evidence?"
+                                    } else {
+                                        "Remove project and pending deliveries?"
+                                    },
+                                    archive
+                                        .into_iter()
+                                        .chain(audit)
+                                        .collect::<Vec<_>>()
+                                        .join("\n\n"),
                                     "Remove",
                                     move || store::remove_project(id),
                                 );

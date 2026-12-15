@@ -16,6 +16,7 @@ use std::sync::{Arc, Weak, mpsc};
 use uuid::Uuid;
 
 mod queue;
+pub mod status;
 pub(crate) use queue::watch;
 
 const CHANGED: &str = "Access or destination changed. Review this project again.";
@@ -130,7 +131,13 @@ impl Job {
         let key = approval.receipt_key();
         if approval.contents() {
             match host.confirmed_artifact_delivery(&key) {
-                Ok(Some(_)) => return Ok(Progress::Confirmed),
+                Ok(Some(_)) => {
+                    // Preserve the exact recipient even when a receipt lets
+                    // us skip the write boundary after a grant change.
+                    item.receipt_key = Some(key);
+                    item.recipient.destination = Some(approval.delivery().destination.id.clone());
+                    return Ok(Progress::Confirmed);
+                }
                 Ok(None) => (),
                 Err(_) => return Ok(Progress::Unknown),
             }
@@ -140,6 +147,7 @@ impl Job {
             Err(Outcome::Cancelled {}) => return Ok(Progress::Cancelled),
             Err(_) => return Ok(Progress::Unavailable),
         };
+        let stop = cancel.clone();
         let progress = self
             .file
             .db
@@ -150,6 +158,7 @@ impl Job {
                 &approval.delivery().destination.id,
                 &key,
                 factory_types::current_unix_millis(),
+                move || stop.cancel(),
             )?;
         if progress != Progress::Sending {
             return Ok(progress);

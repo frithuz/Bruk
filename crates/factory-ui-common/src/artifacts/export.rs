@@ -169,7 +169,7 @@ fn label(choice: &Choice) -> impl IntoElement {
         .text_color(palette::text_primary())
 }
 
-fn pages(count: usize, row: impl Fn(usize) -> AnyElement + 'static) -> impl IntoElement {
+pub(super) fn pages(count: usize, row: impl Fn(usize) -> AnyElement + 'static) -> impl IntoElement {
     const PAGE: usize = 20;
     let page = signal(0usize);
     let mut body = view().flex_1().min_h(px(0.)).gap(px(6.));

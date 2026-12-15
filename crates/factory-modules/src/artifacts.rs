@@ -59,6 +59,22 @@ pub struct Offer {
     pub contribution: Contribution,
 }
 
+impl Offer {
+    /// Match the recipient and immutable version without persisting a URL
+    /// or contacting an exporter. A label edit leaves this identity intact.
+    pub fn receipt_key(&self, version: &str, sha256: &str) -> String {
+        let scope = serde_json::to_vec(&(
+            &self.module,
+            &self.destination.id,
+            &self.destination.endpoint,
+            version,
+            sha256,
+        ))
+        .expect("receipt scope consists of strings");
+        format!("{:x}", Sha256::digest(scope))
+    }
+}
+
 /// Host policy only. Neither module settings nor a workflow can grant access.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Access {
@@ -95,17 +111,8 @@ impl Approval {
 
     pub fn receipt_key(&self) -> String {
         let manifest = &self.delivery.manifest;
-        // A new label may require a fresh approval, but the same destination
-        // can still recover its receipt without another upload.
-        let scope = serde_json::to_vec(&(
-            &self.offer.module,
-            &self.offer.destination.id,
-            &self.offer.destination.endpoint,
-            &manifest.version_id,
-            &manifest.sha256,
-        ))
-        .expect("receipt scope consists of strings");
-        format!("{:x}", Sha256::digest(scope))
+        self.offer
+            .receipt_key(&manifest.version_id, &manifest.sha256)
     }
 
     /// Check before opening local content. Dispatch also rechecks the live offer.
@@ -127,6 +134,11 @@ fn denied() -> HostError {
 }
 
 impl ModuleHost {
+    /// A credential loaded after a transfer can match a previously public ID.
+    pub fn redact_archive_status(&self, label: &str) -> String {
+        self.shared.redactors.redact(label)
+    }
+
     /// A retiring host may keep unrelated sessions open. Close readers and
     /// prevent new transfers immediately, independently of host shutdown.
     pub fn stop_artifact_delivery(&self) {

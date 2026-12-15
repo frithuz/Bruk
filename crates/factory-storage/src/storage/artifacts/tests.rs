@@ -496,3 +496,67 @@ fn full_archive_queue_stays_bounded_and_never_fails_local_capture() {
         MAX_PENDING_ARTIFACTS
     );
 }
+
+#[test]
+fn uncertain_deliveries_survive_upgrade_and_cancelling_a_reviewed_retry() {
+    let (temp, mut db, work) = fixture();
+    let listen = |db: &mut ProjectDatabase| {
+        let (wake, _rx) = std::sync::mpsc::sync_channel(1);
+        db.on_artifact_ready(|_, _| vec![], |_| {}, wake);
+    };
+    listen(&mut db);
+    let version = db.capture_artifact(1, capture(&work)).unwrap();
+    let recipient = ArtifactRecipient {
+        module: "test.archive".into(),
+        grant: Uuid::new_v4().to_string(),
+        binding: Uuid::new_v4().simple().to_string(),
+        destination: Some("sample".into()),
+        contents: true,
+    };
+    db.queue_artifact(&version, &recipient, false).unwrap();
+    let original = db.pending_artifact_transfers().unwrap().remove(0);
+    db.conn.execute_batch(
+        "UPDATE workflow_artifact_transfers SET progress='unknown', attempts=1, receipt_key='key';
+         ALTER TABLE workflow_artifact_transfers DROP COLUMN previous_outcome;
+         ALTER TABLE workflow_artifact_transfers DROP COLUMN retry_revision;
+         PRAGMA user_version=18;",
+    ).unwrap();
+    drop(db);
+    let reopen = || ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
+    let mut db = reopen();
+    listen(&mut db);
+    let uncertain = db.artifact_transfers(1).unwrap().remove(0);
+    assert_eq!(uncertain.id, original.id);
+    assert!(db.retry_artifact_transfer(&uncertain, false).is_err());
+    db.retry_artifact_transfer(&uncertain, true).unwrap();
+    drop(db);
+    let mut db = reopen();
+    listen(&mut db);
+    let queued = db.pending_artifact_transfers().unwrap().remove(0);
+    assert_eq!(queued.previous_outcome, Some(ArtifactProgress::Unknown));
+    assert!(
+        db.finish_artifact_transfer(&queued, ArtifactProgress::Cancelled, 0)
+            .unwrap()
+    );
+    let latest = db.artifact_transfers(1).unwrap().remove(0);
+    assert_eq!(latest.progress, ArtifactProgress::Unknown);
+    assert!(db.retry_artifact_transfer(&latest, false).is_err());
+    // A second open window cannot reuse its earlier consent after the
+    // cancellation restored the same outcome and attempt count.
+    assert!(db.retry_artifact_transfer(&uncertain, true).is_err());
+    db.retry_artifact_transfer(&latest, true).unwrap();
+    assert!(
+        !db.finish_artifact_transfer(&queued, ArtifactProgress::Cancelled, 0)
+            .unwrap()
+    );
+    assert!(
+        db.begin_artifact_transfer(&queued, "sample", "key", 100, || {})
+            .is_err()
+    );
+    let current = db.pending_artifact_transfers().unwrap().remove(0);
+    assert_eq!(
+        db.begin_artifact_transfer(&current, "sample", "key", 100, || {})
+            .unwrap(),
+        ArtifactProgress::Sending
+    );
+}
