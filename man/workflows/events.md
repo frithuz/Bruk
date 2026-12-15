@@ -244,6 +244,38 @@ user and host names, serial numbers, hardware UUIDs, commands, tool output,
 prompts, replies and file contents. Keep the [signed audit stream](audit-delivery.md)
 and [file publishing](publishing-artifacts.md) separate.
 
+### Choose a recipient and review its fields
+
+1. In **Settings › Advanced › OpenTelemetry**, choose **Configure…**.
+   Under **Workflow event capture**, turn on **Allow workflow events**.
+   Use **Save** beside each edited text box to update the preview.
+2. Paste the [document declaration](../../examples/workflow-events/document.json)
+   into **Event names, fields and shared IDs**. Use a JSON list for multiple
+   declarations with different event names. Remove fields or category values
+   to withhold them. Keep only public IDs you want to share. Local keys in
+   `steps` stay local. A blank declaration box allows no authored events.
+3. For this example, enter `workflow_id, step_id, step_execution_id, outcome,
+   duration_ns` under **Execution fields**. Under **run.metadata fields**
+   enter `workflow.id, workflow.source_sha256, settings.step_timeout_seconds,
+   system.cpu_model, conditions.available_bytes`. Use exact field paths from
+   the [snapshot](#compare-launch-conditions), including for list entries
+   such as `agents.sha256`. Leave this box blank to withhold the launch event.
+   For later readings use the same `conditions.` paths in **Execution fields**.
+   A reading includes its observation time.
+4. Under **OTLP/HTTP workflow events**, set the full recipient address ending
+   in `/v1/logs`. Repeat the choices for that recipient. For example, omit
+   `system.cpu_model` and `conditions.available_bytes` here to withhold
+   machine readings. Review **Workflow event preview** for the exact
+   destination, event names, shared IDs, categories and fields allowed in
+   both places. Trace and span IDs need separate approval in both places.
+5. Choose **Approve these workflow events**, enable **Allow external
+   delivery** and choose **Apply**. Changed access or a new recipient clears
+   approval. Review the new preview before approving again. Clear approval
+   and apply to revoke the permission. A new grant applies to new runs.
+   Changing folders cancels pending deliveries from the previous folder.
+
+### Reading another version
+
 Readers should skip unsupported versions and ignore unfamiliar optional
 attributes on received Logs. Keep each name tied to one compatible field
 structure. Choose a new event name for an incompatible meaning, unit or

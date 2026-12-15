@@ -11,13 +11,93 @@ impl WorkflowRecording {
     }
 }
 
+mod scope;
+pub(super) use scope::Scope;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::SyncSender,
+};
+
+/// Immutable, single-recipient permission. The sender and worker share
+/// the same token. It is never re-enabled, even on a grant to the same URL.
+struct Permission {
+    scope: Scope,
+    redactors: Arc<ActiveRedactors>,
+    revoked: AtomicBool,
+}
+
+impl Permission {
+    fn allows(&self, record: &workflow::Record) -> bool {
+        self.scope.allows(record.event_name())
+            && record.validate().is_ok()
+            && serde_json::to_vec(record).is_ok_and(|b| !self.redactors.matches_bytes(&b))
+            && !self.revoked.load(Ordering::Acquire)
+    }
+}
+
+/// Only narrowed copies reach the channel. Check before every send, including
+/// retries. The token and record are private so a receiver cannot redirect or
+/// substitute a new grant for a pending item.
+pub(super) struct Pending {
+    record: workflow::Record,
+    permission: Arc<Permission>,
+}
+
+impl Pending {
+    pub(super) fn approved(&self) -> Option<&workflow::Record> {
+        self.permission.allows(&self.record).then_some(&self.record)
+    }
+}
+
+pub(super) struct Route {
+    pub(super) fingerprint: String,
+    permission: Arc<Permission>,
+    pub(super) sender: Option<SyncSender<Pending>>,
+    #[cfg(any(test, feature = "testing"))]
+    recorder: Option<WorkflowRecording>,
+}
+
+impl Route {
+    pub(super) fn new(t: &Telemetry, fingerprint: String, scope: Scope) -> Self {
+        Self {
+            fingerprint,
+            permission: Arc::new(Permission {
+                scope,
+                redactors: t.0.redactors.clone(),
+                revoked: AtomicBool::new(false),
+            }),
+            sender: None,
+            #[cfg(any(test, feature = "testing"))]
+            recorder: None,
+        }
+    }
+
+    fn active(&self, frozen: &[String]) -> bool {
+        frozen.contains(&self.fingerprint)
+    }
+
+    fn scope(&self) -> Option<&Scope> {
+        #[cfg(any(test, feature = "testing"))]
+        if self.recorder.is_some() {
+            return None;
+        }
+        Some(&self.permission.scope)
+    }
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        self.permission.revoked.store(true, Ordering::Release);
+    }
+}
+
 impl Telemetry {
     #[cfg(any(test, feature = "testing"))]
     pub fn record_workflow(&self, name: &str) -> WorkflowRecording {
         let sink = WorkflowRecording::default();
-        lock(&self.0.routes)
-            .workflows
-            .insert(self.opaque("workflow.logs", name), sink.clone());
+        let mut route = Route::new(self, self.opaque("workflow.logs", name), Scope::default());
+        route.recorder = Some(sink.clone());
+        lock(&self.0.routes).workflows.insert(name.into(), route);
         sink
     }
 
@@ -28,29 +108,120 @@ impl Telemetry {
         if routes.closed || routes.stopped {
             return vec![];
         }
-        routes.workflows.keys().cloned().collect()
+        routes
+            .workflows
+            .values()
+            .map(|r| r.fingerprint.clone())
+            .collect()
     }
 
-    pub fn workflow_allows(&self, frozen: &[String], _name: &str) -> bool {
+    pub fn workflow_allows(&self, frozen: &[String], name: &str) -> bool {
         let routes = lock(&self.0.routes);
         !routes.closed
             && !routes.stopped
-            && frozen.iter().any(|id| routes.workflows.contains_key(id))
+            && routes
+                .workflows
+                .values()
+                .any(|r| r.active(frozen) && r.scope().is_none_or(|s| s.allows(name)))
     }
 
-    /// Called only for a committed occurrence. A workflow never selects a
-    /// route and a legacy signal subscriber cannot receive this record.
-    pub fn submit_workflow(&self, frozen: &[String], record: &workflow::Record) {
-        if record.validate().is_err() {
+    /// Check the union of still-active grants before sampling hardware or
+    /// opening a repository. No destination can expand the host's limits.
+    pub fn workflow_captures(&self, frozen: &[String], metadata: bool, prefix: &str) -> bool {
+        let routes = lock(&self.0.routes);
+        !routes.closed
+            && !routes.stopped
+            && routes.workflows.values().any(|r| {
+                r.active(frozen)
+                    && r.scope().is_none_or(|s| {
+                        let paths = if metadata { &s.metadata } else { &s.execution };
+                        paths.iter().any(|p| p.starts_with(prefix))
+                    })
+            })
+    }
+
+    fn context_scope(&self, frozen: &[String]) -> Option<Scope> {
+        let routes = lock(&self.0.routes);
+        let mut scope = Scope::default();
+        if !routes.closed && !routes.stopped {
+            for route in routes.workflows.values().filter(|r| r.active(frozen)) {
+                scope.include_context(route.scope()?);
+            }
+        }
+        Some(scope)
+    }
+
+    /// Narrow the private checkpoint too. Event-only runs keep an opaque
+    /// identity and timing for recovery without collecting a machine snapshot.
+    pub fn capture_workflow_metadata(
+        &self,
+        frozen: &[String],
+        record: &mut workflow::Record,
+    ) -> Option<()> {
+        if !matches!(record.data, workflow::Data::Metadata(_)) {
+            return None;
+        }
+        if let Some(scope) = self.context_scope(frozen) {
+            scope.narrow(record)?;
+        }
+        (!self
+            .0
+            .redactors
+            .matches_bytes(&serde_json::to_vec(record).ok()?))
+        .then_some(())
+    }
+
+    pub fn capture_workflow_execution(
+        &self,
+        frozen: &[String],
+        execution: &mut workflow::Execution,
+    ) {
+        if let Some(scope) = self.context_scope(frozen)
+            && scope.execution(execution).is_none()
+        {
+            *execution = workflow::Execution::default();
+        }
+    }
+
+    /// Validate before filtering. A missing field in a recipient copy must
+    /// never disguise a malformed or undeclared binding.
+    pub fn submit_workflow(
+        &self,
+        frozen: &[String],
+        record: &workflow::Record,
+        schema: Option<&workflow::Declarations>,
+    ) {
+        let valid = match (&record.data, schema) {
+            (workflow::Data::Event(_), Some(schema)) => record.validate_against(schema).is_ok(),
+            (workflow::Data::Metadata(_), None) => record.validate().is_ok(),
+            _ => false,
+        };
+        if !valid {
+            log::warn!(target: "bruk::workflow", "workflow.event.dropped reason=invalid_observation");
             return;
         }
         let routes = lock(&self.0.routes);
         if routes.closed || routes.stopped {
             return;
         }
-        for (id, sink) in &routes.workflows {
-            if frozen.contains(id) {
-                lock(&sink.0).push(record.clone());
+        for route in routes.workflows.values().filter(|r| r.active(frozen)) {
+            #[cfg(any(test, feature = "testing"))]
+            if let Some(recorder) = &route.recorder {
+                lock(&recorder.0).push(record.clone());
+                continue;
+            }
+            let Some(sender) = &route.sender else {
+                continue;
+            };
+            let mut copy = record.clone();
+            if route.permission.scope.narrow(&mut copy).is_some() {
+                let item = Pending {
+                    record: copy,
+                    permission: route.permission.clone(),
+                };
+                if item.approved().is_some() {
+                    let _ = sender.try_send(item);
+                }
             }
         }
     }

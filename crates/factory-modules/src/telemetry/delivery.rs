@@ -431,6 +431,9 @@ impl ModuleHost {
         } else {
             DIRECT_METRICS
         };
+        if let Some(key) = &authorization {
+            self.redact_telemetry_authorization(key.expose());
+        }
         let target = Target::Direct {
             traces: grant.traces,
             authorization,
@@ -557,6 +560,7 @@ impl Telemetry {
             routes.stop_epoch += 1;
             routes.approval_epoch += 1;
             routes.stopped = true;
+            routes.workflows.clear();
             std::mem::take(&mut routes.sinks)
         };
         // Cancellation can run a module's hooks. Release the routing lock first.
@@ -577,6 +581,7 @@ impl Telemetry {
         let mut sinks = {
             let mut r = lock(&self.0.routes);
             r.closed = true;
+            r.workflows.clear();
             std::mem::take(&mut r.sinks)
         };
         let start = Instant::now();

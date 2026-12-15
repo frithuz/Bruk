@@ -2,7 +2,7 @@
 //! identity, complete system report or serial number.
 use factory_workflows::events::{Conditions, RunMetadata, System};
 
-pub(super) fn conditions(observed_ns: u64) -> Conditions {
+pub(super) fn conditions(observed_ns: u64, captures: &impl Fn(&str) -> bool) -> Conditions {
     let mut data = Conditions {
         observed_ns,
         installed_bytes: None,
@@ -13,9 +13,9 @@ pub(super) fn conditions(observed_ns: u64) -> Conditions {
         power_source: None,
     };
     #[cfg(target_os = "macos")]
-    mac::sample(&mut data);
+    mac::sample(&mut data, captures);
     #[cfg(target_os = "linux")]
-    linux::sample(&mut data);
+    linux::sample(&mut data, captures);
     if data
         .installed_bytes
         .zip(data.available_bytes)
@@ -28,22 +28,31 @@ pub(super) fn conditions(observed_ns: u64) -> Conditions {
 
 // Keep platform services off the coordinator. A slow or unavailable
 // hardware query cannot prevent a chart from starting.
-pub(super) fn launch(snapshot: &mut RunMetadata, now: u64) {
+pub(super) fn launch(
+    snapshot: &mut RunMetadata,
+    now: u64,
+    captures: impl Fn(&str) -> bool + Send + 'static,
+) {
     sample_launch(snapshot, move || {
-        let data = system();
-        let conditions = conditions(now);
-        #[cfg(target_os = "macos")]
-        let conditions = Conditions {
-            power_source: mac::power_source(),
-            ..conditions
-        };
-        (data, conditions)
+        let data = captures("system.").then(|| system(&captures)).flatten();
+        let readings = captures("conditions.").then(|| {
+            let readings = conditions(now, &captures);
+            #[cfg(target_os = "macos")]
+            let readings = Conditions {
+                power_source: captures("conditions.power_source")
+                    .then(mac::power_source)
+                    .flatten(),
+                ..readings
+            };
+            readings
+        });
+        (data, readings)
     });
 }
 
 fn sample_launch(
     snapshot: &mut RunMetadata,
-    sample: impl FnOnce() -> (Option<System>, Conditions) + Send + 'static,
+    sample: impl FnOnce() -> (Option<System>, Option<Conditions>) + Send + 'static,
 ) {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     if std::thread::Builder::new()
@@ -55,7 +64,7 @@ fn sample_launch(
         && let Ok((system, conditions)) = rx.recv_timeout(std::time::Duration::from_millis(200))
     {
         snapshot.system = system;
-        snapshot.conditions = Some(conditions);
+        snapshot.conditions = conditions;
     }
     snapshot.partial |= snapshot.system.as_ref().is_none_or(|s| {
         s.os_name.is_none()
@@ -79,19 +88,25 @@ fn sample_launch(
     });
 }
 
-fn system() -> Option<System> {
+fn system(captures: &impl Fn(&str) -> bool) -> Option<System> {
     let mut data = System {
-        os_name: Some(std::env::consts::OS.into()),
-        architecture: Some(std::env::consts::ARCH.into()),
-        logical_cores: std::thread::available_parallelism()
-            .ok()
-            .and_then(|n| n.get().try_into().ok()),
+        os_name: captures("system.os_name").then(|| std::env::consts::OS.into()),
+        architecture: captures("system.architecture").then(|| std::env::consts::ARCH.into()),
+        logical_cores: captures("system.logical_cores")
+            .then(|| {
+                std::thread::available_parallelism()
+                    .ok()?
+                    .get()
+                    .try_into()
+                    .ok()
+            })
+            .flatten(),
         ..Default::default()
     };
     #[cfg(target_os = "macos")]
-    mac::system(&mut data);
+    mac::system(&mut data, captures);
     #[cfg(target_os = "linux")]
-    linux::system(&mut data);
+    linux::system(&mut data, captures);
     let snapshot = RunMetadata {
         system: Some(data),
         ..Default::default()
@@ -148,22 +163,37 @@ mod mac {
         Some(u32::from_ne_bytes(read(name)?.try_into().ok()?))
     }
 
-    pub(super) fn system(data: &mut System) {
-        data.os_version = text(c"kern.osproductversion");
-        data.os_build = text(c"kern.osversion");
-        data.hardware_model = text(c"hw.model");
-        gpu(data);
-        data.cpu_model = text(c"machdep.cpu.brand_string");
+    pub(super) fn system(data: &mut System, captures: &impl Fn(&str) -> bool) {
+        let read = |path, name| captures(path).then(|| text(name)).flatten();
+        data.os_version = read("system.os_version", c"kern.osproductversion");
+        data.os_build = read("system.os_build", c"kern.osversion");
+        data.hardware_model = read("system.hardware_model", c"hw.model");
+        let model = captures("system.gpu_model");
+        let cores = captures("system.gpu_cores");
+        if model || cores {
+            gpu(data, model, cores);
+        }
+        data.cpu_model = read("system.cpu_model", c"machdep.cpu.brand_string");
         let count = |key| {
             int(key)
                 .and_then(|n| u16::try_from(n).ok())
                 .filter(|n| *n > 0)
         };
-        data.logical_cores = count(c"hw.logicalcpu");
-        data.physical_cores = count(c"hw.physicalcpu");
-        if int(c"hw.nperflevels") == Some(2) {
-            data.performance_cores = count(c"hw.perflevel0.physicalcpu");
-            data.efficiency_cores = count(c"hw.perflevel1.physicalcpu");
+        if captures("system.logical_cores") {
+            data.logical_cores = count(c"hw.logicalcpu");
+        }
+        if captures("system.physical_cores") {
+            data.physical_cores = count(c"hw.physicalcpu");
+        }
+        let performance = captures("system.performance_cores");
+        let efficiency = captures("system.efficiency_cores");
+        if (performance || efficiency) && int(c"hw.nperflevels") == Some(2) {
+            if performance {
+                data.performance_cores = count(c"hw.perflevel0.physicalcpu");
+            }
+            if efficiency {
+                data.efficiency_cores = count(c"hw.perflevel1.physicalcpu");
+            }
         }
     }
 
@@ -179,7 +209,7 @@ mod mac {
         }
     }
 
-    fn gpu(data: &mut System) {
+    fn gpu(data: &mut System, model: bool, cores: bool) {
         // SAFETY: the name is NUL terminated. The matching service consumes
         // the mutable dictionary as a plain CFDictionary.
         let device = unsafe {
@@ -201,8 +231,8 @@ mod mac {
                 IORegistryEntryCreateCFProperty(device, Some(&CFString::from_str(key)), None, 0)
             }
         };
-        let model = read("model");
-        let cores = read("gpu-core-count");
+        let model = model.then(|| read("model")).flatten();
+        let cores = cores.then(|| read("gpu-core-count")).flatten();
         IOObjectRelease(device);
         data.gpu_model = model.and_then(|v| v.downcast_ref::<CFString>().map(ToString::to_string));
         data.gpu_cores = cores
@@ -239,26 +269,36 @@ mod mac {
         }
     }
 
-    pub(super) fn sample(data: &mut Conditions) {
+    pub(super) fn sample(data: &mut Conditions, captures: &impl Fn(&str) -> bool) {
         let process = NSProcessInfo::processInfo();
-        data.installed_bytes = i64::try_from(process.physicalMemory())
-            .ok()
-            .filter(|n| *n > 0);
-        data.available_bytes = available();
-        data.memory_pressure = match int(c"kern.memorystatus_vm_pressure_level") {
-            Some(1) => Some(MemoryPressure::Normal),
-            Some(2) => Some(MemoryPressure::Warning),
-            Some(4) => Some(MemoryPressure::Critical),
-            _ => None,
-        };
-        data.low_power_mode = Some(process.isLowPowerModeEnabled());
-        data.thermal_state = match process.thermalState() {
-            Thermal::Nominal => Some(ThermalState::Nominal),
-            Thermal::Fair => Some(ThermalState::Fair),
-            Thermal::Serious => Some(ThermalState::Serious),
-            Thermal::Critical => Some(ThermalState::Critical),
-            _ => None,
-        };
+        if captures("conditions.installed_bytes") {
+            data.installed_bytes = i64::try_from(process.physicalMemory())
+                .ok()
+                .filter(|n| *n > 0);
+        }
+        if captures("conditions.available_bytes") {
+            data.available_bytes = available();
+        }
+        if captures("conditions.memory_pressure") {
+            data.memory_pressure = match int(c"kern.memorystatus_vm_pressure_level") {
+                Some(1) => Some(MemoryPressure::Normal),
+                Some(2) => Some(MemoryPressure::Warning),
+                Some(4) => Some(MemoryPressure::Critical),
+                _ => None,
+            };
+        }
+        if captures("conditions.low_power_mode") {
+            data.low_power_mode = Some(process.isLowPowerModeEnabled());
+        }
+        if captures("conditions.thermal_state") {
+            data.thermal_state = match process.thermalState() {
+                Thermal::Nominal => Some(ThermalState::Nominal),
+                Thermal::Fair => Some(ThermalState::Fair),
+                Thermal::Serious => Some(ThermalState::Serious),
+                Thermal::Critical => Some(ThermalState::Critical),
+                _ => None,
+            };
+        }
     }
 }
 
@@ -277,22 +317,45 @@ mod linux {
         Some(text)
     }
 
-    pub(super) fn system(data: &mut System) {
-        data.os_version = read("/etc/os-release").and_then(|text| {
-            text.lines().find_map(|s| {
-                s.strip_prefix("VERSION_ID=")
-                    .map(|v| v.trim_matches('"').to_owned())
-            })
-        });
-        data.os_build = read("/proc/sys/kernel/osrelease").map(|s| s.trim().into());
-        if let Some(cpu) = read("/proc/cpuinfo") {
+    pub(super) fn system(data: &mut System, captures: &impl Fn(&str) -> bool) {
+        if captures("system.os_version") {
+            data.os_version = read("/etc/os-release").and_then(|text| {
+                text.lines().find_map(|s| {
+                    s.strip_prefix("VERSION_ID=")
+                        .map(|v| v.trim_matches('"').to_owned())
+                })
+            });
+        }
+        if captures("system.os_build") {
+            data.os_build = read("/proc/sys/kernel/osrelease").map(|s| s.trim().into());
+        }
+        let model = captures("system.cpu_model");
+        let physical = captures("system.physical_cores");
+        let logical = captures("system.logical_cores");
+        if (model || physical || logical)
+            && let Some(cpu) = read("/proc/cpuinfo")
+        {
             let field = |name: &str| {
                 cpu.lines()
                     .filter_map(|s| s.split_once(':'))
                     .find_map(|(k, v)| (k.trim() == name).then(|| v.trim().to_owned()))
             };
-            data.cpu_model =
-                field("model name").map(|s| s.split('@').next().unwrap_or_default().trim().into());
+            if model {
+                data.cpu_model = field("model name")
+                    .map(|s| s.split('@').next().unwrap_or_default().trim().into());
+            }
+            if logical {
+                data.logical_cores = cpu
+                    .lines()
+                    .filter(|line| line.starts_with("processor"))
+                    .count()
+                    .try_into()
+                    .ok()
+                    .filter(|n| *n > 0);
+            }
+            if !physical {
+                return;
+            }
             let cores: std::collections::BTreeSet<_> = cpu
                 .split("\n\n")
                 .filter_map(|block| {
@@ -309,19 +372,16 @@ mod linux {
                     Some((number("physical id")?, number("core id")?))
                 })
                 .collect();
-            data.logical_cores = cpu
-                .lines()
-                .filter(|line| line.starts_with("processor"))
-                .count()
-                .try_into()
-                .ok()
-                .filter(|n| *n > 0);
             data.physical_cores = cores.len().try_into().ok().filter(|n| *n > 0);
         }
     }
 
-    pub(super) fn sample(data: &mut Conditions) {
-        if let Some(memory) = read("/proc/meminfo") {
+    pub(super) fn sample(data: &mut Conditions, captures: &impl Fn(&str) -> bool) {
+        let installed = captures("conditions.installed_bytes");
+        let available = captures("conditions.available_bytes");
+        if (installed || available)
+            && let Some(memory) = read("/proc/meminfo")
+        {
             let bytes = |key: &str| {
                 let line = memory.lines().find_map(|s| s.strip_prefix(key))?;
                 line.strip_suffix(" kB")?
@@ -330,10 +390,30 @@ mod linux {
                     .ok()?
                     .checked_mul(1024)
             };
-            data.installed_bytes = bytes("MemTotal:").filter(|n| *n > 0);
-            data.available_bytes = bytes("MemAvailable:").filter(|n| *n >= 0);
+            if installed {
+                data.installed_bytes = bytes("MemTotal:").filter(|n| *n > 0);
+            }
+            if available {
+                data.available_bytes = bytes("MemAvailable:").filter(|n| *n >= 0);
+            }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn machine_collection_respects_individual_paths_before_checkpoint_filtering() {
+    assert_eq!(
+        system(&|path| path == "system.os_name"),
+        Some(System {
+            os_name: Some(std::env::consts::OS.into()),
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(conditions(123, &|_| false)).unwrap(),
+        serde_json::json!({"observed_ns":123})
+    );
 }
 
 #[cfg(test)]
@@ -346,7 +426,7 @@ fn unavailable_hardware_preserves_a_valid_partial_snapshot() {
     sample_launch(&mut snapshot, || {
         (
             None,
-            Conditions {
+            Some(Conditions {
                 observed_ns: 123,
                 installed_bytes: None,
                 available_bytes: None,
@@ -354,7 +434,7 @@ fn unavailable_hardware_preserves_a_valid_partial_snapshot() {
                 thermal_state: None,
                 low_power_mode: None,
                 power_source: None,
-            },
+            }),
         )
     });
     assert!(snapshot.partial);

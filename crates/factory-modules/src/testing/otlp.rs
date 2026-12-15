@@ -19,6 +19,7 @@ pub struct Post {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub body: Value,
+    pub bytes: Vec<u8>,
 }
 
 struct Collector(mpsc::Sender<Post>, Option<(String, UreqTransport)>);
@@ -49,6 +50,7 @@ impl HttpTransport for Collector {
                 url: url.into(),
                 headers: headers.clone(),
                 body: serde_json::from_slice(body.unwrap()).unwrap(),
+                bytes: body.unwrap().to_vec(),
             })
             .unwrap();
         Ok(TransportResponse {

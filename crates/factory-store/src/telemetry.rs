@@ -37,7 +37,10 @@ pub fn edit(field: &str, change: SettingChange) {
         }
         if let Some(page) = &mut s.page {
             s.message = match change.apply(&page.schema, field, &mut page.values) {
-                Ok(_) => "Apply to save these changes.".into(),
+                Ok(_) => {
+                    page.refresh_workflow_permissions(field);
+                    "Apply to save these changes.".into()
+                }
                 Err(_) => "Check this field.".into(),
             };
         }

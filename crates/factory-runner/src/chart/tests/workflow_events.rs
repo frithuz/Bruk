@@ -504,3 +504,68 @@ states:
         Some(t.opaque("step", "review/check"))
     );
 }
+
+#[test]
+fn live_event_permissions_limit_the_launch_checkpoint_independently_of_traces() {
+    use factory_module_api::secret::SecretString;
+
+    for metadata in ["", "workflow.source_sha256, settings.step_timeout_seconds"] {
+        let dir = tempfile::tempdir().unwrap();
+        let receiver = OtlpReceiver::default();
+        let host = Arc::new(ModuleHost::start(
+            receiver.attach(ModuleHostConfig::new(dir.path().join("modules"))),
+            vec![],
+        ));
+        let mut page = host.telemetry_page().unwrap();
+        let declaration = json!({"schema_version":1,"events":{"document.reviewed":{"fields":{}}}});
+        for (field, value) in [
+            ("enabled", json!(true)),
+            ("host.logs", json!(true)),
+            ("host.events", json!(declaration.to_string())),
+            (
+                "host.metadata",
+                json!("workflow.source_sha256, system.cpu_model"),
+            ),
+            ("logs.events", json!(declaration.to_string())),
+            ("logs.metadata", json!(metadata)),
+            ("logs.endpoint", json!("https://collector.invalid/v1/logs")),
+        ] {
+            page.values.insert(field.into(), value);
+        }
+        page.refresh_workflow_permissions("logs.endpoint");
+        page.values.insert("logs.logs".into(), json!(true));
+        page.refresh_workflow_permissions("logs.logs");
+        host.save_telemetry(&page, [SecretString::new(""), SecretString::new("")])
+            .unwrap();
+        let store = Arc::new(Memory::default());
+        let (mut request, launch) = launch_for(dir.path(), GATE, &store);
+        request.agent_modules = AgentModules::new(ModuleHostSlot::running(host.clone()), []);
+        let result = launch_events(request, launch);
+        assert!(matches!(
+            result.last(),
+            Some(RunnerEvent::RunFinished {
+                status: RunExecutionState::Succeeded,
+                ..
+            })
+        ));
+        let journal = store.0.lock().unwrap().last().unwrap().clone();
+        let saved = journal.checkpoint().host();
+        assert!(saved.trace.is_none());
+        let logs = saved.workflow_logs.as_ref().unwrap();
+        assert_eq!(logs.routes, host.telemetry.workflow_routes());
+        let Data::Metadata(snapshot) = &logs.metadata.data else {
+            panic!()
+        };
+        let mut expected = json!({"partial":true});
+        if !metadata.is_empty() {
+            expected["workflow"] =
+                json!({"source_sha256":journal.checkpoint().frozen().workflow.revision});
+        }
+        assert_eq!(json!(snapshot), expected);
+        assert_eq!(
+            host.telemetry.workflow_allows(&logs.routes, "run.metadata"),
+            !metadata.is_empty()
+        );
+        host.telemetry.shutdown_and_wait_for_tests();
+    }
+}

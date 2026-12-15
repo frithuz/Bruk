@@ -41,7 +41,7 @@ struct Runtime {
 }
 #[derive(Default)]
 struct Routes {
-    workflows: BTreeMap<String, WorkflowRecording>,
+    workflows: BTreeMap<String, workflow_logs::Route>,
     closed: bool,
     // Stop is immediate, even while a settings worker is blocked on
     // Keychain or an exporter. Only a newly opened page may resume.
@@ -216,16 +216,20 @@ impl Telemetry {
         sink
     }
     pub fn remove(&self, name: &str) {
-        lock(&self.0.routes)
-            .workflows
-            .remove(&self.opaque("workflow.logs", name));
         self.retire_exporter(name);
     }
-    /// Report whether this exporter also supports artifact links. A chat-only
-    /// subscription still needs restoring after an archive settings change.
+    /// Restore workflows and artifact links only after checking the new
+    /// offer. Even chat-only subscriptions may support artifact links.
     pub(crate) fn retire_exporter(&self, name: &str) -> bool {
-        let retired = lock(&self.0.routes).sinks.remove(name);
-        matches!(retired, Some(Subscription { sink: Sink::Queue(queue), .. }) if queue.link_destination.is_some())
+        let (workflow, retired) = {
+            let mut routes = lock(&self.0.routes);
+            (
+                routes.workflows.remove(name).is_some(),
+                routes.sinks.remove(name),
+            )
+        };
+        workflow
+            || matches!(retired, Some(Subscription { sink: Sink::Queue(queue), .. }) if queue.link_destination.is_some())
     }
     pub fn enabled(&self) -> bool {
         !lock(&self.0.routes).sinks.is_empty()

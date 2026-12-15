@@ -138,10 +138,10 @@ impl Logs {
         })
     }
 
-    fn submit(&self, record: &Record) {
+    fn submit(&self, record: &Record, schema: Option<&Declarations>) {
         self.policy
             .telemetry
-            .submit_workflow(&self.policy.routes, record);
+            .submit_workflow(&self.policy.routes, record, schema);
     }
 
     fn schema(&self, composite: Option<&str>) -> Option<&Declarations> {
@@ -166,7 +166,7 @@ impl Logs {
 
     pub(super) fn launched(&mut self, host: &HostState, session: &mut Session, revision: u64) {
         if let Some(saved) = &host.workflow_logs {
-            self.submit(&saved.metadata);
+            self.submit(&saved.metadata, None);
         }
         // An always transition or a child can settle at startup, even if
         // the run is interrupted before checkout or the first dispatch.
@@ -195,14 +195,17 @@ impl Logs {
         let Some((start, evidence)) = attempt.observation() else {
             return;
         };
-        let execution = log::Execution {
+        let captures = |prefix: &str| t.workflow_captures(&self.policy.routes, false, prefix);
+        let mut execution = log::Execution {
             duration_ns: Some(occurred_ns.saturating_sub(start)),
             provider: evidence.provider,
             reported_model: evidence.reported_model,
             agent_sha256: evidence.agent_sha256,
-            conditions: Some(machine::conditions(occurred_ns)),
+            conditions: captures("conditions.")
+                .then(|| machine::conditions(occurred_ns, &captures)),
             ..Default::default()
         };
+        t.capture_workflow_execution(&self.policy.routes, &mut execution);
         self.finished.insert(
             id.attempt.clone(),
             OperationObservation {
@@ -302,7 +305,7 @@ impl Logs {
                 execution.environment = Some(log::Environment::Local);
             }
             if let Some(context) = &mut trace
-                && (execution.duration_ns.is_some() || matches!(operation, Operation::Composite(_)))
+                && (fact.is_some() || matches!(operation, Operation::Composite(_)))
             {
                 context.span_id = attempt;
             }
@@ -325,8 +328,7 @@ impl Logs {
                 fields,
             })),
         };
-        record.validate_against(schema).ok()?;
-        self.submit(&record);
+        self.submit(&record, Some(schema));
         Some(())
     }
 }

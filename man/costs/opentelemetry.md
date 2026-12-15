@@ -47,8 +47,16 @@ switches. They can contain confidential information. Redaction and size
 limits can omit or shorten text, and cannot identify every sensitive value.
 Use synthetic content to check exactly what a recipient sees.
 
+[Workflow events](../workflows/events.md#control-access-and-compatibility)
+have their own capture and recipient settings. **Workflow traces and metrics**
+doesn’t enable them. When a workflow declares an agent reply as a file, Bruk
+excludes that reply from telemetry from the first chunk. Even with **Reply
+text** on, a failed, retried or unsaved artifact reply stays private. The
+recipient can still receive approved timing, outcomes and usage.
+
 Clear a destination's signal approvals and apply to stop that route.
-**Stop all** cancels Bruk's trace and metric deliveries and keeps your choices.
+**Stop all** cancels Bruk's trace, metric and workflow event deliveries and
+keeps your choices.
 [Audit Logs](../workflows/audit-delivery.md) use separate project or
 organization settings. In-flight
 requests might already have reached a receiver. Remove saved headers

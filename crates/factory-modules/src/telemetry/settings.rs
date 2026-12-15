@@ -10,6 +10,8 @@ use factory_module_api::{
 };
 use serde_json::{Value, json};
 
+mod workflow;
+
 const DIRECT: [(&str, &str); 2] = [("traces", DIRECT_TRACES), ("metrics", DIRECT_METRICS)];
 fn owner() -> ModuleId {
     ModuleId::from_static("bruk.telemetry")
@@ -34,11 +36,14 @@ pub struct SettingsPage {
     offers: Vec<Offer>,
     profile: String,
     stop_epoch: u64,
+    approval_epoch: u64,
+    redactors: Option<Arc<ActiveRedactors>>,
+    approvals: BTreeMap<String, workflow::Approval>,
 }
 
 fn choices(section: &mut SettingsSection, values: &mut SettingsMap, prefix: &str, rich: bool) {
     for (key, label) in [
-        ("workflows", "Workflows"),
+        ("workflows", "Workflow traces and metrics"),
         ("chats", "Chats"),
         ("tools", "Tool activity"),
         ("native", "Verified native spans"),
@@ -115,6 +120,16 @@ fn delivery_status(h: Health, now_ns: u64) -> String {
 }
 
 impl ModuleHost {
+    // A bare token may be a perfectly valid event name or category even
+    // when the complete Authorization value would fail the schema.
+    pub(super) fn redact_telemetry_authorization(&self, header: &str) {
+        let secrets = &self.shared.redactors.module_values;
+        secrets.add("module", &secrecy::SecretString::from(header));
+        if let Some((_, token)) = header.trim().split_once(' ') {
+            secrets.add("module", &secrecy::SecretString::from(token.trim()));
+        }
+    }
+
     fn telemetry_secrets(&self) -> HostSecretsService {
         HostSecretsService::new(
             owner(),
@@ -152,7 +167,10 @@ impl ModuleHost {
         )
     }
     pub fn telemetry_page(&self) -> Result<SettingsPage, HostError> {
-        let stop_epoch = lock(&self.telemetry.0.routes).stop_epoch;
+        let (stop_epoch, approval_epoch) = {
+            let routes = lock(&self.telemetry.0.routes);
+            (routes.stop_epoch, routes.approval_epoch)
+        };
         let mut values = self.telemetry_values()?;
         let mut host=SettingsSection::new("capture","OpenTelemetry")
             .with_description("External delivery starts off. Both Bruk and the destination must allow each source. Claude and Codex need a verified local build for request detail. Antigravity provides ACP events and optional local transcript usage. OpenRouter reports chat usage directly. Organization-managed traffic is separate.")
@@ -197,6 +215,7 @@ impl ModuleHost {
             );
             schema.sections.push(section);
         }
+        workflow::sections(&mut schema);
         let mut offers = vec![];
         for entry in self
             .entries()
@@ -242,6 +261,7 @@ impl ModuleHost {
                     }
                 }
                 choices(&mut section, &mut values, &prefix, offer.signals.traces);
+                workflow::module_controls(&mut section, &offer);
                 offers.push(offer)
             } else {
                 section.items.push(
@@ -255,13 +275,18 @@ impl ModuleHost {
             }
             schema.sections.push(section)
         }
-        Ok(SettingsPage {
+        let mut page = SettingsPage {
             schema,
             values,
             offers,
             profile: self.binding(),
             stop_epoch,
-        })
+            approval_epoch,
+            redactors: Some(self.shared.redactors.clone()),
+            approvals: BTreeMap::new(),
+        };
+        page.refresh_workflow_permissions("");
+        Ok(page)
     }
 
     pub fn save_telemetry(
@@ -282,7 +307,17 @@ impl ModuleHost {
         if !page.schema.check_values(&next).is_empty() {
             return Err(invalid("Check the OpenTelemetry fields."));
         }
+        if page.approval_epoch != lock(&self.telemetry.0.routes).approval_epoch
+            && (!page.approvals.is_empty() || previous.keys().any(|k| k.ends_with(".permission")))
+        {
+            return Err(invalid(
+                "Workflow event permissions changed. Reopen OpenTelemetry.",
+            ));
+        }
         let mut endpoints = std::collections::BTreeSet::new();
+        if on(&next, "logs.logs") {
+            endpoints.insert(text(&next, "logs.endpoint").to_owned());
+        }
         for (signal, _) in DIRECT {
             let endpoint = text(&next, &format!("{signal}.endpoint"));
             let enabled = on(&next, &format!("{signal}.{signal}"));
@@ -306,8 +341,8 @@ impl ModuleHost {
         for offer in &page.offers {
             let prefix = format!("module.{}", offer.module);
             let access = grant(&next, &prefix);
-            if access.traces || access.metrics {
-                if !offer.allows(access)
+            if access.traces || access.metrics || on(&next, &format!("{prefix}.logs")) {
+                if (access.traces || access.metrics) && !offer.allows(access)
                     || self.exporter_offer(&offer.module)?.as_ref() != Some(offer)
                 {
                     return Err(invalid(
@@ -335,6 +370,7 @@ impl ModuleHost {
                 {
                     return Err(invalid("Check the Authorization header and endpoint."));
                 }
+                self.redact_telemetry_authorization(key.expose());
                 next.insert(saved, json!(Uuid::new_v4().simple().to_string()));
             } else if !forget
                 && text(&next, &field) == text(&previous, &field)
@@ -343,6 +379,7 @@ impl ModuleHost {
                 next.insert(saved, revision.clone());
             }
         }
+        page.save_workflow_permissions(&mut next, &self.shared.redactors)?;
         let secrets = self.telemetry_secrets();
         let mut created = Vec::new();
         let save = || -> Result<(), HostError> {
@@ -372,6 +409,16 @@ impl ModuleHost {
             if page.stop_epoch == routes.stop_epoch {
                 routes.approval_epoch += 1;
                 routes.stopped = !on(&next, "enabled");
+                // Close changed grants before Keychain or a live module
+                // lookup can block installation of the new routes.
+                routes.workflows.retain(|id, _| {
+                    let key = if id == workflow::LOGS {
+                        "logs.permission".into()
+                    } else {
+                        format!("module.{id}.permission")
+                    };
+                    on(&next, "enabled") && previous.get(&key) == next.get(&key)
+                });
                 true
             } else {
                 false
@@ -398,6 +445,8 @@ impl ModuleHost {
             self.telemetry.stop_delivery();
             return Ok(());
         }
+        let epoch = lock(&self.telemetry.0.routes).approval_epoch;
+        self.apply_workflow_permission(map, None, epoch);
         let mut failed = false;
         for (signal, id) in DIRECT {
             let access = grant(map, signal);
@@ -448,6 +497,8 @@ impl ModuleHost {
             let approval = format!("{prefix}.approved");
             if grant(map, &prefix) != grant(previous, &prefix)
                 || text(map, &approval) != text(previous, &approval)
+                || map.get(&format!("{prefix}.permission"))
+                    != previous.get(&format!("{prefix}.permission"))
             {
                 self.telemetry.remove(id)
             }
@@ -473,11 +524,14 @@ impl ModuleHost {
         let access = grant(map, &prefix);
         if on(map, "enabled")
             && text(map, "profile") == self.binding()
-            && (access.traces || access.metrics)
+            && (access.traces || access.metrics || on(map, &format!("{prefix}.logs")))
             && let Some(offer) = self.exporter_offer(id)?
             && self.offer_binding(&offer) == text(map, &format!("{prefix}.approved"))
         {
-            self.approve_exporter_at(&offer, access, approval_epoch)?;
+            self.apply_workflow_permission(map, Some(&offer), approval_epoch);
+            if access.traces || access.metrics {
+                self.approve_exporter_at(&offer, access, approval_epoch)?;
+            }
         }
         Ok(())
     }
@@ -500,6 +554,8 @@ impl ModuleHost {
         if values.remove(&format!("{prefix}.approved")).is_some() {
             values.remove(&format!("{prefix}.traces"));
             values.remove(&format!("{prefix}.metrics"));
+            values.remove(&format!("{prefix}.logs"));
+            values.remove(&format!("{prefix}.permission"));
             self.shared
                 .settings
                 .save(&owner(), SettingsScope::Global, &values)?;
@@ -574,6 +630,9 @@ impl ModuleHost {
                 .get(&account)?
                 .ok_or_else(|| invalid("Re-enter the Authorization header."))?;
             headers.insert("authorization".into(), value.into_inner());
+        }
+        if let Some(authorization) = headers.get("authorization") {
+            self.redact_telemetry_authorization(authorization);
         }
         let result = self.shared.transport.send(
             HttpMethod::Post,

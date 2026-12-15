@@ -17,38 +17,61 @@ impl Logs {
     ) -> Option<Box<WorkflowLogs>> {
         let t = &self.policy.telemetry;
         let occurred_ns = t.now_ns();
-        let mut snapshot = frozen.launch_metadata(|definition| {
-            if definition == &frozen.workflow {
-                return Some(self.workflow_id.clone());
+        let captures = |prefix| t.workflow_captures(&self.policy.routes, true, prefix);
+        let snapshot = if captures("") {
+            let mut snapshot = frozen.launch_metadata(|definition| {
+                if definition == &frozen.workflow {
+                    return Some(self.workflow_id.clone());
+                }
+                let id = &definition.canonical_id;
+                Some(
+                    self.composites
+                        .get(id)
+                        .and_then(|s| s.workflow_id.clone())
+                        .unwrap_or_else(|| t.opaque("composite", id)),
+                )
+            });
+            snapshot.runtime_version = Some(factory_workflow_runtime::checkpoint::RUNTIME.into());
+            snapshot.bruk_build = Some(
+                if cfg!(debug_assertions) {
+                    "debug"
+                } else {
+                    "release"
+                }
+                .into(),
+            );
+            if ["agents.", "skills.", "models.", "settings.", "modules."]
+                .into_iter()
+                .any(captures)
+            {
+                self.configuration(&mut snapshot, frozen, request);
             }
-            let id = &definition.canonical_id;
-            Some(
-                self.composites
-                    .get(id)
-                    .and_then(|s| s.workflow_id.clone())
-                    .unwrap_or_else(|| t.opaque("composite", id)),
-            )
-        });
-        snapshot.runtime_version = Some(factory_workflow_runtime::checkpoint::RUNTIME.into());
-        snapshot.bruk_build = Some(
-            if cfg!(debug_assertions) {
-                "debug"
-            } else {
-                "release"
+            if captures("system.") || captures("conditions.") {
+                let policy = self.policy.clone();
+                machine::launch(&mut snapshot, t.now_ns(), move |path| {
+                    policy
+                        .telemetry
+                        .workflow_captures(&policy.routes, true, path)
+                });
             }
-            .into(),
-        );
-        self.configuration(&mut snapshot, frozen, request);
-        machine::launch(&mut snapshot, t.now_ns());
-        // A PR's actual commit isn't known until the later fetch. Do not
-        // confuse the current checkout or a provider listing with that tip.
-        if request.pull_request.is_none() {
-            snapshot.repository = repository(&request.project_root, request.use_isolated_worktrees);
-        }
-        snapshot.partial |= snapshot
-            .repository
-            .as_ref()
-            .is_none_or(|r| r.dirty.is_none());
+            // A PR's actual commit isn't known until the later fetch. Do not
+            // confuse the current checkout or a provider listing with that tip.
+            if captures("repository.") && request.pull_request.is_none() {
+                let diff = !request.use_isolated_worktrees
+                    && (captures("repository.dirty") || captures("repository.snapshot_sha256"));
+                snapshot.repository = repository(&request.project_root, diff);
+            }
+            snapshot.partial |= snapshot
+                .repository
+                .as_ref()
+                .is_none_or(|r| r.dirty.is_none());
+            snapshot
+        } else {
+            RunMetadata {
+                partial: true,
+                ..Default::default()
+            }
+        };
         let mut record = Record {
             schema_version: log::SCHEMA_VERSION,
             run_id: self.run_id.clone(),
@@ -58,6 +81,7 @@ impl Logs {
             trace: self.root.clone(),
             data: Data::Metadata(Box::new(snapshot)),
         };
+        t.capture_workflow_metadata(&self.policy.routes, &mut record)?;
         // A legal combination of individually bounded lists can still
         // exceed the wire limit. Drop whole entries, never partial hashes.
         while serde_json::to_vec(&record).ok()?.len() > log::MAX_BYTES {
@@ -247,7 +271,7 @@ fn push<T>(items: &mut Vec<T>, item: T, partial: &mut bool) {
 
 // Use a disposable index. Never stage in the project, run a hook, copy a
 // diff into the journal, or fall back to hashing a prefix after a timeout.
-fn repository(dir: &Path, isolated: bool) -> Option<Repository> {
+fn repository(dir: &Path, inspect_changes: bool) -> Option<Repository> {
     let start = Instant::now();
     let git = |args: &[&str], index: Option<&Path>, limit: u64| -> Option<Vec<u8>> {
         let remaining = Duration::from_millis(600).checked_sub(start.elapsed())?;
@@ -314,7 +338,7 @@ fn repository(dir: &Path, isolated: bool) -> Option<Repository> {
     };
     // A fresh worktree starts at HEAD. Its checkout has not happened yet,
     // and uncommitted changes in the parent cannot describe its contents.
-    let diff = if isolated { None } else { changes() };
+    let diff = if inspect_changes { changes() } else { None };
     Some(Repository {
         base_commit: Some(head.into()),
         dirty: diff.as_ref().map(|bytes| !bytes.is_empty()),

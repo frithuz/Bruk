@@ -4,12 +4,14 @@ use factory_config::profile;
 use factory_module_api::{
     Capability, StepTypeId,
     definitions::DefinitionBundle,
+    exporter::{Ack, Batch, Contribution, Destination, Exporter},
     steps::{
         StepExecOutcome, StepExecRequest, StepLogSink, StepPort, StepTypeDescriptor,
         WorkflowStepHandler,
     },
 };
 use factory_modules::telemetry::{Capture, Grant, Operation, Recording};
+use factory_modules::testing::OtlpReceiver;
 use factory_storage::{JournalStore, ProjectDatabase};
 use factory_workflow_runtime::execution::{Execution, VisitResult};
 use factory_workflows::{
@@ -17,6 +19,40 @@ use factory_workflows::{
     definitions::{DefinitionOrigin, WorkflowDef},
     registry::Registry,
 };
+
+const MODULE: &str = "https://subscriber.invalid/collect";
+
+struct Subscriber;
+impl Module for Subscriber {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("local.subscriber"), "Subscriber", "1")
+            .with_capability(Capability::network(["subscriber.invalid"]))
+            .with_exporter(Contribution {
+                version: 1,
+                traces: true,
+                metrics: false,
+                links: false,
+            })
+    }
+    fn exporter(&self) -> Option<Arc<dyn Exporter>> {
+        Some(Arc::new(Subscriber))
+    }
+}
+
+impl Exporter for Subscriber {
+    fn destination(&self, _: &ModuleContext) -> Result<Option<Destination>, ModuleError> {
+        Ok(Some(Destination {
+            endpoint: MODULE.into(),
+            project: "privacy".into(),
+        }))
+    }
+    fn export(&self, _: &ModuleContext, batch: &Batch, _: &CancelToken) -> Ack {
+        // Forward the complete callback, so even data a normal exporter might omit is tested.
+        Ack::Post {
+            json: serde_json::to_string(batch).unwrap(),
+        }
+    }
+}
 
 struct Check;
 impl Module for Check {
@@ -117,9 +153,10 @@ fn fixture(dir: &Path, yaml: &str, script: Arc<Script>) -> (ProjectDatabase, Exe
             open_check: None,
         }),
     };
+    let receiver = OtlpReceiver::default();
     let host = Arc::new(ModuleHost::start(
-        ModuleHostConfig::new(dir.join("modules")),
-        vec![Arc::new(agent), Arc::new(Check)],
+        receiver.attach(ModuleHostConfig::new(dir.join("modules"))),
+        vec![Arc::new(agent), Arc::new(Check), Arc::new(Subscriber)],
     ));
     assert!(host.failures().is_empty(), "{:?}", host.failures());
     let capture = Capture {
@@ -132,6 +169,16 @@ fn fixture(dir: &Path, yaml: &str, script: Arc<Script>) -> (ProjectDatabase, Exe
         ..Default::default()
     };
     host.telemetry.set_capture(capture);
+    let traces = Grant {
+        traces: true,
+        metrics: false,
+        capture,
+    };
+    host.direct_otlp(OtlpReceiver::TRACES, "", traces, None)
+        .unwrap();
+    host.set_module_enabled("local.subscriber", true).unwrap();
+    let offer = host.exporter_offer("local.subscriber").unwrap().unwrap();
+    host.approve_exporter(&offer, traces).unwrap();
     let recording = host.telemetry.record_with(
         "authorized",
         Grant {
@@ -197,6 +244,50 @@ fn fixture(dir: &Path, yaml: &str, script: Arc<Script>) -> (ProjectDatabase, Exe
     let bytes = serde_json::to_string(&recording.records()).unwrap();
     assert!(!bytes.contains("PRIVATE-"), "{bytes}");
     assert!(!bytes.contains("bruk-input-") && !bytes.contains("bruk-output-"));
+    host.telemetry.shutdown_and_wait_for_tests();
+    let mut received = BTreeMap::<_, String>::new();
+    for post in receiver.requests.try_iter() {
+        let bytes = String::from_utf8(post.bytes).unwrap();
+        received.entry(post.url).or_default().push_str(&bytes);
+    }
+    assert_eq!(received.len(), 2);
+    for address in [OtlpReceiver::TRACES, MODULE] {
+        let bytes = &received[address];
+        for private in [
+            "PRIVATE-",
+            "bruk-input-",
+            "bruk-output-",
+            "bruk.checkpoint.v1",
+            "bruk.event.v1",
+        ] {
+            assert!(
+                !bytes.contains(private),
+                "{address} received a protected value"
+            );
+        }
+        assert!(bytes.contains("outcome"));
+        if recording
+            .spans()
+            .iter()
+            .any(|s| s.fields.content.reply.as_deref() == Some("ordinary visible reply"))
+        {
+            assert_eq!(
+                bytes.matches("ordinary visible reply").count(),
+                1,
+                "{address}"
+            );
+        }
+        if recording
+            .spans()
+            .iter()
+            .any(|s| s.fields.usage.as_ref().is_some_and(|u| u.output_tokens > 0))
+        {
+            assert!(
+                bytes.contains("output_tokens"),
+                "{address} lost allowed usage"
+            );
+        }
+    }
     (db, session.execution, recording)
 }
 
