@@ -1102,23 +1102,6 @@ fn log_access_change<T: std::fmt::Debug + PartialEq>(project: &str, field: &str,
     }
 }
 
-pub fn toggle_project_require_approval_for_ci() {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            let from = settings.require_approval_for_ci;
-            settings.require_approval_for_ci = !from;
-            log_access_change(
-                &settings.project_name,
-                "require_approval_for_ci",
-                from,
-                !from,
-            );
-            settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
 pub fn set_project_sandbox_mode(mode: ProjectSandboxMode) {
     core().with_untracked(|core| {
         project_settings().update(|settings| {

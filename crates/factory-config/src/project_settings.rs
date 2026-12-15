@@ -185,7 +185,6 @@ pub struct ProjectSettings {
     // Settings saved before Bruk dropped spending limits (BRUK-159) can also hold
     // `per_run_budget_cents`, `monthly_budget_cents` and `pause_on_budget_limit`, which are
     // ignored.
-    pub require_approval_for_ci: bool,
     pub sandbox_mode: ProjectSandboxMode,
     /// How workspace-write steps and chats answer network requests and sandbox escapes.
     #[serde(default)]
@@ -316,7 +315,6 @@ impl ProjectSettings {
             inherit_host_path: true,
 
             step_timeout_minutes: DEFAULT_STEP_TIMEOUT_MINUTES,
-            require_approval_for_ci: true,
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
             sandbox_network: SandboxNetworkPolicy::default(),
             preferred_runner: "Any available machine".to_owned(),
@@ -456,7 +454,6 @@ impl ProjectSettings {
             inherit_host_path: true,
 
             step_timeout_minutes: 15,
-            require_approval_for_ci: true,
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
             sandbox_network: SandboxNetworkPolicy::default(),
             preferred_runner: "Auto".to_owned(),
@@ -778,6 +775,7 @@ mod tests {
             let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
             assert!(settings.auto_reload_workflows);
             settings.auto_reload_workflows = enabled;
+            settings.sandbox_mode = ProjectSandboxMode::ReadOnly;
             settings.step_timeout_minutes = 55;
             settings.max_concurrent_runs = 3;
             settings.max_concurrent_subagents = Some(2);
@@ -803,12 +801,14 @@ mod tests {
             legacy["comment_with_run_summary"] = enabled.into();
             legacy["load_dotenv_local"] = enabled.into();
             legacy["max_loop_attempts"] = 1.into();
+            legacy["require_approval_for_ci"] = enabled.into();
 
             let loaded: ProjectSettings = serde_json::from_value(legacy).unwrap();
             let saved = serde_json::to_value(loaded).unwrap();
             assert!(saved.get("comment_with_run_summary").is_none());
             assert!(saved.get("load_dotenv_local").is_none());
             assert!(saved.get("max_loop_attempts").is_none());
+            assert!(saved.get("require_approval_for_ci").is_none());
             assert_eq!(saved, expected);
             assert_eq!(
                 serde_json::from_value::<ProjectSettings>(saved).unwrap(),

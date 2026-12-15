@@ -2421,8 +2421,6 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     ));
                 }
 
-                let pending_settings = factory_flags::pending_settings();
-
                 let concurrency_card = grouped_card("Concurrency & timeouts")
                     .child(card_divider())
                     .child(runs_at_once_row())
@@ -2463,16 +2461,6 @@ fn agents_and_limits_tab() -> impl IntoElement {
                         ).suffix(minutes()),
                     ));
 
-                let guardrails_card = pending_settings.then(|| dynamic(|| {
-                    let settings = store::active_project_settings();
-                    grouped_card("Guardrails").child(card_divider()).child(toggle_row(
-                        "Require approval before editing CI or deploy config",
-                        "Prompt before agents change workflow pipelines or deployment manifests.",
-                        settings.require_approval_for_ci,
-                        store::toggle_project_require_approval_for_ci,
-                    ))
-                }));
-
                 // The runners on offer stand in for machines, which aren't ready yet.
                 let machines = factory_flags::machines();
                 let mut sandbox_card = grouped_card(if machines {
@@ -2502,21 +2490,13 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     ));
                 }
 
-                let mut section = view()
+                view()
                     .gap(px(18.0))
                     .child(section_heading(
                         "Agents & limits",
-                        if pending_settings {
-                            "Concurrency caps, timeouts, guardrails, and sandbox permissions for this project."
-                        } else {
-                            "Concurrency caps, timeouts, and sandbox permissions for this project."
-                        },
+                        "Concurrency caps, timeouts, and sandbox permissions for this project.",
                     ))
-                    .child(concurrency_card);
-                if let Some(guardrails_card) = guardrails_card {
-                    section = section.child(guardrails_card);
-                }
-                section
+                    .child(concurrency_card)
                     .child(sandbox_card)
                     .child(network_card)
                     .child(settings_messages_strip())
