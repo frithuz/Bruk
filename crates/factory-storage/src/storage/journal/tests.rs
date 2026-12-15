@@ -57,6 +57,83 @@ fn events(event: &str) -> Vec<String> {
 }
 
 #[test]
+fn only_settled_attempts_can_pause_and_the_pause_can_take_an_answer_or_stop() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db
+        .register_project("api", "/work/api", "main", "")
+        .unwrap()
+        .id;
+    let store = JournalStore::new(Arc::new(Mutex::new(db)), project);
+    let read = || {
+        ProjectDatabase::open(&path)
+            .unwrap()
+            .workflow_journal(project, "run")
+            .unwrap()
+            .unwrap()
+    };
+    let session = launch();
+    let mut host = HostState::default();
+    let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    let post = session
+        .execution
+        .pending()
+        .iter()
+        .find(|w| w.src == "bruk.comment")
+        .unwrap();
+    let gate = session
+        .execution
+        .pending()
+        .iter()
+        .find_map(|w| w.gate_id())
+        .unwrap();
+    journal
+        .dispatch(
+            &session,
+            &host,
+            &post.id,
+            Destination::local(post).unwrap(),
+            &store,
+            &[],
+        )
+        .unwrap();
+    assert!(
+        journal
+            .commit(&session, &host, Phase::Paused, &store, &[])
+            .is_err()
+    );
+    assert_eq!(read().issued().len(), 1);
+    journal.undispatched(&post.id);
+    host.buffered
+        .push((post.id.clone(), Ok(json!({"exit_code":0}))));
+    journal
+        .commit(&session, &host, Phase::Paused, &store, &events("paused"))
+        .unwrap();
+    let mut reopened = read();
+    assert_eq!(reopened.phase(), Phase::Paused);
+    assert_eq!(reopened.checkpoint().host(), &host);
+    assert!(
+        reopened
+            .dispatch(
+                &session,
+                &host,
+                &post.id,
+                Destination::local(post).unwrap(),
+                &store,
+                &[]
+            )
+            .is_err()
+    );
+    let answer = GateAnswer::Approve { note: None };
+    let answered = reopened.answering(&gate, &answer).unwrap();
+    store.commit(&answered, &[]).unwrap();
+    assert_eq!(read().checkpoint().host().gate_answers[&gate], answer);
+    read().stop_held(&store, &events("stopped")).unwrap();
+    assert_eq!(read().phase(), Phase::Stopped);
+}
+
+#[test]
 fn events_and_results_commit_once_even_when_an_event_write_fails() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("bruk.db");

@@ -321,7 +321,7 @@ impl Journal {
     }
 
     pub fn stop_held(&mut self, store: &dyn Store, events: &[String]) -> Result<(), String> {
-        if self.phase != Phase::Held {
+        if !self.phase.is_held() {
             return Err("This run is no longer held".into());
         }
         self.stop_saved(store, events)

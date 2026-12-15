@@ -173,6 +173,7 @@ fn project_saved(
             *result = Some(journal);
             return Ok(true);
         }
+        Phase::Paused => RunExecutionState::Paused,
         Phase::Held => host.held_reason.ok_or("Missing hold reason")?,
         Phase::Completed => RunExecutionState::Succeeded,
         Phase::Failed => RunExecutionState::Failed,

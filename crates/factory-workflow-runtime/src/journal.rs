@@ -25,12 +25,18 @@ pub enum Phase {
     Running,
     Interrupted,
     Held,
+    /// All workers have settled. Only an explicit resume may dispatch again.
+    Paused,
     Completed,
     Failed,
     Stopped,
 }
 
 impl Phase {
+    pub fn is_held(self) -> bool {
+        matches!(self, Self::Held | Self::Paused)
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Stopped)
     }
@@ -189,6 +195,7 @@ impl Journal {
         if self.revision == 0 || self.checksum != self.digest()? {
             return Err("Damaged run journal".into());
         }
+        self.check_pause()?;
         let mut seen = BTreeSet::new();
         let history = self.checkpoint.state().snapshot.history();
         for request in &self.issued {
@@ -319,7 +326,7 @@ impl Journal {
     /// Taking an answer does not release the hold or re-enter the machine.
     pub fn answering(&self, key: &str, answer: &GateAnswer) -> Result<Self, String> {
         self.verify()?;
-        if self.phase != Phase::Held {
+        if !self.phase.is_held() {
             return Err("This run is no longer held".into());
         }
         let mut next = self.clone();
@@ -327,7 +334,15 @@ impl Journal {
         next.seal()
     }
 
+    fn check_pause(&self) -> Result<(), String> {
+        if self.phase == Phase::Paused && !self.issued.is_empty() {
+            return Err("Cannot pause with an operation still outstanding".into());
+        }
+        Ok(())
+    }
+
     fn seal(mut self) -> Result<Self, String> {
+        self.check_pause()?;
         self.revision = self.revision.checked_add(1).ok_or("Invalid run revision")?;
         self.checksum = self.digest()?;
         Ok(self)
