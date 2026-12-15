@@ -851,7 +851,7 @@ fn launch_sync(job: SyncJob) {
                         queues().update(|queues| {
                             project_settings().update(|settings_state| {
                                 queues.syncing.remove(&key);
-                                if core.demo_mode {
+                                if core.pause.blocked() || core.demo_mode {
                                     return;
                                 }
                                 // The picker can change while the request is in flight.

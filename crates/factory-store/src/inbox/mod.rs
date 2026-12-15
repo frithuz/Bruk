@@ -103,7 +103,9 @@ pub(crate) fn draft_defaults_for_selection(
 }
 
 pub fn inbox_state() -> InboxState {
-    inbox().with(|s| s.inbox.clone())
+    let mut state = inbox().with(|s| s.inbox.clone());
+    state.all_agents_paused = core().with(|c| c.pause.confirmed());
+    state
 }
 
 pub fn pending_inbox_count() -> usize {
@@ -824,29 +826,6 @@ pub fn inbox_open_selected_run() {
         })
     });
     main_window().focus();
-}
-
-/// Marks every agent paused or resumed. Nothing stops the agents yet, so this does nothing
-/// unless the `run-pause` build flag is on.
-pub fn toggle_pause_all_agents() {
-    if !factory_flags::run_pause() {
-        return;
-    }
-    batch(|| {
-        shell().update(|shell| {
-            inbox().update(|inbox| {
-                let paused = inbox.inbox.toggle_pause_all_agents();
-                log::info!(target: "bruk::inbox", "inbox.pause_all_agents paused={paused}");
-                let msg = if paused {
-                    "Paused all active agents".to_owned()
-                } else {
-                    "Resumed all active agents".to_owned()
-                };
-                inbox.inbox_feedback = Some(msg.clone());
-                shell.status_message = Some(msg);
-            })
-        })
-    });
 }
 
 pub fn toggle_snooze_notifications() {

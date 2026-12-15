@@ -1583,6 +1583,7 @@ fn start_machine(
                         clean_up_finished_run_worktree(&run_id, checkout, ssh_auth_sock.clone())
                             .await;
                     }
+                    crate::pause::resume_waiting();
                     return;
                 }
             }

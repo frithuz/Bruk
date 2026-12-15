@@ -147,7 +147,7 @@ impl RunExecutionState {
         let going = matches!(self, State::Running | State::WaitingForSetup);
         let active = live || matches!(self, State::Pausing | State::Resuming);
         let next = match event {
-            Event::PauseRequested if live => Some(State::Pausing),
+            Event::PauseRequested if live || self == State::Resuming => Some(State::Pausing),
             Event::ResumeRequested if self == State::Paused => Some(State::Resuming),
             Event::Interrupted if active || self == State::Interrupted => Some(State::Interrupted),
             Event::Recovered if self == State::Interrupted => Some(State::Running),
@@ -280,7 +280,7 @@ mod tests {
     fn expected(event: E) -> [Option<S>; 15] {
         match event {
             // Running, setup, approval, terminal, holds, interrupted, paused, pausing, resuming.
-            E::PauseRequested => [PG, PG, PG, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::PauseRequested => [PG, PG, PG, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, PG],
             E::ResumeRequested => [NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, RE, NO, NO],
             E::Held(RunHold::Operator) => {
                 [PA, PA, PA, NO, NO, PA, PA, PA, PA, PA, PA, NO, PA, PA, PA]

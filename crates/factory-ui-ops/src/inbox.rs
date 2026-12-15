@@ -45,6 +45,17 @@ pub fn inbox_view() -> impl IntoElement {
         .min_h(px(0.0))
         .bg(palette::canvas_bg())
         .text_color(palette::text_primary())
+        .child(when(
+            || store::work_pause_message().is_some(),
+            || {
+                text(|| store::work_pause_message().unwrap_or_default())
+                    .test_id("work-pause-message")
+                    .text_color(palette::pill_warning_text())
+                    .bg(palette::pill_warning_bg())
+                    .px(px(16.0))
+                    .py(px(8.0))
+            },
+        ))
         .child(factory_ui_common::split::with_list(
             "Inbox list width",
             inbox_master_list(),
@@ -125,16 +136,9 @@ fn inbox_filter_segment(filter: InboxFilter) -> impl IntoElement {
 fn pause_all_agents_button() -> impl IntoElement {
     button()
         .test_id("inbox-pause-all")
-        .accessibility_label(move || {
-            Some(SharedString::from(
-                if store::inbox_state().all_agents_paused {
-                    "Resume All Agents"
-                } else {
-                    "Pause All Agents"
-                },
-            ))
-        })
-        .on_press(store::toggle_pause_all_agents)
+        .accessibility_label(|| Some(SharedString::from(store::work_pause_label())))
+        .disabled(|| store::work_pause_label() == "Pausing…")
+        .on_press(store::toggle_pause_all_work)
         .h(px(30.0))
         .px(px(12.0))
         .rounded(px(8.0))
@@ -166,22 +170,16 @@ fn pause_all_agents_button() -> impl IntoElement {
             }
         }))
         .child(
-            text(move || {
-                if store::inbox_state().all_agents_paused {
-                    "Resume All Agents".to_owned()
-                } else {
-                    "Pause All Agents".to_owned()
-                }
-            })
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || {
-                if store::inbox_state().all_agents_paused {
-                    palette::pill_warning_text()
-                } else {
-                    palette::text_primary()
-                }
-            }),
+            text(|| store::work_pause_label().to_owned())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if store::inbox_state().all_agents_paused {
+                        palette::pill_warning_text()
+                    } else {
+                        palette::text_primary()
+                    }
+                }),
         )
 }
 

@@ -63,7 +63,8 @@ pub struct TraySnapshot {
     pub pending_count: usize,
     pub any_overdue: bool,
     pub active_agents: u32,
-    pub all_agents_paused: bool,
+    pub pause_label: &'static str,
+    pub pause_message: Option<String>,
     pub snoozed_minutes: Option<u32>,
 }
 
@@ -74,15 +75,16 @@ impl TraySnapshot {
             pending_count: inbox.pending_count(),
             any_overdue: inbox.any_overdue(),
             active_agents: inbox.active_agents_count,
-            all_agents_paused: inbox.all_agents_paused,
+            pause_label: store::work_pause_label(),
+            pause_message: store::work_pause_message(),
             snoozed_minutes: inbox.notifications_snoozed_minutes,
         }
     }
 
     pub fn tooltip(&self) -> String {
         if self.pending_count == 0 {
-            if self.all_agents_paused {
-                "Bruk — All caught up · Agents paused".to_owned()
+            if let Some(message) = &self.pause_message {
+                format!("Bruk — {message}")
             } else if self.active_agents == 0 {
                 "Bruk — All caught up · Idle".to_owned()
             } else {
@@ -92,8 +94,8 @@ impl TraySnapshot {
                 )
             }
         } else {
-            let status = if self.all_agents_paused {
-                "Agents paused".to_owned()
+            let status = if let Some(message) = &self.pause_message {
+                message.clone()
             } else {
                 format!("{} agents working", self.active_agents)
             };
@@ -167,14 +169,12 @@ fn tray_menu_items(snap: &TraySnapshot) -> Vec<MenuItem> {
             .shortcut("mod+i")
             .on_select(store::open_inbox),
     ];
-    // Pausing all agents only changes what the Inbox and menu bar show so far.
     if factory_flags::run_pause() {
-        let pause_label = if snap.all_agents_paused {
-            "Resume All Agents"
-        } else {
-            "Pause All Agents"
-        };
-        items.push(MenuItem::new(pause_label).on_select(store::toggle_pause_all_agents));
+        items.push(
+            MenuItem::new(snap.pause_label)
+                .disabled(snap.pause_label == "Pausing…")
+                .on_select(store::toggle_pause_all_work),
+        );
     }
     items.extend([
         MenuItem::new(snooze_label).on_select(store::toggle_snooze_notifications),
@@ -210,7 +210,7 @@ fn popover_height_for_count(pending_count: usize) -> f32 {
     POPOVER_HEADER_HEIGHT + body + popover_footer_height()
 }
 
-/// The footer's height, less the Pause All Agents row when the `run-pause` flag hides it.
+/// The footer's height, less the Pause All Work row when the `run-pause` flag hides it.
 fn popover_footer_height() -> f32 {
     if factory_flags::run_pause() {
         POPOVER_FOOTER_HEIGHT
@@ -347,15 +347,20 @@ fn popover_header() -> impl IntoElement {
             .text_color(palette::text_primary()),
         )
         .child(
-            text(move || store::inbox_state().menubar_agents_status())
-                .text_size(px(11.5))
-                .text_color(move || {
-                    if store::inbox_state().all_agents_paused {
-                        palette::warning_text()
-                    } else {
-                        palette::text_muted()
-                    }
-                }),
+            text(move || {
+                store::work_pause_message()
+                    .unwrap_or_else(|| store::inbox_state().menubar_agents_status())
+            })
+            .flex_shrink(1.0)
+            .truncate()
+            .text_size(px(11.5))
+            .text_color(move || {
+                if store::inbox_state().all_agents_paused {
+                    palette::warning_text()
+                } else {
+                    palette::text_muted()
+                }
+            }),
         )
 }
 
@@ -535,8 +540,9 @@ fn popover_request_row(req: &AttentionRequest) -> impl IntoElement {
 fn popover_pause_agents_button() -> impl IntoElement {
     button()
         .test_id("menubar-pause-agents")
-        .accessibility_label("Pause All Agents")
-        .on_press(store::toggle_pause_all_agents)
+        .accessibility_label(|| Some(SharedString::from(store::work_pause_label())))
+        .disabled(|| store::work_pause_label() == "Pausing…")
+        .on_press(store::toggle_pause_all_work)
         .w_full()
         .h(px(30.0))
         .px(px(10.0))
@@ -547,16 +553,10 @@ fn popover_pause_agents_button() -> impl IntoElement {
         .hover(|s| s.bg(palette::sidebar_hover_bg()))
         .active(|s| s.opacity(0.8))
         .child(
-            text(move || {
-                if store::inbox_state().all_agents_paused {
-                    "Resume All Agents".to_owned()
-                } else {
-                    "Pause All Agents".to_owned()
-                }
-            })
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette::text_primary()),
+            text(|| store::work_pause_label().to_owned())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_primary()),
         )
 }
 
@@ -640,7 +640,8 @@ mod tests {
             pending_count: 5,
             any_overdue: true,
             active_agents: 3,
-            all_agents_paused: false,
+            pause_label: "Pause All Work",
+            pause_message: None,
             snoozed_minutes: None,
         };
         let runs = overdue.title_runs();
@@ -674,7 +675,8 @@ mod tests {
             pending_count: 0,
             any_overdue: false,
             active_agents: 0,
-            all_agents_paused: false,
+            pause_label: "Pause All Work",
+            pause_message: None,
             snoozed_minutes: None,
         };
         assert_eq!(empty.icon_svg(), TRAY_ICON_IDLE_SVG);
@@ -693,12 +695,13 @@ mod tests {
             pending_count: 0,
             any_overdue: false,
             active_agents: 0,
-            all_agents_paused: false,
+            pause_label: "Pause All Work",
+            pause_message: None,
             snoozed_minutes: None,
         };
         let menu = format!("{:?}", tray_menu_items(&snap));
         assert_eq!(
-            menu.contains("Pause All Agents"),
+            menu.contains("Pause All Work"),
             factory_flags::run_pause(),
             "{menu}"
         );

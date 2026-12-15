@@ -1451,6 +1451,9 @@ impl WorkflowRunViewData {
 
     /// A request leaves every worker row alone until the runner reports back.
     pub fn toggle_pause(&mut self) -> bool {
+        if self.execution_state == RunExecutionState::Resuming {
+            return false;
+        }
         let event = if self.execution_state == RunExecutionState::Paused {
             RunStatusEvent::ResumeRequested
         } else {

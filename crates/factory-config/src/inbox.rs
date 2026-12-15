@@ -940,7 +940,7 @@ impl InboxState {
             return "No waiting requests · Idle".to_owned();
         }
         let agents_part = if self.all_agents_paused {
-            "agents paused".to_owned()
+            "work paused".to_owned()
         } else {
             format!("{} still working", self.active_agents_count)
         };
@@ -960,7 +960,7 @@ impl InboxState {
     /// Right-hand status shown in the menu bar popover header.
     pub fn menubar_agents_status(&self) -> String {
         if self.all_agents_paused {
-            "Agents paused".to_owned()
+            "Work paused".to_owned()
         } else if self.active_agents_count == 0 {
             "No active agents".to_owned()
         } else if self.active_agents_count == 1 {
@@ -1176,11 +1176,6 @@ impl InboxState {
             self.resolve_request(id, "Fixed".to_owned(), None);
         }
         ids
-    }
-
-    pub fn toggle_pause_all_agents(&mut self) -> bool {
-        self.all_agents_paused = !self.all_agents_paused;
-        self.all_agents_paused
     }
 
     pub fn toggle_snooze_notifications(&mut self) -> Option<u32> {
@@ -1583,9 +1578,9 @@ mod tests {
     fn pause_and_snooze_toggle_cleanly() {
         let mut state = InboxState::sample();
         assert!(!state.all_agents_paused);
-        assert!(state.toggle_pause_all_agents());
-        assert!(state.header_subtitle().contains("agents paused"));
-        assert_eq!(state.menubar_agents_status(), "Agents paused");
+        state.all_agents_paused = true;
+        assert!(state.header_subtitle().contains("work paused"));
+        assert_eq!(state.menubar_agents_status(), "Work paused");
 
         assert_eq!(state.notifications_snoozed_minutes, None);
         assert_eq!(state.toggle_snooze_notifications(), Some(60));

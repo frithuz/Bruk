@@ -33,6 +33,7 @@ mod module_pages;
 mod module_picker;
 mod module_views;
 mod pause;
+pub use pause::{toggle_pause_all_work, work_pause_label, work_pause_message};
 mod preferences;
 mod project_settings;
 mod projects;
@@ -148,7 +149,7 @@ pub use inbox::{
     set_inbox_always_allow_pattern, set_inbox_edited_command, set_inbox_filter,
     set_inbox_note_draft, set_inbox_question_choice, toggle_inbox_always_allow_open,
     toggle_inbox_answered_expanded, toggle_inbox_editing_command, toggle_inbox_waiting_rules,
-    toggle_pause_all_agents, toggle_snooze_notifications,
+    toggle_snooze_notifications,
 };
 pub use issue_sources::{
     IssueSourceInfo, IssueSourcePage, ensure_issue_source_page, issue_source, issue_source_name,

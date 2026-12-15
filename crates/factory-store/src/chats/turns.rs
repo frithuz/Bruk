@@ -853,7 +853,12 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
             }
             turn_over(&chat_id, ended);
             // Messages sent while it replied that the agent didn't take mid-turn: the next turn.
-            send_messages_left_for_next_turn(&chat_id, control.take_messages());
+            let messages = control.take_messages();
+            if crate::pause::blocked() && ended == Some(ChatSessionStatus::Idle) {
+                crate::pause::defer_messages(&chat_id, messages);
+            } else {
+                send_messages_left_for_next_turn(&chat_id, messages);
+            }
         });
     });
 }
