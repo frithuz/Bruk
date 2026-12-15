@@ -14,7 +14,6 @@ test = false
 machines = ["factory-app/machines"]
 pending-settings = ["factory-app/pending-settings"]
 run-pause = ["factory-app/run-pause"]
-workflow-overview-actions = ["factory-app/workflow-overview-actions"]
 unreleased = ["factory-app/unreleased"]
 
 [dependencies]

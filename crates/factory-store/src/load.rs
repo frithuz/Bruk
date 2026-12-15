@@ -868,8 +868,6 @@ impl AppState {
                 workflows_selected_id,
                 workflows_inspector_visible: true,
                 workflows_new_drawer_open: false,
-                workflows_import_drawer_open: false,
-                workflows_editing_selected: false,
                 workflows_run_open: false,
             },
             editors: WorkflowEditors {

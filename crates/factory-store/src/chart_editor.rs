@@ -6,8 +6,8 @@ use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
 use factory_module_api::definitions::DefinitionKind;
 use factory_workflows::{
-    AgentModels, ClaudeBrukDenials, ClaudeRepositoryHooks, DefinitionOrigin, DiagnosticSeverity,
-    NodePath,
+    AgentModels, BrukCatalog, ClaudeBrukDenials, ClaudeRepositoryHooks, DefinitionOrigin,
+    DiagnosticSeverity, NodePath,
     chart::{Diagnostic, ExportFormat, diagram::Diagram, editor::Editor},
     claude_bruk_denial_warning, claude_hook_warning,
     run_hold::visit_agent_steps,
@@ -98,10 +98,7 @@ pub fn open(id: &str) {
     let catalog = active_chart_catalog();
     let project = core().with_untracked(|core| core.selected_project_name());
     let key = (project, id.to_owned());
-    let keep = global::<Fields>().with_untracked(|f| f.0.get(&key).is_some_and(|m| !m.is_empty()))
-        || global::<Sessions>()
-            .with_untracked(|s| s.sessions.get(&key).is_some_and(|s| s.editor.dirty()));
-    if !keep {
+    if !has_edits(&key.0, &key.1) {
         let Some(entry) = catalog.workflow(id) else {
             shell().update(|s| s.status_message = Some(format!("Could not open workflow ‘{id}’")));
             return;
@@ -136,6 +133,13 @@ pub fn open(id: &str) {
             s.status_message = None;
         });
     });
+}
+
+pub(crate) fn has_edits(project: &str, id: &str) -> bool {
+    let key = (project.to_owned(), id.to_owned());
+    global::<Fields>().with_untracked(|f| f.0.get(&key).is_some_and(|m| !m.is_empty()))
+        || global::<Sessions>()
+            .with_untracked(|s| s.sessions.get(&key).is_some_and(|s| s.editor.dirty()))
 }
 
 pub fn pending() -> bool {
@@ -221,7 +225,6 @@ fn apply_fields(editor: &mut Editor, key: &Key) -> Result<(), Diagnostic> {
 
 /// Export a copy so even cancelling the dialog leaves the buffer and undo stack alone.
 pub fn export_json(format: ExportFormat) {
-    use nsh_core::file_dialog::{FileFilter, SaveDialog};
     let Some(mut session) = active() else { return };
     let key = key();
     let result =
@@ -248,28 +251,42 @@ pub fn export_json(format: ExportFormat) {
             }
         }
     };
+    choose_export(value, name, "Export workflow JSON", report);
+}
+
+pub(crate) fn choose_export(
+    value: serde_json::Value,
+    name: String,
+    title: &str,
+    report: impl FnOnce(String) + 'static,
+) {
+    use nsh_core::file_dialog::{FileFilter, SaveDialog};
     let answer = pick_save_path(
         SaveDialog::new()
+            .title(title)
             .file_name(name)
             .filter(FileFilter::new("JSON", ["json"]))
             .button_label("Export"),
     );
-    spawn(async move {
-        let path = match answer.await {
-            Ok(Some(path)) => path,
-            Ok(None) => return,
-            Err(err) => return report(format!("Cannot choose an export file. {err}")),
-        };
-        crate::jobs::run_in_background(
-            "exporting workflow JSON",
-            move || write_export(&path, &value),
-            move |result| {
-                report(match crate::jobs::flatten_worker_result(result) {
-                    Ok(()) => "Exported workflow JSON".to_owned(),
-                    Err(err) => format!("Cannot export workflow. {err}"),
-                })
-            },
-        );
+    // The inspector menu unmounts as soon as Export is chosen.
+    Owner::detached().run(|| {
+        spawn(async move {
+            let path = match answer.await {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(err) => return report(format!("Cannot choose an export file. {err}")),
+            };
+            crate::jobs::run_in_background(
+                "exporting workflow JSON",
+                move || write_export(&path, &value),
+                move |result| {
+                    report(match crate::jobs::flatten_worker_result(result) {
+                        Ok(()) => "Exported workflow JSON".to_owned(),
+                        Err(err) => format!("Cannot export workflow. {err}"),
+                    })
+                },
+            );
+        })
     });
 }
 
@@ -419,7 +436,11 @@ fn agent_models(core: &Core, project: &str) -> AgentModels {
 
 /// The machine registry validates operation shapes. Provider checks need the
 /// current project's installed agents, settings and model inventory as well.
-fn project_notices(project: &str, editor: &Editor) -> (Vec<String>, Vec<String>) {
+fn project_notices(
+    project: &str,
+    editor: &Editor,
+    catalog: &BrukCatalog,
+) -> (Vec<String>, Vec<String>) {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let Some(origin) = editor.origin().cloned() else {
@@ -430,9 +451,8 @@ fn project_notices(project: &str, editor: &Editor) -> (Vec<String>, Vec<String>)
         if core.demo_mode {
             return;
         }
-        let catalog = workflows().with_untracked(|w| w.active_catalog_clone(core));
         let models = agent_models(core, project);
-        visit_agent_steps(&workflow, &catalog, &mut |step| {
+        visit_agent_steps(&workflow, catalog, &mut |step| {
             for skill in &step.skills {
                 if catalog.resolve_skill(skill).is_none() {
                     errors.push(format!("Step '{}': unknown skill '{skill}'.", step.name));
@@ -443,6 +463,13 @@ fn project_notices(project: &str, editor: &Editor) -> (Vec<String>, Vec<String>)
             };
             match catalog.resolve_agent(reference) {
                 Ok(agent) => {
+                    for skill in &agent.skills {
+                        if catalog.resolve_skill(skill).is_none() {
+                            errors.push(format!(
+                                "Agent '{reference}' requires unknown skill '{skill}'."
+                            ));
+                        }
+                    }
                     for notice in &agent.notices {
                         warnings.push(format!("Step '{}': {notice}", step.name));
                     }
@@ -465,14 +492,14 @@ fn project_notices(project: &str, editor: &Editor) -> (Vec<String>, Vec<String>)
         if let Some(root) = core.project_root_by_name(project) {
             warnings.extend(claude_hook_warning(
                 &workflow,
-                &catalog,
+                catalog,
                 &models,
                 project_sandbox_mode(project),
                 &ClaudeRepositoryHooks::read(&root),
             ));
             warnings.extend(claude_bruk_denial_warning(
                 &workflow,
-                &catalog,
+                catalog,
                 &models,
                 &ClaudeBrukDenials::read(&root),
             ));
@@ -482,19 +509,25 @@ fn project_notices(project: &str, editor: &Editor) -> (Vec<String>, Vec<String>)
 }
 
 pub fn validate() {
-    let catalog = active_chart_catalog();
     let key = key();
+    let catalog = core().with_untracked(|core| {
+        core.project_root_by_name(&key.0)
+            .filter(|_| !core.demo_mode)
+            .map_or_else(crate::host::builtin_catalog, |root| {
+                crate::host::load_catalog(&root)
+            })
+    });
     update(|s| {
         if !commit(s, &key) {
             return;
         }
-        s.editor.revalidate(&catalog.registry);
+        s.editor.revalidate(&catalog.charts.registry);
         s.refresh();
         if let Some(problem) = intake_problem(&key.0, &s.editor) {
             s.message = Some(problem);
             return;
         }
-        let (errors, warnings) = project_notices(&key.0, &s.editor);
+        let (errors, warnings) = project_notices(&key.0, &s.editor, &catalog);
         let n_errors = s.editor.errors().len() + errors.len();
         let n_warnings = s.editor.warnings().len() + warnings.len();
         let mut lines = vec![format!(
@@ -510,9 +543,48 @@ pub fn validate() {
     });
 }
 
+/// Unresolved references are repairable in a draft. Publication and the
+/// editor's Save use the same project checks and source revision guard.
+pub(crate) fn save_workflow(
+    project: &str,
+    root: &std::path::Path,
+    catalog: &BrukCatalog,
+    editor: &mut Editor,
+) -> Result<std::path::PathBuf, String> {
+    if !editor.document().metadata().draft {
+        if let Some(problem) = intake_problem(project, editor) {
+            return Err(problem);
+        }
+        if let Some(problem) = project_notices(project, editor, catalog)
+            .0
+            .into_iter()
+            .next()
+        {
+            return Err(problem);
+        }
+    }
+    editor
+        .save(root, &catalog.charts, DefinitionKind::Workflow)
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn draft_problem(project: &str, catalog: &BrukCatalog, id: &str) -> Option<String> {
+    let entry = catalog.charts.workflow(id)?;
+    let editor = Editor::open(entry, &catalog.charts.registry);
+    editor
+        .errors()
+        .first()
+        .map(ToString::to_string)
+        .or_else(|| {
+            project_notices(project, &editor, catalog)
+                .0
+                .into_iter()
+                .next()
+        })
+}
+
 pub fn save() {
     let key = key();
-    let catalog = active_chart_catalog();
     let project = &key.0;
     let root = core().with_untracked(|c| c.project_root_by_name(project));
     let mut saved = false;
@@ -532,14 +604,20 @@ pub fn save() {
                     Some("Keep the workflow ID unchanged when editing a saved workflow".into());
                 return;
             }
-            if let Some(problem) = intake_problem(project, &s.editor) {
-                s.message = Some(problem);
-                return;
-            }
-            match s.editor.save(&root, &catalog, DefinitionKind::Workflow) {
+            let catalog = crate::host::load_catalog(&root);
+            match save_workflow(project, &root, &catalog, &mut s.editor) {
                 Ok(path) => {
                     s.external_source = None;
-                    s.message = Some(format!("Saved {}", path.display()));
+                    let doc = s.editor.document();
+                    let mut message = format!("Saved {}", path.display());
+                    if let Some(original) = catalog.resolve_workflow(doc.id())
+                        && original.name != doc.metadata().name
+                        && let Err(err) =
+                            crate::project_settings::keep_workflow_assignments(&catalog, doc.id())
+                    {
+                        message.push_str(&format!("\n{err}"));
+                    }
+                    s.message = Some(message);
                     if let Some(id) = core().with_untracked(|c| c.project_id_by_name(project)) {
                         s.picks.saved(s.editor.document().machine(), id, &key.1);
                     }

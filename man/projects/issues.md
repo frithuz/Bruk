@@ -93,7 +93,9 @@ access to comment or change labels and status, including on pull requests from f
   required input needs a default (see [Inputs](definitions.md#inputs)). Project Settings and
   **Validate** flag incompatible workflows. Their items wait in Ready for agents as
   **Can't take issues** or **Can't take pull requests**. A workflow that's switched off shows
-  **Off**. For these and [held-back workflows](../workflows/held-runs.md#held-back-workflows),
+  **Off**. Moving a workflow to **Draft** keeps the assignment and pauses new starts
+  until you [publish it](../workflows/README.md#duplicating-and-publishing).
+  For these and [held-back workflows](../workflows/held-runs.md#held-back-workflows),
   **Start Now** is unavailable and the item's inspector says why.
 - For pull request intakes, **Checkout retries** (0–5, default 3) counts extra attempts to
   fetch and check out the pull request. Set it to 0 for just the first attempt. **Retry delay**

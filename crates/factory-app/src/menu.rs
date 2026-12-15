@@ -218,19 +218,15 @@ fn file_menu(snapshot: &MenuSnapshot) -> MenuItem {
             .on_select(open_project_dialog),
         recent_menu,
         MenuItem::separator(),
+        MenuItem::new("Import Workflow…")
+            .disabled(snapshot.demo_mode || !snapshot.has_selected_project)
+            .on_select(open_import_workflow),
+        MenuItem::new("Export Workflow…")
+            .shortcut("mod+shift+e")
+            .disabled(snapshot.demo_mode || !snapshot.on_workflows)
+            .on_select(store::export_selected_overview_workflow),
+        MenuItem::separator(),
     ];
-    if factory_flags::workflow_overview_actions() {
-        items.extend([
-            MenuItem::new("Import Workflow…")
-                .disabled(!snapshot.has_projects)
-                .on_select(open_import_workflow),
-            MenuItem::new("Export Workflow…")
-                .shortcut("mod+shift+e")
-                .disabled(!snapshot.on_workflows)
-                .on_select(store::export_selected_overview_workflow),
-            MenuItem::separator(),
-        ]);
-    }
     // Use `on_select` instead of `MenuRole::Close` so `MenuItem::window_menu`
     // binds AppKit's `windowsMenu` to the `Window` submenu rather than `File`.
     items.push(
@@ -369,22 +365,16 @@ fn workflow_menu(snapshot: &MenuSnapshot) -> MenuItem {
             .disabled(!snapshot.on_workflow_editor)
             .on_select(store::chart_editor::validate),
         MenuItem::separator(),
-    ];
-    if factory_flags::workflow_overview_actions() {
-        items.push(
-            MenuItem::new("Duplicate")
-                .disabled(!snapshot.on_workflows)
-                .on_select(store::duplicate_selected_overview_workflow),
-        );
-    }
-    items.extend([
+        MenuItem::new("Duplicate")
+            .disabled(snapshot.demo_mode || !snapshot.on_workflows)
+            .on_select(store::duplicate_selected_overview_workflow),
         MenuItem::new("Undo Workflow Edit")
             .disabled(!snapshot.on_workflow_editor)
             .on_select(store::chart_editor::undo),
         MenuItem::new("Redo Workflow Edit")
             .disabled(!snapshot.on_workflow_editor)
             .on_select(store::chart_editor::redo),
-    ]);
+    ];
     items.extend(from_modules_group(snapshot, ModuleMenu::Workflow));
     MenuItem::submenu("Workflow", items)
 }
@@ -699,7 +689,7 @@ pub(crate) fn open_new_chat() {
 }
 
 fn open_import_workflow() {
-    store::open_import_workflow_drawer();
+    store::import_overview_workflow();
     main_window().focus();
 }
 
@@ -923,7 +913,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pause_and_workflow_file_actions_follow_their_build_flags() {
+    fn only_pause_is_gated_in_the_run_and_workflow_menus() {
         let mut snap = sample_snapshot();
         snap.on_workflows = true;
 
@@ -931,26 +921,13 @@ pub(crate) mod tests {
         assert_eq!(run.contains("Pause"), factory_flags::run_pause(), "{run}");
         assert!(run.contains("Stop"));
 
-        let overview_actions = factory_flags::workflow_overview_actions();
         let file = format!("{:?}", file_menu(&snap));
-        assert_eq!(
-            file.contains("Import Workflow…"),
-            overview_actions,
-            "{file}"
-        );
-        assert_eq!(
-            file.contains("Export Workflow…"),
-            overview_actions,
-            "{file}"
-        );
+        assert!(file.contains("Import Workflow…"));
+        assert!(file.contains("Export Workflow…"));
         assert!(file.contains("Close Window"));
 
         let workflow = format!("{:?}", workflow_menu(&snap));
-        assert_eq!(
-            workflow.contains("Duplicate"),
-            overview_actions,
-            "{workflow}"
-        );
+        assert!(workflow.contains("Duplicate"));
         for action in [
             "Switch Canvas and YAML",
             "Validate",

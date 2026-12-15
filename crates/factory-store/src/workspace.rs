@@ -46,7 +46,6 @@ use crate::runs::hold::{HeldRuns, held_runs};
 use crate::runs::project_runs::{
     InspectedRun, ProjectRun, ProjectRunKind, SavedRunSteps, SavedRuns, inspect_run, project_runs,
 };
-use crate::runs::spawn::switched_off_message;
 use crate::runs::view::{
     RunViews, approve_run_review_gate, open_workflow_run_by_id, run_views, stop_workflow_run_by_id,
 };
@@ -200,7 +199,7 @@ impl WorkspaceWorkflow {
     /// Why it starts no run because it's switched off, when it is.
     pub fn switched_off_message(&self) -> Option<String> {
         self.switched_off
-            .then(|| switched_off_message(&self.entry.name))
+            .then(|| crate::run_form::entry_blocked_message(&self.entry))
     }
 }
 

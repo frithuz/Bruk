@@ -61,7 +61,8 @@ changes and reapply your edit. A run uses the definition saved at launch, includ
 
 ## Exporting JSON
 
-Open a workflow and choose **Export JSON…** in the editor. Pick a format, then choose where
+To [share the saved workflow](README.md#sharing-a-workflow), export it from the Workflows page.
+For the current editor version, choose **Export JSON…** in the editor. Pick a format, then choose where
 to save the file. The copy includes unsaved edits. Exporting leaves the YAML and the run
 history alone. Bruk never uploads the file.
 

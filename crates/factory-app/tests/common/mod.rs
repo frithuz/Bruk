@@ -19,8 +19,11 @@ use nsh_testing::Headless;
 
 mod app;
 mod layout;
+mod menu;
 pub use app::App;
 pub use factory_store::AppEvent;
+#[allow(unused_imports)]
+pub use menu::ApplicationMenu;
 // Not every test file reads the layout.
 #[allow(unused_imports)]
 pub use layout::{Edges, Layout, text_reading};

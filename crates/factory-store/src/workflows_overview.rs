@@ -1,7 +1,10 @@
 //! The Workflows page of a project: its catalog of workflows, agents, composites and skills, and
 //! creating, importing, editing and deleting workflows.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use factory_modules::HOST_START_LIMIT;
 
@@ -9,7 +12,10 @@ use factory_types::ProjectId;
 use factory_workflows::{
     AgentDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, CompositeDef, DefinitionOrigin,
     ProjectWorkflowsOverview, SkillDef, UnloadedDefinition, WorkflowDef, WorkflowTemplateKind,
-    WorkflowsFilter, WorkflowsSort, sync_project_workflows_from_catalog,
+    WorkflowsFilter, WorkflowsSort,
+    catalog::Entry,
+    chart::{Document, ExportFormat, editor::Editor},
+    sync_project_workflows_from_catalog,
 };
 use nsh_core::prelude::*;
 
@@ -17,7 +23,7 @@ use crate::host::{builtin_catalog, load_catalog, module_host_slot};
 use crate::jobs::run_in_background;
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::run_form::reset_run_form;
-use crate::shell::{ActiveView, open_project_workflow, shell};
+use crate::shell::{ActiveView, open_project_workflow, set_status_message, shell};
 use crate::state::{Core, core, update_app_state};
 use crate::workflow_editor::slugify_workflow_id;
 
@@ -32,8 +38,6 @@ pub(crate) struct Workflows {
     pub(crate) workflows_selected_id: Option<String>,
     pub(crate) workflows_inspector_visible: bool,
     pub(crate) workflows_new_drawer_open: bool,
-    pub(crate) workflows_import_drawer_open: bool,
-    pub(crate) workflows_editing_selected: bool,
     pub(crate) workflows_run_open: bool,
 }
 
@@ -133,6 +137,15 @@ impl Workflows {
                     row.recent_runs = std::mem::take(&mut old.recent_runs);
                     row.last_run_caption = std::mem::take(&mut old.last_run_caption);
                     row.last_run_order = old.last_run_order;
+                    row.median_run_label.clone_from(&old.median_run_label);
+                    row.average_cost_cents = old.average_cost_cents;
+                    if old.is_active_now() {
+                        row.active_runs = old.active_runs;
+                        row.needs_you_runs = old.needs_you_runs;
+                        row.now_label.clone_from(&old.now_label);
+                        row.now_tone = old.now_tone;
+                        overview.running_count += old.active_runs;
+                    }
                 }
             }
         }
@@ -160,8 +173,6 @@ pub fn open_workflows_for_project(id: ProjectId) {
                         workflows.workflows_search.clear();
                         workflows.workflows_filter = WorkflowsFilter::All;
                         workflows.workflows_new_drawer_open = false;
-                        workflows.workflows_import_drawer_open = false;
-                        workflows.workflows_editing_selected = false;
                         workflows.workflows_run_open = false;
                     }
                     workflows.sync_selected_workflow_overview_for_active_project(core);
@@ -185,31 +196,6 @@ pub fn open_new_workflow_drawer() {
                     }
                     shell.active_view = ActiveView::Workflows;
                     workflows.workflows_new_drawer_open = true;
-                    workflows.workflows_import_drawer_open = false;
-                    workflows.sync_selected_workflow_overview_for_active_project(core);
-                })
-            })
-        })
-    });
-}
-
-pub fn open_import_workflow_drawer() {
-    if !factory_flags::workflow_overview_actions() {
-        return;
-    }
-    batch(|| {
-        core().update(|core| {
-            shell().update(|shell| {
-                workflows().update(|workflows| {
-                    if core.selected_project.is_none() {
-                        core.selected_project = core.factory.projects().first().map(|p| p.id);
-                    }
-                    if let Some(pid) = core.selected_project {
-                        shell.expanded_projects.insert(pid);
-                    }
-                    shell.active_view = ActiveView::Workflows;
-                    workflows.workflows_import_drawer_open = true;
-                    workflows.workflows_new_drawer_open = false;
                     workflows.sync_selected_workflow_overview_for_active_project(core);
                 })
             })
@@ -301,7 +287,6 @@ pub fn select_workflow_overview(id: &str) {
     workflows().update(|s| {
         s.workflows_selected_id = Some(id);
         s.workflows_inspector_visible = true;
-        s.workflows_editing_selected = false;
         s.workflows_run_open = false;
     });
 }
@@ -323,41 +308,6 @@ pub fn workflows_new_drawer_open() -> bool {
 pub fn set_workflows_new_drawer_open(open: bool) {
     workflows().update(|s| {
         s.workflows_new_drawer_open = open;
-        if open {
-            s.workflows_import_drawer_open = false;
-        }
-    });
-}
-
-pub fn workflows_import_drawer_open() -> bool {
-    workflows().with(|s| s.workflows_import_drawer_open)
-}
-
-pub fn set_workflows_import_drawer_open(open: bool) {
-    if open && !factory_flags::workflow_overview_actions() {
-        return;
-    }
-    workflows().update(|s| {
-        s.workflows_import_drawer_open = open;
-        if open {
-            s.workflows_new_drawer_open = false;
-        }
-    });
-}
-
-pub fn workflows_editing_selected() -> bool {
-    workflows().with(|s| s.workflows_editing_selected)
-}
-
-pub fn set_workflows_editing_selected(editing: bool) {
-    if editing && !factory_flags::workflow_overview_actions() {
-        return;
-    }
-    workflows().update(|s| {
-        s.workflows_editing_selected = editing;
-        if editing {
-            s.workflows_run_open = false;
-        }
     });
 }
 
@@ -387,7 +337,6 @@ pub fn open_workflows_run_form(workflow_id: &str) {
             s.workflows_selected_id = Some(id);
             s.workflows_inspector_visible = true;
             s.workflows_run_open = true;
-            s.workflows_editing_selected = false;
         });
     });
 }
@@ -737,7 +686,6 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                                     workflows.workflows_selected_id = Some(wf.id.clone());
                                     workflows.workflows_filter = WorkflowsFilter::All;
                                     workflows.workflows_search.clear();
-                                    workflows.workflows_editing_selected = false;
                                     workflows.workflows_run_open = false;
                                     shell.status_message = Some(format!(
                                         "Created '{}' in .agents/bruk/workflows/{}.yaml",
@@ -760,7 +708,6 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                         workflows.workflows_selected_id = Some(id);
                         workflows.workflows_filter = WorkflowsFilter::All;
                         workflows.workflows_search.clear();
-                        workflows.workflows_editing_selected = false;
                         workflows.workflows_run_open = false;
                         shell.status_message = Some(format!(
                             "Created draft workflow '{display_name}' from template"
@@ -772,202 +719,207 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
     });
 }
 
-/// Adds a workflow to the overview kept in memory (nothing is read from or written to disk yet),
-/// so it does nothing unless the `workflow-overview-actions` build flag is on.
-pub fn import_overview_workflow(file_path: &str) -> bool {
-    if !factory_flags::workflow_overview_actions() {
-        return false;
-    }
-    let mut imported = false;
-    let path_owned = file_path.to_owned();
-    batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                workflows().update(|workflows| {
-                    let project = core.selected_project_name();
-                    let overview = workflows.ensure_workflows_overview_mut(core, &project);
-                    match overview.import_from_file(&path_owned) {
-                        Ok(id) => {
-                            let display_name = overview
-                                .workflow(&id)
-                                .map(|w| w.name.clone())
-                                .unwrap_or_else(|| "Imported workflow".to_owned());
-                            workflows.workflows_selected_id = Some(id);
-                            workflows.workflows_import_drawer_open = false;
-                            workflows.workflows_filter = WorkflowsFilter::All;
-                            workflows.workflows_search.clear();
-                            shell.status_message =
-                                Some(format!("Imported workflow '{display_name}'"));
-                            imported = true;
-                        }
-                        Err(err) => {
-                            shell.status_message = Some(err.to_string());
-                        }
-                    }
-                })
-            })
-        })
+fn selected_project() -> Option<(String, PathBuf)> {
+    let project = core().with_untracked(|core| {
+        let name = core.selected_project_name();
+        let root = core.project_root_by_name(&name)?;
+        (!core.demo_mode && core.selected_project.is_some()).then_some((name, root))
     });
-    imported
+    if project.is_none() {
+        set_status_message("Select a project folder to work with workflow files.");
+    }
+    project
 }
 
-/// Changes the overview kept in memory only, so it does nothing unless the
-/// `workflow-overview-actions` build flag is on.
-pub fn update_selected_overview_workflow(id: &str, name: &str, description: &str, is_draft: bool) {
-    if !factory_flags::workflow_overview_actions() {
-        return;
-    }
-    let id_owned = id.to_owned();
-    let name_owned = name.to_owned();
-    let desc_owned = description.to_owned();
-    batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                workflows().update(|workflows| {
-                    let project = core.selected_project_name();
-                    let overview = workflows.ensure_workflows_overview_mut(core, &project);
-                    match overview.update_workflow(&id_owned, &name_owned, &desc_owned, is_draft) {
-                        Ok(()) => {
-                            workflows.workflows_editing_selected = false;
-                            shell.status_message =
-                                Some(format!("Saved changes to '{}'", name_owned.trim()));
-                        }
-                        Err(err) => {
-                            shell.status_message = Some(err.to_string());
-                        }
-                    }
-                })
-            })
+/// Use the exact revision behind the selected row. In particular, re-reading
+/// the file here would discard the revision used by the checked save.
+fn selected_definition(id: &str) -> Option<Entry> {
+    let entry = core().with_untracked(|core| {
+        workflows().with_untracked(|w| {
+            if w.workflows_selected_id.as_deref() != Some(id) {
+                return None;
+            }
+            let project = core.selected_project_name();
+            w.workflows_overviews.get(&project)?.workflow(id)?;
+            w.catalogs.get(&project)?.charts.workflow(id).cloned()
         })
     });
+    if entry.is_none() {
+        set_status_message("Select a workflow in a project first.");
+    }
+    entry
 }
 
-/// Copies the workflow in the overview kept in memory only, so it does nothing unless the
-/// `workflow-overview-actions` build flag is on.
-pub fn duplicate_overview_workflow(id: &str) {
-    if !factory_flags::workflow_overview_actions() {
-        return;
+pub fn export_selected_overview_workflow() {
+    if let Some(id) = selected_workflow_overview_id() {
+        export_overview_workflow(&id);
+    } else {
+        set_status_message("Select a workflow to export.");
     }
-    let id_owned = id.to_owned();
-    batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                workflows().update(|workflows| {
-                    let project = core.selected_project_name();
-                    let overview = workflows.ensure_workflows_overview_mut(core, &project);
-                    match overview.duplicate_workflow(&id_owned) {
-                        Ok(copy_id) => {
-                            let copy_name = overview
-                                .workflow(&copy_id)
-                                .map(|w| w.name.clone())
-                                .unwrap_or_else(|| copy_id.clone());
-                            workflows.workflows_selected_id = Some(copy_id);
-                            shell.status_message =
-                                Some(format!("Duplicated workflow as '{copy_name}'"));
-                        }
-                        Err(err) => {
-                            shell.status_message = Some(err.to_string());
-                        }
+}
+
+pub fn export_overview_workflow(id: &str) {
+    let Some(entry) = selected_definition(id) else {
+        return;
+    };
+    let value = match entry.document.export_json(ExportFormat::Full) {
+        Ok(value) => value,
+        Err(err) => return set_status_message(format!("Cannot export workflow. {err}")),
+    };
+    let project = core().with_untracked(|c| c.selected_project_name());
+    let title = if crate::chart_editor::has_edits(&project, id) {
+        "Export saved version without unsaved edits. Check commands, prompts and defaults for secrets."
+    } else {
+        "Export workflow. Check commands, prompts and defaults for sensitive text."
+    };
+    crate::chart_editor::choose_export(value, format!("{id}.json"), title, set_status_message);
+}
+
+pub fn import_overview_workflow() {
+    use nsh_core::file_dialog::{FileFilter, OpenDialog};
+    let Some((project, root)) = selected_project() else {
+        return;
+    };
+    let answer = pick_paths(
+        OpenDialog::files()
+            .title(format!("Import workflow into {project} as a draft"))
+            .filter(FileFilter::new("JSON", ["json"]))
+            .button_label("Import"),
+    );
+    Owner::detached().run(|| {
+        spawn(async move {
+            let path = match answer.await {
+                Ok(Some(paths)) => match paths.into_iter().next() {
+                    Some(path) => path,
+                    None => return,
+                },
+                Ok(None) => return,
+                Err(err) => return set_status_message(format!("Cannot choose a workflow. {err}")),
+            };
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
+                return set_status_message("Choose a workflow .json file.");
+            }
+            run_in_background(
+                "reading workflow JSON",
+                move || {
+                    std::fs::read_to_string(&path)
+                        .map_err(|err| format!("{}: {err}", path.display()))
+                },
+                move |result| {
+                    if !selected_project()
+                        .is_some_and(|(name, path)| name == project && path == root)
+                    {
+                        return;
                     }
-                })
-            })
+                    let imported = crate::jobs::flatten_worker_result(result)
+                        .and_then(|json| load_catalog(&root).charts.import_workflow(&root, &json));
+                    match imported {
+                        Ok(doc) => show_draft(&project, &root, &doc, "Imported"),
+                        Err(err) => set_status_message(format!("Cannot import workflow. {err}")),
+                    }
+                },
+            );
         })
     });
 }
 
 pub fn duplicate_selected_overview_workflow() {
-    let selected = core().with_untracked(|core| {
-        workflows().with_untracked(|workflows| {
-            let name = core.selected_project_name();
-            let overview = workflows.workflows_overview_for_name(core, &name);
-            workflows
-                .workflows_selected_id
-                .clone()
-                .filter(|id| overview.workflow(id).is_some())
-                .or_else(|| overview.default_selected_id())
-        })
-    });
-    if let Some(id) = selected {
+    if let Some(id) = selected_workflow_overview_id() {
         duplicate_overview_workflow(&id);
+    } else {
+        set_status_message("Select a workflow to duplicate.");
     }
 }
 
-/// Changes the overview kept in memory only, so it does nothing unless the
-/// `workflow-overview-actions` build flag is on.
+pub fn duplicate_overview_workflow(id: &str) {
+    let Some((project, root)) = selected_project() else {
+        return;
+    };
+    let Some(entry) = selected_definition(id) else {
+        return;
+    };
+    match load_catalog(&root)
+        .charts
+        .duplicate_workflow(&root, &entry.document)
+    {
+        Ok(doc) => show_draft(&project, &root, &doc, "Duplicated saved workflow as"),
+        Err(err) => set_status_message(format!("Cannot duplicate workflow. {err}")),
+    }
+}
+
+fn show_draft(project: &str, root: &Path, doc: &Document, action: &str) {
+    batch(|| {
+        let catalog = load_catalog(root);
+        if !catalog
+            .resolve_workflow(doc.id())
+            .is_some_and(|wf| wf.draft && wf.source == doc.source())
+        {
+            return set_status_message(format!(
+                "Saved '{}', but the draft could not be loaded. Reload the project.",
+                doc.id()
+            ));
+        }
+        let problem = crate::chart_editor::draft_problem(project, &catalog, doc.id());
+        core().with_untracked(|core| {
+            project_settings().update(|settings| {
+                workflows().update(|w| {
+                    w.apply_catalog(core, settings, project, catalog);
+                    w.workflows_selected_id = Some(doc.id().to_owned());
+                    w.workflows_inspector_visible = true;
+                    w.workflows_new_drawer_open = false;
+                    w.workflows_run_open = false;
+                    w.workflows_filter = WorkflowsFilter::All;
+                    w.workflows_search.clear();
+                });
+            });
+        });
+        shell().update(|shell| {
+            shell.active_view = ActiveView::Workflows;
+            let mut message = format!("{action} '{}' (draft)", doc.metadata().name);
+            if let Some(problem) = problem {
+                message.push_str(&format!(". Before publishing: {problem}"));
+            }
+            shell.status_message = Some(message);
+        });
+    });
+}
+
 pub fn toggle_overview_workflow_draft(id: &str) {
-    if !factory_flags::workflow_overview_actions() {
+    let Some((project, root)) = selected_project() else {
         return;
-    }
-    let id_owned = id.to_owned();
-    batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                workflows().update(|workflows| {
-                    let project = core.selected_project_name();
-                    let overview = workflows.ensure_workflows_overview_mut(core, &project);
-                    let wf_name = overview
-                        .workflow(&id_owned)
-                        .map(|w| w.name.clone())
-                        .unwrap_or_else(|| id_owned.clone());
-                    match overview.toggle_draft(&id_owned) {
-                        Ok(is_draft) => {
-                            let action = if is_draft {
-                                "Moved to draft"
-                            } else {
-                                "Published"
-                            };
-                            shell.status_message = Some(format!("{action} '{wf_name}'"));
-                        }
-                        Err(err) => {
-                            shell.status_message = Some(err.to_string());
-                        }
-                    }
-                })
-            })
-        })
-    });
-}
-
-/// Writes nothing yet, only a status message, so it does nothing unless the
-/// `workflow-overview-actions` build flag is on.
-pub fn export_overview_workflow(id: &str) {
-    if !factory_flags::workflow_overview_actions() {
+    };
+    let Some(entry) = selected_definition(id) else {
         return;
+    };
+    if crate::chart_editor::has_edits(&project, id) {
+        return set_status_message(
+            "Save or discard unsaved editor changes before changing draft status.",
+        );
     }
-    let id_owned = id.to_owned();
+    let draft = !entry.document.metadata().draft;
+    let catalog = load_catalog(&root);
+    let mut editor = Editor::open(&entry, &catalog.charts.registry);
+    let result = editor
+        .set("/meta/bruk/draft", serde_json::json!(draft))
+        .map_err(|e| e.to_string())
+        .and_then(|()| crate::chart_editor::save_workflow(&project, &root, &catalog, &mut editor));
+    if let Err(err) = result {
+        let action = if draft { "move to draft" } else { "publish" };
+        return set_status_message(format!("Cannot {action}. {err}"));
+    }
     batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                workflows().update(|workflows| {
-                    let project = core.selected_project_name();
-                    let overview = workflows.ensure_workflows_overview_mut(core, &project);
-                    let filename = format!("{id_owned}.bruk-workflow");
-                    let wf_name = overview
-                        .workflow(&id_owned)
-                        .map(|w| w.name.clone())
-                        .unwrap_or_else(|| id_owned.clone());
-                    shell.status_message = Some(format!("Exported '{wf_name}' to {filename}"));
-                })
-            })
-        })
+        reload_active_project_catalog();
+        close_workflows_run_form();
+        let action = if draft { "Moved to draft" } else { "Published" };
+        let mut message = format!("{action} '{}'", entry.document.metadata().name);
+        if !draft && crate::workflow_switched_off(id) {
+            message.push_str(". Still switched off in Project Settings › Workflows.");
+        }
+        set_status_message(message);
     });
-}
-
-pub fn export_selected_overview_workflow() {
-    let selected = core().with_untracked(|core| {
-        workflows().with_untracked(|workflows| {
-            let name = core.selected_project_name();
-            let overview = workflows.workflows_overview_for_name(core, &name);
-            workflows
-                .workflows_selected_id
-                .clone()
-                .filter(|id| overview.workflow(id).is_some())
-                .or_else(|| overview.default_selected_id())
-        })
-    });
-    if let Some(id) = selected {
-        export_overview_workflow(&id);
-    }
 }
 
 pub fn delete_overview_workflow(id: &str) {

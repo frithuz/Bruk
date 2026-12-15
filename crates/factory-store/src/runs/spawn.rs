@@ -247,16 +247,18 @@ pub(crate) fn resolve_run_inputs(
     Ok(start)
 }
 
-/// Whether `workflow` is switched off in the project's `settings` (Project Settings ›
-/// Workflows), so it starts no run. A workflow the settings don't list yet is off when it's a
-/// draft, as a draft's switch starts off.
+/// Check publication even when the project switch was explicitly enabled.
 pub(crate) fn workflow_switched_off(
     settings: Option<&ProjectSettings>,
     workflow: &WorkflowDef,
 ) -> bool {
-    settings
-        .and_then(|settings| settings.workflow_switched_on(&workflow.name))
-        .map_or(workflow.draft, |on| !on)
+    workflow.draft
+        || settings.and_then(|s| s.workflow_switched_on(&workflow.id, &workflow.name))
+            == Some(false)
+}
+
+pub(crate) fn draft_message(name: &str) -> String {
+    format!("'{name}' is a draft. Publish it before starting a run.")
 }
 
 /// Why a run wasn't started.
@@ -267,6 +269,7 @@ pub(crate) enum NotStarted {
     HeldBack(WorkflowHold),
     /// Its workflow is switched off in Project Settings › Workflows.
     SwitchedOff(String),
+    Draft(String),
     /// It was for an issue, and an issue can't run its workflow, for `reason`.
     Incompatible {
         workflow: String,
@@ -287,6 +290,7 @@ impl NotStarted {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::HeldBack(hold) => hold.refusal(),
+            Self::Draft(workflow) => draft_message(workflow),
             Self::SwitchedOff(workflow) => switched_off_message(workflow),
             Self::Incompatible {
                 workflow,
@@ -311,7 +315,7 @@ impl NotStarted {
     pub(crate) fn item_waits(&self) -> bool {
         matches!(
             self,
-            Self::HeldBack(_) | Self::SwitchedOff(_) | Self::Incompatible { .. }
+            Self::HeldBack(_) | Self::Draft(_) | Self::SwitchedOff(_) | Self::Incompatible { .. }
         )
     }
 }
@@ -364,7 +368,11 @@ pub(crate) fn spawn_real_workflow_run(
                         .clone();
                     let settings = settings_state.project_settings.get(project_name);
                     if workflow_switched_off(settings, &workflow) {
-                        return Some(Err(NotStarted::SwitchedOff(workflow.name.clone())));
+                        return Some(Err(if workflow.draft {
+                            NotStarted::Draft(workflow.name)
+                        } else {
+                            NotStarted::SwitchedOff(workflow.name)
+                        }));
                     }
                     let from_queue = matches!(inputs, RunInputs::Issue(..));
                     let start = match resolve_run_inputs(&workflow, inputs, |key| {
@@ -440,6 +448,7 @@ pub(crate) fn spawn_real_workflow_run(
                     target: "bruk::workflow",
                     "workflow.launch.refused code={}",
                     match other {
+                        NotStarted::Draft(_) => "workflow_draft",
                         NotStarted::SwitchedOff(_) => "workflow_disabled",
                         NotStarted::Incompatible { .. } => "incompatible_input",
                         NotStarted::MissingInputs { .. } => "missing_inputs",

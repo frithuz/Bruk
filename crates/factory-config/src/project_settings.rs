@@ -95,11 +95,13 @@ impl ProjectEnvVar {
 /// One workflow definition entry listed in `Project Settings › Workflows`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectWorkflowSetting {
+    /// Settings saved before workflow IDs were recorded match by name once.
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub file_path: String,
     pub summary: String,
-    /// Its switch: a workflow switched off starts no run, by Run… or through intake. A draft's
-    /// starts off.
+    /// The project switch applies independently of publication.
     pub enabled: bool,
 }
 
@@ -394,30 +396,35 @@ impl ProjectSettings {
             workflows_dir: ".agents/bruk".to_owned(),
             workflows: vec![
                 ProjectWorkflowSetting {
+                    id: "fix-issue".to_owned(),
                     name: "Fix issue".to_owned(),
                     file_path: ".agents/bruk/workflows/fix-issue.yaml".to_owned(),
                     summary: "4 steps · Claude / Codex".to_owned(),
                     enabled: true,
                 },
                 ProjectWorkflowSetting {
+                    id: "docs-refresh".to_owned(),
                     name: "Docs refresh".to_owned(),
                     file_path: ".agents/bruk/workflows/docs-refresh.yaml".to_owned(),
                     summary: "3 steps · Claude".to_owned(),
                     enabled: true,
                 },
                 ProjectWorkflowSetting {
+                    id: "triage-new-issues".to_owned(),
                     name: "Triage new issues".to_owned(),
                     file_path: ".agents/bruk/workflows/triage-new-issues.yaml".to_owned(),
                     summary: "2 steps · Claude".to_owned(),
                     enabled: true,
                 },
                 ProjectWorkflowSetting {
+                    id: "dependency-upgrade".to_owned(),
                     name: "Dependency upgrade".to_owned(),
                     file_path: ".agents/bruk/workflows/dependency-upgrade.yaml".to_owned(),
                     summary: "4 steps · Codex".to_owned(),
                     enabled: true,
                 },
                 ProjectWorkflowSetting {
+                    id: "release-prep".to_owned(),
                     name: "Release prep".to_owned(),
                     file_path: ".agents/bruk/workflows/release-prep.yaml".to_owned(),
                     summary: "5 steps · Claude / Codex".to_owned(),
@@ -661,17 +668,16 @@ impl ProjectSettings {
         self.env_vars.len() != before
     }
 
-    /// Whether the workflow named `name` is switched on, when the project lists it.
-    pub fn workflow_switched_on(&self, name: &str) -> Option<bool> {
+    /// The saved switch for this ID, with a name fallback for older settings.
+    pub fn workflow_switched_on(&self, id: &str, name: &str) -> Option<bool> {
         self.workflows
             .iter()
-            .find(|wf| wf.name == name)
+            .find(|wf| wf.id == id || wf.id.is_empty() && wf.name == name)
             .map(|wf| wf.enabled)
     }
 
-    /// Toggles whether a project workflow is enabled.
-    pub fn toggle_workflow(&mut self, name: &str) {
-        if let Some(wf) = self.workflows.iter_mut().find(|w| w.name == name) {
+    pub fn toggle_workflow(&mut self, id: &str) {
+        if let Some(wf) = self.workflows.iter_mut().find(|w| w.id == id) {
             wf.enabled = !wf.enabled;
         }
     }

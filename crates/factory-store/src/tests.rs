@@ -502,7 +502,11 @@ states:
     factory_workflows::sync_project_workflows_from_catalog(&mut settings, &catalog);
     let fix = catalog.resolve_workflow("fix-issue").unwrap();
     assert!(!workflow_switched_off(Some(&settings), fix));
-    settings.toggle_workflow("Fix issue");
+    let mut draft = fix.clone();
+    draft.draft = true;
+    assert!(workflow_switched_off(Some(&settings), &draft));
+    assert!(NotStarted::Draft(draft.name).item_waits());
+    settings.toggle_workflow("fix-issue");
     assert!(workflow_switched_off(Some(&settings), fix));
     assert_eq!(
         NotStarted::SwitchedOff("Fix issue".to_owned()).message(),
@@ -2629,6 +2633,7 @@ states:
         .unwrap()
         .workflows
         .push(factory_config::ProjectWorkflowSetting {
+            id: String::new(),
             name: "Build only".to_owned(),
             file_path: ".agents/bruk/workflows/build.yaml".to_owned(),
             summary: "1 step · Project".to_owned(),

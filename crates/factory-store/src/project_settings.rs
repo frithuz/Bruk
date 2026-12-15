@@ -498,6 +498,47 @@ pub fn remove_project_source(source_id: &ProjectSourceId) -> bool {
     saved
 }
 
+/// Legacy intake assignments and waiting items can name the workflow by its
+/// old display name. Resolve them against the pre-rename catalog exactly once.
+pub(crate) fn keep_workflow_assignments(
+    catalog: &factory_workflows::BrukCatalog,
+    id: &str,
+) -> Result<(), String> {
+    let refers_to_workflow = |name: &str| {
+        catalog.resolve_workflow(name).is_none()
+            && catalog
+                .resolve_workflow_by_id_or_name(name)
+                .is_some_and(|wf| wf.id == id)
+    };
+    let saved = edit_project_routing("keep workflow assignments", |_, settings, queue| {
+        let assignments = settings
+            .intakes
+            .iter()
+            .filter(|row| row.assigned_workflow().is_some_and(refers_to_workflow))
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+        for intake in assignments {
+            settings
+                .intakes
+                .edit(intake, |row| row.workflow_name = Some(id.to_owned()))
+                .map_err(|err| err.to_string())?;
+        }
+        queue.intakes = settings.intakes.clone();
+        for item in &mut queue.items {
+            if refers_to_workflow(&item.workflow_name) {
+                item.workflow_name = id.to_owned();
+            }
+        }
+        Ok(())
+    });
+    if saved {
+        Ok(())
+    } else {
+        Err(project_settings_error()
+            .unwrap_or_else(|| "Could not keep workflow assignments".into()))
+    }
+}
+
 /// Publish both edits only after their shared transaction succeeds.
 fn edit_project_routing(
     action: &str,
@@ -941,13 +982,12 @@ pub fn set_project_model_override(model: &str) {
     });
 }
 
-pub fn toggle_project_workflow(name: &str) {
-    let name = name.to_owned();
+pub fn toggle_project_workflow(id: &str) {
     core().with_untracked(|core| {
         project_settings().update(|settings| {
             settings
                 .ensure_project_settings_mut(core)
-                .toggle_workflow(&name);
+                .toggle_workflow(id);
             settings.persist_active_project_settings(core);
         })
     });

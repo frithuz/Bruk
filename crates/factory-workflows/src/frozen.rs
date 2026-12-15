@@ -139,6 +139,11 @@ impl Catalog {
         let entry = self
             .workflow(reference)
             .ok_or_else(|| format!("Missing workflow '{reference}'"))?;
+        self.freeze_entry(entry)
+    }
+
+    /// Check the complete invocation tree of an edited workflow before publishing it.
+    pub(crate) fn freeze_entry(&self, entry: &Entry) -> Result<Frozen, String> {
         let mut result = Frozen {
             format: COMPILER_FORMAT,
             workflow: Definition::capture(entry),

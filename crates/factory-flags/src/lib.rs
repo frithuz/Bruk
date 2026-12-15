@@ -29,19 +29,10 @@ pub enum Flag {
     /// Pausing and resuming a workflow run, and pausing all agents, which only change what the
     /// views show so far.
     RunPause,
-    /// The Workflows overview's Import, Export, Duplicate and Move to Draft/Publish actions and
-    /// its inline name and description editor, which only change the overview kept in memory so
-    /// far.
-    WorkflowOverviewActions,
 }
 
 impl Flag {
-    pub const ALL: &'static [Flag] = &[
-        Self::Machines,
-        Self::PendingSettings,
-        Self::RunPause,
-        Self::WorkflowOverviewActions,
-    ];
+    pub const ALL: &'static [Flag] = &[Self::Machines, Self::PendingSettings, Self::RunPause];
 
     /// The Cargo feature that turns this flag on.
     pub const fn name(self) -> &'static str {
@@ -49,7 +40,6 @@ impl Flag {
             Self::Machines => "machines",
             Self::PendingSettings => "pending-settings",
             Self::RunPause => "run-pause",
-            Self::WorkflowOverviewActions => "workflow-overview-actions",
         }
     }
 
@@ -59,7 +49,6 @@ impl Flag {
             Self::Machines => cfg!(feature = "machines"),
             Self::PendingSettings => cfg!(feature = "pending-settings"),
             Self::RunPause => cfg!(feature = "run-pause"),
-            Self::WorkflowOverviewActions => cfg!(feature = "workflow-overview-actions"),
         }
     }
 
@@ -89,11 +78,6 @@ pub fn pending_settings() -> bool {
 /// Whether workflow runs and agents can be paused in this build.
 pub fn run_pause() -> bool {
     Flag::RunPause.enabled()
-}
-
-/// Whether the Workflows overview offers Import, Export, Duplicate, draft and inline edits.
-pub fn workflow_overview_actions() -> bool {
-    Flag::WorkflowOverviewActions.enabled()
 }
 
 /// Process-wide flag overrides, so UI tests can cover flagged functionality in default builds.
@@ -169,10 +153,6 @@ mod tests {
             cfg!(feature = "pending-settings")
         );
         assert_eq!(Flag::RunPause.compiled_in(), cfg!(feature = "run-pause"));
-        assert_eq!(
-            Flag::WorkflowOverviewActions.compiled_in(),
-            cfg!(feature = "workflow-overview-actions")
-        );
         for flag in Flag::ALL {
             assert_eq!(flag.enabled(), flag.compiled_in(), "{}", flag.name());
         }

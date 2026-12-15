@@ -2,64 +2,7 @@
 mod common;
 
 use common::*;
-use nsh_core::{
-    Command, EventKind, EventPayload, MountItem, PayloadValue, ROOT_ID,
-    desktop::{DesktopCommand, MenuItem},
-};
-use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
-
-// Headless exposes menu shortcuts and context menus. For an unbound
-// application menu item, act on the very menu sent to the platform.
-#[derive(Default, Clone)]
-struct Help(Arc<Mutex<Vec<MenuItem>>>);
-
-impl Help {
-    fn watch(app: &mut App) -> Self {
-        let help = Self::default();
-        let menus = help.clone();
-        app.observe(move |_, batch| {
-            for item in &batch.items {
-                if let MountItem::Command {
-                    command: Command::Desktop(command),
-                    ..
-                } = item
-                    && let DesktopCommand::SetMenu(Some(bar)) = &**command
-                {
-                    for menu in bar.iter() {
-                        if let MenuItem::Submenu { label, items, .. } = menu
-                            && label == "Help"
-                        {
-                            menus.0.lock().unwrap().clone_from(items);
-                        }
-                    }
-                }
-            }
-        });
-        help
-    }
-
-    fn choose(&self, app: &mut App, title: &str) {
-        app.wait_until_idle().unwrap();
-        let id = self
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|item| match item {
-                MenuItem::Action(a) if a.label == title && a.enabled => Some(a.id),
-                _ => None,
-            })
-            .expect(title);
-        assert_ne!(id, 0);
-        app.engine().control().dispatch_event(
-            ROOT_ID,
-            EventKind::Menu,
-            EventPayload::Map(vec![("id", PayloadValue::Number(id.into()))]),
-        );
-        app.settle();
-    }
-}
 
 fn palette(app: &mut App, query: &str, command: &str) {
     app.press_key("mod+k").unwrap();
@@ -125,7 +68,7 @@ fn help_during_setup_opens_one_reader_and_leaves_setup_alone() {
     let tmp = TempDir::new().unwrap();
     let env = isolated_home_environment(tmp.path());
     let mut app = start_with_home_environment(env.clone());
-    let help = Help::watch(&mut app);
+    let help = ApplicationMenu::watch(&mut app, "Help");
     app.wait_for("Welcome to Bruk").unwrap();
     for _ in 0..2 {
         help.choose(&mut app, "Documentation");
@@ -694,7 +637,7 @@ fn help_shortcuts_reuse_the_reader_and_preserve_search_and_history() {
     ] {
         let tmp = TempDir::new().unwrap();
         let mut app = start_with_home_environment(isolated_home_environment(tmp.path()));
-        let help = Help::watch(&mut app);
+        let help = ApplicationMenu::watch(&mut app, "Help");
         app.wait_for("Welcome to Bruk").unwrap();
         help.choose(&mut app, title);
         app.wait_for("id:docs-article").unwrap();

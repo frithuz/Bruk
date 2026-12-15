@@ -3,6 +3,48 @@
 A workflow is a statechart. Each state can request work, wait for an answer or choose the next
 state from the result. [Author a workflow](statecharts.md) in YAML or on the canvas.
 
+## Sharing a workflow
+
+Select a workflow on the project's **Workflows** page. Choose **More › Export JSON…** in
+the inspector or **File › Export Workflow…** (⇧⌘E). Bruk suggests `<id>.json` and saves
+one file containing the full definition from the last load or save. For a copy including
+unsaved edits, use **Export JSON… › Full definition** in the editor.
+
+**Check the file for sensitive text before sharing it.** Commands, prompts and input
+defaults appear as written. The file contains no run history or credentials looked up at
+run time. Agents, skills, composites and module operations remain references. The
+editor's [XState diagram](statecharts.md#exporting-json) is a separate option for
+inspecting routes.
+
+In the receiving project, choose **Import…** or **File › Import Workflow…** and select
+the full JSON definition. Bruk saves it as a project draft and selects it. If its ID or
+filename is already taken, change the root `id` in a copy of the JSON and try again.
+Import never installs dependencies or starts a run. Open **Edit** and use **Validate**
+to find missing references. Add the definitions or enable the modules the workflow
+needs, or change the references to ones the project already has.
+
+Project files stay in `.agents/bruk/workflows/` as [YAML](../projects/definitions.md).
+After changing those files outside Bruk, press **Reload** on the Workflows page.
+
+## Duplicating and publishing
+
+Choose **More › Duplicate workflow** or **Workflow › Duplicate** to make a draft with
+its own ID, name and project file. It copies the saved definition. Runs, history and
+intake assignments stay with the original. Choose **Edit** (⌘E) to change the copy's
+display name, description or steps. Keep its ID unchanged.
+
+**More › Move to draft** prevents new runs, even with the project's switch on. Existing
+runs keep their saved definitions. Queued items wait in **Ready for agents**. For a
+built-in, module or definition pack workflow, this creates a project override with the
+same ID. Use **Duplicate** instead when you want the original to stay available.
+
+Save any pending edits, then choose **More › Publish workflow**. Bruk checks the
+machine, its inputs and references, and the intakes assigned to it. Fix any problems
+in the editor or in Project Settings and publish again. Publication keeps the switch
+in **Project Settings › Workflows** as you set it. If it's off, switch it on to allow
+runs. If automatic starts are on, eligible queued work can start as soon as the
+workflow is published and enabled.
+
 ## Running a workflow
 
 A run saves its workflow and the composites it uses. Both ways to start use the same
@@ -26,7 +68,7 @@ A run saves its workflow and the composites it uses. Both ways to start use the 
 The Workflows page lists each workflow's inputs, and its inspector says whether it starts from
 intake or only from Run…; the **Picks up issues** filter shows the workflows an issue can run.
 A workflow switched off in Project Settings › Workflows starts no run from anywhere, and the
-Workflows page marks it **Off**; runs already going finish. A draft starts switched off. A workflow
+Workflows page marks it **Off**. Runs already going finish. A workflow
 file that doesn't load isn't listed: the Workflows page's **Didn't load** banner names it and says
 why (see [Definitions](../projects/definitions.md)).
 

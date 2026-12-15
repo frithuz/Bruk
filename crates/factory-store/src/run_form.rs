@@ -204,39 +204,41 @@ fn missing_inputs(
         .collect()
 }
 
-/// Whether `entry`'s workflow is switched off in the project's `settings`: off when its switch
-/// is, or, for one the settings don't list yet, when it's a draft.
+/// Draft status and the project switch independently block new launches.
 pub(crate) fn entry_switched_off(
     settings: &ProjectSettings,
     entry: &WorkflowOverviewEntry,
 ) -> bool {
-    settings
-        .workflow_switched_on(&entry.name)
-        .map_or(entry.is_draft, |on| !on)
+    entry.is_draft || settings.workflow_switched_on(&entry.id, &entry.name) == Some(false)
 }
 
-/// Whether the selected project's workflow `workflow_id` is switched off in Project Settings ›
-/// Workflows, so it starts no run: Run… and Start Now wait, and the Workflows page marks it Off.
+/// Draft and switched-off workflows are both unavailable to run.
 pub fn workflow_switched_off(workflow_id: &str) -> bool {
+    blocked_entry(workflow_id).is_some()
+}
+
+fn blocked_entry(workflow_id: &str) -> Option<WorkflowOverviewEntry> {
     core().with(|core| {
-        let Some(entry) = selected_entry(core, workflow_id) else {
-            return false;
-        };
+        let entry = selected_entry(core, workflow_id)?;
         project_settings().with(|settings| {
             entry_switched_off(&settings.active_project_settings_clone(core), &entry)
+                .then_some(entry)
         })
     })
 }
 
-/// Why the selected project's workflow `workflow_id` starts no run because it's switched off,
-/// when it is.
 pub fn workflow_switched_off_message(workflow_id: &str) -> Option<String> {
-    workflow_switched_off(workflow_id).then(|| {
-        let name = core().with(|core| {
-            selected_entry(core, workflow_id).map_or_else(|| workflow_id.to_owned(), |e| e.name)
-        });
-        switched_off_message(&name)
-    })
+    blocked_entry(workflow_id)
+        .as_ref()
+        .map(entry_blocked_message)
+}
+
+pub(crate) fn entry_blocked_message(entry: &WorkflowOverviewEntry) -> String {
+    if entry.is_draft {
+        crate::runs::spawn::draft_message(&entry.name)
+    } else {
+        switched_off_message(&entry.name)
+    }
 }
 
 /// Starts a run of the selected project's workflow `workflow_id` with what Run… was given, and
@@ -286,7 +288,7 @@ fn start_demo_run(workflow_id: &str, values: &BTreeMap<String, RunValue>) -> boo
                         return;
                     };
                     if entry_switched_off(&settings, &entry) {
-                        shell.status_message = Some(switched_off_message(&entry.name));
+                        shell.status_message = Some(entry_blocked_message(&entry));
                         return;
                     }
                     let missing = missing_inputs(&entry.inputs, values);

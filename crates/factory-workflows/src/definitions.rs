@@ -2852,11 +2852,6 @@ pub fn sync_project_workflows_from_catalog(
     settings: &mut factory_config::ProjectSettings,
     catalog: &BrukCatalog,
 ) {
-    let prev_enabled: BTreeMap<String, bool> = settings
-        .workflows
-        .iter()
-        .map(|wf| (wf.name.clone(), wf.enabled))
-        .collect();
     settings.workflows = catalog
         .effective_workflows()
         .into_iter()
@@ -2868,12 +2863,19 @@ pub fn sync_project_workflows_from_catalog(
                 wf.origin.badge_label()
             );
             factory_config::ProjectWorkflowSetting {
+                id: wf.id.clone(),
                 name: wf.name.clone(),
                 file_path: wf
                     .origin
                     .display_path("workflows", &format!("{}.yaml", wf.id)),
-                summary,
-                enabled: prev_enabled.get(&wf.name).copied().unwrap_or(!wf.draft),
+                summary: if wf.draft {
+                    format!("Draft · {summary}")
+                } else {
+                    summary
+                },
+                enabled: settings
+                    .workflow_switched_on(&wf.id, &wf.name)
+                    .unwrap_or(true),
             }
         })
         .collect();

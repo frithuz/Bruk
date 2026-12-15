@@ -307,12 +307,14 @@ impl WorkflowOverviewEntry {
     /// Whether intake can send it issues: it has an input of type `issue` and no other required
     /// input without a default.
     pub fn takes_issues(&self) -> bool {
-        self.issue_problem().is_none()
+        !self.is_draft && self.issue_problem().is_none()
     }
 
     /// How a run of it starts: `"Intake or Run…"` for one an issue can run, else `"Run… only"`.
     pub fn starts_from_label(&self) -> &'static str {
-        if self.takes_issues()
+        if self.is_draft {
+            "Publish to run"
+        } else if self.takes_issues()
             || crate::intake_problem(&self.inputs, WorkKind::PullRequest).is_none()
         {
             "Intake or Run…"
@@ -427,8 +429,6 @@ pub enum WorkflowsOverviewError {
     EmptyName,
     #[error("workflow '{0}' was not found")]
     NotFound(String),
-    #[error("file path cannot be empty")]
-    EmptyImportPath,
 }
 
 /// Complete workflows overview state for one project.
@@ -1331,91 +1331,6 @@ impl ProjectWorkflowsOverview {
         id
     }
 
-    /// Imports a mocked `.bruk-workflow` file and adds it to this project.
-    pub fn import_from_file(&mut self, file_name: &str) -> Result<String, WorkflowsOverviewError> {
-        let trimmed = file_name.trim();
-        if trimmed.is_empty() {
-            return Err(WorkflowsOverviewError::EmptyImportPath);
-        }
-        let stem = trimmed
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(trimmed)
-            .trim_end_matches(".bruk-workflow")
-            .trim_end_matches(".yaml")
-            .trim_end_matches(".yml");
-        let pretty = humanize_slug(if stem.is_empty() {
-            "Imported workflow"
-        } else {
-            stem
-        });
-        let name = self.unique_display_name(&pretty);
-        let id = self.unique_id(&name);
-
-        self.workflows.push(WorkflowOverviewEntry {
-            id: id.clone(),
-            name,
-            description: format!("Imported from {trimmed}"),
-            is_draft: true,
-            inputs: Vec::new(),
-            last_ten_runs: vec![RunOutcomeDot::NoneYet; 10],
-            last_run_caption: "Never run".to_owned(),
-            last_run_order: u32::MAX,
-            now_label: "Draft".to_owned(),
-            now_tone: WorkflowNowTone::Muted,
-            active_runs: 0,
-            needs_you_runs: 0,
-            median_run_label: "—".to_owned(),
-            average_cost_cents: None,
-            edited_label: "Imported just now".to_owned(),
-            step_groups: vec![
-                WorkflowStepGroup::Single(WorkflowStepPreview {
-                    number: 1,
-                    name: "Inspect workspace".to_owned(),
-                    actor: "Claude".to_owned(),
-                }),
-                WorkflowStepGroup::Single(WorkflowStepPreview {
-                    number: 2,
-                    name: "Run verification suite".to_owned(),
-                    actor: "Shell".to_owned(),
-                }),
-                WorkflowStepGroup::Single(WorkflowStepPreview {
-                    number: 3,
-                    name: "Review gate".to_owned(),
-                    actor: "You".to_owned(),
-                }),
-            ],
-            recent_runs: Vec::new(),
-            origin: None,
-        });
-        Ok(id)
-    }
-
-    /// Updates a workflow's editable metadata fields inline.
-    pub fn update_workflow(
-        &mut self,
-        id: &str,
-        name: &str,
-        description: &str,
-        is_draft: bool,
-    ) -> Result<(), WorkflowsOverviewError> {
-        let trimmed_name = name.trim();
-        if trimmed_name.is_empty() {
-            return Err(WorkflowsOverviewError::EmptyName);
-        }
-        let Some(entry) = self.workflows.iter_mut().find(|w| w.id == id) else {
-            return Err(WorkflowsOverviewError::NotFound(id.to_owned()));
-        };
-        entry.name = trimmed_name.to_owned();
-        if !description.trim().is_empty() {
-            entry.description = description.trim().to_owned();
-        }
-        entry.is_draft = is_draft;
-        entry.edited_label = "Just now by you".to_owned();
-        entry.refresh_now_label();
-        Ok(())
-    }
-
     /// Starts a run of `id` titled `summary` (its name when empty), updating its recent runs,
     /// 10-run strip, and running count. Only Demo Mode's overview, which starts no real runs,
     /// counts runs this way.
@@ -1432,7 +1347,6 @@ impl ProjectWorkflowsOverview {
         } else {
             summary.trim().to_owned()
         };
-        entry.is_draft = false;
         entry.active_runs += 1;
         entry.last_run_caption = "Last run just now".to_owned();
         entry.last_run_order = 0;
@@ -1448,40 +1362,6 @@ impl ProjectWorkflowsOverview {
         );
         entry.refresh_now_label();
         Ok(run_number)
-    }
-
-    /// Duplicates an existing workflow as a draft copy and returns the copy's ID.
-    pub fn duplicate_workflow(&mut self, id: &str) -> Result<String, WorkflowsOverviewError> {
-        let Some(source) = self.workflows.iter().find(|w| w.id == id).cloned() else {
-            return Err(WorkflowsOverviewError::NotFound(id.to_owned()));
-        };
-        let copy_name = self.unique_display_name(&format!("{} copy", source.name));
-        let copy_id = self.unique_id(&copy_name);
-        let mut copy = source;
-        copy.id = copy_id.clone();
-        copy.name = copy_name;
-        copy.is_draft = true;
-        copy.last_ten_runs = vec![RunOutcomeDot::NoneYet; 10];
-        copy.last_run_caption = "Never run".to_owned();
-        copy.last_run_order = u32::MAX;
-        copy.active_runs = 0;
-        copy.needs_you_runs = 0;
-        copy.edited_label = "Just now by you".to_owned();
-        copy.recent_runs.clear();
-        copy.refresh_now_label();
-        self.workflows.push(copy);
-        Ok(copy_id)
-    }
-
-    /// Toggles draft status for `id`.
-    pub fn toggle_draft(&mut self, id: &str) -> Result<bool, WorkflowsOverviewError> {
-        let Some(entry) = self.workflows.iter_mut().find(|w| w.id == id) else {
-            return Err(WorkflowsOverviewError::NotFound(id.to_owned()));
-        };
-        entry.is_draft = !entry.is_draft;
-        entry.edited_label = "Just now by you".to_owned();
-        entry.refresh_now_label();
-        Ok(entry.is_draft)
     }
 
     /// Deletes a workflow from the project overview.
@@ -1544,29 +1424,6 @@ impl ProjectWorkflowsOverview {
             }
             n += 1;
         }
-    }
-}
-
-fn humanize_slug(raw: &str) -> String {
-    let words: Vec<String> = raw
-        .split(['-', '_', ' '])
-        .filter(|part| !part.is_empty())
-        .enumerate()
-        .map(|(idx, word)| {
-            let mut chars = word.chars();
-            match chars.next() {
-                Some(first) if idx == 0 => {
-                    format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
-                }
-                Some(first) => format!("{}{}", first.to_ascii_lowercase(), chars.as_str()),
-                None => String::new(),
-            }
-        })
-        .collect();
-    if words.is_empty() {
-        "Imported workflow".to_owned()
-    } else {
-        words.join(" ")
     }
 }
 
@@ -1768,7 +1625,7 @@ states:
     }
 
     #[test]
-    fn template_import_run_and_duplicate_mutations_work() {
+    fn template_and_run_mutations_work() {
         let mut overview = ProjectWorkflowsOverview::sample_api_gateway();
 
         let pr_id = overview.create_from_template(WorkflowTemplateKind::ReviewPullRequest);
@@ -1778,11 +1635,6 @@ states:
             "Review a pull request"
         );
 
-        let imp_id = overview
-            .import_from_file("canary-deploy.bruk-workflow")
-            .unwrap();
-        assert_eq!(overview.workflow(&imp_id).unwrap().name, "Canary deploy");
-
         let run_no = overview
             .start_run("fix-issue", "Verify retry jitter")
             .unwrap();
@@ -1791,13 +1643,6 @@ states:
         let fix = overview.workflow("fix-issue").unwrap();
         assert_eq!(fix.recent_runs[0].run_number, 45);
         assert_eq!(fix.last_ten_runs[9], RunOutcomeDot::RunningOrWaiting);
-
-        let copy_id = overview.duplicate_workflow("docs-refresh").unwrap();
-        assert_eq!(
-            overview.workflow(&copy_id).unwrap().name,
-            "Docs refresh copy"
-        );
-        assert!(overview.workflow(&copy_id).unwrap().is_draft);
     }
 
     /// Intake sends an issue only to a workflow with an input of type `issue` and no other

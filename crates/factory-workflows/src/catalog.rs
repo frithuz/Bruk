@@ -467,6 +467,103 @@ fn check_input_names(doc: &Document, value: &Value, pointer: &str) -> Result<(),
 }
 
 impl Catalog {
+    /// A new project draft must not override a lower layer or capture an ID
+    /// belonging to a file that failed to load. The checked save also guards
+    /// against someone creating the target file after this check.
+    fn workflow_id_available(&self, root: &Path, id: &str) -> Result<bool, String> {
+        validate_identifier(id).map_err(|e| e.to_string())?;
+        if self.workflow(id).is_some()
+            || self
+                .unloaded
+                .iter()
+                .any(|u| u.kind == crate::UnloadedKind::Workflow && u.id == id)
+        {
+            return Ok(false);
+        }
+        let dir = root
+            .join(BRUK_CONFIG_DIR)
+            .join(DefinitionKind::Workflow.folder());
+        for extension in ["yaml", "yml"] {
+            let path = dir.join(format!("{id}.{extension}"));
+            match path.symlink_metadata() {
+                Ok(_) => return Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("{}: {err}", path.display())),
+            }
+        }
+        Ok(true)
+    }
+
+    /// JSON is also flow-style YAML. Read the original text through both
+    /// parsers so duplicate keys and YAML-only syntax cannot slip through.
+    pub fn import_workflow(&self, root: &Path, json: &str) -> Result<Document, String> {
+        let value: Value = serde_json::from_str(json).map_err(|e| format!("Invalid JSON: {e}"))?;
+        let doc = Document::parse(json).map_err(|e| format!("Invalid workflow: {e}"))?;
+        if doc.authored() != &value {
+            return Err("Cannot preserve this JSON definition in project YAML".into());
+        }
+        validate_parameters(&doc)?;
+        // A missing composite or module can be supplied in the destination.
+        // Other unsupported charts (e.g. inline code) are not importable.
+        if let Err(err) = self.registry.compile(&doc) {
+            let missing = doc
+                .machine()
+                .pointer(&err.pointer)
+                .and_then(Value::as_str)
+                .is_some_and(|src| {
+                    err.pointer.ends_with("/src")
+                        && (src.starts_with("composite/") || src.starts_with("module/"))
+                        && self.registry.resolve(src).is_err()
+                });
+            if !missing {
+                return Err(format!("Unsupported workflow: {err}"));
+            }
+        }
+        if !self.workflow_id_available(root, doc.id())? {
+            return Err(format!(
+                "Workflow ID or filename '{}' is already in use. Change the id in the JSON before importing.",
+                doc.id()
+            ));
+        }
+        self.save_new_draft(root, &doc)
+    }
+
+    pub fn duplicate_workflow(&self, root: &Path, source: &Document) -> Result<Document, String> {
+        let mut n = 1;
+        loop {
+            let mut id = format!("{}-copy", source.id());
+            let mut name = format!("{} copy", source.metadata().name);
+            if n > 1 {
+                id.push_str(&format!("-{n}"));
+                name.push_str(&format!(" {n}"));
+            }
+            if !self.workflow_id_available(root, &id)?
+                || self
+                    .all_workflows()
+                    .any(|e| e.document.metadata().name.eq_ignore_ascii_case(&name))
+            {
+                n += 1;
+                continue;
+            }
+            let doc = source
+                .set("/id", Value::String(id))
+                .and_then(|d| d.set("/meta/bruk/name", Value::String(name)))
+                .map_err(|e| e.to_string())?;
+            return self.save_new_draft(root, &doc);
+        }
+    }
+
+    fn save_new_draft(&self, root: &Path, doc: &Document) -> Result<Document, String> {
+        let draft = doc
+            .set("/meta/bruk/draft", Value::Bool(true))
+            .map_err(|e| e.to_string())?;
+        if !draft.metadata().draft {
+            return Err("Cannot set the draft flag. Check the workflow metadata.".into());
+        }
+        self.save_project(root, DefinitionKind::Workflow, None, &draft)?;
+        Ok(draft)
+    }
+
     /// Editing a lower layer creates a project override. An existing project
     /// document keeps its original filename and the opened source revision.
     pub fn save_project(
@@ -482,7 +579,29 @@ impl Catalog {
         validate_identifier(edited.id()).map_err(|e| e.to_string())?;
         if !edited.metadata().draft {
             validate_parameters(edited)?;
-            self.registry.compile(edited).map_err(|e| e.to_string())?;
+            if kind == DefinitionKind::Workflow {
+                self.freeze_entry(&Entry {
+                    origin: original.map_or(DefinitionOrigin::BuiltIn, |e| e.origin.clone()),
+                    document: edited.clone(),
+                })?;
+            } else {
+                self.registry.compile(edited).map_err(|e| e.to_string())?;
+            }
+        }
+        // The checked write below guards the destination. Also guard the
+        // source when a pack or module changed, or a project override appeared
+        // under a different filename while the editor was open.
+        if kind == DefinitionKind::Workflow
+            && let Some(original) = original
+            && self.workflow(edited.id()).is_none_or(|current| {
+                current.origin != original.origin
+                    || current.document.source() != original.document.source()
+            })
+        {
+            return Err(format!(
+                "Workflow '{}' changed outside the editor. Reload the project.",
+                edited.id()
+            ));
         }
         let dir = root.join(BRUK_CONFIG_DIR).join(kind.folder());
         let (path, expected) = match original {
@@ -646,15 +765,9 @@ impl Catalog {
         if document.id() != workflow.id {
             return Err("The launch ID does not match the chart".into());
         }
-        let mut catalog = self.clone();
-        let key = workflow.canonical_id();
-        catalog.workflows.entries.insert(
-            key.clone(),
-            Entry {
-                origin: workflow.origin.clone(),
-                document,
-            },
-        );
-        catalog.freeze(&key)
+        self.freeze_entry(&Entry {
+            origin: workflow.origin.clone(),
+            document,
+        })
     }
 }

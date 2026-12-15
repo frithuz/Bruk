@@ -797,7 +797,9 @@ fn workflow_card_body(test_id: &str, workflow: &store::WorkspaceWorkflow) -> [An
                 ),
         );
     }
-    if workflow.switched_off {
+    if entry.is_draft {
+        title = title.child(state_pill(&format!("{test_id}-draft"), "Draft"));
+    } else if workflow.switched_off {
         title = title.child(state_pill(&format!("{test_id}-off"), "Off"));
     }
     if let Some(hold) = &workflow.hold {

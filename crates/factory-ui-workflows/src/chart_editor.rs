@@ -338,7 +338,11 @@ fn notices(session: &model::Session) -> AnyElement {
         .gap(px(6.))
         .child(notices_for_source(editor, session.message.as_deref()));
     if let Some(message) = off {
-        banners = banners.child(notice_banner("wfe-off-banner", "Off", message));
+        banners = banners.child(notice_banner(
+            "wfe-off-banner",
+            if doc.metadata().draft { "Draft" } else { "Off" },
+            message,
+        ));
     }
     if let Some(hold) = &hold {
         banners = banners.child(held_back_banner("wfe", hold, None));

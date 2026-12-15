@@ -1536,7 +1536,7 @@ fn workflows_tab() -> impl IntoElement {
                 } else {
                     for wf in &settings.workflows {
                         let wf_name = wf.name.clone();
-                        let wf_toggle_name = wf_name.clone();
+                        let wf_id = wf.id.clone();
                         let subtitle = format!("{} · {}", wf.file_path, wf.summary);
                         let switch_id = format!(
                             "ps-workflow-switch-{}",
@@ -1547,7 +1547,7 @@ fn workflows_tab() -> impl IntoElement {
                             wf_name,
                             subtitle,
                             wf.enabled,
-                            move || store::toggle_project_workflow(&wf_toggle_name),
+                            move || store::toggle_project_workflow(&wf_id),
                         ));
                     }
                     for (index, item) in unloaded.iter().enumerate() {

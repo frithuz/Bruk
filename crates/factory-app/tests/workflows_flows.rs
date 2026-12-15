@@ -3546,53 +3546,6 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
 }
 
 #[test]
-fn workflow_overview_actions_stay_hidden_without_their_build_flag() {
-    // Flags are fixed per build, so there is nothing to hide when the feature is compiled in.
-    if Flag::WorkflowOverviewActions.compiled_in() {
-        return;
-    }
-    let temp = TempDir::new().unwrap();
-    let mut app = start_with_demo_db(temp.path().join("factory.db"));
-
-    // No Import in the header or among the templates.
-    app.press("id:sidebar-workflows-1").unwrap();
-    app.wait_for("api-gateway · 6 workflows · 2 running")
-        .unwrap();
-    assert!(app.screen().shows("New Workflow"));
-    assert!(!app.screen().matches("id:wfo-header-import").unwrap());
-    assert!(!app.screen().shows("Import..."));
-    assert!(app.screen().shows("Blank workflow"));
-    assert!(!app.screen().matches("id:wfo-template-import").unwrap());
-    assert!(!app.screen().shows("Import from file..."));
-
-    // The inspector's More menu keeps Delete only.
-    app.press("id:wfo-row-fix-issue").unwrap();
-    app.wait_for("Fix until tests pass · max 5").unwrap();
-    app.press("id:wfo-inspector-more").unwrap();
-    app.wait_for("id:wfo-action-delete").unwrap();
-    assert!(!app.screen().matches("id:wfo-action-duplicate").unwrap());
-    assert!(!app.screen().matches("id:wfo-action-toggle-draft").unwrap());
-    assert!(!app.screen().matches("id:wfo-action-export").unwrap());
-
-    app.press_key("escape").unwrap();
-
-    // File › Export Workflow… (⇧⌘E) is gone with them.
-    let _ = app.press_key("mod+shift+e");
-    assert!(
-        !app.screen()
-            .shows("Exported 'Fix issue' to fix-issue.bruk-workflow")
-    );
-    assert!(app.screen().shows("api-gateway · 6 workflows · 2 running"));
-
-    app.press("id:wfo-row-security-audit").unwrap();
-    app.press("id:wfo-inspector-more").unwrap();
-    app.press("id:wfo-action-delete").unwrap();
-    app.wait_for("Deleted workflow 'Security audit'").unwrap();
-    assert!(!app.screen().matches("id:wfo-row-security-audit").unwrap());
-    assert!(app.screen().matches("id:wfo-row-fix-issue").unwrap());
-}
-
-#[test]
 fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");

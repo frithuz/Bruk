@@ -24,7 +24,7 @@ Use **Validate** to locate invalid fields and missing references. Check the Work
 Project Settings › Workflows for definitions that didn't load. Correct the source and press
 **Reload**. Files with duplicate IDs in one folder compete in filename order. The first valid
 definition wins. Keep just one per ID in each layer. Include the namespace to select a particular
-layer. A draft with errors cannot start a run.
+layer. [Publish a draft](../workflows/README.md#duplicating-and-publishing) before running it.
 
 ## Agents
 

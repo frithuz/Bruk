@@ -158,7 +158,12 @@ impl BranchHold {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueueWait {
     /// Its workflow is switched off in Project Settings › Workflows.
-    SwitchedOff { workflow: String },
+    SwitchedOff {
+        workflow: String,
+    },
+    Draft {
+        workflow: String,
+    },
     /// An issue can't run its workflow, for `reason` (it has no input of type issue, say).
     Incompatible {
         workflow: String,
@@ -175,6 +180,7 @@ impl QueueWait {
     pub fn label(&self) -> &'static str {
         match self {
             Self::SwitchedOff { .. } => "Off",
+            Self::Draft { .. } => "Draft",
             Self::Incompatible {
                 kind: WorkKind::Issue,
                 ..
@@ -190,6 +196,7 @@ impl QueueWait {
     /// Why its issue waits, as its inspector and the status line say it.
     pub fn message(&self) -> String {
         match self {
+            Self::Draft { workflow } => super::spawn::draft_message(workflow),
             Self::SwitchedOff { workflow } => switched_off_message(workflow),
             Self::Incompatible {
                 workflow,
@@ -394,8 +401,14 @@ pub(crate) fn project_queue_wait(
     let workflow = catalog.resolve_workflow_by_id_or_name(workflow)?;
     let project_settings = settings.project_settings.get(project_name);
     if workflow_switched_off(project_settings, workflow) {
-        return Some(QueueWait::SwitchedOff {
-            workflow: workflow.name.clone(),
+        return Some(if workflow.draft {
+            QueueWait::Draft {
+                workflow: workflow.name.clone(),
+            }
+        } else {
+            QueueWait::SwitchedOff {
+                workflow: workflow.name.clone(),
+            }
         });
     }
     if let Some(reason) = workflow.intake_problem(kind) {

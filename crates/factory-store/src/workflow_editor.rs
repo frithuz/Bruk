@@ -25,18 +25,7 @@ pub fn open_workflow_editor_from_overview(id: &str) {
 }
 
 pub fn open_workflow_editor_for_selected_overview() {
-    let selected = core().with_untracked(|core| {
-        workflows().with_untracked(|workflows| {
-            let name = core.selected_project_name();
-            let overview = workflows.workflows_overview_for_name(core, &name);
-            workflows
-                .workflows_selected_id
-                .clone()
-                .filter(|id| overview.workflow(id).is_some())
-                .or_else(|| overview.default_selected_id())
-        })
-    });
-    if let Some(id) = selected {
+    if let Some(id) = crate::selected_workflow_overview_id() {
         open_workflow_editor_from_overview(&id);
     }
 }
