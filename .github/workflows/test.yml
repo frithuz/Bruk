@@ -124,7 +124,7 @@ jobs:
     # short of capacity, and a job that no runner picks up within 15 minutes fails
     # the whole run, so each push and pull request asks for as few as it can.
     if: needs.plan.outputs.run_macos_clippy == 'true' || needs.plan.outputs.run_macos_test == 'true'
-    runs-on: blacksmith-6vcpu-macos-27
+    runs-on: blacksmith-12vcpu-macos-27
     environment: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'CI Cache Write' || 'CI Cache Read' }}
     timeout-minutes: 60
     permissions:
