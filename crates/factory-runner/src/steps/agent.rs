@@ -2261,6 +2261,25 @@ fn run_through_module(
         ));
     }
 
+    // An unexplained cancellation or lost response is not evidence that
+    // a turn has suspended. Keep the original dispatch for recovery.
+    if !stopped
+        && env.control.is_paused()
+        && matches!(
+            &end,
+            SessionEnd::Turn(None)
+                | SessionEnd::Turn(Some(Err(TurnError {
+                    error: HostError::Agent(AgentError::Cancelled),
+                    ..
+                })))
+                | SessionEnd::Turn(Some(Ok(TurnOutcome {
+                    stop_reason: StopReason::Cancelled,
+                    ..
+                })))
+        )
+    {
+        return Err(RunnerError::OperationInterrupted);
+    }
     let label = provider.label();
     if !stopped
         && let SessionEnd::Turn(Some(Ok(outcome))) = &end

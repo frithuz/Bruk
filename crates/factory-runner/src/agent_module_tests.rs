@@ -504,6 +504,39 @@ fn run_cost_unreported(events: &[RunnerEvent]) -> bool {
 }
 
 #[test]
+fn a_cancelled_turn_cannot_acknowledge_a_pause() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let control = RunControlHandle::new();
+    let pause = control.clone();
+    let (host, recorded) = fake_host(
+        temp.path(),
+        caps(),
+        Arc::new(move |_| {
+            pause.pause();
+            Ok(PromptOutcome::new(StopReason::Cancelled))
+        }),
+    );
+    let req = module_request(
+        &repo,
+        vec![agent_step("one", "done", None, "First", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with_control(req.clone(), control, |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::Interrupted);
+    assert_eq!(recorded.prompt_texts().len(), 1);
+    assert_eq!(
+        crate::chart::standalone_journal(&req)
+            .unwrap()
+            .issued()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn a_saved_turn_resumes_without_a_second_prompt_and_a_completed_turn_stays_completed() {
     for suspend in [false, true] {
         let temp = tempfile::tempdir().unwrap();
