@@ -4018,6 +4018,26 @@ fn the_run_count_comes_from_the_projects_saved_runs_as_bruk_loads() {
     );
 }
 
+#[test]
+fn runs_and_chats_use_the_explicit_environment_even_with_legacy_dotenv_enabled() {
+    let temp = TempDir::new().unwrap();
+    let dotenv = temp.path().join(".env.local");
+    let contents = "APP_ONLY=value\nREGION=east\n";
+    std::fs::write(&dotenv, contents).unwrap();
+    let state = state_for(&temp.path().join("bruk.db"));
+    let mut settings =
+        factory_config::ProjectSettings::empty("api", temp.path().to_str().unwrap(), "main");
+    settings.add_env_var("REGION", "west", false).unwrap();
+    let mut legacy = serde_json::to_value(settings).unwrap();
+    legacy["load_dotenv_local"] = true.into();
+    let loaded = serde_json::from_value(legacy).unwrap();
+
+    let env = state.core.agent_env(Some(&loaded));
+    assert_eq!(env.get("REGION").unwrap(), "west");
+    assert!(!env.contains_key("APP_ONLY"));
+    assert_eq!(std::fs::read_to_string(dotenv).unwrap(), contents);
+}
+
 pub(crate) fn state_for(db_path: &Path) -> AppState {
     AppState::from_database_result_with_path(
         ProjectDatabase::open(db_path),

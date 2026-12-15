@@ -1036,16 +1036,6 @@ pub fn remove_project_env_var(id: u64) {
     });
 }
 
-pub fn toggle_project_load_dotenv() {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            settings.load_dotenv_local = !settings.load_dotenv_local;
-            settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
 pub fn toggle_project_inherit_host_path() {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {

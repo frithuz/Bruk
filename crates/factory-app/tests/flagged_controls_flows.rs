@@ -98,10 +98,9 @@ fn project_settings_and_preferences_offer_the_pending_settings() {
     );
     assert!(app.screen().shows("Reload workflow files automatically"));
 
-    // Environment: the Shell & dotenv card.
     app.press("id:ps-tab-environment").unwrap();
-    app.wait_for("Shell & dotenv").unwrap();
-    assert!(app.screen().shows("Load .env.local from repository root"));
+    app.wait_for("Shell").unwrap();
+    assert!(!app.screen().shows("Load .env.local from repository root"));
     assert!(app.screen().shows("Inherit host PATH and toolchain shims"));
 
     // Agents & limits: loop attempts, step timeout and CI approval, and no monthly budget.

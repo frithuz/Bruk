@@ -178,7 +178,6 @@ pub struct ProjectSettings {
     /// App-scoped Env secrets explicitly excluded from this project (opt-out of `AllProjects`).
     #[serde(default)]
     pub excluded_app_secrets: BTreeSet<SecretId>,
-    pub load_dotenv_local: bool,
     pub inherit_host_path: bool,
 
     // Agents & limits
@@ -315,7 +314,6 @@ impl ProjectSettings {
 
             env_vars: Vec::new(),
             excluded_app_secrets: BTreeSet::new(),
-            load_dotenv_local: false,
             inherit_host_path: true,
 
             max_loop_attempts: 5,
@@ -457,7 +455,6 @@ impl ProjectSettings {
                 },
             ],
             excluded_app_secrets: BTreeSet::new(),
-            load_dotenv_local: true,
             inherit_host_path: true,
 
             max_loop_attempts: 5,
@@ -784,6 +781,12 @@ mod tests {
             let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
             assert!(settings.auto_reload_workflows);
             settings.auto_reload_workflows = enabled;
+            settings.inherit_host_path = !enabled;
+            settings.add_env_var("REGION", "west", false).unwrap();
+            settings
+                .add_env_var("API_TOKEN", "reference", true)
+                .unwrap();
+            settings.excluded_app_secrets.insert("excluded".into());
             settings
                 .sources
                 .first_settings_mut()
@@ -797,10 +800,12 @@ mod tests {
             let expected = serde_json::to_value(&settings).unwrap();
             let mut legacy = expected.clone();
             legacy["comment_with_run_summary"] = enabled.into();
+            legacy["load_dotenv_local"] = enabled.into();
 
             let loaded: ProjectSettings = serde_json::from_value(legacy).unwrap();
             let saved = serde_json::to_value(loaded).unwrap();
             assert!(saved.get("comment_with_run_summary").is_none());
+            assert!(saved.get("load_dotenv_local").is_none());
             assert_eq!(saved, expected);
             assert_eq!(
                 serde_json::from_value::<ProjectSettings>(saved).unwrap(),
