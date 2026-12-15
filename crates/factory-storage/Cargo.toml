@@ -8,6 +8,12 @@ publish.workspace = true
 doctest = false
 
 [dependencies]
+ed25519-dalek = "3"
+getrandom = "0.4"
+sha2.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
+uuid.workspace = true
 chrono.workspace = true
 factory-chat.workspace = true
 factory-config.workspace = true
@@ -26,4 +32,3 @@ zeroize.workspace = true
 
 [dev-dependencies]
 factory-module-api.workspace = true
-tempfile.workspace = true

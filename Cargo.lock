@@ -1846,6 +1846,7 @@ name = "factory-storage"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "ed25519-dalek",
  "factory-chat",
  "factory-config",
  "factory-github",
@@ -1854,13 +1855,17 @@ dependencies = [
  "factory-types",
  "factory-workflow-runtime",
  "factory-workflows",
+ "getrandom 0.4.4",
  "log",
  "rusqlite",
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "ureq",
+ "uuid",
  "zeroize",
 ]
 
@@ -2048,6 +2053,7 @@ dependencies = [
  "factory-module-api",
  "factory-types",
  "factory-workflows",
+ "libc",
  "log",
  "serde",
  "serde_json",

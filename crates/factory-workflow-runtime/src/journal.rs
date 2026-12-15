@@ -144,6 +144,16 @@ impl Request {
 /// The implementation must reject a stale revision, persist checkpoint and
 /// events together, and return success only after the transaction commits.
 pub trait Store: Send + Sync {
+    /// In-memory execution and previews can omit host observations.
+    fn captures_audit(&self) -> bool {
+        false
+    }
+
+    /// Persist a fact observed between machine boundaries (e.g. a push).
+    fn observe(&self, _run_id: &str, _observation: &crate::audit::Observation) -> Result<(), String> {
+        Ok(())
+    }
+
     fn commit(&self, journal: &Journal, events: &[String]) -> Result<(), String>;
 }
 
