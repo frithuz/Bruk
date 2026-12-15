@@ -616,3 +616,100 @@ states:
     app.press_key("mod+i").unwrap();
     assert!(!app.screen().matches("id:inbox-approve-review").unwrap());
 }
+
+#[test]
+fn offline_export_selects_two_runs_and_verifies_after_project_removal() {
+    use factory_core::RunExecutionState;
+    use std::{fs, process::Command};
+    let temp = TempDir::new().unwrap();
+    let (mut app, db, first, original) = run_with_report(&temp);
+    launch(&mut app, 1);
+    let second = wait_for_run_saved(&mut app, 2, RunExecutionState::Succeeded);
+    let destination = TempDir::new().unwrap();
+    let folder = destination.path();
+    app.press("id:wf-step-card-1").unwrap();
+    app.wait_for("id:wf-artifact-export").unwrap();
+    app.press("id:wf-artifact-export").unwrap();
+    app.wait_for("Run #1 · report · v1").unwrap();
+    app.wait_for("Run #2 · report · v1").unwrap();
+    app.press("id:artifact-select-0").unwrap();
+    app.press("id:artifact-select-1").unwrap();
+    app.press("id:artifact-export-preview").unwrap();
+    app.wait_for("2 runs · 2 versions · 0 files · 0 bytes · 2 omitted")
+        .unwrap();
+    app.on_pick_paths(vec![]).unwrap();
+    app.press("id:artifact-export-save").unwrap();
+    app.wait_for("Export canceled.").unwrap();
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+    app.press("id:artifact-export-back").unwrap();
+    app.press("id:artifact-export-contents").unwrap();
+    app.press("id:artifact-export-preview").unwrap();
+    app.wait_for("2 runs · 2 versions · 2 files · 8 bytes · 0 omitted")
+        .unwrap();
+    app.press("id:artifact-export-record-0").unwrap();
+    app.wait_for("text:/manifest_version/").unwrap();
+    app.press("id:artifact-export-text-0").unwrap();
+    app.wait_for("text:/pass/").unwrap();
+    app.on_pick_paths(vec![folder.to_owned()]).unwrap();
+    app.press("id:artifact-export-save").unwrap();
+    app.wait_for("text:/Saved bruk-artifacts-/").unwrap();
+    drop(app);
+    let package = fs::read_dir(folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let contents = fs::read_to_string(package.join("manifest.jsonl")).unwrap();
+    assert!(!contents.contains("report") && !contents.contains("pass"));
+    let records = contents
+        .lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 2);
+    assert_ne!(records[0]["file"], records[1]["file"]);
+    assert_eq!(records[0]["project_ref"], records[1]["project_ref"]);
+    for (row, run) in records.iter().zip([&second, &first]) {
+        let v = db.artifact_versions(1, run).unwrap().pop().unwrap();
+        assert_eq!(row["version_id"], v.version_id);
+        assert_eq!(row["attempt_ref"], v.attempt);
+        assert_eq!(row["run_ref"], *run);
+        assert_eq!(row["sha256"], v.sha256);
+        assert_eq!(row["file"], format!("{}.bin", v.version_id));
+    }
+    assert!(db.delete_project(1).unwrap());
+    assert!(!original.exists());
+    drop(db);
+    let check = || {
+        Command::new("python3")
+            .arg("-I")
+            .arg(package.join("verify.py"))
+            .arg(&package)
+            .output()
+            .unwrap()
+    };
+    let output = check();
+    assert!(output.status.success(), "{output:?}");
+    let copy = package.join(records[0]["file"].as_str().unwrap());
+    fs::remove_file(&copy).unwrap();
+    assert!(!check().status.success());
+    #[cfg(unix)]
+    {
+        let other = package.join(records[1]["file"].as_str().unwrap());
+        std::os::unix::fs::symlink(&other, &copy).unwrap();
+        assert!(!check().status.success());
+        fs::remove_file(&copy).unwrap();
+    }
+    fs::write(&copy, b"fail").unwrap();
+    assert!(!check().status.success());
+    fs::write(&copy, b"pass").unwrap();
+    assert!(check().status.success());
+    let manifest = package.join("manifest.jsonl");
+    fs::remove_file(&manifest).unwrap();
+    fs::write(&manifest, format!("{}\n", records[0])).unwrap();
+    assert!(!check().status.success());
+    fs::write(&manifest, contents).unwrap();
+    assert!(check().status.success());
+    fs::remove_file(package.join("COMPLETE")).unwrap();
+    assert!(!check().status.success());
+}

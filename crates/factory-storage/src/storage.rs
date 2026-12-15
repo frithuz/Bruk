@@ -320,6 +320,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_workflow_artifacts,
     ProjectDatabase::keep_artifact_attempts,
     ProjectDatabase::keep_artifact_retention,
+    ProjectDatabase::keep_artifact_export_fields,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.

@@ -28,7 +28,8 @@ preview is limited and displays text without executing it.
 
 Open **Output** on each final check. **report · v1** records the transient failure
 and **report · v2** records the successful retry. The optional log has no version.
-This history remains available after worktree and log cleanup.
+This history remains available after worktree and log cleanup. To keep the plan and both
+reports together, [export the selected versions](exporting-artifacts.md).
 
 By default, Bruk keeps the files for 90 days from run completion. Held and recoverable
 runs are protected. After cleanup, **Local file expired** replaces the preview. The

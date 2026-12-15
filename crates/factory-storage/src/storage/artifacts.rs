@@ -32,6 +32,8 @@ pub struct ArtifactVersion {
     pub name: String,
     pub version_id: String,
     pub media_type: String,
+    pub schema_version: Option<u32>,
+    pub sensitive: bool,
     pub byte_count: u64,
     pub created_at_ms: i64,
     /// Unix seconds when cleanup retired the local bytes. The digest,
@@ -62,6 +64,8 @@ impl ArtifactVersion {
             snapshot_sha256: row.get(8)?,
             version_id: row.get(9)?,
             expired_at: row.get(10)?,
+            schema_version: row.get(11)?,
+            sensitive: row.get(12)?,
         })
     }
 }
@@ -102,9 +106,43 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    pub(super) fn keep_artifact_export_fields(&self) -> Result<(), StorageError> {
+        self.add_column_if_missing("workflow_artifacts", "schema_version", "INTEGER")?;
+        self.add_column_if_missing(
+            "workflow_artifacts",
+            "sensitive",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+    }
+
     fn artifacts_dir(&self) -> Result<PathBuf, StorageError> {
         let path = self.path().ok_or(Artifact(UNAVAILABLE))?;
         Ok(BrukHome::with_database_path(path).artifacts_dir())
+    }
+
+    /// The local package picker shows this run first, then other runs in the
+    /// same project. Never load transcripts, commands or run view JSON here.
+    pub fn artifact_catalog(
+        &self,
+        project: ProjectId,
+        current_run: &str,
+    ) -> Result<Vec<(u32, ArtifactVersion)>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT a.invocation, a.attempt, a.name, a.media_type, a.byte_count, a.created_at_ms,
+                    a.sha256, a.revision, a.snapshot_sha256, a.version_id, a.expired_at,
+                    a.schema_version, a.sensitive, a.run_id, r.run_number
+               FROM workflow_artifacts a
+               JOIN workflow_runs r ON r.id=a.run_id AND r.project_id=a.project_id
+              WHERE a.project_id=?1 AND a.ready=1
+              ORDER BY a.run_id=?2 DESC, r.run_number DESC, a.rowid",
+        )?;
+        let versions = statement.query_map(params![project as i64, current_run], |row| {
+            Ok((
+                row.get(14)?,
+                ArtifactVersion::from_row(project, &row.get::<_, String>(13)?, row)?,
+            ))
+        })?;
+        Ok(versions.collect::<Result<_, _>>()?)
     }
 
     /// All captured versions, including diagnostics from unsuccessful
@@ -116,7 +154,7 @@ impl ProjectDatabase {
     ) -> Result<Vec<ArtifactVersion>, StorageError> {
         let mut statement = self.conn.prepare(
             "SELECT invocation, attempt, name, media_type, byte_count, created_at_ms,
-                    sha256, revision, snapshot_sha256, version_id, expired_at
+                    sha256, revision, snapshot_sha256, version_id, expired_at, schema_version, sensitive
                FROM workflow_artifacts
               WHERE project_id=?1 AND run_id=?2 AND ready=1 ORDER BY rowid",
         )?;
@@ -136,7 +174,7 @@ impl ProjectDatabase {
             .conn
             .query_row(
                 "SELECT invocation, attempt, name, media_type, byte_count, created_at_ms,
-                    sha256, revision, snapshot_sha256, version_id, expired_at
+                    sha256, revision, snapshot_sha256, version_id, expired_at, schema_version, sensitive
                FROM workflow_artifacts
               WHERE project_id=?1 AND run_id=?2 AND version_id=?3 AND ready=1",
                 params![project as i64, run, version],
@@ -218,6 +256,8 @@ impl ProjectDatabase {
             work,
             name,
             media_type,
+            schema_version,
+            sensitive,
             bytes,
             revision,
             snapshot_sha256,
@@ -262,8 +302,8 @@ impl ProjectDatabase {
         let inserted = self.conn.execute(
             "INSERT INTO workflow_artifacts
                  (project_id, run_id, invocation, attempt, name, version_id, media_type,
-                  byte_count, created_at_ms, sha256, revision, snapshot_sha256, ready)
-             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0
+                  byte_count, created_at_ms, sha256, revision, snapshot_sha256, schema_version, sensitive, ready)
+             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0
              WHERE EXISTS (SELECT 1 FROM workflow_artifact_attempts
                      WHERE project_id=?1 AND run_id=?2 AND invocation=?3 AND attempt=?4 AND issued=1)
              ON CONFLICT(project_id,run_id,invocation,attempt,name) DO NOTHING",
@@ -279,7 +319,9 @@ impl ProjectDatabase {
                 current_unix_millis(),
                 digest,
                 revision,
-                snapshot_sha256
+                snapshot_sha256,
+                schema_version,
+                sensitive
             ],
         )?;
         if inserted == 0 {
@@ -289,7 +331,8 @@ impl ProjectDatabase {
                     "SELECT version_id FROM workflow_artifacts
                   WHERE project_id=?1 AND run_id=?2 AND invocation=?3 AND attempt=?4
                     AND name=?5 AND media_type=?6 AND sha256=?7 AND ready=1
-                    AND revision IS ?8 AND snapshot_sha256 IS ?9",
+                    AND revision IS ?8 AND snapshot_sha256 IS ?9
+                    AND schema_version IS ?10 AND sensitive=?11",
                     params![
                         project as i64,
                         work.run_id,
@@ -299,7 +342,9 @@ impl ProjectDatabase {
                         media_type,
                         digest,
                         revision,
-                        snapshot_sha256
+                        snapshot_sha256,
+                        schema_version,
+                        sensitive
                     ],
                     |row| row.get(0),
                 )

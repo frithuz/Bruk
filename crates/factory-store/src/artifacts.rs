@@ -18,6 +18,7 @@ use std::{
 };
 
 type Database = Arc<Mutex<ProjectDatabase>>;
+pub mod export;
 mod retention;
 pub(crate) use retention::sweep_on_startup;
 pub use retention::{CleanupPreview, preview_cleanup};

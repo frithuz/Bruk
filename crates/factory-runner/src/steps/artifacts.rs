@@ -277,6 +277,9 @@ impl<'a> OutputArea<'a> {
                     work: &work.id,
                     name,
                     media_type: &output.media_type,
+                    schema_version: output.schema.as_ref().map(|schema| schema.version),
+                    sensitive: env.redactor.matches_bytes(bytes)
+                        || env.redactor.matches_bytes(output.media_type.as_bytes()),
                     bytes,
                     revision: self.revision.as_deref(),
                     snapshot_sha256: self.snapshot.as_deref(),

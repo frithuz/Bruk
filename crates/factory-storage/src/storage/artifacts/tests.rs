@@ -32,10 +32,49 @@ fn capture(work: &WorkId) -> Capture<'_> {
         work,
         name: "report",
         media_type: "application/xml",
+        schema_version: None,
+        sensitive: false,
         bytes: b"<private/>",
         revision: None,
         snapshot_sha256: None,
     }
+}
+
+#[test]
+fn upgrade_keeps_older_files_and_new_capture_flags_survive_restart() {
+    let (temp, db, work) = fixture();
+    let v = db.capture_artifact(1, capture(&work)).unwrap();
+    db.conn
+        .execute_batch(
+            "ALTER TABLE workflow_artifacts DROP COLUMN sensitive;
+         ALTER TABLE workflow_artifacts DROP COLUMN schema_version;
+         PRAGMA user_version=16;",
+        )
+        .unwrap();
+    drop(db);
+    let open = || ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
+    let db = open();
+    let old = db.artifact_version(1, "run", &v).unwrap().unwrap();
+    assert_eq!(old.schema_version, None);
+    assert_eq!(db.read_artifact(1, "run", &v).unwrap(), b"<private/>");
+    let flagged = db
+        .capture_artifact(
+            1,
+            Capture {
+                name: "restricted",
+                sensitive: true,
+                ..capture(&work)
+            },
+        )
+        .unwrap();
+    drop(db);
+    assert!(
+        open()
+            .artifact_version(1, "run", &flagged)
+            .unwrap()
+            .unwrap()
+            .sensitive
+    );
 }
 
 #[test]

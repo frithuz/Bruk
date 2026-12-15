@@ -124,6 +124,11 @@ impl SecretRedactor {
         self.automaton.is_none()
     }
 
+    /// Detect known secrets in a file without decoding or changing its bytes.
+    pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        self.automaton.as_ref().is_some_and(|ac| ac.is_match(bytes))
+    }
+
     /// Whether `raw` is one of the values this redactor removes, as it was given.
     pub(crate) fn covers(&self, raw: &str) -> bool {
         self.entries.iter().any(|(pattern, _)| pattern == raw)

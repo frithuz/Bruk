@@ -261,6 +261,12 @@ fn manual_file_example_validates_before_dispatch_and_keeps_skipped_optional_file
     assert_eq!(bound["result"], check["artifacts"]["report"]);
     assert_eq!(bound["plan"], check["artifacts"]["plan"]);
     assert!(bound.get("log").is_none());
+    let report = db
+        .artifact_version(1, "run-tools", bound["result"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.schema_version, Some(1));
+    assert!(!report.sensitive);
     assert_eq!(
         db.read_artifact(1, "run-tools", bound["result"].as_str().unwrap())
             .unwrap(),

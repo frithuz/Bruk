@@ -4,6 +4,8 @@ use factory_store::artifacts::{self, File, Row, Source};
 use factory_ui_kit::{long_text::wrapping_mono_block, palette};
 use nsh_core::prelude::*;
 
+mod export;
+
 pub fn panel(source: Source, blocked: Signal<bool>) -> AnyElement {
     let prefix = match &source {
         Source::Gate(_) => "inbox",
@@ -29,6 +31,11 @@ pub fn panel(source: Source, blocked: Signal<bool>) -> AnyElement {
         if rows.as_ref().is_ok_and(Vec::is_empty) {
             return None;
         }
+        let export = rows
+            .as_ref()
+            .ok()
+            .and_then(|rows| rows.iter().find_map(|row| row.file.clone()))
+            .map(|file| export::button(file, prefix));
         let mut body = view()
             .min_w(px(0.))
             .gap(px(10.))
@@ -53,7 +60,8 @@ pub fn panel(source: Source, blocked: Signal<bool>) -> AnyElement {
                         secondary_button("Refresh".into(), artifacts::refresh)
                             .test_id(&format!("{prefix}-artifact-refresh"))
                             .accessibility_label("Refresh and verify local files"),
-                    ),
+                    )
+                    .child(export),
             );
         match rows {
             Ok(rows) => {
