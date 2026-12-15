@@ -192,7 +192,7 @@ impl FileSpec {
         if reply || matches!(kind, Contract::Interface | Contract::Call) {
             if !self.path.is_empty() {
                 return Err(format!(
-                    "{at}/path: a reply or composite mapping has no local path"
+                    "{at}/path: a reply, review or composite mapping has no local path"
                 ));
             }
         } else if self.path.trim().is_empty()

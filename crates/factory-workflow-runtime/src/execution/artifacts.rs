@@ -104,6 +104,16 @@ impl Execution {
         let Some(files) = desc.artifacts(&work.input).map_err(|_| INVALID)? else {
             return Ok(());
         };
+        if let Some(reference) = work.review_id() {
+            if output["review_id"] != reference {
+                return Err(INVALID);
+            }
+            for (name, spec) in &files.inputs {
+                if spec.required {
+                    self.read_input(id, name)?.ok_or(MISSING)?;
+                }
+            }
+        }
         for (name, spec) in files.outputs {
             let Some(version) = output["artifacts"][&name].as_str() else {
                 if spec.required {

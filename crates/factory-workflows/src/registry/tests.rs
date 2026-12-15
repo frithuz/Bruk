@@ -350,3 +350,17 @@ fn module_file_binding_requires_environment_access_and_leaves_existing_ports_alo
     assert_eq!(bind(&legacy, caps, existing.clone()).unwrap(), existing);
     assert!(bind(&legacy, caps, files).is_err());
 }
+
+#[test]
+fn review_gates_accept_only_declared_pathless_inputs() {
+    let registry = Registry::default();
+    let gate = registry.resolve("bruk.gate").unwrap();
+    let mut input = json!({"artifacts":{"inputs":{"plan":{
+        "from":"steps.plan.artifacts.report","media_type":"text/plain"
+    }}}});
+    gate.validate(&input, &BTreeSet::new()).unwrap();
+    input["artifacts"]["inputs"]["plan"]["path"] = json!("plan.md");
+    assert!(gate.validate(&input, &BTreeSet::new()).is_err());
+    let output = json!({"artifacts":{"outputs":{"plan":{"media_type":"text/plain"}}}});
+    assert!(gate.validate(&output, &BTreeSet::new()).is_err());
+}

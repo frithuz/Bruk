@@ -13,7 +13,7 @@ use std::{fs, io, io::Write, path::PathBuf};
 use uuid::Uuid;
 
 mod history;
-pub use history::{ArtifactAttempt, ArtifactOutcome};
+pub use history::{ArtifactAttempt, ArtifactOutcome, ArtifactReview};
 
 #[cfg(test)]
 mod tests;

@@ -1775,6 +1775,11 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
     // A gate with choices of its own offers them in place of Approve and Request Changes
     // (BRUK-171), the first as the main one. They take the room Stop Run leaves them, and go on
     // to more lines when they don't fit there.
+    let blocked = signal(false);
+    let files = factory_ui_common::artifacts::panel(
+        store::artifacts::Source::Gate(req.id.clone()),
+        blocked,
+    );
     let mut answers = view()
         .flex_1()
         .min_w(px(0.0))
@@ -1783,27 +1788,33 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
         .items_center()
         .gap(px(8.0));
     if detail.choices.is_empty() {
+        let approve = req.id.clone();
+        let revise = req.id.clone();
         answers = answers
             .child(review_answer_button(
                 "inbox-approve-review",
                 req.primary_action_label(),
                 true,
-                store::inbox_approve_review,
+                Some(blocked),
+                move || store::inbox_answer_review(&approve, store::ReviewAction::Approve),
             ))
             .child(review_answer_button(
                 "inbox-request-changes",
                 "Request Changes",
                 false,
-                store::inbox_request_changes,
+                None,
+                move || store::inbox_answer_review(&revise, store::ReviewAction::RequestChanges),
             ));
     } else {
         for (index, choice) in detail.choices.iter().enumerate() {
             let id = choice.id.clone();
+            let gate = req.id.clone();
             answers = answers.child(review_answer_button(
                 &format!("inbox-gate-choice-{}", choice.id),
                 &choice.label,
                 index == 0,
-                move || store::inbox_choose_review(&id),
+                Some(blocked),
+                move || store::inbox_answer_review(&gate, store::ReviewAction::Choice(&id)),
             ));
         }
     }
@@ -1880,6 +1891,7 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
     view()
         .gap(px(16.0))
         .child(summary_card)
+        .child(files)
         .child(lane_choices)
         .child(actions)
         .child(note_to_agent_section(note_label, &req.note_placeholder))
@@ -1932,11 +1944,14 @@ fn review_answer_button(
     test_id: &str,
     label: &str,
     main: bool,
+    blocked: Option<Signal<bool>>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let button = button()
         .test_id(test_id)
         .accessibility_label(label.to_owned())
+        .disabled(move || blocked.is_some_and(|blocked| blocked.get()))
+        .disabled_style(|s| s.opacity(0.5))
         .on_press(on_press)
         .h(px(34.0))
         .rounded(px(8.0))

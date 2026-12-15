@@ -1892,6 +1892,7 @@ dependencies = [
  "factory-updater",
  "factory-workflow-runtime",
  "factory-workflows",
+ "imara-diff",
  "libc",
  "log",
  "nsh-core",

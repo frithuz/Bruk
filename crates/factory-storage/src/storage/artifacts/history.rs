@@ -3,9 +3,10 @@
 //! records whether the attempt ever published that version to the machine.
 use super::{ProjectDatabase, ProjectId, StorageError};
 use factory_workflow_runtime::{
-    execution::{ArtifactVisit, VisitResult},
+    execution::{ArtifactVisit, Visit, VisitResult},
     journal::{Journal, Phase},
 };
+use factory_workflows::{GateAnswer, artifacts::Artifacts};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -36,9 +37,56 @@ pub struct ArtifactAttempt {
     pub failed_step: bool,
     pub exit_code: Option<i64>,
     pub outputs: BTreeMap<String, String>,
+    /// The attempt token is the opaque review_id. Each answer stays beside
+    /// this occurrence's exact scope.inputs, including after a rewind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ArtifactReview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactReview {
+    pub gate_id: String,
+    pub required: BTreeMap<String, bool>,
+    /// Only the choice ID. The note stays in the private run record.
+    pub choice: Option<String>,
 }
 
 impl ProjectDatabase {
+    /// Dispatch already resolved the producer through the machine's visible
+    /// scope. Re-open only those pins, using the sealed checkpoint rather
+    /// than a version supplied by the UI or the latest output for a name.
+    pub(crate) fn verify_review_files(
+        &self,
+        project: ProjectId,
+        visit: &Visit,
+    ) -> Result<(), StorageError> {
+        let invalid = StorageError::Artifact("Cannot verify the files for this review");
+        let work = &visit.work;
+        let files: Artifacts = serde_json::from_value(work.input["artifacts"].clone())?;
+        let Some(pins) = visit
+            .artifacts
+            .as_ref()
+            .and_then(|scope| scope.inputs.as_ref())
+        else {
+            return Err(invalid);
+        };
+        for (name, spec) in files.inputs {
+            if !spec.required {
+                continue;
+            }
+            let Some(version) = pins.get(&name) else {
+                return Err(invalid);
+            };
+            if work.input["artifact_versions"][&name] != *version {
+                return Err(invalid);
+            }
+            let bytes = self.read_artifact(project, &work.id.run_id, version)?;
+            spec.validate_bytes(&bytes)
+                .map_err(StorageError::Artifact)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn keep_artifact_attempts(&self) -> Result<(), StorageError> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS workflow_artifact_attempts (
@@ -130,7 +178,52 @@ impl ProjectDatabase {
                 failed_step,
                 exit_code: None,
                 outputs: BTreeMap::new(),
+                review: None,
             };
+            if visit.work.review_id().is_some()
+                && let Some(gate_id) = visit.work.gate_id()
+            {
+                let held = host.gate_answers.get(&gate_id);
+                if held.is_some_and(|answer| !matches!(answer, GateAnswer::RequestChanges { .. }))
+                    && prior.is_none_or(|old| {
+                        !old.checkpoint().host().gate_answers.contains_key(&gate_id)
+                    })
+                {
+                    // This transaction is also the acceptance boundary for
+                    // an answer made while the worker was suspended.
+                    self.verify_review_files(project, visit).map_err(|_| {
+                        StorageError::Journal(
+                            "A file required for review could not be verified".into(),
+                        )
+                    })?;
+                }
+                let value = match &visit.result {
+                    VisitResult::Completed(value) => Some(value),
+                    _ => host
+                        .buffered
+                        .iter()
+                        .find(|(work, _)| work == id)
+                        .and_then(|(_, result)| result.as_ref().ok()),
+                };
+                let choice = value.and_then(|v| v["choice"].as_str()).or_else(|| {
+                    held.map(|answer| match answer {
+                        GateAnswer::Approve { .. } => "approve",
+                        GateAnswer::RequestChanges { .. } => "request_changes",
+                        GateAnswer::Choice { id, .. } => id.as_str(),
+                    })
+                });
+                let files: Artifacts =
+                    serde_json::from_value(visit.work.input["artifacts"].clone())?;
+                details.review = Some(ArtifactReview {
+                    gate_id,
+                    required: files
+                        .inputs
+                        .into_iter()
+                        .map(|(name, spec)| (name, spec.required))
+                        .collect(),
+                    choice: choice.map(str::to_owned),
+                });
+            }
             if let VisitResult::Completed(value) = &visit.result {
                 details.exit_code = value["exit_code"].as_i64();
                 if let Some(files) = value["artifacts"].as_object() {

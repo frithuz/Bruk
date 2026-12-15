@@ -36,11 +36,11 @@ impl Work {
     /// the original structured options in the pending request and snapshot.
     pub fn dispatch_input(&self) -> Value {
         let mut args = self.input.clone();
-        if matches!(self.src.as_str(), "bruk.shell" | "bruk.agent")
+        if matches!(self.src.as_str(), "bruk.shell" | "bruk.agent" | "bruk.gate")
             && let Some(map) = args.as_object_mut()
         {
             map.remove("artifact_versions");
-            if self.src == "bruk.agent" {
+            if self.src != "bruk.shell" {
                 map.remove("artifacts");
             }
         }

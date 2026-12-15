@@ -144,6 +144,12 @@ impl Request {
 /// The implementation must reject a stale revision, persist checkpoint and
 /// events together, and return success only after the transaction commits.
 pub trait Store: Send + Sync {
+    /// Only a current, dispatched occurrence can accept an approval.
+    /// Implementations re-read its required files from the same profile.
+    fn verify_review(&self, _work: &WorkId) -> bool {
+        false
+    }
+
     /// Keep the same profile available while replay opens or closes child
     /// workflows. In-memory simulations can omit local file access.
     fn artifact_store(&self) -> Option<std::sync::Arc<dyn Store>> {

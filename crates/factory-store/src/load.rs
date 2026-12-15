@@ -912,7 +912,15 @@ impl AppState {
             held,
         };
         app.inbox.file_agents_moved_notice(&app.core);
-        file_held_run_items(&mut app.inbox, &app.held);
+        file_held_run_items(
+            &mut app.inbox,
+            &app.held,
+            app.core
+                .db
+                .as_ref()
+                .and_then(|db| db.lock().ok())
+                .as_deref(),
+        );
         app.workspace
             .follow_selected_project(&app.core, &app.run_views, &app.held);
         for (project_name, problem) in startup_secret_problems {

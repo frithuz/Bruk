@@ -27,14 +27,24 @@ impl Descriptor {
         }
     }
 
-    fn complete(&self, value: &Value) -> bool {
+    fn complete(&self, value: &Value, review_id: Option<&str>) -> bool {
         let Some(fields) = value.as_object() else {
             return false;
         };
+        // File reviews add one occurrence-specific output. Legacy gates
+        // must still return exactly their original set of fields.
+        let gate = self.operation == Operation::Gate;
+        if gate && value["review_id"].as_str() != review_id {
+            return false;
+        }
+        let mut expected = self
+            .outputs
+            .iter()
+            .filter(|(key, _)| !(gate && review_id.is_none() && key.as_str() == "review_id"));
         // Even a port that was optional for authoring can affect a guard. Require
         // the entire declared result, with no unexpected or private fields.
-        fields.len() == self.outputs.len()
-            && self.outputs.iter().all(|(key, port)| {
+        fields.len() == expected.clone().count()
+            && expected.all(|(key, port)| {
                 fields
                     .get(key)
                     .is_some_and(|value| port.value_type.accepts(value))
@@ -46,6 +56,8 @@ impl Descriptor {
 pub struct Correlation {
     id: OperationId,
     src: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_id: Option<String>,
 }
 
 impl Correlation {
@@ -83,6 +95,7 @@ impl Correlation {
         Ok(Self {
             id: OperationId::from_digest(Sha256::digest(bytes).into()),
             src: work.src.clone(),
+            review_id: work.review_id().map(str::to_owned),
         })
     }
 
@@ -110,7 +123,9 @@ impl Correlation {
             return unknown();
         }
         let valid = match &evidence.outcome {
-            Verification::Completed(output) => descriptor.complete(output),
+            Verification::Completed(output) => {
+                descriptor.complete(output, self.review_id.as_deref())
+            }
             Verification::Failed(error) => {
                 error["message"]
                     .as_str()
@@ -192,6 +207,30 @@ mod tests {
             saved.accept(desc, &saved, None).outcome,
             Verification::Unknown
         );
+    }
+
+    #[test]
+    fn only_the_reviewed_occurrence_can_supply_the_review_reference() {
+        let registry = Registry::default();
+        let desc = registry.resolve("bruk.gate").unwrap();
+        let mut job = work(&desc.src);
+        job.input = json!({"artifacts":{"inputs":{}}});
+        let saved = Correlation::new(&job, "bruk", "local", "gate").unwrap();
+        for reference in ["a1", "a2"] {
+            let answer = Verification::Completed(json!({
+                "choice":"approve","note":"","output":"","exit_code":0,"status":"completed",
+                "review_id":reference
+            }));
+            let receipt = Evidence::new(saved.id(), answer.clone());
+            assert_eq!(
+                saved.accept(desc, &saved, Some(receipt)).outcome,
+                if reference == "a1" {
+                    answer
+                } else {
+                    Verification::Unknown
+                }
+            );
+        }
     }
 
     #[test]

@@ -111,6 +111,8 @@ pub enum RunnerError {
     /// waits again, as the same step, once the run goes on.
     #[error("the run was held while this gate waited")]
     HeldAtGate,
+    #[error("The files for the saved review could not be verified")]
+    UnverifiedReview,
     #[error("The agent saved its turn")]
     Suspended(Box<factory_workflow_runtime::checkpoint::SuspendedTurn>),
 }
@@ -209,13 +211,24 @@ struct GateSlot {
     /// The ids of the choices the gate offers in place of Approve and Request Changes
     /// (BRUK-171); empty for a gate that offers those two.
     choices: Vec<String>,
+    review: Option<ReviewCheck>,
 }
+
+type ReviewCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl GateSlot {
     /// Whether the gate takes `decision`: a gate with choices takes one of them, any other gate
     /// Approve and Request Changes, and every gate Stop (and `StartWithout`, which stops the run
     /// anywhere but at a step waiting for MCP servers).
     fn offers(&self, decision: &GateDecision) -> bool {
+        if matches!(
+            decision,
+            GateDecision::Approve { .. } | GateDecision::Choice { .. }
+        ) && let Some(verify) = &self.review
+            && !verify()
+        {
+            return false;
+        }
         match decision {
             GateDecision::Approve { .. } | GateDecision::RequestChanges { .. } => {
                 self.choices.is_empty()
@@ -606,16 +619,31 @@ impl RunControlHandle {
     /// [`Self::open_gate`] for an approval gate that offers `choices`, by id, in place of
     /// Approve and Request Changes (BRUK-171); none offers those two. A decision given while the
     /// run was held at the gate ([`Self::keep_gate_decision`]) decides it at once.
-    fn open_gate_offering(&self, gate_id: &str, choices: Vec<String>) -> bool {
+    fn open_gate_offering(&self, gate_id: &str, choices: Vec<String>) {
+        self.open_review(gate_id, choices, None)
+            .expect("a gate without files has no saved review to verify");
+    }
+
+    fn open_review(
+        &self,
+        gate_id: &str,
+        choices: Vec<String>,
+        review: Option<ReviewCheck>,
+    ) -> Result<bool, RunnerError> {
         let mut gates = self.shared.gates.lock().expect("gate mutex poisoned");
         let mut gate = GateSlot {
             decision: None,
             choices,
+            review,
         };
-        if let Some(kept) = gates.kept.remove(gate_id)
-            && gate.offers(&kept)
-        {
-            gate.decision = Some(kept);
+        if let Some(kept) = gates.kept.remove(gate_id) {
+            if gate.offers(&kept) {
+                gate.decision = Some(kept);
+            } else if gate.review.is_some() {
+                // The journal already accepted this occurrence's answer.
+                // A failed recheck cannot open it for a second decision.
+                return Err(RunnerError::UnverifiedReview);
+            }
         }
         let decided = gate.decision.is_some();
         if !decided && let Some((_, step)) = &self.step {
@@ -623,7 +651,7 @@ impl RunControlHandle {
         }
         gates.open.insert(gate_id.to_owned(), gate);
         *self.opened.lock().expect("gate mutex poisoned") = Some(gate_id.to_owned());
-        decided
+        Ok(decided)
     }
 
     /// Return true if Pause or Stop interrupted the checkout delay.
@@ -1844,6 +1872,19 @@ mod tests {
             control.wait_for_gate(),
             GateDecision::RequestChanges { .. }
         ));
+    }
+
+    #[test]
+    fn a_failed_recheck_never_reopens_an_answered_file_review() {
+        let control = RunControlHandle::new();
+        let id = "run:gate:review";
+        control.keep_gate_decision(id, GateDecision::Approve { note: None });
+        assert!(matches!(
+            control.open_review(id, vec![], Some(Arc::new(|| false))),
+            Err(RunnerError::UnverifiedReview)
+        ));
+        assert!(control.open_gates().is_empty());
+        assert!(!control.resolve_gate(id, GateDecision::RequestChanges { note: None }));
     }
 
     /// A gate with choices of its own (BRUK-171) takes one of them, or Stop, and nothing else; the

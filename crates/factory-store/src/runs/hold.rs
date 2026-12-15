@@ -1021,7 +1021,11 @@ pub(crate) fn keep_held_gate_answer(gate_id: &str, decision: &GateDecision) -> b
 }
 
 /// Files the Inbox items of the runs held when Bruk opened.
-pub(crate) fn file_held_run_items(inbox: &mut Inbox, held: &HeldRuns) {
+pub(crate) fn file_held_run_items(
+    inbox: &mut Inbox,
+    held: &HeldRuns,
+    db: Option<&ProjectDatabase>,
+) {
     for item in held.interrupted.values() {
         let run = &item.saved;
         let why = item.error.as_ref().unwrap_or(&run.summary).clone();
@@ -1056,6 +1060,43 @@ pub(crate) fn file_held_run_items(inbox: &mut Inbox, held: &HeldRuns) {
     }
     for run in held.runs.values() {
         let _ = inbox.file_held_run(run);
+        // Reconstruct the original review alongside the hold. Only the
+        // pending occurrence may reappear, never an earlier revision.
+        let saved = &run.saved;
+        let Some(db) = db else { continue };
+        let mut pending = db
+            .artifact_attempts(saved.project_id, &saved.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|attempt| attempt.ended_ms.is_none() && attempt.scope.inputs.is_some())
+            .filter_map(|attempt| attempt.review)
+            .filter(|review| review.choice.is_none())
+            .map(|review| review.gate_id)
+            .collect::<BTreeSet<_>>();
+        if pending.is_empty() {
+            continue;
+        }
+        for event in db
+            .list_run_events(&saved.id)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+        {
+            if let Ok(event) = RunnerEvent::from_history_json(&event.event_json)
+                && let Some(gate) = super::registry::ReviewGate::from_event(&event)
+                && pending.remove(&gate.gate_id)
+            {
+                let _ = inbox.file_saved_request(gate.attention_request(
+                    &saved.project_name,
+                    &saved.workflow_name,
+                    saved.run_number,
+                    saved.work_key.as_ref(),
+                ));
+                if pending.is_empty() {
+                    break;
+                }
+            }
+        }
     }
 }
 

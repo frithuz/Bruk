@@ -404,6 +404,17 @@ impl<'a> Driver<'a> {
         self.env.control.end_step(index);
         self.failed(&id, index, code);
         let message = self.env.redactor.redact(message);
+        if code == "artifact_input" {
+            // The view keeps transcript entries even if onError handles
+            // the failure and the run subsequently completes.
+            let _ = self.env.tx.send(RunnerEvent::TranscriptAppended {
+                step_index: index,
+                node_path: id.path.clone(),
+                entry: StepTranscriptEntry::Notice {
+                    message: message.clone(),
+                },
+            });
+        }
         let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
             step_index: index,
             node_path: id.path.clone(),

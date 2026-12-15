@@ -620,108 +620,82 @@ pub fn inbox_let_agent_decide() {
     }
 }
 
+pub enum ReviewAction<'a> {
+    Approve,
+    RequestChanges,
+    Choice(&'a str),
+}
+
 pub fn inbox_approve_review() {
-    let mut closed_id = None;
-    let mut note_for_runner = None;
-    batch(|| {
-        shell().update(|shell| {
-            inbox().update(|inbox| {
-                let Some(id) = inbox.inbox_selected_id.clone() else {
-                    return;
-                };
-                let note = inbox.inbox_note_draft.clone();
-                if let Some(answered) = inbox.inbox.approve_review(&id, Some(&note)) {
-                    closed_id = Some(answered.id.clone());
-                    note_for_runner = Some(note);
-                    inbox.inbox_feedback =
-                        Some(format!("Approved review — {}", answered.context_label));
-                    shell.status_message =
-                        Some(format!("Approved review for {}", answered.context_label));
-                    inbox.sync_inbox_selection_and_drafts();
-                }
-            })
-        })
-    });
-    if let Some(id) = closed_id {
-        resolve_runner_gate_by_id(
-            &id,
-            GateDecision::Approve {
-                note: note_for_runner.filter(|n| !n.trim().is_empty()),
-            },
-        );
-        crate::identity::close_notification(id);
+    if let Some(id) = inbox_selected_id() {
+        inbox_answer_review(&id, ReviewAction::Approve);
     }
 }
 
 pub fn inbox_request_changes() {
-    let mut closed_id = None;
-    let mut note_for_runner = None;
-    batch(|| {
-        shell().update(|shell| {
-            inbox().update(|inbox| {
-                let Some(id) = inbox.inbox_selected_id.clone() else {
-                    return;
-                };
-                let note = inbox.inbox_note_draft.clone();
-                if let Some(answered) = inbox.inbox.request_changes(&id, Some(&note)) {
-                    closed_id = Some(answered.id.clone());
-                    note_for_runner = Some(note);
-                    inbox.inbox_feedback =
-                        Some(format!("Requested changes — {}", answered.context_label));
-                    shell.status_message =
-                        Some(format!("Requested changes for {}", answered.context_label));
-                    inbox.sync_inbox_selection_and_drafts();
-                }
-            })
-        })
-    });
-    if let Some(id) = closed_id {
-        resolve_runner_gate_by_id(
-            &id,
-            GateDecision::RequestChanges {
-                note: note_for_runner.filter(|n| !n.trim().is_empty()),
-            },
-        );
-        crate::identity::close_notification(id);
+    if let Some(id) = inbox_selected_id() {
+        inbox_answer_review(&id, ReviewAction::RequestChanges);
     }
 }
 
-/// Answers the selected review with its gate's own choice `choice` (BRUK-171), by id, and the
-/// note drafted for it; nothing happens when the review doesn't offer that choice.
 pub fn inbox_choose_review(choice: &str) {
-    let mut closed_id = None;
-    let mut note_for_runner = None;
+    if let Some(id) = inbox_selected_id() {
+        inbox_answer_review(&id, ReviewAction::Choice(choice));
+    }
+}
+
+/// Bind the button to the occurrence that rendered it. A rejected answer
+/// leaves both the pending item and the operator's draft intact.
+pub fn inbox_answer_review(id: &str, action: ReviewAction<'_>) {
+    let decision = inbox().with_untracked(|s| {
+        if s.inbox_selected_id.as_deref() != Some(id) {
+            return None;
+        }
+        let choices = s.inbox.review_choices(id)?;
+        let note = (!s.inbox_note_draft.trim().is_empty()).then(|| s.inbox_note_draft.clone());
+        match action {
+            ReviewAction::Approve if choices.is_empty() => Some(GateDecision::Approve { note }),
+            ReviewAction::RequestChanges if choices.is_empty() => {
+                Some(GateDecision::RequestChanges { note })
+            }
+            ReviewAction::Choice(id) if choices.iter().any(|c| c.id == id) => {
+                Some(GateDecision::Choice {
+                    id: id.into(),
+                    note,
+                })
+            }
+            _ => None,
+        }
+    });
+    let Some(decision) = decision else { return };
+    if !resolve_runner_gate_by_id(id, decision) && id.contains(":gate:") {
+        crate::artifacts::refresh();
+        inbox().update(|s| s.inbox_feedback = Some(crate::artifacts::REJECTED.into()));
+        return;
+    }
     batch(|| {
-        shell().update(|shell| {
-            inbox().update(|inbox| {
-                let Some(id) = inbox.inbox_selected_id.clone() else {
-                    return;
+        inbox().update(|s| {
+            let note = Some(s.inbox_note_draft.as_str());
+            let answered = match action {
+                ReviewAction::Approve => s.inbox.approve_review(id, note),
+                ReviewAction::RequestChanges => s.inbox.request_changes(id, note),
+                ReviewAction::Choice(choice) => s.inbox.choose_review(id, choice, note),
+            };
+            if let Some(answered) = answered {
+                let outcome = match action {
+                    ReviewAction::Approve => "Approved review",
+                    _ => &answered.outcome,
                 };
-                let note = inbox.inbox_note_draft.clone();
-                if let Some(answered) = inbox.inbox.choose_review(&id, choice, Some(&note)) {
-                    closed_id = Some(answered.id.clone());
-                    note_for_runner = Some(note);
-                    inbox.inbox_feedback =
-                        Some(format!("{} — {}", answered.outcome, answered.context_label));
-                    shell.status_message = Some(format!(
-                        "{} for {}",
-                        answered.outcome, answered.context_label
-                    ));
-                    inbox.sync_inbox_selection_and_drafts();
-                }
-            })
+                s.inbox_feedback = Some(format!("{outcome} — {}", answered.context_label));
+                crate::shell::set_status_message(format!(
+                    "{outcome} for {}",
+                    answered.context_label
+                ));
+                crate::identity::close_notification(answered.id);
+                s.sync_inbox_selection_and_drafts();
+            }
         })
     });
-    if let Some(id) = closed_id {
-        resolve_runner_gate_by_id(
-            &id,
-            GateDecision::Choice {
-                id: choice.to_owned(),
-                note: note_for_runner.filter(|n| !n.trim().is_empty()),
-            },
-        );
-        crate::identity::close_notification(id);
-    }
 }
 
 pub fn inbox_grant_more_attempts() {

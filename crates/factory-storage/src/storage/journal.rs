@@ -49,6 +49,27 @@ impl JournalStore {
 }
 
 impl Store for JournalStore {
+    fn verify_review(&self, work: &factory_workflows::machine::WorkId) -> bool {
+        let Ok(db) = self.db.lock() else { return false };
+        let Ok(Some(journal)) = db.workflow_journal(self.project_id, &work.run_id) else {
+            return false;
+        };
+        journal.phase() == factory_workflow_runtime::journal::Phase::Running
+            && journal.issued().iter().any(|request| &request.work == work)
+            && journal
+                .checkpoint()
+                .state()
+                .snapshot
+                .history()
+                .iter()
+                .any(|visit| {
+                    &visit.work.id == work
+                        && visit.ended_ms.is_none()
+                        && visit.work.review_id().is_some()
+                        && db.verify_review_files(self.project_id, visit).is_ok()
+                })
+    }
+
     fn artifact_store(&self) -> Option<Arc<dyn Store>> {
         Some(Arc::new(self.clone()))
     }

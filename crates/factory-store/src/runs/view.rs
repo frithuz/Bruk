@@ -746,15 +746,19 @@ pub fn approve_selected_workflow_run_review_gate() {
 
 /// Approves the review gate shown on the step's card.
 pub fn approve_workflow_run_review_gate(step_index: usize) {
-    decide_workflow_run_review_gate(step_index, None);
+    decide_workflow_run_review_gate(step_index, None, None);
 }
 
 /// Answers the step's review gate with one of its own choices.
 pub fn choose_at_workflow_run_review_gate(step_index: usize, choice: &str) {
-    decide_workflow_run_review_gate(step_index, Some(choice));
+    decide_workflow_run_review_gate(step_index, None, Some(choice));
 }
 
-fn decide_workflow_run_review_gate(step_index: usize, choice: Option<&str>) {
+pub fn decide_workflow_run_review_gate(
+    step_index: usize,
+    presented: Option<&str>,
+    choice: Option<&str>,
+) {
     batch(|| {
         core().with_untracked(|core| {
             run_views().update(|views| {
@@ -769,7 +773,7 @@ fn decide_workflow_run_review_gate(step_index: usize, choice: Option<&str>) {
                 let Some(step) = run.steps.get(step_index) else {
                     return;
                 };
-                if run.execution_state.is_terminal() || step.status != RunStepStatus::NeedsApproval {
+                if run.execution_state.is_terminal() || step.status != RunStepStatus::NeedsApproval || presented.is_some_and(|id| step.gate_id.as_deref()!=Some(id)) {
                     return;
                 }
                 let run_no = run.run_number;
@@ -790,7 +794,7 @@ fn decide_workflow_run_review_gate(step_index: usize, choice: Option<&str>) {
                 };
                 let kept = run.execution_state.is_held();
                 if let Some(id) = run_id.as_deref() {
-                    if !answer_review_gate(id, step_index, choice) {
+                    if !answer_review_gate(id, step_index, step.gate_id.as_deref(), choice) {
                         return;
                     }
                 } else if core.demo_mode && run.approve_review_gate() {
@@ -812,7 +816,12 @@ fn decide_workflow_run_review_gate(step_index: usize, choice: Option<&str>) {
 /// Answers the approval gate step `step_index` of run `run_id` waits at with its own choice
 /// `choice`, or Approve: through its runner, or kept for a held run to take as it goes on
 /// (BRUK-175). The gate's Inbox item is answered with it. False when the runner turned it down.
-fn answer_review_gate(run_id: &str, step_index: usize, choice: Option<&str>) -> bool {
+fn answer_review_gate(
+    run_id: &str,
+    step_index: usize,
+    presented: Option<&str>,
+    choice: Option<&str>,
+) -> bool {
     let gate_id = runner_registry()
         .lock()
         .ok()
@@ -829,7 +838,9 @@ fn answer_review_gate(run_id: &str, step_index: usize, choice: Option<&str>) -> 
         },
         None => GateDecision::Approve { note: None },
     };
-    if !resolve_runner_gate_by_id(&gate_id, decision) {
+    if presented.is_some_and(|id| id != gate_id) || !resolve_runner_gate_by_id(&gate_id, decision) {
+        crate::artifacts::refresh();
+        set_status_message(crate::artifacts::REJECTED);
         return false;
     }
     inbox().update(|inbox| {
@@ -878,7 +889,7 @@ pub(crate) fn approve_run_review_gate(
         return;
     }
     batch(|| {
-        if !answer_review_gate(run_id, step_index, None) {
+        if !answer_review_gate(run_id, step_index, None, None) {
             return;
         }
         log::info!(

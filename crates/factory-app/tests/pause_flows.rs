@@ -260,3 +260,222 @@ states:
     assert_eq!(fs::read_to_string(&calls).unwrap(), "started\nend\n");
     assert_eq!(db.list_all_workflow_runs().unwrap().len(), 1);
 }
+
+#[test]
+fn review_local_files_by_keyboard_in_the_run_and_inbox_after_restart() {
+    use factory_core::{BrukHome, ProjectDatabase, RunExecutionState as State};
+    use std::fs;
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("bruk.db");
+    let home = BrukHome::with_database_path(&path);
+    let repo = temp.path().join("project");
+    let defs = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&defs).unwrap();
+    fs::write(
+        defs.join("release.yaml"),
+        r#"id: release
+meta: {bruk: {name: Release}}
+context: {round: 0}
+initial: Draft
+states:
+  Draft:
+    entry: {type: bruk.increment, params: {field: round}}
+    invoke:
+      id: draft
+      src: bruk.shell
+      input:
+        command: |
+          echo "Private plan $ROUND" > "$BRUK_OUTPUT_DIR/plan"
+          printf '\000\377' > "$BRUK_OUTPUT_DIR/raw"
+        env: {ROUND: "{{ context.round }}"}
+        artifacts:
+          outputs:
+            plan: {path: plan, media_type: text/markdown}
+            raw: {path: raw, media_type: application/octet-stream}
+      onDone: {target: Review}
+  Review:
+    invoke:
+      id: review
+      src: bruk.gate
+      input:
+        prompt: Check the plan
+        artifacts:
+          inputs:
+            plan: {from: steps.draft.artifacts.plan, media_type: text/markdown}
+            raw: {from: steps.draft.artifacts.raw, media_type: application/octet-stream}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+          target: Draft
+        - target: done
+  done: {type: final}
+"#,
+    )
+    .unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db.register_project("project", &repo, "main", "").unwrap();
+    let run;
+    {
+        let mut app = start_with_db(path.clone());
+        launch(&mut app, 1);
+        app.wait_for("id:wf-approve-gate-btn").unwrap();
+        app.wait_for("For review · Required · plan").unwrap();
+        let preview = "role:button[Preview plan · v1]";
+        app.wait_for(preview).unwrap();
+        app.tab_to(preview);
+        app.press_key("space").unwrap();
+        app.wait_for("text:/Private plan 1/").unwrap();
+        app.assert_focus_after("tab", "role:button[Save a copy of plan · v1]");
+        let copy = temp.path().join("copy.txt");
+        app.on_pick_save_path(Some(copy.clone())).unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Saved a verified copy.").unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"Private plan 1\n");
+        app.wait_for("Verified · Binary file · No preview").unwrap();
+        assert!(!app.screen().matches("id:wf-artifact-1-preview").unwrap());
+        app.press_key("mod+i").unwrap();
+        app.wait_for("id:inbox-artifact-0-preview").unwrap();
+        app.press("id:inbox-request-changes").unwrap();
+        app.wait_for("role:button[Preview plan · v2]").unwrap();
+        app.press_key("o").unwrap();
+        app.wait_for("id:wf-artifact-0-compare").unwrap();
+        app.press_key("mod+.").unwrap();
+        run = wait_for_run_saved(&mut app, 1, State::Paused);
+    }
+    let versions = db.artifact_versions(project.id, &run).unwrap();
+    let plan = versions.iter().rev().find(|v| v.name == "plan").unwrap();
+    let file = home.artifacts_dir().join(&plan.version_id);
+    let gate = db
+        .artifact_attempts(project.id, &run)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .review
+        .unwrap();
+    let mut app = start_with_db(path.clone());
+    app.press_key("mod+i").unwrap();
+    app.press(&format!("id:inbox-row-{}", gate.gate_id))
+        .unwrap();
+    let compare = "role:button[Compare plan · v2 with previous version]";
+    app.wait_for(compare).unwrap();
+    app.tab_to("role:button[Preview plan · v2]");
+    app.assert_focus_after("tab", compare);
+    app.press_key("enter").unwrap();
+    app.wait_for("text:/-Private plan 1/").unwrap();
+    app.wait_for("text:/\\+Private plan 2/").unwrap();
+    fs::remove_file(&file).unwrap();
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("File missing").unwrap();
+    assert!(app.screen().matches("id:inbox-approve-review").unwrap());
+    assert!(
+        db.workflow_journal(project.id, &run)
+            .unwrap()
+            .unwrap()
+            .checkpoint()
+            .host()
+            .gate_answers
+            .is_empty()
+    );
+    fs::write(&file, b"Private plan 2\n").unwrap();
+    app.press("id:inbox-artifact-refresh").unwrap();
+    app.wait_for(compare).unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.press("id:wfo-row-release").unwrap();
+    app.press("id:wfo-recent-run-1").unwrap();
+    app.wait_for("id:wf-header-pause").unwrap();
+    app.press_key("mod+.").unwrap();
+    app.wait_until("same review dispatched", RUN_WAIT, |_| {
+        db.workflow_journal(project.id, &run)
+            .unwrap()
+            .unwrap()
+            .issued()
+            .iter()
+            .any(|request| gate.gate_id.ends_with(&request.work.attempt))
+    })
+    .unwrap();
+    app.wait_for("id:wf-approve-gate-btn").unwrap();
+    app.wait_for("id:wf-artifact-0-compare").unwrap();
+    fs::write(&file, b"Private plan X\n").unwrap();
+    app.press("id:wf-approve-gate-btn").unwrap();
+    app.wait_for("Cannot verify artifact").unwrap();
+    fs::write(&file, b"Private plan 2\n").unwrap();
+    app.press("id:wf-artifact-refresh").unwrap();
+    app.wait_for("id:wf-artifact-0-compare").unwrap();
+    app.press("id:wf-approve-gate-btn").unwrap();
+    assert_eq!(wait_for_run_saved(&mut app, 1, State::Succeeded), run);
+    drop(app);
+    let _ = fs::remove_dir_all(home.run_dir(&run));
+    let mut app = start_with_db(path);
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.press("id:wfo-row-release").unwrap();
+    app.press("id:wfo-recent-run-1").unwrap();
+    app.press("id:wf-step-card-2").unwrap();
+    app.wait_for("Changes requested · Required · plan").unwrap();
+    app.press("id:wf-artifact-0-preview").unwrap();
+    app.wait_for("text:/Private plan 1/").unwrap();
+    app.press("id:wf-step-card-4").unwrap();
+    app.wait_for("Approved · Required · plan").unwrap();
+    app.press("id:wf-artifact-0-preview").unwrap();
+    app.wait_for("text:/Private plan 2/").unwrap();
+}
+
+#[test]
+fn a_missing_file_on_resume_closes_the_unavailable_review_and_takes_on_error() {
+    use factory_core::{BrukHome, ProjectDatabase, RunExecutionState as State};
+    use std::fs;
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("bruk.db");
+    let repo = temp.path().join("project");
+    let defs = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&defs).unwrap();
+    fs::write(
+        defs.join("release.yaml"),
+        r#"id: release
+meta: {bruk: {name: Release}}
+initial: Draft
+states:
+  Draft:
+    invoke:
+      id: draft
+      src: bruk.shell
+      input:
+        command: 'echo review > "$BRUK_OUTPUT_DIR/plan"'
+        artifacts: {outputs: {plan: {path: plan, media_type: text/plain}}}
+      onDone: {target: Review}
+  Review:
+    invoke:
+      id: review
+      src: bruk.gate
+      input:
+        artifacts: {inputs: {plan: {from: steps.draft.artifacts.plan, media_type: text/plain}}}
+      onDone: {target: unexpected}
+      onError: {target: done}
+  unexpected: {invoke: {id: failed, src: bruk.fail, input: {message: Unexpected approval}}}
+  done: {type: final}
+"#,
+    )
+    .unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db.register_project("project", &repo, "main", "").unwrap();
+    let mut app = start_with_db(path.clone());
+    launch(&mut app, 1);
+    app.wait_for("For review · Required · plan").unwrap();
+    app.press_key("mod+.").unwrap();
+    let run = wait_for_run_saved(&mut app, 1, State::Paused);
+    let version = db
+        .artifact_versions(project.id, &run)
+        .unwrap()
+        .pop()
+        .unwrap();
+    fs::remove_file(
+        BrukHome::with_database_path(&path)
+            .artifacts_dir()
+            .join(version.version_id),
+    )
+    .unwrap();
+    app.press_key("mod+.").unwrap();
+    assert_eq!(wait_for_run_saved(&mut app, 1, State::Succeeded), run);
+    app.press("id:wf-step-card-2").unwrap();
+    app.wait_for("Required artifact input is missing").unwrap();
+    app.press_key("mod+i").unwrap();
+    assert!(!app.screen().matches("id:inbox-approve-review").unwrap());
+}

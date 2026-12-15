@@ -1336,7 +1336,12 @@ fn output_tab_view(
             && state != RunExecutionState::Interrupted
             && (!state.is_held()
                 || store::workflow_run_waiting_review_steps().contains(&step_index)))
-        .then_some(step.gate_choices)
+        .then_some((step.gate_id, step.gate_choices))
+    });
+    let files = computed(move || {
+        let id = store::audit::active_run_id()?;
+        let status = run.with(|run| run.steps.get(step_index).map(|step| step.status))?;
+        Some((id, status, terminal.get()))
     });
 
     let stream_col = view()
@@ -1355,11 +1360,21 @@ fn output_tab_view(
             })
         }))
         .child(dynamic(move || {
-            review_gate.with(|choices| {
-                choices
-                    .as_deref()
-                    .map(|choices| review_gate_answers(step_index, choices))
-            })
+            let blocked = signal(false);
+            let review = review_gate.get();
+            let panel = files.get().map(|(id, _, _)| {
+                factory_ui_common::artifacts::panel(
+                    store::artifacts::Source::Step {
+                        run: id,
+                        row: step_index,
+                        gate: review.as_ref().and_then(|(id, _)| id.clone()),
+                    },
+                    blocked,
+                )
+            });
+            let answers = review
+                .map(|(gate, choices)| review_gate_answers(step_index, gate, &choices, blocked));
+            view().gap(px(8.)).child(panel).child(answers)
         }));
 
     view().gap(px(12.0)).child(
@@ -1557,7 +1572,12 @@ fn transcript_entry_view(
 
 /// Under a step that waits at a review gate: Approve, or the gate's own `choices` (BRUK-171),
 /// with what each keeps for a gate that offers a parallel block's lanes (BRUK-178).
-fn review_gate_answers(step_index: usize, choices: &[GateChoice]) -> AnyElement {
+fn review_gate_answers(
+    step_index: usize,
+    gate: Option<String>,
+    choices: &[GateChoice],
+    blocked: Signal<bool>,
+) -> AnyElement {
     let mut answers = view()
         .flex_row()
         .flex_wrap()
@@ -1569,16 +1589,21 @@ fn review_gate_answers(step_index: usize, choices: &[GateChoice]) -> AnyElement 
             "wf-approve-gate-btn",
             "Approve Review Gate",
             "Approve & Continue",
-            move || store::approve_workflow_run_review_gate(step_index),
+            blocked,
+            move || store::decide_workflow_run_review_gate(step_index, gate.as_deref(), None),
         ));
     } else {
         for choice in choices {
             let id = choice.id.clone();
+            let gate = gate.clone();
             answers = answers.child(gate_answer_button(
                 &format!("wf-gate-choice-{}", choice.id),
                 &choice.label,
                 &choice.label,
-                move || store::choose_at_workflow_run_review_gate(step_index, &id),
+                blocked,
+                move || {
+                    store::decide_workflow_run_review_gate(step_index, gate.as_deref(), Some(&id))
+                },
             ));
         }
     }
@@ -1656,11 +1681,14 @@ fn gate_answer_button(
     test_id: &str,
     accessibility_label: &str,
     label: &str,
+    blocked: Signal<bool>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
         .test_id(test_id)
         .accessibility_label(accessibility_label.to_owned())
+        .disabled(move || blocked.get())
+        .disabled_style(|s| s.opacity(0.5))
         .on_press(on_press)
         .px(px(14.0))
         .py(px(7.0))

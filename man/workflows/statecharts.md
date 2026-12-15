@@ -272,6 +272,25 @@ the paths in their system instructions. A [module step](../modules/step-types.md
 with environment access can use these same directories. Each consumer gets its own temporary
 copies outside the checkout. Editing a copy leaves the saved file unchanged.
 
+### Files at a review gate
+
+On a `bruk.gate` invocation, choose **Local files** and add an input for each file
+the reviewer needs. The gate reads the saved version directly, so omit `path`.
+For example, to review the planner's output, put
+`artifacts: {inputs: {plan: {from: steps.draft.artifacts.plan, media_type: text/markdown}}}`
+under `invoke.input`. Use `version` to specify an earlier version as described below.
+A gate accepts inputs only.
+
+Bruk checks the files before opening the gate and again when resuming the invocation.
+An invalid required input takes `onError`. Once the gate opens, Bruk verifies the required
+versions again before accepting **Approve** or a custom choice. A failed check leaves
+the review open. **Request Changes** still works. Each visit has its own answer and file
+references. A later revision leaves the earlier review intact.
+
+With a file declaration, `steps.review.review_id` identifies the decision made by the
+invocation named `review`. This opaque reference contains no review note or file data.
+Using it grants no access to the local files.
+
 ### Earlier versions and composites
 
 To keep a specific version, use a `bruk.assign` action with

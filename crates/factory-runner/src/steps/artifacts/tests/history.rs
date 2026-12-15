@@ -435,3 +435,156 @@ states:
     );
     assert!(db.artifact_versions(project, "other").unwrap().is_empty());
 }
+
+#[test]
+fn a_reopened_review_keeps_both_decisions_and_verifies_exact_versions() {
+    use crate::GateDecision;
+    let yaml = r#"
+id: fix
+initial: draft
+states:
+  draft:
+    invoke:
+      id: draft
+      src: bruk.shell
+      input:
+        command: 'echo proposal > "$BRUK_OUTPUT_DIR/plan"'
+        artifacts: {outputs: {plan: {path: plan, media_type: text/plain}}}
+      onDone: {target: review}
+  review:
+    invoke:
+      id: review
+      src: bruk.gate
+      input:
+        artifacts:
+          inputs: {proposal: {from: steps.draft.artifacts.plan, media_type: text/plain}}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+          target: draft
+        - target: done
+  done: {type: final}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, repo) = repo_with_origin(dir.path());
+    let launch = profile::Launch::isolated_dev(dir.path(), Some("reviews")).unwrap();
+    let profile = launch.profile().unwrap();
+    let open = || ProjectDatabase::open_profile(profile).unwrap();
+    let project = open()
+        .register_project("repo", &repo, "main", "")
+        .unwrap()
+        .id;
+    let saved = || {
+        open()
+            .workflow_journal(project, "run-tools")
+            .unwrap()
+            .unwrap()
+    };
+    let start = |journal| {
+        let mut request = tool_only_request(&repo, yaml, profile.home().run_dir("run-tools"));
+        request.project_id = project;
+        request.use_isolated_worktrees = false;
+        let launch = Launch {
+            frozen: request
+                .catalog
+                .charts
+                .freeze_document(&request.workflow)
+                .unwrap(),
+            registry: request.catalog.charts.registry.clone(),
+            store: Arc::new(JournalStore::new(Arc::new(Mutex::new(open())), project)),
+            journal,
+            input_keys: vec![],
+            task: String::new(),
+        };
+        spawn(request, launch)
+    };
+    let (control, rx) = start(None);
+    let mut first = None;
+    let mut second = None;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+            RunnerEvent::ApprovalRequested { gate_id, .. } if first.is_none() => {
+                assert!(control.resolve_gate(
+                    &gate_id,
+                    GateDecision::RequestChanges {
+                        note: Some("private feedback".into())
+                    }
+                ));
+                first = Some(gate_id);
+            }
+            RunnerEvent::ApprovalRequested { gate_id, .. } => {
+                second = Some(gate_id);
+                control.pause();
+            }
+            RunnerEvent::RunFinished { status, error, .. } => {
+                assert_eq!(status, RunExecutionState::Paused, "{error:?}");
+                break;
+            }
+            _ => (),
+        }
+    }
+    let first = first.unwrap();
+    let second = second.unwrap();
+    let versions = open().artifact_versions(project, "run-tools").unwrap();
+    assert_eq!(versions.len(), 2);
+    let file = profile.home().artifacts_dir().join(&versions[1].version_id);
+    let approve = GateAnswer::Approve { note: None };
+    assert!(saved().answering(&first, &approve).is_err());
+    let held = saved().answering(&second, &approve).unwrap();
+    fs::remove_file(&file).unwrap();
+    let store = JournalStore::new(Arc::new(Mutex::new(open())), project);
+    assert!(store.commit(&held, &[]).is_err());
+    assert!(saved().checkpoint().host().gate_answers.is_empty());
+    fs::write(&file, b"proposal\n").unwrap();
+
+    let (control, rx) = start(Some(saved()));
+    loop {
+        match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+            RunnerEvent::ApprovalRequested { gate_id, .. } => {
+                assert_eq!(gate_id, second);
+                let approve = || GateDecision::Approve { note: None };
+                assert!(!control.resolve_gate(&first, approve()));
+                fs::write(&file, b"tampered\n").unwrap();
+                assert!(!control.resolve_gate(&second, approve()));
+                fs::remove_file(&file).unwrap();
+                assert!(!control.resolve_gate(&second, approve()));
+                fs::write(&file, b"proposal\n").unwrap();
+                assert!(control.resolve_gate(&second, approve()));
+                assert!(!control.resolve_gate(&second, approve()));
+            }
+            RunnerEvent::RunFinished { status, error, .. } => {
+                assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+                break;
+            }
+            _ => (),
+        }
+    }
+    fs::remove_dir_all(repo).unwrap();
+    let attempts = open().artifact_attempts(project, "run-tools").unwrap();
+    assert_eq!(attempts.len(), 4);
+    assert!(
+        !serde_json::to_string(&attempts)
+            .unwrap()
+            .contains("private feedback")
+    );
+    for (index, (id, choice)) in [(first, "request_changes"), (second, "approve")]
+        .into_iter()
+        .enumerate()
+    {
+        let attempt = &attempts[index * 2 + 1];
+        let review = attempt.review.as_ref().unwrap();
+        assert_eq!(review.gate_id, id);
+        assert_eq!(review.choice.as_deref(), Some(choice));
+        let version = &attempt.scope.inputs.as_ref().unwrap()["proposal"];
+        assert_eq!(version, &versions[index].version_id);
+        assert_eq!(
+            open().read_artifact(project, "run-tools", version).unwrap(),
+            b"proposal\n"
+        );
+        let journal = saved();
+        let visit = &journal.checkpoint().state().snapshot.history()[index * 2 + 1];
+        let VisitResult::Completed(output) = &visit.result else {
+            panic!()
+        };
+        assert_eq!(output["review_id"], attempt.attempt);
+    }
+}

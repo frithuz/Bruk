@@ -37,7 +37,7 @@ use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
 
 mod artifacts;
-pub use artifacts::{ArtifactAttempt, ArtifactOutcome, ArtifactVersion};
+pub use artifacts::{ArtifactAttempt, ArtifactOutcome, ArtifactReview, ArtifactVersion};
 mod audit;
 mod delivery;
 pub use audit::AuditStatus;

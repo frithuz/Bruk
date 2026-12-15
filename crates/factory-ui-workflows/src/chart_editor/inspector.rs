@@ -326,7 +326,8 @@ fn artifacts(
     at: &str,
     descriptor: &factory_workflows::registry::Descriptor,
 ) -> AnyElement {
-    let composite = descriptor.composite_artifacts.is_some();
+    let gate = descriptor.operation == Operation::Gate;
+    let pathless = gate || descriptor.composite_artifacts.is_some();
     let mut body = view().gap(px(6.)).child(title("Local files"));
     for (kind, heading, variable, hint, add) in [
         (
@@ -345,7 +346,12 @@ fn artifacts(
         ),
     ] {
         let base = child(at, kind);
-        if let Some(interface) = &descriptor.composite_artifacts {
+        if gate {
+            if kind == "outputs" {
+                continue;
+            }
+            body = body.child(label("Files for review"));
+        } else if let Some(interface) = &descriptor.composite_artifacts {
             let names = if kind == "outputs" {
                 &interface.outputs
             } else {
@@ -407,7 +413,7 @@ fn artifacts(
                         group = group.child(label("Reply stays out of telemetry"));
                     }
                 }
-                if !composite && spec["from"] != "reply" {
+                if !pathless && spec["from"] != "reply" {
                     group = group.child(field(
                         editor,
                         &child(&file, "path"),
@@ -471,7 +477,7 @@ fn artifacts(
                         ));
                     }
                     let mut file = json!({"media_type": "application/octet-stream"});
-                    if !composite {
+                    if !pathless {
                         file["path"] = json!(name);
                     }
                     if kind == "inputs" {

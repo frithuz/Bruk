@@ -80,14 +80,34 @@ fn run_approval_gate(
     // ApprovalRequested, possibly before this thread reaches wait_for_gate.
     // A gate answered while its run was held there (BRUK-175) takes that answer as it opens, and
     // asks nobody.
-    let answered = env.control.open_gate_offering(
-        &gate_id,
-        step.choices
-            .listed()
-            .iter()
-            .map(|choice| choice.id.clone())
-            .collect(),
-    );
+    let review = input.machine.and_then(|(work, _)| {
+        work.review_id()?;
+        let id = work.id.clone();
+        let store = env.store.clone();
+        Some(std::sync::Arc::new(move || {
+            store.as_ref().is_some_and(|store| store.verify_review(&id))
+        }) as crate::ReviewCheck)
+    });
+    let answered = env
+        .control
+        .open_review(
+            &gate_id,
+            step.choices
+                .listed()
+                .iter()
+                .map(|choice| choice.id.clone())
+                .collect(),
+            review,
+        )
+        .inspect_err(|error| {
+            let _ = env.tx.send(RunnerEvent::StepStatusChanged {
+                step_index,
+                node_path: node_path.clone(),
+                planned: None,
+                status: RunStepStatus::Failed,
+                output_preview: error.to_string(),
+            });
+        })?;
     if !answered {
         // A held answer refers to the snapshot presented originally.
         // Never associate it with the checkout at resume time.

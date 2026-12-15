@@ -1241,6 +1241,20 @@ fn start_machine(
                         });
                         close_notifications(closed);
                     }
+                    RunnerEvent::StepStatusChanged { step_index, status: RunStepStatus::Failed, .. } => {
+                        // A resumed gate can fail input verification before
+                        // it reopens. Close only its original Inbox item.
+                        if let Some(id) = run_views().with_untracked(|views| {
+                            views.live_view(&run_key, &run_id)?.steps.get(*step_index)?.gate_id.clone()
+                        }) {
+                            inbox().update(|s| {
+                                if let Some(answered) = s.inbox.settle(&id, "Review unavailable", None) {
+                                    crate::identity::close_notification(answered.id);
+                                    s.sync_inbox_selection_and_drafts();
+                                }
+                            });
+                        }
+                    }
                     RunnerEvent::StepStatusChanged { step_index, status: RunStepStatus::Stopped, .. } => {
                         let gate_id = runner_registry().lock().ok().and_then(|mut reg| {
                             let id = reg.review_gate_for(&run_id, *step_index)?;

@@ -54,21 +54,29 @@ pub(crate) fn inputs(
             ..Default::default()
         });
     }
-    let (temporary, directory) = area("bruk-input-")?;
+    // A reviewer sees the pinned versions through the local reader. Do
+    // the same dispatch checks, without making a second copy on disk.
+    let area = if work.review_id().is_some() {
+        None
+    } else {
+        Some(area("bruk-input-")?)
+    };
     let mut supplied = vec![];
     for (name, file) in &spec.inputs {
         let Some(bytes) = execution.read_input(&work.id, name)? else {
             continue;
         };
-        directory
-            .create(&file.path)
-            .and_then(|mut file| file.write_all(&bytes))
-            .map_err(|_| "Cannot prepare artifact input")?;
+        if let Some((_, directory)) = &area {
+            directory
+                .create(&file.path)
+                .and_then(|mut file| file.write_all(&bytes))
+                .map_err(|_| "Cannot prepare artifact input")?;
+        }
         supplied.push(name.clone());
     }
     Ok(BoundFiles {
         spec,
-        inputs: Some(temporary),
+        inputs: area.map(|(temporary, _)| temporary),
         supplied,
     })
 }

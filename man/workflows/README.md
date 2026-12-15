@@ -198,6 +198,18 @@ attempt ran, the result it returned and the route taken. A skipped path differs 
 ran and failed. Follow a wait to its gate, timer or held operation. A new run picks up edits
 to the source. Earlier runs keep their diagram and history.
 
+Select a visit and open **Output** to see its **Local files**. The list shows the producer,
+attempt, version, media type, size and availability. A [review gate](statecharts.md#files-at-a-review-gate)
+also shows its files in the Inbox. Open a past gate to check which versions you approved
+or sent back. The saved files remain available after the worktree is removed.
+
+**Preview** shows a limited amount of text or JSON as plain text. **Compare with previous**
+shows the changes from the preceding version of the same output. Large comparisons show
+only part of the change. Use **Save a copy…** to save the full verified file to a new
+`.txt` or `.bin` file. Binary files have no preview. Treat saved copies as private and
+check their source before opening them in another app. If a required file cannot be
+verified, approval is blocked. Choose **Refresh** to check the same version again.
+
 Choose **Run › Pause** (⌘.) to [pause this run](held-runs.md#pausing-work).
 Before quitting, choose **Pause All Work** in the Inbox or menu bar and wait for Bruk to
 confirm it is safe to quit. Use **Resume All Work** after reopening. **Stop**

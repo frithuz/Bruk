@@ -116,13 +116,18 @@ impl Descriptor {
         }
         let kind = match self.operation {
             Operation::Agent => Contract::Agent,
-            Operation::Composite(_) => Contract::Call,
+            Operation::Composite(_) | Operation::Gate => Contract::Call,
             _ => Contract::Files,
         };
         let mut files = input
             .get("artifacts")
             .map(|v| Artifacts::parse_for(v, kind))
             .transpose()?;
+        if self.operation == Operation::Gate
+            && files.as_ref().is_some_and(|f| !f.outputs.is_empty())
+        {
+            return Err("/artifacts/outputs: a review gate only accepts inputs".into());
+        }
         if let Some(interface) = &self.composite_artifacts {
             let call = files.get_or_insert_with(Artifacts::default);
             if !call.outputs.is_empty() {
@@ -493,8 +498,9 @@ impl Default for Registry {
                 ("prompt", Text, false, Expression),
                 ("choices", Json, false, Literal),
                 ("lanes", Json, false, Expression),
+                ("artifacts", Json, false, Literal),
             ],
-            &[("choice", Text), ("note", Text)],
+            &[("choice", Text), ("note", Text), ("review_id", Text)],
         );
         add(
             "comment",

@@ -7,6 +7,13 @@ use crate::{
 use serde_json::json;
 
 impl Work {
+    /// A local join key for the decision and its files. A gate without a
+    /// file declaration retains its original output shape.
+    pub fn review_id(&self) -> Option<&str> {
+        (self.src == "bruk.gate" && self.input.get("artifacts").is_some())
+            .then_some(self.id.attempt.as_str())
+    }
+
     pub fn gate_id(&self) -> Option<String> {
         (self.src == "bruk.gate").then(|| format!("{}:gate:{}", self.id.run_id, self.id.attempt))
     }
@@ -45,12 +52,13 @@ impl Work {
             _ => return Err("This gate did not offer that choice".into()),
         };
         let note = note.as_deref().unwrap_or_default();
-        Ok(Event::Completed(
-            self.id.clone(),
-            json!({
-                "choice":id,"output":note,"note":note,"exit_code":0,"status":"completed"
-            }),
-        ))
+        let mut result = json!({
+            "choice":id,"output":note,"note":note,"exit_code":0,"status":"completed"
+        });
+        if let Some(reference) = self.review_id() {
+            result["review_id"] = json!(reference);
+        }
+        Ok(Event::Completed(self.id.clone(), result))
     }
 }
 

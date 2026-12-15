@@ -210,7 +210,9 @@ say), no new step starts: the steps running finish the step they're on, and then
 keeping where each lane was, a lane that had already ended included. A gate waiting for you is held
 at once and stays open, with its Inbox item: an answer you give it while the run is held is kept,
 and the gate takes it when the run goes on, without asking again. A gate you didn't answer asks
-again then, in the same Inbox item; after Bruk restarts, it asks again in a new one. A step waiting
+again then, in the same Inbox item. After Bruk restarts, an unanswered
+[file review](statecharts.md#files-at-a-review-gate) reopens in the Inbox with the same
+versions. Other gates ask again when you resume. A step waiting
 for you before its agent's session opens (a server it needs didn't start, or the session didn't
 open in time) is held at once too, and starts again when the run goes on. **Resume** or
 **Retry Step** goes on with every lane at once, and **Stop Run** ends the run and its gates' Inbox

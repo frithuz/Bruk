@@ -97,6 +97,9 @@ pub(super) fn completed(
                     .ok_or("Missing gate choice")?
             );
             result["note"] = json!(capture.output);
+            if let Some(reference) = work.review_id() {
+                result["review_id"] = json!(reference);
+            }
         }
         Operation::Module(..) => {
             for (name, port) in &desc.outputs {

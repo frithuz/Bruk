@@ -145,7 +145,19 @@ fn execute(
         };
         if let Some(resume) = &request.resume {
             if !retried {
-                host.gate_answers.extend(resume.gate_answers.clone());
+                // A held file review is accepted only in the sealed
+                // checkpoint transaction. A stale run view cannot supply
+                // or replace a decision for the same occurrence.
+                for (gate, answer) in &resume.gate_answers {
+                    if session.execution.history().iter().any(|visit| {
+                        visit.work.review_id().is_some()
+                            && visit.work.gate_id().as_ref() == Some(gate)
+                    }) && host.gate_answers.get(gate) != Some(answer)
+                    {
+                        return Err("The saved file review has changed".into());
+                    }
+                    host.gate_answers.insert(gate.clone(), answer.clone());
+                }
             }
             host.pending_settings = resume
                 .pending_settings
