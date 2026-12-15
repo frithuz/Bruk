@@ -221,7 +221,7 @@ impl RecoveryAccess for Providers<'_> {
         let root = request.runtime_root();
         // The running host holds this from launch through worker shutdown.
         // A shell can outlive the host and inherits its own attempt lock.
-        let _worker = worker_lease(request)?;
+        let worker = worker_lease(request)?;
         // Check the entire run. A canceled sibling may already have been
         // removed from the snapshot when its process was asked to exit.
         #[cfg(unix)]
@@ -243,7 +243,11 @@ impl RecoveryAccess for Providers<'_> {
             self.destination(work)?;
             self.provider(work)?;
         }
-        Ok(())
+        // A concurrent fork may still have a copy of this descriptor
+        // until exec. Release the lock before handing off to the runner.
+        worker
+            .unlock()
+            .map_err(|_| "Cannot release workflow lease".to_owned())
     }
 
     fn destination(&self, work: &Work) -> Result<Destination, String> {
