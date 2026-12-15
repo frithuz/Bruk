@@ -401,6 +401,10 @@ setters!(PromptRequest {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum StopReason {
+    /// Acknowledges a requested pause. The provider has durably saved the
+    /// unfinished turn under this session id and stopped all its effects.
+    /// Loading that exact session and calling `resume_turn` continues it.
+    Suspended,
     EndTurn,
     MaxTokens,
     MaxTurnRequests,
@@ -498,6 +502,31 @@ pub trait AgentSession: Send + Sync {
         request: PromptRequest,
         cancel: &CancelToken,
     ) -> Result<PromptOutcome, AgentError>;
+
+    /// Providers with a durable suspension point may observe `pause` and
+    /// return [`StopReason::Suspended`] there. The checkpoint must survive
+    /// close and process exit. Report only new usage and output per segment.
+    /// Ordinary session loading alone provides no such guarantee.
+    fn prompt_with_pause(
+        &self,
+        request: PromptRequest,
+        cancel: &CancelToken,
+        _pause: &CancelToken,
+    ) -> Result<PromptOutcome, AgentError> {
+        self.prompt(request, cancel)
+    }
+
+    /// Continue the suspended turn on the reloaded session, without sending
+    /// the original prompt again. Fail if the provider lost the checkpoint.
+    fn resume_turn(
+        &self,
+        _cancel: &CancelToken,
+        _pause: &CancelToken,
+    ) -> Result<PromptOutcome, AgentError> {
+        Err(AgentError::Unsupported {
+            operation: "resuming a suspended turn".to_owned(),
+        })
+    }
 
     /// Adds a note to the turn that is running.
     fn steer(&self, _note: &str) -> Result<(), AgentError> {

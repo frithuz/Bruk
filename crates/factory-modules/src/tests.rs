@@ -1904,6 +1904,40 @@ fn edits_in_the_folders_an_agent_protects_are_refused_in_every_mode() {
 }
 
 #[test]
+fn pause_fences_fresh_and_recovery_prompts_and_never_replays_a_resume() {
+    let pause = CancelToken::new();
+    let signal = pause.clone();
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new()
+            .with_session_load(true)
+            .with_refusal_cancels_turn(true)
+            .with_enforced_read_only(true),
+        Arc::new(move |turn: &Turn<'_>| {
+            turn.callbacks
+                .request_permission(permission(ToolKind::Execute));
+            signal.cancel();
+            Ok(PromptOutcome::new(StopReason::Cancelled))
+        }),
+    ));
+    let (session, _) = open(&f, request(&f, SandboxMode::ReadOnly));
+    let cancel = CancelToken::new();
+    let send = || {
+        session
+            .prompt_pausable(Some(PromptRequest::text("go")), &cancel, &pause)
+            .unwrap()
+    };
+    assert_eq!(send().stop_reason, StopReason::Cancelled);
+    assert!(send().deferred);
+    assert!(
+        session
+            .prompt_pausable(None, &cancel, &CancelToken::new())
+            .is_err()
+    );
+    assert_eq!(lock(&f.agent.prompts).len(), 1);
+}
+
+#[test]
 fn a_refusal_that_ends_the_turn_is_followed_by_a_recovery_prompt() {
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
         if turn.number <= 2 {

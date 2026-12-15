@@ -117,6 +117,7 @@ pub(super) fn capture_prompt(span: &mut Span, request: &PromptRequest, callbacks
 pub(super) fn stop(stop: StopReason) -> Outcome {
     match stop {
         StopReason::EndTurn => Outcome::Success,
+        StopReason::Suspended => Outcome::Held,
         StopReason::Refusal => Outcome::Refused,
         StopReason::Cancelled => Outcome::Cancelled,
         StopReason::MaxTokens | StopReason::MaxTurnRequests => Outcome::Interrupted,

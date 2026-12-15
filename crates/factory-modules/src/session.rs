@@ -594,6 +594,8 @@ pub struct Refusal {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct TurnOutcome {
+    /// The request was fenced before the provider received it.
+    pub deferred: bool,
     pub stop_reason: StopReason,
     /// What the turn used, follow-up prompts after a refusal included: the agent's own report
     /// at the end of each prompt, or else the last [`UsageScope::Turn`] report it sent during
@@ -619,6 +621,7 @@ pub struct TurnOutcome {
 impl TurnOutcome {
     fn new(stop_reason: StopReason) -> Self {
         Self {
+            deferred: false,
             stop_reason,
             usage: None,
             message_text: String::new(),
@@ -1813,20 +1816,32 @@ impl HostSession {
         request: PromptRequest,
         cancel: &CancelToken,
     ) -> Result<TurnOutcome, TurnError> {
+        self.prompt_pausable(Some(request), cancel, &CancelToken::new())
+    }
+
+    /// A missing prompt means continue a previously suspended turn. Never
+    /// substitute a fresh prompt when a provider cannot continue.
+    pub fn prompt_pausable(
+        &self,
+        request: Option<PromptRequest>,
+        cancel: &CancelToken,
+        pause: &CancelToken,
+    ) -> Result<TurnOutcome, TurnError> {
         let inner = &self.inner;
         let mut operation = inner.trace.turn();
         if let Some(launch) = &inner.callbacks.native {
             launch.check_turn(&operation.context().context);
         }
-        let result = self.prompt_turn(request, cancel, &mut operation);
+        let result = self.prompt_turn(request, cancel, pause, &mut operation);
         observation::complete(operation, &result, self.went_quiet().is_some());
         result
     }
 
     fn prompt_turn(
         &self,
-        request: PromptRequest,
+        request: Option<PromptRequest>,
         cancel: &CancelToken,
+        pause: &CancelToken,
         operation: &mut Span,
     ) -> Result<TurnOutcome, TurnError> {
         let inner = &self.inner;
@@ -1845,12 +1860,21 @@ impl HostSession {
             .map(|limit| QuietWatch::start(&self.inner, limit, turn));
         let refusal_cancels_turn = inner.agent.descriptor.capabilities.refusal_cancels_turn;
 
-        let mut request = inner.asked(request);
+        let mut request = request.map(|r| inner.asked(r));
         let mut outcome = TurnOutcome::new(StopReason::EndTurn);
         loop {
+            if pause.is_cancelled() && !cancel.is_cancelled() {
+                if outcome.recovery_prompts == 0 {
+                    outcome.deferred = true;
+                    outcome.stop_reason = StopReason::Suspended;
+                }
+                break;
+            }
             let mut attempt = operation.child(Operation::Prompt);
             attempt.fields().attempt = Some(outcome.recovery_prompts + 1);
-            observation::capture_prompt(&mut attempt, &request, &inner.callbacks);
+            if let Some(request) = &request {
+                observation::capture_prompt(&mut attempt, request, &inner.callbacks);
+            }
             inner.callbacks.begin_turn(attempt.context());
             if let Some(handler) = &inner.callbacks.bruk_handler {
                 handler.set_telemetry(Some(attempt.context()));
@@ -1860,9 +1884,12 @@ impl HostSession {
                 .ctx
                 .disconnected()
                 .map(|_| inner.callbacks.watch_cancel(cancel));
-            let result = guard("running a prompt", || inner.session.prompt(request, cancel))
-                .map_err(AgentError::from)
-                .and_then(|result| result);
+            let result = guard("running a prompt", || match request {
+                Some(request) => inner.session.prompt_with_pause(request, cancel, pause),
+                None => inner.session.resume_turn(cancel, pause),
+            })
+            .map_err(AgentError::from)
+            .and_then(|result| result);
             if watch.is_some() {
                 drop(watch);
                 inner.callbacks.stop_questions();
@@ -1897,6 +1924,19 @@ impl HostSession {
             outcome.message_text.push_str(&text);
             outcome.refusals.extend(refusals.iter().cloned());
             let result = result.map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)));
+            let result = result.and_then(|turn| {
+                if turn.stop_reason == StopReason::Suspended
+                    && (!pause.is_cancelled()
+                        || cancelled
+                        || !self.agent().capabilities.supports_session_load
+                        || self.session_id().trim().is_empty())
+                {
+                    return Err(HostError::Agent(AgentError::other(
+                        "The provider did not confirm a resumable session",
+                    )));
+                }
+                Ok(turn)
+            });
             let turn = match result {
                 Ok(turn) => turn,
                 Err(error) => {
@@ -1943,10 +1983,10 @@ impl HostSession {
                 inner.callbacks.label,
                 outcome.recovery_prompts
             );
-            request = inner.asked(PromptRequest::text(recovery_prompt(
+            request = Some(inner.asked(PromptRequest::text(recovery_prompt(
                 &refusals,
                 inner.sandbox_mode,
-            )));
+            ))));
         }
         outcome.read_only_check = self.check_read_only();
         Ok(outcome)
