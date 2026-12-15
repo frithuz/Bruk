@@ -1978,7 +1978,6 @@ name = "factory-ui-preferences"
 version = "0.0.0"
 dependencies = [
  "factory-config",
- "factory-flags",
  "factory-machines",
  "factory-module-api",
  "factory-store",

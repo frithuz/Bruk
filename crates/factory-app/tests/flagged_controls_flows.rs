@@ -115,9 +115,10 @@ fn project_settings_and_preferences_offer_the_pending_settings() {
     );
     assert!(!app.screen().shows("Monthly project budget"));
 
-    // Settings › Advanced: Verbose step logs.
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-tab-advanced").unwrap();
     app.press("id:prefs-tab-advanced").unwrap();
-    app.wait_for("Verbose step logs").unwrap();
+    app.wait_for("Keep failed git worktrees").unwrap();
+    assert!(app.screen().shows("Log retention"));
+    assert!(!app.screen().shows("Verbose step logs"));
 }

@@ -2947,18 +2947,8 @@ fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
                     })
                     .child(ssh_agent_card(ssh_sock_draft, apply_ssh_sock))
             }))
-            .child({
-                let mut card = grouped_card("Diagnostics & Worktrees");
-                // Saved, but step logs don't change by it yet.
-                if factory_flags::pending_settings() {
-                    card = card.child(card_divider()).child(dynamic(|| toggle_row(
-                        "Verbose step logs",
-                        "Capture full tool call payloads and stdout streams for every step.",
-                        store::preferences().advanced.verbose_step_logs,
-                        store::toggle_verbose_step_logs,
-                    )));
-                }
-                card
+            .child(
+                grouped_card("Diagnostics & Worktrees")
                     .child(card_divider())
                     .child(dynamic(|| toggle_row(
                         "Keep failed git worktrees",
@@ -2978,7 +2968,7 @@ fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
                             store::step_log_retention_days,
                         ).suffix(text("days").pr(px(4.0)).text_size(px(11.5)).text_color(palette::text_muted())),
                     ))
-            })
+            )
             .child(telemetry::card())
             // The message, such as what Reset deleted, wraps in the room Reset leaves it,
             // and Reset stays whole beside it.

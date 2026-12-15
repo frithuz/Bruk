@@ -390,7 +390,6 @@ impl AgentModuleCheck {
 /// Advanced storage, logging, and diagnostic settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvancedSettings {
-    pub verbose_step_logs: bool,
     pub keep_worktrees_on_failure: bool,
     pub log_retention_days: u32,
     /// SSH agent socket handed to every agent as `SSH_AUTH_SOCK`, for when the one Bruk
@@ -403,7 +402,6 @@ pub struct AdvancedSettings {
 impl Default for AdvancedSettings {
     fn default() -> Self {
         Self {
-            verbose_step_logs: false,
             keep_worktrees_on_failure: true,
             log_retention_days: 30,
             ssh_auth_sock: String::new(),
@@ -1374,6 +1372,25 @@ mod tests {
         assert_eq!(parsed.monospace_font_size, 13);
         assert_eq!(parsed.ui_font, FontPreference::Default);
         assert_eq!(parsed.mono_font, FontPreference::Default);
+    }
+
+    #[test]
+    fn older_preferences_drop_verbose_step_logs_and_keep_the_rest() {
+        let mut prefs = AppPreferences::empty();
+        prefs.advanced.keep_worktrees_on_failure = false;
+        prefs.advanced.log_retention_days = 14;
+        prefs.advanced.ssh_auth_sock = "/tmp/custom.sock".into();
+        for enabled in [true, false] {
+            let mut legacy = serde_json::to_value(&prefs).unwrap();
+            legacy["advanced"]["verbose_step_logs"] = enabled.into();
+            let loaded: AppPreferences = serde_json::from_value(legacy).unwrap();
+            let saved = serde_json::to_value(loaded).unwrap();
+            assert!(saved["advanced"].get("verbose_step_logs").is_none());
+            assert_eq!(
+                serde_json::from_value::<AppPreferences>(saved).unwrap(),
+                prefs
+            );
+        }
     }
 
     #[test]

@@ -435,22 +435,6 @@ pub enum GeneralFlag {
     AutoCheckUpdates,
 }
 
-pub fn toggle_verbose_step_logs() {
-    batch(|| {
-        core().update(|core| {
-            preferences_window().update(|prefs_window| {
-                secrets().update(|secrets| {
-                    toggle_preference(
-                        "verbose_step_logs",
-                        &mut core.preferences.advanced.verbose_step_logs,
-                    );
-                    core.persist_preferences(prefs_window, secrets);
-                })
-            })
-        })
-    });
-}
-
 pub fn toggle_keep_worktrees_on_failure() {
     batch(|| {
         core().update(|core| {

@@ -202,7 +202,6 @@ pub use preferences::{
     set_default_landing_view, set_default_projects_dir, set_preferences_focused,
     set_preferences_tab, set_ssh_auth_sock, step_log_retention_days, step_max_concurrent_subagents,
     step_max_parallel_steps, toggle_general_flag, toggle_keep_worktrees_on_failure,
-    toggle_verbose_step_logs,
 };
 pub use project_settings::{
     active_project_settings, add_project_env_var, add_project_trusted_host,
