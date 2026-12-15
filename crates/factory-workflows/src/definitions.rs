@@ -1465,12 +1465,54 @@ impl<'a> LayerFiles<'a> {
     }
 }
 
+/// A cheap change detector for the files the project layer reads. Enumerate
+/// them by path each time so replacing the directory or switching branches
+/// doesn't invalidate the watch. Don't walk arbitrary skill assets or packs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DefinitionStamp(u64);
+
+impl DefinitionStamp {
+    pub fn read(project: &Path) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let root = project.join(BRUK_CONFIG_DIR);
+        let mut hash = DefaultHasher::new();
+        let mut visit = |path: PathBuf| {
+            path.hash(&mut hash);
+            if let Ok(meta) = path.metadata() {
+                meta.len().hash(&mut hash);
+                meta.modified().ok().hash(&mut hash);
+                // Also catch atomic replacements and checkouts preserving mtime.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()).hash(&mut hash);
+                }
+            }
+        };
+        visit(root.join(BRUK_MANIFEST_FILE));
+        for dir in [BRUK_WORKFLOWS_SUBDIR, BRUK_COMPOSITES_SUBDIR] {
+            for file in sorted_files_with_extensions(&root.join(dir), &["yaml", "yml"]) {
+                visit(file);
+            }
+        }
+        for file in sorted_files_with_extensions(&root.join(BRUK_AGENTS_SUBDIR), &["md"]) {
+            visit(file);
+        }
+        for (_, file) in sorted_skill_files(&root.join(BRUK_SKILLS_SUBDIR)) {
+            visit(file);
+        }
+        Self(hash.finish())
+    }
+}
+
 /// Unified 4-layer catalog (`Built-in -> Installed modules -> Definition packs -> Project`) for
 /// one project.
 #[derive(Debug, Clone, Default)]
 pub struct BrukCatalog {
     pub charts: crate::catalog::Catalog,
     pub project_root: Option<PathBuf>,
+    /// Taken before loading, so a change during startup is picked up on the next scan.
+    pub definition_stamp: DefinitionStamp,
     pub manifest: BrukManifest,
     /// The definition packs `bruk.yaml` declares (named from before installed Bruk modules had
     /// definitions of their own).
@@ -1543,6 +1585,7 @@ impl BrukCatalog {
         let project_root = project_root.as_ref().to_path_buf();
         let mut catalog = Self {
             project_root: Some(project_root.clone()),
+            definition_stamp: DefinitionStamp::read(&project_root),
             ..Self::default()
         };
 
@@ -2886,6 +2929,35 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn definition_stamp_tracks_the_manifest_and_each_kind_of_project_file() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join(BRUK_CONFIG_DIR);
+        let stamp = || DefinitionStamp::read(temp.path());
+        let mut previous = stamp();
+        for name in [
+            "bruk.yaml",
+            "agents/test.md",
+            "skills/flat.md",
+            "skills/check/SKILL.md",
+            "workflows/test.yml",
+            "composites/test.yaml",
+        ] {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "first").unwrap();
+            assert_ne!(stamp(), previous, "{name}");
+            let first = stamp();
+            let replacement = root.join("replacement");
+            fs::write(&replacement, "other").unwrap();
+            fs::rename(&replacement, &file).unwrap();
+            assert_ne!(stamp(), first, "{name}");
+            previous = stamp();
+        }
+        fs::write(root.join("skills/check/notes.txt"), "ignored").unwrap();
+        assert_eq!(stamp(), previous);
+    }
 
     #[test]
     fn workflows_reject_retired_step_lists() {
