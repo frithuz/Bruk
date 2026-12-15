@@ -186,7 +186,7 @@ and so does opening another project's Run history, unnarrowed. The page you were
 runs were narrowed, are kept while you open a run and come back.
 
 To inspect a run's signed observations or save a file, see
-[Workflow audit evidence](audit-evidence.md). Administrators can
+[Workflow audit evidence](audit-evidence.md). You can also
 [manage audit delivery](audit-delivery.md) and
 [verify an evidence file](audit-format.md).
 

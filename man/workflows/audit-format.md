@@ -89,9 +89,13 @@ Sequence defines order even if the clock changes. Establish trusted time
 independently.
 
 - `project_id` is scoped to a Bruk database. `run_id` identifies the
-  run. `configuration` is the signed settings issuer and revision,
-  `local` or `invalid`. Configuration observations identify the
-  enrolled repository and hash the destination when configured.
+  run. `configuration` is `local` for the default settings,
+  `personal/<revision>` for personal choices within this project,
+  `<issuer>@<revision>` for signed organization settings or `invalid`
+  for a settings problem. Configuration observations include the Git
+  identity choice, the destination digest when configured and the
+  repository host and ID when enrolled. Personal choices establish
+  no organization identity.
 - `fields` contains strings. Join `tracker`, `work_kind` and
   `work_number` within the project. Use `workflow_digest` to compare
   frozen definitions and `node_path`, `invocation`, `attempt`,

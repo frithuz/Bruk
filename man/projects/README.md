@@ -39,6 +39,8 @@ problems. Export any records you need before choosing **Remove**.
 
 Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
 
+- [Audit evidence](../workflows/audit-delivery.md#set-up-your-own-project)
+  covers how to include Git details and send signed records to your own receiver.
 - [Issues and intake](issues.md): bringing issues and pull requests from several sources into one queue.
 - [Secrets and credentials](secrets.md): environment secrets, credentials of every kind, expiry
   dates, and updating a value in place.

@@ -4,11 +4,50 @@
 run. Use this setup to send signed records to your own receiver, even
 when diagnostic traces and metrics are off. The configuration contains
 no workflow policy, approval rules or publishing credentials. Delivery
-needs neither an in-app GitHub account nor a separate archive service.
+works without signing into GitHub in Bruk.
+
+## Set up your own project
+
+Open **Project Settings › General › Audit evidence**. With both switches
+off, Bruk keeps signed, redacted evidence on this Mac. To change that
+for this project, choose either switch or both, then choose **Save audit
+settings**. You can do this without a Git origin or administrator setup.
+
+- **Include Git names and email addresses** adds author and committer
+  details from observed commits to new records. Leave delivery off to
+  include those details only in local evidence and files you export.
+- **Send signed evidence to an OpenTelemetry Logs receiver** sends new
+  records with their checkpoints. These can identify accounts, projects,
+  runs, work items, revisions, decisions and outcomes. They include Git
+  names and email addresses only if you enable the first switch.
+
+For delivery, enter your receiver's full OTLP/HTTP JSON URL in **Logs
+endpoint**, for example `https://collector.example/v1/logs`. Use HTTPS.
+Bruk also accepts HTTP on `127.0.0.1` and `[::1]` for a local receiver.
+Keep credentials and query parameters out of the URL. In **Authorization**,
+enter the full header value on one line, for example `Bearer <token>`.
+Bruk stores that value in Keychain separately for each project and receiver.
+Leave the field blank to keep it for the same endpoint. Enter a new value
+and save to replace it. Changing the endpoint requires a new value.
+
+**Reload settings** discards unsaved edits. To stop delivery and remove
+the saved endpoint and credential, turn off delivery and save. A request
+already in flight can finish. Records already queued for that receiver
+pause and can resume if you authorize the same destination and evidence
+fields again. Earlier local-only records stay local. Switching off Git
+details leaves existing signed records intact.
+
+If the card says **Managed by**, the organization's signed settings
+control both choices. When Bruk recognizes enrollment it clears your
+personal choices. If the project later leaves the organization, choose
+your settings again. Runs already enrolled stay bound to that organization.
+If Bruk cannot validate the signed settings or identify the repository,
+it keeps recording locally and blocks delivery. Correct the problem and
+choose **Reload settings**.
 
 ## Enroll repositories
 
-With no settings, the run stays local. The administrator can enable
+For managed projects, an administrator can enable
 Git author and committer details, delivery, or both for selected
 repositories. No workflow definition can authorize delivery. Check
 **Project Settings › General › Audit evidence** for the current issuer,
@@ -85,9 +124,12 @@ of [OpenTelemetry traces and metrics](../costs/opentelemetry.md).
 Those switches and **Stop all** do not govern these records.
 
 - **Queued or pending** means a handoff still needs confirmation. Check
-  connectivity, receiver health, Keychain and the signed policy. Bruk
+  connectivity, receiver health, Keychain and the project settings. Bruk
   retries transient failures with backoff and resumes after restart.
   The run can finish while its records are still waiting.
+- **Paused** means the current settings do not authorize those records.
+  Check the destination and whether Git details are allowed. You can
+  still export a local file.
 - **Access denied** requires a new credential. Bruk will not repeat a
   rejected request with the same credential.
 - **Partial acceptance** gives a rejected count and the affected batch
@@ -102,7 +144,8 @@ Bruk queues every in-scope event with its checkpoint. Previously local
 records do not enter a new queue. Changing the destination never sends
 pending records to a different receiver. Restore authorization for the
 original endpoint and profile or use the local file for reconciliation.
-Remove the endpoint in a higher signed revision to pause that route.
+Administrators can remove the endpoint in a higher signed revision to
+pause that route.
 Requests already in flight may finish. Export before removing a project
 or resetting Bruk. Either action can delete unresolved records.
 
@@ -120,8 +163,12 @@ span IDs support correlation. No transcript or general log is included.
 ## Retire a profile
 
 Keep any required exports and [trusted public keys](audit-format.md#key-distribution-and-rotation)
-before removing a project or resetting Bruk. Reset removes the profile's
-signing key. Retire the administrator-provisioned receiver entry and
+before removing a project or resetting Bruk. Removing a project deletes
+its personal settings and schedules its receiver credential for removal
+from Keychain. If Keychain is locked, Bruk retries at startup. Reset
+removes the profile's signing key and personal receiver credentials.
+Retire the administrator-provisioned receiver entry and
 signed settings separately. A new profile uses a new receiver credential
 reference. Confirming that a database was copied gives it a new signing
-key reference too. Confirming a move keeps the existing reference.
+key reference and clears personal audit choices. Confirming a move keeps
+the existing reference and settings.

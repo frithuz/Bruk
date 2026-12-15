@@ -128,7 +128,8 @@ fn card(project: ProjectId) -> impl IntoElement {
         .test_id("ps-audit-settings")
         .child(card_divider())
         .child(dynamic(move || {
-            let reload = secondary_button("ps-audit-reload", "Reload settings", move || form.reload());
+            let reload =
+                secondary_button("ps-audit-reload", "Reload settings", move || form.reload());
             let buttons = view()
                 .flex_row()
                 .flex_wrap()
@@ -153,20 +154,17 @@ fn card(project: ProjectId) -> impl IntoElement {
                             move || form.save(),
                         ));
                     } else {
-                        body = body.child(
-                            view().test_id("ps-audit-managed").child(note(
-                                "These settings are read-only. Reload to check for changes.",
-                            )),
-                        );
+                        body = body.child(view().test_id("ps-audit-managed").child(note(
+                            "These settings are read-only. Reload to check for changes.",
+                        )));
                     }
-                    body
-                        .child(dynamic(move || match form.feedback.get() {
-                            Some(Ok(saved)) => message(saved, false).into_element(),
-                            Some(Err(error)) => message(error, true).into_element(),
-                            None => view().into_element(),
-                        }))
-                        .child(actions.child(reload))
-                        .into_element()
+                    body.child(dynamic(move || match form.feedback.get() {
+                        Some(Ok(saved)) => message(saved, false).into_element(),
+                        Some(Err(error)) => message(error, true).into_element(),
+                        None => view().into_element(),
+                    }))
+                    .child(actions.child(reload))
+                    .into_element()
                 }
             }
         }))

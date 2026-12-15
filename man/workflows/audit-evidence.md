@@ -6,9 +6,9 @@ signing into GitHub in Bruk. The workflow still controls which checks,
 decisions and publishing steps it runs. Evidence collection adds no gate.
 
 Start with a file from a single run. See [Verify an evidence file](audit-format.md)
-for the schema and sample files. Administrators can also
-[enroll repositories and deliver records](audit-delivery.md) to their
-own OpenTelemetry Collector.
+for the schema and sample files. You can [choose Git details and set up
+your own receiver](audit-delivery.md#set-up-your-own-project).
+Administrators can also [enroll repositories](audit-delivery.md#enroll-repositories).
 
 ## Inspect and export a run
 

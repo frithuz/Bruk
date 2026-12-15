@@ -49,7 +49,8 @@ Use synthetic content to check exactly what a recipient sees.
 
 Clear a destination's signal approvals and apply to stop that route.
 **Stop all** cancels Bruk's trace and metric deliveries and keeps your choices.
-[Audit Logs](../workflows/audit-delivery.md) use separate signed settings. In-flight
+[Audit Logs](../workflows/audit-delivery.md) use separate project or
+organization settings. In-flight
 requests might already have reached a receiver. Remove saved headers
 separately if you want to delete them from Keychain. Ask the recipient
 to delete previously delivered data under its retention policy. Opening
