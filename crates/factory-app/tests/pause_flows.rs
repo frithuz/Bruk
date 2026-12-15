@@ -416,6 +416,143 @@ states:
     app.wait_for("Approved · Required · plan").unwrap();
     app.press("id:wf-artifact-0-preview").unwrap();
     app.wait_for("text:/Private plan 2/").unwrap();
+    let finished = db
+        .get_workflow_run_by_id(&run)
+        .unwrap()
+        .unwrap()
+        .finished_at
+        .unwrap();
+    assert_eq!(db.sweep_artifacts(finished + 90 * 86_400).unwrap(), 4);
+    app.press("id:wf-artifact-refresh").unwrap();
+    app.wait_for("Local file expired").unwrap();
+    app.wait_for("Approved · Required · plan").unwrap();
+    app.wait_for(&format!("SHA-256 {}", plan.sha256)).unwrap();
+    assert!(!app.screen().matches("id:wf-artifact-0-preview").unwrap());
+    assert_eq!(
+        fs::read(temp.path().join("copy.txt")).unwrap(),
+        b"Private plan 1\n"
+    );
+}
+
+fn run_with_report(
+    temp: &TempDir,
+) -> (
+    App,
+    factory_core::ProjectDatabase,
+    String,
+    std::path::PathBuf,
+) {
+    use factory_core::{BrukHome, ProjectDatabase, RunExecutionState as State};
+    use std::fs;
+    let path = temp.path().join("bruk.db");
+    let home = BrukHome::with_database_path(&path);
+    let repo = temp.path().join("project");
+    let defs = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&defs).unwrap();
+    fs::write(
+        defs.join("release.yaml"),
+        r#"id: release
+meta: {bruk: {name: Release}}
+initial: Report
+states:
+  Report:
+    invoke:
+      id: report
+      src: bruk.shell
+      input:
+        command: 'printf pass > "$BRUK_OUTPUT_DIR/report"'
+        artifacts: {outputs: {report: {path: report, media_type: text/plain}}}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    )
+    .unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    db.register_project("project", &repo, "main", "").unwrap();
+    let mut app = start_with_db(path.clone());
+    launch(&mut app, 1);
+    let id = wait_for_run_saved(&mut app, 1, State::Succeeded);
+    let version = db.artifact_versions(1, &id).unwrap().pop().unwrap();
+    let file = home.artifacts_dir().join(&version.version_id);
+    (app, db, id, file)
+}
+
+#[test]
+fn startup_expires_artifacts_even_when_the_run_folder_is_already_gone() {
+    use factory_core::BrukHome;
+    let temp = TempDir::new().unwrap();
+    let (app, db, id, file) = run_with_report(&temp);
+    drop(app);
+    let home = BrukHome::at(temp.path());
+    std::fs::remove_dir_all(home.run_dir(&id)).unwrap();
+    let mut saved = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    saved.finished_at = Some(saved.finished_at.unwrap() - 91 * 86_400);
+    db.save_workflow_run(&saved).unwrap();
+    let mut app = start_with_db(home.database_path().to_owned());
+    app.wait_until_idle().unwrap();
+    assert!(!file.exists());
+    assert!(
+        db.artifact_versions(1, &id).unwrap()[0]
+            .expired_at
+            .is_some()
+    );
+}
+
+#[test]
+fn artifact_cleanup_previews_the_open_profile_and_rechecks_settings() {
+    let temp = TempDir::new().unwrap();
+    let (mut app, db, id, file) = run_with_report(&temp);
+    let mut saved = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    saved.finished_at = Some(saved.finished_at.unwrap() - 5 * 86_400);
+    db.save_workflow_run(&saved).unwrap();
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-advanced").unwrap();
+    let days = "role:spinbutton[Artifact retention in days]";
+    app.wait_for("4 bytes · 1 local version · 0 missing")
+        .unwrap();
+    assert_eq!(app.screen().input_text(days).unwrap(), Some("90"));
+    app.press("role:switch[Keep artifacts forever]").unwrap();
+    assert!(
+        db.load_preferences()
+            .unwrap()
+            .unwrap()
+            .advanced
+            .artifact_retention
+            .keep_forever
+    );
+    app.press("id:prefs-reset-defaults").unwrap();
+    app.wait_for(days).unwrap();
+    assert!(file.exists());
+    app.clear(days).unwrap();
+    app.type_text(days, "2").unwrap();
+    app.wait_for("1 version · 4 bytes to free").unwrap();
+    app.wait_for(&format!(
+        "text:/{}/",
+        file.file_name().unwrap().to_str().unwrap()
+    ))
+    .unwrap();
+    let cleanup = "id:prefs-artifacts-clean";
+    app.open_alert(cleanup);
+    app.choose_alert("Cancel");
+    assert!(file.exists());
+    app.open_alert(cleanup);
+    app.choose_alert("Delete Files");
+    app.wait_for("0 bytes · 0 local versions · 0 missing")
+        .unwrap();
+    assert!(!file.exists());
+    assert!(
+        db.artifact_versions(1, &id).unwrap()[0]
+            .expired_at
+            .is_some()
+    );
+    assert_eq!(
+        db.load_preferences()
+            .unwrap()
+            .unwrap()
+            .advanced
+            .log_retention_days,
+        30
+    );
 }
 
 #[test]

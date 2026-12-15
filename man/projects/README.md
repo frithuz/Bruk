@@ -10,6 +10,7 @@ A typical Bruk folder looks like this
 ├── bruk.db           SQLite: projects, preferences, project settings, secrets' names (not their values), run history, chats and their token use
 ├── projects/<name>/  Repositories Bruk cloned for you
 ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
+├── artifacts/        Local versions of workflow files
 ├── chats/<chat-id>/  Per-chat attachments and the chat's worktree
 └── modules/<id>/     Each module's data, cache and scratch folders (installed agents, Bruk's Node.js and pnpm, their private homes)
 ```
@@ -32,7 +33,8 @@ Projects come in two kinds:
 - **External** — a clone you already have stays where it is; Bruk only records its path.
 
 **Remove** leaves the repository files in place. For a clone Bruk made, the status
-line says where it still is. Removing the project deletes its run history, chats,
+line says where it still is. Removing the project deletes its run history,
+[local artifacts](../workflows/README.md#keeping-local-artifacts), chats,
 project secrets, local [audit evidence](../workflows/audit-evidence.md) and delivery
 queue. Bruk asks before removal if it detects unresolved deliveries or recording
 problems. Export any records you need before choosing **Remove**.

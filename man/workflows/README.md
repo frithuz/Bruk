@@ -217,6 +217,30 @@ ends the run, including outstanding gates, and cancels active work. Effects such
 pushed branches may already have happened. Closing Bruk can leave
 [interrupted work](held-runs.md#checking-interrupted-work) to review on restart.
 
+### Keeping local artifacts
+
+Bruk keeps local files for **90 days from run completion** by default. Every version in the
+run uses the same clock, including files produced on its first day. At 90 full 24-hour
+periods after completion, the files become eligible for removal. Bruk checks at startup.
+It protects runs still in progress, held runs and saved recovery or retry points. Log
+retention and worktree cleanup can remove the run folder without removing these files.
+
+In **Settings › Advanced › Workflow artifacts**, change the number of days or turn on
+**Keep artifacts forever**. This applies to existing files in the open profile. Before
+choosing **Clean up…**, review local usage, the list of eligible versions and the bytes
+you can free. Bruk checks the list again when you confirm. If files are in use or the
+list changes, refresh the preview and try again.
+
+**Local file expired** means cleanup removed the local version. **File missing** means
+Bruk recorded a version but can't find the file. An omitted optional output has no version.
+The version ID, SHA-256 checksum, producer and review decisions stay in the run history.
+An export that still needs the original file can't use a newer version in its place.
+
+Removing the project or [resetting Bruk](../projects/resetting.md) deletes that history
+and the local files, even with **Keep artifacts forever** on. Local cleanup leaves your
+own copies, files delivered elsewhere and observations retained by external OpenTelemetry
+backends in place.
+
 ## Branches
 
 Read ordered conditions from the top. A shell exit code or a reviewer's choice reaches

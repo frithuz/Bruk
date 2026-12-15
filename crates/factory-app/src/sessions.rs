@@ -40,7 +40,7 @@ fn disposable(root: &Path) -> io::Result<bool> {
                 LOCK_FILE | MARKER_FILE | "bruk.db" | "bruk.db-shm" | "bruk.db-wal"
                 | "bruk.db-journal",
             ) if kind.is_file() => {}
-            Some("projects" | "runs" | "chats" | ".pasted") if kind.is_dir() => {
+            Some("projects" | "runs" | "chats" | "artifacts" | ".pasted") if kind.is_dir() => {
                 if fs::read_dir(entry.path())?.next().is_some() {
                     return Ok(false);
                 }

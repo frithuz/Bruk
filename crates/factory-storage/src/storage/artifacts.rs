@@ -13,7 +13,9 @@ use std::{fs, io, io::Write, path::PathBuf};
 use uuid::Uuid;
 
 mod history;
+mod retention;
 pub use history::{ArtifactAttempt, ArtifactOutcome, ArtifactReview};
+pub use retention::{ArtifactRemoval, ArtifactUsage};
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +34,9 @@ pub struct ArtifactVersion {
     pub media_type: String,
     pub byte_count: u64,
     pub created_at_ms: i64,
+    /// Unix seconds when cleanup retired the local bytes. The digest,
+    /// version and bindings remain part of the run's history.
+    pub expired_at: Option<i64>,
     pub sha256: String,
     pub revision: Option<String>,
     pub snapshot_sha256: Option<String>,
@@ -56,6 +61,7 @@ impl ArtifactVersion {
             revision: row.get(7)?,
             snapshot_sha256: row.get(8)?,
             version_id: row.get(9)?,
+            expired_at: row.get(10)?,
         })
     }
 }
@@ -110,7 +116,7 @@ impl ProjectDatabase {
     ) -> Result<Vec<ArtifactVersion>, StorageError> {
         let mut statement = self.conn.prepare(
             "SELECT invocation, attempt, name, media_type, byte_count, created_at_ms,
-                    sha256, revision, snapshot_sha256, version_id
+                    sha256, revision, snapshot_sha256, version_id, expired_at
                FROM workflow_artifacts
               WHERE project_id=?1 AND run_id=?2 AND ready=1 ORDER BY rowid",
         )?;
@@ -130,7 +136,7 @@ impl ProjectDatabase {
             .conn
             .query_row(
                 "SELECT invocation, attempt, name, media_type, byte_count, created_at_ms,
-                    sha256, revision, snapshot_sha256, version_id
+                    sha256, revision, snapshot_sha256, version_id, expired_at
                FROM workflow_artifacts
               WHERE project_id=?1 AND run_id=?2 AND version_id=?3 AND ready=1",
                 params![project as i64, run, version],
@@ -162,11 +168,26 @@ impl ProjectDatabase {
         if !valid_id(&record.version_id) {
             return Err(Artifact(INVALID));
         }
+        if record.expired_at.is_some() {
+            return Err(Artifact("Local file expired"));
+        }
         let dir = match Directory::open(&self.artifacts_dir()?) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(storage_error(e)),
         };
+        // A queued export may have read the index before expiry. Check
+        // its exact version again under the shared lock, then return an
+        // owned snapshot that stays usable after the lock is released.
+        dir.lock_for_access().map_err(storage_error)?;
+        if self.conn.is_autocommit() {
+            let current = self
+                .artifact_version(record.project_id, &record.run_id, &record.version_id)?
+                .ok_or(Artifact("Local file unavailable"))?;
+            if current.expired_at.is_some() {
+                return Err(Artifact("Local file expired"));
+            }
+        }
         let Some(bytes) = dir
             .read_optional(&record.version_id, record.byte_count)
             .map_err(Artifact)?
@@ -237,7 +258,7 @@ impl ProjectDatabase {
         let version = Uuid::new_v4().to_string();
         let invocation = work.path.to_string();
         let digest = sha256(bytes);
-        directory.lock_for_capture().map_err(storage_error)?;
+        directory.lock_for_access().map_err(storage_error)?;
         let inserted = self.conn.execute(
             "INSERT INTO workflow_artifacts
                  (project_id, run_id, invocation, attempt, name, version_id, media_type,
@@ -306,46 +327,7 @@ impl ProjectDatabase {
         drop(directory);
         result.inspect_err(|_| {
             // If a full disk prevents deletion of the reservation, retry at open.
-            let _ = self.clean_incomplete_artifacts();
-        })
-    }
-
-    pub(super) fn clean_incomplete_artifacts(&self) -> Result<(), StorageError> {
-        let mut pending = self
-            .conn
-            .prepare("SELECT version_id FROM workflow_artifacts WHERE ready=0")?;
-        let versions = pending
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        if versions.is_empty() {
-            return Ok(());
-        }
-        self.in_transaction(|| {
-            let directory = match Directory::open(&self.artifacts_dir()?) {
-                Ok(dir) if !dir.try_lock_for_cleanup().map_err(storage_error)? => return Ok(()),
-                Ok(dir) => Some(dir),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(storage_error(e)),
-            };
-            for version in versions {
-                if valid_id(&version)
-                    && self.conn.execute(
-                        "DELETE FROM workflow_artifacts WHERE version_id=?1 AND ready=0",
-                        [&version],
-                    )? == 1
-                    && let Some(directory) = &directory
-                {
-                    match directory.remove(&version) {
-                        Ok(()) => (),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                        Err(e) => return Err(storage_error(e)),
-                    }
-                }
-            }
-            if let Some(directory) = directory {
-                directory.sync().map_err(storage_error)?;
-            }
-            Ok(())
+            let _ = self.reconcile_artifacts();
         })
     }
 }

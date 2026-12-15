@@ -37,7 +37,10 @@ use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
 
 mod artifacts;
-pub use artifacts::{ArtifactAttempt, ArtifactOutcome, ArtifactReview, ArtifactVersion};
+pub use artifacts::{
+    ArtifactAttempt, ArtifactOutcome, ArtifactRemoval, ArtifactReview, ArtifactUsage,
+    ArtifactVersion,
+};
 mod audit;
 mod delivery;
 pub use audit::AuditStatus;
@@ -316,6 +319,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_personal_audit_preferences,
     ProjectDatabase::keep_workflow_artifacts,
     ProjectDatabase::keep_artifact_attempts,
+    ProjectDatabase::keep_artifact_retention,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -433,7 +437,7 @@ impl ProjectDatabase {
         };
         db.init_schema()?;
         if db.schema_version()? == SCHEMA_MIGRATIONS.len() as i64
-            && db.clean_incomplete_artifacts().is_err()
+            && db.reconcile_artifacts().is_err()
         {
             log::warn!(target: "bruk::storage", "db.artifact_cleanup_deferred");
         }
@@ -1198,6 +1202,9 @@ impl ProjectDatabase {
                 }
             }
 
+            // The version rows cascade with the project. Keep pending file
+            // deletions until the directory is synced, even across a crash.
+            self.queue_project_artifacts(id)?;
             // 3. Delete the project row (cascading project-scoped `secrets`).
             let affected = self
                 .conn
@@ -1208,6 +1215,9 @@ impl ProjectDatabase {
         match outcome {
             Ok(deleted) => {
                 self.conn.execute_batch("COMMIT")?;
+                if deleted && self.reconcile_artifacts().is_err() {
+                    log::warn!(target: "bruk::storage", "db.artifact_cleanup_deferred");
+                }
                 log::info!("db.delete_project id={id} deleted={deleted}");
                 Ok(deleted)
             }

@@ -113,9 +113,18 @@ impl Directory {
         Ok(Some(bytes))
     }
 
-    /// Hold through reservation and publication. Closing the directory
+    /// Size only, without following links or opening an unexpected device.
+    pub fn local_size(&self, name: &str) -> io::Result<Option<u64>> {
+        match at::stat(&self.0, filename(name)?, at::FollowSymlinks::No) {
+            Ok(meta) => Ok(meta.is_file().then_some(meta.len())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Hold through reservation and publication or a verified read. Closing the directory
     /// releases this lock, including when a worker exits unexpectedly.
-    pub fn lock_for_capture(&self) -> io::Result<()> {
+    pub fn lock_for_access(&self) -> io::Result<()> {
         self.0.lock_shared()
     }
 

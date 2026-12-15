@@ -509,15 +509,23 @@ impl Deletion {
         if !left.is_empty() {
             return Err(files_left(left));
         }
-        self.db
-            .lock()
-            .map_err(|_| StorageError::Secret("its lock is poisoned".to_owned()))
-            .and_then(|mut db| db.close_file())
-            .map_err(|err| {
+        {
+            // Prevent a late capture between the final unlink and closing
+            // the profile. Late writers will see the empty database.
+            let mut db = self.db.lock().map_err(|_| {
+                ResetFailure::new(
+                    "Could not open the local file index. Reset Bruk again to finish.",
+                )
+            })?;
+            db.delete_artifacts_for_reset().map_err(|_| ResetFailure::new(
+                "Some local workflow files could not be removed. Bruk kept its database. Close any open exports, check storage and reset Bruk again to finish.",
+            ))?;
+            db.close_file().map_err(|err| {
                 ResetFailure::new(format!(
                     "Bruk couldn't close its database to delete it ({err}). Everything else Bruk made is gone. Reset Bruk again to finish."
                 ))
             })?;
+        }
         if let Some(environment) = environment {
             environment
                 .forget_root()
@@ -682,11 +690,23 @@ mod tests {
     #[test]
     fn reset_deletes_local_packages_and_grants_only_for_the_open_profile() {
         use factory_modules::{ModuleHostConfig, SettingsBackend, SqliteSettings};
+        const VERSION: &str = "12345678-1234-1234-1234-123456789abc";
         let root = TempDir::new().unwrap();
         let setup = |name: &str| {
             let home = BrukHome::at(root.path().join(name));
             std::fs::create_dir_all(home.root()).unwrap();
             let db = ProjectDatabase::open(home.database_path()).unwrap();
+            db.register_project("example", home.projects_dir(), "main", "")
+                .unwrap();
+            std::fs::create_dir_all(home.artifacts_dir()).unwrap();
+            std::fs::write(home.artifacts_dir().join(VERSION), b"private").unwrap();
+            std::fs::write(home.artifacts_dir().join("copy.txt"), b"mine").unwrap();
+            rusqlite::Connection::open(home.database_path()).unwrap().execute(
+                "INSERT INTO workflow_artifacts
+                    (version_id,project_id,run_id,invocation,attempt,name,media_type,byte_count,created_at_ms,sha256,ready)
+                 VALUES (?1,1,'r','report','a','report','text/plain',7,0,'digest',1)",
+                [VERSION],
+            ).unwrap();
             let store = Arc::new(factory_secrets::MemoryStore::new());
             let settings = Arc::new(SqliteSettings::open(home.database_path()).unwrap());
             let host = Arc::new(ModuleHost::start(
@@ -726,6 +746,9 @@ mod tests {
         assert!(!host.review_package(&id).unwrap().state.unwrap().enabled);
         active.host.shutdown();
         active.delete_files().unwrap();
+        assert!(!active.home.artifacts_dir().join(VERSION).exists());
+        assert!(active.home.artifacts_dir().join("copy.txt").is_file());
+        assert!(other.home.artifacts_dir().join(VERSION).is_file());
         assert!(!active.home.modules_dir().exists());
         assert!(!active.home.database_path().exists());
         let reopened = SqliteSettings::open(active.home.database_path()).unwrap();

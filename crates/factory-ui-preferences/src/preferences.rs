@@ -2887,6 +2887,7 @@ fn slugify(value: &str) -> String {
 
 // --- Advanced Tab -----------------------------------------------------------------------
 
+mod artifacts;
 mod telemetry;
 
 fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
@@ -2969,6 +2970,7 @@ fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
                         ).suffix(text("days").pr(px(4.0)).text_size(px(11.5)).text_color(palette::text_muted())),
                     ))
             )
+            .child(artifacts::card())
             .child(telemetry::card())
             // The message, such as what Reset deleted, wraps in the room Reset leaves it,
             // and Reset stays whole beside it.
@@ -3167,6 +3169,7 @@ fn what_a_reset_does(places: &store::ResetPlaces) -> (Vec<String>, Vec<String>) 
     let mut goes = vec![
         format!("Bruk's database, with your projects, chats, runs and settings: {database}"),
         "Local audit evidence and its delivery queue".to_owned(),
+        "Local workflow artifacts and their version history".to_owned(),
         if profile.as_ref().is_some_and(|profile| profile.is_fresh()) {
             "Secrets Bruk and its modules keep in memory for this session".to_owned()
         } else {
@@ -3193,6 +3196,7 @@ fn what_a_reset_does(places: &store::ResetPlaces) -> (Vec<String>, Vec<String>) 
         ),
         format!("What repositories hold, .agents/bruk/ included, and any other files in {root}"),
         "Values in your secret managers".to_owned(),
+        "Copies you saved, files already delivered elsewhere and observations retained by OpenTelemetry backends".to_owned(),
         "Logins other apps use too: Antigravity, Claude Code, your own Codex login, gh, AWS, Google Cloud and SSH".to_owned(),
     ];
     (goes, stays)

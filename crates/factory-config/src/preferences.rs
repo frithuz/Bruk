@@ -387,11 +387,29 @@ impl AgentModuleCheck {
     }
 }
 
+/// Age is measured in whole 24-hour periods from run completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRetention {
+    pub days: u32,
+    pub keep_forever: bool,
+}
+
+impl Default for ArtifactRetention {
+    fn default() -> Self {
+        Self {
+            days: 90,
+            keep_forever: false,
+        }
+    }
+}
+
 /// Advanced storage, logging, and diagnostic settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvancedSettings {
     pub keep_worktrees_on_failure: bool,
     pub log_retention_days: u32,
+    #[serde(default)]
+    pub artifact_retention: ArtifactRetention,
     /// SSH agent socket handed to every agent as `SSH_AUTH_SOCK`, for when the one Bruk
     /// inherits is missing or points at the wrong agent (1Password, Secretive, gpg-agent).
     /// Empty means agents inherit whatever Bruk detected.
@@ -404,6 +422,7 @@ impl Default for AdvancedSettings {
         Self {
             keep_worktrees_on_failure: true,
             log_retention_days: 30,
+            artifact_retention: ArtifactRetention::default(),
             ssh_auth_sock: String::new(),
         }
     }
@@ -1397,6 +1416,8 @@ mod tests {
     fn ssh_auth_sock_preference_is_added_to_agent_env_without_overriding_projects() {
         let legacy_json = r#"{"verbose_step_logs":true,"keep_worktrees_on_failure":false,"log_retention_days":14}"#;
         let parsed: AdvancedSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.artifact_retention.days, 90);
+        assert!(!parsed.artifact_retention.keep_forever);
         assert!(parsed.ssh_auth_sock.is_empty());
         assert_eq!(parsed.ssh_auth_sock_override(), None);
 

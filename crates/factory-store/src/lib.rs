@@ -204,8 +204,9 @@ pub use preferences::{
     preferences_feedback, preferences_focused, preferences_open, preferences_tab,
     remove_agent_account, reset_preferences_to_defaults, select_provider, selected_provider_id,
     set_default_landing_view, set_default_projects_dir, set_preferences_focused,
-    set_preferences_tab, set_ssh_auth_sock, step_log_retention_days, step_max_concurrent_subagents,
-    step_max_parallel_steps, toggle_general_flag, toggle_keep_worktrees_on_failure,
+    set_preferences_tab, set_ssh_auth_sock, step_artifact_retention_days, step_log_retention_days,
+    step_max_concurrent_subagents, step_max_parallel_steps, toggle_general_flag,
+    toggle_keep_artifacts_forever, toggle_keep_worktrees_on_failure,
 };
 pub use project_settings::{
     active_project_settings, active_project_workflow_settings, add_project_env_var,

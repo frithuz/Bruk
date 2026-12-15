@@ -493,6 +493,34 @@ pub fn step_log_retention_days(delta: i32) {
     });
 }
 
+pub fn step_artifact_retention_days(delta: i32) {
+    update_artifact_retention(|policy| {
+        let days = (i64::from(policy.days) + i64::from(delta)).clamp(1, 3650) as u32;
+        set_preference("artifact_retention_days", &mut policy.days, days);
+    });
+}
+
+pub fn toggle_keep_artifacts_forever() {
+    update_artifact_retention(|policy| {
+        toggle_preference("keep_artifacts_forever", &mut policy.keep_forever);
+    });
+}
+
+fn update_artifact_retention(
+    change: impl FnOnce(&mut factory_config::preferences::ArtifactRetention),
+) {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|window| {
+                secrets().update(|secrets| {
+                    change(&mut core.preferences.advanced.artifact_retention);
+                    core.persist_preferences(window, secrets);
+                })
+            })
+        })
+    });
+}
+
 /// Moves how many subagents an agent step runs at once, by default, within
 /// `1..=MAX_SUBAGENTS_AT_ONCE`.
 pub fn step_max_concurrent_subagents(delta: i32) {

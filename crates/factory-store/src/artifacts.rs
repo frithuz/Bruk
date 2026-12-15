@@ -18,6 +18,9 @@ use std::{
 };
 
 type Database = Arc<Mutex<ProjectDatabase>>;
+mod retention;
+pub(crate) use retention::sweep_on_startup;
+pub use retention::{CleanupPreview, preview_cleanup};
 const UNAVAILABLE: &str = "Cannot read local files. Check storage and refresh.";
 pub(crate) const REJECTED: &str = "Review not accepted. The gate changed or a required file could not be verified. Refresh the review.";
 
@@ -188,6 +191,10 @@ impl File {
         &self.record.version_id
     }
 
+    pub fn digest(&self) -> &str {
+        &self.record.sha256
+    }
+
     pub fn text(&self) -> bool {
         is_text(&self.record.media_type)
     }
@@ -195,7 +202,7 @@ impl File {
     pub fn previous(&self) -> Option<&str> {
         self.previous
             .as_ref()
-            .filter(|v| is_text(&v.media_type))
+            .filter(|v| v.expired_at.is_none() && is_text(&v.media_type))
             .map(|v| v.version_id.as_str())
     }
 

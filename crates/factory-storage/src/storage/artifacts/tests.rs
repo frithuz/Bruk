@@ -76,7 +76,7 @@ fn restart_reclaims_only_uncommitted_files_and_leaves_complete_versions_alone() 
     let unrelated = dir.join(Uuid::new_v4().to_string());
     fs::write(&unrelated, "unrelated").unwrap();
     let active = Directory::open(&dir).unwrap();
-    active.lock_for_capture().unwrap();
+    active.lock_for_access().unwrap();
     let partial = Uuid::new_v4().to_string();
     db.conn.execute(
         "INSERT INTO workflow_artifacts
@@ -405,3 +405,5 @@ states:
         ArtifactOutcome::Failed
     );
 }
+
+mod retention;

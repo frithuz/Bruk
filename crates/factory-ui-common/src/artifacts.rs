@@ -60,6 +60,15 @@ pub fn panel(source: Source, blocked: Signal<bool>) -> AnyElement {
                 for (index, row) in rows.into_iter().enumerate() {
                     body = body.child(file_row(row, &format!("{prefix}-artifact-{index}")));
                 }
+                let policy = factory_store::preferences().advanced.artifact_retention;
+                body = body.child(detail(if policy.keep_forever {
+                    "Keep forever".to_owned()
+                } else {
+                    format!(
+                        "Retention · {} days after run completion, longer if needed for recovery",
+                        policy.days
+                    )
+                }));
             }
             Err(message) => body = body.child(problem(message)),
         }
@@ -96,6 +105,9 @@ fn file_row(row: Row, id: &str) -> AnyElement {
             .child(detail(format!("Version {}", file.version())));
     }
     if let Err(reason) = row.status {
+        if let Some(file) = &row.file {
+            body = body.child(detail(format!("SHA-256 {}", file.digest())));
+        }
         return body.child(problem(reason)).into_element();
     }
     let Some(file) = row.file else {
@@ -129,6 +141,7 @@ fn file_row(row: Row, id: &str) -> AnyElement {
             .accessibility_label(format!("Save a copy of {}", row.title)),
     );
     body.child(actions)
+        .child(detail(format!("SHA-256 {}", file.digest())))
         .child(dynamic(move || {
             mode.get().map(|compare| preview(file.clone(), compare))
         }))
