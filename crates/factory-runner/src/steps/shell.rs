@@ -9,6 +9,7 @@ use std::{
 };
 
 use factory_types::{ChildCommand, ChildError, SSH_AUTH_SOCK_ENV};
+use factory_workflow_runtime::audit::{Observation, sha256};
 use factory_workflows::{
     definitions::ShellCommandStepDef,
     workflow_run::{RunStepStatus, StepAgentInfo, StepTranscriptEntry},
@@ -170,6 +171,13 @@ fn run_shell_step(
         Some(drain_timeout) => command.drain_timeout(drain_timeout),
         None => command,
     };
+    let audit = input.audit(env);
+    if let Some(audit) = &audit {
+        audit.record(super::revision::capture(
+            env,
+            Observation::new("shell.dispatch", "shell", "unknown"),
+        ))?;
+    }
     let output = match command.run_with_cancel(env.control.agent_cancel()) {
         Ok(output) => output,
         Err(ChildError::Cancelled) => return Err(RunnerError::Stopped),
@@ -241,6 +249,22 @@ fn run_shell_step(
     } else {
         format!("{stdout_str}\n{stderr_str}")
     };
+    if let Some(audit) = &audit {
+        let mut fact = Observation::new(
+            "shell.result",
+            "shell",
+            if output.success() {
+                "confirmed"
+            } else {
+                "failed"
+            },
+        )
+        .field("exit_code", exit_code.to_string());
+        if !combined.is_empty() && !output.output_incomplete {
+            fact = fact.field("report_sha256", sha256(&combined));
+        }
+        audit.record(super::revision::capture(env, fact))?;
+    }
     let outputs = step_outputs(&step.id, exit_code, &stdout_str, &stderr_str, &combined);
     emit_live_diffs(env);
 

@@ -232,7 +232,7 @@ pub(crate) fn run_diffs(
 /// Builds the scratch index at `scratch_index`: the repository's own, with every file git
 /// neither tracks nor ignores marked to be added, so `git diff` shows it as a new file without
 /// it being written to the object store.
-fn mark_untracked_files(working_dir: &Path, scratch_index: &Path) -> Result<(), String> {
+pub(crate) fn mark_untracked_files(working_dir: &Path, scratch_index: &Path) -> Result<(), String> {
     seed_scratch_index(working_dir, scratch_index)?;
     let list_args = [
         "ls-files",

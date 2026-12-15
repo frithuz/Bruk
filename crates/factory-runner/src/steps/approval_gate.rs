@@ -89,6 +89,17 @@ fn run_approval_gate(
             .collect(),
     );
     if !answered {
+        // A held answer refers to the snapshot presented originally.
+        // Never associate it with the checkout at resume time.
+        if let Some(audit) = input.audit(env) {
+            let fact = factory_workflow_runtime::audit::Observation::new(
+                "review.snapshot",
+                "gate",
+                "confirmed",
+            )
+            .field("gate_id", &gate_id);
+            audit.record(super::revision::capture(env, fact))?;
+        }
         let _ = env.tx.send(RunnerEvent::ApprovalRequested {
             gate_id: gate_id.clone(),
             step_index,

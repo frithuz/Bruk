@@ -25,6 +25,7 @@ mod audit;
 
 mod issue;
 mod module_step;
+mod revision;
 mod shell;
 
 #[cfg(test)]
