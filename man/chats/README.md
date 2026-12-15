@@ -73,6 +73,11 @@ opening it shows the whole command or input and everything the tool gave back, s
 audited (input or output past 256K characters keeps its start and end). Transcripts are kept in
 `bruk.db`.
 
+[Pause All Work](../workflows/held-runs.md#pausing-work) in the Inbox or menu bar
+also covers chats. A reply may keep going until the agent reaches a safe stopping
+point. Wait for Bruk to confirm it is safe to quit. **Resume All Work** lets saved
+turns continue and releases messages still waiting to be sent.
+
 While it replies, the composer takes more messages: an agent that can be steered (Claude and Codex)
 gets them in the running turn, and otherwise they're sent together as the next message once the
 reply ends (after Stop or a failed reply, or when the chat can't be sent to by then, the chat lists

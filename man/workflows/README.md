@@ -193,7 +193,9 @@ attempt ran, the result it returned and the route taken. A skipped path differs 
 ran and failed. Follow a wait to its gate, timer or held operation. A new run picks up edits
 to the source. Earlier runs keep their diagram and history.
 
-**Pause**, when available, lets active work settle and defers progress until unpaused. **Stop**
+Choose **Run › Pause** (⌘.) to [pause this run](held-runs.md#pausing-work).
+Before quitting, choose **Pause All Work** in the Inbox or menu bar and wait for Bruk to
+confirm it is safe to quit. Use **Resume All Work** after reopening. **Stop**
 ends the run, including outstanding gates, and cancels active work. Effects such as comments and
 pushed branches may already have happened. Closing Bruk can leave
 [interrupted work](held-runs.md#checking-interrupted-work) to review on restart.

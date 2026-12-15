@@ -46,6 +46,42 @@ checks the agent again.
 Earlier workflow files and saved positions cannot resume. Recreate the workflow as a
 [statechart](statecharts.md) and check previous effects before starting a new run.
 
+## Pausing work
+
+To leave Bruk overnight, choose **Pause All Work** in the Inbox or the menu bar.
+This covers every project and chat in the current profile. New runs, automatic starts
+and chat follow-ups wait. You can leave your intake settings as they are.
+
+**Pausing** means work can still change files or external systems. Check the list of
+work still finishing. An agent or subagent may need you to answer a permission request.
+A command, merge or external action that has already started needs to finish. An agent
+can suspend a turn only if its provider can save and continue that turn after a restart.
+Other agents finish their current turn. Bruk tells the parent which queued subagents
+never started.
+
+**Wait for “Paused · progress saved. Safe to quit Bruk.”** You can now quit or shut down
+your Mac. If Bruk cannot save, keep it open, fix the storage problem and choose
+**Retry Pause**. If you quit before confirmation, check for
+[interrupted work](#checking-interrupted-work) when you reopen Bruk. New work stays
+blocked if Bruk saved the pause request.
+
+Choose **Resume All Work** in the Inbox or menu bar when you're ready. Bruk resumes
+the runs it paused as project slots become available. Queued chat messages can go
+through once the current turn has finished. Runs you paused separately stay paused.
+Approvals, sign-in requests, recovery decisions and disabled intakes still need your
+attention. Stopped work stays stopped.
+
+To pause just one run, open it and choose **Run › Pause** (⌘.) or **Pause Run** in
+the header or command palette. This covers all its lanes. Other runs and chats can
+keep working. Once the run says **Paused**, Bruk has saved the results so far,
+the time left on workflow timers and the run's place in the queue. An unanswered
+approval stays open. An answer belongs to that visit alone.
+
+Open the same run from Run history and choose **Run › Resume** (⌘.). While it says
+**Resuming**, Bruk checks the workspace and access. It uses the saved workflow and
+applies completed results once before starting the next work. **Stop Run** (⇧⌘.)
+ends the run permanently, even during a pause. It cannot undo an external action.
+
 ## Pull request checkout
 
 If Bruk can't fetch or check out a pull request after the [configured attempts](../projects/issues.md#intake),
