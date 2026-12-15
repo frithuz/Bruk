@@ -94,7 +94,7 @@ fn resolve() -> Result<Launch, String> {
     if let [mode, token, options @ ..] = args.as_slice()
         && mode == "--self-host"
         && (options.is_empty()
-            || matches!(options, [flag] if flag == "--trace-links" || flag == "--telemetry" || flag == "--telemetry-viewer"))
+            || matches!(options, [flag] if flag == "--artifacts" || flag == "--trace-links" || flag == "--telemetry" || flag == "--telemetry-viewer"))
     {
         crate::self_host::run(token, options.first().map(|flag| flag.as_os_str()));
     }

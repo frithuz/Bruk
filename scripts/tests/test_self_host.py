@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest import skipUnless
 from unittest.mock import patch
 
 from support import SCRIPTS_DIR, TempDirTestCase, load_script
@@ -46,6 +47,24 @@ send("complete")
         self.assertEqual(result["result"], "succeeded")
         self.assertTrue(Path(result["profile"]).is_relative_to(self.home))
         self.assertEqual(set(result), {"channel", "profile", "pid", "result"})
+
+    @skipUnless(sys.platform == "darwin", "macOS application sandbox")
+    def test_artifacts_are_run_without_ip_networking(self):
+        self.fixture("""
+import errno, socket
+assert sys.argv[3:] == ["--artifacts"]
+with socket.socket() as sock:
+    try:
+        sock.bind(("127.0.0.1", 0))
+    except OSError as error:
+        assert error.errno in (errno.EACCES, errno.EPERM)
+    else:
+        raise AssertionError("loopback was allowed")
+send("ready")
+assert input() == sys.argv[2]
+send("complete")
+""")
+        self.assertEqual(launcher.launch(self.exe, self.home, 10, artifacts=True)["artifacts"], "passed")
 
     def test_module_checks_require_traces_and_no_remaining_children(self):
         self.fixture("""

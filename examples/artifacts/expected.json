@@ -1,0 +1,36 @@
+{
+  "usage": {"tokens":84,"spent_micros":3600,"estimated_micros":400,"cost_is_estimate":true,"cost_unreported":true},
+  "attempts": [
+    {"invoke":"draft/plan","outputs":{"plan":"plan1"},"tokens":12,"cost_micros":1000},
+    {"invoke":"reviewers/correctness/read/inspect","inputs":{"plan":"plan1"},"outputs":{"findings":"correctness"},"tokens":12,"cost_micros":400,"estimated":true},
+    {"invoke":"reviewers/style/read/critique","inputs":{"plan":"plan1"},"outputs":{"findings":"style"},"tokens":12,"cost_micros":null},
+    {"invoke":"review/decide","inputs":{"plan":"plan1"},"choice":"request_changes"},
+    {"invoke":"draft/plan","outputs":{"plan":"plan2"},"tokens":12,"cost_micros":1200},
+    {"invoke":"review/decide","inputs":{"plan":"plan2"},"choice":"approve"},
+    {"invoke":"RED/baseline","group":"1","outputs":{"test":"red1"}},
+    {"invoke":"GREEN/solve","group":"1","inputs":{"plan":"plan2","test":"red1"},"outputs":{"answer":"green1"},"tokens":12,"cost_micros":200},
+    {"invoke":"compare/compare","group":"1","inputs":{"test":"red1","answer":"green1"}},
+    {"invoke":"RED/baseline","group":"2","outputs":{"test":"red2"}},
+    {"invoke":"GREEN/solve","group":"2","inputs":{"plan":"plan2","test":"red2"},"outputs":{"answer":"green2"},"tokens":12,"cost_micros":300},
+    {"invoke":"compare/compare","group":"2","inputs":{"test":"red2","answer":"green2"}},
+    {"invoke":"RED/baseline","group":"2","outputs":{"test":"red3"}},
+    {"invoke":"GREEN/solve","group":"2","inputs":{"plan":"plan2","test":"red3"},"outputs":{"answer":"green3"},"tokens":12,"cost_micros":500},
+    {"invoke":"compare/compare","group":"2","inputs":{"test":"red3","answer":"green3"}},
+    {"invoke":"check/verify","inputs":{"first":"green1","second":"green3"},"outputs":{"report":"failed"},"exit":7},
+    {"invoke":"check/verify","inputs":{"first":"green1","second":"green3"},"outputs":{"report":"passed"}}
+  ],
+  "sha256": {
+    "plan1": "d0d235a0c5b0f4ce1ff3a737d8945ea7f9e9e675a0d10aac70f56e81a1000767",
+    "correctness": "7abde78d756b18db8a1589f127629fb73dbe83cfb9872f3baa39df9c6993d560",
+    "style": "5d09ae9b9dc3bb2cb8f450dd18083216ad22b174a635799b6f821c15df422b6b",
+    "plan2": "10df9eba3478b0840aa2a6269da7124efb4c3ecbd8df30c510d72232c8ad2f57",
+    "green1": "99a563ab2f6e21e96998f9fddd2a2bab82b70ac019579502b8d7fc0032ff62bb",
+    "green2": "fdee430d40bd57deeac186cd9790033d0f06f909a8806e7ce6e717ab7c7d5029",
+    "green3": "01e3d39e550c826f0d1da26ba86121740da026b72c3d80ac1297256ed32140ae",
+    "red1": "99a563ab2f6e21e96998f9fddd2a2bab82b70ac019579502b8d7fc0032ff62bb",
+    "red2": "fdee430d40bd57deeac186cd9790033d0f06f909a8806e7ce6e717ab7c7d5029",
+    "red3": "01e3d39e550c826f0d1da26ba86121740da026b72c3d80ac1297256ed32140ae",
+    "failed": "830c6f669642f438ebecd25987660a476c1ced84b1dfc30a8a10fff381880ed6",
+    "passed": "9360fd5728b298c90115c4d6b00016af80405d213fa2a9bf641aef92e308290d"
+  }
+}

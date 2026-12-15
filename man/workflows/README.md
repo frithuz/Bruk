@@ -3,6 +3,8 @@
 A workflow is a statechart. Each state can request work, wait for an answer or choose the next
 state from the result. [Author a workflow](statecharts.md) in YAML or on the canvas.
 
+Follow a [two-slice example](artifact-cycle.md) or [review the files behind a decision](reviewing-artifacts.md).
+
 ## Sharing a workflow
 
 Select a workflow on the project's **Workflows** page. Choose **More › Export JSON…** in

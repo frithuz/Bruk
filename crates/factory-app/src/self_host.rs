@@ -1,6 +1,7 @@
 //! Dev-only smoke test. Mount the actual desktop root on a headless Native Shell engine.
 //! The launcher owns stdin and the temporary HOME. No path, command or workflow is taken
 //! from the caller or a saved project.
+mod artifacts;
 mod contributions;
 mod lifecycle;
 mod telemetry;
@@ -74,10 +75,10 @@ pub fn run(token: &OsStr, option: Option<&OsStr>) -> ! {
     process::exit(0)
 }
 
-fn fixture(repo: &Path, flow: &str) -> Result<(), &'static str> {
+fn fixture(repo: &Path, name: &str, flow: &str) -> Result<(), &'static str> {
     let workflows = repo.join(".agents/bruk/workflows");
     fs::create_dir_all(&workflows).map_err(|_| "fixture folder")?;
-    fs::write(workflows.join("self-host.yaml"), flow).map_err(|_| "fixture workflow")?;
+    fs::write(workflows.join(format!("{name}.yaml")), flow).map_err(|_| "fixture workflow")?;
     for args in [
         &["init", "-b", "main"][..],
         &["add", ".agents"],
@@ -105,6 +106,35 @@ fn fixture(repo: &Path, flow: &str) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+fn prepare_fixture(
+    profile: &factory_config::profile::Profile,
+    repo: &Path,
+    provider: &Offline,
+) -> Result<(ProjectDatabase, factory_types::Project), &'static str> {
+    let (name, flow) = match provider {
+        Offline::Artifacts(_) => ("artifact-cycle", artifacts::FLOW),
+        Offline::Telemetry => ("self-host", telemetry::FLOW),
+        Offline::Disabled => ("self-host", FLOW),
+    };
+    fixture(repo, name, flow)?;
+    let db = ProjectDatabase::open_profile(profile).map_err(|_| "open")?;
+    let project = db
+        .register_project("fixture", repo, "main", "")
+        .map_err(|_| "project")?;
+    let mut settings = ProjectSettings::empty("fixture", &repo.to_string_lossy(), "main");
+    settings.inherit_host_path = false;
+    if matches!(provider, Offline::Artifacts(_)) {
+        settings.default_provider = AgentProviderId::from_static("fixture");
+        let mut prefs = factory_config::AppPreferences::empty();
+        prefs.add_agent_account(&settings.default_provider);
+        db.save_preferences(&prefs)
+            .map_err(|_| "fixture preferences")?;
+    }
+    db.save_project_settings(project.id, &settings)
+        .map_err(|_| "project settings")?;
+    Ok((db, project))
 }
 
 struct Mounted {
@@ -149,32 +179,22 @@ fn watch_launcher(token: &str) -> mpsc::Receiver<String> {
     ready
 }
 
-fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
-    let links = option == Some(OsStr::new("--trace-links"));
-    let viewer = option == Some(OsStr::new("--telemetry-viewer"));
-    let otel = viewer || option == Some(OsStr::new("--telemetry"));
-    let ack = watch_launcher(token);
-    let restrict = factory_types::self_host::begin();
-    let launch = Launch::isolated_dev(&dev_base().map_err(|_| "Dev location")?, None)
-        .map_err(|_| "fresh profile")?;
-    let profile = launch.profile().ok_or("missing profile")?.clone();
-    let root = profile.home().root();
-    restrict(root);
-    let repo = profile.home().projects_dir().join("fixture");
-    fixture(&repo, if otel { telemetry::FLOW } else { FLOW })?;
-    let db = ProjectDatabase::open_profile(&profile).map_err(|_| "open")?;
-    let project = db
-        .register_project("fixture", &repo, "main", "")
-        .map_err(|_| "project")?;
-    let mut settings = ProjectSettings::empty("fixture", &repo.to_string_lossy(), "main");
-    settings.inherit_host_path = false;
-    db.save_project_settings(project.id, &settings)
-        .map_err(|_| "project settings")?;
+struct Desktop {
+    app: Headless,
+    events: factory_store::EventFeed,
+    work: factory_store::WorkInFlight,
+    mounted: Mounted,
+    modules: Vec<String>,
+}
 
-    if links {
-        trace_links::save_chat(&db, project.id)?;
-    }
-    let mut config = EngineConfig::new(crate::root_with_launch(launch));
+fn mount(
+    launch: &Launch,
+    offline: Offline,
+    links: bool,
+    viewer: bool,
+) -> Result<Desktop, &'static str> {
+    let profile = launch.profile().ok_or("missing profile")?;
+    let mut config = EngineConfig::new(crate::root_with_launch(launch.clone()));
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
     config.viewport = Size::new(px(1360.0), px(920.0));
@@ -184,7 +204,7 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     let (observer, mounted) = mpsc::channel();
     registry.setup(move || {
         OBSERVER.set(Some(observer.clone()));
-        let mut modules: Vec<Arc<dyn Module>> = vec![Arc::new(Offline(otel))];
+        let mut modules: Vec<Arc<dyn Module>> = vec![Arc::new(offline.clone())];
         if links {
             modules.push(trace_links::fixture());
         } else if viewer {
@@ -223,9 +243,45 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
         return Err("unexpected storage or services");
     }
 
+    Ok(Desktop {
+        app,
+        events,
+        work,
+        mounted,
+        modules,
+    })
+}
+
+fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
+    let links = option == Some(OsStr::new("--trace-links"));
+    let viewer = option == Some(OsStr::new("--telemetry-viewer"));
+    let otel = viewer || option == Some(OsStr::new("--telemetry"));
+    let ack = watch_launcher(token);
+    let restrict = factory_types::self_host::begin();
+    let launch = Launch::isolated_dev(&dev_base().map_err(|_| "Dev location")?, None)
+        .map_err(|_| "fresh profile")?;
+    let profile = launch.profile().ok_or("missing profile")?.clone();
+    let root = profile.home().root();
+    restrict(root);
+    let repo = profile.home().projects_dir().join("fixture");
+    let artifacts = option == Some(OsStr::new("--artifacts"));
+    let provider = if artifacts {
+        Offline::Artifacts(artifacts::Agents::default())
+    } else if otel {
+        Offline::Telemetry
+    } else {
+        Offline::Disabled
+    };
+    let (db, project) = prepare_fixture(&profile, &repo, &provider)?;
+    if links {
+        trace_links::save_chat(&db, project.id)?;
+    }
+    let desktop = mount(&launch, provider, links, viewer)?;
+    let db_path = desktop.mounted.db.clone();
+    let modules = desktop.modules.clone();
     let report = |event| -> Result<(), &'static str> {
         let message = json!({"event":event, "channel":"dev", "pid":process::id(),
-                             "token":token, "profile":root, "db":mounted.db, "modules":modules, "secrets":"memory"});
+                             "token":token, "profile":root, "db":db_path, "modules":modules, "secrets":"memory"});
         let mut out = io::stdout().lock();
         writeln!(out, "{message}")
             .and_then(|_| out.flush())
@@ -233,6 +289,23 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     };
     report("ready")?;
     let options = ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
+    if artifacts {
+        if !options.is_empty() {
+            return Err("invalid artifact options");
+        }
+        drop(db);
+        artifacts::exercise(&launch, desktop)?;
+        return report("complete");
+    }
+
+    let Desktop {
+        mut app,
+        events,
+        work,
+        mounted,
+        ..
+    } = desktop;
+    let host = mounted.modules.current().ok_or("no fixture modules")?;
     let check_modules = options == " modules";
     if viewer != options.starts_with(" viewer ") {
         return Err("wrong viewer mode");
@@ -315,7 +388,11 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
 
 /// Synthetic providers only. Only the telemetry fixture allows a scripted chat.
 #[derive(Clone)]
-struct Offline(bool);
+enum Offline {
+    Disabled,
+    Telemetry,
+    Artifacts(artifacts::Agents),
+}
 
 impl Module for Offline {
     fn manifest(&self) -> ModuleManifest {
@@ -337,12 +414,20 @@ impl Module for Offline {
 
 impl AgentProvider for Offline {
     fn descriptor(&self) -> AgentDescriptor {
+        let mut caps = factory_module_api::agent::AgentCapabilities::new()
+            .with_session_load(true)
+            .with_command_sandbox(true);
+        if matches!(self, Self::Artifacts(_)) {
+            caps = caps
+                .with_enforced_read_only(true)
+                .with_cost_reporting(true)
+                .with_prompt(
+                    factory_module_api::agent::PromptCapabilities::new()
+                        .with_additional_directories(true),
+                );
+        }
         AgentDescriptor::new(AgentProviderId::from_static("fixture"), "Fixture", "FX")
-            .with_capabilities(
-                factory_module_api::agent::AgentCapabilities::new()
-                    .with_session_load(true)
-                    .with_command_sandbox(true),
-            )
+            .with_capabilities(caps)
     }
     fn status(&self, _: &ModuleContext) -> Result<AgentStatus, ModuleError> {
         Ok(AgentStatus::new(
@@ -357,7 +442,10 @@ impl AgentProvider for Offline {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         _: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
-        if self.0 {
+        if let Self::Artifacts(agents) = self {
+            return Ok(agents.open(start, callbacks));
+        }
+        if matches!(self, Self::Telemetry) {
             return Ok(Arc::new(telemetry::Peer(
                 callbacks,
                 start.resume_session_id.is_some(),

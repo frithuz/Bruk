@@ -1,0 +1,26 @@
+{
+  "Draft name normalization plan 1": {
+    "reply": "{\"title\":\"PRIVATE-draft\",\"criteria\":[\"trim\",\"lowercase\"]}",
+    "model": "fixture-planner", "cost_micros": 1000
+  },
+  "Inspect requirements": {
+    "reply": "[{\"id\":\"F1\",\"criterion\":\"separator\",\"finding\":\"No multiword rule\"}]",
+    "model": "fixture-reviewer", "cost_micros": 400, "estimated": true
+  },
+  "Inspect style": {
+    "reply": "[{\"id\":\"F2\",\"finding\":\"Prefer underscores\"},{\"id\":\"F3\",\"finding\":\"Check Unicode spaces\"}]"
+  },
+  "Draft name normalization plan 2": {
+    "reply": "{\"title\":\"PRIVATE-approved\",\"criteria\":[\"trim\",\"lowercase\",\"separator\"],\"fixed\":[\"F1\"],\"dismissed\":[\"F2\"]}",
+    "model": "fixture-planner", "cost_micros": 1200
+  },
+  "Normalize name 1 pass 0": {
+    "reply": "Ada", "model": "fixture-implementer", "cost_micros": 200
+  },
+  "Normalize name 2 pass 0": {
+    "reply": "ada", "model": "fixture-implementer", "cost_micros": 300
+  },
+  "Normalize name 2 pass 1": {
+    "reply": "ada-lovelace", "model": "fixture-implementer", "cost_micros": 500
+  }
+}

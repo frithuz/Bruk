@@ -1,0 +1,189 @@
+id: artifact-cycle
+meta: {bruk: {name: Local artifact cycle}}
+context: {revision: 0, slice: 1, reopened: 0, check: 0}
+initial: draft
+states:
+  draft:
+    entry: {type: bruk.increment, params: {field: revision}}
+    invoke:
+      id: plan
+      src: bruk.agent
+      input:
+        agent: planner
+        prompt: "Draft name normalization plan {{ context.revision }}"
+        artifacts:
+          outputs:
+            plan:
+              from: reply
+              media_type: application/json
+              schema:
+                version: 1
+                properties: {title: {type: string}, criteria: {type: array}}
+                required: [title, criteria]
+      onDone:
+        - guard: {type: bruk.when, params: {expr: context.revision == 1}}
+          target: reviewers
+        - target: review
+      onError: {target: invalid}
+  reviewers:
+    type: parallel
+    states:
+      correctness:
+        initial: read
+        states:
+          read:
+            invoke:
+              id: inspect
+              src: bruk.agent
+              input:
+                agent: reviewer
+                prompt: Inspect requirements
+                artifacts:
+                  inputs:
+                    plan: {from: steps.plan.artifacts.plan, path: plan.json, media_type: application/json}
+                  outputs:
+                    findings: {from: reply, media_type: application/json}
+              onDone: {target: done}
+          done: {type: final, entry: {type: bruk.lane, params: {status: ok, value: correctness}}}
+      style:
+        initial: read
+        states:
+          read:
+            invoke:
+              id: critique
+              src: bruk.agent
+              input:
+                agent: reviewer
+                prompt: Inspect style
+                artifacts:
+                  inputs:
+                    plan: {from: steps.plan.artifacts.plan, path: plan.json, media_type: application/json}
+                  outputs:
+                    findings: {from: reply, media_type: application/json}
+              onDone: {target: done}
+          done: {type: final, entry: {type: bruk.lane, params: {status: ok, value: style}}}
+    onDone:
+      actions: [{type: bruk.join, params: {field: reviews, policy: all}}]
+      target: review
+  review:
+    invoke:
+      id: decide
+      src: bruk.gate
+      input:
+        prompt: Request changes on draft one. Approve draft two after checking the revision.
+        artifacts:
+          inputs:
+            plan: {from: steps.plan.artifacts.plan, media_type: application/json}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes' && context.revision == 1"}}
+          target: draft
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve' && context.revision == 2"}}
+          actions: [{type: bruk.assign, params: {field: approved, value: "{{ steps.plan.artifacts.plan }}"}}]
+          target: RED
+        - target: failed
+      onError: {target: invalid}
+  RED:
+    invoke:
+      id: baseline
+      src: bruk.shell
+      input:
+        env: {SLICE: "{{ context.slice }}", REOPENED: "{{ context.reopened }}"}
+        command: |
+          case "$SLICE-$REOPENED" in
+            1-0) previous=' Ada '; expected=Ada ;;
+            2-0) previous=Ada; expected=ada ;;
+            2-1) previous='ada lovelace'; expected=ada-lovelace ;;
+            *) exit 1 ;;
+          esac
+          printf %s "$expected" > "$BRUK_OUTPUT_DIR/expected"
+          test "$expected" != "$previous"
+        artifacts:
+          group: "{{ context.slice }}"
+          outputs: {test: {path: expected, media_type: text/plain}}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: GREEN
+        - target: failed
+      onError: {target: invalid}
+  GREEN:
+    invoke:
+      id: solve
+      src: bruk.agent
+      input:
+        agent: implementer
+        prompt: "Normalize name {{ context.slice }} pass {{ context.reopened }}"
+        artifacts:
+          group: "{{ context.slice }}"
+          inputs:
+            plan: {from: steps.plan.artifacts.plan, version: context.approved, path: plan.json, media_type: application/json}
+            test: {from: steps.baseline.artifacts.test, path: expected, media_type: text/plain}
+          outputs: {answer: {from: reply, media_type: text/plain}}
+      onDone: {target: compare}
+      onError: {target: invalid}
+  compare:
+    invoke:
+      id: compare
+      src: bruk.shell
+      input:
+        command: 'cmp -s "$BRUK_INPUT_DIR/expected" "$BRUK_INPUT_DIR/actual"'
+        artifacts:
+          group: "{{ context.slice }}"
+          inputs:
+            test: {from: steps.baseline.artifacts.test, path: expected, media_type: text/plain}
+            answer: {from: steps.solve.artifacts.answer, path: actual, media_type: text/plain}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code != 0}}
+          target: failed
+        - guard: {type: bruk.when, params: {expr: context.slice == 1}}
+          actions:
+            - {type: bruk.assign, params: {field: first, value: "{{ steps.solve.artifacts.answer }}"}}
+            - {type: bruk.increment, params: {field: slice}}
+          target: RED
+        # The single-word case passed, but the separator criterion still needs a test.
+        - guard: {type: bruk.when, params: {expr: context.reopened == 0}}
+          actions: [{type: bruk.increment, params: {field: reopened}}]
+          target: RED
+        - target: check
+      onError: {target: invalid}
+  check:
+    entry: {type: bruk.increment, params: {field: check}}
+    invoke:
+      id: verify
+      src: bruk.shell
+      input:
+        env: {ATTEMPT: "{{ context.check }}"}
+        command: |
+          set -eu
+          test "$(cat "$BRUK_INPUT_DIR/first")" = Ada
+          test "$(cat "$BRUK_INPUT_DIR/second")" = ada-lovelace
+          if [ "$ATTEMPT" = 1 ]; then
+            printf '{"passed":false,"reason":"transient"}' > "$BRUK_OUTPUT_DIR/report.json"
+            exit 7
+          fi
+          printf '{"passed":true,"slices":2}' > "$BRUK_OUTPUT_DIR/report.json"
+        artifacts:
+          inputs:
+            first: {from: steps.solve.artifacts.answer, version: context.first, path: first, media_type: text/plain}
+            second: {from: steps.solve.artifacts.answer, path: second, media_type: text/plain}
+          outputs:
+            report:
+              path: report.json
+              media_type: application/json
+              schema:
+                version: 1
+                properties: {passed: {type: boolean}}
+                required: [passed]
+            log: {path: extra.log, media_type: text/plain, required: false}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 7 && context.check == 1}}
+          target: check
+          reenter: true
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - target: failed
+      onError: {target: invalid}
+  invalid:
+    invoke: {id: invalid_file, src: bruk.fail, input: {message: Required output unavailable or invalid.}}
+  failed:
+    invoke: {id: unexpected, src: bruk.fail, input: {message: Unexpected review or test result.}}
+  done: {type: final}
