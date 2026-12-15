@@ -11,12 +11,10 @@ doctest = false
 # One Cargo feature per build flag. Flags are off unless a build asks for them, so a plain
 # `cargo build` (and therefore every packaged release) ships without unreleased work.
 machines = []
-pending-settings = []
 run-pause = []
 # Every flag that gates work not ready to ship; development builds turn this on.
 unreleased = [
     "machines",
-    "pending-settings",
     "run-pause",
 ]
 # Lets a test binary force flags at run time. Only ever enabled from dev-dependencies.

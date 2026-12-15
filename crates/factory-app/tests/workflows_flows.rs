@@ -2,7 +2,6 @@
 
 mod common;
 
-use factory_flags::Flag;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
@@ -3474,11 +3473,7 @@ fn the_step_timeout_shows_and_steps_in_every_build() {
 }
 
 #[test]
-fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
-    // Flags are fixed per build, so there is nothing to hide when the feature is compiled in.
-    if Flag::PendingSettings.compiled_in() {
-        return;
-    }
+fn project_settings_and_preferences_offer_only_working_controls_in_every_build() {
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
 
@@ -3500,6 +3495,8 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
             .shows("Comment with the run link and the final summary")
     );
 
+    app.press("id:ps-update-working-label").unwrap();
+
     // Workflows: the folder and automatic reload.
     app.press("id:ps-tab-workflows").unwrap();
     app.wait_for("Discovered workflows").unwrap();
@@ -3513,10 +3510,21 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
             .shows("Reload project definitions automatically")
     );
 
-    // Environment: a Shell card with the PATH toggle, which runs and chats act on (BRUK-225),
-    // without the .env.local one.
+    let reload = "id:ps-auto-reload-workflows";
+    assert_eq!(
+        app.screen().accessibility_state(reload).unwrap().checked,
+        Some(nsh_core::Checked::True)
+    );
+    app.press(reload).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(reload).unwrap().checked,
+        Some(nsh_core::Checked::False)
+    );
+
+    // Environment: keep the Shell card and PATH switch.
     app.press("id:ps-tab-environment").unwrap();
     app.wait_for("STAGING_API_TOKEN").unwrap();
+    assert!(app.screen().shows("Shell"));
     assert!(!app.screen().shows("Shell & dotenv"));
     assert!(!app.screen().shows("Load .env.local from repository root"));
     assert!(app.screen().shows("Inherit host PATH and toolchain shims"));
@@ -3527,6 +3535,7 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
     app.wait_for("Concurrency & timeouts").unwrap();
     assert!(app.screen().shows("Runs at once for this project"));
     assert!(app.screen().shows("Step timeout"));
+    assert!(app.screen().shows("Sandbox mode"));
     assert!(!app.screen().shows("Guardrails"));
     assert!(!app.screen().shows("Per-run budget limit"));
     assert!(
@@ -3545,6 +3554,8 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
     app.wait_for("id:prefs-tab-advanced").unwrap();
     app.press("id:prefs-tab-advanced").unwrap();
     app.wait_for("Keep failed git worktrees").unwrap();
+    assert!(app.screen().shows("Diagnostics & Worktrees"));
+    assert!(app.screen().shows("Log retention"));
     assert!(!app.screen().shows("Verbose step logs"));
 }
 

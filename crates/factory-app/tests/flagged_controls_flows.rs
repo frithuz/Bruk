@@ -1,7 +1,4 @@
-//! Headless Native Shell UI tests for the controls behind the pending-settings and run-pause flags.
-//!
-//! Build flags are process-wide, so every test in this binary turns those flags on first and
-//! tests that need them off live in the other test binaries.
+//! Headless Native Shell tests for run-pause. The override is process-wide.
 
 mod common;
 
@@ -11,15 +8,9 @@ use tempfile::TempDir;
 #[allow(unused_imports)]
 use common::*;
 
-fn enable_flagged_controls() {
-    for flag in [Flag::PendingSettings, Flag::RunPause] {
-        factory_flags::testing::enable(flag);
-    }
-}
-
 #[test]
 fn run_view_pauses_and_resumes_from_the_header_run_menu_and_command_palette() {
-    enable_flagged_controls();
+    factory_flags::testing::enable(Flag::RunPause);
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
 
@@ -46,7 +37,7 @@ fn run_view_pauses_and_resumes_from_the_header_run_menu_and_command_palette() {
 
 #[test]
 fn inbox_and_menu_bar_pause_and_resume_all_agents() {
-    enable_flagged_controls();
+    factory_flags::testing::enable(Flag::RunPause);
     let temp = TempDir::new().unwrap();
 
     {
@@ -71,57 +62,4 @@ fn inbox_and_menu_bar_pause_and_resume_all_agents() {
     assert!(app.screen().shows("Resume All Agents"));
     app.press("id:menubar-pause-agents").unwrap();
     app.wait_for("3 agents working").unwrap();
-}
-
-#[test]
-fn project_settings_and_preferences_offer_the_pending_settings() {
-    enable_flagged_controls();
-    let temp = TempDir::new().unwrap();
-    let mut app = start_with_demo_db(temp.path().join("factory.db"));
-
-    app.press_key("mod+shift+,").unwrap();
-    app.wait_for("api-gateway · Issues & intake").unwrap();
-    app.press("id:ps-source-edit-github").unwrap();
-    assert!(
-        !app.screen()
-            .matches("id:ps-update-comment-summary")
-            .unwrap()
-    );
-    app.press("id:ps-update-working-label").unwrap();
-
-    // Workflows: only the reload toggle.
-    app.press("id:ps-tab-workflows").unwrap();
-    app.wait_for("Discovered workflows").unwrap();
-    assert!(
-        !app.screen()
-            .shows("Require review gate before opening pull request")
-    );
-    assert!(
-        app.screen()
-            .shows("Reload project definitions automatically")
-    );
-
-    app.press("id:ps-tab-environment").unwrap();
-    app.wait_for("Shell").unwrap();
-    assert!(!app.screen().shows("Load .env.local from repository root"));
-    assert!(app.screen().shows("Inherit host PATH and toolchain shims"));
-
-    app.press("id:ps-tab-agents-limits").unwrap();
-    app.wait_for("Concurrency & timeouts").unwrap();
-    assert!(!app.screen().shows("Max loop attempts per step"));
-    assert!(app.screen().shows("Step timeout"));
-    assert!(app.screen().shows("Sandbox mode"));
-    assert!(!app.screen().shows("Guardrails"));
-    assert!(
-        !app.screen()
-            .shows("Require approval before editing CI or deploy config")
-    );
-    assert!(!app.screen().shows("Monthly project budget"));
-
-    app.press_key("mod+,").unwrap();
-    app.wait_for("id:prefs-tab-advanced").unwrap();
-    app.press("id:prefs-tab-advanced").unwrap();
-    app.wait_for("Keep failed git worktrees").unwrap();
-    assert!(app.screen().shows("Log retention"));
-    assert!(!app.screen().shows("Verbose step logs"));
 }

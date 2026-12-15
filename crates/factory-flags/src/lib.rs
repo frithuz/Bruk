@@ -22,23 +22,18 @@ pub enum Flag {
     /// Remote machines: the Machines view, its Preferences tab, and every entry point to them,
     /// including the Preferred runner choice in Project Settings.
     Machines,
-    /// Project Settings and Preferences options that are saved but that nothing acts on yet
-    /// (loop attempts, CI approval, review before pull request, workflow reloading,
-    /// `.env.local`, issue comments and verbose step logs).
-    PendingSettings,
     /// Pausing and resuming a workflow run, and pausing all agents, which only change what the
     /// views show so far.
     RunPause,
 }
 
 impl Flag {
-    pub const ALL: &'static [Flag] = &[Self::Machines, Self::PendingSettings, Self::RunPause];
+    pub const ALL: &'static [Flag] = &[Self::Machines, Self::RunPause];
 
     /// The Cargo feature that turns this flag on.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Machines => "machines",
-            Self::PendingSettings => "pending-settings",
             Self::RunPause => "run-pause",
         }
     }
@@ -47,7 +42,6 @@ impl Flag {
     pub const fn compiled_in(self) -> bool {
         match self {
             Self::Machines => cfg!(feature = "machines"),
-            Self::PendingSettings => cfg!(feature = "pending-settings"),
             Self::RunPause => cfg!(feature = "run-pause"),
         }
     }
@@ -68,11 +62,6 @@ impl Flag {
 /// Whether the Machines functionality is reachable in this build.
 pub fn machines() -> bool {
     Flag::Machines.enabled()
-}
-
-/// Whether the settings nothing acts on yet are offered in this build.
-pub fn pending_settings() -> bool {
-    Flag::PendingSettings.enabled()
 }
 
 /// Whether workflow runs and agents can be paused in this build.
@@ -148,10 +137,6 @@ mod tests {
     #[test]
     fn flags_follow_their_cargo_features() {
         assert_eq!(Flag::Machines.compiled_in(), cfg!(feature = "machines"));
-        assert_eq!(
-            Flag::PendingSettings.compiled_in(),
-            cfg!(feature = "pending-settings")
-        );
         assert_eq!(Flag::RunPause.compiled_in(), cfg!(feature = "run-pause"));
         for flag in Flag::ALL {
             assert_eq!(flag.enabled(), flag.compiled_in(), "{}", flag.name());
