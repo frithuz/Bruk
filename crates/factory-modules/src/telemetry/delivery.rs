@@ -22,23 +22,61 @@ use std::{
     time::Duration,
 };
 
-const CAPACITY: usize = 256;
-const AGE: Duration = Duration::from_millis(100);
-const TIMEOUT: Duration = Duration::from_secs(4);
+pub(super) const CAPACITY: usize = 256;
+pub(super) const AGE: Duration = Duration::from_millis(100);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(4);
 const FLUSH: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Health {
     pub last_success_ns: Option<u64>,
     pub dropped: u64,
+    pub rejected: u64,
+    pub uncertain: u64,
     pub retries: u64,
     pub error: Option<&'static str>,
 }
-type Status = Arc<Mutex<Health>>;
-fn dropped(status: &Status, count: usize, error: &'static str) {
+pub(super) type Status = Arc<Mutex<Health>>;
+pub(super) fn dropped(status: &Status, count: usize, error: &'static str) {
     let mut state = lock(status);
     state.dropped = state.dropped.saturating_add(count as u64);
     state.error = Some(error);
+}
+
+pub(super) fn post_json(
+    transport: &dyn HttpTransport,
+    endpoint: &str,
+    authorization: Option<&SecretString>,
+    json: &[u8],
+    workflow_logs: bool,
+) -> Result<crate::http::TransportResponse, factory_module_api::services::HttpError> {
+    let mut headers = BTreeMap::from([("content-type".into(), "application/json".into())]);
+    if workflow_logs {
+        // The default User-Agent includes the app version. Logs require
+        // a separate grant to disclose that field in run.metadata.
+        headers.insert("user-agent".into(), "Bruk".into());
+    }
+    if let Some(key) = authorization {
+        headers.insert("authorization".into(), key.expose().into());
+    }
+    transport.send(
+        HttpMethod::Post,
+        endpoint,
+        &headers,
+        Some(json),
+        Some(TIMEOUT),
+    )
+}
+
+pub(super) fn retry_after(value: &str) -> Option<u64> {
+    if let Ok(secs) = value.trim().parse::<u64>() {
+        return Some(secs.saturating_mul(1000));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    let delay = date
+        .duration_since(factory_types::system_time_now())
+        .unwrap_or_default();
+    Some(delay.as_millis() as u64)
 }
 
 struct Queued {
@@ -317,16 +355,12 @@ impl Worker {
         if json.len() > MAX_BYTES || self.cancel.is_cancelled() {
             return Ack::Rejected {};
         }
-        let mut headers = BTreeMap::from([("content-type".into(), "application/json".into())]);
-        if let Some(key) = auth {
-            headers.insert("authorization".into(), key.expose().into());
-        }
-        let Ok(response) = self.transport.send(
-            HttpMethod::Post,
+        let Ok(response) = post_json(
+            self.transport.as_ref(),
             &self.destination.endpoint,
-            &headers,
-            Some(json.as_bytes()),
-            Some(TIMEOUT),
+            auth,
+            json.as_bytes(),
+            false,
         ) else {
             return Ack::Retry { after_ms: None };
         };
@@ -369,14 +403,14 @@ impl Worker {
                 after_ms: response
                     .headers
                     .get("retry-after")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .map(|secs| secs.saturating_mul(1000)),
+                    .and_then(|s| retry_after(s)),
             },
             _ => Ack::Rejected {},
         }
     }
 }
 
+pub const DIRECT_LOGS: &str = "@logs";
 pub const DIRECT_TRACES: &str = "@traces";
 pub const DIRECT_METRICS: &str = "@metrics";
 fn invalid() -> HostError {
@@ -541,7 +575,15 @@ impl ModuleHost {
     }
 }
 impl Telemetry {
+    pub fn workflow_health(&self, id: &str) -> Option<Health> {
+        let routes = lock(&self.0.routes);
+        let route = routes.workflows.get(id)?;
+        Some(*lock(&route.status))
+    }
     pub fn health(&self, id: &str) -> Option<Health> {
+        if id == DIRECT_LOGS {
+            return self.workflow_health(id);
+        }
         match &lock(&self.0.routes).sinks.get(id)?.sink {
             Sink::Queue(q) => Some(*lock(&q.status)),
             _ => None,
@@ -560,8 +602,13 @@ impl Telemetry {
             routes.stop_epoch += 1;
             routes.approval_epoch += 1;
             routes.stopped = true;
-            routes.workflows.clear();
-            std::mem::take(&mut routes.sinks)
+            for route in routes.workflows.values() {
+                route.revoke();
+            }
+            (
+                std::mem::take(&mut routes.workflows),
+                std::mem::take(&mut routes.sinks),
+            )
         };
         // Cancellation can run a module's hooks. Release the routing lock first.
         drop(retired);
@@ -578,19 +625,31 @@ impl Telemetry {
     }
 
     fn drain(&self, limit: Duration) -> bool {
-        let mut sinks = {
+        let (mut workflows, mut sinks) = {
             let mut r = lock(&self.0.routes);
             r.closed = true;
-            r.workflows.clear();
-            std::mem::take(&mut r.sinks)
+            (
+                std::mem::take(&mut r.workflows),
+                std::mem::take(&mut r.sinks),
+            )
         };
         let start = Instant::now();
+        for route in workflows.values_mut() {
+            route.sender.take();
+        }
         for s in sinks.values_mut() {
             if let Sink::Queue(q) = &mut s.sink {
                 q.finish()
             }
         }
         let mut finished = true;
+        for route in workflows.values() {
+            if let Some(done) = &route.done {
+                finished &= done
+                    .recv_timeout(limit.saturating_sub(start.elapsed()))
+                    .is_ok();
+            }
+        }
         for s in sinks.values() {
             if let Sink::Queue(q) = &s.sink {
                 finished &= q

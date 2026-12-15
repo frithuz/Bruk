@@ -447,3 +447,146 @@ fn malformed_secret_and_undeclared_values_are_rejected_before_enqueue_and_rechec
     t.submit_workflow(&frozen, &event, Some(&schema));
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn a_disabled_logs_key_cannot_block_other_signals_or_follow_a_changed_address() {
+    use crate::testing::OtlpReceiver;
+    use factory_secrets::StoreStatus;
+
+    let root = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemoryStore::new());
+    let receiver = OtlpReceiver::default();
+    let host = ModuleHost::start(
+        receiver
+            .attach(ModuleHostConfig::new(root.path()).with_secret_store(secrets.clone(), "test")),
+        vec![],
+    );
+    let draft = page(&host);
+    host.save_telemetry_with_logs(&draft, ["".into(), "".into(), "Bearer first_key".into()])
+        .unwrap();
+    let mut draft = host.telemetry_page().unwrap();
+    secrets.set_status(StoreStatus::Locked);
+    draft
+        .values
+        .insert("traces.endpoint".into(), json!(OtlpReceiver::TRACES));
+    draft.values.insert("traces.traces".into(), json!(true));
+    save(&host, &draft).unwrap();
+    assert!(host.telemetry.health(DIRECT_TRACES).is_some());
+    assert!(host.telemetry.workflow_routes().is_empty());
+    secrets.set_status(StoreStatus::Available);
+    let mut draft = host.telemetry_page().unwrap();
+    grant(&mut draft);
+    save(&host, &draft).unwrap();
+    let mut draft = host.telemetry_page().unwrap();
+    let changed = "https://replacement.invalid/v1/logs";
+    draft.values.insert("logs.endpoint".into(), json!(changed));
+    draft.refresh_workflow_permissions("logs.endpoint");
+    assert!(!on(&draft.values, "logs.logs"));
+    grant(&mut draft);
+    save(&host, &draft).unwrap();
+    assert!(secrets.is_empty());
+    faults::emit(&host.telemetry);
+    host.telemetry.shutdown_and_wait_for_tests();
+    let request = receiver.requests.try_recv().unwrap();
+    assert_eq!(request.url, changed);
+    assert!(!request.headers.contains_key("authorization"));
+}
+
+#[test]
+fn log_headers_follow_only_the_saved_recipient_and_never_enter_observations() {
+    use crate::testing::OtlpReceiver;
+    let root = tempfile::tempdir().unwrap();
+    let settings = Arc::new(MemorySettings::new());
+    let secrets = Arc::new(MemoryStore::new());
+    let receiver = OtlpReceiver::default();
+    let request = || {
+        receiver
+            .requests
+            .recv_timeout(std::time::Duration::from_secs(4))
+            .unwrap()
+    };
+    let open = || {
+        ModuleHost::start(
+            receiver.attach(
+                ModuleHostConfig::new(root.path())
+                    .with_settings(settings.clone())
+                    .with_secret_store(secrets.clone(), "test"),
+            ),
+            vec![],
+        )
+    };
+    let host = open();
+    let draft = page(&host);
+    let headers = |token: &str| {
+        [
+            "".into(),
+            "".into(),
+            SecretString::new(format!("Bearer {token}")),
+        ]
+    };
+    host.save_telemetry_with_logs(&draft, headers("first_key"))
+        .unwrap();
+    let mut page = host.telemetry_page().unwrap();
+    assert!(!on(&page.values, "logs.logs"));
+    assert!(!json!(page.values).to_string().contains("first_key"));
+    grant(&mut page);
+    save(&host, &page).unwrap();
+    let frozen = host.telemetry.workflow_routes();
+    let schema = serde_json::from_str(DOCUMENT).unwrap();
+    let event = serde_json::from_str(EVENT).unwrap();
+    host.telemetry
+        .submit_workflow(&frozen, &event, Some(&schema));
+    host.telemetry.shutdown_and_wait_for_tests();
+    let first = request();
+    assert_eq!(first.headers["authorization"], "Bearer first_key");
+    assert!(
+        !String::from_utf8(first.bytes)
+            .unwrap()
+            .contains("first_key")
+    );
+    host.shutdown();
+    let host = open();
+    let t = &host.telemetry;
+    assert_eq!(t.workflow_routes(), frozen);
+    assert!(host.shared.redactors.matches_bytes(b"first_key"));
+    let mut page = host.telemetry_page().unwrap();
+    host.test_otlp(&page, "logs", "".into()).unwrap();
+    let probe = request();
+    assert_eq!(probe.body, json!({}));
+    assert_eq!(probe.headers["user-agent"], "Bruk");
+    assert_eq!(probe.headers["authorization"], "Bearer first_key");
+    assert!(
+        host.save_telemetry_with_logs(&page, headers("second_key"))
+            .is_err()
+    );
+    page.refresh_workflow_permissions("logs.key");
+    assert!(!on(&page.values, "logs.logs"));
+    host.save_telemetry_with_logs(&page, headers("second_key"))
+        .unwrap();
+    assert!(t.workflow_routes().is_empty());
+    let mut page = host.telemetry_page().unwrap();
+    grant(&mut page);
+    save(&host, &page).unwrap();
+    let rotated = t.workflow_routes();
+    assert_ne!(frozen, rotated);
+    t.submit_workflow(&frozen, &event, Some(&schema));
+    t.submit_workflow(&rotated, &event, Some(&schema));
+    assert_eq!(request().headers["authorization"], "Bearer second_key");
+    let mut page = host.telemetry_page().unwrap();
+    page.values.insert("logs.forget".into(), json!(true));
+    page.refresh_workflow_permissions("logs.forget");
+    save(&host, &page).unwrap();
+    assert!(t.workflow_routes().is_empty());
+    let page = host.telemetry_page().unwrap();
+    host.test_otlp(&page, "logs", "".into()).unwrap();
+    assert!(!request().headers.contains_key("authorization"));
+    host.test_otlp(&page, "logs", "Bearer citations".into())
+        .unwrap();
+    assert_eq!(request().body, json!({}));
+    assert!(host.shared.redactors.matches_bytes(b"citations"));
+    assert!(save(&host, &page).is_err());
+    host.telemetry.shutdown_and_wait_for_tests();
+    assert!(receiver.requests.try_recv().is_err());
+}
+
+mod faults;

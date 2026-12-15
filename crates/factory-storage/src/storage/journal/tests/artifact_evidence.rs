@@ -268,3 +268,81 @@ fn audit_only_and_archive_only_keep_signed_references_separate_after_expiry() {
         }
     }
 }
+
+#[test]
+fn workflow_logs_rejection_cannot_consume_or_mix_with_the_signed_artifact_queue() {
+    use crate::storage::delivery::fixture::Receiver;
+    use factory_modules::{ModuleHost, ModuleHostConfig};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("bruk.db");
+    let checkout = root.path().join("repo");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db
+        .register_project("repo", &checkout, "main", "")
+        .unwrap()
+        .id;
+    let audit = enroll(&db, &checkout);
+    let operational = Receiver::new();
+    let host = ModuleHost::start(ModuleHostConfig::new(root.path().join("modules")), vec![]);
+    let mut page = host.telemetry_page().unwrap();
+    let schema = include_str!("../../../../../../examples/workflow-events/document.json");
+    for (key, val) in [
+        ("enabled", json!(true)),
+        ("host.logs", json!(true)),
+        ("host.events", json!(schema)),
+        ("logs.endpoint", json!(operational.url)),
+        ("logs.events", json!(schema)),
+    ] {
+        page.values.insert(key.into(), val);
+    }
+    host.save_telemetry_with_logs(&page, ["".into(), "".into(), "Bearer workflow-only".into()])
+        .unwrap();
+    let mut page = host.telemetry_page().unwrap();
+    page.values.insert("logs.logs".into(), json!(true));
+    page.refresh_workflow_permissions("logs.logs");
+    host.save_telemetry(&page, Default::default()).unwrap();
+    let (draft, signed) = approved(db, project);
+    let db = ProjectDatabase::open(path).unwrap();
+    let event = serde_json::from_str(include_str!(
+        "../../../../../../examples/workflow-events/occurrence.json"
+    ))
+    .unwrap();
+    let declaration = serde_json::from_str(schema).unwrap();
+    let server = operational.listen("Bearer workflow-only", 401, "SECRET");
+    host.telemetry.submit_workflow(
+        &host.telemetry.workflow_routes(),
+        &event,
+        Some(&declaration),
+    );
+    let delivered = audit.collect(&db);
+    let log = server.join().unwrap();
+    host.stop_telemetry(true).unwrap();
+    assert_eq!(delivered, signed);
+    assert!(delivered.concat().contains(&draft));
+    for marker in ["publishing.", "citations", "workflow-only", "SECRET"] {
+        assert!(!delivered.concat().contains(marker));
+    }
+    let payload = log.to_string();
+    for marker in [
+        &draft,
+        "bruk.audit",
+        "signature",
+        "SECRET",
+        "synthetic-only",
+        "workflow-only",
+        "artifact_review",
+        "gate.answer",
+    ] {
+        assert!(!payload.contains(marker));
+    }
+    let logs = &log["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
+    assert_eq!(logs.as_array().unwrap().len(), 1);
+    assert_eq!(logs[0]["eventName"], "publishing.quality_checked");
+    assert!(logs[0].get("body").is_none());
+    assert!(audit.collect(&db).is_empty());
+    assert!(
+        db.audit_delivery_status("run")
+            .unwrap()
+            .contains("Receiver accepted")
+    );
+}

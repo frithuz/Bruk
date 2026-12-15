@@ -567,5 +567,33 @@ fn live_event_permissions_limit_the_launch_checkpoint_independently_of_traces() 
             !metadata.is_empty()
         );
         host.telemetry.shutdown_and_wait_for_tests();
+        let mut received = Vec::new();
+        for post in receiver.requests.try_iter() {
+            assert_eq!(post.url, "https://collector.invalid/v1/logs");
+            let records = &post.body["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
+            received.extend_from_slice(records.as_array().unwrap());
+            let bytes = String::from_utf8(post.bytes).unwrap();
+            for private in [
+                "private_doc",
+                "answer",
+                "work_unit",
+                "cpu_model",
+                "traceId",
+                "spanId",
+                "signature",
+            ] {
+                assert!(!bytes.contains(private));
+            }
+        }
+        assert_eq!(received.len(), 1 + usize::from(!metadata.is_empty()));
+        assert_eq!(received.last().unwrap()["eventName"], "document.reviewed");
+        if !metadata.is_empty() {
+            assert_eq!(received[0]["eventName"], "run.metadata");
+            assert!(
+                received[0]
+                    .to_string()
+                    .contains(&journal.checkpoint().frozen().workflow.revision)
+            );
+        }
     }
 }

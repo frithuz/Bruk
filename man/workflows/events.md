@@ -263,7 +263,13 @@ and [file publishing](publishing-artifacts.md) separate.
    For later readings use the same `conditions.` paths in **Execution fields**.
    A reading includes its observation time.
 4. Under **OTLP/HTTP workflow events**, set the full recipient address ending
-   in `/v1/logs`. Repeat the choices for that recipient. For example, omit
+   in `/v1/logs`. Use `http://127.0.0.1:4318/v1/logs` for a local Collector
+   or HTTPS for a remote one. If it requires authorization, enter the complete
+   value under **OTLP credentials in Keychain** and choose **Apply** with
+   event approval off. Saving a new header or removing one requires a fresh
+   approval. Changing the address clears the previous header. For a module
+   that supports Logs, use the section named for that module.
+   Repeat the choices for that recipient. For example, omit
    `system.cpu_model` and `conditions.available_bytes` here to withhold
    machine readings. Review **Workflow event preview** for the exact
    destination, event names, shared IDs, categories and fields allowed in
@@ -273,6 +279,45 @@ and [file publishing](publishing-artifacts.md) separate.
    approval. Review the new preview before approving again. Clear approval
    and apply to revoke the permission. A new grant applies to new runs.
    Changing folders cancels pending deliveries from the previous folder.
+
+### Check workflow delivery
+
+Use **Test logs with an empty batch** to check a direct endpoint and its
+Authorization header. This sends an explicit test even when delivery is off.
+To verify the fields, run the [document workflow](../../examples/workflow-events/document.yaml)
+and check for `publishing.quality_checked` in the collector. Choose **Refresh**
+to reload **Workflow event delivery** for each recipient. This also discards
+unsaved changes.
+
+Look for service `Bruk`, scope `dev.bruk` version `1` and `eventName`. OTLP
+JSON has `logRecords` under `resourceLogs[].scopeLogs[]`. The occurrence
+and observation times are `timeUnixNano` and `observedTimeUnixNano`. Read
+integers from decimal strings in `intValue` and keep them as integers.
+Read booleans from `boolValue` and IDs and digests from `stringValue`.
+Repeated definitions use `arrayValue` of `kvlistValue` entries.
+`run.metadata` carries `bruk.provenance = host_observation`. Machine
+details and digests stay out of metric labels.
+
+- **Dropped** counts local losses such as a full queue or exhausted retries
+  after a temporary refusal. **Rejected** counts known refusals. A partial
+  response gives a count without identifying the rejected records. Check
+  access for HTTP 401 or 403 and the schema for HTTP 400.
+- **Uncertain** counts records left without a trustworthy acknowledgement.
+  A lost reply can hide a successful write. Deduplicate by `bruk.run_id` and
+  `bruk.event_id` even after success. An acknowledgement covers that hop
+  alone. The recipient controls storage, retention and queries.
+- Each recipient can queue 256 records in memory. Bruk groups up to 64 records
+  or 256 KiB over 100 ms. HTTP attempts have a four-second limit.
+  Following the [OTLP response rules](https://opentelemetry.io/docs/specs/otlp/#otlphttp-response),
+  Bruk retries connection failures, lost replies and HTTP 408, 429, 502,
+  503 or 504 up to three times with randomized exponential backoff. A
+  `Retry-After` longer than ten seconds drops the batch and throttles that
+  destination. Bruk never retries partial acceptance.
+- A stalled or offline receiver can leave gaps. Workflows continue. Quit
+  allows up to 300 ms across destinations. Restart restores saved permissions
+  and clears queues and counters. Bruk does not replay missed events from
+  local files or the [signed audit queue](audit-delivery.md). A held run
+  can resume delivery only under its original permission.
 
 ### Reading another version
 

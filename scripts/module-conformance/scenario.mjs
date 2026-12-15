@@ -34,7 +34,7 @@ function checkStep(step, label) {
     if (step.method === "artifact.restore" && step.result !== null) {
       throw new Failure(`${label}: expect a null restore response`);
     }
-    if (step.method === "telemetry.export") {
+    if (step.method === "telemetry.export" || step.method === "telemetry.logs") {
       schema("ack", step.result, label);
       if (Buffer.byteLength(JSON.stringify(step.params)) > 256 * 1024) {
         throw new Failure(`${label}: keep each export within the 256 KiB budget`);
@@ -100,6 +100,7 @@ function registered({ method, params }, registration) {
     case "telemetry": {
       const signals = registration.exporter;
       if (!signals) return false;
+      if (["telemetry.logs", "telemetry.flush_logs", "telemetry.shutdown_logs"].includes(method)) return signals.logs;
       if (method === "telemetry.link") return signals.links;
       if (method !== "telemetry.export") return true;
       return params.records.every(({ signal }) => signal === "trace" ? signals.traces : signals.metrics);

@@ -367,7 +367,9 @@ impl ModuleManifest {
             });
         }
         if let Some(decl) = self.contributions.exporter
-            && (!decl.valid() || self.api_version < ApiVersion::new(0, 7))
+            && (!decl.valid()
+                || self.api_version < ApiVersion::new(0, 7)
+                || decl.supports_logs() && self.api_version < ApiVersion::new(0, 8))
         {
             return Err(ManifestError::InvalidExporter {
                 module: self.id.clone(),

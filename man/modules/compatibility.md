@@ -33,7 +33,9 @@ non-exhaustive enums.
 
 The optional [artifact exporter](artifact-exporters.md) adds a separate
 `artifact_export` capability and the `artifact.export.v1` feature.
-Existing modules can retain their API version and feature lists.
+[Workflow Logs](exporters.md#accept-workflow-logs) require the version 2
+exporter declaration and `telemetry.export.v2`. Existing modules can retain
+their API version and feature lists.
 
 ## Module API 0.7
 

@@ -3,24 +3,99 @@
 //! credentials or records belonging to another module.
 use crate::{CancelToken, ModuleContext, ModuleError, telemetry::*};
 use serde::{Deserialize, Serialize};
+mod logs;
 
 pub const FEATURE: &str = "telemetry.export.v1";
+pub const LOGS_FEATURE: &str = "telemetry.export.v2";
+pub const LOGS_VERSION: u16 = 2;
 pub const MAX_RECORDS: usize = 64;
 pub const MAX_BYTES: usize = 256 * 1024;
 
+/// Keep version 1 struct literals and serialized grants stable. Version 2
+/// explicitly adds workflow Logs, optionally alongside v1 traces and metrics.
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "Signals", into = "Signals")]
 pub struct Contribution {
     pub version: u16,
     pub traces: bool,
     pub metrics: bool,
-    #[serde(default)]
     pub links: bool,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Signals {
+    version: u16,
+    traces: bool,
+    metrics: bool,
+    #[serde(default)]
+    links: bool,
+    #[serde(
+        default,
+        deserialize_with = "logs_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    logs: Option<bool>,
+}
+
+// If present the flag must be a boolean, including in a v1 declaration.
+fn logs_flag<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(input).map(Some)
+}
+
+impl From<Contribution> for Signals {
+    fn from(c: Contribution) -> Self {
+        Self {
+            version: c.version,
+            traces: c.traces,
+            metrics: c.metrics,
+            links: c.links,
+            logs: c.supports_logs().then_some(true),
+        }
+    }
+}
+
+impl TryFrom<Signals> for Contribution {
+    type Error = &'static str;
+
+    fn try_from(wire: Signals) -> Result<Self, Self::Error> {
+        let decl = Self {
+            version: wire.version,
+            traces: wire.traces,
+            metrics: wire.metrics,
+            links: wire.links,
+        };
+        if wire.logs != decl.supports_logs().then_some(true) || !decl.valid() {
+            return Err("invalid exporter signal declaration");
+        }
+        Ok(decl)
+    }
+}
+
 impl Contribution {
+    pub const fn logs() -> Self {
+        Self {
+            version: LOGS_VERSION,
+            traces: false,
+            metrics: false,
+            links: false,
+        }
+    }
+
+    pub fn supports_logs(self) -> bool {
+        self.version == LOGS_VERSION
+    }
+
+    pub fn feature(self) -> &'static str {
+        if self.supports_logs() {
+            LOGS_FEATURE
+        } else {
+            FEATURE
+        }
+    }
+
     pub fn valid(self) -> bool {
-        self.version == SCHEMA_VERSION
-            && (self.traces || self.metrics)
+        (self.supports_logs() || self.version == SCHEMA_VERSION && (self.traces || self.metrics))
             && (!self.links || self.traces)
     }
 }
@@ -70,6 +145,29 @@ impl Batch {
             && serde_json::to_vec(self).is_ok_and(|v| v.len() <= MAX_BYTES)
     }
 }
+/// Version 2 has a separate callback and queue. Records retain their own
+/// schema version. Host software and machine details require metadata grants.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LogBatch {
+    pub version: u16,
+    pub scope: String,
+    pub destination: Destination,
+    pub records: Vec<workflow::Record>,
+}
+
+impl LogBatch {
+    pub fn valid(&self, decl: Contribution) -> bool {
+        decl.valid()
+            && decl.supports_logs()
+            && self.version == LOGS_VERSION
+            && self.scope == SCOPE
+            && (1..=MAX_RECORDS).contains(&self.records.len())
+            && self.records.iter().all(|r| r.validate().is_ok())
+            && serde_json::to_vec(self).is_ok_and(|v| v.len() <= MAX_BYTES)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Ack {
@@ -135,7 +233,23 @@ pub trait Exporter: Send + Sync {
         None
     }
     fn destination(&self, ctx: &ModuleContext) -> Result<Option<Destination>, ModuleError>;
-    fn export(&self, ctx: &ModuleContext, batch: &Batch, cancel: &CancelToken) -> Ack;
+    fn export(&self, _ctx: &ModuleContext, _batch: &Batch, _cancel: &CancelToken) -> Ack {
+        Ack::Rejected {}
+    }
+    /// Only called with a version 2 declaration and an independent grant.
+    /// The handler can run concurrently with trace and metric delivery.
+    /// Return an error if delivery cannot be confirmed. The host never
+    /// interprets a missing acknowledgement as a refusal or retries it.
+    fn export_logs(
+        &self,
+        _ctx: &ModuleContext,
+        _batch: &LogBatch,
+        _cancel: &CancelToken,
+    ) -> Result<Ack, ModuleError> {
+        Ok(Ack::Rejected {})
+    }
+    fn flush_logs(&self, _cancel: &CancelToken) {}
+    fn shutdown_logs(&self) {}
     fn link(&self, _ctx: &ModuleContext, _target: &Link) -> Option<String> {
         None
     }
@@ -155,9 +269,25 @@ mod tests {
             links: true,
         };
         assert!(traces.valid());
+        let mut wire = serde_json::json!(traces);
+        assert_eq!(
+            wire,
+            serde_json::json!({"version":1,"traces":true,"metrics":false,"links":true})
+        );
+        wire["logs"] = true.into();
+        assert!(serde_json::from_value::<Contribution>(wire.clone()).is_err());
+        wire["version"] = 2.into();
+        assert!(
+            serde_json::from_value::<Contribution>(wire.clone())
+                .unwrap()
+                .supports_logs()
+        );
+        wire.as_object_mut().unwrap().remove("logs");
+        assert!(serde_json::from_value::<Contribution>(wire).is_err());
+        assert!(Contribution::logs().valid());
         assert!(
             !Contribution {
-                version: 2,
+                version: 3,
                 ..traces
             }
             .valid()

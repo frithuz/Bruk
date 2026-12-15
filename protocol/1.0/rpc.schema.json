@@ -62,6 +62,20 @@
     "helloResult": {
       "type": "object",
       "required": ["protocol", "manifest"],
+      "allOf": [{
+        "if": {"properties": {"manifest": {"type": "object", "required": ["contributions"],
+          "properties": {"contributions": {"type": "object", "required": ["exporter"],
+            "properties": {"exporter": {"type": "object", "required": ["logs"]}}
+          }}
+        }}},
+        "then": {
+          "required": ["features", "required_features"],
+          "properties": {
+            "features": {"type": "array", "contains": {"const": "telemetry.export.v2"}},
+            "required_features": {"type": "array", "contains": {"const": "telemetry.export.v2"}}
+          }
+        }
+      }],
       "if": {
         "properties": {
           "manifest": {
@@ -301,6 +315,16 @@
         {"if": {"required": ["after_ms"]}, "then": {"properties": {"status": {"const": "retry"}}}}
       ]
     },
+    "logBatch": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "scope", "destination", "records"],
+      "properties": {
+        "version": {"const": 2}, "scope": {"const": "dev.bruk"},
+        "destination": {"$ref": "#/$defs/destination"},
+        "records": {"type": "array", "minItems": 1, "maxItems": 64,
+          "items": {"$ref": "../../examples/workflow-events/schema.json#/$defs/record"}}
+      }
+    },
     "batch": {
       "type": "object", "additionalProperties": false,
       "required": ["version", "resource", "scope", "destination", "records"],
@@ -406,7 +430,8 @@
             "delivery": {"$ref": "#/$defs/artifactDelivery"}, "receipt": {"$ref": "#/$defs/artifactReceipt"}
           }}}},
         {"properties": {"method": {"const": "telemetry.export"}, "params": {"$ref": "#/$defs/batch"}}},
-        {"properties": {"method": {"enum": ["telemetry.flush", "telemetry.shutdown", "telemetry.destination"]},
+        {"properties": {"method": {"const": "telemetry.logs"}, "params": {"$ref": "#/$defs/logBatch"}}},
+        {"properties": {"method": {"enum": ["telemetry.flush", "telemetry.shutdown", "telemetry.destination", "telemetry.flush_logs", "telemetry.shutdown_logs"]},
           "params": {"type": "object", "maxProperties": 0}}},
         {"properties": {"method": {"const": "telemetry.link"},
           "params": {"type": "object", "required": ["destination", "trace_id"], "properties": {

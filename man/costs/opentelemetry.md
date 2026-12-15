@@ -1,8 +1,9 @@
 # OpenTelemetry
 
 Use a trace to see where one run or chat turn spent time. Use metrics to
-compare many operations. Bruk can send either signal directly to an
-OpenTelemetry collector. All external delivery starts off. No exporter
+compare many operations. Use [workflow Logs](../workflows/events.md)
+for individual decisions and launch conditions. Bruk can send each signal
+independently to an OpenTelemetry Collector. All external delivery starts off. No exporter
 module or vendor account is required. The [Dashboard](README.md)
 works with delivery off.
 
@@ -17,7 +18,7 @@ works with delivery off.
    **OTLP/HTTP metrics** at `http://127.0.0.1:4318/v1/metrics` and select
    **Send metrics**. Use HTTPS beyond numeric loopback. Bruk sends OTLP
    JSON over HTTP. A gRPC listener needs a separate HTTP input.
-3. Optionally set an environment such as `development` for each signal.
+3. Optionally set an environment such as `development` for traces or metrics.
    In **OTLP credentials in Keychain**, enter the complete Authorization
    value for each endpoint that requires one. Leave it blank to keep a
    saved header at the same address. To rotate it, enter a replacement.
@@ -30,7 +31,11 @@ works with delivery off.
    workflow or send a test chat. Choose **Refresh** to reload saved settings
    and delivery health. Refresh discards unapplied edits.
 
-To use only a module, leave both **Send** switches off. Set up the module in
+For Logs alone, [choose the workflow fields and recipient](../workflows/events.md#choose-a-recipient-and-review-its-fields)
+at `http://127.0.0.1:4318/v1/logs` or your HTTPS address. Both trace
+and metric switches can stay off. The collector needs a Logs pipeline.
+
+To use only a module, leave the direct delivery switches off. Set up the module in
 [Settings › Modules](../modules/managing.md), then approve its destination
 and signals in OpenTelemetry. The [local relay](../modules/exporters.md)
 is a working example. [Langfuse](langfuse.md) accepts traces and offers viewer links.
@@ -160,8 +165,9 @@ reads and delivery.
 
 ## Missing records
 
-The following applies to traces and metrics. For the durable audit queue,
-see [Check delivery](../workflows/audit-delivery.md#check-delivery).
+The following applies to traces and metrics. For workflow Logs, see
+[Check workflow delivery](../workflows/events.md#check-workflow-delivery).
+For the durable audit queue, see [Check delivery](../workflows/audit-delivery.md#check-delivery).
 
 - Check the current Bruk folder, global switch, signal, endpoint suffix and
   both sets of source permissions. Refresh after saving module settings.

@@ -12,11 +12,14 @@ impl WorkflowRecording {
 }
 
 mod scope;
+mod worker;
+use factory_module_api::CancelToken;
 pub(super) use scope::Scope;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::SyncSender,
 };
+pub(super) use worker::accepted_probe;
 
 /// Immutable, single-recipient permission. The sender and worker share
 /// the same token. It is never re-enabled, even on a grant to the same URL.
@@ -53,6 +56,9 @@ pub(super) struct Route {
     pub(super) fingerprint: String,
     permission: Arc<Permission>,
     pub(super) sender: Option<SyncSender<Pending>>,
+    pub(super) done: Option<std::sync::mpsc::Receiver<()>>,
+    pub(super) status: delivery::Status,
+    cancel: CancelToken,
     #[cfg(any(test, feature = "testing"))]
     recorder: Option<WorkflowRecording>,
 }
@@ -67,9 +73,18 @@ impl Route {
                 revoked: AtomicBool::new(false),
             }),
             sender: None,
+            done: None,
+            status: Default::default(),
+            cancel: CancelToken::new(),
             #[cfg(any(test, feature = "testing"))]
             recorder: None,
         }
+    }
+
+    // Mark every retired grant invalid while routing is still locked.
+    // Cancellation hooks run separately after releasing that lock.
+    pub(super) fn revoke(&self) {
+        self.permission.revoked.store(true, Ordering::Release);
     }
 
     fn active(&self, frozen: &[String]) -> bool {
@@ -87,7 +102,8 @@ impl Route {
 
 impl Drop for Route {
     fn drop(&mut self) {
-        self.permission.revoked.store(true, Ordering::Release);
+        self.revoke();
+        self.cancel.cancel();
     }
 }
 
@@ -219,8 +235,8 @@ impl Telemetry {
                     record: copy,
                     permission: route.permission.clone(),
                 };
-                if item.approved().is_some() {
-                    let _ = sender.try_send(item);
+                if item.approved().is_some() && sender.try_send(item).is_err() {
+                    delivery::dropped(&route.status, 1, "Queue full. Check the receiver.");
                 }
             }
         }

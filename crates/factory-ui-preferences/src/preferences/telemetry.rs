@@ -6,12 +6,21 @@ use factory_ui_common::settings_form::{SettingsForm, SettingsFormState, secondar
 fn authorization(signal: &'static str, key: Signal<String>) -> impl IntoElement {
     setting_row(
         format!("Authorization for {signal}"),
-        "Optional full header value. Leave blank to keep the saved value for this endpoint.",
+        if signal == "logs" {
+            "Optional full header value. Apply a new header first, then approve workflow events for this recipient."
+        } else {
+            "Optional full header value. Leave blank to keep the saved value for this endpoint."
+        },
         input(format!("Authorization for {signal}"))
             .masked(true)
             .test_id(&format!("prefs-otel-{signal}-key"))
             .value(move || key.get())
-            .on_change(move |text: &str| key.set(text.to_owned()))
+            .on_change(move |text: &str| {
+                key.set(text.to_owned());
+                if signal == "logs" {
+                    telemetry::logs_header_changed();
+                }
+            })
             .placeholder("Bearer …")
             .w(px(220.))
             .px(px(9.))
@@ -27,9 +36,11 @@ pub(super) fn card() -> impl IntoElement {
     let form = SettingsFormState::new();
     let traces = signal(String::new());
     let metrics = signal(String::new());
+    let logs = signal(String::new());
     let clear = move || {
         traces.set(String::new());
         metrics.set(String::new());
+        logs.set(String::new());
         form.reset()
     };
     let open = move || {
@@ -63,6 +74,10 @@ pub(super) fn card() -> impl IntoElement {
                                 "metrics",
                                 SecretString::new(metrics.get_untracked()),
                             )),
+                            "test-logs" => telemetry::perform(Action::Test(
+                                "logs",
+                                SecretString::new(logs.get_untracked()),
+                            )),
                             _ => {}
                         })
                         .render(),
@@ -72,7 +87,9 @@ pub(super) fn card() -> impl IntoElement {
                         .child(card_divider())
                         .child(authorization("traces", traces))
                         .child(card_divider())
-                        .child(authorization("metrics", metrics)),
+                        .child(authorization("metrics", metrics))
+                        .child(card_divider())
+                        .child(authorization("logs", logs)),
                 )
                 .child(setting_row(
                     "Save capture and permissions",
@@ -81,6 +98,7 @@ pub(super) fn card() -> impl IntoElement {
                         let keys = [
                             SecretString::new(traces.get_untracked()),
                             SecretString::new(metrics.get_untracked()),
+                            SecretString::new(logs.get_untracked()),
                         ];
                         clear();
                         telemetry::perform(Action::Save(keys))

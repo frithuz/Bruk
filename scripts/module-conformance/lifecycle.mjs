@@ -70,9 +70,10 @@ function registration(result, declared, features) {
       (result.artifact_exporter && !features.includes("artifact.export.v1"))) {
     throw new Failure("module.init: negotiate artifact.export.v1 and register the declared artifact exporter");
   }
+  const feature = result.exporter?.logs ? "telemetry.export.v2" : "telemetry.export.v1";
   if (!isDeepStrictEqual(result.exporter, declared.exporter) ||
-      (result.exporter && !features.includes("telemetry.export.v1"))) {
-    throw new Failure("module.init: negotiate telemetry.export.v1 and register the declared signals");
+      (result.exporter && !features.includes(feature))) {
+    throw new Failure(`module.init: negotiate ${feature} and register the declared signals`);
   }
   function ids(field, descriptors = [], expected) {
     const missing = new Set(expected);

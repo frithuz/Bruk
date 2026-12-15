@@ -5,8 +5,10 @@ launch. The executable runs with the signed-in user's privileges. Bruk checks ac
 [its services](host-services.md) and decides agent permissions. The operating system gives
 the program the same file and network access it gives any other program you run.
 
-The [manifest schema](../../protocol/1.0/manifest.schema.json) and
-[frame schema](../../protocol/1.0/rpc.schema.json) use JSON Schema 2020-12. Resolve references
+The [manifest schema](../../protocol/1.0/manifest.schema.json),
+[frame schema](../../protocol/1.0/rpc.schema.json) and
+[workflow record schema](../../examples/workflow-events/schema.json)
+use JSON Schema 2020-12. Resolve references
 between these files locally. Their IDs identify the schemas and don't require a network lookup.
 Run `pnpm lint:protocol` in a checkout with dependencies installed to check the
 [examples](../../protocol/1.0/examples/requests.ndjson) and
@@ -133,6 +135,11 @@ and echo the signal declaration in `module.init`. Implement
 `telemetry.shutdown`. Only register `telemetry.link` when offering links.
 The [relay scenario](../../examples/native-module/relay/scenario.json) shows
 the request objects and replies.
+
+For [workflow Logs](exporters.md#accept-workflow-logs), require and negotiate
+`telemetry.export.v2` and register `logs: true` on the version 2 declaration.
+Use `telemetry.logs`, `telemetry.flush_logs` and `telemetry.shutdown_logs`.
+Trace and metric callbacks still use version 1 batches for those signals.
 
 ## Host calls, callbacks and closing
 

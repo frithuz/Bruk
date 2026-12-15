@@ -4,7 +4,7 @@
 //!
 //! - [`artifact::Exporter`], which delivers approved workflow file versions and manifests
 //!   to the module's destination.
-//! - [`exporter::Exporter`], which receives independently approved traces and metrics.
+//! - [`exporter::Exporter`], which receives independently approved traces, metrics and workflow Logs.
 //! - [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to,
 //!   configure, and run sessions with;
 //! - [`ModuleSettingsHandler`] (`settings.pane`): a settings page under the module in

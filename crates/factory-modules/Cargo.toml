@@ -43,6 +43,7 @@ factory-module-protocol.workspace = true
 factory-secrets.workspace = true
 factory-types.workspace = true
 httparse = "1.10"
+httpdate = "1"
 prost = "0.14"
 log.workspace = true
 rusqlite.workspace = true

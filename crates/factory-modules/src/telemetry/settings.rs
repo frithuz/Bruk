@@ -5,7 +5,7 @@ use crate::{HostError, ModuleHost, secrets::HostSecretsService};
 use factory_module_api::{
     ModuleError, ModuleId,
     secret::SecretString,
-    services::{HttpMethod, SecretsService, SettingsScope},
+    services::{SecretsService, SettingsScope},
     settings::*,
 };
 use serde_json::{Value, json};
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 mod workflow;
 
 const DIRECT: [(&str, &str); 2] = [("traces", DIRECT_TRACES), ("metrics", DIRECT_METRICS)];
+const HEADERS: [&str; 3] = ["traces", "metrics", "logs"];
 fn owner() -> ModuleId {
     ModuleId::from_static("bruk.telemetry")
 }
@@ -39,6 +40,8 @@ pub struct SettingsPage {
     approval_epoch: u64,
     redactors: Option<Arc<ActiveRedactors>>,
     approvals: BTreeMap<String, workflow::Approval>,
+    // Only the endpoint and random revision. Never put a header on the form.
+    saved_logs_key: Option<(String, String)>,
 }
 
 fn choices(section: &mut SettingsSection, values: &mut SettingsMap, prefix: &str, rich: bool) {
@@ -115,6 +118,12 @@ fn delivery_status(h: Health, now_ns: u64) -> String {
         parts.push("Waiting for data".into());
     }
     parts.push(format!("{} dropped", h.dropped));
+    if h.rejected > 0 {
+        parts.push(format!("{} rejected", h.rejected));
+    }
+    if h.uncertain > 0 {
+        parts.push(format!("{} uncertain", h.uncertain));
+    }
     parts.push(format!("{} retries", h.retries));
     parts.join(" · ")
 }
@@ -215,7 +224,11 @@ impl ModuleHost {
             );
             schema.sections.push(section);
         }
-        workflow::sections(&mut schema);
+        workflow::sections(
+            &mut schema,
+            &self.telemetry,
+            self.account(&values, "logs").is_some(),
+        );
         let mut offers = vec![];
         for entry in self
             .entries()
@@ -236,14 +249,16 @@ impl ModuleHost {
                     "{} · {}",
                     offer.destination.project, offer.destination.endpoint
                 ));
-                section.items.push(
-                    InfoRow::new(
-                        format!("{prefix}.health"),
-                        "Delivery",
-                        status(&self.telemetry, id),
-                    )
-                    .into(),
-                );
+                if offer.signals.traces || offer.signals.metrics {
+                    section.items.push(
+                        InfoRow::new(
+                            format!("{prefix}.health"),
+                            "Trace and metric delivery",
+                            status(&self.telemetry, id),
+                        )
+                        .into(),
+                    );
+                }
                 for (signal, supported) in [
                     ("traces", offer.signals.traces),
                     ("metrics", offer.signals.metrics),
@@ -260,8 +275,10 @@ impl ModuleHost {
                         );
                     }
                 }
-                choices(&mut section, &mut values, &prefix, offer.signals.traces);
-                workflow::module_controls(&mut section, &offer);
+                if offer.signals.traces || offer.signals.metrics {
+                    choices(&mut section, &mut values, &prefix, offer.signals.traces);
+                }
+                workflow::module_controls(&mut section, &offer, &self.telemetry);
                 offers.push(offer)
             } else {
                 section.items.push(
@@ -277,6 +294,9 @@ impl ModuleHost {
         }
         let mut page = SettingsPage {
             schema,
+            saved_logs_key: values.get("logs.key").and_then(|key| {
+                Some((text(&values, "logs.endpoint").into(), key.as_str()?.into()))
+            }),
             values,
             offers,
             profile: self.binding(),
@@ -292,7 +312,15 @@ impl ModuleHost {
     pub fn save_telemetry(
         &self,
         page: &SettingsPage,
-        keys: [SecretString; 2],
+        [traces, metrics]: [SecretString; 2],
+    ) -> Result<(), HostError> {
+        self.save_telemetry_with_logs(page, [traces, metrics, SecretString::new("")])
+    }
+
+    pub fn save_telemetry_with_logs(
+        &self,
+        page: &SettingsPage,
+        keys: [SecretString; 3],
     ) -> Result<(), HostError> {
         let _guard = lock(&self.telemetry.0.settings);
         if page.profile != self.binding() {
@@ -359,7 +387,7 @@ impl ModuleHost {
             }
         }
         next.insert("profile".into(), json!(self.binding()));
-        for ((signal, _), key) in DIRECT.into_iter().zip(&keys) {
+        for (signal, key) in HEADERS.into_iter().zip(&keys) {
             let field = format!("{signal}.endpoint");
             let saved = format!("{signal}.key");
             let forget = next.remove(&format!("{signal}.forget")) == Some(json!(true));
@@ -371,6 +399,11 @@ impl ModuleHost {
                     return Err(invalid("Check the Authorization header and endpoint."));
                 }
                 self.redact_telemetry_authorization(key.expose());
+                if signal == "logs" && on(&next, "logs.logs") {
+                    return Err(invalid(
+                        "Save the new Logs header with workflow approval off, then review and approve the recipient.",
+                    ));
+                }
                 next.insert(saved, json!(Uuid::new_v4().simple().to_string()));
             } else if !forget
                 && text(&next, &field) == text(&previous, &field)
@@ -383,7 +416,7 @@ impl ModuleHost {
         let secrets = self.telemetry_secrets();
         let mut created = Vec::new();
         let save = || -> Result<(), HostError> {
-            for ((signal, _), key) in DIRECT.into_iter().zip(keys) {
+            for (signal, key) in HEADERS.into_iter().zip(keys) {
                 if !key.is_empty()
                     && let Some(id) = self.account(&next, signal)
                 {
@@ -404,6 +437,7 @@ impl ModuleHost {
         }
         // A concurrent Stop can clear the routes while the save writes
         // secrets. Never reopen the gate for a superseded save.
+        let mut retired = vec![];
         let current = {
             let mut routes = lock(&self.telemetry.0.routes);
             if page.stop_epoch == routes.stop_epoch {
@@ -411,25 +445,30 @@ impl ModuleHost {
                 routes.stopped = !on(&next, "enabled");
                 // Close changed grants before Keychain or a live module
                 // lookup can block installation of the new routes.
-                routes.workflows.retain(|id, _| {
-                    let key = if id == workflow::LOGS {
+                retired.extend(routes.workflows.extract_if(.., |id, route| {
+                    let key = if id == DIRECT_LOGS {
                         "logs.permission".into()
                     } else {
                         format!("module.{id}.permission")
                     };
-                    on(&next, "enabled") && previous.get(&key) == next.get(&key)
-                });
+                    let changed = !on(&next, "enabled") || previous.get(&key) != next.get(&key);
+                    if changed {
+                        route.revoke();
+                    }
+                    changed
+                }));
                 true
             } else {
                 false
             }
         };
+        drop(retired);
         let applied = if current {
             self.apply_delivery(&next, &previous)
         } else {
             Err(invalid("Delivery was stopped. Reopen OpenTelemetry."))
         };
-        for (signal, _) in DIRECT {
+        for signal in HEADERS {
             if let Some(old) = self.account(&previous, signal)
                 && self.account(&next, signal).as_ref() != Some(&old)
             {
@@ -446,7 +485,6 @@ impl ModuleHost {
             return Ok(());
         }
         let epoch = lock(&self.telemetry.0.routes).approval_epoch;
-        self.apply_workflow_permission(map, None, epoch);
         let mut failed = false;
         for (signal, id) in DIRECT {
             let access = grant(map, signal);
@@ -487,6 +525,7 @@ impl ModuleHost {
                 )
                 .is_err();
         }
+        failed |= self.apply_workflow_permission(map, None, epoch).is_err();
         for entry in self
             .entries()
             .into_iter()
@@ -497,12 +536,14 @@ impl ModuleHost {
             let approval = format!("{prefix}.approved");
             if grant(map, &prefix) != grant(previous, &prefix)
                 || text(map, &approval) != text(previous, &approval)
-                || map.get(&format!("{prefix}.permission"))
-                    != previous.get(&format!("{prefix}.permission"))
             {
-                self.telemetry.remove(id)
+                let retired = lock(&self.telemetry.0.routes).sinks.remove(id);
+                drop(retired);
             }
-            if self.telemetry.health(id).is_none() {
+            if self.telemetry.health(id).is_none()
+                || on(map, &format!("{prefix}.logs"))
+                    && self.telemetry.workflow_health(id).is_none()
+            {
                 let epoch = lock(&self.telemetry.0.routes).approval_epoch;
                 failed |= self.activate_exporter(id, map, epoch).is_err();
             }
@@ -528,10 +569,11 @@ impl ModuleHost {
             && let Some(offer) = self.exporter_offer(id)?
             && self.offer_binding(&offer) == text(map, &format!("{prefix}.approved"))
         {
-            self.apply_workflow_permission(map, Some(&offer), approval_epoch);
-            if access.traces || access.metrics {
+            let logs = self.apply_workflow_permission(map, Some(&offer), approval_epoch);
+            if (access.traces || access.metrics) && self.telemetry.health(id).is_none() {
                 self.approve_exporter_at(&offer, access, approval_epoch)?;
             }
+            logs?;
         }
         Ok(())
     }
@@ -560,6 +602,9 @@ impl ModuleHost {
                 .settings
                 .save(&owner(), SettingsScope::Global, &values)?;
         }
+        // Invalidate open permission forms and outstanding exporter
+        // lookups even if the next installation offers the same URL.
+        lock(&self.telemetry.0.routes).approval_epoch += 1;
         Ok(())
     }
     pub(crate) fn restore_exporter(&self, id: &str) {
@@ -592,7 +637,7 @@ impl ModuleHost {
             .save(&owner(), SettingsScope::Global, &map)?;
         if reset {
             self.telemetry.set_capture(Capture::default());
-            for (signal, _) in DIRECT {
+            for signal in HEADERS {
                 if let Some(account) = self.account(&previous, signal) {
                     self.telemetry_secrets().delete(&account)?;
                 }
@@ -612,38 +657,55 @@ impl ModuleHost {
             || page.stop_epoch != lock(&self.telemetry.0.routes).stop_epoch
             || key.expose().contains(char::is_control)
             || key.expose().len() > 4096
-            || !matches!(signal, "metrics" | "traces")
-            || !valid_endpoint(endpoint, signal == "traces")
+            || !match signal {
+                "metrics" | "traces" => valid_endpoint(endpoint, signal == "traces"),
+                "logs" => endpoint_host(endpoint).is_some() && endpoint.ends_with("/v1/logs"),
+                _ => false,
+            }
         {
             return Err(invalid("Check the endpoint and signal path."));
         }
-        let mut headers = BTreeMap::from([("content-type".into(), "application/json".into())]);
         let previous = self.telemetry_values()?;
-        if !key.is_empty() {
-            headers.insert("authorization".into(), key.into_inner());
+        let authorization = if !key.is_empty() {
+            Some(key)
         } else if let Some(account) = self.account(&previous, signal)
             && endpoint == text(&previous, &field)
             && !on(&page.values, &format!("{signal}.forget"))
         {
-            let value = self
-                .telemetry_secrets()
-                .get(&account)?
-                .ok_or_else(|| invalid("Re-enter the Authorization header."))?;
-            headers.insert("authorization".into(), value.into_inner());
+            Some(
+                self.telemetry_secrets()
+                    .get(&account)?
+                    .ok_or_else(|| invalid("Re-enter the Authorization header."))?,
+            )
+        } else {
+            None
+        };
+        if let Some(value) = &authorization {
+            self.redact_telemetry_authorization(value.expose());
         }
-        if let Some(authorization) = headers.get("authorization") {
-            self.redact_telemetry_authorization(authorization);
+        if signal == "logs" && self.shared.redactors.matches_bytes(endpoint.as_bytes()) {
+            return Err(invalid("Remove private values from the Logs endpoint."));
         }
-        let result = self.shared.transport.send(
-            HttpMethod::Post,
+        let result = delivery::post_json(
+            self.shared.transport.as_ref(),
             endpoint,
-            &headers,
-            Some(b"{}"),
-            Some(std::time::Duration::from_secs(4)),
+            authorization.as_ref(),
+            b"{}",
+            signal == "logs",
         );
-        match result.map(|r| r.status) {
-            Ok(200..=299) => Ok(()),
-            Ok(401 | 403) => Err(invalid("The receiver denied access. Check credentials.")),
+        match result {
+            Ok(reply) if (200..=299).contains(&reply.status) => {
+                if signal != "logs" || workflow_logs::accepted_probe(reply) {
+                    Ok(())
+                } else {
+                    Err(invalid(
+                        "The receiver did not confirm the empty Logs batch. Check the endpoint.",
+                    ))
+                }
+            }
+            Ok(reply) if matches!(reply.status, 401 | 403) => {
+                Err(invalid("The receiver denied access. Check credentials."))
+            }
             Ok(_) => Err(invalid(
                 "The receiver rejected the empty batch. Check the endpoint.",
             )),
@@ -672,6 +734,7 @@ mod tests {
             error: Some("Access denied. Check credentials and project."),
             dropped: 17,
             retries: 3,
+            ..Health::default()
         };
         assert_eq!(
             delivery_status(health, last + 125_000_000_000),

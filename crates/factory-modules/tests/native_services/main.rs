@@ -4,6 +4,7 @@ mod artifacts;
 mod definitions;
 mod github;
 mod issues;
+mod logs;
 mod process;
 mod sessions;
 mod steps;
@@ -58,6 +59,14 @@ fn main() {
             eprintln!("wire-only {PICKED}");
             return factory_module_sdk::run(Services).unwrap();
         }
+        "logs-peer" => {
+            return factory_module_sdk::run_with_features(
+                logs::Probe,
+                logs::FEATURES,
+                logs::FEATURES,
+            )
+            .unwrap();
+        }
         "artifacts-peer" => {
             return factory_module_sdk::run_with_features(
                 artifacts::Probe,
@@ -95,6 +104,7 @@ fn main() {
     let tests: &[(&str, fn())] = &[
         ("native_service_parity", service_parity),
         ("native_artifact_parity", artifacts::parity),
+        ("native_workflow_logs", logs::parity),
         ("native_agent_parity::isolated", || {
             agents::parity(ProviderLogins::Isolated)
         }),
@@ -179,10 +189,15 @@ fn write_peer(dir: &Path, peer: &str, manifest: &ModuleManifest) {
         "protocol": factory_module_protocol::PROTOCOL,
         "features": match peer {
             "artifacts-peer" => artifacts::FEATURES,
+            "logs-peer" => logs::FEATURES,
             "issues-peer" | "steps-peer" => VERIFICATION,
             _ => &[],
         },
-        "required_features": if peer == "artifacts-peer" { artifacts::FEATURES } else { &[] },
+        "required_features": match peer {
+            "artifacts-peer" => artifacts::FEATURES,
+            "logs-peer" => logs::FEATURES,
+            _ => &[],
+        },
         "manifest": manifest,
     });
     fs::write(dir.join("module.json"), declaration.to_string()).unwrap();

@@ -46,9 +46,20 @@ pub fn edit(field: &str, change: SettingChange) {
         }
     });
 }
+/// The masked draft stays in the control until Apply. A different
+/// Authorization header may address a different tenant at the same URL.
+pub fn logs_header_changed() {
+    state().update(|s| {
+        if let Some(page) = &mut s.page {
+            page.refresh_workflow_permissions("logs.key");
+            s.message =
+                "Apply the Logs header first, then review and approve workflow events.".into();
+        }
+    });
+}
 pub enum Action {
     Open,
-    Save([SecretString; 2]),
+    Save([SecretString; 3]),
     Test(&'static str, SecretString),
     Stop,
     Reset,
@@ -79,7 +90,7 @@ pub fn perform(action: Action) {
             let page = current.page.unwrap_or_default();
             let message = match action {
                 Action::Save(keys) => {
-                    worker.save_telemetry(&page, keys)?;
+                    worker.save_telemetry_with_logs(&page, keys)?;
                     "OpenTelemetry settings saved."
                 }
                 Action::Test(signal, key) => {

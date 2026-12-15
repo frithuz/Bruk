@@ -101,10 +101,9 @@ impl Registration {
             || self.exporter != c.exporter
             || self.exporter.is_some_and(|decl| {
                 !decl.valid()
-                    || !selected
-                        .features
-                        .iter()
-                        .any(|f| f == factory_module_api::exporter::FEATURE)
+                    || decl.supports_logs()
+                        && selected.api_version < factory_module_api::ApiVersion::new(0, 8)
+                    || !selected.features.iter().any(|f| f == decl.feature())
             })
             || self.settings_pane != c.settings_pane
             || self.views == c.views.is_empty()

@@ -14,7 +14,7 @@ const DELIVERY_LIMIT: Duration = Duration::from_secs(20);
 
 pub struct Receiver {
     pub address: SocketAddr,
-    requests: mpsc::Receiver<(String, Value)>,
+    requests: mpsc::Receiver<(String, Vec<u8>)>,
     worker: thread::JoinHandle<()>,
 }
 
@@ -52,11 +52,10 @@ impl Receiver {
                 reader.read_exact(&mut data).unwrap();
                 stream
                     .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                     )
                     .unwrap();
-                tx.send((head, serde_json::from_slice(&data).unwrap()))
-                    .unwrap();
+                tx.send((head, data)).unwrap();
             }
         });
         Self {
@@ -67,6 +66,11 @@ impl Receiver {
     }
 
     pub fn request(&self) -> (String, Value) {
+        let (head, data) = self.request_bytes();
+        (head, serde_json::from_slice(&data).unwrap())
+    }
+
+    pub fn request_bytes(&self) -> (String, Vec<u8>) {
         self.requests
             .recv_timeout(DELIVERY_LIMIT)
             .expect("missing HTTP request")

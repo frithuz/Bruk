@@ -2,7 +2,7 @@
 //! provider dependencies or exporter calls on the producing thread.
 mod delivery;
 mod links;
-pub use delivery::{DIRECT_METRICS, DIRECT_TRACES, Health, valid_endpoint};
+pub use delivery::{DIRECT_LOGS, DIRECT_METRICS, DIRECT_TRACES, Health, valid_endpoint};
 pub use links::Viewer;
 mod exporters;
 mod metrics;
@@ -223,12 +223,13 @@ impl Telemetry {
     pub(crate) fn retire_exporter(&self, name: &str) -> bool {
         let (workflow, retired) = {
             let mut routes = lock(&self.0.routes);
-            (
-                routes.workflows.remove(name).is_some(),
-                routes.sinks.remove(name),
-            )
+            let workflow = routes.workflows.remove(name);
+            if let Some(route) = &workflow {
+                route.revoke();
+            }
+            (workflow, routes.sinks.remove(name))
         };
-        workflow
+        workflow.is_some()
             || matches!(retired, Some(Subscription { sink: Sink::Queue(queue), .. }) if queue.link_destination.is_some())
     }
     pub fn enabled(&self) -> bool {

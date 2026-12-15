@@ -61,11 +61,7 @@ impl Handlers {
         let exporter = match (module.manifest().contributions.exporter, module.exporter()) {
             (None, None) => None,
             (Some(decl), Some(handler))
-                if decl.valid()
-                    && selected
-                        .features
-                        .iter()
-                        .any(|f| f == factory_module_api::exporter::FEATURE) =>
+                if decl.valid() && selected.features.iter().any(|f| f == decl.feature()) =>
             {
                 Some((decl, handler))
             }
@@ -205,6 +201,21 @@ impl Handlers {
                             return Err(RpcError::invalid());
                         }
                         reply(Ok(exporter.export(ctx, &batch, cancel)))
+                    }
+                    "telemetry.logs" if decl.supports_logs() => {
+                        let batch: factory_module_api::exporter::LogBatch = object(&params)?;
+                        if !batch.valid(*decl) {
+                            return Err(RpcError::invalid());
+                        }
+                        reply(exporter.export_logs(ctx, &batch, cancel))
+                    }
+                    "telemetry.flush_logs" if decl.supports_logs() => {
+                        exporter.flush_logs(cancel);
+                        Ok(Value::Null)
+                    }
+                    "telemetry.shutdown_logs" if decl.supports_logs() => {
+                        exporter.shutdown_logs();
+                        Ok(Value::Null)
                     }
                     "telemetry.link" if decl.links => {
                         reply(Ok(exporter.link(ctx, &object(&params)?)))

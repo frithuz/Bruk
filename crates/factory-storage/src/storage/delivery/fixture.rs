@@ -14,7 +14,7 @@ use std::{
 };
 
 pub(in crate::storage) struct Receiver {
-    pub(super) url: String,
+    pub(in crate::storage) url: String,
     listener: TcpListener,
 }
 
@@ -96,7 +96,7 @@ pub(super) fn credential(batch: &Batch, value: &str) -> MemoryStore {
 }
 
 impl Receiver {
-    pub(super) fn new() -> Self {
+    pub(in crate::storage) fn new() -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!("http://{}/v1/logs", listener.local_addr().unwrap());
         Self { url, listener }
@@ -106,18 +106,16 @@ impl Receiver {
         clippy::disallowed_methods,
         reason = "nonblocking TCP accept has no deadline, poll until a real HTTP request or timeout"
     )]
-    pub(super) fn respond(
+    pub(in crate::storage) fn listen(
         &self,
-        db: &ProjectDatabase,
-        batch: &Batch,
         token: &str,
         status: u16,
         body: &str,
-    ) -> (Value, Response) {
+    ) -> std::thread::JoinHandle<Value> {
         let listener = self.listener.try_clone().unwrap();
         let body = body.to_owned();
         let expected = token.to_owned();
-        let server = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             let start = Instant::now();
             let mut conn = loop {
@@ -152,7 +150,18 @@ impl Receiver {
             reader.read_exact(&mut bytes).unwrap();
             write!(conn,"HTTP/1.1 {status} OTLP\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             serde_json::from_slice(&bytes).unwrap()
-        });
+        })
+    }
+
+    pub(super) fn respond(
+        &self,
+        db: &ProjectDatabase,
+        batch: &Batch,
+        token: &str,
+        status: u16,
+        body: &str,
+    ) -> (Value, Response) {
+        let server = self.listen(token, status, body);
         let ack = if batch.personal_credential.is_some() {
             batch.send(db.audit_keychain.as_deref().unwrap(), || batch.allowed(db))
         } else {

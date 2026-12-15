@@ -44,6 +44,7 @@ impl Default for Offer {
             features: vec![
                 VERIFY.into(),
                 factory_module_api::exporter::FEATURE.into(),
+                factory_module_api::exporter::LOGS_FEATURE.into(),
                 factory_module_api::artifact::FEATURE.into(),
             ],
         }
@@ -80,6 +81,12 @@ fn checked_manifest<'de, D: serde::Deserializer<'de>>(
         && !registration::definition_groups(groups)
     {
         return Err(D::Error::custom("invalid module definition groups"));
+    }
+    if raw
+        .pointer("/contributions/exporter")
+        .is_some_and(|value| !value.is_object())
+    {
+        return Err(D::Error::custom("invalid exporter declaration"));
     }
     if raw
         .pointer("/contributions/artifact_exporter")
@@ -140,6 +147,13 @@ impl Offer {
             .filter(|f| module.features.contains(f))
             .cloned()
             .collect();
+        if let Some(decl) = module.manifest.contributions.exporter
+            && decl.supports_logs()
+            && (module.manifest.api_version < ApiVersion::new(0, 8)
+                || !module.required_features.iter().any(|f| f == decl.feature()))
+        {
+            return Err(Incompatible::Feature);
+        }
         if module.manifest.contributions.artifact_exporter.is_some()
             && !module
                 .required_features
@@ -186,6 +200,27 @@ mod tests {
             features: vec![VERIFY.into(), "future".into()],
             required_features: vec![VERIFY.into()],
         }
+    }
+
+    #[test]
+    fn logs_require_explicit_selection_in_the_package_and_live_registration() {
+        use factory_module_api::exporter::{Contribution, LOGS_FEATURE};
+        let decl = Contribution::logs();
+        let mut hello = hello();
+        hello.manifest = hello.manifest.with_exporter(decl);
+        hello.features.push(LOGS_FEATURE.into());
+        let mut host = Offer::default();
+        assert_eq!(host.negotiate(&hello), Err(Incompatible::Feature));
+        hello.required_features.push(LOGS_FEATURE.into());
+        let selected = host.negotiate(&hello).unwrap();
+        let reg = Registration {
+            exporter: Some(decl),
+            ..Default::default()
+        };
+        assert!(reg.check(&hello.manifest, &selected).is_ok());
+        host.features.retain(|f| f != LOGS_FEATURE);
+        assert_eq!(host.negotiate(&hello), Err(Incompatible::Feature));
+        assert!(reg.check(&hello.manifest, &host).is_err());
     }
 
     #[test]

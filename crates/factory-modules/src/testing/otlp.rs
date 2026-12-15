@@ -55,7 +55,7 @@ impl HttpTransport for Collector {
             .unwrap();
         Ok(TransportResponse {
             status: 200,
-            headers: BTreeMap::new(),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
             body: Box::new(&b"{}"[..]),
         })
     }

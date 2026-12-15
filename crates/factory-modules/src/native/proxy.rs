@@ -69,6 +69,12 @@ fn checked_registration(
     {
         return Err("Invalid artifact exporter in module.init.".into());
     }
+    if result
+        .get("exporter")
+        .is_some_and(|value| !value.is_object())
+    {
+        return Err("Invalid exporter in module.init.".into());
+    }
     let registration = Registration::deserialize(result)
         .map_err(|_| "Invalid contribution descriptors in module.init.".to_owned())?;
     registration.check(manifest, selected).map_err(|_| {
@@ -337,7 +343,7 @@ impl ViewProvider for RemoteWindow {
     }
 }
 
-use factory_module_api::exporter::{Ack, Batch, Destination, Exporter, Link};
+use factory_module_api::exporter::{Ack, Batch, Destination, Exporter, Link, LogBatch};
 impl Exporter for RemoteWindow {
     fn destination(&self, _: &ModuleContext) -> Result<Option<Destination>, ModuleError> {
         self.0.request("telemetry.destination", json!({}))
@@ -352,6 +358,33 @@ impl Exporter for RemoteWindow {
                 Duration::from_secs(4),
             )
             .unwrap_or(Ack::Rejected {})
+    }
+    fn export_logs(
+        &self,
+        _: &ModuleContext,
+        batch: &LogBatch,
+        cancel: &CancelToken,
+    ) -> Result<Ack, ModuleError> {
+        self.0
+            .peer()
+            .request(
+                "telemetry.logs",
+                json!(batch),
+                cancel,
+                Duration::from_secs(4),
+            )
+            .map_err(execution_error)
+    }
+    fn flush_logs(&self, cancel: &CancelToken) {
+        let _: Result<(), _> = self.0.peer().request(
+            "telemetry.flush_logs",
+            json!({}),
+            cancel,
+            Duration::from_millis(200),
+        );
+    }
+    fn shutdown_logs(&self) {
+        let _: Result<(), _> = self.0.request("telemetry.shutdown_logs", json!({}));
     }
     fn link(&self, _: &ModuleContext, target: &Link) -> Option<String> {
         self.0

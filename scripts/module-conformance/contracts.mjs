@@ -14,6 +14,7 @@ export function requestExample(method) {
 }
 
 const ajv = new Ajv({ strict: true, strictRequired: false });
+ajv.addSchema(JSON.parse(read("../../examples/workflow-events/schema.json")), "https://bruk.local/examples/workflow-events/schema.json");
 const rpc = JSON.parse(read("rpc.schema.json"));
 const validators = {
   manifest: ajv.compile(JSON.parse(read("manifest.schema.json"))),

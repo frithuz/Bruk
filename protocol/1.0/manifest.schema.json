@@ -30,6 +30,17 @@
   "else": {
     "properties": {"capabilities": {"type": "array", "not": {"contains": {"$ref": "#/$defs/artifactCapability"}}}}
   },
+  "allOf": [{
+    "if": {
+      "required": ["contributions"],
+      "properties": {"contributions": {"type": "object", "required": ["exporter"],
+        "properties": {"exporter": {"type": "object", "properties": {"version": {"const": 2}}}}
+      }}
+    },
+    "then": {"properties": {"api_version": {"type": "object", "properties": {
+      "major": {"const": 0}, "minor": {"type": "integer", "minimum": 8}
+    }}}}
+  }],
   "$defs": {
     "artifactCapability": {"type": "object", "properties": {"kind": {"const": "artifact_export"}}},
     "artifactExporter": {
@@ -99,13 +110,16 @@
     "exporter": {
       "type": "object", "additionalProperties": false, "required": ["version", "traces", "metrics"],
       "properties": {
-        "version": {"const": 1}, "traces": {"type": "boolean"},
-        "metrics": {"type": "boolean"}, "links": {"type": "boolean"}
+        "version": {"enum": [1,2]}, "traces": {"type": "boolean"},
+        "metrics": {"type": "boolean"}, "links": {"type": "boolean"}, "logs": {"const": true}
       },
-      "anyOf": [
+      "if": {"properties": {"version": {"const": 2}}},
+      "then": {"required": ["logs"]},
+      "else": {"not": {"required": ["logs"]}, "anyOf": [
         {"properties": {"traces": {"const": true}}},
-        {"properties": {"metrics": {"const": true}, "links": {"const": false}}}
-      ]
+        {"properties": {"metrics": {"const": true}}}
+      ]},
+      "anyOf": [{"properties": {"traces": {"const": true}}}, {"properties": {"links": {"const": false}}}]
     },
     "contributions": {
       "type": "object",

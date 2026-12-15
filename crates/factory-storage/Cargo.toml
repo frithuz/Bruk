@@ -32,3 +32,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 factory-module-api.workspace = true
+factory-modules.workspace = true

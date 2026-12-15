@@ -5,7 +5,7 @@ use super::*;
 use crate::telemetry::workflow_logs::{Route, Scope};
 use serde::{Deserialize, Serialize};
 
-pub(super) const LOGS: &str = "@logs";
+use DIRECT_LOGS as LOGS;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,27 +42,52 @@ fn controls(section: &mut SettingsSection, prefix: &str) {
     }
 }
 
-pub(super) fn sections(schema: &mut SettingsSchema) {
+pub(super) fn sections(schema: &mut SettingsSchema, t: &Telemetry, saved_key: bool) {
     let mut host = SettingsSection::new("workflow-capture", "Workflow event capture")
         .with_description("Set the maximum access for workflow events. Trace, metric, file and audit permissions are separate. Only the fields also approved for a destination can leave Bruk.")
         .with_item(Field::new("host.logs", "Allow workflow events", FieldKind::Bool).with_default(false));
     controls(&mut host, "host");
     let mut direct = SettingsSection::new("logs", "OTLP/HTTP workflow events")
         .with_description("Use HTTPS or a numeric loopback address ending in /v1/logs. Approving an event never includes prompts, replies or file contents.")
-        .with_item(Field::new("logs.endpoint", "Endpoint", FieldKind::text()));
+        .with_item(Field::new("logs.endpoint", "Endpoint", FieldKind::text()))
+        .with_item(InfoRow::new("logs.health", "Workflow event delivery", status(t, LOGS)));
+    if saved_key {
+        direct.items.push(
+            Field::new(
+                "logs.forget",
+                "Remove saved Authorization header",
+                FieldKind::Bool,
+            )
+            .into(),
+        );
+    }
+    direct
+        .items
+        .push(SettingAction::new("test-logs", "Test logs with an empty batch").into());
     controls(&mut direct, "logs");
     schema.sections.extend([host, direct]);
 }
 
-pub(super) fn module_controls(section: &mut SettingsSection, offer: &Offer) {
+pub(super) fn module_controls(section: &mut SettingsSection, offer: &Offer, t: &Telemetry) {
     if supports_logs(offer) {
+        let health = t
+            .workflow_health(&offer.module)
+            .map_or_else(|| "Off".into(), |h| delivery_status(h, t.now_ns()));
+        section.items.push(
+            InfoRow::new(
+                format!("module.{}.logs_health", offer.module),
+                "Workflow event delivery",
+                health,
+            )
+            .into(),
+        );
         controls(section, &format!("module.{}", offer.module));
     }
 }
 
 // Version 1 contributions never accept Logs, even with a matching destination.
 fn supports_logs(offer: &Offer) -> bool {
-    offer.signals.version == 2
+    offer.signals.supports_logs()
 }
 
 fn scope(map: &SettingsMap, prefix: &str) -> Option<Scope> {
@@ -149,6 +174,20 @@ impl SettingsPage {
         let Some(redactors) = self.redactors.as_ref() else {
             return;
         };
+        if matches!(changed, "logs.key" | "logs.forget") {
+            self.values.insert("logs.logs".into(), json!(false));
+        }
+        // Preview the exact recipient that Apply would save. Editing an
+        // address never transfers the previous recipient's credential.
+        if matches!(changed, "logs.endpoint" | "logs.forget")
+            && let Some((endpoint, revision)) = &self.saved_logs_key
+        {
+            if text(&self.values, "logs.endpoint") == endpoint && !on(&self.values, "logs.forget") {
+                self.values.insert("logs.key".into(), json!(revision));
+            } else {
+                self.values.remove("logs.key");
+            }
+        }
         if changed.is_empty() {
             // Never echo a known credential in an editable field. Removing
             // it also lets Apply revoke an old grant without retyping it.
@@ -262,7 +301,7 @@ impl ModuleHost {
         map: &SettingsMap,
         offer: Option<&Offer>,
         epoch: u64,
-    ) {
+    ) -> Result<(), HostError> {
         let (id, prefix) = offer.map_or_else(
             || (LOGS, "logs".to_owned()),
             |o| (o.module.as_str(), format!("module.{}", o.module)),
@@ -284,27 +323,59 @@ impl ModuleHost {
                 .opaque("workflow.logs", &json!(grant).to_string());
             Some((fingerprint, p.scope))
         };
-        let grant = approved();
-        let mut routes = lock(&self.telemetry.0.routes);
-        if routes.closed || routes.stopped || epoch != routes.approval_epoch {
-            return;
+        // Resolve credentials outside the routing lock and register both
+        // the full header and its bare token before revalidating the grant.
+        let mut authorization = None;
+        if offer.is_none()
+            && on(map, "logs.logs")
+            && let Some(account) = self.account(map, "logs")
+        {
+            let value = self
+                .telemetry_secrets()
+                .get(&account)?
+                .filter(|v| !v.is_empty() && !v.expose().contains(char::is_control))
+                .ok_or_else(|| invalid("Re-enter the Logs Authorization header."))?;
+            self.redact_telemetry_authorization(value.expose());
+            authorization = Some(value);
         }
-        match grant {
-            Some((fingerprint, scope)) => {
-                if !routes
+        let Some((fingerprint, scope)) = approved() else {
+            let mut routes = lock(&self.telemetry.0.routes);
+            if epoch == routes.approval_epoch {
+                let retired = routes.workflows.remove(id);
+                drop(routes);
+                drop(retired);
+            }
+            return Ok(());
+        };
+        {
+            let routes = lock(&self.telemetry.0.routes);
+            if routes.closed
+                || routes.stopped
+                || epoch != routes.approval_epoch
+                || routes
                     .workflows
                     .get(id)
-                    .is_some_and(|route| route.fingerprint == fingerprint)
-                {
-                    routes
-                        .workflows
-                        .insert(id.into(), Route::new(&self.telemetry, fingerprint, scope));
-                }
-            }
-            None => {
-                routes.workflows.remove(id);
+                    .is_some_and(|r| r.fingerprint == fingerprint)
+            {
+                return Ok(());
             }
         }
+        let destination = offer.map_or_else(
+            || factory_module_api::exporter::Destination {
+                endpoint: text(map, "logs.endpoint").into(),
+                project: String::new(),
+            },
+            |offer| offer.destination.clone(),
+        );
+        let mut route = Route::new(&self.telemetry, fingerprint, scope);
+        route.start(self, destination, authorization, offer)?;
+        let mut routes = lock(&self.telemetry.0.routes);
+        if !routes.closed && !routes.stopped && epoch == routes.approval_epoch {
+            let retired = routes.workflows.insert(id.into(), route);
+            drop(routes);
+            drop(retired);
+        }
+        Ok(())
     }
 }
 

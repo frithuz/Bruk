@@ -7,6 +7,7 @@ const base = new URL("../protocol/1.0/", import.meta.url);
 const read = (file) => readFileSync(new URL(file, base), "utf8").trim();
 const json = (file) => JSON.parse(read(file));
 const ajv = new Ajv({ strict: true, strictRequired: false });
+ajv.addSchema(JSON.parse(read("../../examples/workflow-events/schema.json")), "https://bruk.local/examples/workflow-events/schema.json");
 const manifest = ajv.compile(json("manifest.schema.json"));
 const schema = json("rpc.schema.json");
 const rpc = ajv.compile(schema);
@@ -45,6 +46,25 @@ check("missing artifact registration", manifest, { ...moduleManifest, contributi
 check("unsupported artifact API", manifest, { ...moduleManifest, api_version: { major: 0, minor: 7 } }, false);
 check("artifact registration", registration, { artifact_exporter: artifacts });
 check("unsupported artifact version", registration, { artifact_exporter: { ...artifacts, version: 2 } }, false);
+const logs = { version: 2, logs: true, traces: false, metrics: false };
+const logsHello = {
+  ...artifactHello, features: ["telemetry.export.v2"], required_features: ["telemetry.export.v2"],
+  manifest: { ...moduleManifest, capabilities: [], contributions: { exporter: logs } },
+};
+check("workflow Logs", helloResult, logsHello);
+check("unnegotiated Logs", helloResult, { ...logsHello, required_features: [] }, false);
+check("Logs registration", registration, { exporter: logs });
+for (const change of [{version:1}, {logs:false}, {links:true}]) {
+  check("invalid Logs registration", registration, { exporter: { ...logs, ...change } }, false);
+}
+const logBatch = {
+  version: 2, scope: "dev.bruk", destination: { endpoint: "http://127.0.0.1:4318/v1/logs", project: "test" },
+  records: ["occurrence", "metadata"].map(name => json(`../../examples/workflow-events/${name}.json`)),
+};
+const logFrame = { jsonrpc: "2.0", id: 8, method: "telemetry.logs", params: logBatch };
+check("log batch", rpc, logFrame);
+check("misrouted Logs", rpc, { ...logFrame, method: "telemetry.export" }, false);
+check("invalid log record", rpc, { ...logFrame, params: { ...logBatch, records: [{ body: "text" }] } }, false);
 const frame = json("examples/artifact-export.json");
 const { delivery } = frame.params;
 check("artifact export", rpc, frame);

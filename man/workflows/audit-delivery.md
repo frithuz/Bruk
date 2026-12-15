@@ -125,7 +125,9 @@ protection. Keep an independent configuration history.
 
 Under **Audit evidence**, choose **Refresh** to check the run's local
 coverage and receiver status. The audit Logs signal works independently
-of [OpenTelemetry traces and metrics](../costs/opentelemetry.md).
+of [OpenTelemetry traces and metrics](../costs/opentelemetry.md) and
+[workflow Logs](events.md). Use separate endpoints when your audit
+collector should receive only signed evidence.
 Those switches and **Stop all** do not govern these records.
 
 - **Queued or pending** means a handoff still needs confirmation. Check

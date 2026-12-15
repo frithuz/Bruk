@@ -46,7 +46,7 @@ The last command starts the test receiver on port 4319. Keep it running.
 
 ## Declare the contribution
 
-Use module API 0.7, [protocol 1.0](protocol.md) and the version 1
+For traces and metrics, use module API 0.7, [protocol 1.0](protocol.md) and the version 1
 [exporter contract](../../crates/factory-module-api/src/exporter.rs).
 See the [complete package declaration](../../examples/native-module/relay/module.json).
 Include `telemetry.export.v1` in both feature lists for a dedicated
@@ -68,6 +68,43 @@ out of both values. Bruk checks the declared network access, shows the
 destination for review and requires separate signal and capture grants.
 A new endpoint or project needs a new approval. Review changes to grants
 in Advanced settings. Enabling a module alone grants no telemetry.
+
+## Accept workflow Logs
+
+Use API 0.8 and protocol 1.0. Put `telemetry.export.v2` in both
+`features` and `required_features`, and pass `exporter::LOGS_FEATURE` in
+both lists to `run_with_features`. Declare and register the same
+`contributions.exporter`. A Logs-only declaration looks like this.
+
+```json
+{"version":2,"logs":true,"traces":false,"metrics":false,"links":false}
+```
+
+In Rust use `exporter::Contribution::logs()`. You can also set `traces`
+or `metrics` to true and handle those separately through the unchanged
+version 1 batch method. The host checks each grant independently. Version
+1 declarations keep their existing feature and receive no Logs.
+
+Implement `Exporter::export_logs` for `telemetry.logs`. The
+[`LogBatch`](../../crates/factory-module-api/src/exporter.rs) carries
+`version` 2, `scope` `dev.bruk`, the approved `destination` and 1–64
+[workflow records](../../examples/workflow-events/schema.json) in
+`records`, within 256 KiB. Each record has its own `schema_version` 1.
+Handle missing fields and partial launch snapshots. Preserve nanoseconds,
+units, IDs, provenance and optional trace context. See the
+[field map](../workflows/events.md#read-a-log-record).
+
+Return a [batch acknowledgement](#handle-a-batch) in `Ok`. If your module
+cannot confirm delivery, return `Err(ModuleError::Interrupted)`. Bruk counts
+missing acknowledgements as uncertain and skips retries for that module call.
+To forward OTLP JSON
+to the approved endpoint without credentials, return
+`Ok(Ack::Post { json: batch.otlp_json() })`. Bruk checks the collector’s Logs
+response. For your own service, use your module’s credential and acknowledge
+the delivery yourself. Deduplicate by run and event ID. Implement
+`telemetry.flush_logs` and `telemetry.shutdown_logs` for buffered work.
+The Rust defaults do nothing. Logs delivery and cleanup can run concurrently
+with other signals. Keep their state separate and honor cancellation.
 
 ## Handle a batch
 
@@ -106,7 +143,7 @@ credentials, prompts or private titles.
 
 ## Map fields and measurements
 
-Direct OTLP uses `service.name`, `service.version` and optional
+Direct OTLP traces and metrics use `service.name`, `service.version` and optional
 `deployment.environment.name`. The session maps to `session.id`. Provider
 and requested and reported model map to `gen_ai.provider.name`,
 `gen_ai.request.model` and `gen_ai.response.model`. Other fields use
