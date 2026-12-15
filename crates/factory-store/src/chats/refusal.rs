@@ -184,6 +184,9 @@ impl Chats {
         core: &Core,
         settings: &ProjectSettingsState,
     ) -> Option<ChatSendRefusal> {
+        if core.pause.blocked() {
+            return Some(ChatSendRefusal::NotStarted(crate::pause::BLOCKED.into()));
+        }
         if core
             .selected_project
             .and_then(|pid| core.factory.project(pid))
@@ -230,6 +233,9 @@ impl Chats {
     /// Why `chat` can't start a turn now, if it can't: it's replying, archived, locked, waiting for
     /// a change to the agents' settings to be kept or undone, or being pruned.
     pub(crate) fn turn_refusal(&self, core: &Core, chat: &ChatSession) -> Option<ChatSendRefusal> {
+        if core.pause.blocked() {
+            return Some(ChatSendRefusal::NotStarted(crate::pause::BLOCKED.into()));
+        }
         if chat.is_running() {
             return Some(ChatSendRefusal::Replying);
         }

@@ -615,6 +615,9 @@ impl Chats {
 }
 
 fn leave_out_mcp_servers(chat_id: &str, index: usize, with_others: bool) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let now = current_unix_seconds();
     let mut retry = None;
     update_app_state(|s| {
@@ -675,6 +678,9 @@ fn leave_out_mcp_servers(chat_id: &str, index: usize, with_others: bool) {
 /// Sends the chat's last message again after its agent didn't open the session in time (the Try
 /// Again of the notice at `index`).
 pub fn try_chat_turn_again(chat_id: &str, index: usize) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let now = current_unix_seconds();
     let mut retry = None;
     update_app_state(|s| {
@@ -699,6 +705,9 @@ pub fn try_chat_turn_again(chat_id: &str, index: usize) {
 /// agent's check couldn't settle (BRUK-157): lets the agent be tried again, and sends the chat's
 /// last message again when its last turn failed.
 pub fn try_chat_again(chat_id: &str) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let Some((provider, failed)) = chats().with_untracked(|chats| {
         chats.chat_sessions.get(chat_id).map(|chat| {
             (

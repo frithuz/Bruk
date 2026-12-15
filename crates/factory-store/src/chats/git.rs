@@ -240,6 +240,9 @@ pub fn ask_agent_to_commit_active_chat() -> bool {
 
 /// Applies the active worktree chat's changes (patch or commits) to the main project checkout.
 pub fn apply_active_chat_to_checkout() {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let mut job = None;
     batch(|| {
         core().with_untracked(|core| {

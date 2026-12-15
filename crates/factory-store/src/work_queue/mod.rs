@@ -55,7 +55,7 @@ impl Queues {
         let Some(project) = settings.project_settings.get(project_name) else {
             return Vec::new();
         };
-        if core.demo_mode || !project.starts_matching_work_automatically() {
+        if core.pause.blocked() || core.demo_mode || !project.starts_matching_work_automatically() {
             return Vec::new();
         }
         let Some(queue) = self.work_queues.get_mut(project_name) else {
@@ -282,6 +282,9 @@ fn log_action(action: &'static str, project: &str, key: &WorkKey, reason: &'stat
 }
 
 fn start_selected_issue(key: &WorkKey, next: bool) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let action = if next { "start_next" } else { "start_now" };
     let mut real_run = None;
     batch(|| {
@@ -517,6 +520,9 @@ pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<&Work
 }
 
 pub fn start_next_queued_issue() {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let next = core().with_untracked(|core| {
         let name = core.selected_project_name();
         let queue = queues().with_untracked(|queues| queues.queue_for_name(core, &name));
@@ -839,6 +845,9 @@ pub fn has_queued_work_issues() -> bool {
 
 /// Resumes all `NeedsSetup` items in the active (or specified) project's work queue.
 pub fn resume_queued_work_for_project(project_id: ProjectId) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let mut resumed_issues = Vec::new();
     batch(|| {
         core().with_untracked(|core| {

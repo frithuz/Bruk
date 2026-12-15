@@ -155,6 +155,9 @@ fn idle(id: &str) -> bool {
 }
 
 fn begin(id: &str, action: Action) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let Some(run) = held_runs().with_untracked(|held| held.interrupted.get(id).cloned()) else {
         return;
     };

@@ -348,6 +348,9 @@ pub(crate) fn spawn_real_workflow_run(
     inputs: RunInputs,
     open_run_view: bool,
 ) -> Result<(String, u32), NotStarted> {
+    if crate::pause::refuse_start() {
+        return Err(NotStarted::Failed(crate::pause::BLOCKED.into()));
+    }
     let setup = core().with_untracked(|core| {
         project_settings().with_untracked(|settings_state| {
             workflows().with_untracked(|workflows| {
@@ -700,6 +703,9 @@ pub(crate) fn held_issue_key(record: &HeldRunRecord) -> Option<String> {
 /// the same way, running that step again (Retry Step, BRUK-250): its work queue item goes back to
 /// in progress, with the issue's working label.
 pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
+    if crate::pause::blocked() {
+        return Err(crate::pause::BLOCKED.into());
+    }
     let start = held_run_start(&held.record);
     let saved = held.saved.clone();
     let retried = held

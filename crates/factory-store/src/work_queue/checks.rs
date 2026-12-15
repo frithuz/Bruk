@@ -171,6 +171,9 @@ enum NextLook {
 
 /// Starts the projects' checks for new issues that are due, and says when to look again.
 fn check_due_sources() -> NextLook {
+    if crate::pause::blocked() {
+        return NextLook::After(CHECK_TICK);
+    }
     match module_host_slot().state() {
         HostState::Ready(_) => {}
         HostState::Starting => return NextLook::OnceModulesStart,

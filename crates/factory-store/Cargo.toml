@@ -34,6 +34,7 @@ factory-workflows.workspace = true
 log.workspace = true
 nsh-core.workspace = true
 secrecy.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

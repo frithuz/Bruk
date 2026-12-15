@@ -122,6 +122,9 @@ pub fn queue_failed_run_banner(
 /// Retry Step on run `run_id`, which failed at a step that can run again: runs that step again in
 /// the run's checkout, and the run goes on from there; or says why it can't.
 pub fn retry_failed_run(run_id: &str) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let Some(run) = held_runs().with_untracked(|held| held.failed.get(run_id).cloned()) else {
         log::warn!(target: "bruk::workflow",
             "workflow.run.retry_refused run_id={run_id} reason=no_retry_point");

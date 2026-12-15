@@ -99,7 +99,7 @@ pub(crate) fn request<T: Default>(
     restart: bool,
     start: impl FnOnce(&str) -> T + 'static,
 ) -> T {
-    if pending().with_untracked(Option::is_some) {
+    if crate::pause::refuse_start() || pending().with_untracked(Option::is_some) {
         return T::default();
     }
     keys.sort();
@@ -112,6 +112,7 @@ pub(crate) fn request<T: Default>(
     pending().set(Some(Pending {
         warning: review.message.clone(),
         start: Cell::new(Some(Box::new(move || {
+            if crate::pause::refuse_start() { return; }
             if core().with_untracked(|core| {
                 core.selected_project_name() == project && core.project_id_by_name(&project) == id
             }) && warning(&project, &keys, restart) == review

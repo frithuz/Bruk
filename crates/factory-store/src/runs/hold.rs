@@ -1168,6 +1168,9 @@ pub fn open_held_run(run_id: &str) {
 /// Goes on with held run `run_id` from the step it stopped before (or starts it, if it stopped
 /// before it started), once everything it needs is reachable again.
 pub fn resume_held_run(run_id: &str) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
         log::warn!(target: "bruk::workflow",
             "workflow.run.resume_refused run_id={run_id} reason=not_held");
@@ -1242,6 +1245,9 @@ fn go_on_with(run: HeldRun, run_id: &str, outcome: &str, status: String) {
 /// goes on with the run (BRUK-176): Keep <lane>'s version. Files that lane didn't change that
 /// still conflict hold it again.
 pub fn keep_held_run_lane_version(run_id: &str, lane: &str) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
         return;
     };
@@ -1290,6 +1296,9 @@ pub fn undo_held_run_settings(run_id: &str) {
 }
 
 fn settle_held_run_settings(run_id: &str, undo: bool) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
         return;
     };
@@ -1361,6 +1370,9 @@ fn settle_held_run_settings(run_id: &str, undo: bool) {
 /// same issue, and stops the held one, keeping its finished work and its worktree. The new run
 /// takes the held one's place in the work queue. A workflow switched off since starts none.
 pub fn restart_held_run_fresh(run_id: &str) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     let Some((project, keys)) = held_runs().with_untracked(|held| {
         let run = held.runs.get(run_id)?;
         // Older records only carry the primary work key.

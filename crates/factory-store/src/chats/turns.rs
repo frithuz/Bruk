@@ -113,6 +113,9 @@ impl Chats {
         attachment_sources: &[std::path::PathBuf],
         now: i64,
     ) -> Result<(String, ChatTurnRequest), ChatSendRefusal> {
+        if core.pause.blocked() {
+            return Err(ChatSendRefusal::NotStarted(crate::pause::BLOCKED.into()));
+        }
         let project = core
             .selected_project
             .and_then(|pid| core.factory.project(pid))
@@ -431,6 +434,9 @@ impl Chats {
         chat_id: &str,
         now: i64,
     ) -> Result<ChatTurnRequest, String> {
+        if core.pause.blocked() {
+            return Err(crate::pause::BLOCKED.into());
+        }
         if self.chats_pruning.contains(chat_id) {
             return Err(CHAT_PRUNING.to_owned());
         }
@@ -533,6 +539,9 @@ impl Chats {
         text: &str,
         now: i64,
     ) -> Result<ChatMessageSent, ChatSendRefusal> {
+        if core.pause.blocked() {
+            return Err(ChatSendRefusal::NotStarted(crate::pause::BLOCKED.into()));
+        }
         if text.is_empty() && self.chat_pending_attachments.is_empty() {
             return Err(ChatSendRefusal::NothingToSend);
         }

@@ -60,6 +60,9 @@ pub(crate) fn resume_recovered(
     number: u32,
     journal: Journal,
 ) -> Result<(), String> {
+    if crate::pause::blocked() {
+        return Err(crate::pause::BLOCKED.into());
+    }
     if journal.phase() != Phase::Running || !journal.issued().is_empty() {
         return Err("Resolve all uncertain operations before continuing".into());
     }

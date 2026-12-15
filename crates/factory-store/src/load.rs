@@ -737,6 +737,7 @@ impl AppState {
 
         let mut app = Self {
             core: Core {
+                pause: crate::pause::ProfilePause::load(db.as_ref()),
                 factory,
                 db,
                 db_path_display,

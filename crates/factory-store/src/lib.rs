@@ -32,6 +32,7 @@ mod mcp;
 mod module_pages;
 mod module_picker;
 mod module_views;
+mod pause;
 mod preferences;
 mod project_settings;
 mod projects;

@@ -198,6 +198,9 @@ pub(crate) enum SyncKind {
 
 /// Launch independent workers, including for a manual sync after resuming work.
 pub(crate) fn sync_project_issues(project_name: &str) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     for job in prepare_project_sync(project_name) {
         launch_sync(job);
     }
@@ -308,6 +311,9 @@ impl SyncReport {
 }
 
 pub(crate) fn sync_source(key: SyncKey, kind: SyncKind) {
+    if crate::pause::refuse_start() {
+        return;
+    }
     if let Some(job) = prepare_sync(key, kind) {
         launch_sync(job);
     }

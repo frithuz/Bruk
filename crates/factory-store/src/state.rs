@@ -83,6 +83,7 @@ impl PathLookup {
 /// whether Demo Mode is on, and the selected project.
 #[derive(Clone, Default)]
 pub(crate) struct Core {
+    pub(crate) pause: crate::pause::ProfilePause,
     pub(crate) factory: FactoryState,
     pub(crate) db: Option<Arc<Mutex<ProjectDatabase>>>,
     pub(crate) db_path_display: String,
