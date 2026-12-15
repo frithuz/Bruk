@@ -33,7 +33,7 @@ pub fn inbox_header_controls() -> impl IntoElement {
         .items_center()
         .gap(px(10.0))
         .child(inbox_filter_segmented_control())
-        .child(when(factory_flags::run_pause, pause_all_agents_button))
+        .child(pause_all_work_button())
 }
 
 /// Primary-window Inbox view: oldest-first master-detail split plus shortcut footer bar.
@@ -133,7 +133,7 @@ fn inbox_filter_segment(filter: InboxFilter) -> impl IntoElement {
     .on_change(move |_: &bool| store::set_inbox_filter(filter))
 }
 
-fn pause_all_agents_button() -> impl IntoElement {
+fn pause_all_work_button() -> impl IntoElement {
     button()
         .test_id("inbox-pause-all")
         .accessibility_label(|| Some(SharedString::from(store::work_pause_label())))

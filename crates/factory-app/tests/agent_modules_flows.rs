@@ -2457,8 +2457,11 @@ states:
     link_project(&mut app, "reviews", &repo);
     start_run(&mut app, "reviews");
     for number in [1, 2] {
-        app.wait_for_within(&format!("id:wf-step-card-{number} >> text:Paused"), WAIT)
-            .unwrap();
+        app.wait_for_within(
+            &format!("id:wf-step-card-{number} >> text:Waiting for setup"),
+            WAIT,
+        )
+        .unwrap();
     }
     app.press("id:wf-step-card-2").unwrap();
     app.wait_for(action).unwrap();
@@ -9888,7 +9891,6 @@ fn pausing_all_work_keeps_an_unsent_chat_followup_across_restart() {
 }
 
 fn check_chat_pause(suspend: bool) {
-    factory_flags::testing::enable(factory_flags::Flag::RunPause);
     let fake = Fake::ready();
     fake.script(move |turn| {
         if turn.text == "Start here" {
@@ -9948,7 +9950,6 @@ fn check_chat_pause(suspend: bool) {
 #[test]
 fn pausing_all_work_preserves_the_queue_owner_and_refills_once_after_restart() {
     use factory_core::RunExecutionState as State;
-    factory_flags::testing::enable(factory_flags::Flag::RunPause);
     let fake = Fake::ready();
     fake.script(|turn| {
         if turn.fake.state().prompts.len() == 1 {

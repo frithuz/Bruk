@@ -381,9 +381,6 @@ pub fn work_pause_message() -> Option<String> {
 }
 
 pub fn toggle_pause_all_work() {
-    if !factory_flags::run_pause() {
-        return;
-    }
     let pause = core().with_untracked(|c| c.pause.clone());
     if pause.draining {
         return;

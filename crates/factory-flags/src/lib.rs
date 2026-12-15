@@ -22,19 +22,15 @@ pub enum Flag {
     /// Remote machines: the Machines view, its Preferences tab, and every entry point to them,
     /// including the Preferred runner choice in Project Settings.
     Machines,
-    /// Pausing and resuming a workflow run, and pausing all agents, which only change what the
-    /// views show so far.
-    RunPause,
 }
 
 impl Flag {
-    pub const ALL: &'static [Flag] = &[Self::Machines, Self::RunPause];
+    pub const ALL: &'static [Flag] = &[Self::Machines];
 
     /// The Cargo feature that turns this flag on.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Machines => "machines",
-            Self::RunPause => "run-pause",
         }
     }
 
@@ -42,7 +38,6 @@ impl Flag {
     pub const fn compiled_in(self) -> bool {
         match self {
             Self::Machines => cfg!(feature = "machines"),
-            Self::RunPause => cfg!(feature = "run-pause"),
         }
     }
 
@@ -62,11 +57,6 @@ impl Flag {
 /// Whether the Machines functionality is reachable in this build.
 pub fn machines() -> bool {
     Flag::Machines.enabled()
-}
-
-/// Whether workflow runs and agents can be paused in this build.
-pub fn run_pause() -> bool {
-    Flag::RunPause.enabled()
 }
 
 /// Process-wide flag overrides, so UI tests can cover flagged functionality in default builds.
@@ -137,7 +127,6 @@ mod tests {
     #[test]
     fn flags_follow_their_cargo_features() {
         assert_eq!(Flag::Machines.compiled_in(), cfg!(feature = "machines"));
-        assert_eq!(Flag::RunPause.compiled_in(), cfg!(feature = "run-pause"));
         for flag in Flag::ALL {
             assert_eq!(flag.enabled(), flag.compiled_in(), "{}", flag.name());
         }

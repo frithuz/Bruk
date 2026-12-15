@@ -53,8 +53,6 @@ const POPOVER_HEADER_HEIGHT: f32 = 42.0;
 const POPOVER_ROW_HEIGHT: f32 = 58.0;
 const POPOVER_EMPTY_HEIGHT: f32 = 62.0;
 const POPOVER_FOOTER_HEIGHT: f32 = 108.0;
-/// One footer action row and the gap above it.
-const POPOVER_FOOTER_ROW_HEIGHT: f32 = 31.0;
 const POPOVER_MAX_ITEMS: usize = 6;
 
 /// Reactive snapshot driving the native macOS menu bar item and Dock badge.
@@ -169,13 +167,11 @@ fn tray_menu_items(snap: &TraySnapshot) -> Vec<MenuItem> {
             .shortcut("mod+i")
             .on_select(store::open_inbox),
     ];
-    if factory_flags::run_pause() {
-        items.push(
-            MenuItem::new(snap.pause_label)
-                .disabled(snap.pause_label == "Pausing…")
-                .on_select(store::toggle_pause_all_work),
-        );
-    }
+    items.push(
+        MenuItem::new(snap.pause_label)
+            .disabled(snap.pause_label == "Pausing…")
+            .on_select(store::toggle_pause_all_work),
+    );
     items.extend([
         MenuItem::new(snooze_label).on_select(store::toggle_snooze_notifications),
         MenuItem::separator(),
@@ -207,16 +203,7 @@ fn popover_height_for_count(pending_count: usize) -> f32 {
         let visible = pending_count.min(POPOVER_MAX_ITEMS) as f32;
         visible * POPOVER_ROW_HEIGHT + 8.0
     };
-    POPOVER_HEADER_HEIGHT + body + popover_footer_height()
-}
-
-/// The footer's height, less the Pause All Work row when the `run-pause` flag hides it.
-fn popover_footer_height() -> f32 {
-    if factory_flags::run_pause() {
-        POPOVER_FOOTER_HEIGHT
-    } else {
-        POPOVER_FOOTER_HEIGHT - POPOVER_FOOTER_ROW_HEIGHT
-    }
+    POPOVER_HEADER_HEIGHT + body + POPOVER_FOOTER_HEIGHT
 }
 
 fn compute_popover_origin(anchor: Option<Bounds<Points>>, height: f32) -> Point<Points> {
@@ -537,7 +524,7 @@ fn popover_request_row(req: &AttentionRequest) -> impl IntoElement {
         .child(trailing)
 }
 
-fn popover_pause_agents_button() -> impl IntoElement {
+fn popover_pause_work_button() -> impl IntoElement {
     button()
         .test_id("menubar-pause-agents")
         .accessibility_label(|| Some(SharedString::from(store::work_pause_label())))
@@ -594,7 +581,7 @@ fn popover_footer_actions() -> impl IntoElement {
                         .text_color(palette::text_muted()),
                 ),
         )
-        .child(when(factory_flags::run_pause, popover_pause_agents_button))
+        .child(popover_pause_work_button())
         .child(
             button()
                 .test_id("menubar-snooze-notifications")
@@ -690,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn tray_menu_offers_pause_all_agents_only_with_the_run_pause_flag() {
+    fn tray_menu_offers_pause_all_work() {
         let snap = TraySnapshot {
             pending_count: 0,
             any_overdue: false,
@@ -700,11 +687,7 @@ mod tests {
             snoozed_minutes: None,
         };
         let menu = format!("{:?}", tray_menu_items(&snap));
-        assert_eq!(
-            menu.contains("Pause All Work"),
-            factory_flags::run_pause(),
-            "{menu}"
-        );
+        assert!(menu.contains("Pause All Work"), "{menu}");
         assert!(menu.contains("Snooze Notifications for 1 Hour"));
         assert!(menu.contains("Open Inbox"));
     }
@@ -713,7 +696,7 @@ mod tests {
     fn popover_height_scales_with_pending_count() {
         assert_eq!(
             popover_height_for_count(0),
-            POPOVER_HEADER_HEIGHT + POPOVER_EMPTY_HEIGHT + popover_footer_height()
+            POPOVER_HEADER_HEIGHT + POPOVER_EMPTY_HEIGHT + POPOVER_FOOTER_HEIGHT
         );
         assert!(popover_height_for_count(5) > popover_height_for_count(2));
         assert_eq!(popover_height_for_count(10), popover_height_for_count(6));

@@ -331,8 +331,7 @@ fn header_title_block() -> impl IntoElement {
         )
 }
 
-/// Pauses or resumes the open run. Pausing only changes what the run view shows so far, so it
-/// sits behind the `run-pause` build flag.
+/// Request a pause or resume the saved run.
 fn workflow_run_pause_button() -> impl IntoElement {
     button()
         .test_id("wf-header-pause")
@@ -430,7 +429,7 @@ fn workflow_run_header_controls() -> impl IntoElement {
                 .border_1()
                 .border_color(palette::border_color())
                 .bg(palette::control_bg())
-                .child(when(factory_flags::run_pause, workflow_run_pause_button))
+                .child(workflow_run_pause_button())
                 .child(
                     button()
                         .test_id("wf-header-stop")

@@ -174,7 +174,7 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
             .shortcut("mod+2"),
         ]);
     }
-    if factory_flags::run_pause() && snapshot.can_pause_run {
+    if snapshot.can_pause_run {
         commands.push(
             BuiltinCommand::new(
                 "pause",

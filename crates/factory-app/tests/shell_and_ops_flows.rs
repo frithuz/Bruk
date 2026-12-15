@@ -1051,46 +1051,6 @@ fn machines_stay_unreachable_without_the_machines_build_flag() {
     assert!(!app.screen().matches("id:dashboard-empty-machines").unwrap());
 }
 
-#[test]
-fn run_pause_controls_stay_hidden_without_the_run_pause_build_flag() {
-    // Flags are fixed per build, so there is nothing to hide when the feature is compiled in.
-    if Flag::RunPause.compiled_in() {
-        return;
-    }
-    let temp = TempDir::new().unwrap();
-
-    {
-        let mut app = start_with_demo_db(temp.path().join("demo.db"));
-
-        // The Inbox has no Pause All Agents button.
-        app.press_key("mod+i").unwrap();
-        app.wait_for("Blocking a run · oldest first").unwrap();
-        assert!(!app.screen().matches("id:inbox-pause-all").unwrap());
-        assert!(!app.screen().shows("Pause All Agents"));
-
-        // The run view keeps Stop but has no Pause button, Run › Pause (⌘.) is gone, and the
-        // command palette offers no pause.
-        app.press("id:sidebar-workflow-1-release-prep").unwrap();
-        app.wait_for("api-gateway · Run #42").unwrap();
-        assert!(app.screen().matches("id:wf-header-stop").unwrap());
-        assert!(!app.screen().matches("id:wf-header-pause").unwrap());
-        let _ = app.press_key("mod+.");
-        assert!(app.screen().shows("Running · step 3 of 5"));
-        app.press("id:wf-header-search").unwrap();
-        app.wait_for("Switch to Diff tab").unwrap();
-        assert!(!app.screen().shows("Pause or Resume Run"));
-    }
-
-    // The menu bar popover has no Pause All Agents row either.
-    let popover_db = temp.path().join("popover.db");
-    enable_demo_mode_in_db(&popover_db);
-    let mut app = start_menubar_popover(popover_db);
-    app.wait_for("Waiting on you · 5").unwrap();
-    assert!(app.screen().shows("Snooze Notifications for 1 Hour"));
-    assert!(!app.screen().matches("id:menubar-pause-agents").unwrap());
-    assert!(!app.screen().shows("Pause All Agents"));
-}
-
 /// Writes `.agents/bruk/workflows/tag.yaml` into `root`: Tag, one shell step that asks for nothing.
 fn project_with_a_tag_workflow(root: &std::path::Path) {
     let workflows = root.join(".agents/bruk/workflows");
@@ -1221,8 +1181,7 @@ fn menubar_popover_handles_quick_answers_and_opens_inbox_in_primary_window() {
     app.wait_for("Waiting on you · 4").unwrap();
     assert!(!app.screen().shows("Run npm run lint -- --fix"));
 
-    // Snooze Notifications from the popover footer (Pause All Agents sits behind the `run-pause`
-    // flag; see `flagged_controls_flows.rs`).
+    // Snooze Notifications from the popover footer.
     app.press("id:menubar-snooze-notifications").unwrap();
     app.wait_for("Snoozed (60 min) — Resume").unwrap();
 

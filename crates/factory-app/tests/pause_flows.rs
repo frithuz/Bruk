@@ -1,8 +1,7 @@
-//! Headless Native Shell tests for run-pause. The override is process-wide.
+//! Pause, resume and restart through the same controls shipped in Bruk.
 
 mod common;
 
-use factory_flags::Flag;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
@@ -10,7 +9,6 @@ use common::*;
 
 #[test]
 fn run_view_pauses_and_resumes_from_the_header_run_menu_and_command_palette() {
-    factory_flags::testing::enable(Flag::RunPause);
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
 
@@ -36,8 +34,7 @@ fn run_view_pauses_and_resumes_from_the_header_run_menu_and_command_palette() {
 }
 
 #[test]
-fn inbox_and_menu_bar_pause_and_resume_all_agents() {
-    factory_flags::testing::enable(Flag::RunPause);
+fn inbox_and_menu_bar_pause_and_resume_all_work() {
     let temp = TempDir::new().unwrap();
 
     {
@@ -79,7 +76,6 @@ fn launch(app: &mut App, project: u64) {
 fn pause_all_survives_restart_without_releasing_an_individual_pause() {
     use factory_core::{ProjectDatabase, RunExecutionState as State};
     use std::fs;
-    factory_flags::testing::enable(Flag::RunPause);
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("bruk.db");
     let db = ProjectDatabase::open(&path).unwrap();
@@ -199,7 +195,6 @@ states:
         );
     }
     let project = db.register_project("project", &repo, "main", "").unwrap();
-    factory_flags::testing::enable(Flag::RunPause);
     let id;
     let calls = temp.path().join("calls");
     {

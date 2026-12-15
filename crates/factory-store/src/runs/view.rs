@@ -480,9 +480,6 @@ pub fn toggle_workflow_run_inspector() {
 /// A real pause ends the runner segment. Resume uses the same held-run
 /// path here and on the first launch after a restart.
 pub fn toggle_pause_workflow_run() {
-    if !factory_flags::run_pause() {
-        return;
-    }
     let paused = run_views().with_untracked(|views| {
         held_runs().with_untracked(|held| {
             views

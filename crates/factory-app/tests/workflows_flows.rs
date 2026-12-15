@@ -1203,8 +1203,7 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     app.press_key("alt+mod+i").unwrap();
     app.wait_for("Next: approval gate").unwrap();
 
-    // Stop the active run via the header controls (Pause sits behind the `run-pause` flag;
-    // see `flagged_controls_flows.rs`).
+    // Stop the active run via the header controls.
     app.press("id:wf-header-stop").unwrap();
     app.wait_for("Stopped · step 3 of 5").unwrap();
 }

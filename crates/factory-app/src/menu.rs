@@ -393,14 +393,12 @@ fn run_menu(snapshot: &MenuSnapshot) -> MenuItem {
             .on_select(store::start_next_queued_issue),
         MenuItem::separator(),
     ];
-    if factory_flags::run_pause() {
-        items.push(
-            MenuItem::new(pause_label)
-                .shortcut("mod+.")
-                .disabled(!snapshot.can_pause_run)
-                .on_select(store::toggle_pause_workflow_run),
-        );
-    }
+    items.push(
+        MenuItem::new(pause_label)
+            .shortcut("mod+.")
+            .disabled(!snapshot.can_pause_run)
+            .on_select(store::toggle_pause_workflow_run),
+    );
     items.extend([
         MenuItem::new("Stop")
             .shortcut("mod+shift+.")
@@ -915,7 +913,7 @@ pub(crate) mod tests {
         snap.on_workflows = true;
 
         let run = format!("{:?}", run_menu(&snap));
-        assert_eq!(run.contains("Pause"), factory_flags::run_pause(), "{run}");
+        assert!(run.contains("Pause"), "{run}");
         assert!(run.contains("Stop"));
 
         let file = format!("{:?}", file_menu(&snap));
