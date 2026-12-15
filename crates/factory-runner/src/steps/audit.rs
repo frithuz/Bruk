@@ -4,6 +4,7 @@ use super::{StepEnv, StepInput};
 use crate::RunnerError;
 use factory_module_api::agent::{AgentEvent, ToolCallStatus};
 use factory_modules::{HostSession, ModuleHost};
+use factory_secrets::SecretRedactor;
 use factory_workflow_runtime::{
     audit::{Actor, Observation, sha256},
     journal::Store,
@@ -43,6 +44,18 @@ impl StepInput<'_> {
     }
 }
 
+// Providers supply labels as well as IDs. Accept identifier-shaped
+// metadata only and apply the execution redactor before signing it.
+fn identifier(value: &str, redactor: &SecretRedactor) -> bool {
+    !value.is_empty()
+        && value.len() <= 192
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-+/:".contains(&c))
+        && !value.contains("://")
+        && redactor.redact(value) == value
+}
+
 impl Audit {
     pub(super) fn operation_id(&self) -> &str {
         &self.fields["operation_id"]
@@ -56,9 +69,16 @@ impl Audit {
         })
     }
 
-    pub(super) fn module(mut self, host: &ModuleHost, module: &str) -> Self {
+    pub(super) fn module(
+        mut self,
+        host: &ModuleHost,
+        module: &str,
+        redactor: &SecretRedactor,
+    ) -> Self {
         self.fields.insert("module_id", module.into());
-        if let Some(info) = host.module_info(module) {
+        if let Some(info) = host.module_info(module)
+            && identifier(&info.manifest.version, redactor)
+        {
             self.fields.insert("module_version", info.manifest.version);
         }
         self
@@ -82,7 +102,9 @@ impl Audit {
                 self.fields.insert("agent_revision", sha256(bytes));
             }
         }
-        if let Some(model) = &bundle.model {
+        if let Some(model) = &bundle.model
+            && identifier(model, &env.redactor)
+        {
             self.fields.insert("requested_model", model.clone());
         }
         self
@@ -99,7 +121,7 @@ impl Audit {
         )
     }
 
-    pub(super) fn session(&self, session: &HostSession) {
+    pub(super) fn session(&self, session: &HostSession, redactor: &SecretRedactor) {
         let mut fact = Observation::new("agent.session", "agent", "confirmed").actor(self.actor());
         if !session.session_id().is_empty() {
             fact = fact.field("session_sha256", sha256(session.session_id()));
@@ -108,6 +130,7 @@ impl Audit {
             .config_options()
             .iter()
             .find(|option| option.category.as_deref() == Some("model") || option.id == "model")
+            && identifier(&model.current_value, redactor)
         {
             fact = fact.field("confirmed_model", model.current_value.clone());
         }
@@ -119,6 +142,7 @@ impl Audit {
         child: &str,
         spec: &SubagentContextSpec,
         requested: Option<&str>,
+        redactor: &SecretRedactor,
     ) -> Result<(), RunnerError> {
         let mut audit = self.clone();
         audit.fields.insert("parent_agent", self.actor().id);
@@ -130,7 +154,9 @@ impl Audit {
             audit.fields.insert("agent_revision", sha256(definition));
         }
         audit.fields.remove("requested_model");
-        if let Some(model) = requested {
+        if let Some(model) = requested
+            && identifier(model, redactor)
+        {
             audit.fields.insert("requested_model", model.to_owned());
         }
         audit.record(
@@ -158,8 +184,9 @@ impl Audit {
             ToolCallStatus::Failed => "reported_failure",
             _ => "unknown",
         };
-        let mut fact =
-            Observation::new("agent.tool", "tool", outcome).field("tool_id_sha256", sha256(id));
+        let mut fact = Observation::new("agent.tool", "tool", outcome)
+            .field("tool_id_sha256", sha256(id))
+            .field("status", format!("{status:?}"));
         if !session.is_empty() {
             fact = fact.field("session_sha256", sha256(session));
         }
@@ -171,10 +198,16 @@ impl Audit {
                 .field("parent_agent", self.actor().id)
                 .field("child_id", child)
                 .actor(Actor::new("agent", child, "module", "observed"));
+            // The child's dispatch carries its actual model request and
+            // definition. These three fields belong to the parent alone.
+            let mut audit = self.clone();
+            audit.fields.remove("requested_model");
+            audit.fields.remove("agent_definition");
+            audit.fields.remove("agent_revision");
+            let _ = audit.record(fact);
         } else {
-            fact = fact.actor(self.actor());
+            let _ = self.record(fact.actor(self.actor()));
         }
-        let _ = self.record(fact);
     }
 }
 
@@ -199,6 +232,20 @@ mod tests {
     }
 
     #[test]
+    fn provider_metadata_must_be_a_non_secret_identifier() {
+        let redactor = SecretRedactor::from_raw_pairs([("test".into(), "synthetic-secret".into())]);
+        assert!(identifier("provider/model-1.2:default", &redactor));
+        for value in [
+            "https://example.test/token",
+            "raw prompt",
+            "synthetic-secret",
+            "model/synthetic-secret",
+        ] {
+            assert!(!identifier(value, &redactor));
+        }
+    }
+
+    #[test]
     fn agent_reports_join_without_copying_tool_arguments_session_or_output() {
         let store = Arc::new(Recorder::default());
         let audit = Audit {
@@ -206,6 +253,7 @@ mod tests {
             run: "run".into(),
             fields: BTreeMap::from([
                 ("provider", "assistant".into()),
+                ("requested_model", "parent-model".into()),
                 ("operation_id", "op".into()),
             ]),
         };
@@ -233,5 +281,7 @@ mod tests {
         assert_eq!(facts[2].outcome, "reported_failure");
         assert_eq!(facts[3].actor.id, "reviewer-1");
         assert_eq!(facts[3].fields["parent_agent"], "assistant");
+        assert_eq!(facts[2].fields["requested_model"], "parent-model");
+        assert!(!facts[3].fields.contains_key("requested_model"));
     }
 }

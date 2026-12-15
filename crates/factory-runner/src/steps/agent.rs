@@ -329,7 +329,7 @@ impl SubagentLauncher for ChildLauncher {
         }
         if let Some(audit) = &self.audit {
             audit
-                .child(&child.id, spec, model.as_deref())
+                .child(&child.id, spec, model.as_deref(), &self.redactor)
                 .map_err(|_| "Cannot save the child dispatch".to_owned())?;
         }
         let mut request = self.base.clone();
@@ -1242,7 +1242,7 @@ fn run_session(
     };
     transcript.session_id = session.session_id().into();
     if let Some(audit) = &transcript.audit {
-        audit.session(&session);
+        audit.session(&session, &env.redactor);
     }
     if let Some(turn) = &env.control.suspended
         && turn.session != transcript.session_id
@@ -2043,7 +2043,7 @@ fn run_through_module(
         audit: input.audit(env).map(|audit| {
             let audit = audit.agent(env, &bundle);
             match &module {
-                Some(id) => audit.module(&host, id),
+                Some(id) => audit.module(&host, id, &env.redactor),
                 None => audit,
             }
         }),
