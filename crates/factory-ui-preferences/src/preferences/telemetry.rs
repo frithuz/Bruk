@@ -43,7 +43,7 @@ pub(super) fn card() -> impl IntoElement {
     dynamic(move || {
         let editor = telemetry::editor();
         let mut block=view().gap(px(12.)).child(grouped_card("OpenTelemetry").child(card_divider())
-            .child(setting_row("External delivery","Review capture, direct OTLP and exporter permissions. Stopping delivery preserves your choices.",
+            .child(setting_row("External delivery","Stop all applies to traces and metrics and keeps your choices. Audit logs use separate signed settings. See Audit evidence in Project Settings.",
                 view().flex_row().gap(px(8.))
                 .child(secondary_button(if editor.page.is_some(){"Refresh".into()}else{"Configure…".into()},open)
                     .test_id("prefs-otel-open").disabled(editor.busy))

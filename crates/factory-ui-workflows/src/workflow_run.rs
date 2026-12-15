@@ -136,6 +136,10 @@ fn run_canvas(
         .pb(px(14.0))
         .gap(px(14.0))
         .child(run_header(run))
+        .child(factory_ui_common::audit::panel(
+            store::audit::active_run_id,
+            move || run.with(|view| Some(view.execution_state)),
+        ))
         .child(factory_ui_common::telemetry::actions(
             store::telemetry::Selection::Run,
         ))

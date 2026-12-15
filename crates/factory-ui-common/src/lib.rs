@@ -2,6 +2,7 @@
 //! Also renders MCP and Secrets settings, module settings and views, toolbar and status bar
 //! items, and Markdown from modules and issue sources.
 
+pub mod audit;
 pub mod confirmation;
 pub mod controls;
 pub mod diff;

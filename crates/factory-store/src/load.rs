@@ -73,18 +73,29 @@ impl AppState {
                 "release"
             });
             let span = factory_logging::boot_log::span("boot.store.db_open");
-            let result = ProjectDatabase::open_profile(profile);
+            // Fixtures, private sessions and memory-backed profiles never
+            // consult the login Keychain or contact a delivery receiver.
+            let persistent =
+                !launch.is_isolated() && !profile.is_fresh() && !secret_store.is_memory();
+            let mut result = ProjectDatabase::open_profile(profile);
+            if persistent && let Ok(db) = &mut result {
+                db.enable_audit_keychain();
+            }
             if result.is_ok() {
                 span.finish("ok=true");
             } else {
                 span.finish_error("ok=false");
             }
-            Self::from_database_result_with_path(
+            let state = Self::from_database_result_with_path(
                 result,
                 Some(profile.home().clone()),
                 path_lookup,
                 secret_store,
-            )
+            );
+            if persistent && let Some(db) = &state.core.db {
+                ProjectDatabase::start_audit_delivery(db);
+            }
+            state
         } else {
             factory_logging::system_log::startup("setup");
             Self::awaiting_home_setup(
@@ -600,6 +611,7 @@ impl AppState {
             .and_then(|project| workflows_overviews.get(&project.name))
             .and_then(ProjectWorkflowsOverview::default_selected_id);
 
+        let mut workflow_run_slots = BTreeMap::new();
         let (
             dashboard_dataset,
             inbox,
@@ -663,6 +675,11 @@ impl AppState {
                 if active_key.0.is_empty() {
                     active_key = key.clone();
                 }
+                // Capture the same persisted run's ID as its view, so an
+                // export on restart never guesses from a name or number.
+                workflow_run_slots
+                    .entry(key.clone())
+                    .or_insert_with(|| run.id.clone());
                 runs_detail.entry(key).or_insert_with(|| {
                     let mut view = run.view.clone();
                     view.work_key = run.work_key.clone();
@@ -775,7 +792,7 @@ impl AppState {
             run_views: RunViews {
                 workflow_runs_detail,
                 active_workflow_run_key,
-                workflow_run_slots: BTreeMap::new(),
+                workflow_run_slots,
                 background_run_views: BTreeMap::new(),
                 workflow_run_selected_step,
                 workflow_run_tab: RunDetailTab::Output,

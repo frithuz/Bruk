@@ -1212,6 +1212,10 @@ fn inspected_run(id: String, inspected: Memo<Option<store::InspectedRun>>) -> im
                 .unwrap_or_default()
         }))
         .child(inspector_actions(id, inspected))
+        .child(factory_ui_common::audit::panel(
+            store::selected_workspace_run_id,
+            move || inspected.with(|r| r.as_ref().map(|run| run.run.state)),
+        ))
         .child(factory_ui_common::telemetry::actions(
             store::telemetry::Selection::Workspace,
         ))

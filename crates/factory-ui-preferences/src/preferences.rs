@@ -3084,6 +3084,11 @@ fn confirm_reset_bruk(trigger: ElementRef, surface: Signal<Size<Points>>) -> imp
     let details = view()
         .gap(px(12.0))
         .child(dynamic(move || store::reset_failure().map(|failure| reset_failure_notice(failure, scroller))))
+        .child(store::audit::deletion_warning(None).map(|warning| {
+            text(warning).test_id("prefs-reset-audit-warning")
+                .role(AccessibilityRole::Alert)
+                .text_size(px(12.5)).text_color(palette::destructive_text())
+        }))
         .child(reset_list("Deleted", "prefs-reset-bruk-goes", goes))
         .child(reset_list("Kept", "prefs-reset-bruk-stays", stays))
         .child(
@@ -3161,6 +3166,7 @@ fn what_a_reset_does(places: &store::ResetPlaces) -> (Vec<String>, Vec<String>) 
     let profile = store::active_profile();
     let mut goes = vec![
         format!("Bruk's database, with your projects, chats, runs and settings: {database}"),
+        "Local audit evidence and its delivery queue".to_owned(),
         if profile.as_ref().is_some_and(|profile| profile.is_fresh()) {
             "Secrets Bruk and its modules keep in memory for this session".to_owned()
         } else {

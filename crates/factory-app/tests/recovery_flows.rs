@@ -768,3 +768,70 @@ fn a_timer_checkpoint_can_continue_without_replaying_the_predecessor() {
     wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
     assert_eq!(fs::read_to_string(outcome).unwrap(), "first\nsecond\n");
 }
+
+#[test]
+fn audit_export_previews_the_interrupted_run_and_does_not_advance_it() {
+    let temp = TempDir::new().unwrap();
+    run_child(temp.path(), "gate");
+    let path = temp.path().join("bruk.db");
+    let export = temp.path().join("interrupted.json");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let mut app = open_interrupted(&path);
+    let run = db.list_all_workflow_runs().unwrap().pop().unwrap();
+    let revision = db
+        .workflow_journal_revision(run.project_id, &run.id)
+        .unwrap();
+    let count = db.audit_status(&run.id).unwrap().count;
+    assert!(count > 0);
+
+    app.wait_for("id:audit-panel >> text:/Local only/").unwrap();
+    app.press("id:audit-export").unwrap();
+    app.wait_for("id:audit-preview").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.contains("bruk.audit.v1"))
+    );
+    app.press("id:audit-cancel").unwrap();
+    app.wait_for_gone("id:audit-preview", RUN_WAIT).unwrap();
+    assert!(app.screen().file_requests().is_empty());
+
+    app.on_pick_save_path(None).unwrap();
+    app.press("id:audit-export").unwrap();
+    app.wait_for("id:audit-save").unwrap();
+    app.press("id:audit-save").unwrap();
+    app.wait_for_gone("id:audit-preview", RUN_WAIT).unwrap();
+    assert!(!export.exists());
+
+    app.on_pick_save_path(Some(export.clone())).unwrap();
+    app.press("id:audit-export").unwrap();
+    app.wait_for("id:audit-save").unwrap();
+    app.press("id:audit-save").unwrap();
+    app.wait_for("Saved audit evidence to a JSON file.")
+        .unwrap();
+    let data = fs::read_to_string(&export).unwrap();
+    let package: serde_json::Value = serde_json::from_str(&data).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_str(package["manifest"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(manifest["run_id"], run.id);
+    assert_eq!(manifest["state"], "interrupted");
+    assert_eq!(manifest["expected_count"], count);
+    assert!(!data.contains("First approval"));
+    assert!(!data.contains("Second approval"));
+    assert_eq!(db.audit_status(&run.id).unwrap().count, count);
+    assert_eq!(
+        db.workflow_journal_revision(run.project_id, &run.id)
+            .unwrap(),
+        revision
+    );
+    assert!(app.screen().matches("id:wf-recovery-banner").unwrap());
+
+    app.press("id:wf-recovery-stop").unwrap();
+    app.wait_until_idle().unwrap();
+    assert_eq!(
+        db.list_all_workflow_runs().unwrap()[0].status,
+        RunExecutionState::Stopped
+    );
+    assert_eq!(fs::read_to_string(export).unwrap(), data);
+}

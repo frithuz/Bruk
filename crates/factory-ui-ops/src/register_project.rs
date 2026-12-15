@@ -658,7 +658,18 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                 )
                 .child(
                     button()
-                        .on_press(move || store::remove_project(id))
+                        .on_press(move || {
+                            if let Some(warning) = store::audit::deletion_warning(Some(id)) {
+                                factory_ui_common::confirmation::confirm_destructive(
+                                    "Remove project and local evidence?",
+                                    warning,
+                                    "Remove",
+                                    move || store::remove_project(id),
+                                );
+                            } else {
+                                store::remove_project(id);
+                            }
+                        })
                         .px(px(10.0))
                         .py(px(5.0))
                         .rounded(px(7.0))
