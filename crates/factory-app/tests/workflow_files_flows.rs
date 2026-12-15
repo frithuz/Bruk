@@ -401,6 +401,29 @@ fn automatic_reload_follows_each_projects_switch_and_manual_reload_always_works(
 }
 
 #[test]
+fn a_workflow_stays_switched_off_while_its_file_is_being_fixed() {
+    let temp = TempDir::new().unwrap();
+    let (db, dir) = project(temp.path(), "repair");
+    let file = dir.join("triage.yaml");
+    fs::write(&file, TRIAGE).unwrap();
+    let mut app = overview(&db);
+    app.press_key("mod+shift+,").unwrap();
+    app.press("id:ps-tab-workflows").unwrap();
+    let switch = "id:ps-workflow-switch-review-work";
+    app.press(switch).unwrap();
+    fs::write(&file, "states: [").unwrap();
+    app.wait_for("Not loaded").unwrap();
+    assert!(!app.screen().matches(switch).unwrap());
+    // Persist a different setting while the workflow is unavailable.
+    app.press("id:ps-auto-reload-workflows").unwrap();
+    drop(app);
+    fs::write(&file, TRIAGE.replace("Review work", "Repaired")).unwrap();
+    let mut app = overview(&db);
+    app.wait_for("id:wfo-row-triage").unwrap();
+    assert!(app.screen().matches("id:wfo-row-triage-off").unwrap());
+}
+
+#[test]
 fn automatic_reload_follows_git_checkout_and_directory_replacement() {
     let temp = TempDir::new().unwrap();
     let (db, dir) = project(temp.path(), "branch");

@@ -1504,7 +1504,7 @@ fn workflows_tab() -> impl IntoElement {
             .py(px(22.0))
             .gap(px(18.0))
             .child(dynamic(|| {
-                let settings = store::active_project_settings();
+                let settings = store::active_project_workflow_settings();
                 // The files that would have been among them but didn't load, and what took
                 // workflows with it (BRUK-142).
                 let unloaded: Vec<_> = store::active_project_unloaded_definitions()

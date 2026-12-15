@@ -2895,7 +2895,7 @@ pub fn sync_project_workflows_from_catalog(
     settings: &mut factory_config::ProjectSettings,
     catalog: &BrukCatalog,
 ) {
-    settings.workflows = catalog
+    let mut discovered: Vec<_> = catalog
         .effective_workflows()
         .into_iter()
         .map(|wf| {
@@ -2922,6 +2922,13 @@ pub fn sync_project_workflows_from_catalog(
             }
         })
         .collect();
+
+    // A broken file or a different branch can hide a workflow temporarily.
+    // Keep its off switch by ID, even if another setting is saved meanwhile.
+    discovered.extend(settings.workflows.drain(..).filter(|wf| {
+        !wf.enabled && !wf.id.is_empty() && !catalog.effective_workflows.contains_key(&wf.id)
+    }));
+    settings.workflows = discovered;
 }
 
 #[cfg(test)]

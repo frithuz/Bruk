@@ -200,6 +200,20 @@ pub fn active_project_settings() -> ProjectSettings {
     })
 }
 
+/// The Workflows tab lists only discovered definitions. Keep switches for
+/// missing files in the saved settings until their IDs appear again.
+pub fn active_project_workflow_settings() -> ProjectSettings {
+    let mut settings = active_project_settings();
+    workflows().with(|w| {
+        if let Some(catalog) = w.catalogs.get(&settings.project_name) {
+            settings
+                .workflows
+                .retain(|wf| wf.enabled || catalog.resolve_workflow(&wf.id).is_some());
+        }
+    });
+    settings
+}
+
 pub fn project_settings_error() -> Option<String> {
     project_settings().with(|s| s.project_settings_error.clone())
 }

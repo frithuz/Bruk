@@ -204,9 +204,9 @@ pub use preferences::{
     step_max_parallel_steps, toggle_general_flag, toggle_keep_worktrees_on_failure,
 };
 pub use project_settings::{
-    active_project_settings, add_project_env_var, add_project_trusted_host,
-    clear_project_settings_messages, delete_project_intake, move_project_intake,
-    open_project_settings, open_project_settings_tab, project_settings_error,
+    active_project_settings, active_project_workflow_settings, add_project_env_var,
+    add_project_trusted_host, clear_project_settings_messages, delete_project_intake,
+    move_project_intake, open_project_settings, open_project_settings_tab, project_settings_error,
     project_settings_feedback, project_settings_tab, project_source_blocking_runs,
     remove_project_env_var, remove_project_source, remove_project_trusted_host,
     resume_project_intake, save_project_completion_states, save_project_intakes,
