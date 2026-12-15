@@ -79,6 +79,12 @@ pub(super) fn completed(
         Operation::Shell => {
             result["stdout"] = json!(capture.stdout);
             result["stderr"] = json!(capture.stderr);
+            let prefix = format!("{}.artifacts.", work.invoke_id);
+            for (key, version) in output.outputs {
+                if let Some(name) = key.strip_prefix(&prefix) {
+                    result["artifacts"][name] = Value::String(version);
+                }
+            }
         }
         Operation::Gate => {
             result["choice"] = json!(

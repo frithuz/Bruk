@@ -2,6 +2,7 @@
 //! The projection supplies diagrams and preflight. Only the interpreter
 //! selects transitions. The host owns side effects and checkpoint storage.
 
+pub mod artifacts;
 pub mod catalog;
 pub mod chart;
 pub mod definitions;

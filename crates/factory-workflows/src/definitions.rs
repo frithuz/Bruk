@@ -825,6 +825,8 @@ pub struct ShellCommandStepDef {
     pub id: String,
     pub name: String,
     pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<crate::artifacts::Artifacts>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// `false` says the command doesn't change the run's files (BRUK-175), so it can run in a

@@ -36,6 +36,8 @@ use factory_types::{
 use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
 
+mod artifacts;
+pub use artifacts::ArtifactVersion;
 mod audit;
 mod delivery;
 pub use audit::AuditStatus;
@@ -312,11 +314,14 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_workflow_journals,
     ProjectDatabase::keep_audit_records,
     ProjectDatabase::keep_personal_audit_preferences,
+    ProjectDatabase::keep_workflow_artifacts,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("{0}")]
+    Artifact(&'static str),
     #[error("Workflow audit evidence: {0}")]
     Audit(&'static str),
     #[error("workflow recovery: {0}")]
@@ -426,6 +431,11 @@ impl ProjectDatabase {
             audit_failures: Default::default(),
         };
         db.init_schema()?;
+        if db.schema_version()? == SCHEMA_MIGRATIONS.len() as i64
+            && db.clean_incomplete_artifacts().is_err()
+        {
+            log::warn!(target: "bruk::storage", "db.artifact_cleanup_deferred");
+        }
         db.ensure_unique_project_names()?;
         db.retire_openrouter_secrets()?;
         log::info!("db.open path={}", path.display());

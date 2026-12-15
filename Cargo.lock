@@ -2051,6 +2051,7 @@ dependencies = [
 name = "factory-workflow-runtime"
 version = "0.0.0"
 dependencies = [
+ "cap-primitives",
  "factory-module-api",
  "factory-types",
  "factory-workflows",

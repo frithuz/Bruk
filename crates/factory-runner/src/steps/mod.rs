@@ -21,6 +21,7 @@ use crate::{RunControlHandle, RunnerError, RunnerEvent, WorkflowRunRequest, git:
 
 mod agent;
 mod approval_gate;
+mod artifacts;
 mod audit;
 
 mod issue;
@@ -42,7 +43,7 @@ pub(crate) trait Step {
 /// What every step of a run runs with.
 pub(crate) struct StepEnv<'a> {
     pub(crate) request: &'a WorkflowRunRequest,
-    pub(crate) audit_store: Option<std::sync::Arc<dyn factory_workflow_runtime::journal::Store>>,
+    pub(crate) store: Option<std::sync::Arc<dyn factory_workflow_runtime::journal::Store>>,
     pub(crate) telemetry: Option<Context>,
     pub(crate) waited_ns: u64,
     /// The `PATH` the run's shell steps, agents and module steps get, read once
@@ -110,7 +111,7 @@ impl<'a> StepEnv<'a> {
     /// counts what it uses from nothing. [`Self::absorb`] takes back what it found.
     pub(crate) fn fork(&self, control: RunControlHandle) -> StepEnv<'a> {
         StepEnv {
-            audit_store: self.audit_store.clone(),
+            store: self.store.clone(),
             telemetry: None,
             waited_ns: 0,
             request: self.request,

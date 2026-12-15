@@ -47,7 +47,7 @@ fn controlled(
     let (tx, events) = mpsc::channel();
     let (live, rx) = mpsc::channel();
     let env = StepEnv {
-        audit_store: None,
+        store: None,
         telemetry: None,
         waited_ns: 0,
         request: &request,

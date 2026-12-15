@@ -187,6 +187,14 @@ impl Descriptor {
         }
         match &self.operation {
             Operation::Shell => {
+                if let Some(value) = values.get("artifacts") {
+                    let spec: crate::artifacts::Artifacts = serde_json::from_value(value.clone())
+                        .map_err(
+                        |_| "/artifacts: expected named outputs with path and media_type",
+                    )?;
+                    spec.output()
+                        .map_err(|e| format!("/artifacts/outputs: {e}"))?;
+                }
                 if let Some(env) = values.get("env") {
                     for (name, value) in env.as_object().ok_or("/env: expected an object")? {
                         if !is_valid_env_name(name) || !value.is_string() {
@@ -381,8 +389,9 @@ impl Default for Registry {
                 ("command", Text, true, Command),
                 ("env", Json, false, Expression),
                 ("writes", Bool, false, Literal),
+                ("artifacts", Json, false, Literal),
             ],
-            &[("stdout", Text), ("stderr", Text)],
+            &[("stdout", Text), ("stderr", Text), ("artifacts", Json)],
         );
         add(
             "gate",

@@ -5,6 +5,7 @@
 //! ~/Bruk/
 //! ├── bruk.db           SQLite: projects, preferences, project settings, secrets, run history
 //! ├── projects/<name>/  Repositories Bruk cloned for you
+//! ├── artifacts/        Immutable workflow outputs, outside worktree and run cleanup
 //! ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
 //! ├── chats/<chat-id>/  Per-chat attachments and the chat's worktree
 //! └── modules/<id>/     Each module's own data, cache and scratch folders
@@ -43,6 +44,8 @@ pub const HOME_DATABASE_FILE: &str = "bruk.db";
 pub const HOME_PROJECTS_DIR: &str = "projects";
 /// Directory holding per-run step bundles and worktrees.
 pub const HOME_RUNS_DIR: &str = "runs";
+/// Versions of declared workflow outputs, created on first capture.
+pub const HOME_ARTIFACTS_DIR: &str = "artifacts";
 /// Directory holding one folder per chat (`chats/<chat id>/`): the files attached to its
 /// messages (`attachments/`) and, for a chat that works in a new worktree, that worktree
 /// (`worktree/`).
@@ -143,6 +146,10 @@ impl BrukHome {
 
     pub fn runs_dir(&self) -> PathBuf {
         self.root.join(HOME_RUNS_DIR)
+    }
+
+    pub fn artifacts_dir(&self) -> PathBuf {
+        self.root.join(HOME_ARTIFACTS_DIR)
     }
 
     /// Runtime directory for one workflow run (step bundles and its isolated worktree).

@@ -49,6 +49,20 @@ impl JournalStore {
 }
 
 impl Store for JournalStore {
+    fn capture_artifact(
+        &self,
+        artifact: factory_workflow_runtime::artifact::Capture<'_>,
+    ) -> Result<String, &'static str> {
+        self.db
+            .lock()
+            .map_err(|_| "Workflow storage is unavailable")?
+            .capture_artifact(self.project_id, artifact)
+            .map_err(|error| match error {
+                StorageError::Artifact(reason) => reason,
+                _ => "Cannot index artifact",
+            })
+    }
+
     fn captures_audit(&self) -> bool {
         true
     }

@@ -144,6 +144,15 @@ impl Request {
 /// The implementation must reject a stale revision, persist checkpoint and
 /// events together, and return success only after the transaction commits.
 pub trait Store: Send + Sync {
+    /// Return the durable version ID only after verifying the stored bytes.
+    /// Standalone execution without a profile cannot satisfy a declaration.
+    fn capture_artifact(
+        &self,
+        _artifact: crate::artifact::Capture<'_>,
+    ) -> Result<String, &'static str> {
+        Err("Local artifact storage is unavailable")
+    }
+
     /// In-memory execution and previews can omit host observations.
     fn captures_audit(&self) -> bool {
         false

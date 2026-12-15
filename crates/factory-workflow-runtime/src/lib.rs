@@ -1,6 +1,7 @@
 //! Live workflow execution and recovery from frozen definitions.
 //! The host supplies operation outcomes, time and durable journal storage.
 
+pub mod artifact;
 pub mod audit;
 pub mod checkpoint;
 pub mod execution;

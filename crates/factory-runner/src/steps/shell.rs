@@ -187,11 +187,21 @@ fn run_shell_step(
         None => command,
     };
     let audit = input.audit(env);
-    if let Some(audit) = &audit {
-        audit.record(super::revision::capture(
-            env,
-            Observation::new("shell.dispatch", "shell", "unknown"),
-        ))?;
+    let mut area = step
+        .artifacts
+        .as_ref()
+        .map(super::artifacts::OutputArea::new)
+        .transpose()?;
+    let mut command = command;
+    if audit.is_some() || area.is_some() {
+        let dispatch =
+            super::revision::capture(env, Observation::new("shell.dispatch", "shell", "unknown"));
+        if let Some(area) = &mut area {
+            command = area.prepare(env, command, &dispatch);
+        }
+        if let Some(audit) = &audit {
+            audit.record(dispatch)?;
+        }
     }
     let result = match (&audit, super::publication::script(&rendered_cmd)) {
         (Some(audit), Some(script)) if !run_branch.is_empty() => {
@@ -218,7 +228,7 @@ fn run_shell_step(
             step.id,
         );
     }
-    let duration_ms = started.elapsed().as_millis() as u64;
+    let mut duration_ms = started.elapsed().as_millis() as u64;
     let stdout_lines = output_lines(&output.stdout);
     let stderr_lines = output_lines(&output.stderr);
 
@@ -288,11 +298,20 @@ fn run_shell_step(
         }
         audit.record(super::revision::capture(env, fact))?;
     }
-    let outputs = step_outputs(&step.id, exit_code, &stdout_str, &stderr_str, &combined);
+    let mut outputs = step_outputs(&step.id, exit_code, &stdout_str, &stderr_str, &combined);
+    let artifact = area
+        .map(|area| {
+            let result = area.capture(env, input);
+            duration_ms = started.elapsed().as_millis() as u64;
+            result
+        })
+        .transpose();
     emit_live_diffs(env);
 
     let step_status = if env.control.is_stopped() {
         RunStepStatus::Stopped
+    } else if artifact.is_err() {
+        RunStepStatus::Failed
     } else {
         RunStepStatus::Done
     };
@@ -301,7 +320,10 @@ fn run_shell_step(
         node_path: node_path.clone(),
         status: step_status,
         duration_ms,
-        output_preview: truncate_for_prompt(&combined, 240),
+        output_preview: match &artifact {
+            Err(error) => error.to_string(),
+            _ => truncate_for_prompt(&combined, 240),
+        },
         tokens_used: 0,
         cost_micros: 0,
         cost_is_estimate: false,
@@ -320,6 +342,9 @@ fn run_shell_step(
 
     if env.control.is_stopped() {
         return Err(RunnerError::Stopped);
+    }
+    if let Some((key, version)) = artifact? {
+        outputs.insert(key, version);
     }
     Ok(StepOutput {
         capture: StepOutputCapture {

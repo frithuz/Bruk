@@ -21,7 +21,7 @@ pub(super) struct Audit {
 
 impl StepInput<'_> {
     pub(super) fn audit(&self, env: &StepEnv<'_>) -> Option<Audit> {
-        let store = env.audit_store.clone()?;
+        let store = env.store.clone().filter(|store| store.captures_audit())?;
         let (work, dispatch) = self.machine?;
         let mut fields = BTreeMap::from([
             ("operation_id", dispatch.id.to_string()),

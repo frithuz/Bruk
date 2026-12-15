@@ -206,3 +206,33 @@ fn process_environment_binds_typed_results_once() {
         json!({"N":"7","EMPTY":"","TEXT":"{{ inputs.password }}","META":r#"{"x":1}"#})
     );
 }
+
+#[test]
+fn shell_artifact_paths_are_bounded_literal_file_names() {
+    let registry = Registry::default();
+    let shell = registry.resolve("bruk.shell").unwrap();
+    let mut input = json!({"command":"true","artifacts":{"outputs":{"report":{
+        "path":"report.xml","media_type":"application/xml"
+    }}}});
+    shell.validate(&input, &BTreeSet::new()).unwrap();
+    for path in [
+        "",
+        ".",
+        "..",
+        "../private",
+        "/private",
+        "x/y",
+        r"x\y",
+        "x/",
+        "{{ inputs.file }}",
+    ] {
+        input["artifacts"]["outputs"]["report"]["path"] = json!(path);
+        let err = shell.validate(&input, &BTreeSet::new()).unwrap_err();
+        assert!(!err.contains("private"));
+    }
+    input["artifacts"]["outputs"]["report"]["path"] = json!("report.xml");
+    for limit in [0, crate::artifacts::MAX_BYTES + 1] {
+        input["artifacts"]["outputs"]["report"]["max_bytes"] = json!(limit);
+        assert!(shell.validate(&input, &BTreeSet::new()).is_err());
+    }
+}
