@@ -149,8 +149,18 @@ pub trait Store: Send + Sync {
         false
     }
 
+    /// A new launch could fail before the very first checkpoint (e.g.
+    /// on input validation). An existing checkpoint always takes priority.
+    fn launch_failed(&self, _run: &str, _digest: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Persist a fact observed between machine boundaries (e.g. a push).
-    fn observe(&self, _run_id: &str, _observation: &crate::audit::Observation) -> Result<(), String> {
+    fn observe(
+        &self,
+        _run_id: &str,
+        _observation: &crate::audit::Observation,
+    ) -> Result<(), String> {
         Ok(())
     }
 

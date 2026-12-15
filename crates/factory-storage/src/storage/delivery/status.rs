@@ -111,6 +111,17 @@ impl ProjectDatabase {
              AND (gap IS NOT NULL OR count!=(SELECT COUNT(*) FROM audit_events e WHERE e.run_id=r.run_id))",
             [project], |r| r.get(0),
         )?;
+        for id in self.audit_failures.borrow().iter() {
+            if project.is_none()
+                || self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE id=?1 AND project_id=?2)",
+                    params![id, project],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(Some("Local audit writes failed during this session. Check storage and export available evidence before deleting local records.".into()));
+            }
+        }
         if pending == 0 && gaps == 0 {
             return Ok(None);
         }

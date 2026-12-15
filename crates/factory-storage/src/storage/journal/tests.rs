@@ -683,8 +683,14 @@ fn audit_enrollment_delivers_the_exact_signed_file_records_after_restart() {
     let db = ProjectDatabase::open(&path).unwrap();
     db.record_audit(
         "run",
-        &action("pr.create", "confirmed")
-            .actor(Actor::new("publisher", "53", "github.com", "authenticated"))
+        &action("pr.create.result", "confirmed")
+            .actor(Actor::new(
+                "publisher",
+                "53",
+                "gh.api.user",
+                "authenticated",
+            ))
+            .field("publisher_host", "github.com")
             .field("pr_head", &candidate)
             .field("pull_request", "65"),
     )
@@ -716,4 +722,94 @@ fn audit_enrollment_delivers_the_exact_signed_file_records_after_restart() {
     );
     assert_eq!(receiver.collect(&db), signed);
     assert!(receiver.collect(&db).is_empty());
+}
+
+#[test]
+fn audit_failed_preflight_is_sealed_once_and_full_storage_is_visible() {
+    let db = ProjectDatabase::open_in_memory().unwrap();
+    let project = db
+        .register_project("api", "/work/api", "main", "")
+        .unwrap()
+        .id;
+    let store =
+        JournalStore::new(Arc::new(Mutex::new(db)), project).with_initial(initial_run(project));
+    store
+        .db
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch("PRAGMA query_only=ON")
+        .unwrap();
+    assert!(store.launch_failed("run", "digest").is_err());
+    {
+        let db = store.db.lock().unwrap();
+        assert!(db.audit_status("run").unwrap().problem);
+        db.conn.execute_batch("PRAGMA query_only=OFF").unwrap();
+    }
+    store.launch_failed("run", "digest").unwrap();
+    store.launch_failed("run", "digest").unwrap();
+    let db = store.db.lock().unwrap();
+    let (manifest, _, events) = unpack(&db.audit_export("run").unwrap());
+    assert_eq!(manifest["state"], "incomplete");
+    assert_eq!(manifest["outcome"], "failed");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["fields"]["workflow_digest"], "digest");
+    assert_eq!(
+        db.get_workflow_run_by_id("run").unwrap().unwrap().status,
+        factory_workflows::RunExecutionState::Failed
+    );
+    assert!(!db.has_workflow_journal("run").unwrap());
+}
+
+#[test]
+fn audit_missing_or_modified_storage_cannot_be_repackaged_as_complete() {
+    let db = ProjectDatabase::open_in_memory().unwrap();
+    let project = db
+        .register_project("api", "/work/api", "main", "")
+        .unwrap()
+        .id;
+    let store = JournalStore::new(Arc::new(Mutex::new(db)), project);
+    let session = launch();
+    let host = HostState::default();
+    let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    let work = &session.execution.pending()[0];
+    {
+        let db = store.db.lock().unwrap();
+        let (manifest, _, _) = unpack(&db.audit_export("run").unwrap());
+        assert_eq!(manifest["state"], "open");
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_record BEFORE INSERT ON audit_events
+            BEGIN SELECT RAISE(ABORT,'out of space'); END",
+            )
+            .unwrap();
+    }
+    assert!(
+        journal
+            .dispatch(
+                &session,
+                &host,
+                &work.id,
+                Destination::local(work).unwrap(),
+                &store,
+                &[]
+            )
+            .is_err()
+    );
+    let db = store.db.lock().unwrap();
+    assert_eq!(db.workflow_journal_revision(project, "run").unwrap(), 1);
+    assert!(db.audit_status("run").unwrap().problem);
+    db.conn
+        .execute_batch(
+            "DROP TRIGGER fail_record;
+        DELETE FROM audit_events WHERE seq=1;
+        UPDATE audit_events SET signed='SECRET inserted after signing' WHERE seq=2;",
+        )
+        .unwrap();
+    let bytes = db.audit_export("run").unwrap();
+    let (manifest, signed, _) = unpack(&bytes);
+    assert_eq!(manifest["state"], "incomplete");
+    assert_eq!(manifest["expected_count"], 3);
+    assert_eq!(signed.len(), 1);
+    assert!(!String::from_utf8_lossy(&bytes).contains("SECRET"));
 }

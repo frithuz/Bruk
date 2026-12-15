@@ -25,7 +25,14 @@ pub(super) fn spawn_with_control(
             let _modules = request.agent_modules.clone();
             let run_id = request.run_id.clone();
             let _run = factory_logging::Interval::run(&run_id);
+            let initial = (!resumed && launch.store.captures_audit())
+                .then(|| (launch.store.clone(), launch.frozen.digest.clone()));
             if let Err(message) = execute(request, launch, worker.clone(), &tx, &mut trace) {
+                if let Some((store, digest)) = initial
+                    && store.launch_failed(&run_id, &digest).is_err()
+                {
+                    log::error!(target: "bruk::workflow", "audit.launch_write_failed");
+                }
                 if worker.is_interrupted() {
                     trace.suspend(End::Interrupted);
                 } else if resumed {

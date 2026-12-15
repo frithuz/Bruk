@@ -11,7 +11,63 @@ use factory_workflows::{
 };
 use serde_json::Value;
 
+impl Trigger {
+    fn name(&self) -> &str {
+        if self.source.is_empty() {
+            "manual"
+        } else {
+            &self.source
+        }
+    }
+}
+
 impl ProjectDatabase {
+    pub(in crate::storage) fn audit_failed_launch(
+        &self,
+        initial: &PersistedWorkflowRun,
+        digest: &str,
+        trigger: &Trigger,
+    ) -> Result<(), StorageError> {
+        let id = &initial.id;
+        self.in_transaction(|| {
+            if self.has_workflow_journal(id)? || self.audit_position(id)?.is_some() {
+                return Ok(());
+            }
+            let mut failed = initial.clone();
+            failed.status = factory_workflows::RunExecutionState::Failed;
+            failed.view.execution_state = failed.status;
+            failed.finished_at = Some(factory_types::current_unix_seconds());
+            self.save_workflow_run(&failed)?;
+            self.conn.execute(
+                "INSERT INTO audit_runs(run_id,project_id,head) VALUES(?1,?2,?3)",
+                params![id, initial.project_id as i64, GENESIS],
+            )?;
+            let mut writer = Writer::open(self, id, initial.project_id)?;
+            let mut fact = Observation::new("run.start", "workflow", "failed")
+                .actor(trigger.actor.clone().unwrap_or_else(Actor::local))
+                .field("trigger", trigger.name())
+                .field("workflow_id", &initial.workflow_id)
+                .field("workflow_digest", digest);
+            if let Some(key) = &initial.work_key {
+                fact = fact
+                    .field("tracker", key.source_id.as_str())
+                    .field("work_kind", key.kind.as_str())
+                    .field("work_number", key.number.to_string());
+            }
+            if let Some(requester) = &trigger.requester {
+                writer.append(
+                    &Observation::new("issue.requester", "work_item", "observed")
+                        .actor(requester.clone()),
+                    None,
+                )?;
+            }
+            writer.state = "sealed".into();
+            writer.outcome = Some("failed".into());
+            writer.append(&fact, Some("start"))
+        })
+        .inspect_err(|_| self.audit_failed(id))
+    }
+
     pub(in crate::storage) fn journal_evidence(
         &self,
         project: ProjectId,
@@ -42,14 +98,7 @@ impl ProjectDatabase {
         if first {
             let mut start = Observation::new("run.start", "workflow", "confirmed")
                 .actor(actor)
-                .field(
-                    "trigger",
-                    if trigger.source.is_empty() {
-                        "manual"
-                    } else {
-                        &trigger.source
-                    },
-                )
+                .field("trigger", trigger.name())
                 .field("workflow_id", &checkpoint.frozen().workflow.canonical_id)
                 .field("workflow_digest", &checkpoint.frozen().digest);
             if let Some(base) = &host.diff_base_commit {
@@ -246,11 +295,13 @@ impl Context<'_> {
             let previous = self
                 .prior
                 .and_then(|p| p.issued().iter().find(|r| r.work == req.work));
-            if previous.is_none() {
-                writer.db.conn.execute(
+            // Seed the index when an older version left work in flight.
+            // Do not retroactively assert that we observed its dispatch.
+            writer.db.conn.execute(
                     "INSERT INTO audit_dispatches(run_id,attempt,operation,active) VALUES(?1,?2,?3,1)
                      ON CONFLICT(run_id,attempt) DO UPDATE SET operation=excluded.operation, active=1",
                     params![writer.id,req.work.attempt,req.operation_id().to_string()])?;
+            if previous.is_none() {
                 let mut event = Observation::new("operation.dispatch", "step", "unknown")
                     .field("provider", req.destination.provider())
                     .field("target_hint", req.destination.target_hint());
@@ -291,6 +342,15 @@ impl Context<'_> {
         };
         // A held answer can later appear in the completed visit. Keep
         // the first decision, including its original account and clock.
+        if self.prior.is_some_and(|p| {
+            let host = p.checkpoint().host();
+            host.gate_answers.contains_key(&gate)
+                || host.buffered.iter().any(|(id, _)| id == &work.id)
+        }) {
+            // Never assign an answer made before upgrading to the account
+            // that happens to be running recovery now.
+            return Ok(());
+        }
         let fact = Observation::new("gate.answer", "gate", "confirmed")
             .actor(Actor::local())
             .field("gate_id", &gate)

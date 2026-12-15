@@ -1,7 +1,7 @@
 //! The local journal and the evidence outbox share one SQLite commit.
 //! Only host-selected facts enter the signed stream. In particular this
 //! module never serializes a journal, runner event, tool request or view.
-use super::{ProjectDatabase, ProjectId, StorageError, delivery};
+use super::{PersistedWorkflowRun, ProjectDatabase, ProjectId, StorageError, delivery};
 use factory_types::current_unix_millis;
 use factory_workflow_runtime::audit::{Actor, Observation, sha256};
 use rusqlite::{OptionalExtension, params};
@@ -86,10 +86,17 @@ impl ProjectDatabase {
                 }
                 Ok(AuditStatus { count, summary, available: count > 0, problem })
             }).optional()?;
-        Ok(status.unwrap_or_else(|| AuditStatus {
+        let mut status = status.unwrap_or_else(|| AuditStatus {
             summary: "No recorded evidence. Historical coverage is unknown.".into(),
             ..Default::default()
-        }))
+        });
+        if self.audit_failures.borrow().contains(id) {
+            status.problem = true;
+            status
+                .summary
+                .push_str(" · Local evidence write failed. Check free space.");
+        }
+        Ok(status)
     }
 
     /// Actions between checkpoints use their own short transaction.
@@ -100,6 +107,9 @@ impl ProjectDatabase {
                 return Err(StorageError::Audit("Run has no evidence record"));
             };
             if state == "sealed" {
+                if observation.fields.contains_key("attempt") {
+                    return Err(StorageError::Journal("The run is sealed".into()));
+                }
                 // A failed step can be explicitly retried. Record that request
                 // with the accepted re-open, never for a stale UI action.
                 return Ok(());
@@ -124,11 +134,14 @@ impl ProjectDatabase {
         // A full disk may also reject the gap marker. The original error
         // must still reach the caller and the diagnostic contains no data.
         log::error!(target: "bruk::storage", "audit.local_write_failed");
-        let _ = self.conn.execute(
+        if !matches!(self.conn.execute(
             "UPDATE audit_runs SET gap='Local evidence write failed. Coverage may be incomplete.'
              WHERE run_id=?1 AND state!='sealed'",
             [id],
-        );
+        ), Ok(1))
+        {
+            self.audit_failures.borrow_mut().insert(id.to_owned());
+        }
     }
 
     fn audit_position(
@@ -191,6 +204,9 @@ impl<'a> Writer<'a> {
             head,
             count,
         };
+        if db.audit_failures.borrow().contains(id) {
+            writer.gap("A local write failed. Coverage may be incomplete.")?;
+        }
         let current = &writer.settings;
         if count == 0 || config != current.version || problem != current.problem {
             let mut fact = Observation::new(

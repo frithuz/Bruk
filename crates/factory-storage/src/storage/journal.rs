@@ -53,6 +53,21 @@ impl Store for JournalStore {
         true
     }
 
+    fn launch_failed(&self, id: &str, digest: &str) -> Result<(), String> {
+        let Some(initial) = self
+            .initial
+            .as_deref()
+            .filter(|r| r.id == id && r.project_id == self.project_id)
+        else {
+            return Ok(());
+        };
+        self.db
+            .lock()
+            .map_err(|_| "Workflow storage is unavailable")?
+            .audit_failed_launch(initial, digest, &self.trigger)
+            .map_err(|e| e.diagnostic())
+    }
+
     fn observe(&self, run_id: &str, observation: &Observation) -> Result<(), String> {
         self.db
             .lock()

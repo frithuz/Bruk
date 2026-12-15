@@ -80,6 +80,11 @@ impl ProjectDatabase {
                 .to_vec(),
                 gaps: gap.into_iter().collect(),
             };
+            if self.audit_failures.borrow().contains(id) && manifest.gaps.is_empty() {
+                manifest
+                    .gaps
+                    .push("A local write failed. Coverage may be incomplete.".into());
+            }
             let mut records = Vec::new();
             let mut previous = GENESIS.to_owned();
             let mut stmt = self
@@ -150,9 +155,18 @@ impl ProjectDatabase {
         {
             return Err(StorageError::Audit("The preview changed. Export again."));
         }
-        if self.path() == Some(path) {
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            || self.path().is_some_and(|db| {
+                db == path
+                    || db
+                        .canonicalize()
+                        .is_ok_and(|p| path.canonicalize().as_ref().ok() == Some(&p))
+            })
+        {
             return Err(StorageError::Audit(
-                "Choose a different file from the open database.",
+                "Choose a JSON file separate from the open database.",
             ));
         }
         let save = || -> std::io::Result<()> {

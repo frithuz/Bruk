@@ -380,6 +380,7 @@ pub struct ProjectDatabase {
     conn: Connection,
     audit_key: std::sync::OnceLock<audit::Key>,
     audit_keychain: bool,
+    audit_failures: std::cell::RefCell<BTreeSet<String>>,
     path: Option<PathBuf>,
     // Background saves may outlive the view. Retain ownership until SQLite closes.
     profile: Option<factory_config::profile::Profile>,
@@ -419,6 +420,7 @@ impl ProjectDatabase {
             profile: None,
             audit_key: Default::default(),
             audit_keychain: false,
+            audit_failures: Default::default(),
         };
         db.init_schema()?;
         db.ensure_unique_project_names()?;
@@ -436,6 +438,7 @@ impl ProjectDatabase {
             profile: None,
             audit_key: Default::default(),
             audit_keychain: false,
+            audit_failures: Default::default(),
         };
         db.init_schema()?;
         db.ensure_unique_project_names()?;
@@ -4967,6 +4970,7 @@ mod tests {
             profile: None,
             audit_key: Default::default(),
             audit_keychain: false,
+            audit_failures: Default::default(),
         };
 
         assert!(
