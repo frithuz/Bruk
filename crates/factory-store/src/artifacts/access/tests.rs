@@ -466,4 +466,5 @@ fn changed_destination_scope_and_revocation_cannot_redirect_an_existing_job() {
     assert!(f.events.try_recv().is_err());
 }
 
+mod links;
 mod transfers;

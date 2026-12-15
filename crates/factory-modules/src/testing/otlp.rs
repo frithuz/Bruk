@@ -12,16 +12,16 @@ use serde_json::Value;
 
 use crate::{
     ModuleHostConfig,
-    http::{HttpTransport, TransportResponse},
+    http::{HttpTransport, TransportResponse, UreqTransport},
 };
 
-pub(crate) struct Post {
+pub struct Post {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub body: Value,
 }
 
-struct Collector(mpsc::Sender<Post>);
+struct Collector(mpsc::Sender<Post>, Option<(String, UreqTransport)>);
 
 impl HttpTransport for Collector {
     fn send(
@@ -30,10 +30,20 @@ impl HttpTransport for Collector {
         url: &str,
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
-        _: Option<Duration>,
+        timeout: Option<Duration>,
     ) -> Result<TransportResponse, HttpError> {
+        if let Some((prefix, client)) = &self.1
+            && url.starts_with(prefix)
+        {
+            return client.send(method, url, headers, body, timeout);
+        }
         assert_eq!(method, HttpMethod::Post);
-        assert_eq!(headers["content-type"], "application/json");
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("content-type")
+                    && value == "application/json")
+        );
         self.0
             .send(Post {
                 url: url.into(),
@@ -52,20 +62,33 @@ impl HttpTransport for Collector {
 /// One receiver across all the hosts a test opens, including after recovery.
 pub struct OtlpReceiver {
     transport: Arc<Collector>,
-    pub(crate) requests: mpsc::Receiver<Post>,
+    pub requests: mpsc::Receiver<Post>,
 }
 
 impl Default for OtlpReceiver {
     fn default() -> Self {
         let (tx, requests) = mpsc::channel();
         Self {
-            transport: Arc::new(Collector(tx)),
+            transport: Arc::new(Collector(tx, None)),
             requests,
         }
     }
 }
 
 impl OtlpReceiver {
+    /// Only the disposable loopback archive may use the actual HTTP client.
+    pub fn with_local_archive(address: std::net::SocketAddr) -> Self {
+        assert!(address.ip().is_loopback());
+        let (tx, requests) = mpsc::channel();
+        Self {
+            transport: Arc::new(Collector(
+                tx,
+                Some((format!("http://{address}/"), UreqTransport::new("test"))),
+            )),
+            requests,
+        }
+    }
+
     pub const TRACES: &str = "https://collector.invalid/v1/traces";
 
     #[must_use]

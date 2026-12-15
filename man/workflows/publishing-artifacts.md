@@ -34,6 +34,9 @@ media type and schema version. Bruk omits custom media labels it does not
 recognize. With separately approved workflow traces to the same module, you
 can also include producer, reviewer and consumer roles with opaque run and
 step IDs. Approving the archive never starts a telemetry subscription.
+For modules that support it, a separate choice lets the trace project
+receive object references. Review [Langfuse file links](../costs/langfuse.md#open-files-from-a-trace)
+before enabling them.
 
 Local filenames, paths, commands, notes, credentials, run configuration and
 machine details stay out of this inventory. An original file can contain any

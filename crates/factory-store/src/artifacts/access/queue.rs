@@ -26,6 +26,7 @@ pub(crate) fn watch(db: &Database, slot: ModuleHostSlot, start: HostStart, host:
         return;
     }
     let (tx, rx) = mpsc::sync_channel(1);
+    links::install(host, database.clone());
     let expected = Arc::downgrade(host);
     let current = slot.clone();
     let worker = std::thread::Builder::new()
@@ -162,5 +163,6 @@ fn drain(db: &Database, host: &ModuleHost) -> Result<bool, StorageError> {
         }
         database()?.finish_artifact_transfer(&item, progress, next)?;
     }
+    links::send_confirmed(db, host)?;
     Ok(waiting)
 }

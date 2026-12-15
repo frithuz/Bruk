@@ -577,7 +577,7 @@ struct Pane {
 /// ([`ModuleHost::module_settings_schema`]).
 /// Every call into a module may block; make them from worker threads, never the UI thread.
 pub struct ModuleHost {
-    pub(crate) artifact_grants: crate::artifacts::Grants,
+    pub(crate) artifact_grants: Arc<crate::artifacts::Grants>,
     pub telemetry: crate::telemetry::Telemetry,
     pub(crate) native: crate::native::Processes,
     pub(crate) registry: crate::native::Registry,
@@ -676,7 +676,7 @@ impl ModuleHost {
             bruk_mcp,
         });
         let mut host = Self {
-            artifact_grants: crate::artifacts::Grants::new(shared.settings.as_ref()),
+            artifact_grants: Arc::new(crate::artifacts::Grants::new(shared.settings.as_ref())),
             telemetry,
             native: Default::default(),
             registry: Default::default(),
@@ -1587,17 +1587,21 @@ impl ModuleHost {
         }
         let id = pane.ctx.module_id();
         let stored = self.shared.settings.load(id, SettingsScope::Global)?;
-        if self
+        let restore = self
             .entry(module)?
             .manifest
             .contributions
             .exporter
             .is_some()
-        {
-            self.telemetry.remove(module);
-        }
+            && self.telemetry.retire_exporter(module);
         self.invalidate_artifact_access(module);
-        self.save_settings_fields(id, SettingsScope::Global, &schema, stored, own)
+        let result = self.save_settings_fields(id, SettingsScope::Global, &schema, stored, own);
+        // Editing the archive must not silently turn off ordinary tracing.
+        // Restoration requires the same explicitly approved trace recipient.
+        if restore {
+            self.restore_exporter(module);
+        }
+        result
     }
 
     fn save_settings_fields(

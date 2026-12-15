@@ -123,3 +123,21 @@ producing, reviewing and consuming steps. Match `run_id` and
 A retry has a distinct execution reference. Use only the receipt for the
 exact version. File access confers no trace subscription and trace access
 confers no file reader.
+
+## Link to a workflow trace
+
+An in-process exporter implementing both contributions can return
+[`ArtifactLinks`](../../crates/factory-module-api/src/exporter.rs) from
+`exporter::Exporter::artifact_links`. This has a separate, per-project
+permission for the exact archive and trace destinations. The host supplies
+only the same module's confirmed content receipts and matching executions,
+outside the trace batch. Validate your receipt, version, digest and current
+destinations. Recheck cancellation and revocation just before sending.
+Keep object references out of shared telemetry records.
+
+Use `export_linked` for the original batch. If confirmation arrives after
+the host receives a positive trace acknowledgement, `attach` receives
+the original step's end time and opaque execution IDs. Send a single
+zero-duration child with a deterministic ID, without replaying the step
+or its usage. Return `Retry` only after an explicit refusal. Protocol 1.0
+executables continue to receive their existing requests unchanged.

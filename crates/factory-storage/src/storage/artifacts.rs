@@ -13,6 +13,8 @@ use std::{fs, io, io::Write, path::PathBuf};
 use uuid::Uuid;
 
 mod history;
+mod links;
+pub use links::ArtifactStepLink;
 mod retention;
 mod transfers;
 pub use history::{ArtifactAttempt, ArtifactOutcome, ArtifactReview};

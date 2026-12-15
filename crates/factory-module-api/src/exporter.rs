@@ -97,7 +97,43 @@ pub struct Link {
     pub session_id: Option<String>,
 }
 
+/// A confirmed content receipt and one matching execution, made available
+/// separately from the shared telemetry record. Only the originating module
+/// can interpret it. Check revocation again just before sending.
+pub struct ArtifactLink {
+    pub delivery: crate::artifact::Delivery,
+    pub receipt: crate::artifact::Receipt,
+    pub execution: crate::artifact::Execution,
+    pub end_ns: u64,
+    pub revoked: CancelToken,
+}
+
+/// Optional in-process extension for modules exporting both signals.
+/// No reader, private step identity or file data crosses this boundary.
+pub trait ArtifactLinks: Send + Sync {
+    fn export_linked(
+        &self,
+        ctx: &ModuleContext,
+        batch: &Batch,
+        links: &[&ArtifactLink],
+        cancel: &CancelToken,
+    ) -> Ack;
+
+    /// Only for a previously acknowledged step. Never replay its span.
+    fn attach(
+        &self,
+        ctx: &ModuleContext,
+        destination: &Destination,
+        resource: &Resource,
+        link: &ArtifactLink,
+        cancel: &CancelToken,
+    ) -> Ack;
+}
+
 pub trait Exporter: Send + Sync {
+    fn artifact_links(&self) -> Option<&dyn ArtifactLinks> {
+        None
+    }
     fn destination(&self, ctx: &ModuleContext) -> Result<Option<Destination>, ModuleError>;
     fn export(&self, ctx: &ModuleContext, batch: &Batch, cancel: &CancelToken) -> Ack;
     fn link(&self, _ctx: &ModuleContext, _target: &Link) -> Option<String> {

@@ -8,7 +8,9 @@ mod wire;
 use factory_module_api::{
     CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
     ModuleSettingsHandler, artifact,
-    exporter::{Ack, Batch, Contribution, Destination, Exporter, Link},
+    exporter::{
+        Ack, ArtifactLink, ArtifactLinks, Batch, Contribution, Destination, Exporter, Link,
+    },
     services::{HttpRequest, HttpResponse, SettingsScope},
     settings::SettingsMap,
     telemetry::SCHEMA_VERSION,
@@ -233,6 +235,10 @@ impl Connection {
 }
 
 impl Exporter for Langfuse {
+    fn artifact_links(&self) -> Option<&dyn ArtifactLinks> {
+        Some(self)
+    }
+
     fn link(&self, ctx: &ModuleContext, target: &Link) -> Option<String> {
         Connection::saved(ctx).ok()??.link(target)
     }
@@ -242,6 +248,18 @@ impl Exporter for Langfuse {
     }
 
     fn export(&self, ctx: &ModuleContext, batch: &Batch, cancel: &CancelToken) -> Ack {
+        self.export_linked(ctx, batch, &[], cancel)
+    }
+}
+
+impl ArtifactLinks for Langfuse {
+    fn export_linked(
+        &self,
+        ctx: &ModuleContext,
+        batch: &Batch,
+        links: &[&ArtifactLink],
+        cancel: &CancelToken,
+    ) -> Ack {
         let Ok(Some(connection)) = Connection::saved(ctx) else {
             return Ack::Rejected {};
         };
@@ -251,8 +269,69 @@ impl Exporter for Langfuse {
         {
             return Ack::Rejected {};
         }
-        let request = HttpRequest::post(&batch.destination.endpoint)
-            .with_json(&wire::encode(batch, &connection.environment));
+        let Ok(request) = connection.authorize(ctx, HttpRequest::post(&batch.destination.endpoint))
+        else {
+            return Ack::Unauthorized {};
+        };
+        let plain = || wire::encode(batch, &connection.environment);
+        let mut payload = plain();
+        if !links.is_empty()
+            && let Ok(Some(bucket)) = s3::Bucket::saved(ctx)
+        {
+            wire::add_links(&mut payload, &bucket, links);
+            let linked = request.clone().with_json(&payload);
+            // Recheck after credential access. A withdrawn approval or an
+            // oversized enrichment must not cost the user the ordinary trace.
+            if linked
+                .body
+                .as_ref()
+                .is_some_and(|body| body.len() <= factory_module_api::exporter::MAX_BYTES)
+                && s3::Bucket::saved(ctx).ok().flatten().as_ref() == Some(&bucket)
+                && Connection::saved(ctx).ok().flatten().as_ref() == Some(&connection)
+                && !cancel.is_cancelled()
+                && links.iter().all(|link| !link.revoked.is_cancelled())
+            {
+                return send(ctx, linked, cancel);
+            }
+            payload = plain();
+        }
+        connection.send(ctx, request.with_json(&payload), cancel)
+    }
+
+    fn attach(
+        &self,
+        ctx: &ModuleContext,
+        destination: &Destination,
+        resource: &factory_module_api::telemetry::Resource,
+        link: &ArtifactLink,
+        cancel: &CancelToken,
+    ) -> Ack {
+        let Ok(Some(connection)) = Connection::saved(ctx) else {
+            return Ack::Rejected {};
+        };
+        if cancel.is_cancelled() || connection.destination() != *destination {
+            return Ack::Rejected {};
+        }
+        let Ok(request) = connection.authorize(ctx, HttpRequest::post(&destination.endpoint))
+        else {
+            return Ack::Unauthorized {};
+        };
+        let Ok(Some(bucket)) = s3::Bucket::saved(ctx) else {
+            return Ack::Rejected {};
+        };
+        let Some(uri) = bucket.reference(link) else {
+            return Ack::Rejected {};
+        };
+        let payload = wire::attachment(resource, &connection.environment, link, &uri);
+        if link.revoked.is_cancelled() {
+            return Ack::Rejected {};
+        }
+        connection.send(ctx, request.with_json(&payload), cancel)
+    }
+}
+
+impl Connection {
+    fn send(&self, ctx: &ModuleContext, request: HttpRequest, cancel: &CancelToken) -> Ack {
         if request
             .body
             .as_ref()
@@ -260,20 +339,19 @@ impl Exporter for Langfuse {
         {
             return Ack::Rejected {};
         }
-        let Ok(request) = connection.authorize(ctx, request) else {
-            return Ack::Unauthorized {};
-        };
-        if cancel.is_cancelled()
-            || Connection::saved(ctx).ok().flatten().as_ref() != Some(&connection)
-        {
+        if cancel.is_cancelled() || Connection::saved(ctx).ok().flatten().as_ref() != Some(self) {
             return Ack::Rejected {};
         }
-        match ctx.http().send(request, cancel) {
-            Ok(reply) => acknowledge(reply),
-            // A lost response may mean the request was accepted. Langfuse
-            // v4 may count duplicates, so retry only explicit refusals.
-            Err(_) => Ack::Rejected {},
-        }
+        send(ctx, request, cancel)
+    }
+}
+
+fn send(ctx: &ModuleContext, request: HttpRequest, cancel: &CancelToken) -> Ack {
+    match ctx.http().send(request, cancel) {
+        Ok(reply) => acknowledge(reply),
+        // A lost response may mean the request was accepted. Langfuse
+        // v4 may count duplicates, so retry only explicit refusals.
+        Err(_) => Ack::Rejected {},
     }
 }
 

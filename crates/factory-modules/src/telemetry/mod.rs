@@ -12,7 +12,7 @@ pub use exporters::{Offer, endpoint_host};
 mod settings;
 pub use settings::SettingsPage;
 mod privacy;
-use crate::{clock::SharedClock, lock, log::ActiveRedactors};
+use crate::{artifacts::ArtifactStep, clock::SharedClock, lock, log::ActiveRedactors};
 pub use factory_module_api::telemetry::*;
 pub use privacy::{Capture, Grant};
 use sha2::{Digest, Sha256};
@@ -155,6 +155,14 @@ impl Telemetry {
         self.workflow_trace(module, |sub, queue| (sub.generation, queue.cancel.clone()))
     }
 
+    pub(crate) fn artifact_link_target(
+        &self,
+        module: &str,
+    ) -> Option<factory_module_api::exporter::Destination> {
+        self.workflow_trace(module, |_, queue| queue.link_destination.clone())
+            .flatten()
+    }
+
     pub(crate) fn workflow_trace_binding(&self, module: &str) -> Option<String> {
         self.workflow_trace(module, |sub, _| sub.fingerprint.clone())
     }
@@ -205,8 +213,13 @@ impl Telemetry {
         sink
     }
     pub fn remove(&self, name: &str) {
+        self.retire_exporter(name);
+    }
+    /// Report whether this exporter also supports artifact links. A chat-only
+    /// subscription still needs restoring after an archive settings change.
+    pub(crate) fn retire_exporter(&self, name: &str) -> bool {
         let retired = lock(&self.0.routes).sinks.remove(name);
-        drop(retired);
+        matches!(retired, Some(Subscription { sink: Sink::Queue(queue), .. }) if queue.link_destination.is_some())
     }
     pub fn enabled(&self) -> bool {
         !lock(&self.0.routes).sinks.is_empty()
@@ -297,6 +310,7 @@ impl Context {
                     + 1
             });
         Span {
+            step: None,
             launch: None,
             concurrency,
             parent: self,
@@ -310,7 +324,7 @@ impl Context {
                 .as_ref()
                 .is_none_or(|ids| ids.contains(&s.fingerprint))
     }
-    fn emit(&self, record: Record, concurrency: Option<u64>) {
+    fn emit(&self, record: Record, concurrency: Option<u64>, step: Option<&ArtifactStep>) {
         let routes = lock(&self.telemetry.0.routes);
         for subscription in routes.sinks.values() {
             if !self.permits(subscription) {
@@ -338,17 +352,17 @@ impl Context {
                     subscription.measure(data, concurrency);
                 }
                 if traces {
-                    subscription.send(approved)
+                    subscription.send(approved, step)
                 }
             }
         }
     }
 }
 impl Subscription {
-    fn send(&self, record: Record) {
+    fn send(&self, record: Record, step: Option<&ArtifactStep>) {
         match &self.sink {
             Sink::Recording(r) => lock(&r.0).push(record),
-            Sink::Queue(queue) => queue.send(record),
+            Sink::Queue(queue) => queue.send(record, step, &self.fingerprint),
         }
     }
 }
@@ -357,6 +371,7 @@ impl Subscription {
 /// another guard. An unexpected drop reports interruption, including unwind.
 #[derive(Debug)]
 pub struct Span {
+    step: Option<ArtifactStep>,
     launch: Option<native::Launch>,
     concurrency: Option<u64>,
     parent: Context,
@@ -374,6 +389,25 @@ impl Span {
         let data = self.data.as_mut().unwrap();
         data.context.span_id = id.clone();
         data.fields.step_execution_id = Some(id);
+    }
+
+    /// Private host lookup only. Never inherit this on a child operation.
+    pub fn bind_artifact_step(&mut self, project: u64, run: &str, attempt: &str) {
+        let data = self.data.as_ref().unwrap();
+        let t = &self.parent.telemetry;
+        if data.operation == Operation::Step
+            && data.area == Area::Workflow
+            && data.context.trace_id == t.opaque("run", run)
+            && data.context.span_id == t.step_execution_id(attempt)
+            && data.fields.run_id.as_ref() == Some(&data.context.trace_id)
+            && data.fields.step_execution_id.as_ref() == Some(&data.context.span_id)
+        {
+            self.step = Some(ArtifactStep {
+                project,
+                run: run.into(),
+                attempt: attempt.into(),
+            });
+        }
     }
 
     pub fn restrict_routes(&mut self, ids: Vec<String>) {
@@ -434,7 +468,16 @@ impl Span {
             data.end_ns = end_ns
                 .min(self.parent.telemetry.now_ns())
                 .max(data.start_ns);
-            self.parent.emit(Record::Trace(data), self.concurrency);
+            // A suspended gate can resume under this same attempt. Only the
+            // completed visit should acquire a file association.
+            let step = self.step.as_ref().filter(|_| {
+                !matches!(
+                    outcome,
+                    Outcome::Held | Outcome::Skipped | Outcome::Interrupted
+                )
+            });
+            self.parent
+                .emit(Record::Trace(data), self.concurrency, step);
         }
     }
 }

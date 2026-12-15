@@ -129,6 +129,22 @@ impl Bucket {
             .ok_or_else(|| ModuleError::denied("This S3 receipt does not match the approved file."))
     }
 
+    /// Never use a workflow-provided URI or even a key from an unchecked receipt.
+    pub(crate) fn reference(
+        &self,
+        link: &factory_module_api::exporter::ArtifactLink,
+    ) -> Option<String> {
+        if !self.enabled
+            || link.revoked.is_cancelled()
+            || !link.delivery.valid()
+            || link.delivery.destination != self.destination()
+        {
+            return None;
+        }
+        let object = self.confirmed_object(&link.delivery, &link.receipt).ok()?;
+        Some(format!("s3://{}/{}", object.bucket, object.key))
+    }
+
     fn publish(
         &self,
         client: &Client<'_>,

@@ -2,7 +2,12 @@
 //! cancellation token. A user change drops queued work. A normal quit allows a
 //! short drain shared by all routes, even when a module stops answering.
 use super::*;
-use crate::{HostError, ModuleHost, host::HostContext, http::HttpTransport};
+use crate::{
+    HostError, ModuleHost,
+    artifacts::{self, LinkPlan},
+    host::HostContext,
+    http::HttpTransport,
+};
 use factory_module_api::{
     CancelToken, ModuleError,
     exporter::{Ack, Batch, Destination, Exporter, MAX_BYTES},
@@ -36,9 +41,16 @@ fn dropped(status: &Status, count: usize, error: &'static str) {
     state.error = Some(error);
 }
 
+struct Queued {
+    record: Record,
+    step: Option<Box<(artifacts::Grant, ArtifactStep)>>,
+}
+
 pub(super) struct Queue {
+    pub(super) link_destination: Option<Destination>,
+    links: Option<(String, Arc<artifacts::Grants>)>,
     pub(super) receipts: Option<Arc<links::Receipts>>,
-    sender: Option<SyncSender<Record>>,
+    sender: Option<SyncSender<Queued>>,
     pub(super) cancel: CancelToken,
     status: Status,
     done: Receiver<()>,
@@ -47,6 +59,14 @@ impl Queue {
     fn new(worker: Worker) -> Result<Self, HostError> {
         let (sender, rx) = mpsc::sync_channel(CAPACITY);
         let (end, done) = mpsc::channel();
+        let links = match &worker.target {
+            Target::Module(module) => module
+                .links
+                .clone()
+                .map(|g| (module.offer.module.clone(), g)),
+            _ => None,
+        };
+        let link_destination = links.as_ref().map(|_| worker.destination.clone());
         let status = worker.status.clone();
         let receipts = worker.receipts.clone();
         let cancel = worker.cancel.clone();
@@ -59,15 +79,24 @@ impl Queue {
             .map_err(|_| ModuleError::other("Cannot start the telemetry worker."))?;
         Ok(Self {
             receipts,
+            link_destination,
+            links,
             sender: Some(sender),
             cancel,
             status,
             done,
         })
     }
-    pub(super) fn send(&self, record: Record) {
+    pub(super) fn send(&self, record: Record, step: Option<&ArtifactStep>, route: &str) {
+        // Capture the grant revision at emission. Never enqueue private
+        // identifiers for direct OTLP, recordings or other recipients.
+        let step = self.links.as_ref().and_then(|(module, grants)| {
+            let step = step?;
+            let grant = grants.link_grant(step.project, module, route)?;
+            Some(Box::new((grant, step.clone())))
+        });
         if let Some(tx) = &self.sender
-            && tx.try_send(record).is_err()
+            && tx.try_send(Queued { record, step }).is_err()
         {
             dropped(&self.status, 1, "Queue full. Check the receiver.")
         }
@@ -83,6 +112,7 @@ impl Drop for Queue {
 }
 
 struct ModuleRoute {
+    links: Option<Arc<artifacts::Grants>>,
     ctx: HostContext,
     handler: Arc<dyn Exporter>,
     offer: Offer,
@@ -105,7 +135,7 @@ struct Worker {
     status: Status,
 }
 impl Worker {
-    fn run(&self, rx: Receiver<Record>) {
+    fn run(&self, rx: Receiver<Queued>) {
         while let Ok(first) = rx.recv() {
             if self.cancel.is_cancelled() {
                 break;
@@ -118,7 +148,7 @@ impl Worker {
                 if self.cancel.is_cancelled() {
                     break;
                 }
-                let n = serde_json::to_vec(&next).map_or(MAX_BYTES, |b| b.len());
+                let n = serde_json::to_vec(&next.record).map_or(MAX_BYTES, |b| b.len());
                 if n > MAX_BYTES - 4096 {
                     dropped(&self.status, 1, "Record too large. Reduce content capture.");
                     break;
@@ -152,8 +182,26 @@ impl Worker {
             }));
         }
     }
-    fn deliver(&self, records: Vec<Record>) {
-        let count = records.len();
+    fn deliver(&self, queued: Vec<Queued>) {
+        let count = queued.len();
+        let mut records = Vec::with_capacity(count);
+        let mut links = Vec::new();
+        let mut delivered = Vec::new();
+        for item in queued {
+            if let Some(step) = item.step
+                && let Record::Trace(span) = &item.record
+                && let Target::Module(module) = &self.target
+                && let Some(grants) = &module.links
+            {
+                let LinkPlan {
+                    ready,
+                    delivered: pending,
+                } = grants.resolve(&step.0, &step.1, span.end_ns);
+                links.extend(ready);
+                delivered.extend(pending);
+            }
+            records.push(item.record);
+        }
         let batch = Batch {
             resource: self.resource.clone(),
             scope: SCOPE.into(),
@@ -165,13 +213,16 @@ impl Worker {
             if self.cancel.is_cancelled() {
                 return;
             }
-            let result =
-                catch_unwind(AssertUnwindSafe(|| self.attempt(&batch))).unwrap_or(Ack::Rejected {});
+            let result = catch_unwind(AssertUnwindSafe(|| self.attempt(&batch, &links)))
+                .unwrap_or(Ack::Rejected {});
             if self.cancel.is_cancelled() {
                 return;
             }
             match result {
                 Ack::Delivered {} => {
+                    for acknowledge in delivered {
+                        acknowledge();
+                    }
                     if let Some(receipts) = &self.receipts {
                         receipts.delivered(&batch);
                     }
@@ -216,7 +267,7 @@ impl Worker {
             return;
         }
     }
-    fn attempt(&self, batch: &Batch) -> Ack {
+    fn attempt(&self, batch: &Batch, links: &[artifacts::ConfirmedLink]) -> Ack {
         match &self.target {
             Target::Direct {
                 traces,
@@ -239,6 +290,16 @@ impl Worker {
                     || self.cancel.is_cancelled()
                 {
                     return Ack::Rejected {};
+                }
+                if !links.is_empty()
+                    && let Some(handler) = module.handler.artifact_links()
+                {
+                    let current: Vec<_> = links
+                        .iter()
+                        .map(|entry| &entry.link)
+                        .filter(|link| !link.revoked.is_cancelled())
+                        .collect();
+                    return handler.export_linked(&module.ctx, batch, &current, &self.cancel);
                 }
                 match module.handler.export(&module.ctx, batch, &self.cancel) {
                     Ack::Post { json }
@@ -402,7 +463,14 @@ impl ModuleHost {
             .as_ref()
             .and_then(|r| r.exporter.clone())
             .ok_or_else(invalid)?;
+        let links = (grant.traces
+            && entry.manifest.contributions.artifact_exporter.is_some()
+            && crate::host::guard("checking artifact links", || {
+                handler.artifact_links().is_some()
+            })?)
+        .then(|| self.artifact_grants.clone());
         let target = Target::Module(Box::new(ModuleRoute {
+            links,
             ctx: entry.ctx.clone(),
             handler,
             offer: offer.clone(),

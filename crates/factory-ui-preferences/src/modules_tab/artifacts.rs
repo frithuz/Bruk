@@ -111,7 +111,9 @@ fn choices(
     let review = &page.review;
     let module = &review.module;
     let approved = review.approved.as_ref().map(|g| g.scope());
-    let scope = signal(approved.unwrap_or_default());
+    let active = review.active_scope();
+    let paused = approved != active;
+    let scope = signal(active.unwrap_or_default());
     let mut body = view()
         .child(identity_row("Profile", &page.profile))
         .child(value_row("Project", page.project.clone(), false))
@@ -196,6 +198,17 @@ fn choices(
             .child(toggle("contents", "Include original file contents", |s| &mut s.contents))
             .child(muted_row("Files may include private text, agent replies or binary data. Bruk blocks known credential matches. It cannot identify all secrets or inspect what encoded data means."));
     }
+    if paused {
+        body = body.child(muted_row("File links paused. Check the trace destination and approve links again. File publishing has its own access."));
+    }
+    if let Some(target) = &review.link_target {
+        body = body
+            .child(card_divider())
+            .child(identity_row("Trace project", &target.project))
+            .child(identity_row("Trace endpoint", &target.endpoint))
+            .child(toggle("links", "Link confirmed files in workflow traces", |s| &mut s.links))
+            .child(muted_row("Requires original file contents. Trace viewers can see the destination and object keys. Those with read access can open the exact files produced, reviewed or used by each step."));
+    }
     body = body
         .child(toggle(
             "automatic",
@@ -229,6 +242,9 @@ fn choices(
             if s.executions {
                 fields.extend(["role", "opaque run and step IDs"]);
             }
+            if s.links {
+                fields.push("confirmed object references in this trace project");
+            }
             view()
                 .child(value_row("Preview", format!("{payload} · {when}"), false))
                 .child(value_row(
@@ -255,12 +271,16 @@ fn choices(
         })
         .test_id(&id(module, "artifact-approve"))
         .disabled(move || {
-            updating.get() || !scope.get().access().inventory || Some(scope.get()) == approved
+            let selected = scope.get();
+            updating.get()
+                || !selected.access().inventory
+                || (selected.links && !selected.contents)
+                || (!paused && Some(selected) == approved)
         }),
     );
     body.child(actions)
         .child(dynamic(move || {
-            (approved == Some(scope.get())).then(|| history(page.clone(), message))
+            (active == Some(scope.get())).then(|| history(page.clone(), message))
         }))
         .into_element()
 }

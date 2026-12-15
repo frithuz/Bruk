@@ -7,6 +7,7 @@ use factory_workflow_runtime::execution::{Execution, VisitResult};
 
 #[derive(Default)]
 pub(super) struct Trace {
+    project: u64,
     pub(super) state: Option<RunTrace>,
     root: Option<Span>,
     restoring: bool,
@@ -54,6 +55,7 @@ impl Trace {
             }),
         );
         Self {
+            project: request.project_id,
             state,
             restoring: previous.is_some(),
             preflight: Some(root.child(Op::Preflight)),
@@ -196,6 +198,15 @@ impl Trace {
             span.fields().attempt = attempt;
             span.fields().step_attempt = attempt;
             span.bind_step_attempt(&work.id.attempt);
+            if execution
+                .history()
+                .iter()
+                .rev()
+                .find(|visit| visit.work.id == work.id)
+                .is_some_and(|visit| visit.artifacts.is_some())
+            {
+                span.bind_artifact_step(self.project, &work.id.run_id, &work.id.attempt);
+            }
         }
         let action = step.as_ref().and_then(|s| {
             Some(s.child(match operation {

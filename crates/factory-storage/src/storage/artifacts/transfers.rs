@@ -12,7 +12,7 @@ type Recipients = dyn Fn(ProjectId, &str) -> Vec<ArtifactRecipient> + Send;
 pub(in crate::storage) struct Listener {
     pub(super) recipients: Box<Recipients>,
     pub(in crate::storage) removed: Box<dyn Fn(ProjectId) + Send>,
-    wake: SyncSender<()>,
+    pub(super) wake: SyncSender<()>,
     active: Option<Active>,
 }
 
@@ -266,7 +266,7 @@ impl ProjectDatabase {
         )?)
     }
 
-    fn read_artifact_transfers(
+    pub(super) fn read_artifact_transfers(
         &self,
         filter: &str,
         params: impl rusqlite::Params,

@@ -19,6 +19,9 @@ pub struct Scope {
     pub format: bool,
     pub executions: bool,
     pub contents: bool,
+    // Keep the serialization and binding of existing approvals unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub links: bool,
 }
 
 impl Scope {
@@ -55,9 +58,16 @@ pub struct Grant {
     // public ID at dispatch in that case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
+    // Pausing trace delivery must not pause independent file publishing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_binding: Option<String>,
 }
 
 impl Grant {
+    pub(super) fn permits_links(&self, route: &str) -> bool {
+        self.scope.links && self.scope.contents && self.link_binding.as_deref() == Some(route)
+    }
+
     /// Opaque, profile-specific commitment to this exact recipient and scope.
     pub fn binding(&self) -> &str {
         &self.binding
@@ -89,7 +99,8 @@ type Key = (u64, String);
 pub(crate) struct Grants {
     // No module calls or SQLite under this lock. The capture hook only
     // reads this snapshot. Workers check persistent state and the live offer.
-    live: Mutex<BTreeMap<Key, (Grant, CancelToken)>>,
+    pub(super) live: Mutex<BTreeMap<Key, (Grant, CancelToken)>>,
+    pub(super) resolver: std::sync::OnceLock<Box<super::links::Resolver>>,
     changes: Mutex<()>,
     pub(super) stopped: CancelToken,
 }
@@ -122,6 +133,7 @@ impl Grants {
             .collect();
         Self {
             live: Mutex::new(live),
+            resolver: Default::default(),
             changes: Mutex::default(),
             stopped: CancelToken::new(),
         }
@@ -135,6 +147,8 @@ pub struct Review {
     pub offer: Option<Offer>,
     pub approved: Option<Grant>,
     pub can_correlate: bool,
+    pub link_target: Option<factory_module_api::exporter::Destination>,
+    pub links_active: bool,
     pub project: u64,
     pub module: String,
     profile: String,
@@ -146,6 +160,13 @@ pub struct Review {
 impl Review {
     pub fn has_grant(&self) -> bool {
         self.previous.is_some()
+    }
+
+    /// A paused link does not withdraw the underlying file approval.
+    pub fn active_scope(&self) -> Option<Scope> {
+        let mut scope = self.approved.as_ref()?.scope();
+        scope.links &= self.links_active;
+        Some(scope)
     }
 }
 
@@ -180,14 +201,20 @@ impl ModuleHost {
             return Err(denied());
         }
         let entry = self.entry(&grant.module)?;
+        // An archive containing execution IDs requires live trace access.
+        // For links alone freeze the reviewed recipient and check it only
+        // when sending the reference, so publishing stays independent.
         let trace = if grant.scope.executions {
-            Some(
-                self.telemetry
-                    .workflow_trace_binding(&grant.module)
-                    .ok_or_else(denied)?,
-            )
+            let route = self
+                .telemetry
+                .workflow_trace_binding(&grant.module)
+                .ok_or_else(denied)?;
+            if grant.scope.links && !grant.permits_links(&route) {
+                return Err(denied());
+            }
+            Some(route)
         } else {
-            None
+            grant.link_binding.clone()
         };
         let binding = serde_json::to_string(&(
             self.artifact_profile(),
@@ -219,14 +246,23 @@ impl ModuleHost {
                 .is_some_and(|token| !token.is_cancelled())
         });
         let trace = self.telemetry.workflow_trace_binding(module);
+        let link_target = self.telemetry.artifact_link_target(module);
+        let revision = previous.as_ref().map(|g| g.revision.clone());
+        let approved = previous.filter(|g| {
+            offer.as_ref().is_some_and(|o| {
+                self.artifact_binding(g, o)
+                    .is_ok_and(|binding| g.binding == binding)
+            })
+        });
+        let links_active = link_target.is_some()
+            && approved
+                .as_ref()
+                .is_some_and(|g| trace.as_deref().is_some_and(|route| g.permits_links(route)));
         Ok(Review {
-            previous: previous.as_ref().map(|g| g.revision.clone()),
-            approved: previous.filter(|g| {
-                offer.as_ref().is_some_and(|o| {
-                    self.artifact_binding(g, o)
-                        .is_ok_and(|binding| g.binding == binding)
-                })
-            }),
+            link_target,
+            links_active,
+            previous: revision,
+            approved,
             offer,
             can_correlate: trace.is_some(),
             trace,
@@ -253,7 +289,12 @@ impl ModuleHost {
             if !scope.access().inventory
                 || (scope.contents && !offer.contribution.contents)
                 || self.artifact_offer(&review.module)?.as_ref() != Some(offer)
-                || (scope.executions
+                || (scope.links
+                    && (!scope.contents
+                        || review.link_target.is_none()
+                        || self.telemetry.artifact_link_target(&review.module)
+                            != review.link_target))
+                || ((scope.executions || scope.links)
                     && self.telemetry.workflow_trace_binding(&review.module) != review.trace)
             {
                 return Err(denied());
@@ -265,6 +306,11 @@ impl ModuleHost {
                 scope,
                 binding: String::new(),
                 destination: Some(offer.destination.id.clone()),
+                link_binding: if scope.links {
+                    Some(review.trace.clone().ok_or_else(denied)?)
+                } else {
+                    None
+                },
             };
             grant.binding = self.artifact_binding(&grant, offer)?;
             Some(grant)

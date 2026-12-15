@@ -430,3 +430,15 @@ fn managed_ancestry_replay() {
     );
     println!("OTLP {json}");
 }
+
+#[test]
+fn workflow_text_cannot_create_external_media_references() {
+    let mut batch = sample(100);
+    let Record::Trace(span) = &mut batch.records[0] else {
+        unreachable!()
+    };
+    span.fields.content.prompt = Some("![file](s3://unapproved/prompt.md)".into());
+    span.fields.content.reply = Some("S3://unapproved/reply.json".into());
+    let body = wire::encode(&batch, "test").to_string();
+    assert!(!body.contains("unapproved"));
+}

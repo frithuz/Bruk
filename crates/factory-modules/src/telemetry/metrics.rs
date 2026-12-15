@@ -38,20 +38,23 @@ impl Subscription {
         let model = self.labels.bounded(&f.reported_model);
         let point =
             |name: &str, unit: &str, aggregation: Aggregation, value: f64, kind: Option<&str>| {
-                self.send(Record::Metric(Metric {
-                    name: name.into(),
-                    unit: unit.into(),
-                    aggregation,
-                    value,
-                    start_ns: span.start_ns,
-                    end_ns: span.end_ns,
-                    operation: op,
-                    outcome: status,
-                    provider: provider.clone(),
-                    model: model.clone(),
-                    role: f.role,
-                    kind: kind.map(str::to_owned),
-                }));
+                self.send(
+                    Record::Metric(Metric {
+                        name: name.into(),
+                        unit: unit.into(),
+                        aggregation,
+                        value,
+                        start_ns: span.start_ns,
+                        end_ns: span.end_ns,
+                        operation: op,
+                        outcome: status,
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        role: f.role,
+                        kind: kind.map(str::to_owned),
+                    }),
+                    None,
+                );
             };
         // Each operation has its own denominator. Do not count a paused
         // segment, skipped step or background usage as a completed execution.

@@ -39,8 +39,8 @@ use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunVi
 mod artifacts;
 pub use artifacts::{
     ArchivedVersion, ArtifactAttempt, ArtifactOutcome, ArtifactProgress, ArtifactRecipient,
-    ArtifactRemoval, ArtifactReview, ArtifactTransfer, ArtifactUsage, ArtifactVersion,
-    MAX_PENDING_ARTIFACTS,
+    ArtifactRemoval, ArtifactReview, ArtifactStepLink, ArtifactTransfer, ArtifactUsage,
+    ArtifactVersion, MAX_PENDING_ARTIFACTS,
 };
 mod audit;
 mod delivery;
@@ -324,6 +324,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_artifact_export_fields,
     ProjectDatabase::keep_artifact_transfers,
     ProjectDatabase::keep_artifact_uncertainty,
+    ProjectDatabase::keep_artifact_links,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.

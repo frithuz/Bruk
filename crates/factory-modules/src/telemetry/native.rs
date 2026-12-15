@@ -430,7 +430,7 @@ impl Graph {
                     self.released
                         .insert(child.clone(), (root.clone(), auxiliary));
                     ready.push(child);
-                    parent.emit(Record::Trace(Box::new(span)), None);
+                    parent.emit(Record::Trace(Box::new(span)), None, None);
                 }
             }
         }

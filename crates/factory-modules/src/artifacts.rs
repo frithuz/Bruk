@@ -19,8 +19,10 @@ use std::{
 };
 
 mod grants;
+mod links;
 pub(crate) use grants::Grants;
 pub use grants::{Grant, Review, Scope};
+pub use links::{ArtifactStep, ConfirmedLink, LinkPlan};
 
 const DEADLINE: Duration = Duration::from_secs(120);
 

@@ -1,7 +1,8 @@
 //! Convert a borrowed, sanitized batch to the Langfuse v4 OTLP dialect.
 //! Never copy vendor attributes to Bruk's records or other destinations.
 use factory_module_api::{
-    exporter::Batch,
+    artifact::Role,
+    exporter::{ArtifactLink, Batch},
     telemetry::{Area, Confidence, Event, Operation as Op, Outcome, Record, Source, SpanData},
 };
 use serde_json::{Value, json};
@@ -170,10 +171,23 @@ fn observation(s: &SpanData, environment: &str) -> Value {
     let mut attrs = attributes(s, environment, s.operation, s.outcome, kind(s));
     usage(&mut attrs, s);
     let content = &s.fields.content;
-    if let Some(input) = content.prompt.as_ref().or(content.tool_input.as_ref()) {
+    // Langfuse resolves S3 URIs embedded even in ordinary input/output
+    // text. Only the module's verified metadata may request this access.
+    let safe = |v: &&String| !v.to_ascii_lowercase().contains("s3://");
+    if let Some(input) = content
+        .prompt
+        .as_ref()
+        .or(content.tool_input.as_ref())
+        .filter(safe)
+    {
         attrs.set("langfuse.observation.input", input);
     }
-    if let Some(output) = content.reply.as_ref().or(content.tool_output.as_ref()) {
+    if let Some(output) = content
+        .reply
+        .as_ref()
+        .or(content.tool_output.as_ref())
+        .filter(safe)
+    {
         attrs.set("langfuse.observation.output", output);
     }
     let mut span = json!({
@@ -237,11 +251,83 @@ pub(super) fn encode(batch: &Batch, environment: &str) -> Value {
             );
         }
     }
+    envelope(&batch.resource, spans)
+}
+
+fn envelope(resource: &factory_module_api::telemetry::Resource, spans: Vec<Value>) -> Value {
     json!({"resourceSpans":[{
         "resource":{"attributes":[
-            {"key":"service.name","value":{"stringValue":batch.resource.service_name}},
-            {"key":"service.version","value":{"stringValue":batch.resource.service_version}}
+            {"key":"service.name","value":{"stringValue":resource.service_name}},
+            {"key":"service.version","value":{"stringValue":resource.service_version}}
         ]},
-        "scopeSpans":[{"scope":{"name":batch.scope,"version":batch.resource.service_version},"spans":spans}]
+        "scopeSpans":[{"scope":{"name":factory_module_api::telemetry::SCOPE,"version":resource.service_version},"spans":spans}]
     }]})
+}
+
+fn role(link: &ArtifactLink) -> &'static str {
+    match link.execution.role {
+        Role::Producer => "produced",
+        Role::Reviewer => "reviewed",
+        Role::Consumer => "used",
+    }
+}
+
+pub(super) fn add_links(payload: &mut Value, bucket: &crate::s3::Bucket, links: &[&ArtifactLink]) {
+    for span in payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if span["name"] != Op::Step.as_str() {
+            continue;
+        }
+        let mut attrs = Attributes::default();
+        let mut counts = BTreeMap::new();
+        let mut versions = BTreeSet::new();
+        for link in links {
+            if link.execution.run_id == span["traceId"]
+                && link.execution.step_execution_id == span["spanId"]
+                && let Some(uri) = bucket.reference(link)
+                && versions.insert(&link.delivery.manifest.version_id)
+            {
+                let role = role(link);
+                let index = counts.entry(role).or_insert(0);
+                *index += 1;
+                attrs.metadata(&format!("artifact_{role}_{index}"), uri);
+            }
+        }
+        span["attributes"]
+            .as_array_mut()
+            .unwrap()
+            .extend(attrs.finish());
+    }
+}
+
+pub(super) fn attachment(
+    resource: &factory_module_api::telemetry::Resource,
+    environment: &str,
+    link: &ArtifactLink,
+    uri: &str,
+) -> Value {
+    let trace = &link.execution.run_id;
+    let parent = &link.execution.step_execution_id;
+    let version = &link.delivery.manifest.version_id;
+    let digest = Sha256::digest(format!("artifact:{trace}:{parent}:{version}"));
+    let id = format!("{digest:x}");
+    let mut attrs = Attributes::default();
+    attrs.set("langfuse.environment", environment);
+    attrs.set("langfuse.trace.name", Op::Run.as_str());
+    attrs.set("langfuse.trace.metadata.run_id", trace);
+    attrs.set("langfuse.observation.type", "event");
+    attrs.metadata("step_execution_id", parent);
+    attrs.metadata(&format!("artifact_{}_1", role(link)), uri);
+    // A late publication occupies no extra time and carries no accounting data.
+    let time = link.end_ns.to_string();
+    envelope(
+        resource,
+        vec![json!({
+            "traceId": trace, "spanId": &id[..16], "parentSpanId":parent, "kind":1,
+            "name":"workflow.artifact","flags":1,"attributes": attrs.finish(),
+            "startTimeUnixNano":time, "endTimeUnixNano":time, "status":{"code":1}
+        })],
+    )
 }

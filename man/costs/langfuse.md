@@ -101,6 +101,65 @@ Verification records what reached the bucket at delivery time. It cannot
 guarantee future availability. Revoking access or disabling publishing stops
 new sends and leaves remote copies under the bucket's rules.
 
+## Open files from a trace
+
+Linking starts off. A link reveals the bucket name, prefix, opaque object
+key, file extension and the step's relationship to the file. Anyone who
+can see the trace may see those details. Check who can open files through
+the project's storage integration before approving links.
+
+### Set up the viewer
+
+Ask the Langfuse project administrator to configure
+[External Media Storage](https://langfuse.com/docs/observability/features/multi-modality#external-s3-media).
+This requires Langfuse Cloud Enterprise or self-hosted Enterprise Edition.
+Each project has one such integration.
+
+1. In Langfuse, open **Project Settings › Integrations › External Media
+   Storage**. Choose Amazon S3 or compatible storage. Match the publishing
+   bucket, region and prefix. For compatible storage, enter the same service
+   endpoint and use path-style URLs if required.
+2. Provide a separate read-only key or, on AWS, an IAM role. Limit
+   `s3:GetObject` to the objects under the approved prefix, for example
+   `team/reviews/objects/*`. Keep the bucket private.
+3. In the bucket's CORS rules, allow the exact Langfuse browser origin to
+   use GET and HEAD with the Range header. Save the integration and choose
+   **Test** with a verified object's `s3://bucket/key` address. Check that
+   the browser can reach the storage service.
+4. Check the [supported extensions](https://langfuse.com/docs/observability/features/multi-modality#supported-media-formats).
+   To enable previews, approve the media type in Bruk. Examples include
+   `.md`, `.txt`, `.csv`, `.json`, `.xml`, `.pdf` and `.png`. A generic
+   `.bin` attachment may require downloading.
+
+### Approve the link
+
+After [connecting the trace project](#connect-a-project) with **Workflows**
+allowed and [setting up S3](#publish-artifacts-to-s3), open **Settings ›
+Modules › Langfuse › Artifact access**. Choose the Bruk project, file kinds
+and **Include original file contents**. Check both the bucket destination
+and the trace project and endpoint. Choose **Link confirmed files in
+workflow traces** and **Approve access**. This choice is separate from
+including execution IDs in the archive. Review it again when changing
+destinations. A different trace project gets no previous project's links.
+
+Look at the matching `workflow.step` observation's
+[metadata](https://langfuse.com/integrations/native/opentelemetry#observation-level-attributes).
+Open `artifact_reviewed_1` on the approval, `artifact_produced_1` on a test
+attempt or `artifact_used_1` on a consumer. Each points to the version
+from that attempt. If confirmation comes later, look under that step for
+a zero-duration `workflow.artifact` event. Bruk leaves the
+[original observation](https://langfuse.com/integrations/native/opentelemetry/migration-to-v4#export-complete-immutable-spans)
+and its cost intact. An inventory or unconfirmed transfer has no link.
+
+Bruk sends just the S3 reference. It never turns on public sharing, sends
+a signed URL or uploads another copy to the Langfuse Media API. Langfuse
+obtains temporary read access when displaying the file. If access is
+denied, the integration is unavailable or the object has expired, the
+reference may remain visible but fail to open. Check the integration,
+permissions and bucket retention with the administrator. Ordinary tracing,
+S3 publishing and local access remain available independently. Turning off
+links cannot recall references already delivered.
+
 ## Inspect a run or conversation
 
 Try a short workflow or two turns in one chat. Once Langfuse accepts a

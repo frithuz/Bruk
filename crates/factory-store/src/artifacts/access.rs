@@ -15,6 +15,7 @@ use factory_storage::{
 use std::sync::{Arc, Weak, mpsc};
 use uuid::Uuid;
 
+mod links;
 mod queue;
 pub mod status;
 pub(crate) use queue::watch;

@@ -134,6 +134,35 @@ fn only_the_matching_destination_version_digest_and_safe_object_are_restored() {
                 .is_err()
         );
     }
+    let mut link = factory_module_api::exporter::ArtifactLink {
+        delivery,
+        receipt,
+        execution: artifact::Execution {
+            run_id: "a".repeat(32),
+            step_execution_id: "b".repeat(16),
+            role: artifact::Role::Reviewer,
+        },
+        revoked: CancelToken::new(),
+        end_ns: 42,
+    };
+    assert_eq!(
+        bucket.reference(&link),
+        Some(format!("s3://reports/{}", object.key))
+    );
+    let mut changed = settings();
+    changed.insert("s3_prefix".into(), json!("new"));
+    assert!(
+        Bucket::parse(&changed)
+            .unwrap()
+            .unwrap()
+            .reference(&link)
+            .is_none()
+    );
+    link.receipt = Receipt("s3://unapproved/untrusted.json".into());
+    assert!(bucket.reference(&link).is_none());
+    link.receipt = object.receipt();
+    link.revoked.cancel();
+    assert!(bucket.reference(&link).is_none());
     assert_eq!(extension(None), "bin");
     assert_eq!(extension(Some("application/private-name.txt")), "bin");
     assert_eq!(extension(Some("text/markdown")), "md");
