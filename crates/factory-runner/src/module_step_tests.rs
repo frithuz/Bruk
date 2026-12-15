@@ -63,6 +63,7 @@ enum Behaviour {
 }
 
 struct FakePost {
+    pause_after_write: Mutex<Option<RunControlHandle>>,
     behaviour: Mutex<Behaviour>,
     requests: Mutex<Vec<StepExecRequest>>,
 }
@@ -106,6 +107,10 @@ impl WorkflowStepHandler for FakePost {
         let attempt = request.attempt.unwrap_or(1);
         match *lock(&self.behaviour) {
             Behaviour::Interrupted { .. } if request.step_id == "lost" => {
+                if let Some(control) = lock(&self.pause_after_write).take() {
+                    std::fs::write(request.working_dir.join("sent"), "posted").unwrap();
+                    control.pause();
+                }
                 Err(ModuleError::Interrupted)
             }
             Behaviour::Post | Behaviour::Interrupted { .. } => {
@@ -186,6 +191,7 @@ fn chat_host_with(
     settings: Arc<MemorySettings>,
 ) -> (Arc<ModuleHost>, Arc<FakePost>) {
     let post = Arc::new(FakePost {
+        pause_after_write: Mutex::default(),
         behaviour: Mutex::new(behaviour),
         requests: Mutex::new(Vec::new()),
     });
@@ -982,4 +988,53 @@ fn recovering_a_writing_module_lane_never_replays_its_finished_sibling() {
         assert_eq!(retry.operation_id.unwrap() == original, never_executed);
         assert_eq!(retry.attempt, Some(if never_executed { 1 } else { 2 }));
     }
+}
+
+#[test]
+fn pausing_after_a_write_with_a_lost_reply_requires_an_explicit_retry() {
+    use crate::chart::{self, tests::Memory};
+    use crate::recovery::Providers;
+    use factory_workflow_runtime::journal::Phase;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, post) = chat_host(
+        temp.path(),
+        Behaviour::Interrupted {
+            never_executed: false,
+        },
+    );
+    let req = request(
+        &repo,
+        vec![post_step("lost", "done", json!({"channel":"lost"}))],
+        temp.path().join("rt"),
+        &host,
+    );
+    let control = RunControlHandle::new();
+    *lock(&post.pause_after_write) = Some(control.clone());
+    let (_, rx) = chart::standalone(req.clone(), control);
+    let events = rx.into_iter().collect::<Vec<_>>();
+    assert_eq!(
+        finished(&events).0,
+        RunExecutionState::Interrupted,
+        "{events:?}"
+    );
+    assert!(lock(&post.requests)[0].working_dir.join("sent").exists());
+    let mut journal = chart::standalone_journal(&req).unwrap();
+    assert_eq!(journal.phase(), Phase::Interrupted);
+    let operation = journal.issued()[0].operation_id();
+    let store = Memory::default();
+    let cancel = CancelToken::new();
+    let access = Providers {
+        request: &req,
+        cancel: &cancel,
+    };
+    let registry = &req.catalog.charts.registry;
+    journal.recover(registry, &access, &store).unwrap();
+    assert!(journal.continue_run(registry, &access, &store).is_err());
+    assert_eq!(lock(&post.requests).len(), 1);
+    journal
+        .confirm_retry(operation, registry, &access, &store)
+        .unwrap();
+    assert_eq!(lock(&post.requests).len(), 1);
 }

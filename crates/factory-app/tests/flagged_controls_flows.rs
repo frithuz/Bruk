@@ -218,6 +218,18 @@ states:
     }
     let journal = db.workflow_journal(project.id, &id).unwrap().unwrap();
     assert!(journal.issued().is_empty());
+    let remaining = || {
+        let journal = db.workflow_journal(project.id, &id).unwrap().unwrap();
+        let catalog = factory_workflows::definitions::BrukCatalog::builtin_only();
+        let run = journal
+            .checkpoint()
+            .restore(&catalog.charts.registry)
+            .unwrap()
+            .execution;
+        run.next_deadline().unwrap() - run.now()
+    };
+    let saved_time = remaining();
+    assert!((1..=30_000).contains(&saved_time));
     let host = journal.checkpoint().host();
     assert_eq!(host.buffered.len(), 1);
     assert!(
@@ -243,6 +255,7 @@ states:
     app.press("id:wfo-row-release").unwrap();
     app.press("id:wfo-recent-run-1").unwrap();
     app.wait_for("id:wf-header-pause").unwrap();
+    assert_eq!(remaining(), saved_time);
     app.press_key("mod+.").unwrap();
     app.wait_for("Needs approval").unwrap();
     app.press_key("mod+i").unwrap();

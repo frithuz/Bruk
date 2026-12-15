@@ -9944,3 +9944,76 @@ fn check_chat_pause(suspend: bool) {
     }
     assert_eq!(fake.prompt_texts(), ["Start here", "And then this"]);
 }
+
+#[test]
+fn pausing_all_work_preserves_the_queue_owner_and_refills_once_after_restart() {
+    use factory_core::RunExecutionState as State;
+    factory_flags::testing::enable(factory_flags::Flag::RunPause);
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        if turn.fake.state().prompts.len() == 1 {
+            turn.hold();
+        }
+        default_turn(turn)
+    });
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(FakeIssuesModule {
+            on_list: Some(Arc::new(|mut list| {
+                list.issues
+                    .push(Issue::new(9, "One more", "").with_author_trusted(true));
+                Ok(list)
+            })),
+            ..FakeIssuesModule::new(false)
+        }),
+    ]);
+    let (temp, db, project) = completion_project();
+    let path = temp.path().join("factory.db");
+    let mut settings = db.load_project_settings(project).unwrap().unwrap();
+    settings.max_concurrent_runs = 1;
+    db.save_project_settings(project, &settings).unwrap();
+    let id;
+    {
+        let mut app = start_with_claude(path.clone());
+        sync_intake(&mut app);
+        wait_until(&mut app, "first issue running", || fake.state().turn_held);
+        app.press_key("mod+i").unwrap();
+        app.press("id:inbox-pause-all").unwrap();
+        app.wait_for("Pausing…").unwrap();
+        fake.state().release_turn = true;
+        id = wait_for_run_saved(&mut app, 1, State::Paused);
+        app.wait_for_within("Paused · progress saved. Safe to quit Bruk.", WAIT)
+            .unwrap();
+    }
+    let mut app = start_with_db(path);
+    app.press_key("mod+i").unwrap();
+    app.wait_for("Resume All Work").unwrap();
+    let run = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    let queue = db.load_project_work_queue(project).unwrap().unwrap();
+    assert_eq!(
+        queue
+            .work_item(run.work_key.as_ref().unwrap())
+            .unwrap()
+            .run_number,
+        Some(1)
+    );
+    assert_eq!(
+        queue
+            .items
+            .iter()
+            .filter(|i| i.stage == factory_github::WorkQueueStage::ReadyForAgents)
+            .count(),
+        1
+    );
+    assert_eq!(db.list_all_workflow_runs().unwrap().len(), 1);
+    assert_eq!(fake.prompt_texts(), ["Review built"]);
+    app.press("id:inbox-pause-all").unwrap();
+    assert_eq!(wait_for_run_saved(&mut app, 1, State::Succeeded), id);
+    wait_for_run_saved(&mut app, 2, State::Succeeded);
+    assert_eq!(fake.prompt_texts(), ["Review built", "Review built"]);
+    assert_eq!(db.list_all_workflow_runs().unwrap().len(), 2);
+    assert_eq!(
+        db.load_project_settings(project).unwrap().unwrap().intakes,
+        settings.intakes
+    );
+}
