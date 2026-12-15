@@ -1602,6 +1602,7 @@ pub struct ChatTurnControl {
 
 #[derive(Default)]
 struct ChatTurnShared {
+    pause: CancelToken,
     stopped: AtomicBool,
     cancel: CancellationToken,
     /// Cancelled on Stop: stops an agent module session that is still starting.
@@ -1650,6 +1651,15 @@ impl Drop for MessageWake {
 impl ChatTurnControl {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Let the issued turn finish while fencing follow-ups and children.
+    pub fn pause(&self) {
+        self.shared.pause.cancel();
+    }
+
+    pub(crate) fn pause_signal(&self) -> &CancelToken {
+        &self.shared.pause
     }
 
     /// Cooperative cancellation token wired to this chat turn's stop button.

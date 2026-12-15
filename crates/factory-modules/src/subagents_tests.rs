@@ -496,6 +496,33 @@ fn a_wait_returns_when_another_child_finishes_or_at_its_limit_with_the_ids_still
 }
 
 #[test]
+fn pause_releases_a_queued_wait_and_drains_the_running_child_once() {
+    let f = fixture(1, SURE);
+    let pause = CancelToken::new();
+    let _watch = f.subagents.on_pause(&pause);
+    let first = f.start("delegate_to_reviewer", "hold");
+    assert!(f.seen.wait_until(SURE, || !lock(&f.seen.starts).is_empty()));
+    let queued = f.start("delegate_to_reviewer", "hold");
+    std::thread::scope(|scope| {
+        let wait = scope.spawn(|| f.wait(&[&queued]));
+        assert!(f.subagents.wait_for_a_waiting_call(SURE));
+        pause.cancel();
+        assert!(wait.join().unwrap().contains("did not start"));
+        assert!(
+            f.call("delegate_to_reviewer", json!({"task":"late"}))
+                .is_err()
+        );
+        assert_eq!(f.subagents.running()[0].id, first);
+        f.seen.set(&f.seen.release);
+        f.subagents.drain_on_pause(&CancelToken::new());
+    });
+    f.subagents.join_children();
+    assert_eq!(lock(&f.seen.starts).len(), 1);
+    assert_eq!(f.subagents.finished().len(), 2);
+    assert!(f.subagents.running().is_empty());
+}
+
+#[test]
 fn starts_beyond_the_limit_are_queued_and_listed_as_still_running() {
     let f = fixture(1, Duration::ZERO);
     assert!(!f.tools.handler.work_running(), "nothing started yet");

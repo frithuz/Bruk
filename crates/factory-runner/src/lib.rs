@@ -246,6 +246,7 @@ struct ControlShared {
     // may discard pending work from the recovery checkpoint.
     stop: OnceLock<RunStop>,
     paused: OnceLock<Instant>,
+    pause_signal: CancelToken,
     cancel: CancellationToken,
     /// Cancelled on Stop: stops an agent module session that is still starting, and a running
     /// shell command the moment Stop is pressed.
@@ -360,6 +361,7 @@ impl RunControlHandle {
     /// from the committed checkpoint, even in the same process.
     pub fn pause(&self) {
         self.shared.paused.get_or_init(Instant::now);
+        self.shared.pause_signal.cancel();
     }
     pub fn is_paused(&self) -> bool {
         self.shared.paused.get().is_some()
@@ -372,6 +374,7 @@ impl RunControlHandle {
             shared: Arc::new(ControlShared {
                 stop: OnceLock::new(),
                 paused: OnceLock::new(),
+                pause_signal: CancelToken::new(),
                 cancel: CancellationToken::new(),
                 agent_cancel: CancelToken::new(),
                 gates: Mutex::default(),

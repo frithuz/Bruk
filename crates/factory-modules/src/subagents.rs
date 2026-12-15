@@ -544,6 +544,8 @@ impl Child {
 struct State {
     /// In the order they were started.
     children: Vec<Child>,
+    /// Pause bars admission without cancelling an issued child.
+    pausing: bool,
     /// Stop: nothing more starts.
     stopping: bool,
     /// The first child that found the agent signed out (BRUK-126): nothing more starts, and no
@@ -700,6 +702,49 @@ impl Subagents {
         tools
             .with_tool(wait_tool(inner.wait))
             .with_instructions(instructions(&inner.subagents, inner.limit, inner.wait))
+    }
+
+    /// Stop admitting work and unblock parents waiting on a queued child.
+    /// An unissued child has no session that could be resumed. Report that
+    /// fact to the parent while it can still finish its own turn.
+    pub fn on_pause(&self, pause: &CancelToken) -> factory_module_api::CancelRegistration {
+        let inner = self.inner.clone();
+        pause.on_cancel(move || {
+            let queued = {
+                let mut state = lock(&inner.state);
+                state.pausing = true;
+                state
+                    .children
+                    .iter_mut()
+                    .filter_map(|child| {
+                        if !matches!(child.phase, Phase::Queued) {
+                            return None;
+                        }
+                        let report = not_started(&child.info);
+                        child.phase = Phase::Done(report.clone());
+                        Some((child.info.clone(), report))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for (child, report) in queued {
+                inner.finish_trace(&child, &report);
+                inner
+                    .launcher
+                    .on_change(&child, ChildChange::Finished(&report));
+            }
+            inner.changed.notify_all();
+        })
+    }
+
+    /// A parent can finish before a child. During pause, wait for actual
+    /// reports instead of using the bounded cancellation path in close().
+    pub fn drain_on_pause(&self, stop: &CancelToken) {
+        let mut state = lock(&self.inner.state);
+        while state.pausing && !state.stopping && state.running() > 0 && !stop.is_cancelled() {
+            state = self
+                .inner
+                .wait_for_children(state, Duration::from_millis(50));
+        }
     }
 
     /// Asks every child to stop, without waiting: queued ones never start, running ones have their
@@ -886,6 +931,9 @@ impl Inner {
                     "Bruk is stopping this agent's work, so no subagent can start.".to_owned(),
                 );
             }
+            if state.pausing {
+                return Err("Bruk is pausing. No new subagent started. Finish this turn without waiting for it.".into());
+            }
             let count = state.counts.entry(subagent.id.clone()).or_insert(0);
             *count += 1;
             let child = SubagentChild {
@@ -987,6 +1035,9 @@ impl Inner {
     /// the host would check the child's session afterwards and put back whatever had changed
     /// since it opened, their work included.
     fn run(&self, child: &SubagentChild, cancel: &CancelToken) -> ChildReport {
+        if lock(&self.state).pausing {
+            return not_started(child);
+        }
         let name = &child.subagent.name;
         let mut request = match self.launcher.session_request(child) {
             Ok(request) => request,
@@ -1070,6 +1121,10 @@ impl Inner {
             session.close();
             return stopped(child);
         }
+        if lock(&self.state).pausing {
+            session.close();
+            return not_started(child);
+        }
         let result = session.prompt(PromptRequest::text(child.task.clone()), cancel);
         session.close();
         // Read once, before the finding: it stops every child, this one among them, and a child
@@ -1136,7 +1191,7 @@ impl Inner {
             {
                 done.phase = Phase::Done(report);
             }
-            let room = !state.stopping && state.running() < this.limit;
+            let room = !state.pausing && !state.stopping && state.running() < this.limit;
             room.then(|| {
                 state
                     .children
@@ -1456,6 +1511,17 @@ fn wanted_ids(arguments: &Value) -> Vec<String> {
 }
 
 /// The report of a child stopped before its turn.
+fn not_started(child: &SubagentChild) -> ChildReport {
+    ChildReport::new(
+        ChildOutcome::Stopped,
+        format!(
+            "{} did not start because Bruk is pausing. Finish this turn without waiting for it.",
+            child.subagent.name
+        ),
+        None,
+    )
+}
+
 fn stopped(child: &SubagentChild) -> ChildReport {
     ChildReport::new(
         ChildOutcome::Stopped,

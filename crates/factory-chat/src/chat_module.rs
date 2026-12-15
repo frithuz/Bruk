@@ -1181,6 +1181,9 @@ fn steer_running_turn(
     transcript: &mut TurnTranscript<'_>,
     trace: &Span,
 ) -> bool {
+    if control.pause_signal().is_cancelled() {
+        return false;
+    }
     let mut messages = control.drain_messages().into_iter();
     while let Some(message) = messages.next() {
         let steering = trace.child(Operation::Steering);
@@ -1391,6 +1394,9 @@ pub(crate) fn run_module_turn(
         &signals,
         &redactor,
     );
+    let _pause = children
+        .as_ref()
+        .map(|c| c.subagents.on_pause(control.pause_signal()));
     let session_request = match &children {
         Some(children) => session_request.with_bruk_tools(children.subagents.bruk_tools()),
         None => session_request,
@@ -1640,6 +1646,9 @@ pub(crate) fn run_module_turn(
         None if session.went_quiet().is_some() => running_subagents(children.as_ref()),
         None => Vec::new(),
     };
+    if let Some(children) = &children {
+        children.subagents.drain_on_pause(control.agent_cancel());
+    }
     // Children end with their turn, those the agent started and never waited for among them.
     close_children();
     drain(&rx, &mut transcript);

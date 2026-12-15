@@ -1000,6 +1000,9 @@ fn steer_running_turn(
     transcript: &StepTranscript<'_>,
     session: &HostSession,
 ) -> bool {
+    if env.control.is_paused() {
+        return false;
+    }
     let mut notes = env.control.drain_steering().into_iter();
     while let Some(note) = notes.next() {
         match session.steer(&note) {
@@ -1172,6 +1175,7 @@ fn run_session(
     rx: mpsc::Receiver<Signal>,
 ) -> SessionEnd {
     let (stop_grace, stop_give_up) = stop_times(&env.control);
+    let _pause = children.map(|c| c.subagents.on_pause(&env.control.shared.pause_signal));
     // Children end before their parent, however its turn ends. What they did meanwhile comes in
     // on `rx`, so it's shown after.
     let close_children = |transcript: &mut StepTranscript<'_>| {
@@ -1231,6 +1235,11 @@ fn run_session(
             .set_offered(&session.config_options());
     }
 
+    if env.control.is_paused() {
+        close_children(transcript);
+        session.close();
+        return SessionEnd::Blocked;
+    }
     // What wakes this thread besides the turn: Stop, and steering notes.
     let wakes = tx.clone();
     // The turn's own token, cancelled by this thread on Stop right after the session is told to
@@ -1388,6 +1397,9 @@ fn run_session(
             || transcript.went_quiet.is_some()
             || signed_out_child(children).is_some(),
     );
+    if let Some(children) = children {
+        children.subagents.drain_on_pause(&cancel);
+    }
     close_children(transcript);
     // Read once the children have ended: one may have found the agent signed out after the
     // step's turn ended, or before this thread saw it.
@@ -2021,6 +2033,9 @@ fn run_through_module(
     let mut used = StepUsage::default();
     let mut waits = 0;
     let end = loop {
+        if env.control.is_paused() && !env.control.is_stopped() {
+            return Err(RunnerError::HeldAtGate);
+        }
         let end = if transcript.mcp_blocking.is_empty() {
             log::debug!(
                 "workflow.step.agent_module run_id={} step_index={step_index} invoke_id={} provider={} module={} sandbox={:?} mcp={}",
@@ -2070,6 +2085,9 @@ fn run_through_module(
         }
         if env.control.is_stopped() {
             break end;
+        }
+        if env.control.is_paused() && matches!(end, SessionEnd::Blocked) {
+            return Err(RunnerError::HeldAtGate);
         }
         // A session that didn't open in time can be tried again, unless the agent reported that a
         // server the step needs failed meanwhile: then the step can start again without it.
