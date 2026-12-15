@@ -55,10 +55,17 @@ pub struct Session {
     pub yaml: bool,
     pub message: Option<String>,
     pub external_source: Option<Arc<String>>,
+    conflict: bool,
+    validation: Option<String>,
 }
 
 impl Session {
+    pub fn can_run(&self) -> bool {
+        !self.conflict && self.editor.can_run()
+    }
+
     fn refresh(&mut self) {
+        self.validation = None;
         let mut next = Diagram::build(self.editor.document(), self.editor.projection());
         // Keep manual layout while editing labels, bindings and transitions.
         let positions = self
@@ -91,7 +98,22 @@ fn key() -> Key {
 }
 
 pub fn active() -> Option<Session> {
-    global::<Sessions>().with(|s| s.sessions.get(&s.active).cloned())
+    let mut session = global::<Sessions>().with(|s| s.sessions.get(&s.active).cloned())?;
+    if session.message.is_none() {
+        session.message = session.validation.take();
+    }
+    if session.conflict {
+        let warning = if session.external_source.is_some() {
+            "Workflow changed outside the editor. Your edits are preserved. Compare the YAML with the version on disk."
+        } else {
+            "This workflow was removed or could not be loaded. Your editor contents are preserved."
+        };
+        session.message = Some(match session.message {
+            Some(message) => format!("{warning}\n{message}"),
+            None => warning.into(),
+        });
+    }
+    Some(session)
 }
 
 pub fn open(id: &str) {
@@ -116,6 +138,8 @@ pub fn open(id: &str) {
                     panel: Panel::Details,
                     message: None,
                     external_source: None,
+                    conflict: false,
+                    validation: None,
                 },
             );
         });
@@ -138,8 +162,11 @@ pub fn open(id: &str) {
 pub(crate) fn has_edits(project: &str, id: &str) -> bool {
     let key = (project.to_owned(), id.to_owned());
     global::<Fields>().with_untracked(|f| f.0.get(&key).is_some_and(|m| !m.is_empty()))
-        || global::<Sessions>()
-            .with_untracked(|s| s.sessions.get(&key).is_some_and(|s| s.editor.dirty()))
+        || global::<Sessions>().with_untracked(|s| {
+            s.sessions
+                .get(&key)
+                .is_some_and(|s| s.editor.dirty() || s.picks.has_pending())
+        })
 }
 
 pub fn pending() -> bool {
@@ -510,37 +537,36 @@ fn project_notices(
 
 pub fn validate() {
     let key = key();
-    let catalog = core().with_untracked(|core| {
-        core.project_root_by_name(&key.0)
-            .filter(|_| !core.demo_mode)
-            .map_or_else(crate::host::builtin_catalog, |root| {
-                crate::host::load_catalog(&root)
-            })
-    });
+    let catalog =
+        core().with_untracked(|core| workflows().with_untracked(|w| w.active_catalog_clone(core)));
     update(|s| {
         if !commit(s, &key) {
             return;
         }
         s.editor.revalidate(&catalog.charts.registry);
         s.refresh();
-        if let Some(problem) = intake_problem(&key.0, &s.editor) {
-            s.message = Some(problem);
-            return;
-        }
-        let (errors, warnings) = project_notices(&key.0, &s.editor, &catalog);
-        let n_errors = s.editor.errors().len() + errors.len();
-        let n_warnings = s.editor.warnings().len() + warnings.len();
-        let mut lines = vec![format!(
-            "{} error{} · {} warning{}",
-            n_errors,
-            if n_errors == 1 { "" } else { "s" },
-            n_warnings,
-            if n_warnings == 1 { "" } else { "s" }
-        )];
-        lines.extend(errors.into_iter().map(|m| format!("• Error: {m}")));
-        lines.extend(warnings.into_iter().map(|m| format!("• Warning: {m}")));
-        s.message = Some(lines.join("\n"));
+        s.message = None;
+        s.validation = Some(validation_report(&key.0, &s.editor, &catalog));
     });
+}
+
+fn validation_report(project: &str, editor: &Editor, catalog: &BrukCatalog) -> String {
+    if let Some(problem) = intake_problem(project, editor) {
+        return problem;
+    }
+    let (errors, warnings) = project_notices(project, editor, catalog);
+    let n_errors = editor.errors().len() + errors.len();
+    let n_warnings = editor.warnings().len() + warnings.len();
+    let mut lines = vec![format!(
+        "{} error{} · {} warning{}",
+        n_errors,
+        if n_errors == 1 { "" } else { "s" },
+        n_warnings,
+        if n_warnings == 1 { "" } else { "s" }
+    )];
+    lines.extend(errors.into_iter().map(|m| format!("• Error: {m}")));
+    lines.extend(warnings.into_iter().map(|m| format!("• Warning: {m}")));
+    lines.join("\n")
 }
 
 /// Unresolved references are repairable in a draft. Publication and the
@@ -608,6 +634,7 @@ pub fn save() {
             match save_workflow(project, &root, &catalog, &mut s.editor) {
                 Ok(path) => {
                     s.external_source = None;
+                    s.conflict = false;
                     let doc = s.editor.document();
                     let mut message = format!("Saved {}", path.display());
                     if let Some(original) = catalog.resolve_workflow(doc.id())
@@ -656,14 +683,57 @@ pub(crate) fn forget_project(name: &str) {
     }
 }
 
-pub(crate) fn refresh_registry() {
-    if shell().with_untracked(|s| s.active_view == ActiveView::WorkflowEditor) {
-        let registry = active_chart_catalog().registry;
-        update(|s| {
-            s.editor.revalidate(&registry);
-            s.refresh()
-        });
+/// Follow the catalog for clean documents. Unsaved source, unapplied fields
+/// and credential choices all belong to the revision the user opened.
+pub(crate) fn refresh_catalog(project: &str) {
+    let Some(sessions) = try_global::<Sessions>() else {
+        return;
+    };
+    if !sessions.with_untracked(|s| s.sessions.keys().any(|(name, _)| name == project)) {
+        return;
     }
+    workflows().with_untracked(|w| {
+        let Some(catalog) = w.catalogs.get(project) else {
+            return;
+        };
+        let charts = &catalog.charts;
+        sessions.update(|sessions| {
+            for (key, s) in &mut sessions.sessions {
+                if key.0 != project {
+                    continue;
+                }
+                let validate = s.validation.is_some();
+                let entry = charts.workflow(&key.1);
+                let changed = entry.is_none_or(|e| !s.editor.based_on(e));
+                let pending = global::<Fields>()
+                    .with_untracked(|f| f.0.get(key).is_some_and(|fields| !fields.is_empty()));
+                let dirty = pending || s.editor.dirty() || s.picks.has_pending();
+                s.conflict = changed && (dirty || entry.is_none());
+                s.external_source = entry
+                    .filter(|_| s.conflict)
+                    .map(|e| Arc::new(e.document.source().to_owned()));
+                if changed
+                    && !dirty
+                    && let Some(entry) = entry
+                {
+                    let mut next = Editor::open(entry, &charts.registry);
+                    next.select(s.editor.selected());
+                    s.editor = next;
+                    s.picks = pickers::Picks::open(s.editor.document().machine());
+                    s.message = None;
+                } else {
+                    s.editor.revalidate(&charts.registry);
+                }
+                if changed && *key == sessions.active {
+                    close_workflow_editor_run_form();
+                }
+                s.refresh();
+                if validate {
+                    s.validation = Some(validation_report(project, &s.editor, catalog));
+                }
+            }
+        });
+    });
 }
 
 /// Recheck assignments using the edited contract, including new required

@@ -103,6 +103,13 @@ impl Editor {
         self.document().export_json(format)
     }
 
+    /// Compare with the saved revision, even while editing invalid YAML.
+    pub fn based_on(&self, entry: &Entry) -> bool {
+        self.opened
+            .as_ref()
+            .is_some_and(|saved| saved.same_revision(entry))
+    }
+
     pub fn dirty(&self) -> bool {
         self.opened
             .as_ref()

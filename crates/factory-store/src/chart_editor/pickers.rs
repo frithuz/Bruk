@@ -51,6 +51,10 @@ fn step_page(workflow: &str, step: &str) -> String {
 }
 
 impl Picks {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub(super) fn open(machine: &Value) -> Self {
         Self {
             saved: inputs(machine),

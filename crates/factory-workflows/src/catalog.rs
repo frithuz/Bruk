@@ -49,6 +49,10 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub(crate) fn same_revision(&self, other: &Self) -> bool {
+        self.origin == other.origin && self.document.source() == other.document.source()
+    }
+
     pub fn canonical_id(&self) -> String {
         self.origin.canonical_id(self.document.id())
     }
@@ -593,10 +597,9 @@ impl Catalog {
         // under a different filename while the editor was open.
         if kind == DefinitionKind::Workflow
             && let Some(original) = original
-            && self.workflow(edited.id()).is_none_or(|current| {
-                current.origin != original.origin
-                    || current.document.source() != original.document.source()
-            })
+            && self
+                .workflow(edited.id())
+                .is_none_or(|current| !current.same_revision(original))
         {
             return Err(format!(
                 "Workflow '{}' changed outside the editor. Reload the project.",

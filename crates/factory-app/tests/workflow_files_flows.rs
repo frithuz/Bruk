@@ -326,6 +326,36 @@ fn importing_without_metadata_reports_missing_agents_and_keeps_the_draft() {
 }
 
 #[test]
+fn manual_reload_preserves_unapplied_fields_and_reports_the_new_source() {
+    let temp = TempDir::new().unwrap();
+    let (db, dir) = project(temp.path(), "editing");
+    let path = dir.join("triage.yaml");
+    fs::write(&path, TRIAGE).unwrap();
+    let mut app = overview(&db);
+    app.press("id:wfo-row-triage").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    edit(&mut app, "/meta/bruk/name", "Unapplied title");
+    app.press("id:wfe-header-back").unwrap();
+    let changed = TRIAGE.replace("Review work", "On disk title");
+    fs::write(&path, &changed).unwrap();
+    app.press("id:wfo-header-reload").unwrap();
+    app.wait_for("id:wfo-inspector >> text:On disk title")
+        .unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("text:/changed outside the editor/").unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text("id:wfe-field/meta/bruk/name")
+            .unwrap(),
+        Some("Unapplied title")
+    );
+    app.press("id:wfe-header-save").unwrap();
+    app.press("id:wfe-toggle-source").unwrap();
+    app.wait_for("id:wfe-external").unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), changed);
+}
+
+#[test]
 fn overview_uses_the_saved_revision_and_keeps_the_pending_override() {
     let temp = TempDir::new().unwrap();
     let (db, dir) = project(temp.path(), "override");

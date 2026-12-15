@@ -46,7 +46,7 @@ pub fn workflow_editor_header() -> impl IntoElement {
             undo: pending || editor.can_undo(),
             redo: !pending && editor.can_redo(),
             run: !pending
-                && editor.can_run()
+                && session.can_run()
                 && store::active_workflow_editor_hold().is_none()
                 && !store::workflow_switched_off(editor.document().id()),
         })
@@ -333,7 +333,7 @@ fn notices(session: &model::Session) -> AnyElement {
     let doc = editor.document();
     let hold = store::active_workflow_editor_hold();
     let off = store::workflow_switched_off_message(doc.id());
-    let blocked = hold.is_some() || off.is_some() || !editor.can_run();
+    let blocked = hold.is_some() || off.is_some() || !session.can_run();
     let mut banners = view()
         .gap(px(6.))
         .child(notices_for_source(editor, session.message.as_deref()));

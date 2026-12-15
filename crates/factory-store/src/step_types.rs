@@ -47,7 +47,6 @@ pub(crate) fn refresh_step_types() {
     let types = host.step_types();
     if state().with_untracked(|s| s.types.as_ref() != Some(&types)) {
         state().update(|s| s.types = Some(types));
-        crate::chart_editor::refresh_registry();
     }
 }
 

@@ -382,6 +382,7 @@ pub fn reload_active_project_catalog() {
         let project = core().with_untracked(Core::selected_project_name);
         crate::runs::held_back::reset_after_reload(&project);
         refresh_active_project();
+        crate::chart_editor::refresh_catalog(&project);
     });
 }
 
@@ -496,6 +497,7 @@ pub(crate) fn reload_catalogs_for_modules() {
                 loaded.len()
             );
             batch(|| {
+                let mut applied = Vec::new();
                 core().with_untracked(|core| {
                     if core.demo_mode {
                         return;
@@ -506,12 +508,15 @@ pub(crate) fn reload_catalogs_for_modules() {
                                 // A project removed while they were read stays removed.
                                 if core.project_root_by_name(&name).is_some() {
                                     workflows.apply_catalog(core, settings, &name, catalog);
+                                    applied.push(name);
                                 }
                             }
                         })
                     })
                 });
-                crate::chart_editor::refresh_registry();
+                for project in applied {
+                    crate::chart_editor::refresh_catalog(&project);
+                }
             });
         },
     );
@@ -1060,18 +1065,25 @@ states:
     WorkflowDef::parse_yaml(id, &source, DefinitionOrigin::BuiltIn, id).map_err(|e| e.to_string())
 }
 
-/// Read on opening or refreshing the editor. The open document owns its
-/// original source revision independently of later catalog refreshes.
+/// Open the same saved revision the overview and new runs use. Demo
+/// projects don't have a stored catalog.
 pub fn active_chart_catalog() -> factory_workflows::catalog::Catalog {
-    let root =
-        core().with_untracked(|core| core.project_root_by_name(&core.selected_project_name()));
+    if let Some(charts) = core().with_untracked(|core| {
+        workflows().with_untracked(|w| {
+            w.catalogs
+                .get(&core.selected_project_name())
+                .map(|c| c.charts.clone())
+        })
+    }) {
+        return charts;
+    }
     let slot = module_host_slot();
     let (registry, problem) = match crate::host::chart_registry(&slot) {
         Ok(r) => (r, None),
         Err(e) => (Default::default(), Some(e)),
     };
     let mut catalog = factory_workflows::catalog::Catalog::load(
-        root.as_deref(),
+        None,
         &factory_workflows::catalog::builtins(),
         &crate::host::module_definitions_in(&slot),
         registry,

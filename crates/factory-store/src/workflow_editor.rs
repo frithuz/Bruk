@@ -109,7 +109,7 @@ pub fn workflow_editor_run_open() -> bool {
 /// Opens Run… in the workflow editor for its workflow, as saved, with its inputs' defaults
 /// filled in.
 pub fn open_workflow_editor_run_form() {
-    if chart_editor::pending() || chart_editor::active().is_none_or(|s| !s.editor.can_run()) {
+    if chart_editor::pending() || chart_editor::active().is_none_or(|s| !s.can_run()) {
         return;
     }
 
