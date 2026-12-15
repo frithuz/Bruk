@@ -354,6 +354,16 @@ impl Context<'_> {
         let fact = Observation::new("gate.answer", "gate", "confirmed")
             .actor(Actor::local())
             .field("gate_id", &gate)
+            .field(
+                "decision_kind",
+                if work.input["choices"].is_null() {
+                    "approval"
+                } else if work.input["choices"] == "lanes" {
+                    "lane"
+                } else {
+                    "custom"
+                },
+            )
             .field("choice", choice);
         writer.append(&self.correlate(fact, &work.id), Some(&gate))
     }

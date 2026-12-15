@@ -295,6 +295,10 @@ impl<'a> Writer<'a> {
             && fact.actor.kind == "local"
             && fact
                 .fields
+                .get("decision_kind")
+                .is_some_and(|kind| kind == "approval")
+            && fact
+                .fields
                 .get("choice")
                 .is_some_and(|choice| choice == "approve");
         self.db.conn.execute(
@@ -341,6 +345,7 @@ fn allowed_fields(fact: &Observation, git_identity: bool) -> BTreeMap<String, St
                 | "lane_id"
                 | "node_path"
                 | "gate_id"
+                | "decision_kind"
                 | "choice"
                 | "prompt_id"
                 | "base_revision"
@@ -360,6 +365,7 @@ fn allowed_fields(fact: &Observation, git_identity: bool) -> BTreeMap<String, St
                 | "remote_ref"
                 | "pushed_commit"
                 | "remote_head"
+                | "repository_slug_sha256"
                 | "repository_host"
                 | "repository_id"
                 | "pull_request"

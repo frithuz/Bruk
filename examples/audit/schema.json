@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bruk workflow audit evidence v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "manifest", "records"],
+  "properties": {
+    "format": { "const": "bruk.audit.v1" },
+    "manifest": {
+      "$ref": "#/$defs/signed",
+      "properties": {
+        "body": { "contentSchema": { "$ref": "#/$defs/manifest" } }
+      }
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "string", "contentMediaType": "application/json",
+        "contentSchema": { "$ref": "#/$defs/record" }
+      }
+    }
+  },
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "positive": { "type": "integer", "minimum": 1 },
+    "outcome": { "enum": ["succeeded", "failed", "stopped", null] },
+    "actor": {
+      "type": "object",
+      "required": ["kind", "id", "source", "verification"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string" },
+        "id": { "type": "string" },
+        "source": { "type": "string" },
+        "verification": { "type": "string" }
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "event_id", "project_id", "run_id", "sequence", "previous", "key_id",
+                   "time_ms", "recorded_ms", "configuration", "actor", "action", "target", "outcome", "fields"],
+      "properties": {
+        "format": { "const": "bruk.event.v1" },
+        "event_id": { "$ref": "#/$defs/digest" },
+        "project_id": { "$ref": "#/$defs/positive" },
+        "run_id": { "type": "string" },
+        "sequence": { "$ref": "#/$defs/positive" },
+        "previous": { "$ref": "#/$defs/digest" },
+        "key_id": { "$ref": "#/$defs/digest" },
+        "time_ms": { "type": "integer" },
+        "recorded_ms": { "type": "integer" },
+        "configuration": { "type": "string" },
+        "actor": { "$ref": "#/$defs/actor" },
+        "action": { "type": "string" },
+        "target": { "type": "string" },
+        "outcome": { "type": "string" },
+        "fields": { "type": "object", "additionalProperties": { "type": "string" } },
+        "trace_id": { "type": "string", "pattern": "^[0-9a-fA-F]{32}$" },
+        "span_id": { "type": "string", "pattern": "^[0-9a-fA-F]{16}$" }
+      }
+    },
+    "signed": {
+      "type": "object",
+      "required": ["body", "signature", "public_key"],
+      "additionalProperties": false,
+      "properties": {
+        "body": { "type": "string", "contentMediaType": "application/json" },
+        "signature": { "type": "string", "pattern": "^[0-9a-f]{128}$" },
+        "public_key": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "record": {
+      "type": "object",
+      "required": ["event", "checkpoint"],
+      "additionalProperties": false,
+      "properties": {
+        "event": {
+          "type": "string", "contentMediaType": "application/json",
+          "contentSchema": { "$ref": "#/$defs/event" }
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/signed",
+          "properties": {
+            "body": { "contentSchema": { "$ref": "#/$defs/checkpoint" } }
+          }
+        }
+      }
+    },
+    "checkpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "run_id", "key_id", "first", "last", "count", "head", "state", "outcome"],
+      "properties": {
+        "format": { "const": "bruk.checkpoint.v1" },
+        "run_id": { "type": "string" },
+        "key_id": { "$ref": "#/$defs/digest" },
+        "first": { "const": 1 },
+        "last": { "$ref": "#/$defs/positive" },
+        "count": { "$ref": "#/$defs/positive" },
+        "head": { "$ref": "#/$defs/digest" },
+        "state": { "enum": ["open", "held", "interrupted", "sealed"] },
+        "outcome": { "$ref": "#/$defs/outcome" }
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "run_id", "key_id", "exported_ms", "exporter", "state", "outcome",
+                   "expected_count", "chain_head", "records", "redactions", "gaps"],
+      "properties": {
+        "format": { "const": "bruk.manifest.v1" },
+        "run_id": { "type": "string" },
+        "key_id": { "$ref": "#/$defs/digest" },
+        "exported_ms": { "type": "integer" },
+        "exporter": { "$ref": "#/$defs/actor" },
+        "state": { "enum": ["open", "held", "interrupted", "sealed", "incomplete"] },
+        "outcome": { "$ref": "#/$defs/outcome" },
+        "expected_count": { "$ref": "#/$defs/positive" },
+        "chain_head": { "$ref": "#/$defs/digest" },
+        "records": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["sequence", "sha256"],
+            "properties": {
+              "sequence": { "$ref": "#/$defs/positive" },
+              "sha256": { "$ref": "#/$defs/digest" }
+            }
+          }
+        },
+        "redactions": { "type": "array", "items": { "type": "string" } },
+        "gaps": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

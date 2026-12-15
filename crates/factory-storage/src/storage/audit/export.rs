@@ -80,6 +80,12 @@ impl ProjectDatabase {
                 .to_vec(),
                 gaps: gap.into_iter().collect(),
             };
+            if key.temporary {
+                manifest.gaps.push(
+                    "Keychain unavailable. The export manifest uses a temporary signing key."
+                        .into(),
+                );
+            }
             if self.audit_failures.borrow().contains(id) && manifest.gaps.is_empty() {
                 manifest
                     .gaps
@@ -190,3 +196,6 @@ impl ProjectDatabase {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
