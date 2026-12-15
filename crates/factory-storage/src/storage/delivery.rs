@@ -156,6 +156,10 @@ impl Batch {
 impl ProjectDatabase {
     /// One desktop worker per physical profile. A weak reference neither
     /// extends the profile lease nor keeps the old database open on reset.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "SQLite and Keychain do not notify this worker of changes or elapsed retry intervals"
+    )]
     pub fn start_audit_delivery(db: &Arc<Mutex<Self>>) {
         let db = Arc::downgrade(db);
         let started = std::thread::Builder::new()
@@ -289,3 +293,6 @@ impl ProjectDatabase {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

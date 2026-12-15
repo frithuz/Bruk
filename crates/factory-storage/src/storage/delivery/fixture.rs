@@ -97,6 +97,10 @@ pub(super) fn credential(batch: &Batch, value: &str) -> MemoryStore {
 }
 
 impl Receiver {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "nonblocking TCP accept has no deadline, poll until a real HTTP request or timeout"
+    )]
     pub(super) fn respond(
         &self,
         db: &ProjectDatabase,
