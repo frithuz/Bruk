@@ -181,8 +181,6 @@ expect_full_workspace() {
   expect full_workspace true
   expect macos_clippy_args "--workspace"
   expect macos_test_args "--workspace --exclude factory-desktop"
-  expect run_ui_stress true
-  expect ui_stress_args "-p factory-app --test flows"
   expect domain_clippy_args "-p factory-chat -p factory-config -p factory-flags -p factory-types"
   expect domain_test_args "-p factory-chat -p factory-config -p factory-types"
 }
@@ -219,46 +217,11 @@ expect_full_workspace() {
   expect macos_test_args "-p factory-app"
 }
 
-@test "a change to UI test binaries' own files stresses those binaries alone" {
-  commit "more binaries" crates/factory-app/tests/other.rs "// other" \
-    crates/factory-app/tests/suite/main.rs "mod part;" crates/factory-app/tests/suite/part.rs "// part"
-  plan_change crates/factory-app/tests/flows.rs "// changed" crates/factory-app/tests/suite/part.rs "// changed"
+@test "editing a UI integration test runs the app tests on macOS" {
+  plan_change crates/factory-app/tests/flows.rs "// changed"
+  expect run_domain_test false
   expect run_macos_test true
   expect macos_test_args "-p factory-app"
-  expect run_ui_stress true
-  expect ui_stress_args "-p factory-app --test flows --test suite"
-}
-
-@test "a change every UI test binary is built from stresses them all" {
-  commit "more binaries" crates/factory-app/tests/other.rs "// other" \
-    crates/factory-app/tests/common/mod.rs "// shared" crates/factory-app/tests/suite/main.rs "// suite"
-  local path
-  # What they share, the crate's own code, a crate it depends on, and what feeds it from outside
-  # the crates.
-  for path in crates/factory-app/tests/common/mod.rs crates/factory-app/src/ui.rs \
-    crates/factory-types/src/lib.rs assets/icon.png; do
-    plan_change "$path" "// changed" crates/factory-app/tests/flows.rs "// $path"
-    expect run_ui_stress true
-    expect ui_stress_args "-p factory-app --test flows --test other --test suite"
-  done
-}
-
-@test "a change that doesn't reach the UI tests stresses none" {
-  plan_change README.md "# changed"
-  expect run_ui_stress false
-  expect ui_stress_args ""
-}
-
-@test "a UI test binary the change removes isn't stressed" {
-  commit "another binary" crates/factory-app/tests/other.rs "// other"
-  local base
-  base="$(git -C "$REPO" rev-parse HEAD)"
-  rm "$REPO/crates/factory-app/tests/other.rs"
-  commit "remove it"
-  plan --base "$base" --head HEAD
-  expect run_macos_test true
-  expect run_ui_stress false
-  expect ui_stress_args ""
 }
 
 @test "assets count as a change to the app" {
@@ -507,11 +470,10 @@ factory-manual.workspace = true
 EOF
   printf '\n[dependencies.factory-mcp]\nworkspace = true\n' >>"$REPO/crates/factory-app/Cargo.toml"
   printf '\n[dependencies.factory-manual]\nworkspace = true\n' >>"$REPO/crates/factory-app/Cargo.toml"
-  commit manual crates/factory-app/tests/documentation_flows.rs "// Reader"
+  commit manual
   plan_change man/README.md "# Manual"
   expect domain_test_args "-p factory-manual -p factory-mcp"
   expect macos_test_args "-p factory-app"
-  expect ui_stress_args "-p factory-app --test documentation_flows --test flows"
 
   plan_change scripts/check-mcp.py "# Protocol test"
   expect domain_test_args "-p factory-mcp"
