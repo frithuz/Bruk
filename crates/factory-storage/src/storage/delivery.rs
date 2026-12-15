@@ -17,7 +17,7 @@ pub(in crate::storage) mod fixture;
 mod otlp;
 mod policy;
 mod status;
-pub(super) use policy::settings;
+use policy::settings;
 pub(super) use policy::{Settings, run_settings};
 
 const MAX_BATCH: usize = 64;
@@ -55,7 +55,9 @@ pub(super) fn init(conn: &Connection) -> rusqlite::Result<()> {
             denied_key TEXT,
             PRIMARY KEY (run_id, seq)
         );
-        CREATE INDEX IF NOT EXISTS audit_due ON audit_delivery(state,due);",
+        CREATE INDEX IF NOT EXISTS audit_due ON audit_delivery(state,due);
+        CREATE INDEX IF NOT EXISTS audit_backoff ON audit_delivery(profile,destination,due)
+            WHERE state='pending' AND reason IN ('offline','throttled');",
     )
 }
 
@@ -67,12 +69,23 @@ pub(super) fn enqueue(
     signed: &str,
 ) -> rusqlite::Result<()> {
     if let Some(destination) = &settings.destination {
-        conn.execute("INSERT INTO audit_delivery
-            (run_id,seq,profile,destination,issuer,host,repository_id,git_identity,queued_at,checksum)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![
-                run_id, seq as i64, settings.profile, destination, settings.issuer, settings.host,
-                settings.repository_id, settings.git_identity, current_unix_seconds(), sha256(signed)
-            ])?;
+        conn.execute(
+            "INSERT INTO audit_delivery
+             (run_id,seq,profile,destination,issuer,host,repository_id,git_identity,queued_at,checksum)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                run_id,
+                seq as i64,
+                settings.profile,
+                destination,
+                settings.issuer,
+                settings.host,
+                settings.repository_id,
+                settings.git_identity,
+                current_unix_seconds(),
+                sha256(signed)
+            ],
+        )?;
     }
     Ok(())
 }
@@ -96,6 +109,7 @@ struct Batch {
 enum Response {
     Accepted,
     Rejected(&'static str),
+    Unconfirmed(&'static str),
     Partial(u64),
     Unauthorized(String),
     Retry(&'static str, u64),
@@ -127,12 +141,17 @@ impl Batch {
                 == Some(self.records.len() as i64)
     }
 
-    fn send(&self, store: &dyn SecretStore, allowed: impl FnOnce() -> bool) -> Response {
+    fn send(&self, store: &dyn SecretStore, allowed: impl Fn() -> bool) -> Response {
         let Some(json) = otlp::encode(self) else {
             return Response::Rejected("invalid");
         };
         // Even a loopback receiver must be authorized. Credentials are read
         // for each attempt to allow rotation with the application running.
+        // A copied database must not consult its previous profile's
+        // Keychain. Repeat the check after a potentially blocking prompt.
+        if !allowed() {
+            return Response::Retry("authorization", 30);
+        }
         let key = store.get(&self.credential()).ok().flatten();
         let Some(key) = key.filter(|key| {
             let text = key.expose_secret();
@@ -149,7 +168,13 @@ impl Batch {
         if !allowed() {
             return Response::Retry("authorization", 30);
         }
-        otlp::send(&self.destination, key.expose_secret(), &json, fingerprint)
+        otlp::send(
+            &self.destination,
+            key.expose_secret(),
+            &json,
+            fingerprint,
+            self.records.len(),
+        )
     }
 }
 
@@ -206,49 +231,102 @@ impl ProjectDatabase {
 
     fn claim_audit_batch(&self) -> Result<Option<Batch>, StorageError> {
         let now = current_unix_seconds();
-        let waiting = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM audit_delivery WHERE state IN ('pending','unauthorized') AND due<=?1)",
-            [now], |r| r.get::<_,bool>(0))?;
-        if !waiting || self.check_database_path_change()?.is_some() {
+        // Honor receiver backoff across all runs, including records that
+        // arrived after the failure. Other destinations stay eligible.
+        const NEXT: &str = "
+            SELECT d.run_id,r.project_id,d.seq,profile,destination,issuer,
+                   host,repository_id,git_identity,attempts,denied_key
+            FROM audit_delivery d JOIN audit_runs r USING(run_id)
+            WHERE d.state IN ('pending','unauthorized') AND d.due<=?1
+              AND NOT EXISTS (
+                  SELECT 1 FROM audit_delivery blocked
+                  WHERE blocked.state='pending' AND blocked.reason IN ('offline','throttled')
+                    AND blocked.profile=d.profile AND blocked.destination=d.destination
+                    AND blocked.due>?1)
+            ORDER BY d.queued_at,d.run_id,d.seq LIMIT 1";
+        let Some(mut batch) = self
+            .conn
+            .query_row(NEXT, [now], |r| {
+                Ok(Batch {
+                    id: Uuid::new_v4().to_string(),
+                    run: r.get(0)?,
+                    project: r.get::<_, i64>(1)? as u64,
+                    first: r.get::<_, i64>(2)? as u64,
+                    profile: r.get(3)?,
+                    destination: r.get(4)?,
+                    issuer: r.get(5)?,
+                    host: r.get(6)?,
+                    repository: r.get(7)?,
+                    git_identity: r.get(8)?,
+                    attempts: r.get(9)?,
+                    denied_key: r.get(10)?,
+                    records: Vec::new(),
+                })
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if self.check_database_path_change()?.is_some() {
             return Ok(None);
         }
         self.in_transaction(|| {
-            let Some(mut batch) = self.conn.query_row(
-                "SELECT d.run_id,r.project_id,d.seq,profile,destination,issuer,host,repository_id,git_identity,attempts,denied_key
-                 FROM audit_delivery d JOIN audit_runs r USING(run_id)
-                 WHERE d.state IN ('pending','unauthorized') AND due<=?1
-                 ORDER BY due,queued_at,d.run_id,d.seq LIMIT 1", [now], |r| Ok(Batch {
-                    id: Uuid::new_v4().to_string(),
-                    run:r.get(0)?, project:r.get::<_,i64>(1)? as u64, first:r.get::<_,i64>(2)? as u64,profile:r.get(3)?, destination:r.get(4)?,
-                    issuer:r.get(5)?, host:r.get(6)?, repository:r.get(7)?,git_identity:r.get(8)?,attempts:r.get(9)?,
-                    denied_key:r.get(10)?,records:Vec::new()
-                 })).optional()? else {return Ok(None)};
-            // A batch is one contiguous range for one run and destination.
-            // Left-join to make damage visible rather than silently skipping gaps.
-            let mut query=self.conn.prepare(
-                "SELECT d.seq,e.signed,d.checksum FROM audit_delivery d LEFT JOIN audit_events e USING(run_id,seq)
+            // The anchor can become ineligible before BEGIN IMMEDIATE.
+            // Require it to be first and still eligible under the lock.
+            // Left-join to surface missing evidence, never skip over it.
+            let mut query = self.conn.prepare(
+                "SELECT d.seq,e.signed,d.checksum
+                 FROM audit_delivery d LEFT JOIN audit_events e USING(run_id,seq)
                  WHERE d.run_id=?1 AND d.seq>=?2 AND profile=?3 AND destination=?4
                    AND issuer=?5 AND host=?6 AND repository_id=?7 AND git_identity=?8
-                   AND d.state IN ('pending','unauthorized') AND due<=?9 AND denied_key IS ?10 AND attempts=?11
-                 ORDER BY d.seq LIMIT ?12")?;
-            let mut rows=query.query(params![batch.run,batch.first as i64,batch.profile,batch.destination,batch.issuer,batch.host,
-                batch.repository,batch.git_identity,now,batch.denied_key,batch.attempts,MAX_BATCH as i64])?;
-            while let Some(row)=rows.next()? {
-                let seq=row.get::<_,i64>(0)? as u64;
-                if seq!=batch.first+batch.records.len() as u64 {break;}
-                let signed=row.get::<_,Option<String>>(1)?.unwrap_or_default();
-                if sha256(&signed)!=row.get::<_,String>(2)? {
-                    if batch.records.is_empty(){batch.records.push(String::new());}
+                   AND d.state IN ('pending','unauthorized') AND due<=?9
+                   AND denied_key IS ?10 AND attempts=?11
+                 ORDER BY d.seq LIMIT ?12",
+            )?;
+            let mut rows = query.query(params![
+                batch.run,
+                batch.first as i64,
+                batch.profile,
+                batch.destination,
+                batch.issuer,
+                batch.host,
+                batch.repository,
+                batch.git_identity,
+                now,
+                batch.denied_key,
+                batch.attempts,
+                MAX_BATCH as i64
+            ])?;
+            while let Some(row) = rows.next()? {
+                let seq = row.get::<_, i64>(0)? as u64;
+                if seq != batch.first + batch.records.len() as u64 {
+                    break;
+                }
+                let signed = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+                if sha256(&signed) != row.get::<_, String>(2)? {
+                    if batch.records.is_empty() {
+                        batch.records.push(String::new());
+                    }
                     break;
                 }
                 batch.records.push(signed);
+            }
+            if batch.records.is_empty() {
+                return Ok(None);
             }
             // If the desktop exits mid-request, the lease expires and the
             // next attempt uses the very same stable event IDs.
             self.conn.execute(
                 "UPDATE audit_delivery SET batch=?1,due=?2
                  WHERE run_id=?3 AND seq>=?4 AND seq<?5",
-                params![batch.id,now+60,batch.run,batch.first as i64,batch.first as i64+batch.records.len() as i64])?;
+                params![
+                    batch.id,
+                    now + 60,
+                    batch.run,
+                    batch.first as i64,
+                    batch.first as i64 + batch.records.len() as i64
+                ],
+            )?;
             Ok(Some(batch))
         })
     }
@@ -258,6 +336,7 @@ impl ProjectDatabase {
         let (state, reason, rejected, after, key) = match response {
             Response::Accepted => ("accepted", "", 0, 0, None),
             Response::Rejected(reason) => ("rejected", *reason, count as u64, 0, None),
+            Response::Unconfirmed(reason) => ("unconfirmed", *reason, 0, 0, None),
             Response::Partial(n) => ("partial", "partial", *n, 0, None),
             Response::Unauthorized(key) => {
                 ("unauthorized", "unauthorized", count as u64, 30, Some(key))

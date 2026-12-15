@@ -74,7 +74,8 @@ impl ProjectDatabase {
                 "unauthorized" => {
                     format!("Access denied for {count} records. Waiting for a new credential.")
                 }
-                "rejected" => format!("Rejected or unconfirmed batch of {count}. No retry."),
+                "rejected" => format!("Rejected batch of {count}. No retry."),
+                "unconfirmed" => format!("No valid acknowledgement for {count} records. No retry."),
                 _ if attempts > 0 => {
                     format!("{count} pending after {attempts} attempts. Retry in {retry}s.")
                 }

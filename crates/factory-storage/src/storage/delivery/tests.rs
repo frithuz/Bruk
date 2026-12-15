@@ -231,9 +231,7 @@ fn rejected_credentials_require_rotation_and_other_rejections_are_final() {
     assert!(status(&db).contains("Access denied"));
     release(&db);
     let denied = next(&db);
-    let ack = denied.send(&credential(&denied, "Bearer old"), || {
-        panic!("never repeat rejected credentials")
-    });
+    let ack = denied.send(&credential(&denied, "Bearer old"), || denied.allowed(&db));
     assert!(matches!(ack, Response::Unauthorized(_)));
     let (_, ack) = receiver.respond(&db, &denied, "Bearer new", 200, "{}");
     db.finish_audit_batch(&denied, &ack).unwrap();
@@ -243,11 +241,16 @@ fn rejected_credentials_require_rotation_and_other_rejections_are_final() {
         (400, "secret-error"),
         (200, "not-json"),
         (200, r#"{"partialSuccess":{"rejectedLogRecords":"?"}}"#),
+        (200, r#"{"partialSuccess":{"rejectedLogRecords":"2"}}"#),
     ] {
         record(&db).unwrap();
         let batch = next(&db);
         let (_, ack) = receiver.respond(&db, &batch, "Bearer new", code, body);
-        assert!(matches!(ack, Response::Rejected(_)));
+        if code == 200 {
+            assert!(matches!(ack, Response::Unconfirmed(_)));
+        } else {
+            assert!(matches!(ack, Response::Rejected(_)));
+        }
         db.finish_audit_batch(&batch, &ack).unwrap();
         release(&db);
         assert!(db.claim_audit_batch().unwrap().is_none());
@@ -282,6 +285,11 @@ fn older_entries_never_follow_destination_repository_or_profile_changes() {
     assert!(batch.allowed(&db));
     db.confirm_database_cloned().unwrap();
     assert!(!batch.allowed(&db));
+    // Authorization must be checked before even looking up credentials.
+    assert!(matches!(
+        batch.send(&factory_secrets::MemoryStore::new(), || batch.allowed(&db)),
+        Response::Retry("authorization", _)
+    ));
 }
 
 #[test]
@@ -429,4 +437,26 @@ service:
         .map(|v| v["body"]["stringValue"].as_str().unwrap())
         .collect();
     assert_eq!(body, exported(&db));
+}
+
+#[test]
+fn a_disconnected_receiver_does_not_block_new_records_or_other_destinations() {
+    let (_root, db, receiver) = queued();
+    drop(receiver);
+    let batch = next(&db);
+    let ack = batch.send(&credential(&batch, "Bearer synthetic"), || {
+        batch.allowed(&db)
+    });
+    assert!(matches!(ack, Response::Retry("offline", _)));
+    db.finish_audit_batch(&batch, &ack).unwrap();
+    record(&db).unwrap();
+    assert_eq!(db.audit_status("run").unwrap().count, 3);
+    assert!(db.claim_audit_batch().unwrap().is_none());
+    install(&db, &signed_policy("https://another.example/v1/logs", 2), 7);
+    record(&db).unwrap();
+    let next_batch = next(&db);
+    assert_eq!(next_batch.first, 4);
+    assert_ne!(next_batch.destination, batch.destination);
+    let status = status(&db);
+    assert!(status.contains("Receiver unavailable") && status.contains("queued"));
 }

@@ -50,8 +50,8 @@ pub(super) fn encode(batch: &Batch) -> Option<String> {
     (data.len() <= 4 * 1024 * 1024).then_some(data)
 }
 
-fn ack(bytes: &[u8]) -> Response {
-    let invalid = Response::Rejected("ack");
+fn ack(bytes: &[u8], count: usize) -> Response {
+    let invalid = Response::Unconfirmed("ack");
     let Ok(Value::Object(reply)) = serde_json::from_slice::<Value>(bytes) else {
         return invalid;
     };
@@ -74,12 +74,18 @@ fn ack(bytes: &[u8]) -> Response {
     };
     match n.as_u64().or_else(|| n.as_str()?.parse().ok()) {
         Some(0) => Response::Accepted,
-        Some(n) if n <= super::MAX_BATCH as u64 => Response::Partial(n),
+        Some(n) if n <= count as u64 => Response::Partial(n),
         _ => invalid,
     }
 }
 
-pub(super) fn send(url: &str, authorization: &str, json: &str, fingerprint: String) -> Response {
+pub(super) fn send(
+    url: &str,
+    authorization: &str,
+    json: &str,
+    fingerprint: String,
+    count: usize,
+) -> Response {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -112,10 +118,11 @@ pub(super) fn send(url: &str, authorization: &str, json: &str, fingerprint: Stri
             }) =>
         {
             match reply.body_mut().with_config().limit(65536).read_to_vec() {
-                Ok(bytes) => ack(&bytes),
-                Err(_) => Response::Rejected("unreadable"),
+                Ok(bytes) => ack(&bytes, count),
+                Err(_) => Response::Unconfirmed("unreadable"),
             }
         }
+        200..=299 => Response::Unconfirmed("ack"),
         401 | 403 => Response::Unauthorized(fingerprint),
         408 | 429 | 502 | 503 | 504 => {
             let after = reply
