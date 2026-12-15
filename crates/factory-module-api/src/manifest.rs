@@ -60,6 +60,8 @@ pub enum Capability {
     /// selected step, a step's output and the run's changes
     /// ([`WorkspaceReadService`](crate::services::WorkspaceReadService)). Since API 0.3.
     WorkspaceRead,
+    /// Handle approved artifact deliveries. Grants no standing file access.
+    ArtifactExport,
 }
 
 impl Capability {
@@ -99,6 +101,7 @@ impl Capability {
             Self::Notifications => "notifications",
             Self::Secrets => "secrets",
             Self::WorkspaceRead => "workspace_read",
+            Self::ArtifactExport => "artifact_export",
         }
     }
 
@@ -141,6 +144,7 @@ impl Capability {
                 (Self::Notifications, CapabilityRequest::Notifications) => true,
                 (Self::Secrets, CapabilityRequest::Secrets) => true,
                 (Self::WorkspaceRead, CapabilityRequest::WorkspaceRead) => true,
+                (Self::ArtifactExport, CapabilityRequest::ArtifactExport) => true,
                 _ => false,
             })
     }
@@ -159,6 +163,7 @@ pub enum CapabilityRequest<'a> {
     Notifications,
     Secrets,
     WorkspaceRead,
+    ArtifactExport,
 }
 
 impl CapabilityRequest<'_> {
@@ -176,6 +181,7 @@ impl CapabilityRequest<'_> {
             Self::Notifications => "the `notifications` capability".to_owned(),
             Self::Secrets => "the `secrets` capability".to_owned(),
             Self::WorkspaceRead => "the `workspace_read` capability".to_owned(),
+            Self::ArtifactExport => "the `artifact_export` capability".to_owned(),
         }
     }
 }
@@ -331,6 +337,12 @@ impl ModuleManifest {
     }
 
     #[must_use]
+    pub fn with_artifact_exporter(mut self, contribution: crate::artifact::Contribution) -> Self {
+        self.contributions.artifact_exporter = Some(contribution);
+        self
+    }
+
+    #[must_use]
     pub fn with_exporter(mut self, contribution: crate::exporter::Contribution) -> Self {
         self.contributions.exporter = Some(contribution);
         self
@@ -344,6 +356,16 @@ impl ModuleManifest {
     /// Checks what can be checked without loading the module. The host also checks
     /// [`ModuleManifest::api_version`] against its own with [`ApiVersion::check_supports`].
     pub fn validate(&self) -> Result<(), ManifestError> {
+        let artifacts = self.contributions.artifact_exporter;
+        if artifacts.is_some() != self.grants(CapabilityRequest::ArtifactExport)
+            || artifacts.is_some_and(|decl| {
+                decl.version != crate::artifact::VERSION || self.api_version < ApiVersion::new(0, 8)
+            })
+        {
+            return Err(ManifestError::InvalidArtifactExporter {
+                module: self.id.clone(),
+            });
+        }
         if let Some(decl) = self.contributions.exporter
             && (!decl.valid() || self.api_version < ApiVersion::new(0, 7))
         {
@@ -444,6 +466,8 @@ fn is_host_name(host: &str) -> bool {
 #[non_exhaustive]
 pub struct ContributionManifest {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_exporter: Option<crate::artifact::Contribution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exporter: Option<crate::exporter::Contribution>,
     /// Ids of the [`AgentProvider`](crate::agent::AgentProvider)s the module returns from
     /// [`Module::agent_providers`](crate::Module::agent_providers).
@@ -518,6 +542,7 @@ impl ContributionManifest {
 
     pub fn is_empty(&self) -> bool {
         self.exporter.is_none()
+            && self.artifact_exporter.is_none()
             && self.agent_providers.is_empty()
             && !self.settings_pane
             && self.definitions.is_empty()
@@ -577,6 +602,8 @@ setters!(ContributionManifest {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ManifestError {
+    #[error("module `{module}` has an invalid artifact exporter declaration")]
+    InvalidArtifactExporter { module: ModuleId },
     #[error("module `{module}` has an invalid telemetry exporter declaration")]
     InvalidExporter { module: ModuleId },
     #[error("module `{module}` has no name")]
@@ -672,7 +699,7 @@ mod tests {
         assert_eq!(json["id"], "bruk.codex");
         assert_eq!(
             json["api_version"],
-            serde_json::json!({ "major": 0, "minor": 7 })
+            serde_json::json!({ "major": 0, "minor": 8 })
         );
         assert_eq!(
             json["capabilities"][0],

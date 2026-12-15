@@ -274,3 +274,144 @@ fn capture_flags_and_credentials_learned_after_preview_both_prevent_export() {
         assert!(record["media_type"].is_null() && record["file"].is_null());
     }
 }
+
+#[test]
+fn a_module_can_stream_only_the_selected_verified_version_in_its_profile() {
+    use factory_module_api::{
+        CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
+        artifact::{Contribution, Delivery, Destination, Exporter, Outcome, Reader},
+    };
+    use factory_modules::{ModuleHost, ModuleHostConfig, artifacts::Access};
+
+    struct Archive;
+    impl Module for Archive {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::new(ModuleId::from_static("test.archive"), "Archive", "1")
+                .with_capability(Capability::ArtifactExport)
+                .with_artifact_exporter(Contribution {
+                    version: 1,
+                    contents: true,
+                })
+        }
+
+        fn artifact_exporter(&self) -> Option<Arc<dyn Exporter>> {
+            Some(Arc::new(Self))
+        }
+    }
+    impl Exporter for Archive {
+        fn destination(&self, _: &ModuleContext) -> Result<Option<Destination>, ModuleError> {
+            Ok(Some(Destination {
+                id: "test".into(),
+                label: "Test".into(),
+                endpoint: None,
+            }))
+        }
+
+        fn export(
+            &self,
+            _: &ModuleContext,
+            item: &Delivery,
+            reader: Option<Arc<dyn Reader>>,
+            _: &CancelToken,
+        ) -> Outcome {
+            assert_eq!(
+                item.manifest.media_type.as_deref(),
+                Some("application/json")
+            );
+            assert_eq!(item.manifest.schema_version, Some(7));
+            assert!(!serde_json::to_string(item).unwrap().contains("private"));
+            let reader = reader.unwrap();
+            assert_eq!(reader.next_chunk().unwrap(), br#"{"v":1}"#);
+            assert!(reader.next_chunk().unwrap().is_empty());
+            Outcome::Confirmed { receipt: None }
+        }
+    }
+    let (home, catalog, sql) = fixture();
+    let config = |path| ModuleHostConfig::for_home(&BrukHome::at(path)).unwrap();
+    let secrets = HandledSecrets::new();
+    let host = ModuleHost::start(
+        config(home.path()).with_handled_secrets(secrets.clone()),
+        vec![Arc::new(Archive)],
+    );
+    assert!(host.artifact_offer("test.archive").unwrap().is_none());
+    host.set_module_enabled("test.archive", true).unwrap();
+    let offer = host.artifact_offer("test.archive").unwrap().unwrap();
+    let access = Access {
+        inventory: true,
+        contents: true,
+        format: true,
+        executions: false,
+    };
+    let file = &catalog.choices[0].file;
+    let cancel = CancelToken::new();
+    let approve = |file: &File| file.approve_delivery(&host, &offer, access, Uuid::new_v4());
+    let approval = approve(file).unwrap();
+    assert_eq!(
+        file.deliver(&host, &approval, &cancel),
+        Outcome::Confirmed { receipt: None }
+    );
+    let other = &catalog.choices[1].file;
+    assert_eq!(
+        other.deliver(&host, &approval, &cancel),
+        Outcome::Rejected {}
+    );
+    let private = approve(other).unwrap();
+    secrets.add("token", &secrecy::SecretString::from("private-token"));
+    assert_eq!(
+        other.deliver(&host, &private, &cancel),
+        Outcome::Rejected {}
+    );
+    let elsewhere = tempdir().unwrap();
+    let foreign = ModuleHost::start(config(elsewhere.path()), vec![Arc::new(Archive)]);
+    foreign.set_module_enabled("test.archive", true).unwrap();
+    assert!(
+        file.approve_delivery(&foreign, &offer, access, Uuid::new_v4())
+            .is_err()
+    );
+    assert_eq!(
+        file.deliver(&foreign, &approval, &cancel),
+        Outcome::Cancelled {}
+    );
+    let inventory = file
+        .approve_delivery(
+            &host,
+            &offer,
+            Access {
+                contents: false,
+                ..access
+            },
+            Uuid::new_v4(),
+        )
+        .unwrap();
+    assert!(inventory.delivery().manifest.media_type.is_some());
+    sql.execute(
+        "UPDATE workflow_artifacts SET sensitive=1 WHERE version_id=?1",
+        [file.version()],
+    )
+    .unwrap();
+    assert!(approve(file).is_err());
+    assert_eq!(
+        file.deliver(&host, &inventory, &cancel),
+        Outcome::Rejected {}
+    );
+    assert_eq!(
+        file.deliver(&host, &approval, &cancel),
+        Outcome::Rejected {}
+    );
+    sql.execute(
+        "UPDATE workflow_artifacts SET sensitive=0 WHERE version_id=?1",
+        [file.version()],
+    )
+    .unwrap();
+    fs::write(
+        BrukHome::at(home.path())
+            .artifacts_dir()
+            .join(file.version()),
+        br#"{"v":2}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        file.deliver(&host, &approval, &cancel),
+        Outcome::Rejected {}
+    );
+}

@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -22,6 +22,27 @@ use crate::{lock, packages::ExternalState};
 /// The host's settings and approval store. The app uses [`SqliteSettings`].
 /// Tests and hosts without a database use [`MemorySettings`].
 pub trait SettingsBackend: Send + Sync {
+    fn uses_database(&self, _path: &Path) -> bool {
+        false
+    }
+
+    /// Host-only, keyed by the digest of module, destination and immutable version.
+    /// Never exposed through the module's SettingsStore.
+    fn artifact_receipt(&self, _key: &str) -> Result<Option<(String, String)>, StorageError> {
+        Ok(None)
+    }
+
+    fn save_artifact_receipt(
+        &self,
+        _key: &str,
+        _delivery: &str,
+        _receipt: &str,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Denied {
+            reason: "Cannot save artifact confirmations.".into(),
+        })
+    }
+
     fn load(&self, module: &ModuleId, scope: SettingsScope) -> Result<SettingsMap, StorageError>;
 
     fn save(
@@ -163,6 +184,9 @@ fn decode_grants(id: &ModuleId, json: &str) -> Result<Vec<Capability>, StorageEr
 pub struct SqliteSettings {
     /// `None` once closed ([`SettingsBackend::close`]).
     conn: Mutex<Option<Connection>>,
+    // Use the profile's original path throughout. SQLite may expand /var
+    // to /private/var on macOS, unlike the main profile connection.
+    path: Option<PathBuf>,
     // A worker may retain the settings service after the host stops accepting calls.
     // Drop the connection before the folder lock.
     _profile: Option<Profile>,
@@ -181,15 +205,15 @@ impl SqliteSettings {
     /// Opens `bruk.db` at `path`, creating any missing tables.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         factory_types::self_host::database(path.as_ref());
-        let conn = Connection::open(path).map_err(db_error)?;
-        Self::with_connection(conn)
+        let conn = Connection::open(path.as_ref()).map_err(db_error)?;
+        Self::with_connection(conn, Some(path.as_ref().to_owned()))
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        Self::with_connection(Connection::open_in_memory().map_err(db_error)?)
+        Self::with_connection(Connection::open_in_memory().map_err(db_error)?, None)
     }
 
-    fn with_connection(conn: Connection) -> Result<Self, StorageError> {
+    fn with_connection(conn: Connection, path: Option<PathBuf>) -> Result<Self, StorageError> {
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(db_error)?;
         // Standalone hosts may lack the app's projects and secrets tables. Bruk's main
@@ -213,6 +237,11 @@ impl SqliteSettings {
              );
              CREATE UNIQUE INDEX IF NOT EXISTS module_secret_picks_key
                  ON module_secret_picks (module_id, IFNULL(project_id, -1), slot);
+             CREATE TABLE IF NOT EXISTS module_artifact_receipts (
+                 scope TEXT PRIMARY KEY NOT NULL,
+                 delivery TEXT NOT NULL,
+                 receipt TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS module_state (
                  module_id  TEXT PRIMARY KEY NOT NULL,
                  enabled    INTEGER NOT NULL,
@@ -228,6 +257,7 @@ impl SqliteSettings {
         .map_err(db_error)?;
         Ok(Self {
             conn: Mutex::new(Some(conn)),
+            path,
             _profile: None,
         })
     }
@@ -247,6 +277,39 @@ impl SqliteSettings {
 }
 
 impl SettingsBackend for SqliteSettings {
+    fn uses_database(&self, path: &Path) -> bool {
+        self.path.as_deref() == Some(path) && lock(&self.conn).is_some()
+    }
+
+    fn artifact_receipt(&self, key: &str) -> Result<Option<(String, String)>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT delivery, receipt FROM module_artifact_receipts WHERE scope=?1",
+                [key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)
+        })
+    }
+
+    fn save_artifact_receipt(
+        &self,
+        key: &str,
+        delivery: &str,
+        receipt: &str,
+    ) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO module_artifact_receipts(scope,delivery,receipt) VALUES (?1,?2,?3)
+                 ON CONFLICT(scope) DO NOTHING",
+                params![key, delivery, receipt],
+            )
+            .map(drop)
+            .map_err(db_error)
+        })
+    }
+
     fn load(&self, module: &ModuleId, scope: SettingsScope) -> Result<SettingsMap, StorageError> {
         let (scope, project) = scope_key(scope)?;
         let raw: Option<String> = self.with_conn(|conn| {
@@ -494,6 +557,7 @@ impl SettingsBackend for SqliteSettings {
 /// Settings kept in memory, lost when the app quits.
 #[derive(Default)]
 pub struct MemorySettings {
+    artifact_receipts: Mutex<BTreeMap<String, (String, String)>>,
     values: Mutex<BTreeMap<(ModuleId, SettingsScope), SettingsMap>>,
     picks: Mutex<BTreeMap<(ModuleId, SettingsScope, String), String>>,
     enabled: Mutex<BTreeSet<ModuleId>>,
@@ -508,6 +572,22 @@ impl MemorySettings {
 }
 
 impl SettingsBackend for MemorySettings {
+    fn artifact_receipt(&self, key: &str) -> Result<Option<(String, String)>, StorageError> {
+        Ok(lock(&self.artifact_receipts).get(key).cloned())
+    }
+
+    fn save_artifact_receipt(
+        &self,
+        key: &str,
+        delivery: &str,
+        receipt: &str,
+    ) -> Result<(), StorageError> {
+        lock(&self.artifact_receipts)
+            .entry(key.to_owned())
+            .or_insert_with(|| (delivery.to_owned(), receipt.to_owned()));
+        Ok(())
+    }
+
     fn load(&self, module: &ModuleId, scope: SettingsScope) -> Result<SettingsMap, StorageError> {
         Ok(lock(&self.values)
             .get(&(module.clone(), scope))

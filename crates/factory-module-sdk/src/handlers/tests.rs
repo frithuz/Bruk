@@ -1,4 +1,5 @@
 mod agents;
+mod artifacts;
 mod issues;
 mod sessions;
 mod steps;

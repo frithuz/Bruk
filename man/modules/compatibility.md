@@ -29,6 +29,12 @@ trait signatures, so check your implementations when rebuilding. Use constructor
 `with_*` setters for `#[non_exhaustive]` structs and a wildcard arm when matching
 non-exhaustive enums.
 
+## Module API 0.8
+
+The optional [artifact exporter](artifact-exporters.md) adds a separate
+`artifact_export` capability and the `artifact.export.v1` feature.
+Existing modules can retain their API version and feature lists.
+
 ## Module API 0.7
 
 The optional [OpenTelemetry exporter](exporters.md) adds signal registration,

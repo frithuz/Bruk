@@ -122,6 +122,11 @@ that exact operation. Return `null` when there is none, or the receipt's own ID 
 `#/$defs/evidence`. An empty search cannot prove `NeverExecuted`. Only the operator can
 authorize retrying uncertain work.
 
+For [artifact exporters](artifact-exporters.md), negotiate `artifact.export.v1`
+and echo `artifact_exporter` in `module.init`. Implement `artifact.destination`,
+`artifact.export` and `artifact.restore`. Only an export with a reader permits
+`callback.artifact_read`. The handle expires with the delivery.
+
 For [OpenTelemetry exporters](exporters.md), negotiate `telemetry.export.v1`
 and echo the signal declaration in `module.init`. Implement
 `telemetry.destination`, `telemetry.export`, `telemetry.flush` and

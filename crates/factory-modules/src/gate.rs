@@ -41,6 +41,7 @@ impl Gate {
 
     pub(crate) fn exporter(&self) -> bool {
         self.manifest.contributions.exporter.is_some()
+            || self.manifest.contributions.artifact_exporter.is_some()
     }
     pub(crate) fn http_host(&self, url: &str) -> Result<String, HttpError> {
         if self.exporter() {

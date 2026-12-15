@@ -41,7 +41,11 @@ impl Default for Offer {
         Self {
             protocol: PROTOCOL,
             api_version: API_VERSION,
-            features: vec![VERIFY.into(), factory_module_api::exporter::FEATURE.into()],
+            features: vec![
+                VERIFY.into(),
+                factory_module_api::exporter::FEATURE.into(),
+                factory_module_api::artifact::FEATURE.into(),
+            ],
         }
     }
 }
@@ -67,10 +71,21 @@ fn checked_manifest<'de, D: serde::Deserializer<'de>>(
 ) -> Result<ModuleManifest, D::Error> {
     use serde::de::Error;
     let raw = serde_json::Value::deserialize(input)?;
+    // Serde also accepts structs as positional arrays. They would bypass
+    // field checks and change meaning when new contributions are added.
+    if !raw.is_object() || raw.get("contributions").is_some_and(|c| !c.is_object()) {
+        return Err(D::Error::custom("invalid module manifest"));
+    }
     if let Some(groups) = raw.pointer("/contributions/definitions")
         && !registration::definition_groups(groups)
     {
         return Err(D::Error::custom("invalid module definition groups"));
+    }
+    if raw
+        .pointer("/contributions/artifact_exporter")
+        .is_some_and(|value| !value.is_object())
+    {
+        return Err(D::Error::custom("invalid artifact exporter declaration"));
     }
     let manifest = ModuleManifest::deserialize(&raw).map_err(D::Error::custom)?;
     if let Some(requests) = raw.get("capabilities").and_then(|v| v.as_array()) {
@@ -125,6 +140,14 @@ impl Offer {
             .filter(|f| module.features.contains(f))
             .cloned()
             .collect();
+        if module.manifest.contributions.artifact_exporter.is_some()
+            && !module
+                .required_features
+                .iter()
+                .any(|feature| feature == factory_module_api::artifact::FEATURE)
+        {
+            return Err(Incompatible::Feature);
+        }
         if !module
             .required_features
             .iter()

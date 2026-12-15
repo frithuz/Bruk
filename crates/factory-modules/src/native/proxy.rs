@@ -1,6 +1,7 @@
 //! Adapt a single, already initialized native connection to the host's Module API.
 
 mod agents;
+mod artifacts;
 mod issues;
 mod steps;
 
@@ -62,6 +63,12 @@ fn checked_registration(
     manifest: &ModuleManifest,
     selected: &Offer,
 ) -> Result<Registration, String> {
+    if result
+        .get("artifact_exporter")
+        .is_some_and(|decl| !decl.is_object())
+    {
+        return Err("Invalid artifact exporter in module.init.".into());
+    }
     let registration = Registration::deserialize(result)
         .map_err(|_| "Invalid contribution descriptors in module.init.".to_owned())?;
     registration.check(manifest, selected).map_err(|_| {
@@ -101,6 +108,11 @@ impl Module for RemoteModuleProxy {
 
     fn step_handlers(&self) -> Vec<Arc<dyn WorkflowStepHandler>> {
         self.step_handlers.clone()
+    }
+
+    fn artifact_exporter(&self) -> Option<Arc<dyn factory_module_api::artifact::Exporter>> {
+        self.registration.artifact_exporter?;
+        Some(Arc::new(RemoteWindow(self.native.clone())))
     }
 
     fn exporter(&self) -> Option<Arc<dyn factory_module_api::exporter::Exporter>> {

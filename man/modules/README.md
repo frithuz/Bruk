@@ -22,12 +22,13 @@ package the executable with its resources, then try it in an isolated profile.
 
 ## Contribution guides
 
-Built-in and standalone modules support the same fourteen contribution points in module
-API 0.7. Pick the ones your module needs.
+Built-in and standalone modules support the same fifteen contribution points in module
+API 0.8. Pick the ones your module needs.
 
 | To add | Read |
 | --- | --- |
 | An agent Bruk can install and run | [Agent providers](agent-providers/README.md), [status and installing](agent-providers/installing.md), [signing in](agent-providers/signing-in.md), [agent settings](agent-providers/settings.md) and [sessions](agent-providers/sessions.md) |
+| A destination for approved file versions and manifests | [Artifact exporters](artifact-exporters.md) |
 | A destination for approved traces or metrics | [OpenTelemetry exporters](exporters.md) |
 | A page in Settings › Modules | [Settings panes](settings-panes.md) |
 | Agents, composites, workflows or skills for every project's catalog | [Definitions](definitions.md) |

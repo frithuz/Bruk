@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Registration {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_exporter: Option<factory_module_api::artifact::Contribution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exporter: Option<factory_module_api::exporter::Contribution>,
     pub agent_providers: Vec<AgentDescriptor>,
     pub issue_sources: Vec<IssueSourceDescriptor>,
@@ -86,7 +88,17 @@ impl Registration {
     ) -> Result<(), crate::RpcError> {
         let c = &manifest.contributions;
         let verify = selected.features.iter().any(|f| f == crate::VERIFY);
-        if self.exporter != c.exporter
+        if self.artifact_exporter != c.artifact_exporter
+            || self.artifact_exporter.is_some_and(|decl| {
+                decl.version != factory_module_api::artifact::VERSION
+                    || !manifest.grants(factory_module_api::CapabilityRequest::ArtifactExport)
+                    || selected.api_version < factory_module_api::ApiVersion::new(0, 8)
+                    || !selected
+                        .features
+                        .iter()
+                        .any(|f| f == factory_module_api::artifact::FEATURE)
+            })
+            || self.exporter != c.exporter
             || self.exporter.is_some_and(|decl| {
                 !decl.valid()
                     || !selected

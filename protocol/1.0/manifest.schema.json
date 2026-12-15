@@ -16,7 +16,26 @@
     "capabilities": {"type": "array", "items": {"$ref": "#/$defs/capability"}},
     "contributions": {"$ref": "#/$defs/contributions"}
   },
+  "if": {
+    "required": ["contributions"],
+    "properties": {"contributions": {"type": "object", "required": ["artifact_exporter"]}}
+  },
+  "then": {
+    "required": ["capabilities"],
+    "properties": {
+      "api_version": {"type": "object", "properties": {"major": {"const": 0}, "minor": {"type": "integer", "minimum": 8}}},
+      "capabilities": {"type": "array", "contains": {"$ref": "#/$defs/artifactCapability"}}
+    }
+  },
+  "else": {
+    "properties": {"capabilities": {"type": "array", "not": {"contains": {"$ref": "#/$defs/artifactCapability"}}}}
+  },
   "$defs": {
+    "artifactCapability": {"type": "object", "properties": {"kind": {"const": "artifact_export"}}},
+    "artifactExporter": {
+      "type": "object", "additionalProperties": false, "required": ["version", "contents"],
+      "properties": {"version": {"const": 1}, "contents": {"type": "boolean"}}
+    },
     "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
     "ids": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
     "definitionId": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"},
@@ -51,7 +70,7 @@
         },
         {
           "properties": {
-            "kind": {"enum": ["storage", "settings", "agent_environment", "notifications", "secrets", "workspace_read"]}
+            "kind": {"enum": ["storage", "settings", "agent_environment", "notifications", "secrets", "workspace_read", "artifact_export"]}
           },
           "additionalProperties": false
         }
@@ -92,6 +111,7 @@
       "type": "object",
       "properties": {
         "agent_providers": {"$ref": "#/$defs/ids"},
+        "artifact_exporter": {"$ref": "#/$defs/artifactExporter"},
         "exporter": {"$ref": "#/$defs/exporter"},
         "settings_pane": {"type": "boolean"},
         "step_types": {"$ref": "#/$defs/ids"},

@@ -1,0 +1,22 @@
+{
+  "jsonrpc": "2.0",
+  "id": 34,
+  "method": "artifact.export",
+  "params": {
+    "delivery": {
+      "version": 1,
+      "delivery_id": "98108cc6-95c4-47a6-a578-e77780db66cd",
+      "destination": {"id": "team-1", "label": "Team archive", "endpoint": "https://example.test/archive"},
+      "manifest": {
+        "version_id": "9b3ab3dd-245b-4d43-b242-e3fb146001f2",
+        "byte_count": 3,
+        "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "media_type": "text/plain",
+        "executions": [
+          {"role": "producer", "run_id": "e13b7cb31ad248bb98be6d17872366a5", "step_execution_id": "5cdda5e8d7371bb0"}
+        ]
+      }
+    },
+    "reader": 7
+  }
+}

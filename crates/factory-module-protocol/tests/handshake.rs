@@ -133,3 +133,113 @@ fn a_module_cannot_advertise_unregistered_callbacks_or_extra_handlers() {
     registration.step_verifiers = vec![StepTypeId::from_static("undeclared")];
     assert!(registration.check(&hello.manifest, &selected).is_err());
 }
+
+#[test]
+fn legacy_modules_keep_their_api_and_no_artifact_callbacks() {
+    use factory_module_api::ApiVersion;
+    use factory_module_protocol::Registration;
+    let hello: Hello = serde_json::from_value(serde_json::json!({
+        "protocol": {"major":1,"minor":0},
+        "manifest": {
+            "id":"example.legacy", "name":"Legacy", "version":"1",
+            "api_version":{"major":0,"minor":7},
+            "contributions":{"settings_pane":true},
+            "capabilities":[{"kind":"settings"}]
+        }
+    }))
+    .unwrap();
+    hello.manifest.validate().unwrap();
+    let selected = Offer::default().negotiate(&hello).unwrap();
+    assert_eq!(selected.api_version, ApiVersion::new(0, 7));
+    assert!(selected.features.is_empty());
+    let registration: Registration = serde_json::from_value(serde_json::json!({
+        "settings_pane":true
+    }))
+    .unwrap();
+    registration.check(&hello.manifest, &selected).unwrap();
+    assert!(registration.artifact_exporter.is_none());
+}
+
+#[test]
+fn artifact_registration_requires_its_own_capability_feature_and_version() {
+    use factory_module_api::{ApiVersion, Capability, ModuleId, ModuleManifest, artifact::*};
+    use factory_module_protocol::{Incompatible, PROTOCOL, Registration};
+    let decl = Contribution {
+        version: VERSION,
+        contents: true,
+    };
+    let base = ModuleManifest::new(ModuleId::from_static("acme.artifacts"), "Test", "1");
+    let manifest = base
+        .clone()
+        .with_capability(Capability::ArtifactExport)
+        .with_artifact_exporter(decl);
+    manifest.validate().unwrap();
+    for invalid in [
+        base.clone().with_artifact_exporter(decl),
+        base.with_capability(Capability::ArtifactExport),
+        manifest.clone().with_api_version(ApiVersion::new(0, 7)),
+        manifest
+            .clone()
+            .with_artifact_exporter(Contribution { version: 2, ..decl }),
+    ] {
+        assert!(invalid.validate().is_err());
+    }
+    let mut hello = Hello {
+        protocol: PROTOCOL,
+        manifest,
+        features: vec![FEATURE.into()],
+        required_features: vec![FEATURE.into()],
+    };
+    let host = Offer::default();
+    let selected = host.negotiate(&hello).unwrap();
+    let registration = Registration {
+        artifact_exporter: Some(decl),
+        ..Registration::default()
+    };
+    registration.check(&hello.manifest, &selected).unwrap();
+    assert!(
+        Registration::default()
+            .check(&hello.manifest, &selected)
+            .is_err()
+    );
+    let mut legacy = selected;
+    legacy.features.clear();
+    assert!(registration.check(&hello.manifest, &legacy).is_err());
+    hello.required_features.clear();
+    assert_eq!(host.negotiate(&hello), Err(Incompatible::Feature));
+    hello.required_features.push(FEATURE.into());
+    hello.features.clear();
+    assert_eq!(host.negotiate(&hello), Err(Incompatible::Feature));
+    let mut wire = serde_json::to_value(hello).unwrap();
+    wire["manifest"]["contributions"]["artifact_exporter"] = serde_json::json!([1, true]);
+    assert!(serde_json::from_value::<Hello>(wire.clone()).is_err());
+    wire["manifest"]["contributions"] = serde_json::json!([[1, true]]);
+    assert!(serde_json::from_value::<Hello>(wire).is_err());
+
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../protocol/1.0/examples/artifact-export.json"
+    ))
+    .unwrap();
+    let mut delivery: Delivery =
+        serde_json::from_value(example["params"]["delivery"].clone()).unwrap();
+    assert!(delivery.valid());
+    delivery.manifest.byte_count = MAX_BYTES + 1;
+    assert!(!delivery.valid());
+    for invalid in [
+        r#"{"status":"retryable","receipt":"anything"}"#,
+        r#"{"status":"confirmed","location":"private"}"#,
+        r#"{"status":"delivered"}"#,
+    ] {
+        assert!(serde_json::from_str::<Outcome>(invalid).is_err());
+    }
+    for value in [
+        "/private/path",
+        "https://example.test/?credential",
+        "\n",
+        &"x".repeat(2049),
+    ] {
+        let receipt = Receipt(value.into());
+        assert!(!receipt.valid());
+        assert_eq!(format!("{receipt:?}"), "Receipt(..)");
+    }
+}

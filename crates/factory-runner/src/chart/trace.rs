@@ -195,7 +195,7 @@ impl Trace {
             let attempt = Some(count.try_into().unwrap_or(u32::MAX));
             span.fields().attempt = attempt;
             span.fields().step_attempt = attempt;
-            span.fields().step_execution_id = Some(span.context().context.span_id);
+            span.bind_step_attempt(&work.id.attempt);
         }
         let action = step.as_ref().and_then(|s| {
             Some(s.child(match operation {

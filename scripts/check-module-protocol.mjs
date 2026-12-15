@@ -27,6 +27,38 @@ for (const name of ["hello", "init"]) {
   check(name, result, { ...reply.result, manifest: {}, settings_pane: "yes" }, false);
 }
 const registration = ajv.getSchema(`${schema.$id}#/$defs/initResult`);
+const artifacts = { version: 1, contents: true };
+const moduleManifest = {
+  ...json("examples/contributions.json"), api_version: { major: 0, minor: 8 },
+  capabilities: [{ kind: "artifact_export" }], contributions: { artifact_exporter: artifacts },
+};
+check("artifact declaration", manifest, moduleManifest);
+const artifactHello = {
+  ...json("examples/hello-result.json").result, manifest: moduleManifest,
+  features: ["artifact.export.v1"], required_features: ["artifact.export.v1"],
+};
+const helloResult = ajv.getSchema(`${schema.$id}#/$defs/helloResult`);
+check("artifact hello", helloResult, artifactHello);
+check("artifact feature missing", helloResult, { ...artifactHello, required_features: [] }, false);
+check("missing artifact capability", manifest, { ...moduleManifest, capabilities: [] }, false);
+check("missing artifact registration", manifest, { ...moduleManifest, contributions: {} }, false);
+check("unsupported artifact API", manifest, { ...moduleManifest, api_version: { major: 0, minor: 7 } }, false);
+check("artifact registration", registration, { artifact_exporter: artifacts });
+check("unsupported artifact version", registration, { artifact_exporter: { ...artifacts, version: 2 } }, false);
+const frame = json("examples/artifact-export.json");
+const { delivery } = frame.params;
+check("artifact export", rpc, frame);
+check("inventory", rpc, { ...frame, params: { delivery } });
+check("restore", rpc, { ...frame, method: "artifact.restore", params: { delivery, receipt: "object-3" } });
+check("reader", rpc, { ...frame, method: "callback.artifact_read", params: { handle: 7, value: {} } });
+for (const change of [{ path: "private" }, { byte_count: 8388609 }, { sha256: "bad" }]) {
+  const invalid = { ...delivery, manifest: { ...delivery.manifest, ...change } };
+  check("invalid artifact", rpc, { ...frame, params: { delivery: invalid } }, false);
+}
+const artifactOutcome = ajv.getSchema(`${schema.$id}#/$defs/artifactOutcome`);
+check("receipt", artifactOutcome, { status: "confirmed", receipt: "object-3" });
+check("unconfirmed receipt", artifactOutcome, { status: "partial", receipt: "object-3" }, false);
+check("private receipt", artifactOutcome, { status: "confirmed", receipt: "/path/private" }, false);
 const step = { id: "build", title: "Build", monogram: "B", writes: false };
 const port = { id: "count", label: "Count", value_type: "integer" };
 check("step", registration, { step_types: [{ ...step, outputs: [port] }] });

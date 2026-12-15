@@ -39,6 +39,11 @@ use crate::{
 pub trait Module: Send + Sync {
     fn manifest(&self) -> ModuleManifest;
 
+    /// Since API 0.8. Independent of the OpenTelemetry exporter.
+    fn artifact_exporter(&self) -> Option<Arc<dyn crate::artifact::Exporter>> {
+        None
+    }
+
     /// Since API 0.7. The manifest must declare exactly the supported signals.
     fn exporter(&self) -> Option<Arc<dyn crate::exporter::Exporter>> {
         None

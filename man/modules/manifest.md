@@ -26,6 +26,7 @@ Bruk decides [agent tool requests](agent-providers/sessions.md#sandbox-modes) se
 | `agent_environment` | `Capability::AgentEnvironment` | Read a live session's resolved environment, including secrets. Passing the session token to a process doesn't require this capability. |
 | `notifications` | `Capability::Notifications` | Post macOS notifications and Inbox › Setup items. |
 | `secrets` | `Capability::Secrets` | Store module credentials and read secrets the user selected for this module in the relevant scope. A reference alone grants no access. |
+| `artifact_export` | `Capability::ArtifactExport` | Receive separately authorized [artifact deliveries](artifact-exporters.md). |
 | `workspace_read` | `Capability::WorkspaceRead` | Read [what the window shows](views.md#reading-what-the-window-shows), including the selected project, open run, steps, output and changes. |
 
 Request only what you use. For example, `{"kind":"network","hosts":["api.example.com"]}`

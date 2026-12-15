@@ -71,6 +71,7 @@
 #[cfg(test)]
 mod app_secrets_tests;
 mod approval;
+pub mod artifacts;
 pub mod bruk_mcp;
 mod builtin;
 mod clock;

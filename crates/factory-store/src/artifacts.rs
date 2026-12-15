@@ -18,6 +18,7 @@ use std::{
 };
 
 type Database = Arc<Mutex<ProjectDatabase>>;
+mod delivery;
 pub mod export;
 mod retention;
 pub(crate) use retention::sweep_on_startup;

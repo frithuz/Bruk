@@ -142,6 +142,21 @@ impl Telemetry {
             .finalize();
         format!("{bytes:x}")[..32].to_owned()
     }
+    /// Attempt tokens are fresh on retries and rewinds. Use the same opaque
+    /// span ID when resolving a confirmed artifact after a restart.
+    pub fn step_execution_id(&self, attempt: &str) -> String {
+        self.opaque("workflow.attempt", attempt)[..16].to_owned()
+    }
+
+    pub(crate) fn workflow_trace_route(&self, module: &str) -> Option<u64> {
+        let routes = lock(&self.0.routes);
+        let sub = routes.sinks.get(module)?;
+        (matches!(sub.sink, Sink::Queue(_))
+            && sub.grant.traces
+            && sub.grant.capture.intersect(routes.capture).workflows)
+            .then_some(sub.generation)
+    }
+
     pub fn record(&self, name: &str) -> Recording {
         self.record_with(
             name,
@@ -331,6 +346,15 @@ pub struct Span {
 impl Span {
     pub(crate) fn protect_artifacts(&mut self) {
         self.parent.private_artifacts = true;
+    }
+
+    /// Bind before opening children, so they inherit this exact execution.
+    pub fn bind_step_attempt(&mut self, attempt: &str) {
+        let id = self.parent.telemetry.step_execution_id(attempt);
+        self.parent.context.span_id = id.clone();
+        let data = self.data.as_mut().unwrap();
+        data.context.span_id = id.clone();
+        data.fields.step_execution_id = Some(id);
     }
 
     pub fn restrict_routes(&mut self, ids: Vec<String>) {

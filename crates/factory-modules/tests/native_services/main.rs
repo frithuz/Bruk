@@ -1,5 +1,6 @@
 //! Run the same module in-process and over the SDK's real stdio transport.
 mod agents;
+mod artifacts;
 mod definitions;
 mod github;
 mod issues;
@@ -57,6 +58,14 @@ fn main() {
             eprintln!("wire-only {PICKED}");
             return factory_module_sdk::run(Services).unwrap();
         }
+        "artifacts-peer" => {
+            return factory_module_sdk::run_with_features(
+                artifacts::Probe,
+                artifacts::FEATURES,
+                artifacts::FEATURES,
+            )
+            .unwrap();
+        }
         "agents-peer" => return factory_module_sdk::run(agents::Kit("4")).unwrap(),
         "agents-update" => return factory_module_sdk::run(agents::Kit("5")).unwrap(),
         "definitions-peer" => return factory_module_sdk::run(definitions::Kit).unwrap(),
@@ -85,6 +94,7 @@ fn main() {
     // concurrent fork in the same process can inherit the writer (ETXTBSY).
     let tests: &[(&str, fn())] = &[
         ("native_service_parity", service_parity),
+        ("native_artifact_parity", artifacts::parity),
         ("native_agent_parity::isolated", || {
             agents::parity(ProviderLogins::Isolated)
         }),
@@ -167,7 +177,12 @@ fn write_peer(dir: &Path, peer: &str, manifest: &ModuleManifest) {
     let declaration = json!({
         "entrypoint": peer,
         "protocol": factory_module_protocol::PROTOCOL,
-        "features": if matches!(peer, "issues-peer" | "steps-peer") { VERIFICATION } else { &[] },
+        "features": match peer {
+            "artifacts-peer" => artifacts::FEATURES,
+            "issues-peer" | "steps-peer" => VERIFICATION,
+            _ => &[],
+        },
+        "required_features": if peer == "artifacts-peer" { artifacts::FEATURES } else { &[] },
         "manifest": manifest,
     });
     fs::write(dir.join("module.json"), declaration.to_string()).unwrap();

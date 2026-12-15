@@ -95,6 +95,26 @@ impl ActiveRedactors {
         serde_json::from_value(json).ok()
     }
 
+    /// Check the complete bounded snapshot, including binary data and
+    /// secrets split across consecutive stream chunks.
+    pub(crate) fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        self.app
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|r| r.matches_bytes(bytes))
+            || self
+                .handled
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|secrets| secrets.redactor().matches_bytes(bytes))
+            || self.module_values.redactor().matches_bytes(bytes)
+            || lock(&self.sessions)
+                .iter()
+                .any(|(_, r)| r.matches_bytes(bytes))
+    }
+
     pub(crate) fn redact(&self, text: &str) -> String {
         let mut out = match &*self
             .app

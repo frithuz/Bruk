@@ -853,6 +853,7 @@ states:
     );
     req.run_id = "log-parallel".into();
     let recording = record(&mut req);
+    let telemetry = req.agent_modules.telemetry().unwrap();
     let records = capture_logs(|| {
         let mut gates = vec![];
         let (control, rx) = spawn(req, launch);
@@ -936,6 +937,13 @@ states:
         .partition(|s| s.outcome == End::Skipped);
     assert_eq!(skipped.len(), 2);
     assert_eq!(executed.len(), visits.len());
+    for visit in visits {
+        let id = telemetry.step_execution_id(&visit.work.id.attempt);
+        assert_eq!(
+            executed.iter().filter(|s| s.context.span_id == id).count(),
+            1
+        );
+    }
     let attempts = selected(Op::Shell);
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0].outcome, End::Failure);

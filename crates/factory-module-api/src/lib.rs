@@ -1,7 +1,10 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.6 supports these contributions:
+//! A module adds behaviour to Bruk through contribution points. Version 0.8 supports these contributions:
 //!
+//! - [`artifact::Exporter`], which delivers approved workflow file versions and manifests
+//!   to the module's destination.
+//! - [`exporter::Exporter`], which receives independently approved traces and metrics.
 //! - [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to,
 //!   configure, and run sessions with;
 //! - [`ModuleSettingsHandler`] (`settings.pane`): a settings page under the module in
@@ -68,6 +71,7 @@
 mod macros;
 
 pub mod agent;
+pub mod artifact;
 mod cancel;
 pub mod commands;
 mod context;

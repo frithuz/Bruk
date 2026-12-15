@@ -66,6 +66,10 @@ function registration(result, declared, features) {
       throw new Failure(`module.init: register ${field} exactly as declared`);
     }
   }
+  if (!isDeepStrictEqual(result.artifact_exporter, declared.artifact_exporter) ||
+      (result.artifact_exporter && !features.includes("artifact.export.v1"))) {
+    throw new Failure("module.init: negotiate artifact.export.v1 and register the declared artifact exporter");
+  }
   if (!isDeepStrictEqual(result.exporter, declared.exporter) ||
       (result.exporter && !features.includes("telemetry.export.v1"))) {
     throw new Failure("module.init: negotiate telemetry.export.v1 and register the declared signals");

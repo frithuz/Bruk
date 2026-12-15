@@ -62,6 +62,21 @@
     "helloResult": {
       "type": "object",
       "required": ["protocol", "manifest"],
+      "if": {
+        "properties": {
+          "manifest": {
+            "type": "object", "required": ["contributions"],
+            "properties": {"contributions": {"type": "object", "required": ["artifact_exporter"]}}
+          }
+        }
+      },
+      "then": {
+        "required": ["features", "required_features"],
+        "properties": {
+          "features": {"type": "array", "contains": {"const": "artifact.export.v1"}},
+          "required_features": {"type": "array", "contains": {"const": "artifact.export.v1"}}
+        }
+      },
       "properties": {
         "protocol": {"$ref": "manifest.schema.json#/$defs/version"},
         "features": {"$ref": "manifest.schema.json#/$defs/features"},
@@ -97,6 +112,7 @@
     "initResult": {
       "type": "object",
       "properties": {
+        "artifact_exporter": {"$ref": "manifest.schema.json#/$defs/artifactExporter"},
         "exporter": {"$ref": "manifest.schema.json#/$defs/exporter"},
         "settings_pane": {"type": "boolean"},
         "commands": {"type": "boolean"},
@@ -334,9 +350,61 @@
         }}
       }
     },
+    "artifactUuid": {"type": "string", "pattern": "^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$"},
+    "artifactDestination": {
+      "type": "object", "additionalProperties": false, "required": ["id", "label"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-zA-Z0-9._~-]{1,128}$"},
+        "label": {"type": "string", "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$", "maxLength": 256},
+        "endpoint": {"type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^[^@?#\\\\]+$"}
+      }
+    },
+    "artifactReceipt": {"type": "string", "pattern": "^[a-zA-Z0-9._~-]{1,2048}$"},
+    "artifactOutcome": {
+      "type": "object", "required": ["status"],
+      "oneOf": [
+        {"properties": {"status": {"const": "confirmed"}, "receipt": {"$ref": "#/$defs/artifactReceipt"}}, "additionalProperties": false},
+        {"properties": {"status": {"enum": ["retryable", "partial", "rejected", "unknown", "cancelled"]}}, "additionalProperties": false}
+      ]
+    },
+    "artifactDelivery": {
+      "type": "object", "required": ["version", "delivery_id", "destination", "manifest"], "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "delivery_id": {"$ref": "#/$defs/artifactUuid"},
+        "destination": {"$ref": "#/$defs/artifactDestination"},
+        "manifest": {
+          "type": "object", "required": ["version_id", "byte_count", "sha256"], "additionalProperties": false,
+          "properties": {
+            "version_id": {"$ref": "#/$defs/artifactUuid"},
+            "sha256": {"type": "string", "pattern": "^(?!0{64}$)[0-9a-f]{64}$"},
+            "byte_count": {"type": "integer", "minimum": 0, "maximum": 8388608},
+            "media_type": {"type": "string", "pattern": "^[A-Za-z0-9!#$&^_.+-]{1,127}/[A-Za-z0-9!#$&^_.+-]{1,127}$"},
+            "schema_version": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "executions": {"type": "array", "maxItems": 128, "items": {
+              "type": "object", "additionalProperties": false, "required": ["role", "run_id", "step_execution_id"],
+              "properties": {
+                "role": {"enum": ["producer", "reviewer", "consumer"]},
+                "run_id": {"type": "string", "pattern": "^(?!0{32}$)[0-9a-f]{32}$"},
+                "step_execution_id": {"type": "string", "pattern": "^(?!0{16}$)[0-9a-f]{16}$"}
+              }
+            }}
+          }
+        }
+      }
+    },
     "contribution": {
       "type": "object",
       "oneOf": [
+        {"properties": {"method": {"const": "artifact.destination"}, "params": {"type": "object", "maxProperties": 0}}},
+        {"properties": {"method": {"const": "artifact.export"},
+          "params": {"type": "object", "required": ["delivery"], "additionalProperties": false, "properties": {
+            "delivery": {"$ref": "#/$defs/artifactDelivery"}, "reader": {"$ref": "#/$defs/id"}
+          }}}},
+        {"properties": {"method": {"const": "artifact.restore"},
+          "params": {"type": "object", "required": ["delivery", "receipt"], "additionalProperties": false, "properties": {
+            "delivery": {"$ref": "#/$defs/artifactDelivery"}, "receipt": {"$ref": "#/$defs/artifactReceipt"}
+          }}}},
         {"properties": {"method": {"const": "telemetry.export"}, "params": {"$ref": "#/$defs/batch"}}},
         {"properties": {"method": {"enum": ["telemetry.flush", "telemetry.shutdown", "telemetry.destination"]},
           "params": {"type": "object", "maxProperties": 0}}},
@@ -832,6 +900,10 @@
     "callback": {
       "type": "object",
       "oneOf": [
+        {"properties": {"method": {"const": "callback.artifact_read"},
+          "params": {"type": "object", "required": ["handle", "value"], "additionalProperties": false, "properties": {
+            "handle": {"$ref": "#/$defs/id"}, "value": {"type": "object", "maxProperties": 0}
+          }}}},
         {
           "properties": {
             "method": {"const": "session.on_event"},

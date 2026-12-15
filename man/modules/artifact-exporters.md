@@ -1,0 +1,107 @@
+# Write an artifact exporter
+
+An artifact exporter publishes an approved version of a workflow file and
+its integrity manifest. Bruk keeps the original locally. Your module owns
+the destination settings, transfer protocol and verification of the remote
+copy. Automatic delivery is off. Neither installing the module nor enabling
+[OpenTelemetry](exporters.md) sends files.
+
+## Register the exporter
+
+Use module API 0.8 and [protocol 1.0](protocol.md). Include
+`artifact.export.v1` in both feature lists in `module.json` and pass both
+lists to `run_with_features`. Include these fields in the manifest,
+adjusting the network host for your service.
+
+```json
+{
+  "capabilities": [
+    {"kind": "artifact_export"},
+    {"kind": "settings"},
+    {"kind": "secrets"},
+    {"kind": "network", "hosts": ["example.test"]}
+  ],
+  "contributions": {
+    "settings_pane": true,
+    "artifact_exporter": {"version": 1, "contents": true}
+  }
+}
+```
+
+Echo the exact `artifact_exporter` declaration in `module.init`. Set
+`contents` to `false` for an inventory-only destination. Every exporter
+must accept inventory without file access. In Rust, request
+`Capability::ArtifactExport`, use `ModuleManifest::with_artifact_exporter`
+and return your [handler](../../crates/factory-module-api/src/artifact.rs)
+from `Module::artifact_exporter`. Leave the method at its default for
+modules without this contribution.
+
+Configure the service in your [settings pane](settings-panes.md). Use the
+[host services](host-services.md) for secret selection and network access.
+Return `null` from `artifact.destination` while unconfigured. Otherwise
+return a stable public `id`, a display `label` and, for a network destination,
+the public `endpoint`. The ID takes 1–128 ASCII letters, digits or
+`._~-`. Keep the label within 256 UTF-8 bytes. Use HTTPS or, for a local
+test receiver, HTTP on the loopback address. Omit credentials, query
+strings and fragments. Change the ID when the recipient changes, including
+an account or folder change behind an unchanged URL. Bruk rechecks the
+offer before delivery. Compare it with your current configuration before
+writing and never redirect queued work to a different destination.
+
+## Handle one version
+
+Read the [example request](../../protocol/1.0/examples/artifact-export.json)
+and [wire schema](../../protocol/1.0/rpc.schema.json).
+`artifact.export` supplies one `delivery` with a stable `delivery_id`, the
+approved destination and a manifest. Deduplicate retries by delivery ID.
+Keep versions distinct even when their hashes match. Preserve the
+`version_id`, `byte_count` and SHA-256 digest. Format and execution fields
+may be absent. The manifest excludes local names, paths, machine details
+and workflow events.
+
+When `reader` is absent, publish only the inventory. Otherwise call
+`Reader::next_chunk` until the result is empty. Over JSON-RPC, request
+`callback.artifact_read` with `{"handle":7,"value":{}}` for the example
+reader. Wait for each reply before requesting the next. Each reply is a
+base64 string representing the next 64 KiB, the final shorter chunk or
+the empty string at EOF. A read has a five-second deadline. The maximum
+version size is 8 MiB. Check the count and digest before confirming the
+copy. The host grants one pass and exposes no seek, path or listing call.
+
+Bruk allows two minutes per delivery and five seconds for destination
+lookup and receipt restoration. Pass the cancellation token to host HTTP
+calls and stop promptly when cancelled. The reader expires at return,
+timeout, cancellation, revocation or module disablement. Bytes already
+sent cannot be recalled. A missing acknowledgement, including a timeout,
+leaves the remote outcome uncertain.
+
+| Reply `status` | Meaning |
+| --- | --- |
+| `confirmed` | The requested inventory or verified file and manifest reached the destination. |
+| `retryable` | Nothing was accepted and retrying is safe. |
+| `rejected` | The destination refused this item. |
+| `partial` | Only part of the item was accepted. Report incomplete coverage in the manifest. |
+| `cancelled` | The operation stopped on cancellation. |
+| `unknown` | Acceptance is uncertain. Verify before repeating a write. |
+
+## Recover a receipt
+
+A confirmed file reply may include `receipt`, an opaque identifier of
+1–2048 ASCII letters, digits or `._~-`. Do not include paths, credentials,
+private filenames, URLs or diagnostic text. Use a safe encoding for
+structured identifiers. Encoding cannot protect secrets. Bruk rejects an
+unsafe receipt and keeps confirmed file receipts private to the profile,
+module, destination, version and digest. Inventory cannot confirm an upload.
+
+On renewed access, `artifact.restore` can supply the original delivery ID,
+currently permitted manifest and confirmed receipt after restart. Implement
+`Exporter::restore` to recover your reference. Return `null` on success.
+This call has no reader and must never upload the file again.
+
+For a module with an independently approved trace exporter and permission
+to correlate, `manifest.executions` can include up to 128 references for
+producing, reviewing and consuming steps. Match `run_id` and
+`step_execution_id` against the same fields on your workflow traces.
+A retry has a distinct execution reference. Use only the receipt for the
+exact version. File access confers no trace subscription and trace access
+confers no file reader.

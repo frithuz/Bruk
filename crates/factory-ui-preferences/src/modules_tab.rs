@@ -614,6 +614,10 @@ fn capability_text(capability: &Capability) -> (String, String) {
             "Keeps secrets of its own in the Keychain, and reads the ones you pick for it."
                 .to_owned(),
         ),
+        Capability::ArtifactExport => (
+            "Export workflow files",
+            "Receives only separately approved inventory and file contents.".to_owned(),
+        ),
         Capability::WorkspaceRead => (
             "See what Bruk shows",
             "The selected project, the open run with its steps, their output and its changes."

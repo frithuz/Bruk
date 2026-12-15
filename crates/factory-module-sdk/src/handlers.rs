@@ -2,6 +2,7 @@
 //! at registration receive calls for the lifetime of the connection.
 
 mod agents;
+mod artifacts;
 mod issues;
 mod sessions;
 mod steps;
@@ -32,6 +33,7 @@ use serde_json::{Value, json};
 use crate::Reply;
 
 pub(crate) struct Handlers {
+    artifacts: Option<artifacts::Handler>,
     exporter: Option<(
         factory_module_api::exporter::Contribution,
         Arc<dyn factory_module_api::exporter::Exporter>,
@@ -70,6 +72,7 @@ impl Handlers {
             _ => return Err(RpcError::invalid()),
         };
         let mut handlers = Self {
+            artifacts: artifacts::Handler::collect(module, selected)?,
             exporter,
             sessions: sessions::Sessions::default(),
             agents: agent_providers
@@ -108,6 +111,7 @@ impl Handlers {
             }
         }
         let registration = Registration {
+            artifact_exporter: handlers.artifacts.as_ref().map(|h| h.decl),
             exporter: handlers.exporter.as_ref().map(|p| p.0),
             agent_providers,
             issue_sources,
@@ -186,6 +190,11 @@ impl Handlers {
             || SettingsMap::deserialize(&params["values"]).map_err(|_| RpcError::invalid());
         let views = || self.views.as_ref().ok_or_else(RpcError::unknown);
         match method {
+            _ if method.starts_with("artifact.") => self
+                .artifacts
+                .as_ref()
+                .ok_or_else(RpcError::unknown)?
+                .dispatch(ctx, peer, method, &params, cancel),
             _ if method.starts_with("telemetry.") => {
                 let (decl, exporter) = self.exporter.as_ref().ok_or_else(RpcError::unknown)?;
                 match method {

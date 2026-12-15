@@ -466,6 +466,7 @@ pub(crate) struct ModuleEntry {
 
 /// What a module that is on contributes besides its agents.
 pub(crate) struct Running {
+    pub(crate) artifacts: Option<crate::artifacts::Registration>,
     pub(crate) exporter: Option<Arc<dyn factory_module_api::exporter::Exporter>>,
     settings: Option<Arc<dyn ModuleSettingsHandler>>,
     /// Its definitions (`definitions`), checked against its manifest; `None` when it has none.
@@ -749,7 +750,8 @@ impl ModuleHost {
             running: Mutex::new(None),
         };
         if disabled.contains(&id)
-            || (entry.manifest.contributions.exporter.is_some()
+            || ((entry.manifest.contributions.exporter.is_some()
+                || entry.manifest.contributions.artifact_exporter.is_some())
                 && !self
                     .shared
                     .settings
@@ -786,6 +788,7 @@ impl ModuleHost {
                 Self::collect_step_types(entry)?,
                 Self::collect_command_handler(entry)?,
                 Self::collect_view_provider(entry)?,
+                crate::artifacts::Registration::collect(entry)?,
                 {
                     let exporter = guard("listing its exporter", || entry.module.exporter())?;
                     if exporter.is_some() != manifest.contributions.exporter.is_some() {
@@ -799,14 +802,23 @@ impl ModuleHost {
                 },
             ))
         });
-        let (agents, settings, definitions, sources, step_types, commands, views, exporter) =
-            match contributions {
-                Ok(contributions) => contributions,
-                Err(error) => {
-                    let _ = guard("shutting down", || entry.module.shutdown());
-                    return Err(error);
-                }
-            };
+        let (
+            agents,
+            settings,
+            definitions,
+            sources,
+            step_types,
+            commands,
+            views,
+            artifacts,
+            exporter,
+        ) = match contributions {
+            Ok(contributions) => contributions,
+            Err(error) => {
+                let _ = guard("shutting down", || entry.module.shutdown());
+                return Err(error);
+            }
+        };
         log::info!(
             target: "bruk::modules",
             "module.loaded id={id} version={} api={} agents=[{}] settings_pane={} definitions={} issue_sources=[{}] step_types=[{}] commands={} menu_items={} toolbar_items={} statusbar_items={} views={}",
@@ -848,6 +860,7 @@ impl ModuleHost {
             step_map.insert(step_type.uses().to_owned(), step_type);
         }
         *lock(&entry.running) = Some(Running {
+            artifacts,
             exporter,
             settings,
             definitions,
@@ -1342,7 +1355,7 @@ impl ModuleHost {
         disconnected: bool,
     ) -> Result<(), HostError> {
         let id = &entry.manifest.id;
-        {
+        let retired = {
             // Nothing can start work in the module while its agents are held, so what is counted
             // now is all there is.
             let mut agents = self.agents_mut();
@@ -1368,8 +1381,10 @@ impl ModuleHost {
             sources.retain(|_, source| source.info.module_id != *id);
             steps.retain(|_, step_type| step_type.module_id != *id);
             self.telemetry.remove(id.as_str());
-            running.take();
-        }
+            running.take()
+        };
+        // Retiring an artifact reader can run a cancellation hook.
+        drop(retired);
         if let Err(err) =
             guard("shutting down", || entry.module.shutdown()).and_then(|result| result)
         {
@@ -1577,6 +1592,7 @@ impl ModuleHost {
         {
             self.telemetry.remove(module);
         }
+        self.invalidate_artifact_access(module);
         self.save_settings_fields(id, SettingsScope::Global, &schema, stored, own)
     }
 

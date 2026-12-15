@@ -24,6 +24,16 @@ function checkStep(step, label) {
     throw new Failure(`${label}: specify either an exact result or an integer error code`);
   }
   if ("result" in step) {
+    if (step.method === "artifact.export") {
+      schema("artifactOutcome", step.result, label);
+      if (step.result.receipt && !step.params.reader) throw new Failure(`${label}: inventory has no content receipt`);
+    }
+    if (step.method === "artifact.destination" && step.result !== null) {
+      schema("artifactDestination", step.result, label);
+    }
+    if (step.method === "artifact.restore" && step.result !== null) {
+      throw new Failure(`${label}: expect a null restore response`);
+    }
     if (step.method === "telemetry.export") {
       schema("ack", step.result, label);
       if (Buffer.byteLength(JSON.stringify(step.params)) > 256 * 1024) {
@@ -57,6 +67,12 @@ function checkStep(step, label) {
     const call = request(1, cb);
     schema("rpc", call, at);
     schema(cb.method.startsWith("host.") ? "service" : "callback", call, at);
+    if (cb.method === "callback.artifact_read") {
+      if (step.method !== "artifact.export" || step.params.reader !== cb.params.handle) {
+        throw new Failure(`${at}: use only the current delivery reader`);
+      }
+      if ("result" in cb) schema("chunk", cb.result, at);
+    }
     if ("cancel" in cb) {
       if (cb.cancel !== true || "result" in cb || "error" in cb ||
           index !== callbacks.length - 1 || step.error !== -32800) {
@@ -77,6 +93,10 @@ function checkStep(step, label) {
 function registered({ method, params }, registration) {
   const has = list => list?.some(item => item.id === params.id);
   switch (method.split(".")[0]) {
+    case "artifact":
+      return registration.artifact_exporter &&
+        ((!params.reader && method !== "artifact.restore") || registration.artifact_exporter.contents) &&
+        (!params.delivery?.manifest.executions?.length || registration.exporter?.traces);
     case "telemetry": {
       const signals = registration.exporter;
       if (!signals) return false;

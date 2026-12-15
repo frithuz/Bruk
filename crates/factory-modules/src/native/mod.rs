@@ -325,6 +325,9 @@ fn dispatch(
     if method.starts_with("session.") {
         return sessions::dispatch(peer, method, params);
     }
+    if method == "callback.artifact_read" && params.as_object().is_none_or(|args| args.len() != 2) {
+        return Err(RpcError::invalid());
+    }
     if method.starts_with("callback.") {
         return peer.callbacks().dispatch(method, params);
     }
