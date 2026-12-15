@@ -31,9 +31,11 @@ Projects come in two kinds:
   URL, scp-style address, local path, or GitHub `owner/repo` shorthand).
 - **External** — a clone you already have stays where it is; Bruk only records its path.
 
-Removing a project (**Remove**, which doesn't ask first) never deletes its files, and for a clone
-Bruk made, the status line says where it still is. Its run history, chats and project secrets go
-with it.
+**Remove** leaves the repository files in place. For a clone Bruk made, the status
+line says where it still is. Removing the project deletes its run history, chats,
+project secrets, local [audit evidence](../workflows/audit-evidence.md) and delivery
+queue. Bruk asks before removal if it detects unresolved deliveries or recording
+problems. Export any records you need before choosing **Remove**.
 
 Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
 

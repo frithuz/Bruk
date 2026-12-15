@@ -185,6 +185,11 @@ Filters** shows every run again. Narrowing the runs differently starts again fro
 and so does opening another project's Run history, unnarrowed. The page you were on, and how the
 runs were narrowed, are kept while you open a run and come back.
 
+To inspect a run's signed observations or save a file, see
+[Workflow audit evidence](audit-evidence.md). Administrators can
+[manage audit delivery](audit-delivery.md) and
+[verify an evidence file](audit-format.md).
+
 ## A run's view
 
 Open a run from the workflow, Run history or the Inbox. The diagram shows the saved machine.

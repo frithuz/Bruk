@@ -48,7 +48,8 @@ limits can omit or shorten text, and cannot identify every sensitive value.
 Use synthetic content to check exactly what a recipient sees.
 
 Clear a destination's signal approvals and apply to stop that route.
-**Stop all** cancels Bruk's deliveries and keeps your choices. In-flight
+**Stop all** cancels Bruk's trace and metric deliveries and keeps your choices.
+[Audit Logs](../workflows/audit-delivery.md) use separate signed settings. In-flight
 requests might already have reached a receiver. Remove saved headers
 separately if you want to delete them from Keychain. Ask the recipient
 to delete previously delivered data under its retention policy. Opening
@@ -149,6 +150,9 @@ It never authorizes raw transcript export. Turn it off to stop future
 reads and delivery.
 
 ## Missing records
+
+The following applies to traces and metrics. For the durable audit queue,
+see [Check delivery](../workflows/audit-delivery.md#check-delivery).
 
 - Check the current Bruk folder, global switch, signal, endpoint suffix and
   both sets of source permissions. Refresh after saving module settings.

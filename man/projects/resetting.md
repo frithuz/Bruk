@@ -12,10 +12,11 @@ choice and any staged Bruk update in place. Shared provider logins stay signed i
 
 ## What Reset Bruk deletes
 
-- Bruk's database, `bruk.db`: projects, chats, runs and their history, settings, and the names of
-  secrets.
-- Every Keychain item Bruk made for that database: app and project secrets, credentials, and those
-  modules keep, such as Claude's API key.
+- Bruk's database, including projects, chats, run history, settings, secret names,
+  local [audit evidence](../workflows/audit-evidence.md) and pending deliveries.
+  Export any records you need before confirming the reset.
+- Keychain items Bruk made for that database, including its audit signing key,
+  app and project secrets, credentials and items its modules keep.
 - The profile's [local modules](../modules/managing.md), their approvals, settings, data and
   caches. Reset leaves disabled modules off throughout cleanup. The original folder or ZIP you
   selected outside the Bruk folder stays where it was.
@@ -37,6 +38,8 @@ choice and any staged Bruk update in place. Shared provider logins stay signed i
 - Logins other apps use too: Antigravity's, Claude Code's, your own Codex login that Bruk links to,
   and those of `gh`, AWS, Google Cloud and SSH.
 - Keychain items of any other Bruk folder on the Mac.
+- Separately saved evidence files, administrator-managed audit settings and
+  receiver credentials. See [Retire a profile](../workflows/audit-delivery.md#retire-a-profile).
 - Any other file in the Bruk folder.
 
 ## How it goes

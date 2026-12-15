@@ -239,6 +239,8 @@ fn contents_are_one_tab_stop_and_arrows_select_and_disclose_nested_pages() {
 
 #[test]
 fn contents_reach_every_page_once_and_indexes_open_separately() {
+    use nsh_core::prelude::{Size, px};
+
     let tmp = TempDir::new().unwrap();
     let mut app = reader(&tmp);
     assert!(app.shows("Managing modules"));
@@ -270,6 +272,16 @@ fn contents_reach_every_page_once_and_indexes_open_separately() {
         !app.screen()
             .matches("id:docs-topic-modules/agent-providers")
             .unwrap()
+    );
+    // The contents tree virtualizes offscreen rows. Give the fully expanded
+    // catalog room to mount every topic before counting layout nodes.
+    resize_window_holding(
+        &mut app,
+        "id:docs-article",
+        Size::new(
+            px(960.),
+            px(200. + 40. * factory_manual::PAGES.len() as f32),
+        ),
     );
     for p in factory_manual::PAGES {
         if p.parent.is_some() && p.children().next().is_some() {
