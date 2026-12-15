@@ -451,7 +451,20 @@ fn queued_work_respects_drafts_renames_intake_validation_and_the_project_switch(
         app.press_key("alt+mod+enter").unwrap();
         app.wait_for("text:/No queued issue can start.*draft/")
             .unwrap();
+
+        // Reloading a published revision clears the wait without dispatching the issue.
+        let draft = fs::read_to_string(&file).unwrap();
+        fs::write(&file, TRIAGE).unwrap();
+        app.press("id:sidebar-workflows-1").unwrap();
+        app.press("id:wfo-header-reload").unwrap();
+        app.press("id:sidebar-work-queue-1").unwrap();
+        app.wait_for_gone("id:wq-card-github-issue-13-waits", RUN_WAIT)
+            .unwrap();
+        app.wait_until_idle().unwrap();
         assert!(db.list_all_workflow_runs().unwrap().is_empty());
+        fs::write(&file, draft).unwrap();
+        app.press("id:sidebar-workflows-1").unwrap();
+        app.press("id:wfo-header-reload").unwrap();
         app.press_key("mod+shift+,").unwrap();
         app.press("id:ps-tab-workflows").unwrap();
         app.press("id:ps-workflow-switch-review-work").unwrap();

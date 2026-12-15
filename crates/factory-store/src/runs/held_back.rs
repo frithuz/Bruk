@@ -19,7 +19,6 @@
 //! it only once it takes the case. The Workflows page, the workflow editor and the issue's
 //! inspector warn about it instead ([`BranchHold`]).
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use factory_config::ProjectSettings;
@@ -556,12 +555,23 @@ fn held_back_auto_started_work(
         .collect()
 }
 
+#[derive(Clone, Default)]
+struct HeldBack(BTreeMap<String, BTreeSet<(String, WorkKind)>>);
+
+/// Recompute why the project's work waits without treating a file change
+/// as a request to start it. Call inside the batch that changes the catalog.
+pub(crate) fn reset_after_reload(project: &str) {
+    global::<HeldBack>().update(|held| {
+        held.0.remove(project);
+    });
+}
+
 /// Starts work queue issues waiting for a workflow once it can take them (everything it needs is
 /// reachable again, it's switched back on, or an issue can run it again), in the projects that
 /// start matching work by themselves, as many as the project runs at once. Call it once, from
 /// inside the window.
 pub fn watch_held_back_work() {
-    let held: RefCell<BTreeMap<String, BTreeSet<(String, WorkKind)>>> = RefCell::default();
+    let held = global::<HeldBack>();
     effect(move || {
         let now = core().with(|core| {
             project_settings().with(|settings| {
@@ -572,7 +582,8 @@ pub fn watch_held_back_work() {
                 })
             })
         });
-        let before = held.replace(now.clone());
+        let mut before = BTreeMap::new();
+        held.update(|held| before = std::mem::replace(&mut held.0, now.clone()));
         let freed: Vec<_> = before
             .into_iter()
             .filter_map(|(project, names)| {

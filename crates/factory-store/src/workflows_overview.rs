@@ -379,6 +379,14 @@ pub fn open_run_form() {
 
 pub fn reload_active_project_catalog() {
     batch(|| {
+        let project = core().with_untracked(Core::selected_project_name);
+        crate::runs::held_back::reset_after_reload(&project);
+        refresh_active_project();
+    });
+}
+
+fn refresh_active_project() {
+    batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 project_settings().update(|settings| {
@@ -911,7 +919,8 @@ pub fn toggle_overview_workflow_draft(id: &str) {
         return set_status_message(format!("Cannot {action}. {err}"));
     }
     batch(|| {
-        reload_active_project_catalog();
+        // Explicit publication can release work waiting for this workflow.
+        refresh_active_project();
         close_workflows_run_form();
         let action = if draft { "Moved to draft" } else { "Published" };
         let mut message = format!("{action} '{}'", entry.document.metadata().name);
