@@ -1325,7 +1325,27 @@ pub(crate) fn run_module_turn(
         return Ok(failed(&reason));
     }
 
+    use crate::PausedChatTurn;
     let mut resume = request.resumable_session_id();
+    let continuing = if let Some(PausedChatTurn::Suspended {
+        provider: saved,
+        module,
+        session,
+    }) = control.continuing()
+    {
+        if saved != provider.as_str()
+            || *module != agent.module_id.to_string()
+            || resume != Some(session.as_str())
+            || !capabilities.supports_session_load
+        {
+            return Ok(failed(
+                "The saved agent session is unavailable. Review this chat before continuing. Bruk did not repeat the message.",
+            ));
+        }
+        true
+    } else {
+        false
+    };
     if resume.is_some() && !capabilities.supports_session_load {
         log::info!(target: "bruk::chat", "chat.turn.resume_skipped chat_id={chat_id} reason=unsupported");
         let _ = tx.send(ChatEvent::Notice {
@@ -1499,6 +1519,14 @@ pub(crate) fn run_module_turn(
             .models
             .set_offered(&session.config_options());
     }
+    if continuing && resume != Some(session.session_id()) {
+        close_children();
+        session.close();
+        settings_changed(&mut transcript);
+        return Ok(failed(
+            "The agent opened a different session. Review this chat before continuing. Bruk did not repeat the message.",
+        ));
+    }
     if let Some(text) = request.session_left_behind() {
         let _ = tx.send(ChatEvent::Notice { text });
     }
@@ -1514,13 +1542,14 @@ pub(crate) fn run_module_turn(
     let turn_cancel = CancelToken::new();
     let worker_session = Arc::clone(&session);
     let worker_cancel = turn_cancel.clone();
-    let prompt = prompt_request(request, &capabilities.prompt);
+    let pause = control.pause_signal().clone();
+    let prompt = (!continuing).then(|| prompt_request(request, &capabilities.prompt));
     let spawned = std::thread::Builder::new()
         .name("bruk-chat-turn".to_owned())
         .spawn(move || {
             // The turn waits for `Done`, so it has to come even if the module panics.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                worker_session.prompt(prompt, &worker_cancel)
+                worker_session.prompt_pausable(prompt, &worker_cancel, &pause)
             }))
             .unwrap_or_else(|_| {
                 Err(
@@ -1676,6 +1705,23 @@ pub(crate) fn run_module_turn(
     }
     .and_then(ReadOnlyCheck::report);
     let finished = matches!(result, Some(Ok(_)));
+    let saved = match &result {
+        Some(Ok(outcome)) if outcome.stop_reason == StopReason::Suspended => {
+            Some(if outcome.deferred {
+                control
+                    .continuing()
+                    .cloned()
+                    .unwrap_or(PausedChatTurn::Unsent)
+            } else {
+                PausedChatTurn::Suspended {
+                    provider: provider.to_string(),
+                    module: agent.module_id.to_string(),
+                    session: session.session_id().to_owned(),
+                }
+            })
+        }
+        _ => None,
+    };
 
     // Whether the chat's own turn found the agent signed out.
     let mut own_signed_out = false;
@@ -1824,6 +1870,14 @@ pub(crate) fn run_module_turn(
     let servers = transcript.mcp_failures.healthy(&transcript.mcp);
     if !servers.is_empty() {
         let _ = tx.send(ChatEvent::McpServersReady(servers));
+    }
+    if failure.is_none()
+        && let Some(turn) = saved
+    {
+        control.save_turn(turn);
+        transcript.send(ChatEvent::Notice {
+            text: "Chat paused. Resume All Work to continue.".into(),
+        });
     }
     Ok(match failure {
         Some(reason) => failed(&redactor.redact(&reason)),

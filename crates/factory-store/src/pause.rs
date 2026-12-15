@@ -26,6 +26,8 @@ struct Scope {
     runs: BTreeSet<String>,
     chats: BTreeSet<String>,
     followups: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    turns: BTreeMap<String, factory_chat::PausedChatTurn>,
 }
 
 #[derive(Clone, Default)]
@@ -242,12 +244,19 @@ fn confirm() {
     });
 }
 
-pub(crate) fn defer_messages(id: &str, messages: Vec<String>) {
-    if messages.is_empty() {
+pub(crate) fn defer_messages(
+    id: &str,
+    messages: Vec<String>,
+    saved: Option<factory_chat::PausedChatTurn>,
+) {
+    if messages.is_empty() && saved.is_none() {
         return;
     }
     core().update(|core| {
         if let Some(scope) = &mut core.pause.scope {
+            if let Some(turn) = saved {
+                scope.turns.insert(id.into(), turn);
+            }
             scope.followups.insert(id.into(), messages);
             if let Err(err) = ProfilePause::write(core.db.as_ref(), Some(scope)) {
                 core.pause.error = Some(err);
@@ -265,14 +274,18 @@ fn release() {
         }
         if let Some(scope) = c.pause.scope.take() {
             c.pause.waiting = scope.runs;
-            released = Some(scope.followups);
+            released = Some((scope.followups, scope.turns));
         }
         c.pause.error = None;
     });
-    let Some(messages) = released else {
+    let Some((mut messages, turns)) = released else {
         return;
     };
     crate::shell::set_status_message("Work resumed. Individual pauses and holds still apply.");
+    for (id, turn) in turns {
+        let pending = messages.remove(&id).unwrap_or_default();
+        crate::chats::turns::resume_chat_turn(id, turn, pending);
+    }
     for (id, messages) in messages {
         crate::chats::turns::send_messages_left_for_next_turn(&id, messages);
     }

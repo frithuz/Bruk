@@ -1594,6 +1594,18 @@ pub struct ChatWorktreeSetup {
     pub branch: String,
 }
 
+/// A prompt that never started, or a turn whose provider durably
+/// suspended it. Only the former may be sent as a new prompt.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum PausedChatTurn {
+    Unsent,
+    Suspended {
+        provider: String,
+        module: String,
+        session: String,
+    },
+}
+
 /// Stops a running chat turn from another thread.
 #[derive(Clone, Default)]
 pub struct ChatTurnControl {
@@ -1602,6 +1614,8 @@ pub struct ChatTurnControl {
 
 #[derive(Default)]
 struct ChatTurnShared {
+    continuing: Option<PausedChatTurn>,
+    paused_turn: Mutex<Option<PausedChatTurn>>,
     pause: CancelToken,
     stopped: AtomicBool,
     cancel: CancellationToken,
@@ -1656,6 +1670,18 @@ impl ChatTurnControl {
     /// Let the issued turn finish while fencing follow-ups and children.
     pub fn pause(&self) {
         self.shared.pause.cancel();
+    }
+
+    pub(crate) fn continuing(&self) -> Option<&PausedChatTurn> {
+        self.shared.continuing.as_ref()
+    }
+
+    pub(crate) fn save_turn(&self, turn: PausedChatTurn) {
+        *lock(&self.shared.paused_turn) = Some(turn);
+    }
+
+    pub fn paused_turn(&self) -> Option<PausedChatTurn> {
+        lock(&self.shared.paused_turn).clone()
     }
 
     pub(crate) fn pause_signal(&self) -> &CancelToken {
@@ -1891,7 +1917,19 @@ pub(crate) fn report_preflight(
 /// Runs one chat turn on a background thread, returning its control and its events. The control
 /// says when the thread has ended ([`ChatTurnControl::wait_until_ended`]).
 pub fn spawn_chat_turn(request: ChatTurnRequest) -> (ChatTurnControl, mpsc::Receiver<ChatEvent>) {
-    let control = ChatTurnControl::new();
+    spawn_chat_turn_from(request, None)
+}
+
+pub fn spawn_chat_turn_from(
+    request: ChatTurnRequest,
+    continuing: Option<PausedChatTurn>,
+) -> (ChatTurnControl, mpsc::Receiver<ChatEvent>) {
+    let control = ChatTurnControl {
+        shared: Arc::new(ChatTurnShared {
+            continuing,
+            ..ChatTurnShared::default()
+        }),
+    };
     let control_for_thread = control.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {

@@ -877,6 +877,12 @@ impl AgentSession for FakeChatSession {
         })
     }
 
+    fn resume_turn(&self, _: &CancelToken, _: &CancelToken) -> Result<PromptOutcome, AgentError> {
+        self.callbacks
+            .on_event(AgentEvent::message("Continued the saved turn"));
+        Ok(done())
+    }
+
     fn cancel(&self) -> Result<(), AgentError> {
         Ok(())
     }
@@ -9872,4 +9878,69 @@ fn new_chat_agent_tiles_show_the_name_and_badge_a_module_gives_its_agent_once_it
     // VoiceOver reads the tile by the same name.
     assert!(app.screen().matches("label:Scout").unwrap());
     assert!(!app.screen().matches("label:Acme-scout").unwrap());
+}
+
+#[test]
+fn pausing_all_work_keeps_an_unsent_chat_followup_across_restart() {
+    for suspend in [true, false] {
+        check_chat_pause(suspend);
+    }
+}
+
+fn check_chat_pause(suspend: bool) {
+    factory_flags::testing::enable(factory_flags::Flag::RunPause);
+    let fake = Fake::ready();
+    fake.script(move |turn| {
+        if turn.text == "Start here" {
+            turn.reply("Finishing this turn");
+            turn.hold();
+            if suspend {
+                return PromptOutcome::new(StopReason::Suspended);
+            }
+        } else {
+            turn.reply("Follow-up complete");
+        }
+        done()
+    });
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let repo = temp.path().join("chat");
+    init_repo(&repo);
+    {
+        let mut app = start_with_claude(path.clone());
+        open_chats_for(&mut app, "chat", &repo);
+        app.type_text("id:chat-composer-input", "Start here")
+            .unwrap();
+        app.press("id:chat-send-btn").unwrap();
+        wait_until(&mut app, "the first turn", || fake.state().turn_held);
+        app.type_text("id:chat-composer-input", "And then this")
+            .unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("mod+i").unwrap();
+        app.press("id:inbox-pause-all").unwrap();
+        app.wait_for("Pausing…").unwrap();
+        assert!(!app.screen().shows("Resume All Work"));
+        fake.state().release_turn = true;
+        app.wait_for_within("Paused · progress saved. Safe to quit Bruk.", WAIT)
+            .unwrap();
+        assert_eq!(fake.prompt_texts(), ["Start here"]);
+    }
+    let mut app = start_with_db(path);
+    app.press_key("mod+i").unwrap();
+    app.wait_for("Resume All Work").unwrap();
+    assert_eq!(fake.prompt_texts(), ["Start here"]);
+    app.press("id:inbox-pause-all").unwrap();
+    wait_until(&mut app, "the queued message", || {
+        fake.state().prompts.len() == 2
+    });
+    if suspend {
+        let state = fake.state();
+        assert_eq!(state.sessions.len(), 3);
+        assert_eq!(
+            state.sessions[1].resumed.as_deref(),
+            Some(state.sessions[0].id.as_str())
+        );
+    }
+    assert_eq!(fake.prompt_texts(), ["Start here", "And then this"]);
 }

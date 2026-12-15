@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use factory_chat::{
     ChatAttachmentUpload, ChatEntry, ChatEvent, ChatSession, ChatSessionStatus, ChatTurnControl,
     ChatTurnRequest, ChatUsageDelta, ChatWorkspace, ChatWorktree, ChatWorktreeSetup,
-    chat_worktree_branch, plan_chat_attachments, spawn_chat_turn,
+    PausedChatTurn, chat_worktree_branch, plan_chat_attachments, spawn_chat_turn_from,
 };
 use factory_config::ProjectSettings;
 use factory_module_api::services::diagnostic_id;
@@ -606,6 +606,37 @@ pub(crate) fn running_chat_turn(chat_id: &str) -> Option<ChatTurnControl> {
 }
 
 pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
+    start_turn(chat_id, request, None, Vec::new());
+}
+
+pub(crate) fn resume_chat_turn(id: String, turn: PausedChatTurn, messages: Vec<String>) {
+    let mut prepared = None;
+    update_app_state(|s| {
+        let now = current_unix_seconds();
+        match s
+            .chats
+            .retry_last_chat_turn(s.core, s.settings, s.workflows, s.secrets, &id, now)
+        {
+            Ok(request) => prepared = Some(request),
+            Err(reason) => {
+                s.shell.status_message = Some(reason);
+                if !messages.is_empty() {
+                    s.chats.note_messages_not_taken(s.core, &id, &messages, now);
+                }
+            }
+        }
+    });
+    if let Some(request) = prepared {
+        start_turn(id, request, Some(turn), messages);
+    }
+}
+
+fn start_turn(
+    chat_id: String,
+    request: ChatTurnRequest,
+    saved: Option<PausedChatTurn>,
+    mut pending: Vec<String>,
+) {
     // Pasted files the turn copies into the chat, which nothing needs once it has ended.
     let pasted_dir = pasted_attachments_dir();
     let pasted: Vec<std::path::PathBuf> = request
@@ -626,7 +657,7 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
         )
     });
     let work = Arc::new(TurnWork::start(name.clone()));
-    let (control, rx) = spawn_chat_turn(request);
+    let (control, rx) = spawn_chat_turn_from(request, saved);
     if let Ok(mut reg) = chat_registry().lock() {
         reg.active.insert(chat_id.clone(), control.clone());
         reg.work.insert(chat_id.clone(), Arc::clone(&work));
@@ -853,11 +884,11 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
             }
             turn_over(&chat_id, ended);
             // Messages sent while it replied that the agent didn't take mid-turn: the next turn.
-            let messages = control.take_messages();
+            pending.extend(control.take_messages());
             if crate::pause::blocked() && ended == Some(ChatSessionStatus::Idle) {
-                crate::pause::defer_messages(&chat_id, messages);
+                crate::pause::defer_messages(&chat_id, pending, control.paused_turn());
             } else {
-                send_messages_left_for_next_turn(&chat_id, messages);
+                send_messages_left_for_next_turn(&chat_id, pending);
             }
         });
     });
