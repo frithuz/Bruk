@@ -20,6 +20,12 @@ use zeroize::Zeroize;
 pub const BRUK_KEYCHAIN_SERVICE: &str = "dev.frithuz.bruk.secrets";
 pub const DEV_KEYCHAIN_SERVICE: &str = "dev.frithuz.bruk.dev.secrets";
 
+/// Neither the workflow secrets editor nor module credentials share this
+/// service. Account names distinguish the profile, signing keys and receivers.
+pub fn audit_secret_store() -> Arc<dyn SecretStore> {
+    platform_store("dev.frithuz.bruk.audit")
+}
+
 /// Choose one service before any availability check or migration. All accounts within it
 /// retain the existing database UUID prefix, including those of modules.
 pub fn profile_secret_store(channel: Channel, fresh: bool) -> Arc<dyn SecretStore> {
