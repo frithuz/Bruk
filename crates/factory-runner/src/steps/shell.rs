@@ -29,6 +29,35 @@ impl Step for ShellCommandStepDef {
     }
 }
 
+pub(super) fn base_command(
+    request: &crate::WorkflowRunRequest,
+    dir: &std::path::Path,
+    path: &factory_types::ResolvedCommandPath,
+    shell_env_remove: &BTreeSet<String>,
+) -> ChildCommand {
+    // Its own session and process group, so Stop and quitting end what the command started too,
+    // and a command that would prompt on the terminal Bruk was started from fails instead.
+    let mut command = ChildCommand::new("/bin/sh")
+        .arg("-c")
+        .current_dir(dir)
+        .new_session();
+    for key in shell_env_remove {
+        command = command.env_remove(key);
+    }
+    // Project variables and the step's `env:` take precedence over both defaults.
+    if let Some(sock) = &request.ssh_auth_sock
+        && !shell_env_remove.contains(SSH_AUTH_SOCK_ENV)
+    {
+        command = command.env(SSH_AUTH_SOCK_ENV, sock);
+    }
+    if let Some(path) = &path.login_shell
+        && !shell_env_remove.contains("PATH")
+    {
+        command = command.env("PATH", path);
+    }
+    command
+}
+
 fn run_shell_step(
     env: &mut StepEnv<'_>,
     step: &ShellCommandStepDef,
@@ -124,31 +153,18 @@ fn run_shell_step(
         )
     };
 
-    // Its own session and process group, so Stop and quitting end what the command started too,
-    // and a command that would prompt on the terminal Bruk was started from fails instead.
-    let mut command = ChildCommand::new("/bin/sh")
-        .arg("-c")
-        .current_dir(&env.working_dir)
-        .new_session();
+    #[allow(unused_mut)]
+    let mut command = base_command(
+        env.request,
+        &env.working_dir,
+        env.command_path,
+        &shell_env_remove,
+    );
     #[cfg(unix)]
     if let Some((work, _)) = input.machine {
         command = command.inherit_lease(
             crate::recovery::shell_lease(env.request, work).map_err(RunnerError::Process)?,
         );
-    }
-    for key in &shell_env_remove {
-        command = command.env_remove(key);
-    }
-    // Project variables and the step's `env:` take precedence over both defaults.
-    if let Some(sock) = &env.request.ssh_auth_sock
-        && !shell_env_remove.contains(SSH_AUTH_SOCK_ENV)
-    {
-        command = command.env(SSH_AUTH_SOCK_ENV, sock);
-    }
-    if let Some(path) = &env.command_path.login_shell
-        && !shell_env_remove.contains("PATH")
-    {
-        command = command.env("PATH", path);
     }
     // A project checkout can itself be a linked worktree. Only the runner knows whether
     // this is the run's own checkout. Neither project nor step variables can assert that.

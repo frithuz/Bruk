@@ -407,8 +407,7 @@ impl Driver<'_> {
             (
                 Phase::Interrupted,
                 RunStatusEvent::Interrupted,
-                "A module did not return a valid reply. Use Recover Run to check what happened."
-                    .into(),
+                "A step has an uncertain outcome. Use Recover Run to check what happened.".into(),
             )
         } else if let Some(h) = self.held.take() {
             let summary = held_summary(&h);

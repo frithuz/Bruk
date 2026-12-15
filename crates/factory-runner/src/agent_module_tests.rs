@@ -5386,6 +5386,8 @@ fn review_and_open_pr_returns_one_url_only_after_approval_in_an_isolated_worktre
 
 #[derive(Default)]
 struct AuditRun {
+    lose_result: &'static str,
+    saved: Mutex<Option<factory_workflow_runtime::journal::Journal>>,
     facts: Mutex<Vec<factory_workflow_runtime::audit::Observation>>,
 }
 
@@ -5395,7 +5397,9 @@ impl factory_workflow_runtime::journal::Store for AuditRun {
         journal: &factory_workflow_runtime::journal::Journal,
         _: &[String],
     ) -> Result<(), String> {
-        journal.verify()
+        journal.verify()?;
+        *lock(&self.saved) = Some(journal.clone());
+        Ok(())
     }
 
     fn captures_audit(&self) -> bool {
@@ -5407,6 +5411,9 @@ impl factory_workflow_runtime::journal::Store for AuditRun {
         _: &str,
         fact: &factory_workflow_runtime::audit::Observation,
     ) -> Result<(), String> {
+        if fact.action == self.lose_result {
+            return Err("simulated lost result".into());
+        }
         lock(&self.facts).push(fact.clone());
         Ok(())
     }
@@ -5713,4 +5720,144 @@ states:
         run.execution.error()
     );
     assert_eq!(rec.prompt_texts().len(), 1);
+}
+
+#[test]
+fn publication_recovery_preserves_uncertainty_and_reuses_remote_effects() {
+    use crate::{
+        chart::{self, Launch},
+        recovery::Providers,
+        tests::*,
+    };
+    use factory_workflow_runtime::journal::Verification;
+
+    for lost in ["git.push.result", "pr.create.result"] {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, repo) = repo_with_origin(temp.path());
+        let hooks = repo.join(".git/hooks");
+        git_ok(
+            &repo,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        write_fake_cli(
+            &hooks,
+            "pre-push",
+            "#!/bin/sh\necho push >> \"$FIXTURE/mutations\"\n",
+        );
+        let bin = temp.path().join("bin");
+        write_fake_cli(
+            &bin,
+            "gh",
+            r#"#!/bin/sh
+set -eu
+case "$1/$2" in
+  repo/view) echo '{"id":"R_sample","url":"https://example.test/org/repo"}' ;;
+  api/--hostname) echo 'revoked synthetic-secret' >&2; exit 1 ;;
+  pr/view)
+    printf '{"url":"%s","headRefOid":"%s"}\n' "$(cat "$FIXTURE/url")" "$(git rev-parse HEAD^)" ;;
+  pr/list) if [ -f "$FIXTURE/url" ]; then cat "$FIXTURE/url"; fi ;;
+  pr/create)
+    echo create >> "$FIXTURE/mutations"
+    echo https://example.test/org/repo/pull/7 | tee "$FIXTURE/url" ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let mut request = tool_only_request(&repo, NO_WORK, temp.path().join("rt"));
+        request.command_path = login_shell_path_with(bin);
+        request
+            .project_env
+            .insert("FIXTURE".into(), temp.path().display().to_string());
+        // PR before CI. There is no review or test invocation in this chart.
+        let doc = request
+            .catalog
+            .resolve_workflow("fix-issue")
+            .unwrap()
+            .document()
+            .unwrap();
+        let body = doc.machine()["states"]["publish"]["invoke"]["input"]["command"]
+            .as_str()
+            .unwrap();
+        request.workflow = definition(machine(
+            "ship",
+            vec![
+                shell("edit", "publish", "echo fixed > status.txt"),
+                shell("publish", "done", body),
+            ],
+        ));
+        let store = Arc::new(AuditRun {
+            lose_result: lost,
+            ..Default::default()
+        });
+        let registry = &request.catalog.charts.registry;
+        let launch = |journal| Launch {
+            frozen: request
+                .catalog
+                .charts
+                .freeze_document(&request.workflow)
+                .unwrap(),
+            registry: registry.clone(),
+            journal,
+            store: store.clone(),
+            task: "Ship".into(),
+            input_keys: vec![],
+        };
+        let run = |journal| {
+            let (_, events) = chart::spawn(request.clone(), launch(journal));
+            let events = events.into_iter().collect::<Vec<_>>();
+            run_finished(&events).0
+        };
+        assert_eq!(run(None), RunExecutionState::Interrupted);
+        let mut saved = lock(&store.saved).clone().unwrap();
+        let operation = saved.issued()[0].operation_id();
+        let cancel = CancelToken::new();
+        let access = Providers {
+            request: &request,
+            cancel: &cancel,
+        };
+        saved.recover(registry, &access, &*store).unwrap();
+        assert_eq!(
+            saved.issued()[0].evidence().unwrap().outcome,
+            Verification::Unknown
+        );
+        assert!(saved.continue_run(registry, &access, &*store).is_err());
+        saved
+            .confirm_retry(operation, registry, &access, &*store)
+            .unwrap();
+        saved.continue_run(registry, &access, &*store).unwrap();
+        assert_eq!(run(Some(saved)), RunExecutionState::Succeeded);
+        assert_eq!(
+            fs::read_to_string(temp.path().join("mutations")).unwrap(),
+            "push\ncreate\n"
+        );
+        let facts = lock(&store.facts);
+        let find = |name| {
+            facts
+                .iter()
+                .find(|f| f.action == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let push = find("git.push.dispatch");
+        let observed = find("git.push.reconcile");
+        assert_eq!(
+            observed.fields["remote_head"],
+            push.fields["candidate_revision"]
+        );
+        assert_eq!(
+            observed.fields["suboperation_id"],
+            push.fields["suboperation_id"]
+        );
+        assert_eq!(observed.outcome, "unknown");
+        assert!(facts.iter().all(|fact| fact.action != lost));
+        assert_eq!(find("pr.create.dispatch").actor.kind, "unknown");
+        assert!(!format!("{facts:?}").contains("synthetic-secret"));
+        let pr = find(if lost == "pr.create.result" {
+            "pr.reconcile"
+        } else {
+            "pr.create.result"
+        });
+        assert_eq!(pr.fields["pull_request"], "7");
+        assert_ne!(pr.fields["pr_head"], observed.fields["remote_head"]);
+        assert!(!facts.iter().any(|f| f.action == "review.snapshot"));
+    }
 }

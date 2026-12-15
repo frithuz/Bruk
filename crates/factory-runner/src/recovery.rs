@@ -279,6 +279,15 @@ impl RecoveryAccess for Providers<'_> {
         }))
     }
 
+    fn inspect_target(
+        &self,
+        host: &HostState,
+        work: &Work,
+        operation: OperationId,
+    ) -> Vec<factory_workflow_runtime::audit::Observation> {
+        crate::steps::publication::reconcile(self.request, self.cancel, host, work, operation)
+    }
+
     fn retry_history(
         &self,
         host: &HostState,

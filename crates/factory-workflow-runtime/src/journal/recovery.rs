@@ -25,6 +25,18 @@ pub trait RecoveryAccess {
         destination: &Destination,
     ) -> Result<Option<Evidence>, String>;
 
+    /// Read-only evidence about the current target. Unlike an authenticated
+    /// operation receipt it cannot establish who changed that target or
+    /// whether the original worker completed.
+    fn inspect_target(
+        &self,
+        _host: &HostState,
+        _work: &Work,
+        _operation: OperationId,
+    ) -> Vec<crate::audit::Observation> {
+        vec![]
+    }
+
     /// The original uncertain attempt and its replacement share a timeline.
     fn retry_history(
         &self,
@@ -181,6 +193,12 @@ impl Journal {
                         None => Verification::NeverExecuted,
                     };
                     Evidence::new(id, outcome)
+                }
+                VerificationMethod::Unsupported if store.captures_audit() => {
+                    for observation in access.inspect_target(self.checkpoint.host(), work, id) {
+                        store.observe(self.run_id(), &observation)?;
+                    }
+                    Evidence::new(id, Verification::Unknown)
                 }
                 _ => Evidence::new(id, Verification::Unknown),
             };

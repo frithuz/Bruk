@@ -344,3 +344,92 @@ pub(super) fn publish(
     audit.record(observed.actor(publisher))?;
     Ok(output)
 }
+
+/// Recover Run can inspect remote state, even if the Mac stopped before
+/// persisting a shell result. It cannot prove who set a ref, turn an
+/// arbitrary shell step into a verifier, or supply a successful exit code.
+pub(crate) fn reconcile(
+    request: &crate::WorkflowRunRequest,
+    cancel: &CancelToken,
+    saved: &factory_workflow_runtime::checkpoint::HostState,
+    work: &factory_workflows::machine::Work,
+    id: factory_workflow_runtime::journal::OperationId,
+) -> Vec<Observation> {
+    use factory_secrets::{CancellationToken, RunSecretsCache};
+    use std::collections::BTreeSet;
+
+    if work.src != "bruk.shell"
+        || !saved.is_isolated_worktree
+        || saved.working_dir != request.runtime_root().join(crate::RUN_WORKTREE_DIR)
+        || !saved.working_dir.join(".git").is_file()
+        || request.validate_workspace(saved).is_err()
+        || work.input["env"]
+            .as_object()
+            .is_some_and(|vars| vars.keys().any(|name| name != "PR_TITLE"))
+    {
+        return vec![];
+    }
+    let Some(script) = work.input["command"].as_str().and_then(script) else {
+        return vec![];
+    };
+    let (vars, remove) = if let Some(resolver) = &request.secret_resolver {
+        let token = CancellationToken::new();
+        let stop = token.clone();
+        let _registration = cancel.on_cancel(move || stop.cancel());
+        let resolved =
+            resolver.resolve_for_execution(request.project_id, &mut RunSecretsCache::new(), &token);
+        if !resolved.failures.is_empty() {
+            return vec![];
+        }
+        (
+            resolved.agent_and_steps_env(),
+            resolved.strip_from_child_env.clone(),
+        )
+    } else {
+        (
+            request.project_env.clone(),
+            BTreeSet::from(["GH_TOKEN".to_owned()]),
+        )
+    };
+    let shell = super::shell::base_command(
+        request,
+        &saved.working_dir,
+        &request.command_path.resolve(),
+        &remove,
+    )
+    .envs(vars)
+    .env("BRUK_RUN_BRANCH", &saved.branch_name);
+    let commands = Commands {
+        shell: &shell,
+        script,
+        cancel,
+    };
+    let fact = |action, target| {
+        stage(
+            action,
+            target,
+            "unknown",
+            &id.to_string(),
+            &saved.branch_name,
+        )
+        .actor(Actor::unknown())
+        .field("operation_id", id.to_string())
+        .field("attempt", &work.id.attempt)
+        .field("invocation", &work.invoke_id)
+    };
+    let mut push = fact("git.push.reconcile", "push");
+    if let Some(remote) = commands.remote_head() {
+        push = push.field("remote_head", remote);
+    }
+    let mut pr = fact("pr.reconcile", "pull_request");
+    if let Some(repository) = commands.repository() {
+        pr = repository.attach(pr);
+    }
+    if let Some(url) =
+        commands.query(commands.command(&format!("{}printf '%s' \"$url\"", script.lookup)))
+        && !url.is_empty()
+    {
+        pr = commands.pull_request(&url, pr);
+    }
+    vec![push, pr]
+}
