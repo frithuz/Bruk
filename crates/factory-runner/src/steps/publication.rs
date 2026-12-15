@@ -97,12 +97,41 @@ impl Commands<'_> {
     fn remote_head(&self) -> Option<String> {
         let head = self.query(self.command(
             r#"
-[ "$(git remote get-url --all origin)" = "$(git remote get-url --push --all origin)" ] || exit 1
+push_url=$(git remote get-url --push --all origin)
+[ "$(printf '%s\n' "$push_url" | wc -l)" -eq 1 ] || exit 1
+[ "$(git remote get-url --all origin)" = "$push_url" ] || exit 1
 git ls-remote --refs origin "refs/heads/$branch"
 "#,
         ))?;
         let (oid, _) = head.split_once('\t')?;
         revision::oid(oid).map(str::to_owned)
+    }
+
+    // Git may push to a fork even when gh defaults to the upstream PR base.
+    // Keep an offline reference to the destination if the API is unavailable.
+    fn push_target(&self) -> PushTarget {
+        let remote = self
+            .query(self.command("git remote get-url --push --all origin"))
+            .and_then(|url| Remote::parse(&url));
+        let id = remote.as_ref().and_then(|remote| {
+            // A pushurl alone must never send gh credentials to a new host.
+            let fetch = self.query(self.command("git remote get-url --all origin"))?;
+            if Remote::parse(&fetch)?.host != remote.host {
+                return None;
+            }
+            let url = format!("https://{}/{}", remote.host, remote.slug);
+            let json = self.query(
+                self.command(
+                    r#"[ "${GH_HOST:-github.com}" = "$BRUK_PUSH_HOST" ] || exit 1
+gh repo view "$BRUK_PUSH_URL" --json id,url"#,
+                )
+                .env("BRUK_PUSH_HOST", &remote.host)
+                .env("BRUK_PUSH_URL", &url),
+            )?;
+            let repo: Repository = serde_json::from_str(&json).ok()?;
+            (repo.url.eq_ignore_ascii_case(&url) && valid_id(&repo.id)).then_some(repo.id)
+        });
+        PushTarget { remote, id }
     }
 
     fn repository(&self) -> Option<Repository> {
@@ -168,17 +197,74 @@ fn valid_id(value: &str) -> bool {
 
 fn host(url: &str) -> Option<&str> {
     let name = url.strip_prefix("https://")?.split_once('/')?.0;
-    (!name.is_empty()
-        && name.len() <= 253
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')))
-    .then_some(name)
+    valid_host(name).then_some(name)
+}
+
+fn valid_host(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
 }
 
 fn pr_number(url: &str) -> Option<(&str, u64)> {
     let (_, number) = url.rsplit_once("/pull/")?;
     Some((host(url)?, number.parse().ok()?))
+}
+
+struct Remote {
+    host: String,
+    slug: String,
+}
+
+impl Remote {
+    // Accept one conventional HTTPS or SSH owner/repository URL only. Never
+    // copy userinfo, a local path, a query or the raw slug into the journal.
+    fn parse(url: &str) -> Option<Self> {
+        let (host, path) = if let Some(rest) = url.strip_prefix("git@") {
+            rest.split_once(':')?
+        } else {
+            url.strip_prefix("https://")
+                .or_else(|| url.strip_prefix("ssh://git@"))
+                .or_else(|| url.strip_prefix("ssh://"))?
+                .split_once('/')?
+        };
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let slug = path.strip_suffix(".git").unwrap_or(path);
+        let (owner, name) = slug.split_once('/')?;
+        let valid = |part: &str| {
+            !matches!(part, "" | "." | "..")
+                && part.len() <= 100
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        };
+        (valid_host(host) && valid(owner) && valid(name)).then(|| Self {
+            host: host.to_ascii_lowercase(),
+            slug: slug.to_ascii_lowercase(),
+        })
+    }
+}
+
+struct PushTarget {
+    remote: Option<Remote>,
+    id: Option<String>,
+}
+
+impl PushTarget {
+    fn attach(&self, fact: Observation) -> Observation {
+        let fact = fact.field("repository_id", self.id.as_deref().unwrap_or("unknown"));
+        match &self.remote {
+            Some(remote) => fact
+                .field("repository_host", &remote.host)
+                .field("repository_slug_sha256", sha256(&remote.slug)),
+            None => fact.field("repository_host", "unknown"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -257,8 +343,10 @@ pub(super) fn publish(
         return Ok(prepared);
     }
     let head = candidate.as_deref().unwrap_or("unknown");
+    let target = cmd.push_target();
     let push = |action, outcome| {
-        fact(action, "push", outcome)
+        target
+            .attach(fact(action, "push", outcome))
             .field("candidate_revision", head)
             .actor(Actor::unknown())
     };
@@ -417,7 +505,9 @@ pub(crate) fn reconcile(
         .field("attempt", &work.id.attempt)
         .field("invocation", &work.invoke_id)
     };
-    let mut push = fact("git.push.reconcile", "push");
+    let mut push = commands
+        .push_target()
+        .attach(fact("git.push.reconcile", "push"));
     if let Some(remote) = commands.remote_head() {
         push = push.field("remote_head", remote);
     }
@@ -432,4 +522,88 @@ pub(crate) fn reconcile(
         pr = commands.pull_request(&url, pr);
     }
     vec![push, pr]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{git_ok, repo_with_origin, write_fake_cli};
+
+    #[test]
+    fn push_url_must_be_a_single_unambiguous_remote() {
+        for url in [
+            "https://user:password@github.com/org/repo",
+            "https://github.com/org/repo?token=secret",
+            "https://github.com/org/repo/other",
+            "https://github.com/org/..",
+            "git@github.com:a/b.git\ngit@github.com:c/d.git",
+            "file:///tmp/local.git",
+        ] {
+            assert!(Remote::parse(url).is_none());
+        }
+        assert_eq!(
+            Remote::parse("ssh://git@github.com/Fork/Repo.git")
+                .unwrap()
+                .slug,
+            "fork/repo"
+        );
+    }
+
+    #[test]
+    fn push_uses_the_explicit_fork_and_never_queries_another_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, repo) = repo_with_origin(temp.path());
+        let bin = temp.path().join("bin");
+        let calls = temp.path().join("calls");
+        write_fake_cli(
+            &bin,
+            "gh",
+            r#"#!/bin/sh
+echo "$*" >> "$CALLS"
+echo '{"id":"R_fork","url":"https://github.com/Fork/Repo"}'
+"#,
+        );
+        let shell = ChildCommand::new("/bin/sh")
+            .arg("-c")
+            .current_dir(&repo)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("BRUK_RUN_BRANCH", "main")
+            .env("CALLS", &calls)
+            .env_remove("GH_HOST")
+            .new_session();
+        let cmd = Commands {
+            shell: &shell,
+            cancel: &CancelToken::new(),
+            script: &Script::builtin().unwrap(),
+        };
+        git_ok(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:upstream/repo.git",
+            ],
+        );
+        let push = |url| {
+            git_ok(&repo, &["remote", "set-url", "--push", "origin", url]);
+            cmd.push_target()
+                .attach(Observation::new("git.push.dispatch", "push", "unknown"))
+        };
+        let fact = push("https://github.com/Fork/Repo.git");
+        assert_eq!(fact.fields["repository_id"], "R_fork");
+        assert_eq!(fact.fields["repository_host"], "github.com");
+        assert_eq!(fact.fields["repository_slug_sha256"], sha256("fork/repo"));
+        assert!(!format!("{fact:?}").contains("fork/repo"));
+        let other = push("git@github.com:other/repo.git");
+        assert_eq!(other.fields["repository_id"], "unknown");
+        assert_eq!(other.fields["repository_slug_sha256"], sha256("other/repo"));
+        let external = push("git@outside.example:fork/repo.git");
+        assert_eq!(external.fields["repository_id"], "unknown");
+        assert_eq!(external.fields["repository_host"], "outside.example");
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap(),
+            "repo view https://github.com/fork/repo --json id,url\nrepo view https://github.com/other/repo --json id,url\n"
+        );
+    }
 }

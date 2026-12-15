@@ -5839,6 +5839,14 @@ esac
         };
         let push = find("git.push.dispatch");
         let observed = find("git.push.reconcile");
+        // A local origin cannot inherit the GitHub CLI's default PR repository.
+        for fact in facts
+            .iter()
+            .filter(|fact| fact.action.starts_with("git.push."))
+        {
+            assert_eq!(fact.fields["repository_id"], "unknown");
+            assert_eq!(fact.fields["repository_host"], "unknown");
+        }
         assert_eq!(
             observed.fields["remote_head"],
             push.fields["candidate_revision"]
