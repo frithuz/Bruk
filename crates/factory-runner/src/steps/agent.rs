@@ -243,6 +243,7 @@ impl PermissionPrompter for ChildPrompter {
 /// their questions to the Inbox. What they used is added to the step's once its turn is over
 /// ([`Subagents::finished`]).
 struct ChildLauncher {
+    audit: Option<super::audit::Audit>,
     /// To the step's thread.
     signals: mpsc::Sender<Signal>,
     /// The step's agent's name (`Claude`), for the children's questions and notices.
@@ -326,6 +327,11 @@ impl SubagentLauncher for ChildLauncher {
         if let Some(notice) = notice {
             self.notice(child, notice);
         }
+        if let Some(audit) = &self.audit {
+            audit
+                .child(&child.id, spec, model.as_deref())
+                .map_err(|_| "Cannot save the child dispatch".to_owned())?;
+        }
         let mut request = self.base.clone();
         request.sandbox_mode = sandbox_mode(spec.sandbox);
         request.system_instructions = (!spec.prompt.trim().is_empty()).then(|| spec.prompt.clone());
@@ -401,6 +407,7 @@ fn step_children(
         return None;
     }
     let launcher = Arc::new(ChildLauncher {
+        audit: transcript.audit.clone(),
         signals: signals.clone(),
         agent_label: transcript.provider.label(),
         parent: bundle
@@ -607,6 +614,7 @@ impl ChildLog {
 
 /// Turns a session's events into the step's transcript and MCP reports.
 struct StepTranscript<'a> {
+    audit: Option<super::audit::Audit>,
     session_id: String,
     step_index: usize,
     node_path: &'a NodePath,
@@ -686,6 +694,9 @@ impl<'a> StepTranscript<'a> {
                 });
             }
             ChildSignal::Event { child_id, event } => {
+                if let Some(audit) = &self.audit {
+                    audit.tool(&event, "", Some(&child_id));
+                }
                 let log = self.children.entry(child_id.clone()).or_default();
                 let (entries, changed_files) = log.on_event(event, &badge);
                 for entry in entries {
@@ -754,6 +765,9 @@ impl<'a> StepTranscript<'a> {
     }
 
     fn on_event(&mut self, env: &StepEnv<'_>, event: AgentEvent) {
+        if let Some(audit) = &self.audit {
+            audit.tool(&event, &self.session_id, None);
+        }
         match event {
             AgentEvent::MessageChunk { text } => self.message.push_str(&text),
             AgentEvent::MessageBoundary => self.flush_message(env),
@@ -1227,6 +1241,9 @@ fn run_session(
         }
     };
     transcript.session_id = session.session_id().into();
+    if let Some(audit) = &transcript.audit {
+        audit.session(&session);
+    }
     if let Some(turn) = &env.control.suspended
         && turn.session != transcript.session_id
     {
@@ -2023,6 +2040,13 @@ fn run_through_module(
         return Err(RunnerError::OperationInterrupted);
     }
     let mut transcript = StepTranscript {
+        audit: input.audit(env).map(|audit| {
+            let audit = audit.agent(env, &bundle);
+            match &module {
+                Some(id) => audit.module(&host, id),
+                None => audit,
+            }
+        }),
         session_id: String::new(),
         step_index,
         node_path,

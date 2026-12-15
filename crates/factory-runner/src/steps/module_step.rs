@@ -211,6 +211,14 @@ fn run_module_step(
         Some(parent) => request.with_telemetry(parent.clone()),
         None => request,
     };
+    if let (Some(audit), Some(info)) = (input.audit(env), &step_type) {
+        use factory_workflow_runtime::audit::{Actor, Observation};
+        let module = info.module_id.to_string();
+        audit.module(&host, &module).record(
+            Observation::new("module.dispatch", "module", "unknown")
+                .actor(Actor::new("module", &module, "registry", "observed")),
+        )?;
+    }
     let outcome = host.run_step(&uses, request, &log, env.control.agent_cancel());
     let lines = std::mem::take(
         &mut *lines

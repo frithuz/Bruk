@@ -322,6 +322,7 @@ fn execute(
                 .map(|(step, text)| SteeringNote { step, text }),
         );
     let env = StepEnv {
+        audit_store: store.captures_audit().then(|| store.clone()),
         telemetry: None,
         waited_ns: 0,
         request: &request,
