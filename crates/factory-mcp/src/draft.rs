@@ -18,7 +18,7 @@ pub fn register(help: &mut Help) {
     );
     help.add(
         "validate_workflow",
-        "Check YAML with the editor and shipped compiler. Maximum 65536 UTF-8 bytes.",
+        "Check YAML and preview synthetic workflow events with the editor and shipped compiler. Maximum 65536 UTF-8 bytes.",
         validate,
     );
 }
@@ -88,13 +88,25 @@ impl Analysis {
                 })
                 .collect::<Vec<_>>()
         };
-        json!({
+        let mut report = json!({
             "valid": self.frozen.is_some(),
             "parsed": self.doc.is_some(),
             "errors": diagnostics(&self.graph.errors),
             "warnings": diagnostics(&self.graph.warnings),
             "scope": "Offline syntax, graph and binding. Project-only sources may be unavailable. Runtime inputs, provider access, enabled modules and credentials remain unchecked."
-        })
+        });
+        if self.frozen.is_some()
+            && let Some(doc) = &self.doc
+            && doc.metadata().telemetry.is_some()
+        {
+            report["event_previews"] = json!(
+                self.graph
+                    .event_previews(doc)
+                    .into_values()
+                    .collect::<Vec<_>>()
+            );
+        }
+        report
     }
 }
 fn validate(a: Draft) -> Result<Value, &'static str> {
@@ -161,4 +173,37 @@ fn explain(a: Draft) -> Result<Value, &'static str> {
         .collect();
     result["invocations"] = Value::Array(invocations);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_preview_uses_the_same_offline_validation_and_no_work() {
+        let source = include_str!("../../../examples/workflow-events/document.yaml");
+        let report = validate(Draft {
+            yaml: source.into(),
+        })
+        .unwrap();
+        assert_eq!(report["valid"], true, "{report}");
+        let preview = &report["event_previews"][0];
+        assert_eq!(preview["synthetic"], true);
+        assert_eq!(preview["workflow_id"], "publishing.documents");
+        assert_eq!(preview["step_id"], "publishing.check");
+        assert_eq!(preview["fields"]["criterion"]["category"], "citations");
+        assert!(!report.to_string().contains("references.txt"));
+        let bad = explain(Draft {
+            yaml: source.replacen("event.output.exit_code == 0", "steps.check.stdout", 1),
+        })
+        .unwrap();
+        assert_eq!(bad["valid"], false);
+        assert!(bad.get("event_previews").is_none());
+        assert!(
+            bad["errors"][0]["pointer"]
+                .as_str()
+                .unwrap()
+                .ends_with("/publishing.quality_checked/passed")
+        );
+    }
 }

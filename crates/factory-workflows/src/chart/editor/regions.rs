@@ -124,6 +124,8 @@ impl Editor {
         let mut found = Vec::new();
         for site in sites(self.document().machine()) {
             let suffix = match site.kind {
+                Kind::State => "/meta/bruk/on_completion",
+                Kind::Transition { .. } => "/meta/bruk/emit",
                 Kind::Invoke => "/input",
                 Kind::Action => "/params/value",
                 Kind::Output => "",
@@ -136,7 +138,6 @@ impl Editor {
                     }
                     continue;
                 }
-                _ => continue,
             };
             if let Some(value) = site.value.pointer(suffix)
                 && let Ok(template) = Template::parse(value)

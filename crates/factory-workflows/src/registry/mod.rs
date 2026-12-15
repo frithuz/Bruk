@@ -3,6 +3,7 @@
 //! and cannot load a provider, run a command, or sample a delay.
 
 mod compile;
+mod events;
 mod gates;
 pub mod helpers;
 mod parallel;
@@ -332,6 +333,7 @@ pub trait SimulationObserver: std::fmt::Debug + Send + Sync {
 
 #[derive(Clone, Debug)]
 pub struct Registry {
+    policy: Option<std::sync::Arc<dyn crate::events::BindingPolicy>>,
     observer: Option<std::sync::Arc<dyn SimulationObserver>>,
     entries: BTreeMap<String, Descriptor>,
 }
@@ -339,7 +341,18 @@ pub struct Registry {
 impl Registry {
     /// Sample delays at their midpoint and collect only this session's edges.
     pub fn for_simulation(mut self, observer: std::sync::Arc<dyn SimulationObserver>) -> Self {
+        self.policy = None;
         self.observer = Some(observer);
+        self
+    }
+
+    /// Opt in for a local run. Offline checks and simulations never need a
+    /// policy. Bindings alone cannot send data to any recipient.
+    pub fn with_event_bindings(
+        mut self,
+        policy: std::sync::Arc<dyn crate::events::BindingPolicy>,
+    ) -> Self {
+        self.policy = Some(policy);
         self
     }
 
@@ -414,6 +427,7 @@ impl Default for Registry {
         use Type::*;
         let mut registry = Self {
             observer: None,
+            policy: None,
             entries: BTreeMap::new(),
         };
         let mut add = |id: &str,

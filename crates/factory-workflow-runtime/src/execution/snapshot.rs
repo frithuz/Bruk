@@ -59,6 +59,7 @@ impl Execution {
             outstanding: BTreeMap::new(),
             history: saved.history.clone(),
             emitted: saved.emitted.clone(),
+            observed: vec![],
         };
         for (index, visit) in run.history.iter().enumerate() {
             if visit.work.id.run_id != saved.run_id()

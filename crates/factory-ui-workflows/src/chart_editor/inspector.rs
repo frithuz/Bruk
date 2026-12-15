@@ -107,7 +107,8 @@ fn workflow(editor: &Editor) -> AnyElement {
     let mut form = view()
         .gap(px(9.))
         .child(field(editor, "/meta/bruk/name", "Display name", Type::Text))
-        .child(toggle("/meta/bruk/draft", "Draft", Some(meta.draft)));
+        .child(toggle("/meta/bruk/draft", "Draft", Some(meta.draft)))
+        .child(events::workflow(editor));
     for (field_name, caption) in [
         ("max_parallel_steps", "Parallel steps"),
         ("max_concurrent_subagents", "Concurrent subagents"),
@@ -316,7 +317,8 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
                 .child(remove(&at, "Remove argument"));
         }
     }
-    body.child(remove(pointer, "Remove invocation"))
+    body.child(events::invocation(editor, site))
+        .child(remove(pointer, "Remove invocation"))
         .into_element()
 }
 

@@ -40,6 +40,90 @@ counts and booleans. Reject unknown keys, unsupported types, nested payloads,
 oversized values and undeclared categories. The host checks references against
 the allowed source. A string resembling a UUID or token proves nothing.
 
+## Attach an event to a completion or route
+
+On the canvas, select the workflow or composite root. In **Details** choose
+**Declare workflow events**. Enter a **Shared workflow ID**, add a named
+event and define its fields. Choose `category` and enter a JSON list of IDs
+such as `["editor", "proofreader"]` for a reviewer role. Select the state
+that runs the operation and enter a **Shared step ID**. Display names can
+change independently of these IDs.
+
+Choose **Attach declared event** under **On completion** in **Details**, or
+**On this transition** in **Transitions**. Enter a literal or a single
+`{{ expression }}` for each field. Apply the edit to see a **Synthetic
+preview** with sample values for dynamic fields and opaque references.
+In [Bruk Help](../agents/bruk-help.md) pass the same YAML to
+`validate_workflow` or `explain_workflow` to see `event_previews`.
+Both checks use the editor’s validation. Neither runs a step nor contacts
+a collector. A valid preview shows what an event could contain before
+permissions narrow it.
+
+The [document workflow](../../examples/workflow-events/document.yaml) has
+no artifact declarations. Its root `meta.bruk.telemetry` contains the
+declarations. The state that owns `check` attaches a completion by its
+local invocation ID.
+
+```yaml
+meta:
+  bruk:
+    on_completion:
+      check:
+        publishing.quality_checked:
+          criterion: citations
+          passed: "{{ event.output.exit_code == 0 }}"
+```
+
+A completion sees a resolved invocation result, including a nonzero shell
+exit or a gate answer, even when no guarded route matches. For an execution
+failure, attach an event to the selected `onError` route instead. To record
+only one alternative, put `meta.bruk.emit` on that transition object. In the
+[review composite](../../examples/workflow-events/review.yaml), the approval
+route reads the choice and the optional version offered to the reviewer.
+The other route records the next revision number before increasing it.
+
+```yaml
+meta:
+  bruk:
+    emit:
+      publishing.revision_requested:
+        document: main
+        revision: "{{ context.revision + 1 }}"
+actions: [{type: bruk.increment, params: {field: revision}}]
+target: write
+```
+
+Save the composite as `.agents/bruk/composites/review.yaml` and invoke it
+with `src: composite/review`. Each machine declares its own events and uses
+its own local paths. The parent can read only published outputs. A lane
+cannot read a sibling’s results. Help marks an unavailable reference at
+the binding, including on an optional field.
+
+- Bindings run after guard selection and before the transition’s authored
+  actions. A skipped alternative has no event. An initial target, a history
+  target and a choice branch cannot carry events. Use an ordinary guarded
+  transition when you need to record the branch.
+- Use declared boolean and integer inputs, initialized top-level counters
+  updated only by increment or reset, typed boolean and integer results,
+  and a gate’s `choice`. Read `event.output` fields on completion or the
+  invocation’s `onDone`. Read `steps.ID` fields only when the result is
+  available on every route to this point. Notes, prompts, output text and
+  arbitrary JSON stay private, including inside expressions.
+- Give a `reference` a local key or nonnegative integer. The host scopes
+  it to the run and field. An `artifact_version` requires a direct
+  `{{ steps.ID.artifacts.NAME }}` or `{{ inputs.artifacts.NAME }}`
+  selector and a host check of the visible version. No literal UUID,
+  fallback or file contents are accepted.
+- Omit optional fields with no binding or a missing or null value. A
+  missing required value, failed calculation, unknown category or invalid
+  version drops that observation with a diagnostic that omits the value.
+  Disabling observations or losing one cannot change approval, routing,
+  retries or the workflow result.
+
+Save and reopen the chart or choose **Export full definition…** to keep the definitions
+and attachments. The inspection export omits them. Each run freezes them
+with the workflow and its composites, so a later edit affects future runs.
+
 ## Follow one decision across events
 
 The [development declarations](../../examples/workflow-events/development.json)

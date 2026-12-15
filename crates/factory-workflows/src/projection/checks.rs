@@ -1,3 +1,4 @@
+mod events;
 use super::{Projection, StateKind};
 use crate::{
     NodePath,
@@ -50,6 +51,7 @@ impl Projection {
             artifacts,
             guaranteed,
         };
+        reads.check_events(self, sites);
         if let Some(interface) = &doc.metadata().artifacts {
             for (name, output) in &interface.outputs {
                 let at = format!("/meta/bruk/artifacts/outputs/{name}/from");
@@ -271,6 +273,28 @@ impl Reads<'_> {
         at: &str,
         path: &[String],
     ) -> Option<Type> {
+        let completed = view
+            .transitions
+            .iter()
+            .find(|t| {
+                t.trigger == "onDone"
+                    && t.from == site.state
+                    && at
+                        .strip_prefix(&t.pointer)
+                        .is_some_and(|s| s.starts_with('/'))
+            })
+            .and_then(|t| t.invoke_id.clone());
+        self.check_path(view, site, at, path, completed.as_deref())
+    }
+
+    fn check_path(
+        &self,
+        view: &mut Projection,
+        site: &Site<'_>,
+        at: &str,
+        path: &[String],
+        completed: Option<&str>,
+    ) -> Option<Type> {
         let [root, key, rest @ ..] = path else {
             return None;
         };
@@ -302,17 +326,6 @@ impl Reads<'_> {
                 .then(|| parameter_port(key, input).ok().map(|p| p.value_type))
                 .flatten();
         }
-        let completed = view
-            .transitions
-            .iter()
-            .find(|t| {
-                t.trigger == "onDone"
-                    && t.from == site.state
-                    && at
-                        .strip_prefix(&t.pointer)
-                        .is_some_and(|s| s.starts_with('/'))
-            })
-            .and_then(|t| t.invoke_id.as_deref());
         let id = if root == "steps" {
             let Some(path) = view.invocations.get(key) else {
                 view.errors.push(

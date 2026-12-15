@@ -1,0 +1,35 @@
+id: documents
+meta:
+  bruk:
+    name: Check citations
+    telemetry:
+      schema_version: 1
+      workflow_id: publishing.documents
+      steps: {quality/check: publishing.check}
+      events:
+        publishing.quality_checked:
+          fields:
+            criterion: {type: category, values: [readability, citations]}
+            passed: {type: boolean}
+            issues: {type: count, optional: true}
+initial: quality
+states:
+  quality:
+    meta:
+      bruk:
+        name: Check the references
+        on_completion:
+          check:
+            publishing.quality_checked:
+              criterion: citations
+              passed: "{{ event.output.exit_code == 0 }}"
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: 'test -s references.txt', writes: false}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: accepted
+        - target: revise
+  accepted: {type: final}
+  revise: {type: final}

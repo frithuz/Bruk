@@ -1,0 +1,59 @@
+id: review
+meta:
+  bruk:
+    name: Review a draft
+    telemetry:
+      schema_version: 1
+      workflow_id: publishing.review
+      steps: {review/decision: publishing.signoff}
+      events:
+        publishing.reviewed:
+          fields:
+            reviewer: {type: category, values: [editor, proofreader]}
+            answer: {type: category, values: [approve, request_changes]}
+            draft: {type: artifact_version, optional: true}
+        publishing.revision_requested:
+          fields:
+            revision: {type: count}
+            document: {type: reference}
+context: {revision: 0}
+initial: write
+states:
+  write:
+    invoke:
+      id: prepare
+      src: bruk.shell
+      input:
+        command: 'if test -f draft.txt; then cp draft.txt "$BRUK_OUTPUT_DIR/draft.txt"; fi'
+        artifacts:
+          outputs:
+            draft: {path: draft.txt, media_type: text/plain, required: false}
+      onDone: {target: review}
+  review:
+    invoke:
+      id: decision
+      src: bruk.gate
+      input:
+        prompt: Sign off on this draft?
+        artifacts:
+          inputs:
+            draft: {from: steps.prepare.artifacts.draft, media_type: text/plain, required: false}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+          meta:
+            bruk:
+              emit:
+                publishing.reviewed:
+                  reviewer: editor
+                  answer: "{{ event.output.choice }}"
+                  draft: "{{ steps.prepare.artifacts.draft }}"
+          target: approved
+        - meta:
+            bruk:
+              emit:
+                publishing.revision_requested:
+                  document: main
+                  revision: "{{ context.revision + 1 }}"
+          actions: [{type: bruk.increment, params: {field: revision}}]
+          target: write
+  approved: {type: final}

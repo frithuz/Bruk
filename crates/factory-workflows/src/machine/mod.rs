@@ -259,6 +259,7 @@ pub enum Event {
 }
 
 pub struct Run {
+    observed: Vec<crate::events::Observation>,
     budget: budget::Budget,
     trace: Option<trace::Trace>,
     diagnostic: Option<Value>,
@@ -279,6 +280,7 @@ impl Run {
     ) -> Result<Self, String> {
         let mut run = Run {
             budget: machine.budget.clone(),
+            observed: vec![],
             trace: machine.trace.clone(),
             diagnostic: None,
             run_id,
@@ -367,6 +369,11 @@ impl Run {
 
     pub fn run_id(&self) -> &str {
         &self.run_id
+    }
+
+    /// Local bound data for committed turns. Never checkpoint or replay it.
+    pub fn take_observations(&mut self) -> Vec<crate::events::Observation> {
+        std::mem::take(&mut self.observed)
     }
 
     pub fn take_emitted(&mut self) -> Vec<Value> {

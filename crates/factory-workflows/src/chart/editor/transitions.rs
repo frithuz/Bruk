@@ -90,7 +90,39 @@ impl Editor {
                     && self.document().authored().pointer(pointer).is_some()
             })
             .unwrap_or(pointer);
-        self.delete(at)
+        self.edit(|doc| {
+            let mut next = doc.delete(at)?;
+            // A step's shared ID lives at the root and its completion on
+            // the owning state. Neither has a canvas control once the
+            // invocation is gone. Keep their deletion in this undo step.
+            let affected = sites(doc.machine()).into_iter().filter(|site| {
+                site.kind == Kind::Invoke
+                    && site
+                        .pointer
+                        .strip_prefix(at)
+                        .is_some_and(|s| s.is_empty() || s.starts_with('/'))
+            });
+            for site in affected {
+                let Some(id) = site.value["id"].as_str() else {
+                    continue;
+                };
+                let Some((state, _)) = site.pointer.rsplit_once("/invoke") else {
+                    continue;
+                };
+                for path in [
+                    child(
+                        "/meta/bruk/telemetry/steps",
+                        &site.state.child(id).to_string(),
+                    ),
+                    child(&format!("{state}/meta/bruk/on_completion"), id),
+                ] {
+                    if next.authored().pointer(&path).is_some() {
+                        next = next.delete(&path)?;
+                    }
+                }
+            }
+            Ok(next)
+        })
     }
 
     /// Initialize new counters explicitly and keep any existing initial

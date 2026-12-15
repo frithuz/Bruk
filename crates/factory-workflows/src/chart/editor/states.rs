@@ -132,7 +132,7 @@ impl Editor {
                 "retarget this transition before removing its destination",
             ));
         }
-        self.delete(&pointer)
+        self.remove_item(&pointer)
     }
 
     pub fn rename_state(&mut self, path: &NodePath, key: &str) -> Result<(), Diagnostic> {
@@ -175,6 +175,17 @@ impl Editor {
             }
             result
         };
+        for path in self
+            .projection()
+            .invocations
+            .values()
+            .filter(|path| path.is_within(old))
+        {
+            let key = child("/meta/bruk/telemetry/steps", &path.to_string());
+            if doc.authored().pointer(&key).is_some() {
+                doc = doc.rename(&key, &moved(path).to_string())?;
+            }
+        }
         for edge in &self.projection().transitions {
             let pointer = child(&edge.pointer, "target");
             let Some(raw) = self.document().machine().pointer(&pointer) else {
@@ -273,7 +284,9 @@ impl Editor {
         }
         self.check_id(pointer, id)?;
         let mut doc = self.document().set(&at, json!(id))?;
-        if !old.is_empty() && self.projection().invocations.contains_key(old) {
+        if !old.is_empty()
+            && let Some(path) = self.projection().invocations.get(old)
+        {
             if let Some(interface) = &self.document().metadata().artifacts {
                 for (name, file) in &interface.outputs {
                     if let Some(source) = &file.from {
@@ -290,13 +303,19 @@ impl Editor {
                     }
                 }
             }
+            let state = parent(path);
+            let step = child("/meta/bruk/telemetry/steps", &path.to_string());
+            if doc.authored().pointer(&step).is_some() {
+                doc = doc.rename(&step, &state.child(id).to_string())?;
+            }
             for site in sites(self.document().machine()) {
                 let suffix = match site.kind {
+                    Kind::State => "/meta/bruk/on_completion",
+                    Kind::Transition { .. } => "/meta/bruk/emit",
                     Kind::Invoke => "/input",
                     Kind::Action => "/params/value",
                     Kind::Output => "",
                     Kind::Guard => "/params/expr",
-                    _ => continue,
                 };
                 let field = format!("{}{suffix}", site.pointer);
                 let Some(value) = site.value.pointer(suffix) else {
@@ -341,6 +360,14 @@ impl Editor {
                         doc = doc.set(&format!("{field}{sub}"), json!(text))?;
                     }
                 }
+            }
+            // Change the key after repairing expressions beneath it.
+            let completion = child(
+                &format!("{}/meta/bruk/on_completion", self.state_pointer(&state)?),
+                old,
+            );
+            if doc.authored().pointer(&completion).is_some() {
+                doc = doc.rename(&completion, id)?;
             }
         }
         self.edit(|_| Ok(doc))

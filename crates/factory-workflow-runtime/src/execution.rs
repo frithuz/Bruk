@@ -15,6 +15,7 @@ mod tests;
 use factory_workflows::{
     NodePath, RUN_TITLE_INPUT,
     chart::Document,
+    events::Observation,
     frozen::Frozen,
     machine::{Event, Machine, Run, Status, Work, WorkId},
     registry::{Descriptor, Operation, Registry, parameter_port},
@@ -58,6 +59,7 @@ pub struct Execution {
     outstanding: BTreeMap<WorkId, usize>,
     history: Vec<Visit>,
     emitted: Vec<Value>,
+    observed: Vec<Observation>,
 }
 
 fn compile_children(
@@ -93,6 +95,7 @@ impl Execution {
         let emitted = root.take_emitted();
         let mut execution = Self {
             artifact_store: None,
+            observed: root.take_observations(),
             frozen,
             registry,
             root,
@@ -192,10 +195,10 @@ impl Execution {
             }
             _ => {}
         }
-        let emitted = self
-            .frame_mut(path)
-            .ok_or("No such active scope")?
-            .apply(event.clone())?;
+        let frame = self.frame_mut(path).ok_or("No such active scope")?;
+        let emitted = frame.apply(event.clone())?;
+        let observed = frame.take_observations();
+        self.observed.extend(observed);
         match event {
             Event::Completed(id, data) => self.finish(&id, VisitResult::Completed(data)),
             Event::Failed(id, data) => self.finish(&id, VisitResult::Failed(data)),
@@ -266,6 +269,12 @@ impl Execution {
             }
         }
         Ok(())
+    }
+
+    /// Drain after committing a turn, including observations in children
+    /// that have already completed. Snapshots never replay observations.
+    pub fn take_observations(&mut self) -> Vec<Observation> {
+        std::mem::take(&mut self.observed)
     }
 
     pub fn take_emitted(&mut self) -> Vec<Value> {
@@ -448,6 +457,7 @@ impl Execution {
                 match machine.start(&job.id.run_id, input, self.root.now()) {
                     Ok(mut run) => {
                         self.collect(&path, run.take_emitted());
+                        self.observed.extend(run.take_observations());
                         self.children.insert(
                             path,
                             Child {

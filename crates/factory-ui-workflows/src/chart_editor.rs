@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::chart_diagram::canvas;
 
+mod events;
 mod inspector;
 mod regions;
 mod transitions;

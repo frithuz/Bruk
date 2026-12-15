@@ -878,3 +878,110 @@ states:
         doc.authored()
     );
 }
+
+#[test]
+fn workflow_events_round_trip_from_canvas_to_yaml_save_reload_and_export() {
+    let fixture = Fixture::new(
+        r#"id: ship
+initial: review
+states:
+  review:
+    invoke:
+      id: gate
+      src: bruk.gate
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
+    let mut app = fixture.start();
+    let schema = "/meta/bruk/telemetry";
+    let events = format!("{schema}/events");
+    let fields = format!("{events}/team.reviewed/fields");
+    app.press("id:wfe-events-add").unwrap();
+    app.type_text(
+        &format!("id:wfe-field{schema}/workflow_id"),
+        "team.shipping",
+    )
+    .unwrap();
+    app.press("id:wfe-apply").unwrap();
+    app.type_text(&format!("id:wfe-events-name{events}"), "team.reviewed")
+        .unwrap();
+    app.press(&format!("id:wfe-events-add{events}")).unwrap();
+    app.type_text(&format!("id:wfe-events-name{fields}"), "reviewer")
+        .unwrap();
+    app.press(&format!("id:wfe-events-add{fields}")).unwrap();
+    let kind = format!("id:wfe-field{fields}/reviewer/type");
+    app.clear(&kind).unwrap();
+    app.type_text(&kind, "category").unwrap();
+    app.press("id:wfe-apply").unwrap();
+    app.type_text(
+        &format!("id:wfe-field{fields}/reviewer/values"),
+        r#"["editor","proofreader"]"#,
+    )
+    .unwrap();
+    app.press("id:wfe-apply").unwrap();
+    app.press("id:wfe-state-review").unwrap();
+    app.type_text(
+        &format!("id:wfe-field{schema}/steps/review~1gate"),
+        "team.signoff",
+    )
+    .unwrap();
+    app.type_text("id:wfe-field/states/review/meta/bruk/name", "Private label")
+        .unwrap();
+    app.press("id:wfe-apply").unwrap();
+    for site in [
+        "/states/review/meta/bruk/on_completion/gate",
+        "/states/review/invoke/onDone/meta/bruk/emit",
+    ] {
+        if site.ends_with("/emit") {
+            app.press("id:wfe-tab-transitions").unwrap();
+        }
+        app.press(&format!("id:wfe-events-pick{site}")).unwrap();
+        app.press("text:team.reviewed").unwrap();
+        app.type_text(
+            &format!("id:wfe-field{site}/team.reviewed/reviewer"),
+            "editor",
+        )
+        .unwrap();
+        app.press("id:wfe-apply").unwrap();
+        app.wait_for(&format!("id:wfe-events-preview{site}/team.reviewed"))
+            .unwrap();
+    }
+    app.press("id:wfe-toggle-source").unwrap();
+    let yaml = app
+        .screen()
+        .input_text("id:wfe-yaml")
+        .unwrap()
+        .unwrap()
+        .to_owned();
+    assert!(yaml.contains("team.shipping") && yaml.contains("team.signoff"));
+    app.clear("id:wfe-yaml").unwrap();
+    app.type_text(
+        "id:wfe-yaml",
+        &yaml.replace("Private label", "Another label"),
+    )
+    .unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    let doc = fixture.read();
+    let metadata = doc.metadata().telemetry.as_ref().unwrap();
+    assert_eq!(metadata.steps["review/gate"], "team.signoff");
+    assert_eq!(
+        doc.authored()["states"]["review"]["meta"]["bruk"]["name"],
+        "Another label"
+    );
+    drop(app);
+    let mut app = fixture.start();
+    app.press("id:wfe-state-review").unwrap();
+    app.wait_for("id:wfe-events-preview/states/review/meta/bruk/on_completion/gate/team.reviewed")
+        .unwrap();
+    let export = fixture.db.with_file_name("events.json");
+    app.on_pick_save_path(Some(export.clone())).unwrap();
+    app.press("id:wfe-header-export").unwrap();
+    app.press("id:wfe-export-full").unwrap();
+    app.wait_for("Exported workflow JSON").unwrap();
+    assert_eq!(
+        &serde_json::from_slice::<serde_json::Value>(&fs::read(export).unwrap()).unwrap(),
+        doc.authored()
+    );
+}

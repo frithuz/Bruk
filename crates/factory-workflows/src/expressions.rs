@@ -30,6 +30,7 @@ mod rename;
 #[cfg(test)]
 mod tests;
 
+use factory_module_api::steps::StepValueType as Type;
 use serde_json::Value;
 
 use crate::chart::child;
@@ -75,13 +76,13 @@ impl Budget {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Expression {
     at: usize,
     node: Node,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Node {
     Literal(Value),
     Path(Vec<Key>),
@@ -89,7 +90,7 @@ enum Node {
     Binary(&'static str, Box<Expression>, Box<Expression>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Key {
     Field(String),
     Index(usize),
@@ -156,6 +157,78 @@ impl Expression {
 
     pub fn evaluate(&self, scope: &Value) -> Result<Value, String> {
         self.required(scope, &mut Budget(BYTES))
+    }
+
+    pub(crate) fn evaluate_optional(&self, scope: &Value) -> Result<Option<Value>, String> {
+        self.eval(scope, &mut Budget(BYTES))
+    }
+
+    /// Check both sides of even short-circuiting operations before showing
+    /// a synthetic preview. Only scalar sources are available to bindings.
+    /// Numbers still need range and integrality checks at observation time.
+    pub(crate) fn binding_type(
+        &self,
+        source: &mut impl FnMut(&[String]) -> Result<Type, &'static str>,
+    ) -> Result<Option<Type>, &'static str> {
+        use Type::{Bool, Number, Text};
+        const INVALID: &str = "incompatible types in event expression";
+        Ok(match &self.node {
+            Node::Literal(Value::Bool(_)) => Some(Bool),
+            Node::Literal(Value::Number(_)) => Some(Number),
+            Node::Literal(Value::String(_)) => Some(Text),
+            Node::Literal(Value::Null) => None,
+            Node::Literal(_) => return Err(INVALID),
+            Node::Path(keys) => {
+                let path = keys
+                    .iter()
+                    .map(|key| match key {
+                        Key::Field(name) => Ok(name.clone()),
+                        Key::Index(_) => Err("expected named fields in an event selector"),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(match source(&path)? {
+                    Type::Integer => Number,
+                    other => other,
+                })
+            }
+            Node::Unary(op, arg) => match (*op, arg.binding_type(source)?) {
+                ("exists", _) | ("!", Some(Bool)) => Some(Bool),
+                ("-", Some(Number)) | ("len", Some(Text)) => Some(Number),
+                ("trim" | "upper" | "lower", Some(Text)) => Some(Text),
+                _ => return Err(INVALID),
+            },
+            Node::Binary(op, left, right) => {
+                match (*op, left.binding_type(source)?, right.binding_type(source)?) {
+                    ("??", a, b) if a.is_none() || b.is_none() || a == b => a.or(b),
+                    ("==" | "!=", _, _)
+                    | ("&&" | "||", Some(Bool), Some(Bool))
+                    | ("starts_with" | "ends_with" | "contains", Some(Text), Some(Text))
+                    | ("<" | "<=" | ">" | ">=", Some(Number), Some(Number)) => Some(Bool),
+                    ("+", Some(Text), Some(Text)) => Some(Text),
+                    ("+" | "-" | "*" | "/" | "%", Some(Number), Some(Number)) => Some(Number),
+                    _ => return Err(INVALID),
+                }
+            }
+        })
+    }
+
+    /// Observation fields accept a scalar literal or a single typed
+    /// expression. Interpolating into free-form text is never allowed.
+    pub(crate) fn binding(value: &Value) -> Result<Self, &'static str> {
+        let template = Template::parse(value).map_err(|_| "invalid event expression")?;
+        if template.is_literal() && !value.is_array() && !value.is_object() {
+            return Ok(Self {
+                at: 0,
+                node: Node::Literal(value.clone()),
+            });
+        }
+        if let [(pointer, parts)] = template.fields.as_slice()
+            && pointer.is_empty()
+            && let [Part::Expression(_, expression)] = parts.as_slice()
+        {
+            return Ok(expression.clone());
+        }
+        Err("expected a scalar or one {{ expression }}")
     }
 
     fn required(&self, scope: &Value, budget: &mut Budget) -> Result<Value, String> {

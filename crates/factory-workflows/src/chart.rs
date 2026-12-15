@@ -77,6 +77,10 @@ pub struct Metadata {
     pub outputs: BTreeMap<String, Parameter>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<crate::artifacts::Artifacts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<crate::events::Declarations>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_completion: Option<Value>,
     pub max_concurrent_subagents: Option<u32>,
     pub max_parallel_steps: Option<u32>,
     pub delays: BTreeMap<String, Value>,
@@ -129,8 +133,20 @@ impl Document {
                 .push(self.diagnostic("/id", "expected a nonempty machine id"));
         }
         if let Some(metadata) = self.machine.pointer("/meta/bruk") {
-            match serde_json::from_value::<Metadata>(metadata.clone()) {
+            let mut raw = metadata.clone();
+            let telemetry = raw
+                .as_object_mut()
+                .and_then(|m| m.remove("telemetry"))
+                .and_then(|v| match crate::events::declarations(self, v) {
+                    Ok(schema) => Some(schema),
+                    Err(error) => {
+                        self.diagnostics.push(error);
+                        None
+                    }
+                });
+            match serde_json::from_value::<Metadata>(raw) {
                 Ok(mut metadata) => {
+                    metadata.telemetry = telemetry;
                     for (path, declarations) in [
                         ("/meta/bruk/inputs", &mut metadata.inputs),
                         ("/meta/bruk/outputs", &mut metadata.outputs),

@@ -70,6 +70,7 @@ pub struct Projection {
     pub invocations: BTreeMap<String, NodePath>,
     pub errors: Vec<Diagnostic>,
     pub warnings: Vec<Diagnostic>,
+    pub(crate) attachments: Vec<crate::events::Attachment>,
     index: BTreeMap<NodePath, usize>,
     ids: BTreeMap<String, NodePath>,
 }
@@ -84,6 +85,21 @@ impl Projection {
             view.errors.push(error);
         }
         view
+    }
+
+    /// Synthetic examples only. No workflow data, guards or operations
+    /// are evaluated. Keys locate the exact attachment in the editor.
+    pub fn event_previews(&self, doc: &Document) -> BTreeMap<String, crate::events::Preview> {
+        let Some(schema) = &doc.metadata().telemetry else {
+            return BTreeMap::new();
+        };
+        if !self.errors.is_empty() {
+            return BTreeMap::new();
+        }
+        self.attachments
+            .iter()
+            .map(|a| (a.pointer.clone(), a.preview(schema)))
+            .collect()
     }
 
     pub fn validate(&self) -> Result<(), Diagnostic> {

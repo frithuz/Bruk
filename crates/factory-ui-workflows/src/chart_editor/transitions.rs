@@ -170,6 +170,13 @@ fn alternative(editor: &Editor, edge: &factory_workflows::projection::Transition
             "Description",
             Type::Text,
         ));
+    if !matches!(edge.trigger.as_str(), "choice" | "history") {
+        form = form.child(events::attachments(
+            editor,
+            &format!("{at}/meta/bruk/emit"),
+            "On this transition",
+        ));
+    }
     for problem in editor
         .errors()
         .iter()

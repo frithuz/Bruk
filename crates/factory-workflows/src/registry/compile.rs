@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     chart::{Diagnostic, Document, child},
+    events::OccurrenceKind,
     expressions::{Expression, Template},
     machine::{Bindings, Machine},
 };
@@ -123,9 +124,31 @@ impl Registry {
         }
         view.validate()?;
         super::trace::instrument(&view, &mut chart);
+        // Instrument original route pointers before scope rewrites a
+        // guarded onDone object to an array and adds its fallback.
+        if let Some(policy) = &self.policy {
+            super::events::instrument(
+                OccurrenceKind::Transition,
+                policy,
+                &view,
+                &scopes,
+                &mut chart,
+                &mut bindings,
+            );
+        }
         super::scope::instrument(self, &declarations, &scopes, &mut chart, &mut bindings);
+        if let Some(policy) = &self.policy {
+            super::events::instrument(
+                OccurrenceKind::Completion,
+                policy,
+                &view,
+                &scopes,
+                &mut chart,
+                &mut bindings,
+            );
+        }
         Machine::compile(&chart, &bindings)
-            .map(|m| m.with_projection(view, self.observer.clone()))
+            .map(|m| m.with_projection(view, self.observer.clone(), self.policy.clone()))
             .map_err(|e| doc.diagnostic("", e))
     }
 

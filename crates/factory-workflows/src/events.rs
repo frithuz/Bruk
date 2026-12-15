@@ -1,9 +1,11 @@
 //! Build the definition portion of the host's launch snapshot directly
 //! from the frozen machine and resolved catalog. No filesystem reads.
+mod bindings;
 use crate::{
     BrukCatalog, ResolvedAgent, SkillDef,
     frozen::{Definition, Frozen},
 };
+pub use bindings::*;
 pub use factory_module_api::telemetry::workflow::*;
 use serde::Serialize;
 use sha2::{Digest, Sha256};

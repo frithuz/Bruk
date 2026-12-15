@@ -1,8 +1,11 @@
 //! Observe the edge the interpreter actually selected. A private emission
-//! carries only an index into this definition's immutable projection. Strip
-//! it at the adapter boundary, even when the system log is disabled.
+//! identifies a site in this definition's immutable projection. Strip
+//! private events at the adapter even when the system log is disabled.
 use super::*;
-use crate::projection::{Projection, Transition};
+use crate::{
+    events::Observation,
+    projection::{Projection, Transition},
+};
 
 const TARGET: &str = "bruk::workflow";
 const EDGE: &str = "bruk.transition";
@@ -11,6 +14,7 @@ const EDGE: &str = "bruk.transition";
 pub(super) struct Trace {
     view: Arc<Projection>,
     observer: Option<Arc<dyn crate::registry::SimulationObserver>>,
+    policy: Option<Arc<dyn crate::events::BindingPolicy>>,
     parent: NodePath,
 }
 
@@ -19,10 +23,12 @@ impl Machine {
         mut self,
         view: Arc<Projection>,
         observer: Option<Arc<dyn crate::registry::SimulationObserver>>,
+        policy: Option<Arc<dyn crate::events::BindingPolicy>>,
     ) -> Self {
         self.trace = Some(Trace {
             view,
             observer,
+            policy,
             parent: NodePath::new(),
         });
         self
@@ -34,8 +40,37 @@ impl Trace {
         Self {
             parent: parent.clone(),
             observer: self.observer.clone(),
+            policy: self.policy.clone(),
             view: self.view.clone(),
         }
+    }
+
+    fn bind_observation(
+        &self,
+        event: &Value,
+        pending: &[Work],
+        run_id: &str,
+    ) -> Option<Observation> {
+        let policy = self.policy.as_ref()?;
+        let index = event["index"].as_u64()?;
+        let site = self.view.attachments.get(index as usize)?;
+        if !policy.allows(&site.name) {
+            return None;
+        }
+        let work = site
+            .invoke
+            .as_ref()
+            .and_then(|id| pending.iter().find(|job| job.invoke_id == *id))
+            .map(|job| job.id.clone());
+        Some(Observation {
+            parent: self.parent.clone(),
+            state: site.state.clone(),
+            pointer: site.pointer.clone(),
+            work,
+            name: site.name.clone(),
+            kind: site.kind,
+            fields: site.bind(&event["fields"], run_id, policy.as_ref()),
+        })
     }
 
     fn qualify(&self, path: &NodePath) -> String {
@@ -102,11 +137,17 @@ impl Run {
         }
     }
 
-    pub(super) fn observations(&self, mut emitted: Vec<Value>) -> Vec<Value> {
+    pub(super) fn observations(&mut self, mut emitted: Vec<Value>) -> Vec<Value> {
         let Some(trace) = &self.trace else {
             return emitted;
         };
         emitted.retain(|event| {
+            if event["type"] == "bruk.observation" {
+                if let Some(observation) = trace.bind_observation(event, &self.pending, &self.run_id) {
+                    self.observed.push(observation);
+                }
+                return false;
+            }
             if event["type"] != EDGE {
                 return true;
             }

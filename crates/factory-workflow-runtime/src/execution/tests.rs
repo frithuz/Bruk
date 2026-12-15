@@ -529,3 +529,68 @@ fn traces_nested_attempts_without_publishing_diagnostics_or_payloads() {
     }
     assert_eq!(starts, 4);
 }
+
+#[test]
+fn frozen_composite_binds_its_own_transition_once_and_keeps_the_child_private() {
+    use factory_workflows::events::{Attribute, BindingPolicy, OccurrenceKind};
+    #[derive(Debug)]
+    struct Local;
+    impl BindingPolicy for Local {
+        fn allows(&self, _: &str) -> bool {
+            true
+        }
+        fn opaque(&self, _: &str, _: &str) -> String {
+            unreachable!()
+        }
+    }
+    let registry = Registry::default().with_event_bindings(std::sync::Arc::new(Local));
+    let parent = r#"
+id: build
+initial: check
+states:
+  check:
+    invoke:
+      id: call
+      src: composite/documents
+      onDone: {target: done}
+  done: {type: final}
+"#;
+    let child=include_str!("../../../../examples/workflow-events/document.yaml")
+        .replace("          target: accepted","          target: accepted\n          meta: {bruk: {emit: {publishing.quality_checked: {criterion: readability, passed: true}}}}");
+    let bundled = |source: &str| {
+        DefinitionBundle::new()
+            .with_workflow("build", parent)
+            .with_composite("documents", source)
+    };
+    let freeze = |source: &str| {
+        Catalog::load(None, &bundled(source), &[], Registry::default())
+            .freeze("build")
+            .unwrap()
+    };
+    let original = freeze(&child);
+    let edited = freeze(&child.replace("readability, passed", "citations, passed"));
+    assert_ne!(original.digest, edited.digest);
+    let run = Execution::start(original.clone(), &registry, "example", json!({}), 0).unwrap();
+    let mut run = Execution::resume(original.clone(), &registry, &run.snapshot()).unwrap();
+    let work = run.pending()[0].id.clone();
+    assert!(run.take_observations().is_empty());
+    complete(&mut run, json!({"exit_code":0,"stdout":"PRIVATE"}));
+    assert_eq!(run.status(), Status::Done);
+    let events = run.take_observations();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, OccurrenceKind::Completion);
+    assert_eq!(events[1].kind, OccurrenceKind::Transition);
+    assert_eq!(events[1].parent.to_string(), "check/call");
+    assert_eq!(events[1].work.as_ref(), Some(&work));
+    assert_eq!(
+        events[1].fields.as_ref().unwrap()["criterion"],
+        Attribute::Category("readability".into())
+    );
+    assert!(!format!("{events:?}").contains("PRIVATE"));
+    assert!(
+        Execution::resume(original, &registry, &run.snapshot())
+            .unwrap()
+            .take_observations()
+            .is_empty()
+    );
+}

@@ -29,6 +29,9 @@ Bruk accepts its supported XState MachineJSON fields directly in YAML. Earlier l
 and saved positions cannot run. Rewrite those files as states with explicit transitions, validate
 the draft and start a new run. Bruk doesn't convert files or resume an earlier format.
 
+To record a typed observation when work completes or a particular route wins, see
+[Attach an event to a completion or route](events.md#attach-an-event-to-a-completion-or-route).
+
 ## Editing a chart
 
 Choose a state on the canvas. To group work, add a state, select it and use **Add initial** for
