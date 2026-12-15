@@ -274,6 +274,22 @@ impl Editor {
         self.check_id(pointer, id)?;
         let mut doc = self.document().set(&at, json!(id))?;
         if !old.is_empty() && self.projection().invocations.contains_key(old) {
+            if let Some(interface) = &self.document().metadata().artifacts {
+                for (name, file) in &interface.outputs {
+                    if let Some(source) = &file.from {
+                        let field = format!("/meta/bruk/artifacts/outputs/{name}/from");
+                        let mut text = source.clone();
+                        let error = |e| self.document().diagnostic(&field, e);
+                        Expression::parse(source)
+                            .map_err(error)?
+                            .rename_step(&mut text, 0, old, id)
+                            .map_err(error)?;
+                        if text != *source {
+                            doc = doc.set(&field, json!(text))?;
+                        }
+                    }
+                }
+            }
             for site in sites(self.document().machine()) {
                 let suffix = match site.kind {
                     Kind::Invoke => "/input",
@@ -300,7 +316,10 @@ impl Editor {
                     }
                 } else {
                     if site.kind == Kind::Invoke
-                        && site.value["src"] == "bruk.shell"
+                        && site.value["src"]
+                            .as_str()
+                            .and_then(|src| self.registry().resolve(src).ok())
+                            .is_some_and(|d| d.accepts_artifacts())
                         && let Some(inputs) = value["artifacts"]["inputs"].as_object()
                     {
                         for (name, spec) in inputs {

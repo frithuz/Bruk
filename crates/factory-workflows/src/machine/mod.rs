@@ -374,6 +374,11 @@ impl Run {
         self.observations(events)
     }
 
+    /// The qualified producer path inside this exact scope.
+    pub fn invocation_path(&self, id: &str) -> Option<&NodePath> {
+        self.paths.get(id)
+    }
+
     pub fn pending(&self) -> &[Work] {
         &self.pending
     }

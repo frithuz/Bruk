@@ -75,6 +75,8 @@ pub struct Metadata {
     pub draft: bool,
     pub inputs: BTreeMap<String, Parameter>,
     pub outputs: BTreeMap<String, Parameter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<crate::artifacts::Artifacts>,
     pub max_concurrent_subagents: Option<u32>,
     pub max_parallel_steps: Option<u32>,
     pub delays: BTreeMap<String, Value>,
@@ -136,6 +138,18 @@ impl Document {
                         for (name, parameter) in declarations {
                             if let Some((text, _)) = self.description(&child(path, name)) {
                                 parameter.description = text.into();
+                            }
+                        }
+                    }
+                    if let Some(raw) = self.machine.pointer("/meta/bruk/artifacts") {
+                        use crate::artifacts::{Artifacts, Contract};
+                        match Artifacts::parse_for(raw, Contract::Interface) {
+                            Ok(files) => metadata.artifacts = Some(files),
+                            Err(error) => {
+                                let (at, message) =
+                                    error.split_once(": ").unwrap_or(("/artifacts", &error));
+                                self.diagnostics
+                                    .push(self.diagnostic(&format!("/meta/bruk{at}"), message));
                             }
                         }
                     }

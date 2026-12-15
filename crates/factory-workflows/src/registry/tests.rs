@@ -236,3 +236,117 @@ fn shell_artifact_paths_are_bounded_literal_file_names() {
         assert!(shell.validate(&input, &BTreeSet::new()).is_err());
     }
 }
+
+#[test]
+fn only_the_declared_composite_file_ports_cross_scope() {
+    let child = r#"
+id: review
+meta:
+  bruk:
+    artifacts:
+      inputs: {plan: {media_type: text/plain}}
+      outputs: {summary: {from: steps.read.artifacts.report, media_type: text/plain}}
+initial: read
+states:
+  read:
+    invoke:
+      id: read
+      src: bruk.agent
+      input:
+        prompt: Review
+        artifacts:
+          inputs: {plan: {from: inputs.artifacts.plan, path: plan, media_type: text/plain}}
+          outputs:
+            report: {from: reply, media_type: text/plain}
+            internal: {path: private, media_type: text/plain}
+      onDone: {target: done}
+  done: {type: final}
+"#;
+    let parent = r#"
+id: parent
+initial: plan
+states:
+  plan:
+    invoke:
+      id: plan
+      src: bruk.agent
+      input:
+        prompt: Draft
+        artifacts: {outputs: {plan: {from: reply, media_type: text/plain}}}
+      onDone: {target: review}
+  review:
+    invoke:
+      id: review
+      src: composite/review
+      input:
+        artifacts:
+          inputs: {plan: {from: steps.plan.artifacts.plan, media_type: text/plain}}
+      onDone: {target: use}
+  use:
+    invoke:
+      id: consume
+      src: bruk.shell
+      input:
+        command: echo
+        artifacts: {inputs: {result: {path: copy, from: steps.review.artifacts.summary, media_type: text/plain}}}
+"#;
+    let mut registry = Registry::default();
+    registry
+        .composite("review", "project/review", &Document::parse(child).unwrap())
+        .unwrap();
+    let compile = |source: &str| registry.compile(&Document::parse(source).unwrap());
+    compile(parent).unwrap();
+    compile(child).unwrap();
+    for invalid in [
+        parent.replace(
+            "steps.review.artifacts.summary",
+            "steps.review.artifacts.internal",
+        ),
+        parent.replace(
+            "steps.review.artifacts.summary",
+            "steps.read.artifacts.report",
+        ),
+        parent.replace("steps.plan.artifacts.plan", "context.untrusted"),
+        parent.replace("inputs: {plan:", "inputs: {extra:"),
+        parent.replace(
+            "from: steps.plan.artifacts.plan",
+            "from: steps.plan.artifacts.plan, version: inputs.id",
+        ),
+        child.replace("inputs.artifacts.plan", "steps.plan.artifacts.plan"),
+        child.replace("inputs.artifacts.plan", "inputs.artifacts.hidden"),
+        child.replace("steps.read.artifacts.report", "steps.read.artifacts.hidden"),
+        child.replace("path: private", "from: reply"),
+    ] {
+        assert!(compile(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn module_file_binding_requires_environment_access_and_leaves_existing_ports_alone() {
+    let id = ModuleId::from_static("local.check");
+    let step = StepTypeDescriptor::new(StepTypeId::from_static("check"), "Check", "C");
+    let bind = |step: &StepTypeDescriptor, caps: &[Capability], args| {
+        let mut registry = Registry::default();
+        registry.module(id.clone(), step, caps).unwrap();
+        registry
+            .resolve("module/local.check/check")
+            .unwrap()
+            .bind(args)
+    };
+    let files = json!({"artifacts":{"outputs":{"plan":{"path":"p","media_type":"text/plain"}}}});
+    assert!(bind(&step, &[], files.clone()).is_err());
+    let caps = &[Capability::AgentEnvironment];
+    assert!(bind(&step, caps, files.clone()).is_ok());
+    assert!(
+        bind(
+            &step,
+            caps,
+            json!({"artifacts":{"outputs":{"plan":{"from":"reply","media_type":"text/plain"}}}})
+        )
+        .is_err()
+    );
+    let legacy = step.with_input(StepPort::text("artifacts", "Legacy"));
+    let existing = json!({"artifacts":"legacy"});
+    assert_eq!(bind(&legacy, caps, existing.clone()).unwrap(), existing);
+    assert!(bind(&legacy, caps, files).is_err());
+}

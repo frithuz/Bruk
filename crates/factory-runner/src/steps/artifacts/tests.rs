@@ -14,6 +14,28 @@ use std::{
     time::Duration,
 };
 
+#[test]
+fn a_command_only_provider_keeps_its_sandbox_and_gets_no_extra_folders() {
+    use factory_module_api::{AgentProviderId, agent::SandboxMode};
+    let input = tempfile::tempdir().unwrap();
+    let exchange = super::Exchange {
+        inputs: Some(&input),
+        outputs: None,
+    };
+    let request = factory_modules::SessionRequest::new(
+        AgentProviderId::from_static("local"),
+        ".",
+        SandboxMode::ReadOnly,
+    );
+    let request = exchange.attach(request, false);
+    assert_eq!(request.sandbox_mode, SandboxMode::ReadOnly);
+    assert!(request.additional_dirs.is_empty());
+    assert!(request.system_instructions.is_none());
+    let vars = request.environment.agent_env();
+    assert_eq!(Path::new(&vars["BRUK_INPUT_DIR"]), input.path());
+    assert!(!vars.contains_key("BRUK_OUTPUT_DIR"));
+}
+
 const YAML: &str = r#"
 id: fix
 initial: test
@@ -312,4 +334,78 @@ fn an_optional_binary_file_keeps_its_exact_bytes_when_present() {
         .as_str()
         .unwrap();
     assert_eq!(db.read_artifact(1, "run-tools", version).unwrap(), [0, 255]);
+}
+
+#[test]
+fn a_saved_version_is_checked_against_visits_of_the_declared_source() {
+    let source = r#"
+id: fix
+context: {round: 0, saved: null}
+initial: other
+states:
+  other:
+    invoke:
+      id: foreign
+      src: bruk.shell
+      input:
+        command: 'echo foreign > "$BRUK_OUTPUT_DIR/file"'
+        artifacts: {outputs: {plan: {path: file, media_type: text/plain}}}
+      onDone: {target: write}
+  write:
+    entry: {type: bruk.increment, params: {field: round}}
+    invoke:
+      id: produce
+      src: bruk.shell
+      input:
+        command: 'echo "$ROUND" > "$BRUK_OUTPUT_DIR/file"'
+        env: {ROUND: "{{ context.round }}"}
+        artifacts: {outputs: {plan: {path: file, media_type: text/plain}}}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: context.round == 1}}
+          actions: [{type: bruk.assign, params: {field: saved, value: "{{ steps.produce.artifacts.plan }}"}}]
+          target: write
+          reenter: true
+        - target: consume
+  consume:
+    invoke:
+      id: read
+      src: bruk.shell
+      input:
+        command: 'touch started; cat "$BRUK_INPUT_DIR/file"'
+        artifacts:
+          inputs:
+            file: {from: steps.produce.artifacts.plan, version: context.saved, path: file, media_type: text/plain}
+      onDone: {target: done}
+      onError: {target: done}
+  done: {type: final}
+"#;
+    for (saved, allowed) in [
+        ("{{ steps.produce.artifacts.plan }}", true),
+        ("{{ steps.foreign.artifacts.plan }}", false),
+        ("6c0ae0ca-eb55-4be2-b36a-a3c4488c34cb", false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, repo) = repo_with_origin(temp.path());
+        let yaml = source.replace("{{ steps.produce.artifacts.plan }}", saved);
+        let (_, session) = run(temp.path(), &repo, &yaml);
+        let history = session.execution.history();
+        assert_eq!(history.len(), 4);
+        assert_eq!(repo.join("started").exists(), allowed);
+        if allowed {
+            let VisitResult::Completed(read) = &history[3].result else {
+                panic!("{history:?}")
+            };
+            assert_eq!(read["stdout"], "1");
+            let steps = &session.execution.context()["steps"];
+            assert_ne!(
+                history[3].work.input["artifact_versions"]["file"],
+                steps["produce"]["artifacts"]["plan"]
+            );
+        } else {
+            let VisitResult::Failed(error) = &history[3].result else {
+                panic!("{history:?}")
+            };
+            assert_eq!(error["code"], "artifact_input");
+        }
+    }
 }

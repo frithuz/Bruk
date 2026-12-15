@@ -70,9 +70,16 @@ impl StepAgentDefaults<'_> {
     }
 }
 
-fn agent(id: &str, title: &str, mut input: serde_json::Value) -> Option<AgentTaskStepDef> {
+/// Only static agent fields participate in provider and access checks.
+pub fn preflight_agent(
+    id: &str,
+    title: &str,
+    mut input: serde_json::Value,
+) -> Option<AgentTaskStepDef> {
     let map = input.as_object_mut()?;
     map.remove("lanes");
+    map.remove("artifacts");
+    map.remove("artifact_versions");
     map.insert("inputs".into(), serde_json::json!({}));
     map.insert("id".into(), id.into());
     map.insert("name".into(), title.into());
@@ -96,7 +103,7 @@ pub fn visit_agent_steps(
             }
             let src = site.value["src"].as_str().unwrap_or_default();
             if src == "bruk.agent" {
-                if let Some(step) = agent(
+                if let Some(step) = preflight_agent(
                     site.value["id"].as_str().unwrap_or_default(),
                     &site.title(doc.machine()),
                     site.value["input"].clone(),
@@ -135,7 +142,7 @@ pub fn definite_agent_steps_from_start(
         .unwrap_or_default()
         .into_iter()
         .filter(|w| w.src == "bruk.agent")
-        .filter_map(|w| agent(w.path.id()?, &w.title, w.input))
+        .filter_map(|w| preflight_agent(w.path.id()?, &w.title, w.input))
         .filter_map(|step| defaults.agent_step(&step))
         .collect()
 }

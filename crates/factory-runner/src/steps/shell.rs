@@ -196,7 +196,7 @@ fn run_shell_step(
     let mut command = command;
     if let Some(inputs) = input
         .machine
-        .and_then(|(_, dispatch)| dispatch.inputs.as_ref())
+        .and_then(|(_, dispatch)| dispatch.files.inputs.as_ref())
     {
         command = super::artifacts::expose(env, command, "BRUK_INPUT_DIR", inputs);
     }
@@ -308,7 +308,7 @@ fn run_shell_step(
     let mut outputs = step_outputs(&step.id, exit_code, &stdout_str, &stderr_str, &combined);
     let artifact = area
         .map(|area| {
-            let result = area.capture(env, input);
+            let result = area.capture(env, input, None);
             duration_ms = started.elapsed().as_millis() as u64;
             result
         })

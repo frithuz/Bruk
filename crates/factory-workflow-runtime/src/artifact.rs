@@ -20,8 +20,8 @@ pub struct Capture<'a> {
 pub struct Input<'a> {
     pub work: &'a WorkId,
     pub version: &'a str,
-    pub source: &'a str,
-    pub name: &'a str,
+    pub producer: &'a WorkId,
+    pub name: String,
     pub media_type: &'a str,
     pub max_bytes: u64,
 }

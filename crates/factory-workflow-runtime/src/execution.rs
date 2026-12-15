@@ -2,6 +2,7 @@
 //! the statechart chooses transitions. The host supplies the clock and raw
 //! outcomes of the operations exposed by `pending`.
 
+mod artifacts;
 mod lanes;
 pub use lanes::Lane;
 mod preflight;
@@ -44,6 +45,7 @@ struct Child {
 }
 
 pub struct Execution {
+    artifact_store: Option<std::sync::Arc<dyn crate::journal::Store>>,
     frozen: Frozen,
     registry: Registry,
     root: Run,
@@ -87,6 +89,7 @@ impl Execution {
         let mut root = machine.start(run_id, inputs, now_ms)?;
         let emitted = root.take_emitted();
         let mut execution = Self {
+            artifact_store: None,
             frozen,
             registry,
             root,
@@ -337,9 +340,18 @@ impl Execution {
                 .iter()
                 .find(|(_, child)| child.run.status() != Status::Active)
             {
-                let child = self.children.remove(&path.clone()).unwrap();
+                let child = &self.children[path];
                 let descriptor = self.registry.resolve(&child.invocation.src)?;
-                let event = child_result(&child.run, descriptor, child.invocation.id);
+                let mut event = child_result(&child.run, descriptor, child.invocation.id.clone());
+                if let Event::Completed(id, published) = &mut event
+                    && let Err(message) = self.child_outputs(child, descriptor, published)
+                {
+                    event = Event::Failed(
+                        id.clone(),
+                        json!({"code":"artifact_output","message":message}),
+                    );
+                }
+                let child = self.children.remove(&path.clone()).unwrap();
                 if let Event::Failed(id, _) = &event {
                     log_composite_failure(id, "child");
                 }
@@ -397,9 +409,21 @@ impl Execution {
                         "Missing composite definition"
                     })?
                     .under(&path);
-                let input = descriptor
-                    .bind(job.input.clone())
-                    .inspect_err(|_| log_composite_failure(&job.id, "binding"))?;
+                let input = match self.child_input(&parent, &job, descriptor, None) {
+                    Ok(input) => input,
+                    Err(message) => {
+                        log_composite_failure(&job.id, "binding");
+                        self.deliver(
+                            &parent,
+                            Event::Failed(
+                                job.id,
+                                json!({"code":"artifact_input","message":message}),
+                            ),
+                        )?;
+                        mounted = true;
+                        break;
+                    }
+                };
                 match machine.start(&job.id.run_id, input, self.root.now()) {
                     Ok(mut run) => {
                         self.collect(&path, run.take_emitted());

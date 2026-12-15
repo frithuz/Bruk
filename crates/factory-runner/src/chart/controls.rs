@@ -9,15 +9,12 @@ pub fn agents(
         if job.src != "bruk.agent" {
             continue;
         }
-        let mut input = job.input;
-        input["id"] = json!(job.path.id().unwrap_or_default());
-        input["name"] = json!(job.title);
-        // Dynamic inputs do not participate in provider selection.
-        input["inputs"] = json!({});
-        if let Some(obj) = input.as_object_mut() {
-            obj.remove("lanes");
-        }
-        let step = serde_json::from_value::<AgentTaskStepDef>(input).map_err(|e| e.to_string())?;
+        let step = factory_workflows::run_hold::preflight_agent(
+            job.path.id().unwrap_or_default(),
+            &job.title,
+            job.input,
+        )
+        .ok_or_else(|| format!("Invalid agent arguments in {}", job.path))?;
         let agent = agent_defaults(request)
             .agent_step(&step)
             .ok_or_else(|| format!("Unknown agent in {}", job.path))?;

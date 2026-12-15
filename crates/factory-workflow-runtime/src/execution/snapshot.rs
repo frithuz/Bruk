@@ -49,6 +49,7 @@ impl Execution {
             .map_err(|e| e.to_string())?;
         let root = machine.restore(&saved.root)?;
         let mut run = Self {
+            artifact_store: None,
             root,
             registry,
             frozen,
@@ -108,7 +109,13 @@ impl Execution {
                         .restore(snapshot)?;
                     if child.run_id() != saved.run_id()
                         || child.status() != Status::Active
-                        || child.context()["inputs"] != work.input
+                        || child.context()["inputs"]
+                            != run.child_input(
+                                &path,
+                                &work,
+                                descriptor,
+                                Some(&child.context()["inputs"]),
+                            )?
                     {
                         return Err("Invalid child status or inputs".into());
                     }

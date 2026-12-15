@@ -175,6 +175,16 @@ The call-scoped `env_token` grants access to the project's variables and "Agent 
 secrets. Pass it to `ProcessEnvMode::Session` to supply the environment to a process. To read
 it through `EnvironmentService::agent_env`, request `Capability::AgentEnvironment`.
 
+With that capability, a workflow can bind [local files](../workflows/statecharts.md#local-file-artifacts)
+to your operation. Agree on file names with the workflow author. Read input copies under
+`BRUK_INPUT_DIR` and write the declared output files directly under `BRUK_OUTPUT_DIR`
+before returning. For example, use `ctx.environment().agent_env(&request.env_token)?`
+and look up `BRUK_INPUT_DIR` in the result. These directories last for one invocation.
+Keep their paths and contents out of logs and ordinary outputs. Bruk handles the file
+declarations separately from `request.inputs`. A telemetry subscription grants no access.
+Existing operations that define an `artifacts` port or an `artifact_versions` input retain
+their original ports and cannot use this extension.
+
 `StepLogSink` lines appear in the run transcript. Bruk retains the first 120 lines and redacts
 known secrets in each line, summary, output and error. Avoid splitting a value across lines.
 The module stays busy during execution. On cancellation, stop work and return `ModuleError::Cancelled`.

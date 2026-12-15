@@ -5957,3 +5957,6 @@ esac
         assert!(!facts.iter().any(|f| f.action == "review.snapshot"));
     }
 }
+
+#[cfg(unix)]
+mod artifacts;

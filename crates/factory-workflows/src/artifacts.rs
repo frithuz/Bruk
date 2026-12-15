@@ -18,7 +18,10 @@ pub struct Artifacts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileSpec {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub media_type: String,
     #[serde(default = "default_limit")]
     pub max_bytes: u64,
@@ -104,6 +107,41 @@ impl FileSpec {
             .artifact_source()
     }
 
+    pub fn input_source(&self) -> Option<String> {
+        Expression::parse(self.from.as_deref()?)
+            .ok()?
+            .artifact_input()
+    }
+
+    pub fn is_reply(&self) -> bool {
+        self.from.as_deref() == Some("reply")
+    }
+
+    /// Only a literal context key can refine a declared step source.
+    /// The runtime checks the candidate ID against actual producing visits.
+    pub fn select<'a>(&self, scope: &'a Value) -> Option<&'a str> {
+        if let Some(version) = &self.version {
+            return scope["context"][version.strip_prefix("context.")?].as_str();
+        }
+        if let Some(name) = self.input_source() {
+            return scope["inputs"]["artifacts"][name].as_str();
+        }
+        let (id, name) = self.source()?;
+        scope["steps"][id]["artifacts"][name].as_str()
+    }
+
+    pub fn compatible(&self, source: &Self) -> Result<(), &'static str> {
+        if !self.media_type.eq_ignore_ascii_case(&source.media_type) {
+            return Err("Incompatible artifact media types");
+        }
+        if let (Some(a), Some(b)) = (&self.schema, &source.schema)
+            && a != b
+        {
+            return Err("Incompatible artifact schemas or versions");
+        }
+        Ok(())
+    }
+
     fn json(&self) -> bool {
         let media = self.media_type.to_ascii_lowercase();
         media == "application/json" || media.ends_with("+json")
@@ -125,16 +163,36 @@ impl FileSpec {
         Ok(())
     }
 
-    fn validate(&self, at: &str, input: bool) -> Result<(), String> {
-        if input && self.source().is_none() {
+    fn validate(&self, at: &str, input: bool, kind: Contract) -> Result<(), String> {
+        let mapping = input != (kind == Contract::Interface);
+        let reply = kind == Contract::Agent && !input && self.is_reply();
+        if mapping && self.source().is_none() && self.input_source().is_none() {
             return Err(format!(
-                "{at}/from: expected steps.<invocation>.artifacts.<name>"
+                "{at}/from: expected steps.<invocation>.artifacts.<name> or inputs.artifacts.<name>"
             ));
         }
-        if !input && self.from.is_some() {
-            return Err(format!("{at}/from: only inputs may name a source"));
+        if !mapping && !reply && self.from.is_some() {
+            return Err(format!("{at}/from: invalid artifact source"));
         }
-        if self.path.trim().is_empty()
+        if let Some(version) = &self.version
+            && (!mapping
+                || kind == Contract::Interface
+                || self.source().is_none()
+                || !version
+                    .strip_prefix("context.")
+                    .is_some_and(|key| crate::validate_identifier(key).is_ok()))
+        {
+            return Err(format!(
+                "{at}/version: expected context.<saved_id> with a declared step source"
+            ));
+        }
+        if reply || matches!(kind, Contract::Interface | Contract::Call) {
+            if !self.path.is_empty() {
+                return Err(format!(
+                    "{at}/path: a reply or composite mapping has no local path"
+                ));
+            }
+        } else if self.path.trim().is_empty()
             || self.path.len() > 255
             || matches!(self.path.as_str(), "." | "..")
             || self.path.contains(['/', '\\', ':'])
@@ -175,8 +233,20 @@ impl FileSpec {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Contract {
+    Files,
+    Agent,
+    Interface,
+    Call,
+}
+
 impl Artifacts {
     pub fn parse(value: &Value) -> Result<Self, String> {
+        Self::parse_for(value, Contract::Files)
+    }
+
+    pub(crate) fn parse_for(value: &Value, kind: Contract) -> Result<Self, String> {
         // Serde also accepts positional sequences for structs. The editor and
         // source diagnostics address named fields, so require mappings here.
         if !value.is_object() {
@@ -210,7 +280,7 @@ impl Artifacts {
                 if name.len() > 128 || crate::validate_identifier(name).is_err() {
                     return Err(format!("{at}: invalid artifact name"));
                 }
-                file.validate(&at, group == "inputs")?;
+                file.validate(&at, group == "inputs", kind)?;
                 if let Some(schema) = &mut file.schema {
                     if !raw["schema"]["properties"]
                         .as_object()
@@ -221,10 +291,19 @@ impl Artifacts {
                     // Required properties form a set when comparing contracts.
                     schema.required.sort_unstable();
                 }
-                if !paths.insert(file.path.to_lowercase()) {
+                if !file.path.is_empty() && !paths.insert(file.path.to_lowercase()) {
                     return Err(format!("{at}/path: duplicate artifact path"));
                 }
             }
+        }
+        if spec
+            .outputs
+            .values()
+            .filter(|output| output.is_reply())
+            .count()
+            > 1
+        {
+            return Err("/artifacts/outputs: only one output can capture the reply".into());
         }
         Ok(spec)
     }

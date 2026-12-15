@@ -23,7 +23,11 @@ use factory_module_api::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{shell_safety::is_valid_env_name, validate_identifier};
+use crate::{
+    artifacts::{Artifacts, Contract},
+    shell_safety::is_valid_env_name,
+    validate_identifier,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
@@ -76,9 +80,78 @@ pub struct Descriptor {
     pub outputs: BTreeMap<String, StepPort>,
     pub writes: bool,
     pub capabilities: Vec<Capability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composite_artifacts: Option<Artifacts>,
 }
 
 impl Descriptor {
+    pub fn accepts_artifacts(&self) -> bool {
+        self.inputs
+            .get("artifacts")
+            .is_some_and(|arg| arg.binding == Binding::Literal)
+    }
+
+    /// Module ports with the same names keep their original meaning.
+    fn enable_artifacts(&mut self) -> Result<(), String> {
+        if self.inputs.contains_key("artifacts")
+            || self.inputs.contains_key("artifact_versions")
+            || self.outputs.contains_key("artifacts")
+        {
+            return Err("Artifact port conflicts with an existing parameter".into());
+        }
+        self.inputs.insert(
+            "artifacts".into(),
+            Argument {
+                port: StepPort::new("artifacts", "Local files", Type::Json),
+                binding: Binding::Literal,
+                default: None,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn artifacts(&self, input: &Value) -> Result<Option<Artifacts>, String> {
+        if !self.accepts_artifacts() {
+            return Ok(None);
+        }
+        let kind = match self.operation {
+            Operation::Agent => Contract::Agent,
+            Operation::Composite(_) => Contract::Call,
+            _ => Contract::Files,
+        };
+        let mut files = input
+            .get("artifacts")
+            .map(|v| Artifacts::parse_for(v, kind))
+            .transpose()?;
+        if let Some(interface) = &self.composite_artifacts {
+            let call = files.get_or_insert_with(Artifacts::default);
+            if !call.outputs.is_empty() {
+                return Err(
+                    "/artifacts/outputs: only the child declares published artifacts".into(),
+                );
+            }
+            for (name, spec) in &call.inputs {
+                let at = format!("/artifacts/inputs/{name}");
+                let port = interface
+                    .inputs
+                    .get(name)
+                    .ok_or_else(|| format!("{at}: undeclared child artifact input"))?;
+                port.compatible(spec)
+                    .map_err(|error| format!("{at}: {error}"))?;
+            }
+            for (name, port) in &interface.inputs {
+                if port.required && !call.inputs.contains_key(name) {
+                    return Err(format!(
+                        "/artifacts/inputs/{name}: required by {}",
+                        self.src
+                    ));
+                }
+            }
+            call.outputs.clone_from(&interface.outputs);
+        }
+        Ok(files)
+    }
+
     /// All execution errors use the same envelope. Rejected work never
     /// masquerades as an operation that completed with a negative result.
     pub fn error_fields(&self) -> [StepPort; 2] {
@@ -185,11 +258,9 @@ impl Descriptor {
                 ));
             }
         }
+        self.artifacts(input)?;
         match &self.operation {
             Operation::Shell => {
-                if let Some(value) = values.get("artifacts") {
-                    crate::artifacts::Artifacts::parse(value)?;
-                }
                 if let Some(env) = values.get("env") {
                     for (name, value) in env.as_object().ok_or("/env: expected an object")? {
                         if !is_valid_env_name(name) || !value.is_string() {
@@ -280,7 +351,8 @@ impl Registry {
         step.validate().map_err(|e| e.to_string())?;
         let mut outputs = common_outputs();
         outputs.extend(step.outputs.iter().map(|p| (p.id.clone(), p.clone())));
-        self.insert(Descriptor {
+        let mut descriptor = Descriptor {
+            composite_artifacts: None,
             src: format!("module/{module}/{}", step.id),
             title: step.title.clone(),
             operation: Operation::Module(module, step.id.clone()),
@@ -292,7 +364,13 @@ impl Registry {
             outputs,
             writes: step.writes,
             capabilities: capabilities.to_vec(),
-        })
+        };
+        if capabilities.contains(&Capability::AgentEnvironment) {
+            // A collision disables this extension for the operation. Its
+            // original ports remain available exactly as registered.
+            let _ = descriptor.enable_artifacts();
+        }
+        self.insert(descriptor)
     }
 }
 
@@ -347,6 +425,7 @@ impl Default for Registry {
             };
             registry
                 .insert(Descriptor {
+                    composite_artifacts: None,
                     src: format!("bruk.{id}"),
                     title: title.into(),
                     operation,
@@ -372,8 +451,9 @@ impl Default for Registry {
                 ("inputs", Json, false, Expression),
                 ("outputs", StringList, false, Literal),
                 ("lanes", Json, false, Expression),
+                ("artifacts", Json, false, Literal),
             ],
-            &[],
+            &[("artifacts", Json)],
         );
         add(
             "shell",
@@ -508,6 +588,7 @@ impl Registry {
             ));
         }
         let mut descriptor = Descriptor {
+            composite_artifacts: metadata.artifacts.clone(),
             src: format!("composite/{reference}"),
             title: metadata.name.clone(),
             operation: Operation::Composite(canonical.into()),
@@ -525,6 +606,9 @@ impl Registry {
             descriptor
                 .outputs
                 .insert(name.clone(), parameter_port(name, param)?);
+        }
+        if descriptor.composite_artifacts.is_some() {
+            descriptor.enable_artifacts()?;
         }
         self.insert(descriptor)
     }

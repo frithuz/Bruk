@@ -125,6 +125,16 @@ impl Expression {
         (root == "steps" && field == "artifacts").then(|| (step.clone(), name.clone()))
     }
 
+    pub(crate) fn artifact_input(&self) -> Option<String> {
+        let Node::Path(path) = &self.node else {
+            return None;
+        };
+        let [Key::Field(root), Key::Field(group), Key::Field(name)] = path.as_slice() else {
+            return None;
+        };
+        (root == "inputs" && group == "artifacts").then(|| name.clone())
+    }
+
     fn collect(&self, refs: &mut Vec<Vec<String>>) {
         match &self.node {
             Node::Path(path) => refs.push(

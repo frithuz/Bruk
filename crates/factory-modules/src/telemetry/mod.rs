@@ -202,6 +202,7 @@ impl Telemetry {
             active_children: Arc::default(),
             inherited: None,
             restricted: None,
+            private_artifacts: false,
             generation,
         }
         .open(op, None, start_ns)
@@ -219,6 +220,7 @@ pub struct Context {
     active_children: Arc<std::sync::atomic::AtomicU64>,
     inherited: Option<Arc<Fields>>,
     restricted: Option<Arc<Vec<String>>>,
+    private_artifacts: bool,
     generation: u64,
 }
 impl std::fmt::Debug for Context {
@@ -281,7 +283,7 @@ impl Context {
                 continue;
             }
             let mut grant = subscription.grant;
-            grant.capture = grant.capture.intersect(routes.capture);
+            grant.capture = self.limit(grant.capture.intersect(routes.capture));
             if !grant.traces && !grant.metrics {
                 continue;
             }
@@ -327,6 +329,10 @@ pub struct Span {
     data: Option<Box<SpanData>>,
 }
 impl Span {
+    pub(crate) fn protect_artifacts(&mut self) {
+        self.parent.private_artifacts = true;
+    }
+
     pub fn restrict_routes(&mut self, ids: Vec<String>) {
         self.parent.restricted = Some(Arc::new(ids));
     }

@@ -251,6 +251,46 @@ To check the example offline in [Bruk Help](../agents/bruk-help.md), get
 `steps.check.artifacts.plan` on the JSON input. Validation reports the incompatible media
 type at `from`. Change it back to validate successfully. Validation reads no run files.
 
+### Agent replies and files
+
+A read-only planner can supply a file without writing to the checkout. On the agent invocation,
+add an output file and choose **Save reply instead**. Set its media type to `text/markdown`.
+In YAML, put `artifacts: {outputs: {plan: {from: reply, media_type: text/markdown}}}`
+under `invoke.input`. Give the invocation the ID `draft`. The next agent can bind the plan with
+`artifacts: {inputs: {plan: {from: steps.draft.artifacts.plan, path: plan.md, media_type: text/markdown}}}`.
+
+Bruk saves the redacted reply once under the chosen name and leaves the ordinary `output`
+empty. An empty reply counts as absent. A failed turn publishes no reply. For agent sessions
+exchanging artifacts, Bruk excludes text from telemetry from the start, including partial
+replies and retries, even when a recipient has permission to capture replies or saving fails.
+Approved usage, timing and outcome data can still be sent.
+
+For a writing agent, use a `path` instead of `from: reply` to collect a file. Ask the agent to
+read `$BRUK_INPUT_DIR/plan.md` and write its result under `$BRUK_OUTPUT_DIR`. The provider's
+sandbox and tool restrictions still apply. Providers that support extra folders also get
+the paths in their system instructions. A [module step](../modules/step-types.md#running-a-step)
+with environment access can use these same directories. Each consumer gets its own temporary
+copies outside the checkout. Editing a copy leaves the saved file unchanged.
+
+### Earlier versions and composites
+
+To keep a specific version, use a `bruk.assign` action with
+`params: {field: approved, value: "{{ steps.draft.artifacts.plan }}"}`. Then add
+`version: context.approved` beside the input's `from: steps.draft.artifacts.plan`.
+Even after `draft` runs again, this selects the saved version. The ID must belong to that
+output of that invocation in the current scope and run. A missing or corrupt required
+version takes `onError` before the consumer starts.
+
+For a composite, declare its file ports in YAML. For example, under `meta.bruk.artifacts`,
+set `inputs: {plan: {media_type: text/markdown}}` and
+`outputs: {review: {from: steps.check.artifacts.notes, media_type: text/plain}}`.
+On the caller's `invoke.input`, set
+`artifacts: {inputs: {plan: {from: steps.draft.artifacts.plan, media_type: text/markdown}}}`.
+The child step `check` can now use `from: inputs.artifacts.plan` with a local file name
+and media type. Give it a text output named `notes`. If the composite invocation ID is
+`inspect`, the caller sees `steps.inspect.artifacts.review`. Only declared ports cross
+each boundary. The version ID stays the same through nested calls.
+
 ## Failure and bounded retries
 
 This command deliberately exits with code 1. Try changing it to 0. Both are completed processes

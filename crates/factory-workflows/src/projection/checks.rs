@@ -1,7 +1,7 @@
 use super::{Projection, StateKind};
 use crate::{
     NodePath,
-    artifacts::Artifacts,
+    artifacts::{Artifacts, FileSpec},
     chart::{Document, child},
     expressions::{Expression, Template},
     registry::{Descriptor, Kind, Operation, Registry, Site, helpers::Action, parameter_port},
@@ -29,10 +29,7 @@ impl Projection {
             let src = site.value["src"].as_str().unwrap_or_default();
             if let Ok(descriptor) = registry.resolve(src) {
                 descriptors.insert(id, descriptor);
-                if descriptor.operation == Operation::Shell
-                    && let Some(raw) = site.value["input"].get("artifacts")
-                    && let Ok(spec) = Artifacts::parse(raw)
-                {
+                if let Ok(Some(spec)) = descriptor.artifacts(&site.value["input"]) {
                     artifacts.insert(id, spec);
                 }
             }
@@ -53,6 +50,12 @@ impl Projection {
             artifacts,
             guaranteed,
         };
+        if let Some(interface) = &doc.metadata().artifacts {
+            for (name, output) in &interface.outputs {
+                let at = format!("/meta/bruk/artifacts/outputs/{name}/from");
+                reads.check_source(self, &sites[0], &at, output);
+            }
+        }
         for site in sites {
             let (field, value) = match site.kind {
                 Kind::Guard => {
@@ -223,48 +226,41 @@ impl Reads<'_> {
             return;
         };
         for (name, input) in &files.inputs {
-            let Some((step, output)) = input.source() else {
-                continue;
-            };
             let at = format!("{}/input/artifacts/inputs/{name}/from", site.pointer);
+            self.check_source(view, site, &at, input);
+        }
+    }
+
+    fn check_source(&self, view: &mut Projection, site: &Site<'_>, at: &str, input: &FileSpec) {
+        let source = if let Some((step, output)) = input.source() {
             let path = [
                 "steps".into(),
                 step.clone(),
                 "artifacts".into(),
                 output.clone(),
             ];
-            self.check(view, site, &at, &path);
-            let Some(source) = self
-                .artifacts
+            self.check(view, site, at, &path);
+            self.artifacts
                 .get(step.as_str())
                 .and_then(|s| s.outputs.get(&output))
-            else {
-                if self
-                    .descriptors
-                    .get(step.as_str())
-                    .is_some_and(|d| d.operation != Operation::Shell)
-                {
-                    view.errors.push(
-                        self.doc
-                            .diagnostic(&at, "Source has no declared artifact output"),
-                    );
-                }
-                continue;
-            };
-            if !input.media_type.eq_ignore_ascii_case(&source.media_type) {
-                view.errors.push(
-                    self.doc
-                        .diagnostic(&at, "Incompatible artifact media types"),
-                );
-            }
-            if let (Some(a), Some(b)) = (&input.schema, &source.schema)
-                && a != b
-            {
-                view.errors.push(
-                    self.doc
-                        .diagnostic(&at, "Incompatible artifact schemas or versions"),
-                );
-            }
+        } else if let Some(name) = input.input_source() {
+            self.doc
+                .metadata()
+                .artifacts
+                .as_ref()
+                .and_then(|s| s.inputs.get(&name))
+        } else {
+            None
+        };
+        let Some(source) = source else {
+            view.errors.push(
+                self.doc
+                    .diagnostic(at, "Source has no declared artifact in this machine"),
+            );
+            return;
+        };
+        if let Err(message) = input.compatible(source) {
+            view.errors.push(self.doc.diagnostic(at, message));
         }
     }
 
@@ -279,6 +275,18 @@ impl Reads<'_> {
             return None;
         };
         if root == "inputs" {
+            if key == "artifacts"
+                && let Some(interface) = &self.doc.metadata().artifacts
+            {
+                if rest.len() == 1 && interface.inputs.contains_key(&rest[0]) {
+                    return Some(Type::Text);
+                }
+                view.errors.push(
+                    self.doc
+                        .diagnostic(at, "Expected a declared artifact input"),
+                );
+                return None;
+            }
             if key == "run" && rest == ["title"] {
                 return Some(Type::Text);
             }
@@ -350,7 +358,7 @@ impl Reads<'_> {
         };
         let descriptor = self.descriptors.get(id)?;
         let field = rest.first()?;
-        if field == "artifacts" && descriptor.operation == Operation::Shell && rest.len() > 1 {
+        if field == "artifacts" && descriptor.accepts_artifacts() && rest.len() > 1 {
             if rest.len() != 2
                 || !self
                     .artifacts

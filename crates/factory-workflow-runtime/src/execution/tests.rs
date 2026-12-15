@@ -14,6 +14,67 @@ fn freeze(yaml: &str) -> Frozen {
 }
 
 #[test]
+fn an_artifact_read_requires_the_pending_port_and_exact_producer_output() {
+    use crate::{
+        artifact::Input,
+        journal::{Journal, Store},
+    };
+
+    struct PrivateFile;
+    impl Store for PrivateFile {
+        fn commit(&self, _: &Journal, _: &[String]) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn artifact_input(&self, input: Input<'_>) -> Result<Option<Vec<u8>>, &'static str> {
+            if input.name != "private" {
+                return Err("wrong output");
+            }
+            Ok(Some(b"private contents".to_vec()))
+        }
+    }
+    let frozen = freeze(
+        r#"
+id: build
+initial: create
+states:
+  create:
+    invoke:
+      id: write
+      src: bruk.shell
+      input:
+        command: produce
+        artifacts:
+          outputs:
+            private: {path: private, media_type: text/plain}
+            report: {path: report, media_type: text/plain}
+      onDone: {target: consume}
+  consume:
+    invoke:
+      id: read
+      src: bruk.agent
+      input:
+        prompt: Review
+        artifacts:
+          inputs: {file: {from: steps.write.artifacts.report, path: file, media_type: text/plain}}
+"#,
+    );
+    let mut run = Execution::start(frozen, &Registry::default(), "one", json!({}), 0).unwrap();
+    run.bind_artifact_store(std::sync::Arc::new(PrivateFile));
+    let write = run.pending()[0].id.clone();
+    // A forged result reuses the real private file's ID for a public port.
+    run.apply(Event::Completed(
+        write.clone(),
+        json!({"artifacts": {"private": "id", "report": "id"}}),
+    ))
+    .unwrap();
+    let read = &run.pending()[0].id;
+    assert_eq!(run.read_input(read, "file"), Err("wrong output"));
+    assert!(run.read_input(read, "private").is_err());
+    assert!(run.read_input(&write, "file").is_err());
+}
+
+#[test]
 fn only_raw_results_and_authored_targets_decide_where_to_go() {
     let frozen = freeze(
         r#"

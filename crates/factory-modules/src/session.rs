@@ -110,6 +110,7 @@ where
 #[non_exhaustive]
 pub struct SessionRequest {
     pub(crate) telemetry: Option<Context>,
+    private_artifacts: bool,
     pub(crate) agent_id: Option<String>,
     pub provider: AgentProviderId,
     pub working_dir: PathBuf,
@@ -351,6 +352,7 @@ impl SessionRequest {
         Self {
             provider,
             telemetry: None,
+            private_artifacts: false,
             agent_id: None,
             working_dir: working_dir.into(),
             project_root: None,
@@ -387,6 +389,12 @@ impl SessionRequest {
     #[must_use]
     pub fn with_telemetry(mut self, parent: Context) -> Self {
         self.telemetry = Some(parent);
+        self
+    }
+
+    #[must_use]
+    pub fn with_private_artifacts(mut self) -> Self {
+        self.private_artifacts = true;
         self
     }
 

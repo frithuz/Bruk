@@ -178,6 +178,8 @@ fn run_module_step(
     let step_type = host.step_type(&uses);
     announce(env, module_step_info(&uses, step_type.as_ref()));
 
+    let exchange = super::artifacts::Exchange::prepare(env, input)?;
+    let environment = exchange.environment(environment);
     let lines: Arc<Mutex<Vec<TerminalLine>>> = Arc::default();
     let log = {
         let lines = Arc::clone(&lines);
@@ -301,10 +303,14 @@ fn run_module_step(
     for (name, value) in &outcome.outputs {
         outputs.insert(format!("{}.{name}", step.id), env.redactor.redact(value));
     }
+    let versions = exchange.capture(env, input, None);
+    let duration_ms = started.elapsed().as_millis() as u64;
     emit_live_diffs(env);
 
     let status = if env.control.is_stopped() {
         RunStepStatus::Stopped
+    } else if versions.is_err() {
+        RunStepStatus::Failed
     } else {
         RunStepStatus::Done
     };
@@ -313,7 +319,10 @@ fn run_module_step(
         node_path: node_path.clone(),
         status,
         duration_ms,
-        output_preview: truncate_for_prompt(&summary, 240),
+        output_preview: match &versions {
+            Ok(_) => truncate_for_prompt(&summary, 240),
+            Err(error) => error.to_string(),
+        },
         tokens_used: used.tokens,
         cost_micros: used.cost_micros,
         cost_is_estimate: used.cost_is_estimate,
@@ -332,6 +341,7 @@ fn run_module_step(
     if env.control.is_stopped() {
         return Err(RunnerError::Stopped);
     }
+    outputs.extend(versions?);
     Ok(StepOutput {
         capture: StepOutputCapture {
             exit_code,

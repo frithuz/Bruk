@@ -230,7 +230,7 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
             }
             let mut heading = false;
             for (name, arg) in &d.inputs {
-                if d.operation == Operation::Shell && name == "artifacts" {
+                if d.accepts_artifacts() && name == "artifacts" {
                     continue;
                 }
                 if module
@@ -270,8 +270,8 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
                     body = body.child(remove(&at, "Unset argument"));
                 }
             }
-            if d.operation == Operation::Shell {
-                body = body.child(artifacts(editor, site, &child(&input, "artifacts")));
+            if d.accepts_artifacts() {
+                body = body.child(artifacts(editor, site, &child(&input, "artifacts"), d));
             }
             if !d.outputs.is_empty() {
                 body = body.child(title("Outputs"));
@@ -320,7 +320,13 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
         .into_element()
 }
 
-fn artifacts(editor: &Editor, site: &Site<'_>, at: &str) -> AnyElement {
+fn artifacts(
+    editor: &Editor,
+    site: &Site<'_>,
+    at: &str,
+    descriptor: &factory_workflows::registry::Descriptor,
+) -> AnyElement {
+    let composite = descriptor.composite_artifacts.is_some();
     let mut body = view().gap(px(6.)).child(title("Local files"));
     for (kind, heading, variable, hint, add) in [
         (
@@ -339,7 +345,21 @@ fn artifacts(editor: &Editor, site: &Site<'_>, at: &str) -> AnyElement {
         ),
     ] {
         let base = child(at, kind);
-        body = body.child(label(format!("{heading} · ${variable}")));
+        if let Some(interface) = &descriptor.composite_artifacts {
+            let names = if kind == "outputs" {
+                &interface.outputs
+            } else {
+                &interface.inputs
+            };
+            for (name, port) in names {
+                body = body.child(label(format!("{heading} · {name} · {}", port.media_type)));
+            }
+            if kind == "outputs" || names.is_empty() {
+                continue;
+            }
+        } else {
+            body = body.child(label(format!("{heading} · ${variable}")));
+        }
         if let Some(files) = site.value["input"]["artifacts"][kind].as_object() {
             for (name, spec) in files {
                 let file = child(&base, name);
@@ -347,15 +367,55 @@ fn artifacts(editor: &Editor, site: &Site<'_>, at: &str) -> AnyElement {
                 if kind == "inputs" {
                     group = group
                         .child(artifact_picker(editor, site, &file))
-                        .child(field(editor, &child(&file, "from"), "Source", Type::Text));
+                        .child(field(editor, &child(&file, "from"), "Source", Type::Text))
+                        .child(field(
+                            editor,
+                            &child(&file, "version"),
+                            "Saved version (optional) · context.field",
+                            Type::Text,
+                        ));
+                    if spec.get("version").is_some() {
+                        group = group.child(remove(
+                            &child(&file, "version"),
+                            "Use latest visible version",
+                        ));
+                    }
+                } else if descriptor.operation == Operation::Agent {
+                    let mut replacement = spec.clone();
+                    let path = file.clone();
+                    let reply = spec["from"] == "reply";
+                    let caption = if reply {
+                        "Use output file"
+                    } else {
+                        "Save reply instead"
+                    };
+                    if let Some(map) = replacement.as_object_mut() {
+                        if reply {
+                            map.remove("from");
+                            map.insert("path".into(), json!(name));
+                        } else {
+                            map.remove("path");
+                            map.insert("from".into(), json!("reply"));
+                        }
+                        group = group.child(action(
+                            &format!("wfe-file-reply{file}"),
+                            caption,
+                            move || model::edit(|editor| editor.set(&path, replacement.clone())),
+                        ));
+                    }
+                    if reply {
+                        group = group.child(label("Reply stays out of telemetry"));
+                    }
                 }
-                group = group
-                    .child(field(
+                if !composite && spec["from"] != "reply" {
+                    group = group.child(field(
                         editor,
                         &child(&file, "path"),
                         "File name",
                         Type::Text,
-                    ))
+                    ));
+                }
+                group = group
                     .child(field(
                         editor,
                         &child(&file, "media_type"),
@@ -410,7 +470,10 @@ fn artifacts(editor: &Editor, site: &Site<'_>, at: &str) -> AnyElement {
                             "Choose a distinct file name using lowercase letters, digits, _ or -",
                         ));
                     }
-                    let mut file = json!({"path": name, "media_type": "application/octet-stream"});
+                    let mut file = json!({"media_type": "application/octet-stream"});
+                    if !composite {
+                        file["path"] = json!(name);
+                    }
                     if kind == "inputs" {
                         file["from"] = json!("");
                     }
@@ -424,23 +487,29 @@ fn artifacts(editor: &Editor, site: &Site<'_>, at: &str) -> AnyElement {
 fn artifact_picker(editor: &Editor, site: &Site<'_>, file: &str) -> AnyElement {
     let mut types = BTreeMap::new();
     let mut options = Vec::new();
+    if let Some(interface) = &editor.document().metadata().artifacts {
+        for (name, input) in &interface.inputs {
+            let source = format!("inputs.artifacts[{}]", json!(name));
+            types.insert(source.clone(), input.media_type.clone());
+            options.push((source, format!("Input {name} · {}", input.media_type)));
+        }
+    }
     for other in sites(editor.document().machine()) {
-        if other.kind != Kind::Invoke
-            || other.pointer == site.pointer
-            || other.value["src"] != "bruk.shell"
-        {
+        if other.kind != Kind::Invoke || other.pointer == site.pointer {
             continue;
         }
-        let (Some(id), Some(outputs)) = (
-            other.value["id"].as_str(),
-            other.value["input"]["artifacts"]["outputs"].as_object(),
-        ) else {
+        let Some(id) = other.value["id"].as_str() else {
             continue;
         };
-        for (name, output) in outputs {
-            let Some(media) = output["media_type"].as_str() else {
-                continue;
-            };
+        let Some(files) = other.value["src"]
+            .as_str()
+            .and_then(|src| editor.registry().resolve(src).ok())
+            .and_then(|desc| desc.artifacts(&other.value["input"]).ok().flatten())
+        else {
+            continue;
+        };
+        for (name, output) in files.outputs {
+            let media = output.media_type;
             let source = format!("steps[{}].artifacts[{}]", json!(id), json!(name));
             types.insert(source.clone(), media.to_owned());
             options.push((source, format!("{id}.{name} · {media}")));

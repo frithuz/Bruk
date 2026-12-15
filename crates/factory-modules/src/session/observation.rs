@@ -50,6 +50,7 @@ pub(super) struct SessionTrace {
     agent_id: String,
     requested_model: Option<String>,
     role: Role,
+    private_artifacts: bool,
 }
 
 impl SessionTrace {
@@ -61,6 +62,7 @@ impl SessionTrace {
             provider: provider.into(),
             agent_id: telemetry.opaque("agent", request.agent_id.as_deref().unwrap_or(provider)),
             requested_model: request.model.clone(),
+            private_artifacts: request.private_artifacts,
             role: if request.subagent_id.is_some() {
                 Role::Child
             } else {
@@ -74,6 +76,11 @@ impl SessionTrace {
             Some(parent) => parent.child(Operation::Turn),
             None => self.telemetry.start(Operation::Turn),
         };
+        // Set this even for later turns or a missing/cross-host parent.
+        // A provider can start streaming during session startup.
+        if self.private_artifacts {
+            span.protect_artifacts();
+        }
         let id = span.context().context.span_id;
         let f = span.fields();
         f.turn_id = Some(id);

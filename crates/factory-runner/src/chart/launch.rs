@@ -121,7 +121,7 @@ fn execute(
         .resume
         .as_ref()
         .is_some_and(RunResume::retries_failed_step);
-    let (session, mut host, mut journal) = if let Some(journal) = journal {
+    let (mut session, mut host, mut journal) = if let Some(journal) = journal {
         journal.verify()?;
         let saved = journal.checkpoint();
         if !(matches!(
@@ -184,6 +184,7 @@ fn execute(
         let journal = Journal::start(&session, &host, &*store, &[])?;
         (session, host, journal)
     };
+    session.execution.bind_artifact_store(store.clone());
     let mode = if retried {
         "retry"
     } else if resumed {

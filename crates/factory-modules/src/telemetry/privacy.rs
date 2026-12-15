@@ -62,11 +62,26 @@ pub struct Grant {
 }
 
 impl Context {
+    // A session exchanging private files can echo them through tools,
+    // recovery prompts or replies. Keep usage and outcome observations,
+    // but never start an auxiliary collector or enqueue any content.
+    pub(super) fn limit(&self, mut capture: Capture) -> Capture {
+        if self.private_artifacts {
+            capture.prompts = false;
+            capture.replies = false;
+            capture.tool_inputs = false;
+            capture.tool_outputs = false;
+            capture.native = false;
+            capture.transcript = false;
+        }
+        capture
+    }
+
     /// Check before opening any input or allocating buffers. Check again on dispatch.
     pub fn captures(&self, consent: impl Fn(Capture) -> bool) -> bool {
         let r = lock(&self.telemetry.0.routes);
         r.sinks.values().any(|s| {
-            let c = s.grant.capture.intersect(r.capture);
+            let c = self.limit(s.grant.capture.intersect(r.capture));
             self.permits(s) && s.grant.traces && c.permits(self.area, Operation::Turn) && consent(c)
         })
     }

@@ -62,7 +62,9 @@ impl Store for JournalStore {
             .map_err(|_| "Cannot look up artifact")?
             .filter(|record| {
                 record.name == input.name
-                    && record.invocation.rsplit('/').next() == Some(input.source)
+                    && record.invocation == input.producer.path.to_string()
+                    && record.attempt == input.producer.attempt
+                    && input.work.run_id == input.producer.run_id
                     && record.media_type.eq_ignore_ascii_case(input.media_type)
             })
             .ok_or("Invalid artifact reference")?;

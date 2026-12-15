@@ -40,8 +40,17 @@ pub(super) fn dispatch(
                 id: work.invoke_id.clone(),
                 name: title.into(),
                 uses: factory_module_api::steps::step_type_uses(module, step),
-                with: serde_json::from_value(work.input.clone())
-                    .map_err(|e| RunnerError::ModuleStep(e.to_string()))?,
+                with: serde_json::from_value({
+                    let mut args = work.input.clone();
+                    if desc.accepts_artifacts()
+                        && let Some(map) = args.as_object_mut()
+                    {
+                        map.remove("artifacts");
+                        map.remove("artifact_versions");
+                    }
+                    args
+                })
+                .map_err(|e| RunnerError::ModuleStep(e.to_string()))?,
             }
             .run(env, &input),
             Operation::Reset => {
@@ -79,12 +88,6 @@ pub(super) fn completed(
         Operation::Shell => {
             result["stdout"] = json!(capture.stdout);
             result["stderr"] = json!(capture.stderr);
-            let prefix = format!("{}.artifacts.", work.invoke_id);
-            for (key, version) in output.outputs {
-                if let Some(name) = key.strip_prefix(&prefix) {
-                    result["artifacts"][name] = Value::String(version);
-                }
-            }
         }
         Operation::Gate => {
             result["choice"] = json!(
@@ -118,6 +121,16 @@ pub(super) fn completed(
             }
         }
         _ => {}
+    }
+    if let Some(files) = desc.artifacts(&work.input)? {
+        for name in files.outputs.keys() {
+            if let Some(version) = output
+                .outputs
+                .get(&format!("{}.artifacts.{name}", work.invoke_id))
+            {
+                result["artifacts"][name] = json!(version);
+            }
+        }
     }
     Ok(result)
 }

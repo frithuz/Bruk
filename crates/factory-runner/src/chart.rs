@@ -482,7 +482,7 @@ impl<'a> Driver<'a> {
             self.held = Some(hold);
             return Ok(());
         }
-        let inputs = match steps::artifacts::inputs(self.store, &work) {
+        let files = match steps::artifacts::inputs(&self.session.execution, &work, &desc) {
             Ok(area) => area,
             Err(message) => {
                 self.lanes.stopped(&work.id);
@@ -516,7 +516,7 @@ impl<'a> Driver<'a> {
             self.store,
             &self.batch,
         )?;
-        let operation = StepDispatch { id, module, inputs };
+        let operation = StepDispatch { id, module, files };
         self.batch.clear();
         // Count visits to this invocation, including re-entry and reissue.
         // Its opaque random attempt token remains the durable identity.

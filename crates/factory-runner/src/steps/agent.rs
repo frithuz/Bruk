@@ -626,6 +626,7 @@ struct StepTranscript<'a> {
     /// subagents start without too, as a chat's do.
     started_without: Vec<String>,
     attempt_banner: Option<AttemptBanner>,
+    private_reply: bool,
     message: String,
     tools: Vec<PendingTool>,
     mcp_failures: McpFailureTracker,
@@ -769,7 +770,9 @@ impl<'a> StepTranscript<'a> {
             audit.tool(&event, &self.session_id, None);
         }
         match event {
-            AgentEvent::MessageChunk { text } => self.message.push_str(&text),
+            AgentEvent::MessageChunk { text } if !self.private_reply => {
+                self.message.push_str(&text)
+            }
             AgentEvent::MessageBoundary => self.flush_message(env),
             AgentEvent::ToolCallStarted(call) => {
                 self.flush_message(env);
@@ -2039,7 +2042,9 @@ fn run_through_module(
     {
         return Err(RunnerError::OperationInterrupted);
     }
+    let exchange = super::artifacts::Exchange::prepare(env, input)?;
     let mut transcript = StepTranscript {
+        private_reply: exchange.reply(),
         audit: input.audit(env).map(|audit| {
             let audit = audit.agent(env, &bundle);
             match &module {
@@ -2112,10 +2117,24 @@ fn run_through_module(
                 bundle.sandbox,
                 transcript.mcp.servers.len(),
             );
-            let request = session_request(env, &provider, &bundle, &transcript, resolved.as_ref());
+            let request = exchange.protect(session_request(
+                env,
+                &provider,
+                &bundle,
+                &transcript,
+                resolved.as_ref(),
+            ));
             // What the session and its subagents do comes to this thread.
             let (signals, rx) = mpsc::channel::<Signal>();
             let children = step_children(env, &host, &bundle, &transcript, &request, &signals);
+            // Child sessions inherit privacy, but only the declared
+            // consumer receives paths and the environment lease.
+            let request = exchange.attach(
+                request,
+                agent
+                    .as_ref()
+                    .is_some_and(|a| a.descriptor.capabilities.prompt.additional_directories),
+            );
             let request = match &children {
                 Some(children) => request.with_bruk_tools(children.subagents.bruk_tools()),
                 None => request,
@@ -2384,6 +2403,9 @@ fn run_through_module(
                     None
                 }
                 _ if !transcript.mcp_blocking.is_empty() => None,
+                _ if transcript.private_reply => {
+                    Some(format!("{label} failed while preparing a private reply."))
+                }
                 err => Some(format!("{label} failed: {err}")),
             };
             (String::new(), failure)
@@ -2433,7 +2455,18 @@ fn run_through_module(
         )));
     }
 
-    let output = env.redactor.redact(&message_text);
+    let mut output = env.redactor.redact(&message_text);
+    let versions = if !stopped && failure.is_none() {
+        exchange.capture(env, input, Some(&output))
+    } else {
+        Ok(Default::default())
+    };
+    if transcript.private_reply {
+        // Do not duplicate file contents in regular step outputs, previews
+        // or future prompts rendered from those outputs.
+        output.clear();
+    }
+    let duration_ms = started.elapsed().as_millis() as u64;
     let stderr = failure
         .as_deref()
         .map(|reason| env.redactor.redact(reason))
@@ -2442,12 +2475,12 @@ fn run_through_module(
         transcript.notice(env, stderr.clone());
     }
     let exit_code = i32::from(failure.is_some());
-    let outputs = step_outputs(&step.id, exit_code, &output, &stderr, &output);
+    let mut outputs = step_outputs(&step.id, exit_code, &output, &stderr, &output);
     emit_live_diffs(env);
 
     let step_status = if stopped {
         RunStepStatus::Stopped
-    } else if exit_code == 0 {
+    } else if exit_code == 0 && versions.is_ok() {
         RunStepStatus::Done
     } else {
         RunStepStatus::Failed
@@ -2462,7 +2495,10 @@ fn run_through_module(
         node_path: node_path.clone(),
         status: step_status,
         duration_ms,
-        output_preview: truncate_for_prompt(preview, 240),
+        output_preview: match &versions {
+            Ok(_) => truncate_for_prompt(preview, 240),
+            Err(error) => error.to_string(),
+        },
         tokens_used,
         cost_micros,
         cost_is_estimate,
@@ -2484,6 +2520,7 @@ fn run_through_module(
             truncate_for_prompt(&stderr, 300)
         )));
     }
+    outputs.extend(versions?);
     Ok(StepOutput {
         capture: StepOutputCapture {
             exit_code,
