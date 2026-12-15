@@ -365,6 +365,8 @@ impl RunControlHandle {
     pub fn pause(&self) {
         self.shared.paused.get_or_init(Instant::now);
         self.shared.pause_signal.cancel();
+        let _guard = self.shared.gates.lock().expect("gate mutex poisoned");
+        self.shared.gate_cv.notify_all();
     }
     pub fn is_paused(&self) -> bool {
         self.shared.paused.get().is_some()
@@ -624,14 +626,13 @@ impl RunControlHandle {
         decided
     }
 
-    /// Waits `wait`, unless the run is stopped first, and returns whether it was: Stop ends the
-    /// wait at once.
-    fn wait_unless_stopped(&self, wait: Duration) -> bool {
+    /// Return true if Pause or Stop interrupted the checkout delay.
+    fn wait_for_checkout_retry(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         // Stop sets `stopped` and then notifies the condvar under the gates' lock, so a Stop that
         // comes after the check below is never missed.
         let mut guard = self.shared.gates.lock().expect("gate mutex poisoned");
-        while !self.is_stopped() {
+        while !self.is_stopped() && !self.is_paused() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
@@ -1064,6 +1065,7 @@ fn prepare_checkout(
     request: &WorkflowRunRequest,
     runtime_root: &Path,
     control: &RunControlHandle,
+    saved_wait: &mut Option<(u16, Duration)>,
 ) -> Result<PreparedCheckout, RunnerError> {
     let is_pr = request
         .work_key
@@ -1082,10 +1084,26 @@ fn prepare_checkout(
 
     let policy = request.checkout_retry;
     let delay = Duration::from_secs(policy.delay_seconds.into());
-    let mut attempts = 0u16;
+    let (mut attempts, mut remaining) = saved_wait.take().unwrap_or_default();
     loop {
+        let start = Instant::now();
+        if attempts > 0 && !control.is_stopped() && !control.is_paused() {
+            #[cfg(test)]
+            if let Some(wait) = &control.test_hooks.checkout_wait {
+                wait(remaining);
+            } else {
+                control.wait_for_checkout_retry(remaining);
+            }
+            #[cfg(not(test))]
+            control.wait_for_checkout_retry(remaining);
+        }
         if control.is_stopped() {
             return Err(RunnerError::Stopped);
+        }
+        if let Some(paused) = control.shared.paused.get() {
+            let left = remaining.saturating_sub(paused.saturating_duration_since(start));
+            *saved_wait = Some((attempts, left));
+            return Ok(PreparedCheckout::default());
         }
         attempts += 1;
         let result = checkout();
@@ -1099,12 +1117,7 @@ fn prepare_checkout(
         if attempts > u16::from(policy.retries) {
             return Err(RunnerError::PullRequestCheckout { attempts, reason });
         }
-        #[cfg(test)]
-        if let Some(wait) = &control.test_hooks.checkout_wait {
-            wait(delay);
-            continue;
-        }
-        control.wait_unless_stopped(delay);
+        remaining = delay;
     }
 }
 
@@ -3036,7 +3049,7 @@ states:
             let mut control = RunControlHandle::new();
             control.test_hooks.checkout_wait =
                 Some(Arc::new(move |delay| clock.lock().unwrap().push(delay)));
-            let result = prepare_checkout(&req, &runtime, &control);
+            let result = prepare_checkout(&req, &runtime, &control, &mut None);
             assert!(
                 matches!(result, Err(RunnerError::PullRequestCheckout { attempts, reason })
                 if attempts == 1 + u16::from(retries) && reason.contains("Couldn't fetch"))
@@ -3087,6 +3100,34 @@ states:
     }
 
     #[test]
+    fn pausing_during_checkout_preserves_the_backoff_and_attempt_count() {
+        let temp = TempDir::new().unwrap();
+        let (_, repo) = repo_with_origin(temp.path());
+        let runtime = temp.path().join("rt");
+        let mut req = pull_request_run(&repo, runtime.clone(), "refs/pull/7/head");
+        req.checkout_retry = factory_types::CheckoutRetrySettings {
+            retries: 1,
+            delay_seconds: 37,
+        };
+        let mut control = RunControlHandle::new();
+        let pause = control.clone();
+        control.test_hooks.checkout_wait = Some(Arc::new(move |_| pause.pause()));
+        let mut saved = None;
+        let checkout = prepare_checkout(&req, &runtime, &control, &mut saved).unwrap();
+        assert!(checkout.working_dir.as_os_str().is_empty());
+        let (attempts, left) = saved.unwrap();
+        assert_eq!(attempts, 1);
+        assert!(left > Duration::ZERO && left <= Duration::from_secs(37));
+        let mut resumed = RunControlHandle::new();
+        resumed.test_hooks.checkout_wait = Some(Arc::new(move |delay| assert_eq!(delay, left)));
+        assert!(matches!(
+            prepare_checkout(&req, &runtime, &resumed, &mut saved),
+            Err(RunnerError::PullRequestCheckout { attempts: 2, .. })
+        ));
+        assert!(saved.is_none());
+    }
+
+    #[test]
     fn stopping_during_checkout_delay_prevents_the_next_attempt() {
         let temp = TempDir::new().unwrap();
         let (origin, repo) = repo_with_origin(temp.path());
@@ -3100,7 +3141,7 @@ states:
             stop.stop();
         }));
         assert!(matches!(
-            prepare_checkout(&req, &runtime, &control),
+            prepare_checkout(&req, &runtime, &control, &mut None),
             Err(RunnerError::Stopped)
         ));
         assert!(!runtime.join(RUN_WORKTREE_DIR).exists());
@@ -3682,17 +3723,17 @@ states:
         let control = RunControlHandle::new();
         let wait = Duration::from_millis(20);
         let started = Instant::now();
-        assert!(!control.wait_unless_stopped(wait));
+        assert!(!control.wait_for_checkout_retry(wait));
         assert!(started.elapsed() >= wait);
-        assert!(!control.wait_unless_stopped(Duration::ZERO));
+        assert!(!control.wait_for_checkout_retry(Duration::ZERO));
 
         let waiter = {
             let control = control.clone();
-            std::thread::spawn(move || control.wait_unless_stopped(Duration::from_secs(60)))
+            std::thread::spawn(move || control.wait_for_checkout_retry(Duration::from_secs(60)))
         };
         control.stop();
         assert!(waiter.join().unwrap(), "Stop ended the wait");
-        assert!(control.wait_unless_stopped(Duration::from_secs(60)));
+        assert!(control.wait_for_checkout_retry(Duration::from_secs(60)));
     }
 
     /// The running agent step hears of each steering note as it's queued, for as long as it

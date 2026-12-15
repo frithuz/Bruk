@@ -201,9 +201,10 @@ fn execute(
             .unwrap_or_default()
     } else {
         let stage = trace.stage(Op::Checkout);
-        let checkout = prepare_checkout(&request, &root, &control);
+        let checkout = prepare_checkout(&request, &root, &control, &mut host.checkout_wait);
         if let Some(stage) = stage {
             stage.finish(match &checkout {
+                Ok(_) if host.checkout_wait.is_some() => End::Held,
                 Ok(_) => End::Success,
                 Err(RunnerError::Stopped) => End::Cancelled,
                 Err(_) => End::Failure,

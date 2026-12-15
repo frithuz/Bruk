@@ -49,6 +49,9 @@ pub struct HostState {
     pub input_keys: Vec<WorkKey>,
     pub checkout_retry: CheckoutRetrySettings,
     pub checkout_attempts: Option<u16>,
+    /// Attempts already spent and time left before a pull request fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_wait: Option<(u16, std::time::Duration)>,
     pub pull_request: Option<PullRequest>,
     pub working_dir: PathBuf,
     pub branch_name: String,
