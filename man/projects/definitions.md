@@ -20,10 +20,24 @@ Use lowercase letters, digits, hyphens and underscores for definition IDs. A wor
 composite needs an explicit root `id`. Set its display name in `meta.bruk.name`. An agent or
 skill can take its ID from its filename or skill folder. Bruk derives a readable name if needed.
 
+## Reloading definitions
+
+By default Bruk watches each project's `.agents/bruk/` folder for changes to workflows,
+composites, agents and skills, including when you switch branches. To turn this off for a
+project, open **Project Settings › Workflows** and switch off **Reload project definitions
+automatically**. You can always press **Reload** on the Workflows page.
+
+New runs use the refreshed definitions. Running and held runs keep the versions they started
+with. Reloading alone never starts a run. If you have unsaved changes, Bruk keeps your edits
+and warns you when the saved workflow changes. Open the YAML view to compare the versions.
+You can export your edits before reconciling them with the file on disk.
+
 Use **Validate** to locate invalid fields and missing references. Check the Workflows page and
-Project Settings › Workflows for definitions that didn't load. Correct the source and press
-**Reload**. Files with duplicate IDs in one folder compete in filename order. The first valid
-definition wins. Keep just one per ID in each layer. Include the namespace to select a particular
+Project Settings › Workflows for definitions that didn't load. Correct the source and let Bruk
+reload it, or press **Reload**.
+
+Files with duplicate IDs in one folder compete in filename order. The first valid definition
+wins. Keep just one per ID in each layer. Include the namespace to select a particular
 layer. [Publish a draft](../workflows/README.md#duplicating-and-publishing) before running it.
 
 ## Agents

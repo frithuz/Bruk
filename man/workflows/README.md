@@ -24,7 +24,9 @@ to find missing references. Add the definitions or enable the modules the workfl
 needs, or change the references to ones the project already has.
 
 Project files stay in `.agents/bruk/workflows/` as [YAML](../projects/definitions.md).
-After changing those files outside Bruk, press **Reload** on the Workflows page.
+Bruk [reloads project definitions automatically](../projects/definitions.md#reloading-definitions)
+by default. Press **Reload** on the Workflows page to read them immediately, even when automatic
+reload is off.
 
 ## Duplicating and publishing
 

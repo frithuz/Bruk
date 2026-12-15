@@ -326,6 +326,120 @@ fn importing_without_metadata_reports_missing_agents_and_keeps_the_draft() {
 }
 
 #[test]
+fn automatic_reload_follows_each_projects_switch_and_manual_reload_always_works() {
+    let temp = TempDir::new().unwrap();
+    let (path, first) = project(temp.path(), "one");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let root = init_origin_repo(&temp.path().join("two"));
+    let two = db.register_project("two", &root, "trunk", "").unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty("two", root.to_str().unwrap(), "trunk");
+    settings.auto_reload_workflows = false;
+    db.save_project_settings(two.id, &settings).unwrap();
+    let second = root.join(".agents/bruk/workflows");
+    let mut app = overview(&path);
+    app.wait_until_idle().unwrap();
+
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("triage.yaml"), TRIAGE).unwrap();
+    let file = first.join("review.yml");
+    fs::write(&file, TRIAGE).unwrap();
+    app.wait_for("id:wfo-row-triage").unwrap();
+    app.press("id:sidebar-project-2").unwrap();
+    app.press("id:sidebar-workflows-2").unwrap();
+    assert!(!app.screen().matches("id:wfo-row-triage").unwrap());
+    app.press("id:wfo-header-reload").unwrap();
+    app.wait_for("id:wfo-row-triage").unwrap();
+
+    // Enabling picks up an edit made while off, even in Project Settings.
+    fs::write(
+        second.join("triage.yaml"),
+        TRIAGE.replace("Review work", "Second project"),
+    )
+    .unwrap();
+    app.press_key("mod+shift+,").unwrap();
+    app.press("id:ps-tab-workflows").unwrap();
+    app.wait_for("Review work").unwrap();
+    app.press("id:ps-auto-reload-workflows").unwrap();
+    app.wait_for("Second project").unwrap();
+    assert!(
+        db.load_project_settings(two.id)
+            .unwrap()
+            .unwrap()
+            .auto_reload_workflows
+    );
+    app.press("id:ps-auto-reload-workflows").unwrap();
+    fs::remove_file(second.join("triage.yaml")).unwrap();
+
+    app.press("id:sidebar-workflows-1").unwrap();
+    fs::write(&file, "states: [").unwrap();
+    app.wait_for("id:wfo-unloaded-banner").unwrap();
+    app.press_key("mod+shift+,").unwrap();
+    app.press("id:ps-tab-workflows").unwrap();
+    app.wait_for("Not loaded").unwrap();
+    let replacement = first.join("temporary");
+    fs::write(
+        &replacement,
+        TRIAGE.replace("Review work", "Fixed workflow"),
+    )
+    .unwrap();
+    fs::rename(replacement, &file).unwrap();
+    app.wait_for("Fixed workflow").unwrap();
+    assert!(!app.screen().shows("Not loaded"));
+
+    app.press("id:sidebar-workflows-2").unwrap();
+    app.wait_for("Second project").unwrap();
+    app.press("id:wfo-header-reload").unwrap();
+    app.wait_for_gone("id:wfo-row-triage", RUN_WAIT).unwrap();
+    assert!(
+        !db.load_project_settings(two.id)
+            .unwrap()
+            .unwrap()
+            .auto_reload_workflows
+    );
+    assert!(db.list_all_workflow_runs().unwrap().is_empty());
+}
+
+#[test]
+fn automatic_reload_follows_git_checkout_and_directory_replacement() {
+    let temp = TempDir::new().unwrap();
+    let (db, dir) = project(temp.path(), "branch");
+    let root = temp.path().join("branch");
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "git {args:?}"
+        );
+    };
+    git(&["switch", "-c", "feature"]);
+    fs::write(dir.join("review.yml"), TRIAGE).unwrap();
+    git(&["add", ".agents"]);
+    git(&["commit", "-m", "add triage"]);
+    git(&["switch", "trunk"]);
+    assert!(!dir.exists());
+    let mut app = overview(&db);
+    git(&["switch", "feature"]);
+    app.wait_for("id:wfo-row-triage").unwrap();
+    app.press("id:wfo-row-triage").unwrap();
+    fs::rename(dir.parent().unwrap(), root.join("previous")).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("renamed.yaml"),
+        TRIAGE.replace("Review work", "Replaced"),
+    )
+    .unwrap();
+    app.wait_for("id:wfo-inspector >> text:Replaced").unwrap();
+    fs::remove_file(dir.join("renamed.yaml")).unwrap();
+    app.wait_for_gone("id:wfo-row-triage", RUN_WAIT).unwrap();
+}
+
+#[test]
 fn manual_reload_preserves_unapplied_fields_and_reports_the_new_source() {
     let temp = TempDir::new().unwrap();
     let (db, dir) = project(temp.path(), "editing");

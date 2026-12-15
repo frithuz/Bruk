@@ -211,6 +211,7 @@ fn app_surface() -> impl IntoElement {
     // Each project's issue source is checked for new issues at launch and every few minutes,
     // whichever project is selected (BRUK-141).
     factory_store::watch_issue_checks();
+    factory_store::watch_project_definitions();
     // A new chat's model goes back to Default once its agent changes on its own (BRUK-103).
     factory_store::watch_chat_new_model_agent();
     // Quitting and the updater's restart both come here. This Bruk counts as open until its

@@ -96,7 +96,10 @@ fn project_settings_and_preferences_offer_the_pending_settings() {
         !app.screen()
             .shows("Require review gate before opening pull request")
     );
-    assert!(app.screen().shows("Reload workflow files automatically"));
+    assert!(
+        app.screen()
+            .shows("Reload project definitions automatically")
+    );
 
     app.press("id:ps-tab-environment").unwrap();
     app.wait_for("Shell").unwrap();

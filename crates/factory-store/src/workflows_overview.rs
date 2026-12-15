@@ -28,6 +28,9 @@ use crate::shell::{ActiveView, open_project_workflow, set_status_message, shell}
 use crate::state::{Core, core, update_app_state};
 use crate::workflow_editor::slugify_workflow_id;
 
+mod watch;
+pub use watch::watch_project_definitions;
+
 /// Each project's catalog and Workflows page, and the page's filters and drawers.
 #[derive(Clone, Default)]
 pub(crate) struct Workflows {
@@ -495,14 +498,25 @@ pub(crate) fn reload_catalogs_for_modules() {
             .map(|project| (project.name.clone(), project.root_path.clone()))
             .collect()
     });
+    read_catalogs(projects, Refresh::Modules);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Modules,
+    Files,
+}
+
+fn read_catalogs(projects: Vec<(String, PathBuf)>, reason: Refresh) {
     if projects.is_empty() {
         return;
     }
     let slot = module_host_slot();
-    let factory_modules::HostState::Ready(host) = slot.state() else {
-        return;
+    let owner = match slot.state() {
+        factory_modules::HostState::Ready(host) => Some(Arc::downgrade(&host)),
+        _ if reason == Refresh::Modules => return,
+        _ => None,
     };
-    let owner = Arc::downgrade(&host);
     let read = Arc::new(());
     workflows().update(|w| w.catalog_reads.begin(&projects, &read));
     run_in_background(
@@ -520,21 +534,24 @@ pub(crate) fn reload_catalogs_for_modules() {
                 .collect::<Vec<_>>()
         },
         move |loaded| {
-            if !owner
-                .upgrade()
-                .as_ref()
-                .is_some_and(crate::host::is_current_host)
-            {
+            if owner.is_some_and(|host| {
+                !host
+                    .upgrade()
+                    .as_ref()
+                    .is_some_and(crate::host::is_current_host)
+            }) {
                 return;
             }
             let Ok(loaded) = loaded else {
                 return;
             };
-            log::info!(
-                target: "bruk::modules",
-                "catalogs.reloaded_for_modules projects={}",
-                loaded.len()
-            );
+            if reason == Refresh::Modules {
+                log::info!(
+                    target: "bruk::modules",
+                    "catalogs.reloaded_for_modules projects={}",
+                    loaded.len()
+                );
+            }
             batch(|| {
                 let mut applied = Vec::new();
                 core().with_untracked(|core| {
@@ -544,13 +561,24 @@ pub(crate) fn reload_catalogs_for_modules() {
                     project_settings().update(|settings| {
                         workflows().update(|workflows| {
                             for (name, catalog) in loaded {
-                                // A project removed while they were read stays removed.
-                                if workflows.catalog_reads.current(&name, &read)
-                                    && core.project_root_by_name(&name) == catalog.project_root
+                                if !workflows.catalog_reads.current(&name, &read)
+                                    || core.project_root_by_name(&name) != catalog.project_root
                                 {
-                                    workflows.apply_catalog(core, settings, &name, catalog);
-                                    applied.push(name);
+                                    continue;
                                 }
+                                if reason == Refresh::Files {
+                                    if !settings
+                                        .project_settings
+                                        .get(&name)
+                                        .is_some_and(|s| s.auto_reload_workflows)
+                                    {
+                                        workflows.catalog_reads.cancel(&name);
+                                        continue;
+                                    }
+                                    crate::runs::held_back::reset_after_reload(&name);
+                                }
+                                workflows.apply_catalog(core, settings, &name, catalog);
+                                applied.push(name);
                             }
                         })
                     })

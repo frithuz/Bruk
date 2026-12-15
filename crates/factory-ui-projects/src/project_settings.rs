@@ -1550,24 +1550,21 @@ fn workflows_tab() -> impl IntoElement {
                     }
                 }
 
-                let mut defaults_card = grouped_card("Execution defaults")
+                let defaults_card = grouped_card("Execution defaults")
                     .child(card_divider())
                     .child(static_row(
                         "Workflows folder",
                         settings.workflows_dir.clone(),
                         true,
+                    ))
+                    .child(card_divider())
+                    .child(toggle_row_with_id(
+                        Some("ps-auto-reload-workflows".into()),
+                        "Reload project definitions automatically",
+                        "Watch .agents/bruk/ for changes to workflows, composites, agents and skills. You can always use Reload on the Workflows page.",
+                        settings.auto_reload_workflows,
+                        store::toggle_project_auto_reload_workflows,
                     ));
-                // Saved, but nothing watches the folder yet.
-                if factory_flags::pending_settings() {
-                    defaults_card = defaults_card
-                        .child(card_divider())
-                        .child(toggle_row(
-                            "Reload workflow files automatically",
-                            "Watch .agents/bruk/ and pick up YAML edits without restarting.",
-                            settings.auto_reload_workflows,
-                            store::toggle_project_auto_reload_workflows,
-                        ));
-                }
 
                 view()
                     .gap(px(18.0))

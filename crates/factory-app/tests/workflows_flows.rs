@@ -3500,7 +3500,7 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
             .shows("Comment with the run link and the final summary")
     );
 
-    // Workflows: the folder, without the review gate or reload toggles.
+    // Workflows: the folder and automatic reload.
     app.press("id:ps-tab-workflows").unwrap();
     app.wait_for("Discovered workflows").unwrap();
     assert!(app.screen().shows("Workflows folder"));
@@ -3508,7 +3508,10 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
         !app.screen()
             .shows("Require review gate before opening pull request")
     );
-    assert!(!app.screen().shows("Reload workflow files automatically"));
+    assert!(
+        app.screen()
+            .shows("Reload project definitions automatically")
+    );
 
     // Environment: a Shell card with the PATH toggle, which runs and chats act on (BRUK-225),
     // without the .env.local one.
