@@ -26,6 +26,26 @@ pub trait SettingsBackend: Send + Sync {
         false
     }
 
+    /// Host approvals live outside the writable module settings. Missing,
+    /// unreadable or foreign records never supply an implicit permission.
+    fn artifact_grants(
+        &self,
+        _project: Option<u64>,
+    ) -> Result<Vec<(u64, String, String)>, StorageError> {
+        Ok(vec![])
+    }
+
+    fn save_artifact_grant(
+        &self,
+        _project: u64,
+        _module: &str,
+        _value: Option<&str>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Denied {
+            reason: "Cannot change artifact access.".into(),
+        })
+    }
+
     /// Host-only, keyed by the digest of module, destination and immutable version.
     /// Never exposed through the module's SettingsStore.
     fn artifact_receipt(&self, _key: &str) -> Result<Option<(String, String)>, StorageError> {
@@ -242,6 +262,12 @@ impl SqliteSettings {
                  delivery TEXT NOT NULL,
                  receipt TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS module_artifact_grants (
+                 project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 module_id TEXT NOT NULL,
+                 approval TEXT NOT NULL,
+                 PRIMARY KEY(project_id,module_id)
+             );
              CREATE TABLE IF NOT EXISTS module_state (
                  module_id  TEXT PRIMARY KEY NOT NULL,
                  enabled    INTEGER NOT NULL,
@@ -279,6 +305,60 @@ impl SqliteSettings {
 impl SettingsBackend for SqliteSettings {
     fn uses_database(&self, path: &Path) -> bool {
         self.path.as_deref() == Some(path) && lock(&self.conn).is_some()
+    }
+
+    fn artifact_grants(
+        &self,
+        project: Option<u64>,
+    ) -> Result<Vec<(u64, String, String)>, StorageError> {
+        self.with_conn(|conn| {
+            conn.prepare(
+                "SELECT project_id,module_id,approval FROM module_artifact_grants
+                          WHERE ?1 IS NULL OR project_id=?1",
+            )
+            .map_err(db_error)?
+            .query_map([project.map(|id| id as i64)], |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get(1)?, row.get(2)?))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)
+        })
+    }
+
+    fn save_artifact_grant(
+        &self,
+        project: u64,
+        module: &str,
+        value: Option<&str>,
+    ) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            if let Some(value) = value {
+                // Standalone hosts can lack the projects table. Do not
+                // create an orphan approval even with foreign keys off.
+                if conn
+                    .execute(
+                        "INSERT INTO module_artifact_grants(project_id,module_id,approval)
+                     SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM projects WHERE id=?1)
+                     ON CONFLICT(project_id,module_id) DO UPDATE SET approval=excluded.approval",
+                        params![project as i64, module, value],
+                    )
+                    .map_err(db_error)?
+                    != 1
+                {
+                    return Err(StorageError::Denied {
+                        reason: "Project unavailable.".into(),
+                    });
+                }
+            } else {
+                conn.execute(
+                    "DELETE FROM module_artifact_grants WHERE project_id=?1 AND module_id=?2",
+                    params![project as i64, module],
+                )
+                .map_err(db_error)?;
+            }
+            Ok(())
+        })
     }
 
     fn artifact_receipt(&self, key: &str) -> Result<Option<(String, String)>, StorageError> {
@@ -522,6 +602,11 @@ impl SettingsBackend for SqliteSettings {
                 .map_err(db_error)?;
                 tx.execute(
                     "DELETE FROM module_secret_picks WHERE module_id = ?1",
+                    [id.as_str()],
+                )
+                .map_err(db_error)?;
+                tx.execute(
+                    "DELETE FROM module_artifact_grants WHERE module_id = ?1",
                     [id.as_str()],
                 )
                 .map_err(db_error)?;

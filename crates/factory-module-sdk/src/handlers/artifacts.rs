@@ -70,7 +70,9 @@ impl Handler {
             if !self.decl.contents || fields.len() != 2 || !receipt.valid() {
                 return Err(RpcError::invalid());
             }
-            return reply(self.exporter.restore(ctx, &delivery, &receipt));
+            return delivery.with_export_context(ctx, cancel, |ctx| {
+                reply(self.exporter.restore(ctx, &delivery, &receipt))
+            });
         }
         // End access locally at handler return, before the acknowledgement
         // crosses the pipe and retires the host callback.
@@ -92,7 +94,9 @@ impl Handler {
             }
             _ => return Err(RpcError::invalid()),
         };
-        let outcome = self.exporter.export(ctx, &delivery, reader, cancel);
+        let outcome = delivery.with_export_context(ctx, cancel, |ctx| {
+            self.exporter.export(ctx, &delivery, reader, cancel)
+        });
         drop(scope);
         reply(Ok(outcome))
     }

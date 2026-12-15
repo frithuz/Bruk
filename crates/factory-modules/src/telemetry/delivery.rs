@@ -39,7 +39,7 @@ fn dropped(status: &Status, count: usize, error: &'static str) {
 pub(super) struct Queue {
     pub(super) receipts: Option<Arc<links::Receipts>>,
     sender: Option<SyncSender<Record>>,
-    cancel: CancelToken,
+    pub(super) cancel: CancelToken,
     status: Status,
     done: Receiver<()>,
 }
@@ -454,7 +454,7 @@ impl ModuleHost {
         })?;
         r.generation += 1;
         let generation = r.generation;
-        r.sinks.insert(
+        let retired = r.sinks.insert(
             id.into(),
             Subscription {
                 labels: Default::default(),
@@ -464,6 +464,8 @@ impl ModuleHost {
                 sink: Sink::Queue(queue),
             },
         );
+        drop(r);
+        drop(retired);
         Ok(())
     }
 }

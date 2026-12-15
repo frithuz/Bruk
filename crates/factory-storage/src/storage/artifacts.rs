@@ -23,6 +23,8 @@ mod tests;
 const UNAVAILABLE: &str = "Local artifact storage is unavailable";
 const INVALID: &str = "Cannot verify artifact";
 
+pub(super) type Ready = Box<dyn Fn(ProjectId, &str, &str, &str) + Send>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactVersion {
     pub project_id: ProjectId,
@@ -82,6 +84,15 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl ProjectDatabase {
+    /// Only newly committed versions produce a notice. The listener runs
+    /// under the database lock and must never block or call into a module.
+    pub fn on_artifact_ready(
+        &mut self,
+        notify: impl Fn(ProjectId, &str, &str, &str) + Send + 'static,
+    ) {
+        self.artifact_ready = Some(Box::new(notify));
+    }
+
     pub(super) fn keep_workflow_artifacts(&self) -> Result<(), StorageError> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS workflow_artifacts (
@@ -370,6 +381,11 @@ impl ProjectDatabase {
             Ok(version)
         });
         drop(directory);
+        if let Ok(version) = &result
+            && let Some(notify) = &self.artifact_ready
+        {
+            notify(project, &work.run_id, version, media_type);
+        }
         result.inspect_err(|_| {
             // If a full disk prevents deletion of the reservation, retry at open.
             let _ = self.reconcile_artifacts();

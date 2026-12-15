@@ -18,6 +18,7 @@ use std::{
 };
 
 type Database = Arc<Mutex<ProjectDatabase>>;
+pub mod access;
 mod delivery;
 pub mod export;
 mod retention;

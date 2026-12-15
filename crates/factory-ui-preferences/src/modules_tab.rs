@@ -2,6 +2,7 @@
 //! A local package can be inspected, reviewed and removed before its first launch.
 //! Only running modules supply a settings pane, drawn by the shared [`SettingsForm`].
 
+mod artifacts;
 mod packages;
 
 use factory_config::PreferencesTab;
@@ -392,6 +393,9 @@ fn detail(page: &ModulesPage, form: SettingsFormState) -> AnyElement {
     if running && manifest.contributions.settings_pane {
         column = column.child(settings_pane(module_id, &pane, form, busy));
     }
+    if manifest.contributions.artifact_exporter.is_some() {
+        column = column.child(artifacts::panel(module_id, busy || pane.loading));
+    }
     if let Some(error) = &pane.error {
         column = column.child(
             text(error.clone())
@@ -760,6 +764,19 @@ fn contributes_card(manifest: &ModuleManifest, running: Option<&ModuleInfo>) -> 
         ));
     }
     let contributions = &manifest.contributions;
+    if let Some(exporter) = contributions.artifact_exporter {
+        any = true;
+        let supported = if exporter.contents {
+            "Inventory and optional file contents"
+        } else {
+            "Inventory only"
+        };
+        card = card.child(card_divider()).child(value_row(
+            "Artifact export",
+            supported.to_owned(),
+            false,
+        ));
+    }
     if !contributions.commands.is_empty() {
         any = true;
         // With the shortcut Bruk kept for each, while the module is on.

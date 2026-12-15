@@ -5,7 +5,7 @@ use factory_storage::{ArtifactUsage, StorageError};
 use factory_types::current_unix_seconds;
 use std::sync::Arc;
 
-fn database() -> Option<Database> {
+pub(super) fn database() -> Option<Database> {
     if crate::secrets::db_path_change_pending().is_some() {
         return None;
     }

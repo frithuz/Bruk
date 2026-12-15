@@ -4,6 +4,8 @@ use crate::{CancelToken, ModuleContext, ModuleError, telemetry::valid_id};
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
 
+mod context;
+
 pub const FEATURE: &str = "artifact.export.v1";
 pub const VERSION: u16 = 1;
 pub const MAX_BYTES: u64 = 8 * 1024 * 1024;

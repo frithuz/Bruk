@@ -5,6 +5,7 @@ state from the result. [Author a workflow](statecharts.md) in YAML or on the can
 
 Follow a [two-slice example](artifact-cycle.md), [review the files behind a decision](reviewing-artifacts.md)
 or [export and verify selected versions offline](exporting-artifacts.md).
+To publish through a module, [choose what an archive can receive](publishing-artifacts.md).
 
 ## Sharing a workflow
 

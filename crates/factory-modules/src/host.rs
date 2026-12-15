@@ -577,6 +577,7 @@ struct Pane {
 /// ([`ModuleHost::module_settings_schema`]).
 /// Every call into a module may block; make them from worker threads, never the UI thread.
 pub struct ModuleHost {
+    pub(crate) artifact_grants: crate::artifacts::Grants,
     pub telemetry: crate::telemetry::Telemetry,
     pub(crate) native: crate::native::Processes,
     pub(crate) registry: crate::native::Registry,
@@ -675,6 +676,7 @@ impl ModuleHost {
             bruk_mcp,
         });
         let mut host = Self {
+            artifact_grants: crate::artifacts::Grants::new(shared.settings.as_ref()),
             telemetry,
             native: Default::default(),
             registry: Default::default(),
@@ -1380,10 +1382,11 @@ impl ModuleHost {
             });
             sources.retain(|_, source| source.info.module_id != *id);
             steps.retain(|_, step_type| step_type.module_id != *id);
-            self.telemetry.remove(id.as_str());
             running.take()
         };
-        // Retiring an artifact reader can run a cancellation hook.
+        // Both the trace route and an artifact reader can run cancellation
+        // hooks. Release the registration locks first.
+        self.telemetry.remove(id.as_str());
         drop(retired);
         if let Err(err) =
             guard("shutting down", || entry.module.shutdown()).and_then(|result| result)

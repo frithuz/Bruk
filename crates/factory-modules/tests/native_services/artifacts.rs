@@ -8,7 +8,7 @@ use factory_module_api::{
     exporter,
 };
 use factory_modules::{
-    artifacts::Access,
+    artifacts::{Access, Scope},
     telemetry::{Grant, Operation, Outcome as End},
 };
 use sha2::{Digest, Sha256};
@@ -231,6 +231,12 @@ fn start(root: &Path, remote: bool, settings: Arc<SqliteSettings>) -> Arc<Module
 
 fn exercise(remote: bool) {
     let root = tempfile::tempdir().unwrap();
+    rusqlite::Connection::open(root.path().join("profile.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE projects(id INTEGER PRIMARY KEY); INSERT INTO projects VALUES(1);",
+        )
+        .unwrap();
     let open = || Arc::new(SqliteSettings::open(root.path().join("profile.db")).unwrap());
     let settings = open();
     let host = start(root.path(), remote, settings.clone());
@@ -423,20 +429,55 @@ fn exercise(remote: bool) {
         )
         .unwrap();
     assert!(!host.restore_artifact_receipt(&other).unwrap());
-    for action in ["revoke", "cancel", "disable"] {
+    for action in ["trace", "revoke", "cancel", "disable"] {
         mode("block");
-        let item = approve(access, &manifest).unwrap();
+        let linked = action == "trace";
+        if linked {
+            host.approve_exporter(
+                &traces,
+                Grant {
+                    traces: true,
+                    ..Grant::default()
+                },
+            )
+            .unwrap();
+        }
+        let review = host.review_artifacts(1, ID).unwrap();
+        let policy = Scope {
+            text: true,
+            contents: true,
+            automatic: true,
+            executions: linked,
+            ..Scope::default()
+        };
+        host.set_artifact_access(&review, Some(policy)).unwrap();
+        let approved = host.review_artifacts(1, ID).unwrap();
+        let mut current = manifest.clone();
+        if linked {
+            current
+                .executions
+                .clone_from(&joint.delivery().manifest.executions);
+        }
+        let item = approve(policy.access(), &current).unwrap();
+        let _revocation = host
+            .bind_artifact_approval(approved.approved.as_ref().unwrap(), &item)
+            .unwrap();
         let stop = CancelToken::new();
         thread::scope(|scope| {
             let worker = scope.spawn(|| host.deliver_artifact(&item, Some(vec![3]), &stop));
             wait("blocked");
             match action {
-                "revoke" => item.revoke(),
+                "trace" => host.telemetry.remove(ID),
+                "revoke" => host.set_artifact_access(&approved, None).unwrap(),
                 "cancel" => stop.cancel(),
                 _ if remote => host.set_package_enabled(&id, false).unwrap(),
                 _ => host.set_module_enabled(ID, false).unwrap(),
             }
             assert_eq!(worker.join().unwrap(), Outcome::Cancelled {});
+            assert_eq!(
+                host.automatic_artifact_grants(1, "text/plain").len(),
+                usize::from(action == "cancel")
+            );
             if action != "disable" {
                 wait("closed");
             }
@@ -465,6 +506,17 @@ fn exercise(remote: bool) {
     );
     fresh.revoke();
     assert!(host.restore_artifact_receipt(&fresh).is_err());
+    let grant = host.review_artifacts(1, ID).unwrap().approved.unwrap();
+    assert_eq!(host.granted_artifact_offer(&grant).unwrap(), offer);
+    if remote {
+        host.uninstall_package(&id).unwrap();
+        assert!(host.granted_artifact_offer(&grant).is_err());
+        assert!(!host.review_artifacts(1, ID).unwrap().has_grant());
+        install(&host, root.path(), "artifacts-peer", &Probe);
+        start_peer(&host);
+        assert_eq!(host.artifact_offer(ID).unwrap(), Some(offer));
+        assert!(host.automatic_artifact_grants(1, "text/plain").is_empty());
+    }
     host.shutdown();
 }
 

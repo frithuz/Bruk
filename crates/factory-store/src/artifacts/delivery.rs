@@ -11,10 +11,37 @@ use factory_modules::{
 };
 use uuid::Uuid;
 
+// A syntactically valid custom subtype can still encode a private filename.
+// Unknown types remain eligible for their selected kind, with no MIME label.
+fn public_format(media: &str) -> Option<String> {
+    let media = media.to_ascii_lowercase();
+    matches!(
+        media.as_str(),
+        "application/json"
+            | "application/pdf"
+            | "application/xml"
+            | "application/octet-stream"
+            | "application/zip"
+            | "application/yaml"
+            | "image/png"
+            | "image/jpeg"
+            | "image/webp"
+            | "image/gif"
+            | "image/svg+xml"
+            | "text/plain"
+            | "text/markdown"
+            | "text/csv"
+            | "text/html"
+            | "text/xml"
+            | "text/yaml"
+    )
+    .then_some(media)
+}
+
 impl File {
     /// Worker-only. The caller supplies the approved access and keeps the
     /// delivery ID stable for retries. No automatic subscription is created.
-    pub fn approve_delivery(
+    pub(super) fn approve_delivery(
         &self,
         host: &ModuleHost,
         offer: &Offer,
@@ -33,7 +60,7 @@ impl File {
         let version = db
             .artifact_version(selected.project_id, &selected.run_id, &selected.version_id)
             .map_err(|_| UNAVAILABLE)?
-            .filter(|v| v.sha256 == selected.sha256)
+            .filter(|v| v.sha256 == selected.sha256 && v.media_type == selected.media_type)
             .ok_or(UNAVAILABLE)?;
         if version.sensitive && access.contents {
             return Err(UNAVAILABLE);
@@ -70,7 +97,7 @@ impl File {
             version_id: version.version_id,
             sha256: version.sha256,
             byte_count: version.byte_count,
-            media_type: (!version.sensitive).then_some(version.media_type),
+            media_type: public_format(&version.media_type).filter(|_| !version.sensitive),
             schema_version: version.schema_version,
             executions,
         };
@@ -80,7 +107,12 @@ impl File {
 
     /// Re-read by the approved version and digest, even if a newer version
     /// now exists. Release SQLite before entering any module code.
-    pub fn deliver(&self, host: &ModuleHost, approval: &Approval, cancel: &CancelToken) -> Outcome {
+    pub(super) fn deliver(
+        &self,
+        host: &ModuleHost,
+        approval: &Approval,
+        cancel: &CancelToken,
+    ) -> Outcome {
         if cancel.is_cancelled() || !approval.active(host) {
             return Outcome::Cancelled {};
         }
@@ -101,6 +133,7 @@ impl File {
                 .ok()??;
             if version.sha256 != approved.sha256
                 || version.byte_count != approved.byte_count
+                || version.media_type != self.record.media_type
                 || (version.sensitive && (approval.contents() || approved.media_type.is_some()))
             {
                 return None;

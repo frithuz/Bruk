@@ -118,7 +118,7 @@ pub(crate) fn start_module_host() {
             };
             // Modules keep their own secrets (Claude's API key) where Bruk keeps its own, under
             // this database's namespace. Without one, they're kept in memory until Bruk quits.
-            match db.map(|db| {
+            match db.as_ref().map(|db| {
                 db.lock()
                     .map_err(|_| "the database lock is poisoned".to_owned())
                     .and_then(|db| db.ensure_db_instance_id().map_err(|err| err.to_string()))
@@ -174,6 +174,9 @@ pub(crate) fn start_module_host() {
             // becomes the module's settings for the project, once.
             crate::issue_sources::move_github_settings(&host, github_settings);
             crate::agent_pages::remember_agent_names(&host);
+            if let Some(db) = db {
+                crate::artifacts::access::watch(&db, slot.clone());
+            }
             log::info!(
                 target: "bruk::modules",
                 "host.started modules={} agents={} failed={}",

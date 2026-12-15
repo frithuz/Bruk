@@ -148,13 +148,29 @@ impl Telemetry {
         self.opaque("workflow.attempt", attempt)[..16].to_owned()
     }
 
-    pub(crate) fn workflow_trace_route(&self, module: &str) -> Option<u64> {
+    pub(crate) fn workflow_trace_route(
+        &self,
+        module: &str,
+    ) -> Option<(u64, factory_module_api::CancelToken)> {
+        self.workflow_trace(module, |sub, queue| (sub.generation, queue.cancel.clone()))
+    }
+
+    pub(crate) fn workflow_trace_binding(&self, module: &str) -> Option<String> {
+        self.workflow_trace(module, |sub, _| sub.fingerprint.clone())
+    }
+
+    fn workflow_trace<T>(
+        &self,
+        module: &str,
+        select: impl FnOnce(&Subscription, &delivery::Queue) -> T,
+    ) -> Option<T> {
         let routes = lock(&self.0.routes);
         let sub = routes.sinks.get(module)?;
-        (matches!(sub.sink, Sink::Queue(_))
-            && sub.grant.traces
-            && sub.grant.capture.intersect(routes.capture).workflows)
-            .then_some(sub.generation)
+        let Sink::Queue(queue) = &sub.sink else {
+            return None;
+        };
+        (sub.grant.traces && sub.grant.capture.intersect(routes.capture).workflows)
+            .then(|| select(sub, queue))
     }
 
     pub fn record(&self, name: &str) -> Recording {
@@ -173,7 +189,7 @@ impl Telemetry {
         if !routes.closed {
             routes.generation += 1;
             let generation = routes.generation;
-            routes.sinks.insert(
+            let retired = routes.sinks.insert(
                 name.into(),
                 Subscription {
                     generation,
@@ -183,11 +199,14 @@ impl Telemetry {
                     sink: Sink::Recording(sink.clone()),
                 },
             );
+            drop(routes);
+            drop(retired);
         }
         sink
     }
     pub fn remove(&self, name: &str) {
-        lock(&self.0.routes).sinks.remove(name);
+        let retired = lock(&self.0.routes).sinks.remove(name);
+        drop(retired);
     }
     pub fn enabled(&self) -> bool {
         !lock(&self.0.routes).sinks.is_empty()

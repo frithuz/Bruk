@@ -3,8 +3,11 @@
 An artifact exporter publishes an approved version of a workflow file and
 its integrity manifest. Bruk keeps the original locally. Your module owns
 the destination settings, transfer protocol and verification of the remote
-copy. Automatic delivery is off. Neither installing the module nor enabling
-[OpenTelemetry](exporters.md) sends files.
+copy. Automatic delivery starts off. Neither installing the module nor enabling
+[OpenTelemetry](exporters.md) sends files. Bruk shows its own
+[Artifact access](../workflows/publishing-artifacts.md) controls below
+your module settings. Only the user can approve individual or automatic
+delivery for the selected project and destination.
 
 ## Register the exporter
 
@@ -47,6 +50,13 @@ strings and fragments. Change the ID when the recipient changes, including
 an account or folder change behind an unchanged URL. Bruk rechecks the
 offer before delivery. Compare it with your current configuration before
 writing and never redirect queued work to a different destination.
+
+Bruk checks access before accepting a version for delivery and again at
+dispatch. Use the context passed to the handler for credentials and HTTP.
+In-process and SDK handlers can send to the approved endpoint and its
+descendant paths, without redirects. A local destination has no HTTP access
+through this context. Report a typed outcome. The delivery context discards
+free-form log messages. Never retain a context to bypass these checks.
 
 ## Handle one version
 

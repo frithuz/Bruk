@@ -6,6 +6,8 @@
 //! would reach the ACP Registry), so the tests here run side by side. Tests in the other binaries
 //! run with no agent modules at all.
 
+#[path = "agent_modules_flows/artifacts.rs"]
+mod artifacts;
 mod common;
 #[path = "agent_modules_flows/recovery.rs"]
 mod recovery;

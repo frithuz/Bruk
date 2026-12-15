@@ -392,6 +392,7 @@ impl StorageError {
 /// Persistent SQLite store for tracking registered projects on this machine.
 pub struct ProjectDatabase {
     conn: Connection,
+    artifact_ready: Option<artifacts::Ready>,
     audit_key: std::cell::RefCell<Option<std::sync::Arc<audit::Key>>>,
     audit_keychain: Option<std::sync::Arc<dyn SecretStore>>,
     audit_failures: std::cell::RefCell<BTreeSet<String>>,
@@ -430,6 +431,7 @@ impl ProjectDatabase {
         let conn = Connection::open(&path)?;
         let db = Self {
             conn,
+            artifact_ready: None,
             path: Some(path.clone()),
             profile: None,
             audit_key: Default::default(),
@@ -453,6 +455,7 @@ impl ProjectDatabase {
         let conn = Connection::open_in_memory()?;
         let db = Self {
             conn,
+            artifact_ready: None,
             path: None,
             profile: None,
             audit_key: Default::default(),
@@ -5034,6 +5037,7 @@ mod tests {
             Err(StorageError::Secret("stopped".to_owned()))
         }
         let db = ProjectDatabase {
+            artifact_ready: None,
             conn: Connection::open_in_memory().unwrap(),
             path: None,
             profile: None,

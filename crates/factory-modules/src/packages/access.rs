@@ -182,7 +182,7 @@ impl ModuleHost {
             return Err(AccessError::ShutDown);
         }
         self.forget_exporter_grant(id)?;
-        self.shared.settings.save_external_state(id, None)?;
+        self.forget_package_state(id)?;
         Ok(())
     }
 }

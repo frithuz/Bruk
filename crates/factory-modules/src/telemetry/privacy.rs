@@ -92,13 +92,19 @@ impl Telemetry {
         let mut r = lock(&self.0.routes);
         if r.capture != capture {
             // Queued records cannot be rewritten after a grant is narrowed.
-            r.sinks.retain(|_, s| matches!(s.sink, Sink::Recording(_)));
+            let retired: Vec<_> = r
+                .sinks
+                .extract_if(.., |_, s| matches!(s.sink, Sink::Queue(_)))
+                .collect();
             r.capture = capture;
             r.generation += 1;
             let generation = r.generation;
             for sink in r.sinks.values_mut() {
                 sink.generation = generation;
             }
+            // Queue cancellation can close a linked artifact reader.
+            drop(r);
+            drop(retired);
         }
     }
     pub fn capture(&self) -> Capture {

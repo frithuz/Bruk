@@ -6,7 +6,7 @@ use crate::{
     lock, telemetry,
 };
 use factory_module_api::{
-    CancelToken, CapabilityRequest, ModuleError,
+    CancelRegistration, CancelToken, CapabilityRequest, ModuleError,
     artifact::{
         self, Contribution, Delivery, Destination, Exporter, Manifest, Outcome, Reader, Receipt,
     },
@@ -17,6 +17,10 @@ use std::{
     thread,
     time::Duration,
 };
+
+mod grants;
+pub(crate) use grants::Grants;
+pub use grants::{Grant, Review, Scope};
 
 const DEADLINE: Duration = Duration::from_secs(120);
 
@@ -71,7 +75,7 @@ pub struct Approval {
     offer: Offer,
     delivery: Delivery,
     contents: bool,
-    trace_route: Option<u64>,
+    trace_route: Option<(u64, Arc<CancelRegistration>)>,
     retired: CancelToken,
     revoked: CancelToken,
 }
@@ -110,8 +114,10 @@ impl Approval {
             && !self.retired.is_cancelled()
             && !host.quit.is_cancelled()
             && self.host.ptr_eq(&Arc::downgrade(&host.shared))
-            && self.trace_route.is_none_or(|generation| {
-                host.telemetry.workflow_trace_route(&self.offer.module) == Some(generation)
+            && self.trace_route.as_ref().is_none_or(|(generation, _)| {
+                host.telemetry
+                    .workflow_trace_route(&self.offer.module)
+                    .is_some_and(|(current, _)| current == *generation)
             })
     }
 }
@@ -206,6 +212,7 @@ impl ModuleHost {
             .and_then(|r| r.artifacts.as_ref())
             .map(|a| a.retired.clone())
             .ok_or_else(denied)?;
+        let revoked = CancelToken::new();
         let trace_route = if manifest.executions.is_empty() {
             None
         } else {
@@ -217,11 +224,17 @@ impl ModuleHost {
             {
                 return Err(denied());
             }
-            Some(
-                self.telemetry
-                    .workflow_trace_route(&offer.module)
-                    .ok_or_else(denied)?,
-            )
+            let (generation, stop) = self
+                .telemetry
+                .workflow_trace_route(&offer.module)
+                .ok_or_else(denied)?;
+            // Only deliveries carrying execution references depend on
+            // this trace route. Withdrawal must close active readers too.
+            let linked = revoked.clone();
+            Some((
+                generation,
+                Arc::new(stop.on_cancel(move || linked.cancel())),
+            ))
         };
         let delivery = Delivery {
             version: artifact::VERSION,
@@ -243,7 +256,7 @@ impl ModuleHost {
             contents: access.contents,
             trace_route,
             retired,
-            revoked: CancelToken::new(),
+            revoked,
         })
     }
 
@@ -328,7 +341,9 @@ impl ModuleHost {
                 if stop.is_cancelled() || entry.ctx.check_active().is_err() {
                     return Outcome::Cancelled {};
                 }
-                handler.export(&entry.ctx, &delivery, reader, stop)
+                delivery.with_export_context(&entry.ctx, stop, |ctx| {
+                    handler.export(ctx, &delivery, reader, stop)
+                })
             },
         );
         drop(snapshot);
@@ -392,7 +407,11 @@ impl ModuleHost {
         bounded(
             &[&approval.revoked, &approval.retired, &self.quit],
             Duration::from_secs(5),
-            move |_| handler.restore(&entry.ctx, &delivery, &receipt),
+            move |stop| {
+                delivery.with_export_context(&entry.ctx, stop, |ctx| {
+                    handler.restore(ctx, &delivery, &receipt)
+                })
+            },
         )
         .map_err(|_| denied())?
         .map_err(|_| denied())?;
