@@ -94,7 +94,6 @@ jobs:
           python3 scripts/check-channel-startup.py target/debug/factory-desktop dev "$(jq -r .version nsh.json)"
 
       - name: Wait for script and module tests
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         wait-all: true
 
       - name: Show sccache stats
