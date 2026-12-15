@@ -4,6 +4,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use factory_modules::HOST_START_LIMIT;
@@ -31,6 +32,7 @@ use crate::workflow_editor::slugify_workflow_id;
 #[derive(Clone, Default)]
 pub(crate) struct Workflows {
     pub(crate) catalogs: BTreeMap<String, BrukCatalog>,
+    pub(crate) catalog_reads: CatalogReads,
     pub(crate) workflows_overviews: BTreeMap<String, ProjectWorkflowsOverview>,
     pub(crate) workflows_filter: WorkflowsFilter,
     pub(crate) workflows_sort: WorkflowsSort,
@@ -126,6 +128,8 @@ impl Workflows {
         project_name: &str,
         catalog: BrukCatalog,
     ) {
+        // Synchronous loads (including a save) supersede outstanding workers too.
+        self.catalog_reads.cancel(project_name);
         let mut overview = ProjectWorkflowsOverview::from_catalog(project_name, &catalog);
         // The module host can finish starting after we populated history from
         // the database. Refresh the definitions without erasing those visits.
@@ -155,7 +159,9 @@ impl Workflows {
         self.workflows_overviews
             .insert(project_name.to_owned(), overview);
         self.catalogs.insert(project_name.to_owned(), catalog);
-        self.sync_selected_workflow_overview_for_active_project(core);
+        if core.selected_project_name() == project_name {
+            self.sync_selected_workflow_overview_for_active_project(core);
+        }
     }
 }
 
@@ -436,9 +442,44 @@ pub(crate) fn reload_catalogs_once_modules_start() {
     );
 }
 
-/// A package can be replaced or removed while another worker is still reading its definitions.
+/// Each batch has its own identity. A later read of one project must
+/// supersede only that part of a pending module refresh.
 #[derive(Clone, Default)]
-struct CatalogRead(u64);
+pub(crate) struct CatalogReads(BTreeMap<String, Arc<()>>);
+
+impl CatalogReads {
+    fn begin(&mut self, projects: &[(String, PathBuf)], id: &Arc<()>) {
+        for (name, _) in projects {
+            self.0.insert(name.clone(), id.clone());
+        }
+    }
+
+    fn current(&self, name: &str, id: &Arc<()>) -> bool {
+        self.0
+            .get(name)
+            .is_some_and(|latest| Arc::ptr_eq(latest, id))
+    }
+
+    pub(crate) fn cancel(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+}
+
+#[test]
+fn newer_reads_and_synchronous_loads_supersede_only_their_project() {
+    let mut reads = CatalogReads::default();
+    let projects = [("one".into(), "one".into()), ("two".into(), "two".into())];
+    let batch = Arc::new(());
+    let newer = Arc::new(());
+    reads.begin(&projects, &batch);
+    reads.begin(&projects[..1], &newer);
+    assert!(!reads.current("one", &batch));
+    assert!(reads.current("one", &newer));
+    assert!(reads.current("two", &batch));
+    reads.cancel("one");
+    assert!(!reads.current("one", &newer));
+    assert!(!reads.current("one", &batch));
+}
 
 /// Reads every project's catalog again on a worker thread, with enabled module operations
 /// and definitions after a module change or host startup. Demo Mode reads the built-in
@@ -461,10 +502,9 @@ pub(crate) fn reload_catalogs_for_modules() {
     let factory_modules::HostState::Ready(host) = slot.state() else {
         return;
     };
-    let owner = std::sync::Arc::downgrade(&host);
-    let reads = global::<CatalogRead>();
-    let read = reads.with_untracked(|r| r.0 + 1);
-    reads.set(CatalogRead(read));
+    let owner = Arc::downgrade(&host);
+    let read = Arc::new(());
+    workflows().update(|w| w.catalog_reads.begin(&projects, &read));
     run_in_background(
         "reading workflow catalogs again",
         move || {
@@ -480,11 +520,10 @@ pub(crate) fn reload_catalogs_for_modules() {
                 .collect::<Vec<_>>()
         },
         move |loaded| {
-            if reads.with_untracked(|r| r.0 != read)
-                || !owner
-                    .upgrade()
-                    .as_ref()
-                    .is_some_and(crate::host::is_current_host)
+            if !owner
+                .upgrade()
+                .as_ref()
+                .is_some_and(crate::host::is_current_host)
             {
                 return;
             }
@@ -506,7 +545,9 @@ pub(crate) fn reload_catalogs_for_modules() {
                         workflows().update(|workflows| {
                             for (name, catalog) in loaded {
                                 // A project removed while they were read stays removed.
-                                if core.project_root_by_name(&name).is_some() {
+                                if workflows.catalog_reads.current(&name, &read)
+                                    && core.project_root_by_name(&name) == catalog.project_root
+                                {
                                     workflows.apply_catalog(core, settings, &name, catalog);
                                     applied.push(name);
                                 }

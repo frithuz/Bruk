@@ -383,6 +383,7 @@ impl AppStateMut<'_> {
     fn forget_project_state(&mut self, name: &str) {
         self.settings.project_settings.remove(name);
         self.queues.work_queues.remove(name);
+        self.workflows.catalog_reads.cancel(name);
         self.workflows.catalogs.remove(name);
         self.workflows.workflows_overviews.remove(name);
         self.workspace.selected_workflows.remove(name);

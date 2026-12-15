@@ -861,6 +861,7 @@ impl AppState {
             },
             workflows: Workflows {
                 catalogs,
+                catalog_reads: Default::default(),
                 workflows_overviews,
                 workflows_filter: WorkflowsFilter::All,
                 workflows_sort: WorkflowsSort::LastRun,
