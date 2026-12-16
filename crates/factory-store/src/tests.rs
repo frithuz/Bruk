@@ -748,6 +748,7 @@ fn the_workspace_counts_the_runs_that_need_watching() {
     use crate::{ProjectRun, ProjectRunKind};
 
     let run = |kind: ProjectRunKind, state: RunExecutionState| ProjectRun {
+        account_summary: None,
         id: format!("run-{state:?}-{kind:?}"),
         run_number: 1,
         workflow_id: "fix".to_owned(),
@@ -943,6 +944,7 @@ fn the_workspace_shows_what_the_project_used_this_week() {
 
     let now = factory_types::current_unix_seconds();
     let run = |project: &str, tokens: u64, cost_micros: u64, estimate: bool| WorkflowRunSummary {
+        account_summary: None,
         id: format!("run-{project}-{tokens}"),
         project_id: 1,
         project_name: project.to_owned(),

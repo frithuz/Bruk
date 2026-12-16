@@ -2498,6 +2498,7 @@ mod tests {
     /// all billed.
     fn run(project: &str, started_at: i64, tokens: u64, cost_micros: u64) -> WorkflowRunSummary {
         WorkflowRunSummary {
+            account_summary: None,
             id: format!("run-{project}-{started_at}"),
             project_id: 1,
             project_name: project.to_owned(),

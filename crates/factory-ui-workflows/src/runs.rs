@@ -474,6 +474,21 @@ fn run_cell(run: &store::ProjectRun, cell: &DataTableCell) -> AnyElement {
     let field = cell.key.as_str();
     let content = match field {
         "run" => {
+            let mut title = view().min_w(px(0.0)).flex_1().child(
+                text(run.title().to_owned())
+                    .shrink_and_truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary()),
+            );
+            if let Some(label) = &run.account_summary {
+                title = title.child(
+                    text(label.clone())
+                        .shrink_and_truncate()
+                        .text_size(px(11.5))
+                        .text_color(palette::text_secondary()),
+                );
+            }
             return view()
                 .test_id(&id)
                 .flex_row()
@@ -486,13 +501,7 @@ fn run_cell(run: &store::ProjectRun, cell: &DataTableCell) -> AnyElement {
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 )
-                .child(
-                    text(run.title().to_owned())
-                        .shrink_and_truncate()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
+                .child(title)
                 .into_element();
         }
         "status" => content

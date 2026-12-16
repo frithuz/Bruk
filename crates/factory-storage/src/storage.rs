@@ -106,6 +106,7 @@ impl PersistedWorkflowRun {
             cost_unreported: usage.cost_unreported,
             duration_ms: self.duration_ms,
             summary: self.summary.clone(),
+            account_summary: self.view.accounts.as_ref().and_then(|a| a.summary()),
             started_at: self.started_at,
             finished_at: self.finished_at,
         }
@@ -139,6 +140,8 @@ pub struct WorkflowRunSummary {
     /// covers only the others (its view's `usage.cost_unreported`).
     pub cost_unreported: bool,
     pub duration_ms: u64,
+    /// Local historical labels for the Runs list. Never exported.
+    pub account_summary: Option<String>,
     pub summary: String,
     pub started_at: i64,
     pub finished_at: Option<i64>,
@@ -282,7 +285,7 @@ const WORKFLOW_RUN_COLUMNS: &str =
 const WORKFLOW_RUN_SUMMARY_COLUMNS: &str =
     "id, project_id, project_name, workflow_id, workflow_name, run_number, status, provider,
      issue_number, branch_name, total_tokens, total_cost_micros, estimated_cost_micros,
-     cost_is_estimate, duration_ms, summary, started_at, finished_at, cost_unreported, work_source_id, work_kind";
+     cost_is_estimate, duration_ms, summary, started_at, finished_at, cost_unreported, work_source_id, work_kind, account_summary";
 
 const PREFERENCES_KEY: &str = "app_preferences";
 const SECRET_STORE_INSTANCE_ID_KEY: &str = "secret_store_instance_id";
@@ -325,6 +328,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_artifact_transfers,
     ProjectDatabase::keep_artifact_uncertainty,
     ProjectDatabase::keep_artifact_links,
+    ProjectDatabase::keep_run_account_summary,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -917,6 +921,11 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// Schema version 21. Leave older rows unattributed.
+    fn keep_run_account_summary(&self) -> Result<(), StorageError> {
+        self.add_column_if_missing("workflow_runs", "account_summary", "TEXT")
+    }
+
     /// Schema version 6: what a run held before a step keeps to go on from there (BRUK-105), as
     /// JSON in `hold_json`: `NULL` for every other run, but one that failed at a step Retry Step
     /// can run again (BRUK-250). An older Bruk reads a held run's status as stopped, and leaves the
@@ -1484,9 +1493,9 @@ impl ProjectDatabase {
                  id, project_id, project_name, workflow_id, workflow_name, run_number,
                  status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
                  total_cost_cents, duration_ms, summary, view_json, started_at, finished_at,
-                 estimated_cost_micros, cost_is_estimate, cost_unreported, work_source_id, work_kind
+                 estimated_cost_micros, cost_is_estimate, cost_unreported, work_source_id, work_kind, account_summary
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                       ?18, ?19, ?20, ?21, ?22, ?23)
+                       ?18, ?19, ?20, ?21, ?22, ?23, ?29)
              ON CONFLICT(id) DO UPDATE SET
                  status = excluded.status,
                  provider = excluded.provider,
@@ -1502,6 +1511,7 @@ impl ProjectDatabase {
                  cost_unreported = excluded.cost_unreported,
                  duration_ms = excluded.duration_ms,
                  summary = excluded.summary,
+                 account_summary = excluded.account_summary,
                  view_json = excluded.view_json,
                  finished_at = excluded.finished_at,
                  hold_json = CASE WHEN excluded.status IN (?24, ?25, ?26, ?27, ?28)
@@ -1537,6 +1547,7 @@ impl ProjectDatabase {
                 serde_json::to_string(&RunExecutionState::TimedOut)?,
                 serde_json::to_string(&RunExecutionState::SettingsChanged)?,
                 serde_json::to_string(&RunExecutionState::MergeConflict)?,
+                run.view.accounts.as_ref().and_then(|a|a.summary()),
             ],
         )?;
         Ok(())
@@ -3441,6 +3452,7 @@ fn map_workflow_run_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Wor
         cost_is_estimate: row.get(13)?,
         duration_ms: row.get::<_, i64>(14)? as u64,
         summary: row.get(15)?,
+        account_summary: row.get(21)?,
         started_at: row.get(16)?,
         finished_at: row.get(17)?,
         cost_unreported: row.get(18)?,

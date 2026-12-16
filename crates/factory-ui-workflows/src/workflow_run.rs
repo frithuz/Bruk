@@ -269,6 +269,7 @@ fn workflow_run_empty_state(workflow_name: &str) -> impl IntoElement + use<> {
 /// subtitle.
 #[derive(Clone, Debug, PartialEq)]
 struct HeaderShown {
+    accounts: Option<String>,
     run_number: u32,
     execution_state: RunExecutionState,
     pill: String,
@@ -278,6 +279,13 @@ struct HeaderShown {
 fn run_header(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
     let shown = computed(move || {
         run.with(|run| HeaderShown {
+            accounts: match &run.accounts {
+                Some(accounts) => accounts.history(),
+                None if run.steps.iter().any(|s| s.step_kind == "agent_task") => {
+                    Some("Account · Unknown".into())
+                }
+                None => None,
+            },
             run_number: run.run_number,
             execution_state: run.execution_state,
             pill: run.status_pill_label(),
@@ -343,7 +351,7 @@ fn run_header_view(run: &HeaderShown) -> AnyElement {
         RunExecutionState::Stopped => icons::stop_square(pill_fg).into_element(),
     };
 
-    view()
+    let mut header = view()
         .gap(px(5.0))
         .child(
             view()
@@ -381,8 +389,17 @@ fn run_header_view(run: &HeaderShown) -> AnyElement {
             text(run.subtitle.clone())
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
-        )
-        .into_element()
+        );
+    if let Some(accounts) = &run.accounts {
+        header = header.child(
+            text(accounts.clone())
+                .test_id("wf-run-accounts")
+                .selectable(true)
+                .text_size(px(12.0))
+                .text_color(palette::text_secondary()),
+        );
+    }
+    header.into_element()
 }
 
 fn recovery_banner(banner: store::RecoveryBanner) -> impl IntoElement {
@@ -2708,7 +2725,7 @@ fn step_inspector_panel() -> impl IntoElement {
                                     ),
                             )
                             // Agent section
-                            .child(inspector_agent_section(step))
+                            .child(inspector_agent_section(step, &run, selected_idx))
                             // Git section
                             .child(inspector_git_section(step))
                             // Progress section
@@ -2740,13 +2757,29 @@ fn step_inspector_panel() -> impl IntoElement {
         )
 }
 
-fn inspector_agent_section(step: &RunStepDetail) -> impl IntoElement {
+fn inspector_agent_section(
+    step: &RunStepDetail,
+    run: &WorkflowRunViewData,
+    row: usize,
+) -> impl IntoElement {
+    let mut history = run.accounts.as_ref().and_then(|a| a.step_history(row));
+    if history.is_none() && step.step_kind == "agent_task" {
+        history = Some(
+            if run.accounts.is_some()
+                && matches!(step.status, RunStepStatus::Queued | RunStepStatus::Skipped)
+            {
+                "Not used".into()
+            } else {
+                "Unknown".into()
+            },
+        );
+    }
     let agent_value = match &step.agent.agent_scope {
         Some(scope) => format!("{} · {}", step.agent.agent_name, scope),
         None => step.agent.agent_name.clone(),
     };
 
-    view()
+    let mut section = view()
         .gap(px(7.0))
         .pb(px(12.0))
         .border_b_1()
@@ -2770,7 +2803,14 @@ fn inspector_agent_section(step: &RunStepDetail) -> impl IntoElement {
             "Provider",
             step.agent.provider.clone(),
             false,
-        ))
+        ));
+    if let Some(mut value) = history {
+        if step.subagents().next().is_some() {
+            value.push_str(" (including subagents)");
+        }
+        section = section.child(inspector_kv_row("Account", value, false));
+    }
+    section
         .child(inspector_kv_row("Model", step.agent.model.clone(), false))
         .child(inspector_kv_row(
             "Sandbox",

@@ -229,8 +229,8 @@ impl ProjectDatabase {
             // checkpoint, retaining the existing hold and any gate answers.
             if revision > 1 && let Some(run) = initial && hold.is_some() {
                 if run.id != id || run.project_id != project || run.view.accounts != journal.checkpoint().host().accounts
-                    || self.conn.execute("UPDATE workflow_runs SET view_json=?1 WHERE id=?2 AND project_id=?3",
-                        params![serde_json::to_string(&run.view)?,id,project as i64])? != 1 {
+                    || self.conn.execute("UPDATE workflow_runs SET view_json=?1,account_summary=?4 WHERE id=?2 AND project_id=?3",
+                        params![serde_json::to_string(&run.view)?,id,project as i64,run.view.accounts.as_ref().and_then(|a|a.summary())])? != 1 {
                     return Err(StorageError::Journal("The held run has changed.".into()));
                 }
             }

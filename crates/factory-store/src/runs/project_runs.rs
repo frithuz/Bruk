@@ -38,6 +38,7 @@ pub struct ProjectRun {
     pub workflow_name: String,
     /// What it says of itself: how it ended, why it's held, or what it's doing.
     pub summary: String,
+    pub account_summary: Option<String>,
     pub state: RunExecutionState,
     pub kind: ProjectRunKind,
     pub work_key: Option<WorkKey>,
@@ -59,6 +60,7 @@ impl ProjectRun {
             workflow_id: run.workflow_id.clone(),
             workflow_name: run.workflow_name.clone(),
             summary: run.summary.clone(),
+            account_summary: run.account_summary.clone(),
             state: run.status,
             kind,
             work_key: run.work_key.clone(),
@@ -85,6 +87,7 @@ impl ProjectRun {
             workflow_id: record.workflow_id.clone(),
             workflow_name: record.workflow_name.clone(),
             summary: view.map_or_else(String::new, |view| view.subtitle.trim().to_owned()),
+            account_summary: view.and_then(|v| v.accounts.as_ref()?.summary()),
             state: view.map_or(RunExecutionState::Running, |view| view.execution_state),
             kind: ProjectRunKind::Live,
             work_key: record.work_key.clone(),
