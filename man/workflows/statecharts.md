@@ -78,7 +78,7 @@ history alone. Bruk never uploads the file.
   and formatting have no JSON equivalent. References to composites stay references.
   A tool that runs this definition needs Bruk’s implementations.
 
-To inspect the diagram with XState 6.0.0-beta.12, run `xstate inspect workflow.xstate.json`
+To inspect the diagram with XState 6.0.0-beta.13, run `xstate inspect workflow.xstate.json`
 with that version installed. Each route has a manual event such as `done_1`, `error_2` or
 `after_3`. The number identifies the route in chart order. Send an event to explore a branch.
 The diagram skips work, conditions and real waits. A single unconditional group completion

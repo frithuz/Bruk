@@ -61,3 +61,6 @@ pipelines:
     - test:scripts
     - test
     - build
+
+minimumReleaseAgeExclude:
+    - xstate@6.0.0-beta.13

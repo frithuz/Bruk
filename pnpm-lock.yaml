@@ -190,7 +190,7 @@ importers:
     devDependencies:
       '@statelyai/graph':
         specifier: 2.7.1
-        version: 2.7.1(xstate@6.0.0-beta.12)
+        version: 2.7.1(xstate@6.0.0-beta.13)
       ajv:
         specifier: 8.20.0
         version: 8.20.0
@@ -222,8 +222,8 @@ importers:
         specifier: gh-release:mozilla/sccache@0.21.0
         version: gh-release:mozilla/sccache@0.21.0
       xstate:
-        specifier: 6.0.0-beta.12
-        version: 6.0.0-beta.12
+        specifier: 6.0.0-beta.13
+        version: 6.0.0-beta.13
       zizmor:
         specifier: gh-release:zizmorcore/zizmor@1.33.1
         version: gh-release:zizmorcore/zizmor@1.33.1
@@ -740,8 +740,8 @@ packages:
     version: 0.21.0
     hasBin: true
 
-  xstate@6.0.0-beta.12:
-    resolution: {integrity: sha512-ivs4Ke/Fs5bGKrSumv1xkWj9RY83sMehvDYKl6DsperkGuT0o5mqiu9PK4vaKBYThdEeqLWQbTW1zWVJnCwxNg==}
+  xstate@6.0.0-beta.13:
+    resolution: {integrity: sha512-RyoiIi6WhouQLkiIR4tyxaZwJAXFE7gayDE4j3q/cv1H3vXCPrivtLu35h7hivJ2lccsM+RfEuhnOqXStDQjMw==}
     hasBin: true
 
   zizmor@gh-release:zizmorcore/zizmor@1.33.1:
@@ -803,9 +803,9 @@ packages:
 
 snapshots:
 
-  '@statelyai/graph@2.7.1(xstate@6.0.0-beta.12)':
+  '@statelyai/graph@2.7.1(xstate@6.0.0-beta.13)':
     optionalDependencies:
-      xstate: 6.0.0-beta.12
+      xstate: 6.0.0-beta.13
 
   ajv@8.20.0:
     dependencies:
@@ -840,6 +840,6 @@ snapshots:
 
   sccache@gh-release:mozilla/sccache@0.21.0: {}
 
-  xstate@6.0.0-beta.12: {}
+  xstate@6.0.0-beta.13: {}
 
   zizmor@gh-release:zizmorcore/zizmor@1.33.1: {}

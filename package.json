@@ -44,7 +44,7 @@
     "nsh": "gh-release:longbridge/nsh@0.10.0",
     "rustfs": "gh-release:rustfs/rustfs@1.0.7",
     "sccache": "gh-release:mozilla/sccache@0.21.0",
-    "xstate": "6.0.0-beta.12",
+    "xstate": "6.0.0-beta.13",
     "zizmor": "gh-release:zizmorcore/zizmor@1.33.1"
   }
 }
