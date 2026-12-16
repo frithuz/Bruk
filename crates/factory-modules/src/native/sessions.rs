@@ -162,11 +162,11 @@ pub(super) fn open(
     let picks = native
         .bind_context(ctx, &mut params, &closed)
         .map_err(agent_error)?;
-    if descriptor.account_methods.is_empty() {
-        if let Some(args) = params.as_object_mut() {
-            args.remove("account_id");
-            args.remove("automatic");
-        }
+    if descriptor.account_methods.is_empty()
+        && let Some(args) = params.as_object_mut()
+    {
+        args.remove("account_id");
+        args.remove("automatic");
     }
     let opening = Arc::new(Operation::default());
     let active = Arc::new(Mutex::new(Some(opening.clone())));
