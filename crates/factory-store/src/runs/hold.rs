@@ -70,7 +70,8 @@ use factory_workflows::{
 };
 use nsh_core::prelude::*;
 
-use crate::agent_pages::{refresh_agent_module_status, settle_kept_sign_out};
+use crate::accounts::{AccountChoices, policy_problem};
+use crate::agent_pages::{refresh_account_status, settle_kept_account_sign_out};
 use crate::chats::access::{ChatLock, ChatLockAction, FrozenChat, SignInNeeded};
 use crate::in_flight::work_in_flight;
 use crate::inbox::setup::{close_notifications, post_mcp_notifications};
@@ -89,6 +90,7 @@ use crate::shell::{ActiveView, set_status_message, shell};
 use crate::state::{AppStateMut, Core, core, update_app_state};
 use crate::work_queue::source::spawn_working_label_update;
 use crate::workflows_overview::Workflows;
+use factory_workflows::run_accounts::RunAccounts;
 
 /// A run held before a step.
 #[derive(Clone, Debug)]
@@ -110,23 +112,32 @@ impl HeldRun {
     /// The first step it would definitely reach that can't run now, with why, as Bruk's settings
     /// say.
     fn locked_step(&self, core: &Core) -> Option<(AgentStepRef, ChatLock)> {
-        core.first_locked_step(&self.record.ahead)
+        let Some(accounts) = &self.saved.view.accounts else {
+            return core.first_locked_step(&self.record.ahead);
+        };
+        project_settings().with(|state| {
+            let settings = state.project_settings.get(&self.saved.project_name);
+            self.record.ahead.iter().find_map(|step| {
+                core.bound_lock(accounts, settings, &step.agent, true)
+                    .map(|lock| (step.clone(), lock))
+            })
+        })
     }
 
     /// Lets the agents of the steps ahead be tried again whose sign-out a step or chat found and
     /// their check couldn't settle (BRUK-157), as the run goes on: Retry Step, Resume, Keep or
     /// Undo.
     fn try_kept_sign_outs_again(&self) {
-        let kept: BTreeSet<AgentProviderId> = core().with_untracked(|core| {
+        let kept: BTreeSet<String> = core().with_untracked(|core| {
             self.record
                 .ahead
                 .iter()
-                .map(|step| step.agent.provider.clone())
-                .filter(|provider| core.sign_out_kept(provider))
+                .filter_map(|step| self.account_id(&step.agent.provider))
+                .filter(|id| core.account_sign_out_kept(id))
                 .collect()
         });
         for provider in &kept {
-            settle_kept_sign_out(provider);
+            settle_kept_account_sign_out(provider);
         }
     }
 
@@ -386,9 +397,16 @@ impl HeldRun {
 
     /// The agent to check again as the run opens, when what holds it comes from the agent's last
     /// check (signed out, not installed, a model it no longer listed), which may be out of date.
-    fn agent_to_check_again(&self, core: &Core) -> Option<factory_types::AgentProviderId> {
+    fn agent_to_check_again(&self, core: &Core) -> Option<String> {
         let (_, lock) = self.locked_step(core)?;
-        lock.agent_to_check_again().cloned()
+        self.account_id(lock.agent_to_check_again()?)
+    }
+
+    fn account_id(&self, provider: &AgentProviderId) -> Option<String> {
+        match &self.saved.view.accounts {
+            Some(accounts) => accounts.selected(provider).map(|a| a.id.clone()),
+            None => Some(provider.as_str().to_owned()),
+        }
     }
 
     /// Its Inbox item.
@@ -534,6 +552,9 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
     let cause = lock.explained_cause();
     if held_at.retries_step() {
         let fix = match lock {
+            ChatLock::Frozen(FrozenChat::UnavailableAccount { .. }) => {
+                "Restore access or change accounts before retrying."
+            }
             ChatLock::Frozen(FrozenChat::NotAdded(_)) => "Add it to retry the step.",
             ChatLock::Frozen(FrozenChat::ModuleOff { .. }) => {
                 "Turn the module on to retry the step."
@@ -577,6 +598,9 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
         };
     }
     let fix = match lock {
+        ChatLock::Frozen(FrozenChat::UnavailableAccount { .. }) => {
+            "Restore access or change accounts before resuming."
+        }
         ChatLock::Frozen(FrozenChat::NotAdded(_)) => "Add it to resume, or restart fresh.",
         ChatLock::Frozen(FrozenChat::ModuleOff { .. }) => {
             "Turn the module on to resume, or restart fresh."
@@ -760,6 +784,60 @@ impl Core {
         })
     }
 
+    fn bound_lock(
+        &self,
+        accounts: &RunAccounts,
+        settings: Option<&factory_config::ProjectSettings>,
+        agent: &StepAgent,
+        with_findings: bool,
+    ) -> Option<ChatLock> {
+        let provider = &agent.provider;
+        let id = accounts.selected(provider).map_or("", |a| a.id.as_str());
+        if let Some(reason) = policy_problem(
+            &self.preferences,
+            settings,
+            provider,
+            id,
+            accounts.automatic,
+        ) {
+            return Some(ChatLock::Frozen(FrozenChat::UnavailableAccount {
+                provider: provider.clone(),
+                reason,
+            }));
+        }
+        self.account_lock(provider, id, agent.model.as_deref(), with_findings)
+    }
+
+    pub(crate) fn bound_holds(
+        &self,
+        accounts: &RunAccounts,
+        settings: Option<&factory_config::ProjectSettings>,
+    ) -> BTreeMap<StepAgent, AgentHold> {
+        accounts
+            .agents
+            .iter()
+            .filter_map(|agent| {
+                let lock = self.bound_lock(accounts, settings, agent, false)?;
+                let cause = match accounts.selected(&agent.provider) {
+                    Some(account) if account.name != agent.provider.label() => format!(
+                        "{} · {} — {}",
+                        agent.provider.label(),
+                        account.name,
+                        lock.cause()
+                    ),
+                    _ => lock.cause(),
+                };
+                Some((
+                    agent.clone(),
+                    AgentHold {
+                        needs_sign_in: !lock.is_frozen(),
+                        cause,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     /// Which of `agents` can't run a step now, and why, as a run looks before each step. An
     /// agent a session or turn found signed out holds no run until its check confirms it
     /// (BRUK-125).
@@ -833,7 +911,7 @@ impl Inbox {
 
 impl RunViews {
     /// Puts `view` in the run view of its workflow, when that shows run `run_number`.
-    fn replace_shown_run(
+    pub(crate) fn replace_shown_run(
         &mut self,
         key: &(String, String),
         run_number: u32,
@@ -1171,7 +1249,7 @@ pub(crate) fn recheck_held_run_agents(run_id: &str) {
         held_runs().with_untracked(|held| held.runs.get(run_id)?.agent_to_check_again(core))
     });
     if let Some(provider) = provider {
-        refresh_agent_module_status(&provider);
+        refresh_account_status(&provider);
     }
 }
 
@@ -1439,20 +1517,36 @@ pub fn restart_held_run_fresh(run_id: &str) {
     if crate::pause::refuse_start() {
         return;
     }
-    let Some((project, keys)) = held_runs().with_untracked(|held| {
+    let Some((project, keys, workflow, prior)) = held_runs().with_untracked(|held| {
         let run = held.runs.get(run_id)?;
         // Older records only carry the primary work key.
         let mut keys = run.record.input_keys.clone();
         keys.extend(run.record.work_key.clone());
-        Some((run.saved.project_name.clone(), keys))
+        Some((
+            run.saved.project_name.clone(),
+            keys,
+            run.saved.workflow_id.clone(),
+            run.saved
+                .view
+                .accounts
+                .as_ref()
+                .map(RunAccounts::choices)
+                .unwrap_or_default(),
+        ))
     }) else {
         return;
     };
     let id = run_id.to_owned();
-    crate::manual_start::request(project, keys, true, move |_| restart_confirmed(&id));
+    crate::manual_start::request_with_accounts(
+        project,
+        keys,
+        workflow,
+        prior,
+        move |_, choices| restart_confirmed(&id, choices),
+    );
 }
 
-fn restart_confirmed(run_id: &str) {
+fn restart_confirmed(run_id: &str, choices: AccountChoices) {
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
         return;
     };
@@ -1464,6 +1558,7 @@ fn restart_confirmed(run_id: &str) {
         &saved.workflow_id,
         RunInputs::Again(Box::new(held_run_start(&run.record))),
         true,
+        choices,
     );
     let (new_run_id, new_number) = match started {
         Ok(started) => started,
@@ -1828,19 +1923,33 @@ pub fn watch_run_access() {
         core().with(|core| {
             // Only this Bruk's runs: one process can hold more than one Bruk (tests do), and
             // another's runs go by its own settings.
-            let runs: Vec<(factory_runner_api::RunAccess, Vec<StepAgent>)> = runner_registry()
+            let runs: Vec<_> = runner_registry()
                 .lock()
                 .map(|reg| {
                     reg.active_runs
                         .values()
                         .filter(|run| run.record.started_in(core.db.as_ref()))
-                        .map(|run| (run.access.clone(), run.agents.clone()))
+                        .map(|run| {
+                            (
+                                run.access.clone(),
+                                run.agents.clone(),
+                                run.record.project_name.clone(),
+                            )
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
-            for (access, agents) in runs {
-                access.set(core.agent_holds(&agents));
-            }
+            project_settings().with(|state| {
+                for (access, agents, name) in runs {
+                    let holds = match access.accounts() {
+                        Some(accounts) => {
+                            core.bound_holds(accounts, state.project_settings.get(&name))
+                        }
+                        None => core.agent_holds(&agents),
+                    };
+                    access.set(holds);
+                }
+            });
         });
     });
 }

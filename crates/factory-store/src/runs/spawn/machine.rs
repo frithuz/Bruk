@@ -50,6 +50,7 @@ pub(crate) fn recovery_request(
             })
         })
         .ok_or("The original project is unavailable")??;
+    restore_accounts(&mut request, host);
     request.resume =
         (!host.working_dir.as_os_str().is_empty()).then(|| factory_runner_api::resume_info(host));
     Ok((request, registry))
@@ -162,11 +163,14 @@ pub(super) fn prepare(launch: &RunLaunch, saved: Option<Journal>) -> Result<Laun
             total_cost_micros: 0,
             duration_ms: 0,
             summary: String::new(),
-            view: WorkflowRunViewData::starting(
-                &req.project_name,
-                &req.workflow.name,
-                req.run_number,
-            ),
+            view: WorkflowRunViewData {
+                accounts: req.access.snapshot(),
+                ..WorkflowRunViewData::starting(
+                    &req.project_name,
+                    &req.workflow.name,
+                    req.run_number,
+                )
+            },
             started_at: launch.started_at,
             finished_at: None,
         });

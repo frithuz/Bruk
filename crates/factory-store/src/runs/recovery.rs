@@ -177,6 +177,7 @@ fn project_saved(
         &events,
     );
     saved.view.work_key = saved.work_key.clone();
+    saved.view.accounts = host.accounts.clone();
     saved.view.usage = host.usage.clone();
     saved.branch_name = host.branch_name.clone();
     saved.duration_ms = host.elapsed_ms;

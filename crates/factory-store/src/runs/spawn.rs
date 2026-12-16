@@ -28,7 +28,8 @@ use factory_workflows::{
 };
 use nsh_core::prelude::*;
 
-use crate::agent_pages::agent_found_signed_out;
+use crate::accounts::AccountChoices;
+use crate::agent_pages::account_found_signed_out;
 use crate::inbox::inbox;
 use crate::inbox::permissions::PermissionContext;
 use crate::inbox::setup::{McpProblemContext, close_notifications, post_mcp_notifications};
@@ -55,6 +56,7 @@ use crate::work_queue::auto_start::count_run_end;
 use crate::work_queue::source::spawn_working_label_update;
 use crate::work_queue::{queues, start_matching_work};
 use crate::workflows_overview::workflows;
+use factory_workflows::run_accounts::{RunAccount, RunAccounts};
 
 pub(crate) fn workflow_requires_agent(workflow: &WorkflowDef, catalog: &BrukCatalog) -> bool {
     let mut found = false;
@@ -312,6 +314,7 @@ pub(crate) enum NotStarted {
     /// Its workflow is held back: a step a run of it will definitely reach can't run now
     /// (BRUK-106).
     HeldBack(WorkflowHold),
+    Accounts(String),
     /// Its workflow is switched off in Project Settings › Workflows.
     SwitchedOff(String),
     Draft(String),
@@ -351,7 +354,7 @@ impl NotStarted {
                 let noun = if inputs.len() == 1 { "input" } else { "inputs" };
                 format!("Couldn't start '{workflow}': give it its required {noun} {names}")
             }
-            Self::Failed(message) => message.clone(),
+            Self::Accounts(message) | Self::Failed(message) => message.clone(),
         }
     }
 
@@ -360,7 +363,11 @@ impl NotStarted {
     pub(crate) fn item_waits(&self) -> bool {
         matches!(
             self,
-            Self::HeldBack(_) | Self::Draft(_) | Self::SwitchedOff(_) | Self::Incompatible { .. }
+            Self::Accounts(_)
+                | Self::HeldBack(_)
+                | Self::Draft(_)
+                | Self::SwitchedOff(_)
+                | Self::Incompatible { .. }
         )
     }
 }
@@ -392,6 +399,7 @@ pub(crate) fn spawn_real_workflow_run(
     workflow_id_or_name: &str,
     inputs: RunInputs,
     open_run_view: bool,
+    manual_accounts: AccountChoices,
 ) -> Result<(String, u32), NotStarted> {
     if crate::pause::refuse_start() {
         return Err(NotStarted::Failed(crate::pause::BLOCKED.into()));
@@ -424,6 +432,21 @@ pub(crate) fn spawn_real_workflow_run(
                     }
                     let from_queue = inputs.is_from_queue();
                     let trigger = inputs.trigger();
+                    let automatic = matches!(inputs, RunInputs::Intake(..));
+                    let intake_id = match &inputs {
+                        RunInputs::Intake(_, _, id) => *id,
+                        RunInputs::Issue(key, _) => queues().with_untracked(|state| {
+                            state
+                                .work_queues
+                                .get(project_name)?
+                                .work_item(key)?
+                                .intake_id
+                        }),
+                        _ => None,
+                    };
+                    let intake = intake_id
+                        .and_then(|id| settings?.intakes.get(id))
+                        .map(|row| &row.accounts);
                     let start = match resolve_run_inputs(&workflow, inputs, |key| {
                         queues().with_untracked(|queues| {
                             queues.work_queues.get(project_name).and_then(|queue| {
@@ -439,9 +462,39 @@ pub(crate) fn spawn_real_workflow_run(
                         Ok(start) => start,
                         Err(not_started) => return Some(Err(not_started)),
                     };
-                    if let Some(hold) = core.workflow_hold(settings, &catalog, &workflow) {
-                        return Some(Err(NotStarted::HeldBack(hold)));
+                    let rows = core.workflow_accounts(
+                        settings,
+                        &catalog,
+                        &workflow,
+                        &manual_accounts,
+                        intake,
+                        automatic,
+                    );
+                    if let Some(row) = rows.iter().find(|row| row.problem.is_some()) {
+                        // Preserve the existing repair actions for the single-provider path.
+                        if !automatic
+                            && manual_accounts.is_empty()
+                            && intake.is_none()
+                            && row.source == "Provider"
+                            && row.options.len() <= 1
+                            && let Some(hold) = core.workflow_hold(settings, &catalog, &workflow)
+                        {
+                            return Some(Err(NotStarted::HeldBack(hold)));
+                        }
+                        return Some(Err(NotStarted::Accounts(row.problem.clone().unwrap())));
                     }
+                    let original = rows
+                        .into_iter()
+                        .filter_map(|row| {
+                            Some((
+                                row.provider,
+                                RunAccount {
+                                    id: row.id?,
+                                    name: row.name,
+                                },
+                            ))
+                        })
+                        .collect();
 
                     let next_in_database = core
                         .db
@@ -455,7 +508,7 @@ pub(crate) fn spawn_real_workflow_run(
                     // same second while the first still owns a checkpoint.
                     let run_id = format!("run-{}", uuid::Uuid::new_v4());
                     let task = start.task.clone();
-                    let request = match run_request(
+                    let mut request = match run_request(
                         core,
                         settings_state,
                         secrets,
@@ -470,6 +523,8 @@ pub(crate) fn spawn_real_workflow_run(
                         Err(message) => return Some(Err(NotStarted::Failed(message))),
                     };
 
+                    let accounts = launch_accounts(&request, automatic, original);
+                    bind_accounts(&mut request, accounts, core, settings);
                     Some(Ok(RunLaunch {
                         trigger: Some(trigger),
                         requester: start.requester,
@@ -699,8 +754,92 @@ fn run_request(
     Ok(request)
 }
 
+fn launch_accounts(
+    request: &WorkflowRunRequest,
+    automatic: bool,
+    original: BTreeMap<AgentProviderId, RunAccount>,
+) -> RunAccounts {
+    let mut agent_providers = BTreeMap::new();
+    let defaults = StepAgentDefaults {
+        catalog: &request.catalog,
+        default_provider: &request.default_provider,
+        model_override: request.model_override.as_deref(),
+    };
+    factory_workflows::visit_agent_steps(&request.workflow, &request.catalog, &mut |step| {
+        if step.provider.is_none()
+            && let Some(name) = step.agent.as_deref()
+            && let Some(agent) = defaults.agent_of(step)
+        {
+            agent_providers.insert(name.trim().to_owned(), agent.provider);
+        }
+    });
+    RunAccounts {
+        default_provider: request.default_provider.clone(),
+        model_override: request.model_override.clone(),
+        agents: workflow_agents(request),
+        agent_providers,
+        automatic,
+        original,
+        changes: Vec::new(),
+        dispatches: Vec::new(),
+    }
+}
+
+fn bind_accounts(
+    request: &mut WorkflowRunRequest,
+    accounts: RunAccounts,
+    core: &Core,
+    settings: Option<&ProjectSettings>,
+) {
+    request.default_provider = accounts.default_provider.clone();
+    request.model_override = accounts.model_override.clone();
+    request.access = RunAccess::bound(accounts);
+    request
+        .access
+        .set(core.bound_holds(request.access.accounts().unwrap(), settings));
+}
+
+fn restore_accounts(
+    request: &mut WorkflowRunRequest,
+    host: &factory_workflow_runtime::checkpoint::HostState,
+) {
+    let core = core();
+    core.with_untracked(|core| {
+        project_settings().with_untracked(|state| {
+            let settings = state.project_settings.get(&request.project_name);
+            let accounts = host.accounts.clone().unwrap_or_else(|| {
+                // Only the original, unmoved namespace can identify a pre-upgrade login.
+                // An old work item of unknown origin must also satisfy unattended policy.
+                let mut accounts =
+                    launch_accounts(request, host.work_key.is_some(), BTreeMap::new());
+                for agent in &accounts.agents {
+                    let provider = &agent.provider;
+                    if let Some(account) = core
+                        .preferences
+                        .agent_account(provider.as_str())
+                        .filter(|a| &a.provider == provider)
+                    {
+                        accounts.original.insert(
+                            provider.clone(),
+                            RunAccount {
+                                id: account.id.clone(),
+                                name: account.display_name.clone(),
+                            },
+                        );
+                    }
+                }
+                accounts
+            });
+            bind_accounts(request, accounts, core, settings);
+        })
+    });
+}
+
 /// The agent and model of every agent step `request`'s workflow has, each once.
 fn workflow_agents(request: &WorkflowRunRequest) -> Vec<StepAgent> {
+    if let Some(accounts) = request.access.accounts() {
+        return accounts.agents.clone();
+    }
     let defaults = StepAgentDefaults {
         catalog: &request.catalog,
         default_provider: &request.default_provider,
@@ -837,7 +976,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
             saved.run_number
         ));
     };
-    let launch = launch?;
+    let mut launch = launch?;
     let journal = launch
         .db
         .as_ref()
@@ -851,6 +990,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .ok_or("No machine checkpoint for this run")
         .inspect_err(|_| refuse("missing_checkpoint"))?;
+    restore_accounts(&mut launch.request, journal.checkpoint().host());
     let config =
         machine::prepare(&launch, Some(journal)).inspect_err(|_| refuse("machine_setup_failed"))?;
 
@@ -978,7 +1118,7 @@ fn start_machine(
             ActiveRun {
                 control: control.clone(),
                 record,
-                access,
+                access: access.clone(),
                 agents,
                 work: Arc::clone(&work),
             },
@@ -998,6 +1138,7 @@ fn start_machine(
                         let mut initial_view = resumed_view.unwrap_or_else(|| {
                             WorkflowRunViewData::starting(&proj_name, &wf_name, run_number)
                         });
+                        initial_view.accounts = access.snapshot();
                         initial_view.work_key = work_key.clone();
                         let selected_step = initial_view.active_step_index;
                         run_views.give_started_run_its_view(
@@ -1059,8 +1200,9 @@ fn start_machine(
                     // Its step found its agent signed out (BRUK-117): its chats and the workflows
                     // that need it follow at once, and the agent is checked again. Other runs stop
                     // for it only once that check confirms it (BRUK-125).
-                    if report.signed_out {
-                        agent_found_signed_out(&report.blocked.agent.provider);
+                    if report.signed_out && access.hold_for(&report.blocked.agent).is_none()
+                        && let Some(account) = access.accounts().and_then(|a| a.selected(&report.blocked.agent.provider)) {
+                        account_found_signed_out(&account.id);
                     }
                 }
                 if let RunnerEvent::RunStarted {
@@ -1308,6 +1450,7 @@ fn start_machine(
                     // Dashboard, the Inbox.
                     update_app_state(|s| {
                     let view = s.run_views.apply_run_event(&run_key, &run_id, &event);
+                    view.accounts = access.snapshot();
 
                     if let RunnerEvent::RunFinished {
                         status,
@@ -1577,6 +1720,9 @@ fn start_machine(
                     // Every other event changes the run's view alone.
                     run_views().update(|s| {
                         let view = s.apply_run_event(&run_key, &run_id, &event);
+                        if matches!(event,RunnerEvent::StepStarted { .. }) {
+                            view.accounts = access.snapshot();
+                        }
                         if matches!(event, RunnerEvent::StepFinished { .. } | RunnerEvent::QuestionsRequested { .. })
                             && let Ok(mut reg) = runner_registry().lock()
                             && let Some(run) = reg.active_runs.get_mut(&run_id)
