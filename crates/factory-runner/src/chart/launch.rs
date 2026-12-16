@@ -148,6 +148,13 @@ fn execute(
         }
         let session = saved.restore(&registry)?;
         let mut host = saved.host().clone();
+        if let Some(accounts) = &host.accounts {
+            if Some(accounts) != request.access.accounts() {
+                return Err("The saved account selection has changed. Reopen the run.".into());
+            }
+        } else {
+            host.accounts = request.access.accounts().cloned();
+        }
         let session = if retried {
             retry::rewind(session, &registry, &mut host)?
         } else {
@@ -193,6 +200,7 @@ fn execute(
         let values = inputs(&frozen, &request)?;
         let mut session = Session::start(frozen, &registry, &request.run_id, values, 0)?;
         let host = HostState {
+            accounts: request.access.accounts().cloned(),
             workflow_logs: logs
                 .as_ref()
                 .and_then(|events| events.freeze(session.execution.frozen(), &request)),

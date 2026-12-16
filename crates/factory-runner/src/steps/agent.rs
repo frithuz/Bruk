@@ -428,7 +428,12 @@ fn step_children(
         },
         models: ChildModels::new(
             bundle.model.clone(),
-            host.offered_models(transcript.provider.as_str()),
+            host.offered_models(
+                request
+                    .account_id
+                    .as_deref()
+                    .unwrap_or(transcript.provider.as_str()),
+            ),
         ),
         agent: host
             .agent(transcript.provider.as_str())
@@ -1162,6 +1167,20 @@ fn session_request(
     .with_network_policy(env.request.sandbox_network.clone())
     .with_tool_policy(ToolPolicy::from(&bundle.tools))
     .with_permission_prompter(Arc::new(prompter));
+    if let Some(accounts) = env.request.access.accounts() {
+        let access = env.request.access.clone();
+        let agent = factory_workflows::StepAgent {
+            provider: provider_id.clone(),
+            model: bundle.model.clone(),
+        };
+        request = request
+            .with_account_id(accounts.selected(provider_id).map_or("", |a| a.id.as_str()))
+            .with_automatic(accounts.automatic)
+            .with_access_check(Arc::new(move || match access.hold_for(&agent) {
+                Some(hold) => Err(hold.cause),
+                None => Ok(()),
+            }));
+    }
     if let Some(parent) = &env.telemetry {
         request = request.with_telemetry(parent.clone());
     }
@@ -1656,6 +1675,7 @@ fn run_agent_step(
     let started = Instant::now();
 
     let mut effective_step = step.clone();
+    env.request.access.bind_step(&mut effective_step);
     let previous = input.machine.and_then(|(_, op)| op.conversation.as_ref());
     let steering = if env.control.suspended.is_none() && previous.is_none() {
         env.control.drain_steering()

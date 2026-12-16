@@ -63,6 +63,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Everything the fake agent was asked to do.
 #[derive(Default)]
 struct Recorded {
+    accounts: Mutex<Vec<(String, PathBuf, bool)>>,
     starts: Mutex<Vec<SessionStartRequest>>,
     prompts: Mutex<Vec<PromptRequest>>,
     steered: Mutex<Vec<String>>,
@@ -177,15 +178,23 @@ struct FakeClaude {
 impl AgentProvider for FakeClaude {
     fn descriptor(&self) -> AgentDescriptor {
         AgentDescriptor::new(AgentProviderId::from_static("claude"), "Claude", "Cl")
+            .with_account_method(factory_module_api::agent::AccountMethod::new(
+                "key",
+                factory_module_api::agent::LoginOwnership::Managed,
+                true,
+            ))
             .with_capabilities(self.capabilities.clone())
             .with_side_effects(self.side_effects.clone())
     }
 
     fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
-        Ok(AgentStatus::new(
-            InstallStatus::installed("1.0.0"),
-            AuthStatus::signed_in(),
-        ))
+        Ok(AgentStatus::new(InstallStatus::installed("1.0.0"), {
+            let mut status = AuthStatus::signed_in();
+            if let AuthStatus::SignedIn { method_id, .. } = &mut status {
+                *method_id = Some("key".into());
+            }
+            status
+        }))
     }
 
     fn open_session(
@@ -195,6 +204,13 @@ impl AgentProvider for FakeClaude {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         _cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        if let Some(account) = _ctx.account() {
+            lock(&self.rec.accounts).push((
+                account.id().into(),
+                _ctx.account_data_dir().unwrap(),
+                _ctx.automatic(),
+            ));
+        }
         let refused = self.open_check.as_ref().and_then(|check| check(&request));
         lock(&self.rec.starts).push(request);
         if let Some(err) = refused {
@@ -270,6 +286,7 @@ impl Module for FakeModule {
             "Fake Claude",
             "1.0.0",
         )
+        .with_capability(factory_module_api::Capability::Storage)
         .with_agent_provider(AgentProviderId::from_static("claude"))
     }
 
@@ -5960,3 +5977,79 @@ esac
 
 #[cfg(unix)]
 mod artifacts;
+
+#[test]
+fn concurrent_runs_keep_separate_logins_and_homes_on_each_dispatch() {
+    use factory_workflows::run_accounts::{RunAccount, RunAccounts};
+    let temp = tempfile::tempdir().unwrap();
+    let (host, rec) = fake_host(temp.path(), caps(), ends_well());
+    let provider = AgentProviderId::from_static("claude");
+    let work = "claude:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let make = |account: &str, name: &str, automatic: bool| {
+        let repo = temp.path().join(name);
+        init_repo(&repo);
+        let mut req = module_request(
+            &repo,
+            vec![
+                agent_step("work", "review", None, "Go", &[]),
+                agent_step("review", "done", None, "Review", &[]),
+            ],
+            temp.path().join(format!("rt-{name}")),
+            modules(&host),
+        );
+        req.run_id = name.into();
+        req.access = RunAccess::bound(RunAccounts {
+            default_provider: provider.clone(),
+            model_override: None,
+            agent_providers: BTreeMap::new(),
+            automatic,
+            agents: vec![StepAgent {
+                provider: provider.clone(),
+                model: None,
+            }],
+            original: [(
+                provider.clone(),
+                RunAccount {
+                    id: account.into(),
+                    name: name.into(),
+                },
+            )]
+            .into(),
+            changes: Vec::new(),
+            dispatches: Vec::new(),
+        });
+        req
+    };
+    let personal = make("claude", "Personal", false);
+    let office = make(work, "Work", true);
+    let run = |req: WorkflowRunRequest| {
+        let access = req.access.clone();
+        let events = run_with(req, |_, _| {});
+        assert_eq!(
+            run_finished(&events).0,
+            RunExecutionState::Succeeded,
+            "{events:?}"
+        );
+        let saved = access.snapshot().unwrap();
+        assert_eq!(saved.dispatches.len(), 2);
+        for attempt in &saved.dispatches {
+            assert_eq!(saved.selected(&provider), Some(&attempt.account));
+        }
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| run(personal));
+        s.spawn(|| run(office));
+    });
+    let accounts = lock(&rec.accounts);
+    assert_eq!(accounts.len(), 4);
+    let home = &accounts.iter().find(|(id, _, _)| id == "claude").unwrap().1;
+    assert_eq!(accounts.iter().filter(|(id, _, _)| id == work).count(), 2);
+    for (id, dir, automatic) in accounts.iter() {
+        assert_eq!(*automatic, id == work);
+        if id == work {
+            assert_eq!(*dir, home.join("accounts").join(work.replace(':', "-")));
+        } else {
+            assert_eq!(dir, home);
+        }
+    }
+}

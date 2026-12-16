@@ -608,6 +608,12 @@ impl<'a> Driver<'a> {
         self.session
             .execution
             .supplied_artifacts(&work.id, &files.supplied)?;
+        if work.src == "bruk.agent"
+            && let Some(accounts) = &mut self.host.accounts
+        {
+            let provider = recovery::dispatch_agent(env.request, &work)?.provider;
+            accounts.dispatched(index, &work.id.attempt, &provider)?;
+        }
         let id = self.journal.dispatch(
             &self.session,
             &self.host,
@@ -616,6 +622,15 @@ impl<'a> Driver<'a> {
             self.store,
             &self.batch,
         )?;
+        if work.src == "bruk.agent"
+            && let Some(dispatch) = self
+                .host
+                .accounts
+                .as_ref()
+                .and_then(|a| a.dispatches.last())
+        {
+            env.request.access.note_dispatch(dispatch);
+        }
         let operation = StepDispatch {
             id,
             module,

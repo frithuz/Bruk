@@ -9,12 +9,13 @@ pub fn agents(
         if job.src != "bruk.agent" {
             continue;
         }
-        let step = factory_workflows::run_hold::preflight_agent(
+        let mut step = factory_workflows::run_hold::preflight_agent(
             job.path.id().unwrap_or_default(),
             &job.title,
             job.input,
         )
         .ok_or_else(|| format!("Invalid agent arguments in {}", job.path))?;
+        request.access.bind_step(&mut step);
         let agent = agent_defaults(request)
             .agent_step(&step)
             .ok_or_else(|| format!("Unknown agent in {}", job.path))?;
@@ -90,8 +91,9 @@ impl Driver<'_> {
         if work.src != "bruk.agent" {
             return Ok(None);
         }
-        let step = dispatch::arguments::<AgentTaskStepDef>(work, &self.title(work))
+        let mut step = dispatch::arguments::<AgentTaskStepDef>(work, &self.title(work))
             .map_err(|e| e.to_string())?;
+        env.request.access.bind_step(&mut step);
         let blocked = agent_defaults(env.request)
             .agent_step(&step)
             .ok_or("Unknown agent")?;
@@ -104,6 +106,7 @@ impl Driver<'_> {
                 needs_sign_in: false,
                 cause: s.cause(),
             })
+            .or_else(|| env.request.access.hold_for(&blocked.agent))
             .or_else(|| {
                 env.request
                     .agent_modules

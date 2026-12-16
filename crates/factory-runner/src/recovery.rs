@@ -127,13 +127,17 @@ pub(crate) fn destination_for(
                 .ok_or("Reconnect the original issue source")?;
             Ok(destination.with_module(owner.module_id))
         }
-        "bruk.agent" => Destination::new(
-            work.input["provider"]
-                .as_str()
-                .unwrap_or(request.default_provider.as_str()),
-            &project,
-            &repository,
-        ),
+        "bruk.agent" => {
+            let agent = dispatch_agent(request, work)?;
+            let Some(accounts) = request.access.accounts() else {
+                return Destination::new(agent.provider.as_str(), &project, &repository);
+            };
+            let selected = accounts
+                .selected(&agent.provider)
+                .ok_or("Review the saved provider account.")?;
+            let scope = format!("{project}/{}", selected.id);
+            Destination::new(agent.provider.as_str(), &scope, &repository)
+        }
         _ => Destination::new(&work.src, &project, &repository),
     }
 }
@@ -408,4 +412,20 @@ fn history_json(events: Vec<RunnerEvent>) -> Result<Vec<String>, String> {
                 .map_err(|_| "Could not encode recovered step".into())
         })
         .collect()
+}
+
+pub(crate) fn dispatch_agent(
+    request: &WorkflowRunRequest,
+    work: &Work,
+) -> Result<factory_workflows::StepAgent, String> {
+    let mut step = factory_workflows::run_hold::preflight_agent(
+        &work.invoke_id,
+        &work.invoke_id,
+        work.input.clone(),
+    )
+    .ok_or("Cannot resolve agent step")?;
+    request.access.bind_step(&mut step);
+    crate::agent_defaults(request)
+        .agent_of(&step)
+        .ok_or_else(|| "Cannot resolve the agent definition".into())
 }

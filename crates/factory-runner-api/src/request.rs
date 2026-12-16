@@ -14,6 +14,7 @@ use factory_workflow_runtime::{
     checkpoint::HostState,
     journal::{Journal, Store},
 };
+use factory_workflows::run_accounts::{AccountDispatch, RunAccounts};
 use factory_workflows::{
     definitions::{BrukCatalog, WorkflowDef},
     frozen::Frozen,
@@ -54,24 +55,80 @@ impl AgentHold {
 /// while it goes (Bruk follows agents being added and removed, modules turned on and off, agents
 /// signing in and out, and the models they list). The run looks before each step.
 #[derive(Clone, Default)]
-pub struct RunAccess(Arc<Mutex<BTreeMap<StepAgent, AgentHold>>>);
+pub struct RunAccess {
+    holds: Arc<Mutex<BTreeMap<StepAgent, AgentHold>>>,
+    accounts: Option<Arc<RunAccounts>>,
+    // The journal owns the durable log. Mirror new dispatches for the live inspector.
+    dispatched: Arc<Mutex<Vec<AccountDispatch>>>,
+}
 
 impl RunAccess {
     pub fn new() -> Self {
         Self::default()
     }
 
+    pub fn bound(accounts: RunAccounts) -> Self {
+        Self {
+            accounts: Some(Arc::new(accounts)),
+            ..Self::default()
+        }
+    }
+
+    pub fn accounts(&self) -> Option<&RunAccounts> {
+        self.accounts.as_deref()
+    }
+
+    pub fn note_dispatch(&self, dispatch: &AccountDispatch) {
+        self.dispatched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(dispatch.clone());
+    }
+
+    pub fn snapshot(&self) -> Option<RunAccounts> {
+        let mut accounts = self.accounts()?.clone();
+        accounts.dispatches.extend(
+            self.dispatched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned(),
+        );
+        Some(accounts)
+    }
+
+    /// A bound desktop request never falls back to the host's legacy namespace.
+    pub fn bind_step(&self, step: &mut factory_workflows::AgentTaskStepDef) {
+        if step.provider.is_none()
+            && let Some(accounts) = self.accounts()
+            && let Some(reference) = &step.agent
+        {
+            step.provider = accounts.agent_providers.get(reference.trim()).cloned();
+        }
+    }
+
     /// Says which agents and models can't run a step now: any not in `holds` can.
     pub fn set(&self, holds: BTreeMap<StepAgent, AgentHold>) {
         *self
-            .0
+            .holds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = holds;
     }
 
     /// Why `agent` can't run a step now, if it can't.
     pub fn hold_for(&self, agent: &StepAgent) -> Option<AgentHold> {
-        self.0
+        if let Some(accounts) = self.accounts()
+            && (accounts.selected(&agent.provider).is_none() || !accounts.agents.contains(agent))
+        {
+            return Some(AgentHold {
+                cause: format!(
+                    "Review the account and model for {} before continuing.",
+                    agent.provider.as_str()
+                ),
+                needs_sign_in: false,
+            });
+        }
+        self.holds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(agent)
@@ -81,7 +138,11 @@ impl RunAccess {
 
 impl std::fmt::Debug for RunAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let holds = self.0.lock().map(|holds| holds.len()).unwrap_or_default();
+        let holds = self
+            .holds
+            .lock()
+            .map(|holds| holds.len())
+            .unwrap_or_default();
         f.debug_struct("RunAccess").field("holds", &holds).finish()
     }
 }
