@@ -2490,7 +2490,7 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
     use factory_module_api::issues::Issue;
 
     use crate::chats::access::SignInNeeded;
-    use crate::runs::held_back::{QueueWait, WorkflowHold, waiting_queue_workflows};
+    use crate::runs::held_back::{QueueWait, WorkflowHold, waiting_queue_items};
 
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("web");
@@ -2614,8 +2614,8 @@ states:
     s.settings
         .project_settings
         .insert("web".to_owned(), settings.clone());
-    let held = waiting_queue_workflows(&s.core, &s.settings, &s.workflows, &queue);
-    let review_key = ("Review it".to_owned(), factory_types::WorkKind::Issue);
+    let held = waiting_queue_items(&s.core, &s.settings, &s.workflows, &queue);
+    let review_key = github_issue(1);
     assert_eq!(held.len(), 1);
     assert!(matches!(held[&review_key], QueueWait::HeldBack(_)));
     assert_eq!(held[&review_key].label(), "Frozen");
@@ -2627,7 +2627,7 @@ states:
         s.core.workflow_hold(Some(&settings), &catalog, &review),
         None
     );
-    assert!(waiting_queue_workflows(&s.core, &s.settings, &s.workflows, &queue).is_empty());
+    assert!(waiting_queue_items(&s.core, &s.settings, &s.workflows, &queue).is_empty());
 
     // A workflow switched off keeps its issues waiting too, saying so.
     s.settings
@@ -2642,8 +2642,8 @@ states:
             summary: "1 step · Project".to_owned(),
             enabled: false,
         });
-    let waiting = waiting_queue_workflows(&s.core, &s.settings, &s.workflows, &queue);
-    let build_key = ("Build only".to_owned(), factory_types::WorkKind::Issue);
+    let waiting = waiting_queue_items(&s.core, &s.settings, &s.workflows, &queue);
+    let build_key = github_issue(2);
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[&build_key].label(), "Off");
     assert_eq!(
@@ -6622,7 +6622,7 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
     queue.start_issue(&github_issue(3)).unwrap();
     // Docs is switched off, so #2 waits.
     let waiting = BTreeMap::from([(
-        ("Docs".to_owned(), factory_types::WorkKind::Issue),
+        github_issue(2),
         crate::runs::held_back::QueueWait::SwitchedOff {
             workflow: "Docs".to_owned(),
         },
@@ -7529,8 +7529,240 @@ fn project_sources_round_trip_and_resolve_by_project_id() {
 }
 
 #[test]
+fn account_waits_follow_each_winning_intake_and_current_slot_availability() {
+    use crate::runs::held_back::waiting_queue_items;
+    use factory_module_api::{agent::LoginOwnership, issues::Issue};
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let mut s = state_for(&temp.path().join("factory.db"));
+    let dir = temp.path().join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("triage.yaml"),
+        r#"id: triage
+meta: {bruk: {name: Triage, inputs: {issue: {type: issue}}}}
+initial: plan
+states:
+  plan:
+    invoke: {id: plan, src: bruk.agent, input: {prompt: Plan}}
+"#,
+    )
+    .unwrap();
+    s.workflows
+        .catalogs
+        .insert("web".into(), BrukCatalog::load_for_project(temp.path()));
+    let provider = AgentProviderId::from_static("codex");
+    crate::agent_pages::set_module_agents(std::slice::from_ref(&provider), &[]);
+    let linked = s
+        .core
+        .preferences
+        .add_named_agent_account(&provider, "Linked")
+        .unwrap();
+    let work = s
+        .core
+        .preferences
+        .add_named_agent_account(&provider, "Work")
+        .unwrap();
+    let personal = s
+        .core
+        .preferences
+        .add_named_agent_account(&provider, "Personal")
+        .unwrap();
+    for (id, owner) in [
+        (&linked, LoginOwnership::Linked),
+        (&work, LoginOwnership::Managed),
+        (&personal, LoginOwnership::Managed),
+    ] {
+        s.core
+            .preferences
+            .update_account_catalog(id, owner, None, None);
+        s.core.preferences.agent_modules.record_check(
+            id,
+            AgentModuleCheck::Ready {
+                version: "1".into(),
+                account: None,
+                plan: None,
+            },
+        );
+    }
+    let mut settings = factory_config::ProjectSettings::empty("web", "/tmp/web", "main");
+    settings.default_provider = provider.clone();
+    settings.auto_start_matching_work = true;
+    settings.max_concurrent_runs = 1;
+    let mut other = issue_intake("triage", None);
+    other.name = "Work".into();
+    other.accounts.insert(provider.clone(), work.clone());
+    let first = issue_intake("triage", Some("personal"));
+    let id = first.id;
+    settings.intakes.add(first).unwrap();
+    settings.intakes.add(other).unwrap();
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.intakes = settings.intakes.clone();
+    queue.apply_issues(
+        "acme/web",
+        &[
+            Issue::new(1, "One", "")
+                .with_label("personal")
+                .with_author_trusted(true),
+            Issue::new(2, "Two", "").with_author_trusted(true),
+        ],
+    );
+    s.settings.project_settings.insert("web".into(), settings);
+    let held = waiting_queue_items(&s.core, &s.settings, &s.workflows, &queue);
+    assert_eq!(held.len(), 1);
+    assert!(held[&github_issue(1)].message().contains("Bruk-managed"));
+    assert!(!held[&github_issue(1)].blocks_manual());
+    let settings = s.settings.project_settings.get_mut("web").unwrap();
+    assert_eq!(
+        take_matching_work(&mut queue, settings, &held, None),
+        [github_issue(2)]
+    );
+    assert_eq!(queue.work_item(&github_issue(1)).unwrap().run_number, None);
+    assert_eq!(
+        queue.work_item(&github_issue(1)).unwrap().intake_id,
+        Some(id)
+    );
+    assert_eq!(queue.busy_slots(), 1);
+    settings
+        .account_defaults
+        .insert(provider.clone(), personal.clone());
+    let waiting = waiting_queue_items(&s.core, &s.settings, &s.workflows, &queue);
+    assert!(waiting.is_empty());
+    let settings = &s.settings.project_settings["web"];
+    assert!(take_matching_work(&mut queue, settings, &waiting, None).is_empty());
+    let number = queue
+        .work_item(&github_issue(2))
+        .unwrap()
+        .run_number
+        .unwrap();
+    assert!(queue.finish_item_run(&github_issue(2), number, QueueRunOutcome::Succeeded));
+    let updated = s.settings.project_settings.get_mut("web").unwrap();
+    updated
+        .approved_accounts
+        .insert(provider.clone(), [work.clone()].into());
+    let waiting = waiting_queue_items(&s.core, &s.settings, &s.workflows, &queue);
+    assert!(waiting[&github_issue(1)].message().contains("approved"));
+    let updated = s.settings.project_settings.get_mut("web").unwrap();
+    updated
+        .intakes
+        .edit(id, |row| {
+            row.accounts.insert(provider.clone(), work.clone());
+        })
+        .unwrap();
+    let waiting = waiting_queue_items(&s.core, &s.settings, &s.workflows, &queue);
+    assert!(waiting.is_empty());
+    let settings = &s.settings.project_settings["web"];
+    assert_eq!(
+        take_matching_work(&mut queue, settings, &waiting, None),
+        [github_issue(1)]
+    );
+    assert_eq!(settings.intakes.get(id).unwrap().failure_streak, 0);
+}
+
+#[test]
+fn account_confirmations_recheck_defaults_and_keep_overrides_for_one_launch() {
+    use crate::manual_start::{Target, request};
+    use factory_module_api::issues::Issue;
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("run.yaml"),
+        r#"id: run
+meta: {bruk: {name: Run, inputs: {issue: {type: issue}}}}
+initial: plan
+states:
+  plan:
+    invoke: {id: plan, src: bruk.agent, input: {prompt: Plan}}
+"#,
+    )
+    .unwrap();
+    let path = temp.path().join("factory.db");
+    let provider = factory_types::default_provider();
+    let mut s = state_for(&path);
+    let home = s
+        .core
+        .preferences
+        .add_named_agent_account(&provider, "Personal")
+        .unwrap();
+    let work = s
+        .core
+        .preferences
+        .add_named_agent_account(&provider, "Work")
+        .unwrap();
+    let mut intake = issue_intake("run", None);
+    intake.accounts.insert(provider.clone(), work.clone());
+    let id = intake.id;
+    update_app_state(|app| {
+        app.set(s);
+        assert!(app.register_project_with_branch("web", temp.path().to_str().unwrap(), "main"));
+        let settings = app.settings.project_settings.get_mut("web").unwrap();
+        settings.intakes.add(intake).unwrap();
+        let queue = app.queues.work_queues.get_mut("web").unwrap();
+        queue.intakes = settings.intakes.clone();
+        queue.apply_issues("web", &[Issue::new(1, "One", "").with_author_trusted(true)]);
+    });
+    crate::agent_pages::set_module_agents(std::slice::from_ref(&provider), &[]);
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let open = || {
+        let captured = started.clone();
+        request(
+            "web".into(),
+            vec![github_issue(1)],
+            Target::Queue(github_issue(1)),
+            BTreeMap::new(),
+            move |_, choices| captured.borrow_mut().push(choices),
+        );
+    };
+    open();
+    assert_eq!(crate::manual_account_rows()[0].id.as_ref(), Some(&work));
+    crate::set_manual_account(&provider, Some(&home));
+    crate::cancel_manual_start();
+    assert!(started.borrow().is_empty());
+    open();
+    assert_eq!(crate::manual_account_rows()[0].id.as_ref(), Some(&work));
+    crate::set_manual_account(&provider, Some(&home));
+    crate::confirm_manual_start();
+    assert_eq!(started.borrow()[0][&provider], home);
+    assert_eq!(
+        crate::active_project_settings()
+            .intakes
+            .get(id)
+            .unwrap()
+            .accounts[&provider],
+        work
+    );
+    open();
+    update_app_state(|app| {
+        app.settings
+            .project_settings
+            .get_mut("web")
+            .unwrap()
+            .intakes
+            .edit(id, |r| r.accounts.clear())
+            .unwrap();
+    });
+    crate::confirm_manual_start();
+    assert_eq!(crate::manual_account_rows()[0].id.as_ref(), Some(&home));
+    assert_eq!(started.borrow().len(), 1);
+    crate::toggle_project_account_restriction(&provider);
+    crate::toggle_project_account_approval(&provider, &work);
+    crate::confirm_manual_start();
+    assert!(crate::manual_account_rows()[0].problem.is_some());
+    assert_eq!(started.borrow().len(), 1);
+    crate::set_manual_account(&provider, Some(&work));
+    crate::confirm_manual_start();
+    assert_eq!(started.borrow()[1][&provider], work);
+    assert_eq!(crate::active_work_queue().busy_slots(), 0);
+}
+
+#[test]
 fn intake_waits_are_specific_to_both_workflow_and_work_kind() {
-    use crate::runs::held_back::waiting_queue_workflows;
+    use crate::runs::held_back::waiting_queue_items;
     use factory_module_api::issues::{Issue, IssueList, PullRequest};
     use factory_types::WorkKind;
 
@@ -7573,10 +7805,13 @@ fn intake_waits_are_specific_to_both_workflow_and_work_kind() {
             "web".into(),
             factory_workflows::BrukCatalog::load_for_project(temp.path()),
         );
-        let waits = waiting_queue_workflows(&state.core, &state.settings, &state.workflows, &queue);
+        let waits = waiting_queue_items(&state.core, &state.settings, &state.workflows, &queue);
         assert_eq!(waits.len(), 1);
         assert!(
-            waits[&("build".into(), rejected)]
+            waits[&factory_types::WorkKey {
+                kind: rejected,
+                ..github_issue(1)
+            }]
                 .message()
                 .contains(rejected.as_str())
         );

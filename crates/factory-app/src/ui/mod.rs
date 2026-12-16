@@ -1143,7 +1143,12 @@ fn status_banner() -> impl IntoElement {
 }
 
 fn manual_start_dialog() -> impl IntoElement {
-    let title = "Run work from an untrusted author?";
+    let untrusted = store::manual_start_warning().is_some_and(|message| !message.is_empty());
+    let title = if untrusted {
+        "Run work from an untrusted author?"
+    } else {
+        "Review accounts"
+    };
     let panel = view()
         .test_id("manual-start-dialog")
         .w(px(440.0))
@@ -1152,16 +1157,33 @@ fn manual_start_dialog() -> impl IntoElement {
         .rounded(px(12.0))
         .bg(palette::card_bg())
         .child(text(title).font_weight(FontWeight::SEMIBOLD).text_color(palette::text_primary()))
-        .child(scroll().max_h(px(180.0)).child(
-            text(|| store::manual_start_warning().unwrap_or_default())
-                .text_size(px(13.0))
-                .text_color(palette::text_primary())
-        ))
-        .child(text("The workflow may act on instructions from this author. Only continue if you’ve reviewed the work. This allows one run and leaves trust settings unchanged.")
-            .text_size(px(13.0)).text_color(palette::text_secondary()))
+        .child(scroll().max_h(px(360.0)).child(dynamic(move || {
+            let mut body = view().gap(px(10.0));
+            if untrusted {
+                body = body.child(text(store::manual_start_warning().unwrap_or_default())
+                    .text_size(px(13.0)).text_color(palette::text_primary()))
+                    .child(text("The workflow may act on instructions from this author. Only continue if you’ve reviewed the work. This allows one run and leaves trust settings unchanged.")
+                    .text_size(px(13.0)).text_color(palette::text_secondary()));
+            }
+            let rows = store::manual_account_rows();
+            if !rows.is_empty() {
+                body = body.child(text(store::manual_start_summary()).text_size(px(13.0)).text_color(palette::text_secondary()));
+            }
+            for row in rows {
+                body = body.child(factory_ui_common::accounts::account_picker(
+                    "manual", row, false, store::set_manual_account,
+                ));
+            }
+            body
+        })))
         .child(view().flex_row().justify_end().gap(px(8.0))
             .child(secondary_button("Cancel", store::cancel_manual_start))
-            .child(primary_button("Run Once", store::confirm_manual_start)));
+            .child(dynamic(|| {
+                if store::manual_account_rows().iter().any(|row| row.problem.is_some()) {
+                    return text("Review account setup").text_size(px(12.0)).text_color(palette::warning_text()).into_element();
+                }
+                primary_button("Run Once", store::confirm_manual_start).into_element()
+            })));
     nsh_base::dialog()
         .label(title)
         .animation(nsh_core::ModalAnimation::None)

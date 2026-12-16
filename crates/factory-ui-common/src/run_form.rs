@@ -41,7 +41,7 @@ pub fn run_form_card(
         );
     if inputs.is_empty() {
         card = card.child(
-            text("It has no inputs: Start runs it as it is.")
+            text("No inputs required.")
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
         );
@@ -54,6 +54,19 @@ pub fn run_form_card(
         });
     }
 
+    let account_id = workflow_id.to_owned();
+    card = card.child(dynamic(move || {
+        let mut block = view().gap(px(8.0));
+        for row in store::run_form_account_rows(&account_id) {
+            block = block.child(crate::accounts::account_picker(
+                prefix,
+                row,
+                false,
+                store::set_run_form_account,
+            ));
+        }
+        block
+    }));
     let missing_id = workflow_id.to_owned();
     let start_id = workflow_id.to_owned();
     let ready_id = workflow_id.to_owned();
@@ -96,7 +109,13 @@ pub fn run_form_card(
                 button()
                     .test_id(&format!("{prefix}-run-start"))
                     .accessibility_label("Start")
-                    .disabled(move || blocked || !store::run_form_missing(&ready_id).is_empty())
+                    .disabled(move || {
+                        blocked
+                            || !store::run_form_missing(&ready_id).is_empty()
+                            || store::run_form_account_rows(&ready_id)
+                                .iter()
+                                .any(|row| row.problem.is_some())
+                    })
                     .disabled_style(|s| s.opacity(0.45))
                     .on_press(move || {
                         // What was given stays when the run doesn't start. A run that starts

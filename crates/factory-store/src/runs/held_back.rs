@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use factory_config::ProjectSettings;
-use factory_github::{ProjectWorkQueue, WorkQueueStage};
+use factory_github::{ProjectWorkQueue, WorkQueueItem, WorkQueueStage};
 use factory_types::{AgentProviderId, ProjectId, WorkKey, WorkKind, default_provider};
 use factory_workflows::{
     BrukCatalog, RunExecutionState, StepAgentDefaults, WorkflowDef, case_agent_steps,
@@ -30,6 +30,7 @@ use factory_workflows::{
 };
 use nsh_core::prelude::*;
 
+use crate::accounts::{self, AccountChoices, AccountRow};
 use crate::chats::access::{ChatLock, ChatLockAction, FrozenChat, SignInNeeded};
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::runs::spawn::{incompatible_message, switched_off_message, workflow_switched_off};
@@ -82,6 +83,9 @@ impl WorkflowHold {
             }
             ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
                 "This workflow runs once it offers the model again, or with a model it offers."
+            }
+            ChatLock::Frozen(FrozenChat::UnavailableAccount { .. }) => {
+                "Choose an approved account or repair it in Settings › Providers."
             }
             // Only a chat is saved with an agent id Bruk can't read.
             ChatLock::Frozen(FrozenChat::UnreadableAgent { .. }) => {
@@ -169,6 +173,10 @@ pub enum QueueWait {
         kind: WorkKind,
         reason: String,
     },
+    /// An intake selection or automatic-login policy needs attention.
+    Account {
+        reason: String,
+    },
     /// Its workflow is held back.
     HeldBack(WorkflowHold),
 }
@@ -188,6 +196,7 @@ impl QueueWait {
                 kind: WorkKind::PullRequest,
                 ..
             } => "Can't take pull requests",
+            Self::Account { .. } => "Account setup",
             Self::HeldBack(hold) => hold.label(),
         }
     }
@@ -202,8 +211,14 @@ impl QueueWait {
                 kind,
                 reason,
             } => incompatible_message(workflow, *kind, reason),
+            Self::Account { reason, .. } => reason.clone(),
             Self::HeldBack(hold) => hold.refusal(),
         }
+    }
+
+    /// A one-off manual choice can override intake preferences, but never project restrictions.
+    pub fn blocks_manual(&self) -> bool {
+        !matches!(self, Self::Account { .. })
     }
 
     /// Why its workflow is held back, when that's why.
@@ -240,15 +255,63 @@ impl Core {
         catalog: &BrukCatalog,
         workflow: &WorkflowDef,
     ) -> Option<WorkflowHold> {
+        let rows = self.workflow_accounts(
+            settings,
+            catalog,
+            workflow,
+            &AccountChoices::new(),
+            None,
+            false,
+        );
+        // Opening Run… is how a person repairs a bad inherited choice for this
+        // run. The form revalidates the actual selection before enabling Start.
+        let blocked = rows
+            .iter()
+            .find(|row| row.problem.is_some() && !has_alternative(row))?;
+        self.account_hold(settings, catalog, workflow, blocked)
+    }
+
+    fn account_hold(
+        &self,
+        settings: Option<&ProjectSettings>,
+        catalog: &BrukCatalog,
+        workflow: &WorkflowDef,
+        blocked: &AccountRow,
+    ) -> Option<WorkflowHold> {
         let provider = settings.map_or_else(default_provider, |s| s.default_provider.clone());
         let defaults = step_agent_defaults(catalog, settings, &provider);
-
         let steps = definite_agent_steps_from_start(workflow, defaults);
-        let (step, lock) = self.first_locked_step(&steps)?;
+        let problem = blocked.problem.as_ref()?;
+        let mut title = None;
+        let mut lock = None;
+        for step in steps
+            .iter()
+            .filter(|step| step.agent.provider == blocked.provider)
+        {
+            title.get_or_insert(step.title.clone());
+            let cause = match blocked.id.as_deref() {
+                Some(id) => {
+                    self.account_lock(&blocked.provider, id, step.agent.model.as_deref(), true)
+                }
+                None => Some(ChatLock::Frozen(FrozenChat::NotAdded(
+                    blocked.provider.clone(),
+                ))),
+            };
+            if let Some(cause) = cause {
+                title = Some(step.title.clone());
+                lock = Some(cause);
+                break;
+            }
+        }
         Some(WorkflowHold {
             workflow_name: workflow.name.clone(),
-            step: step.title,
-            lock,
+            step: title.unwrap_or_else(|| blocked.name.clone()),
+            lock: lock.unwrap_or_else(|| {
+                ChatLock::Frozen(FrozenChat::UnavailableAccount {
+                    provider: blocked.provider.clone(),
+                    reason: problem.trim_end_matches('.').to_owned(),
+                })
+            }),
         })
     }
 
@@ -261,13 +324,38 @@ impl Core {
         catalog: &BrukCatalog,
         workflow: &WorkflowDef,
     ) -> Vec<BranchHold> {
+        self.branch_holds_for_accounts(settings, catalog, workflow, None)
+    }
+
+    fn branch_holds_for_accounts(
+        &self,
+        settings: Option<&ProjectSettings>,
+        catalog: &BrukCatalog,
+        workflow: &WorkflowDef,
+        intake: Option<&AccountChoices>,
+    ) -> Vec<BranchHold> {
         let provider = settings.map_or_else(default_provider, |s| s.default_provider.clone());
         let defaults = step_agent_defaults(catalog, settings, &provider);
 
         case_agent_steps(workflow, defaults)
             .into_iter()
             .filter_map(|step| {
-                let lock = self.chat_lock(&step.agent.provider, step.agent.model.as_deref())?;
+                let provider = &step.agent.provider;
+                let (id, _) = accounts::selection(
+                    &self.preferences,
+                    settings,
+                    provider,
+                    None,
+                    intake
+                        .and_then(|choices| choices.get(provider))
+                        .map(String::as_str),
+                );
+                let lock = match id {
+                    Some(id) => {
+                        self.account_lock(provider, &id, step.agent.model.as_deref(), true)?
+                    }
+                    None => ChatLock::Frozen(FrozenChat::NotAdded(provider.clone())),
+                };
                 Some(BranchHold {
                     step: step.title,
                     lock,
@@ -346,12 +434,24 @@ pub fn work_queue_item_branch_holds(key: &WorkKey) -> Vec<BranchHold> {
                     else {
                         return Vec::new();
                     };
-                    project_workflow_branch_holds(
-                        core,
+                    if core.demo_mode {
+                        return Vec::new();
+                    }
+                    let Some(catalog) = workflows.catalogs.get(&project) else {
+                        return Vec::new();
+                    };
+                    let Some(workflow) =
+                        catalog.resolve_workflow_by_id_or_name(&item.workflow_name)
+                    else {
+                        return Vec::new();
+                    };
+                    let settings = settings.project_settings.get(&project);
+                    let intake = item.intake_id.and_then(|id| settings?.intakes.get(id));
+                    core.branch_holds_for_accounts(
                         settings,
-                        workflows,
-                        &project,
-                        &item.workflow_name,
+                        catalog,
+                        workflow,
+                        intake.map(|row| &row.accounts),
                     )
                 })
             })
@@ -381,25 +481,34 @@ pub(crate) fn project_workflow_hold(
     )
 }
 
-/// Why an issue of project `project_name` waiting for the workflow `workflow` (its id or its
-/// name) doesn't start, if it doesn't: the workflow is switched off, an issue can't run it, or
-/// it's held back, in that order. `None` too while the project's workflows aren't loaded, or it
-/// has no such workflow (starting it says so), and in demo mode, which starts no real runs.
-pub(crate) fn project_queue_wait(
+fn has_alternative(row: &AccountRow) -> bool {
+    row.options
+        .iter()
+        .any(|(id, _)| Some(id) != row.id.as_ref())
+}
+
+/// A hold belongs to a work item, not a workflow. Even two issues from the
+/// same tracker can reach the same workflow through different intakes.
+fn project_queue_wait(
     core: &Core,
     settings: &ProjectSettingsState,
     workflows: &Workflows,
     project_name: &str,
-    workflow: &str,
-    kind: WorkKind,
+    item: &WorkQueueItem,
+    manual: Option<&AccountChoices>,
 ) -> Option<QueueWait> {
     if core.demo_mode {
         return None;
     }
+    let kind = item.work_key.kind;
+    let project = settings.project_settings.get(project_name);
+    let intake = item.intake_id.and_then(|id| project?.intakes.get(id));
+    let automatic = manual.is_none()
+        && project.is_some_and(ProjectSettings::starts_matching_work_automatically)
+        && intake.is_some_and(|row| row.enabled && !row.suspended);
     let catalog = workflows.catalogs.get(project_name)?;
-    let workflow = catalog.resolve_workflow_by_id_or_name(workflow)?;
-    let project_settings = settings.project_settings.get(project_name);
-    if workflow_switched_off(project_settings, workflow) {
+    let workflow = catalog.resolve_workflow_by_id_or_name(&item.workflow_name)?;
+    if workflow_switched_off(project, workflow) {
         return Some(if workflow.draft {
             QueueWait::Draft {
                 workflow: workflow.name.clone(),
@@ -417,45 +526,75 @@ pub(crate) fn project_queue_wait(
             reason,
         });
     }
-    core.workflow_hold(project_settings, catalog, workflow)
-        .map(QueueWait::HeldBack)
+    let rows = core.workflow_accounts(
+        project,
+        catalog,
+        workflow,
+        manual.unwrap_or(&AccountChoices::new()),
+        intake.map(|row| &row.accounts),
+        automatic,
+    );
+    let blocked = rows.iter().find(|row| row.problem.is_some())?;
+    let manual_rows = if automatic {
+        core.workflow_accounts(
+            project,
+            catalog,
+            workflow,
+            &AccountChoices::new(),
+            intake.map(|row| &row.accounts),
+            false,
+        )
+    } else {
+        rows.clone()
+    };
+    if let Some(required) = manual_rows
+        .iter()
+        .find(|row| row.problem.is_some() && !has_alternative(row))
+    {
+        return core
+            .account_hold(project, catalog, workflow, required)
+            .map(QueueWait::HeldBack);
+    }
+    Some(QueueWait::Account {
+        reason: format!(
+            "{} Use Start Now to review accounts for this run.",
+            blocked.problem.as_deref()?
+        ),
+    })
 }
 
-/// Why an issue of project `project_name` waiting for the workflow `workflow` doesn't start, if
-/// it doesn't, read untracked: for what starts runs.
 pub(crate) fn queue_wait_untracked(
     project_name: &str,
-    workflow: &str,
-    kind: WorkKind,
+    item: &WorkQueueItem,
+    manual: &AccountChoices,
 ) -> Option<QueueWait> {
     core().with_untracked(|core| {
         project_settings().with_untracked(|settings| {
             workflows().with_untracked(|workflows| {
-                project_queue_wait(core, settings, workflows, project_name, workflow, kind)
+                project_queue_wait(core, settings, workflows, project_name, item, Some(manual))
             })
         })
     })
 }
 
-/// The workflows of `queue`'s items waiting in Ready for agents that their issues can't start,
-/// by name, with why.
-pub(crate) fn waiting_queue_workflows(
+pub(crate) fn waiting_queue_items(
     core: &Core,
     settings: &ProjectSettingsState,
     workflows: &Workflows,
     queue: &ProjectWorkQueue,
-) -> BTreeMap<(String, WorkKind), QueueWait> {
-    let names: BTreeSet<(&str, WorkKind)> = queue
+) -> BTreeMap<WorkKey, QueueWait> {
+    // Freeze each distinct workflow and intake only once per pass. The
+    // queue still checks author, suspension and completion for every item.
+    let mut evaluated = BTreeMap::new();
+    queue
         .items_in_stage(WorkQueueStage::ReadyForAgents)
         .into_iter()
-        .map(|item| (item.workflow_name.as_str(), item.work_key.kind))
-        .collect();
-    names
-        .into_iter()
-        .filter_map(|(name, kind)| {
-            let wait =
-                project_queue_wait(core, settings, workflows, &queue.project_name, name, kind)?;
-            Some(((name.to_owned(), kind), wait))
+        .filter_map(|item| {
+            let key = (&item.workflow_name, item.work_key.kind, item.intake_id);
+            let wait = evaluated.entry(key).or_insert_with(|| {
+                project_queue_wait(core, settings, workflows, &queue.project_name, item, None)
+            });
+            Some((item.work_key.clone(), wait.clone()?))
         })
         .collect()
 }
@@ -499,14 +638,7 @@ pub fn work_queue_item_wait(key: &WorkKey) -> Option<QueueWait> {
                     if item.stage != WorkQueueStage::ReadyForAgents {
                         return None;
                     }
-                    project_queue_wait(
-                        core,
-                        settings,
-                        workflows,
-                        &project,
-                        &item.workflow_name,
-                        item.work_key.kind,
-                    )
+                    project_queue_wait(core, settings, workflows, &project, item, None)
                 })
             })
         })
@@ -525,14 +657,13 @@ pub fn project_auto_starts_work(project_id: ProjectId) -> bool {
     })
 }
 
-/// The workflows whose work queue items wait for them (switched off, not for issues or held
-/// back), by project, in the projects that start matching work by themselves.
+/// The individual items waiting for workflow or account setup, by project.
 fn held_back_auto_started_work(
     core: &Core,
     settings: &ProjectSettingsState,
     workflows: &Workflows,
     queues: &Queues,
-) -> BTreeMap<String, BTreeSet<(String, WorkKind)>> {
+) -> BTreeMap<String, BTreeSet<WorkKey>> {
     if core.demo_mode {
         return BTreeMap::new();
     }
@@ -546,17 +677,16 @@ fn held_back_auto_started_work(
                 .is_some_and(|ps| ps.auto_start_matching_work && !ps.archived)
         })
         .filter_map(|(name, queue)| {
-            let held: BTreeSet<(String, WorkKind)> =
-                waiting_queue_workflows(core, settings, workflows, queue)
-                    .into_keys()
-                    .collect();
+            let held: BTreeSet<WorkKey> = waiting_queue_items(core, settings, workflows, queue)
+                .into_keys()
+                .collect();
             (!held.is_empty()).then(|| (name.clone(), held))
         })
         .collect()
 }
 
 #[derive(Clone, Default)]
-struct HeldBack(BTreeMap<String, BTreeSet<(String, WorkKind)>>);
+struct HeldBack(BTreeMap<String, BTreeSet<WorkKey>>);
 
 /// Recompute why the project's work waits without treating a file change
 /// as a request to start it. Call inside the batch that changes the catalog.

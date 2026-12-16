@@ -14,10 +14,11 @@ use factory_types::{ProjectId, WorkKey, WorkKind};
 use factory_workflows::ProjectWorkflowsOverview;
 use nsh_core::prelude::*;
 
+use crate::accounts::AccountChoices;
 use crate::inbox::inbox;
 use crate::inbox::setup::close_notifications;
 use crate::project_settings::{ProjectSettingsState, project_settings};
-use crate::runs::held_back::{QueueWait, queue_wait_untracked, waiting_queue_workflows};
+use crate::runs::held_back::{QueueWait, queue_wait_untracked, waiting_queue_items};
 use crate::runs::registry::runner_registry;
 use crate::runs::spawn::{RunInputs, spawn_real_workflow_run};
 use crate::shell::{ActiveView, set_status_message, shell};
@@ -62,7 +63,7 @@ impl Queues {
             return Vec::new();
         };
         let waiting = workflows()
-            .with_untracked(|workflows| waiting_queue_workflows(core, settings, workflows, queue));
+            .with_untracked(|workflows| waiting_queue_items(core, settings, workflows, queue));
         take_matching_work(queue, project, &waiting, passing_over)
     }
 
@@ -270,9 +271,15 @@ pub fn start_work_queue_issue(key: &WorkKey) {
 
 fn request_start(key: WorkKey, next: bool) {
     let project = core().with_untracked(|core| core.selected_project_name());
-    crate::manual_start::request(project, vec![key.clone()], false, move |_| {
-        start_selected_issue(&key, next);
-    });
+    crate::manual_start::request(
+        project,
+        vec![key.clone()],
+        crate::manual_start::Target::Queue(key.clone()),
+        AccountChoices::new(),
+        move |_, accounts| {
+            start_selected_issue(&key, next, accounts);
+        },
+    );
 }
 
 fn log_action(action: &'static str, project: &str, key: &WorkKey, reason: &'static str) {
@@ -281,7 +288,7 @@ fn log_action(action: &'static str, project: &str, key: &WorkKey, reason: &'stat
         key.source_id.as_str().escape_debug(), key.kind.as_str(), key.number);
 }
 
-fn start_selected_issue(key: &WorkKey, next: bool) {
+fn start_selected_issue(key: &WorkKey, next: bool, accounts: AccountChoices) {
     if crate::pause::refuse_start() {
         return;
     }
@@ -301,9 +308,7 @@ fn start_selected_issue(key: &WorkKey, next: bool) {
                             .get(&name)
                             .and_then(|queue| queue.work_item(key))
                             .filter(|item| item.stage == WorkQueueStage::ReadyForAgents)
-                            .and_then(|item| {
-                                queue_wait_untracked(&name, &item.workflow_name, item.work_key.kind)
-                            })
+                            .and_then(|item| queue_wait_untracked(&name, item, &accounts))
                     {
                         log_action(action, &name, key, wait.label());
                         let issue = queues.work_queues.get(&name).map_or_else(
@@ -352,12 +357,12 @@ fn start_selected_issue(key: &WorkKey, next: bool) {
         })
     });
     if let Some(project_name) = real_run {
-        start_queue_item_run(&project_name, key, QueueStart::Manual);
+        start_queue_item_run(&project_name, key, QueueStart::Manual(accounts));
     }
 }
 
 enum QueueStart {
-    Manual,
+    Manual(AccountChoices),
     Automatic,
 }
 
@@ -368,7 +373,7 @@ enum QueueStart {
 /// holding a slot with nothing running; when its workflow is switched off, can't take issues or
 /// is held back (BRUK-106), it goes back to wait in Ready for agents.
 fn start_queue_item_run(project_name: &str, key: &WorkKey, trigger: QueueStart) {
-    let announce = matches!(trigger, QueueStart::Manual);
+    let announce = matches!(trigger, QueueStart::Manual(_));
     let assignment = queues().with_untracked(|s| {
         s.work_queues
             .get(project_name)?
@@ -391,13 +396,19 @@ fn start_queue_item_run(project_name: &str, key: &WorkKey, trigger: QueueStart) 
     let result = spawn_real_workflow_run(
         project_name,
         &workflow_name,
-        match trigger {
-            QueueStart::Manual => RunInputs::Issue(key.clone(), checkout_retry.unwrap_or_default()),
+        match &trigger {
+            QueueStart::Manual(_) => {
+                RunInputs::Issue(key.clone(), checkout_retry.unwrap_or_default())
+            }
             QueueStart::Automatic => {
                 RunInputs::Intake(key.clone(), checkout_retry.unwrap_or_default(), intake_id)
             }
         },
         false,
+        match trigger {
+            QueueStart::Manual(accounts) => accounts,
+            QueueStart::Automatic => AccountChoices::new(),
+        },
     );
     batch(|| {
         core().with_untracked(|core| {
@@ -456,7 +467,7 @@ fn start_queue_item_run(project_name: &str, key: &WorkKey, trigger: QueueStart) 
 pub(crate) fn take_matching_work(
     queue: &mut ProjectWorkQueue,
     settings: &ProjectSettings,
-    waiting: &BTreeMap<(String, WorkKind), QueueWait>,
+    waiting: &BTreeMap<WorkKey, QueueWait>,
     passing_over: Option<&WorkKey>,
 ) -> Vec<WorkKey> {
     if !settings.starts_matching_work_automatically() {
@@ -481,7 +492,7 @@ pub(crate) fn take_matching_work(
                 return false;
             }
             let reason = waiting
-                .get(&(item.workflow_name.clone(), key.kind))
+                .get(key)
                 .map(QueueWait::label)
                 .or_else(|| queue.automatic_start_blocker(item))
                 .or_else(|| {
@@ -542,17 +553,19 @@ pub fn start_next_queued_issue() {
         } else {
             project_settings().with_untracked(|settings| {
                 workflows().with_untracked(|workflows| {
-                    waiting_queue_workflows(core, settings, workflows, &queue)
+                    waiting_queue_items(core, settings, workflows, &queue)
                 })
             })
         };
         queue
             .next_queued_where(|item| {
-                !held.contains_key(&(item.workflow_name.clone(), item.work_key.kind))
+                !held
+                    .get(&item.work_key)
+                    .is_some_and(QueueWait::blocks_manual)
             })
             .ok_or_else(|| {
                 if let Some(item) = queue.items_in_stage(WorkQueueStage::ReadyForAgents).first()
-                    && let Some(wait) = held.get(&(item.workflow_name.clone(), item.work_key.kind))
+                    && let Some(wait) = held.get(&item.work_key)
                 {
                     log_action("start_next", &name, &item.work_key, wait.label());
                     format!("No queued issue can start: {}", wait.message())

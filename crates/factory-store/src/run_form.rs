@@ -15,6 +15,7 @@ use factory_types::WorkKey;
 use factory_workflows::{WorkflowInputSpec, WorkflowOverviewEntry};
 use nsh_core::prelude::*;
 
+use crate::accounts::{AccountChoices, AccountRow, workflow_accounts};
 use crate::project_settings::project_settings;
 use crate::runs::spawn::{
     NotStarted, RunInputs, RunValue, spawn_real_workflow_run, switched_off_message,
@@ -36,6 +37,7 @@ pub(crate) struct RunForm {
     pub(crate) project: String,
     pub(crate) workflow_id: String,
     pub(crate) values: BTreeMap<String, RunValue>,
+    accounts: AccountChoices,
     /// What each issue input's pick is narrowed to, by input name.
     pub(crate) issue_searches: BTreeMap<String, String>,
 }
@@ -57,6 +59,7 @@ pub(crate) fn reset_run_form(project: &str, workflow_id: &str, inputs: &[Workflo
         project: project.to_owned(),
         workflow_id: workflow_id.to_owned(),
         values,
+        accounts: AccountChoices::new(),
         issue_searches: BTreeMap::new(),
     });
 }
@@ -79,6 +82,26 @@ pub fn run_form_inputs(workflow_id: &str) -> Vec<WorkflowInputSpec> {
             .map(|entry| entry.inputs)
             .unwrap_or_default()
     })
+}
+
+pub fn run_form_account_rows(workflow_id: &str) -> Vec<AccountRow> {
+    let settings = crate::active_project_settings();
+    run_form().with(|form| {
+        if settings.project_name != form.project || form.workflow_id != workflow_id {
+            return Vec::new();
+        }
+        workflow_accounts(&settings, workflow_id, &form.accounts, None, false)
+    })
+}
+
+pub fn set_run_form_account(provider: &factory_types::AgentProviderId, id: Option<&str>) {
+    run_form().update(|form| {
+        if let Some(id) = id {
+            form.accounts.insert(provider.clone(), id.to_owned());
+        } else {
+            form.accounts.remove(provider);
+        }
+    });
 }
 
 pub fn run_form_value(name: &str) -> String {
@@ -247,7 +270,14 @@ pub(crate) fn entry_blocked_message(entry: &WorkflowOverviewEntry) -> String {
 pub fn start_run_from_form(workflow_id: &str) -> bool {
     let (project, demo) =
         core().with_untracked(|core| (core.selected_project_name(), core.demo_mode));
-    let values = run_form().with_untracked(|form| form.values_for(&project, workflow_id));
+    let (values, accounts) = run_form().with_untracked(|form| {
+        let accounts = if form.project == project && form.workflow_id == workflow_id {
+            form.accounts.clone()
+        } else {
+            AccountChoices::new()
+        };
+        (form.values_for(&project, workflow_id), accounts)
+    });
     let keys = values
         .values()
         .filter_map(|value| match value {
@@ -256,18 +286,31 @@ pub fn start_run_from_form(workflow_id: &str) -> bool {
         })
         .collect();
     let workflow = workflow_id.to_owned();
-    crate::manual_start::request(project, keys, false, move |project| {
-        let workflow_id = workflow.as_str();
-        let started = if demo {
-            start_demo_run(workflow_id, &values)
-        } else {
-            spawn_real_workflow_run(project, workflow_id, RunInputs::Given(values), true).is_ok()
-        };
-        if started {
-            close_run_forms();
-        }
-        started
-    })
+    crate::manual_start::request(
+        project,
+        keys,
+        crate::manual_start::Target::Form(workflow.clone()),
+        accounts,
+        move |project, accounts| {
+            let workflow_id = workflow.as_str();
+            let started = if demo {
+                start_demo_run(workflow_id, &values)
+            } else {
+                spawn_real_workflow_run(
+                    project,
+                    workflow_id,
+                    RunInputs::Given(values),
+                    true,
+                    accounts,
+                )
+                .is_ok()
+            };
+            if started {
+                close_run_forms();
+            }
+            started
+        },
+    )
 }
 
 /// Demo Mode's Run…, which starts no real run: the workflow's overview counts one, titled after

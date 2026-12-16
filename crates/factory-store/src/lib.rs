@@ -169,7 +169,10 @@ pub use machines::{
     update_all_suggested_cores, update_machine_core,
 };
 pub use main_window::{MAIN_WINDOW_ID, hand_over_main_window, main_window};
-pub use manual_start::{cancel_manual_start, confirm_manual_start, manual_start_warning};
+pub use manual_start::{
+    cancel_manual_start, confirm_manual_start, manual_account_rows, manual_start_summary,
+    manual_start_warning, set_manual_account,
+};
 pub use mcp::{
     McpServerError, ProjectMcpView, apply_mcp_fix, open_project_mcp_file, project_mcp_view,
 };
@@ -255,9 +258,10 @@ pub use reset::{
     reset_unavailable, resetting,
 };
 pub use run_form::{
-    run_form_inputs, run_form_issue, run_form_issue_search, run_form_issues, run_form_missing,
-    run_form_value, set_run_form_issue_search, set_run_form_value, start_run_from_form,
-    toggle_run_form_issue, workflow_switched_off, workflow_switched_off_message,
+    run_form_account_rows, run_form_inputs, run_form_issue, run_form_issue_search, run_form_issues,
+    run_form_missing, run_form_value, set_run_form_account, set_run_form_issue_search,
+    set_run_form_value, start_run_from_form, toggle_run_form_issue, workflow_switched_off,
+    workflow_switched_off_message,
 };
 pub use runs::held_back::{
     BranchHold, QueueWait, WorkflowHold, active_workflow_editor_branch_holds,

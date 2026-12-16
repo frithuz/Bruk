@@ -726,7 +726,7 @@ fn issue_card(item: &WorkQueueItem, label: Option<String>, is_selected: bool) ->
     // Waiting for a workflow switched off, that can't take issues, or held back from new runs
     // (BRUK-106).
     let wait = store::work_queue_item_wait(&item.work_key);
-    let held = wait.is_some();
+    let held = wait.as_ref().is_some_and(store::QueueWait::blocks_manual);
 
     let workflow_line = match item.run_number {
         Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
@@ -1172,7 +1172,10 @@ impl ListRow {
                     button()
                         .accessibility_label(format!("{} {}", self.action(), item.reference()))
                         .disabled(
-                            self.wait.is_some() && item.stage == WorkQueueStage::ReadyForAgents,
+                            self.wait
+                                .as_ref()
+                                .is_some_and(store::QueueWait::blocks_manual)
+                                && item.stage == WorkQueueStage::ReadyForAgents,
                         )
                         .disabled_style(|s| s.opacity(0.45))
                         .on_press(work_action(&item.work_key, action))
@@ -1633,6 +1636,30 @@ fn inspector_content(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl Int
 
     match item.stage {
         WorkQueueStage::ReadyForAgents => {
+            let intake = item.intake_id.and_then(|id| settings.intakes.get(id));
+            for row in store::accounts::workflow_accounts(
+                &settings,
+                &item.workflow_name,
+                &Default::default(),
+                intake.map(|row| &row.accounts),
+                false,
+            ) {
+                let suffix = if row.manual_only {
+                    " · manual only"
+                } else {
+                    ""
+                };
+                meta = meta.child(metadata_row(
+                    "Account",
+                    format!(
+                        "{} · {} · {}{suffix}",
+                        store::agent_label(&row.provider),
+                        row.name,
+                        row.source
+                    ),
+                    palette::text_primary(),
+                ));
+            }
             let wait = store::work_queue_item_wait(&item.work_key);
             match &wait {
                 Some(store::QueueWait::HeldBack(hold)) => {
@@ -1946,7 +1973,10 @@ fn inspector_actions(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl Int
                     button()
                         .test_id("wq-inspector-start-now")
                         .accessibility_label("Start Now")
-                        .disabled(store::work_queue_item_wait(&item.work_key).is_some())
+                        .disabled(
+                            store::work_queue_item_wait(&item.work_key)
+                                .is_some_and(|wait| wait.blocks_manual()),
+                        )
                         .disabled_style(|s| s.opacity(0.45))
                         .on_press(work_action(&item.work_key, store::start_work_queue_issue))
                         .px(px(16.0))
