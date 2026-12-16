@@ -1907,10 +1907,6 @@ impl HostSession {
         if inner.closed.load(Ordering::SeqCst) {
             return Err(HostError::SessionClosed.into());
         }
-        if let Some(check) = &inner.access_check {
-            check.run()?;
-        }
-        inner.agent.check_dispatch()?;
         inner.stop_requested.store(false, Ordering::SeqCst);
         let turn = inner.turn.begin();
         let _turn = TurnGuard(&inner.turn);
@@ -1933,6 +1929,10 @@ impl HostSession {
                 }
                 break;
             }
+            if let Some(check) = &inner.access_check {
+                check.run()?;
+            }
+            inner.agent.check_dispatch()?;
             let mut attempt = operation.child(Operation::Prompt);
             attempt.fields().attempt = Some(outcome.recovery_prompts + 1);
             if let Some(request) = &request {
@@ -2112,6 +2112,10 @@ impl HostSession {
     /// can't be steered mid-turn; queue the note for the next prompt instead.
     pub fn steer(&self, note: &str) -> Result<(), HostError> {
         let inner = &self.inner;
+        if let Some(check) = &inner.access_check {
+            check.run()?;
+        }
+        inner.agent.check_dispatch()?;
         if !inner.agent.descriptor.capabilities.supports_steering {
             return Err(HostError::Agent(AgentError::Unsupported {
                 operation: "steering".to_owned(),
@@ -2369,7 +2373,24 @@ impl ModuleHost {
             .unwrap_or_else(|| request.provider.as_str());
         factory_module_api::agent::AccountRef::new(&request.provider, id)?;
         let (agent, _opening) = self.loaded_busy(id)?;
-        if request.automatic && agent.needs_check() {
+        if !agent.descriptor.login_environment.is_empty() {
+            let env = request.environment.agent_env();
+            if let Some(key) = agent
+                .descriptor
+                .login_environment
+                .iter()
+                .find(|key| env.contains_key(key.as_str()))
+            {
+                return Err(HostError::Agent(AgentError::AuthRequired {
+                    message: format!(
+                        "Remove `{}` from the project's variables or secrets. It can override the selected {} login.",
+                        diagnostic_id(key),
+                        agent.descriptor.name
+                    ),
+                }));
+            }
+        }
+        if agent.needs_check(request.automatic) {
             self.status(id)?;
         }
         let agent = agent.for_session(&request.provider, request.automatic)?;

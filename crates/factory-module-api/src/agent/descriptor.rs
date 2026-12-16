@@ -255,6 +255,10 @@ pub struct AgentDescriptor {
     /// Since API 0.9. Empty for legacy single-account providers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_methods: Vec<super::AccountMethod>,
+    /// Project variables or secrets that could redirect this provider's login.
+    /// The host refuses a session when any are present, without exposing their values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_environment: Vec<String>,
 }
 
 impl AgentDescriptor {
@@ -280,11 +284,13 @@ impl AgentDescriptor {
             caveats: Vec::new(),
             removal_note: String::new(),
             account_methods: Vec::new(),
+            login_environment: Vec::new(),
         }
     }
 }
 
 setters!(AgentDescriptor {
+    with_login_environment(login_environment): extend String;
     with_account_method(account_methods): push super::AccountMethod;
     with_icon(icon): exact IconRef;
     with_description(description): into String;

@@ -3904,3 +3904,68 @@ fn a_legacy_provider_cannot_open_a_second_account() {
     );
     assert!(lock(&f.agent.starts).is_empty());
 }
+
+#[test]
+fn a_login_override_is_blocked_before_any_adapter_call() {
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+    agent.descriptor = agent
+        .descriptor
+        .with_login_environment(["LOGIN_KEY".to_owned()]);
+    let f = host_with(agent);
+    let req = request(&f, SandboxMode::FullAccess).with_environment(
+        crate::SessionEnvironment::new().with_secret("LOGIN_KEY", "should-never-be-printed"),
+    );
+    let result = f
+        .host
+        .open_session(req, collecting().1, &CancelToken::new());
+    assert!(
+        matches!(result, Err(HostError::Agent(AgentError::AuthRequired { message }))
+        if message.contains("LOGIN_KEY") && !message.contains("should-never-be-printed"))
+    );
+    assert!(lock(&f.agent.starts).is_empty());
+}
+
+#[test]
+fn shared_login_reservations_follow_current_status_and_ignore_late_replies() {
+    use factory_module_api::agent::{AccountMethod, LoginOwnership, SignInRequest};
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+    agent.descriptor = agent
+        .descriptor
+        .with_account_method(AccountMethod::new("key", LoginOwnership::Managed, true))
+        .with_account_method(AccountMethod::new("cli", LoginOwnership::Shared, false));
+    let f = host_with(agent);
+    let other = "fake:00000000000000000000000000000001";
+    let status = || {
+        Ok(AgentStatus::new(
+            InstallStatus::installed("1"),
+            AuthStatus::SignedIn {
+                method_id: Some("cli".into()),
+                account_label: None,
+                plan: None,
+                shared_machine_wide: true,
+                linked_login: false,
+            },
+        ))
+    };
+    let cancel = CancelToken::new();
+    // The fake doesn't support signing in. It must not retain the reservation.
+    assert!(
+        f.host
+            .sign_in("fake", SignInRequest::new("cli"), &|_| {}, &cancel)
+            .is_err()
+    );
+    let (agent, old) = f.host.begin_status("fake").unwrap();
+    let (_, latest) = f.host.begin_status("fake").unwrap();
+    assert!(!agent.note_status(old, &mut status()));
+    let (second, generation) = f.host.begin_status(other).unwrap();
+    let mut active = status();
+    assert!(second.note_status(generation, &mut active));
+    assert!(active.unwrap().auth.is_signed_in());
+    let mut conflict = status();
+    assert!(agent.note_status(latest, &mut conflict));
+    assert!(conflict.unwrap().auth.is_signed_out());
+    assert!(agent.check_dispatch().is_err());
+    f.host.forget_secrets(other).unwrap();
+    assert!(second.check_dispatch().is_err());
+    assert!(agent.reserve_shared().is_ok());
+}

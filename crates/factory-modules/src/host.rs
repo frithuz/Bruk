@@ -560,6 +560,7 @@ struct AccountCheck {
     latest: u64,
     listed: Option<Vec<SelectChoice>>,
     signed_out: bool,
+    removed: bool,
     ownership: LoginOwnership,
 }
 
@@ -592,14 +593,22 @@ impl LoadedAgent {
             self.settings_id = ModuleId::new(format!("{hash:x}")).expect("sha256 in hex");
         }
         self.ctx.bind_account(account, &self.settings_id);
-        if !self.descriptor.supports_accounts() {
+        if !self.descriptor.supports_accounts() && !self.removed() {
             self.reserve_shared()?;
         }
         Ok(self)
     }
 
-    fn reserve_shared(&self) -> Result<(), HostError> {
+    fn removed(&self) -> bool {
+        lock(&self.checks)
+            .accounts
+            .get(self.account_id())
+            .is_some_and(|c| c.removed)
+    }
+
+    pub(crate) fn reserve_shared(&self) -> Result<bool, HostError> {
         let mut checks = lock(&self.checks);
+        let first = checks.shared.is_none();
         let current = checks
             .shared
             .get_or_insert_with(|| self.account_id().to_owned());
@@ -609,7 +618,7 @@ impl LoadedAgent {
             )
             .into());
         }
-        Ok(())
+        Ok(first)
     }
 
     fn invalidate(&self, signed_out: bool, release: bool) {
@@ -629,17 +638,39 @@ impl LoadedAgent {
         }
     }
 
-    pub(crate) fn needs_check(&self) -> bool {
-        !lock(&self.checks)
-            .accounts
-            .get(self.account_id())
-            .is_some_and(|c| c.ownership == LoginOwnership::Managed)
+    pub(crate) fn needs_check(&self, automatic: bool) -> bool {
+        let checks = lock(&self.checks);
+        let check = checks.accounts.get(self.account_id());
+        if check.is_some_and(|c| c.removed) {
+            return false;
+        }
+        if automatic {
+            return check.is_none_or(|c| c.ownership != LoginOwnership::Managed);
+        }
+        // On restart a mixed provider may already be using a non-isolating
+        // method. Establish that reservation before opening a session.
+        self.descriptor.supports_accounts()
+            && self
+                .descriptor
+                .account_methods
+                .iter()
+                .any(|m| !m.independent)
+            && check.is_none_or(|c| c.listed.is_none() && !c.signed_out)
+    }
+
+    fn settings_changed(&self) {
+        let mut checks = lock(&self.checks);
+        if let Some(c) = checks.accounts.get_mut(self.account_id()) {
+            c.latest = 0;
+            c.ownership = LoginOwnership::Unknown;
+            c.listed = None;
+        }
     }
 
     pub(crate) fn check_dispatch(&self) -> Result<(), HostError> {
         let checks = lock(&self.checks);
         let check = checks.accounts.get(self.account_id());
-        let denied = if checks.retired || check.is_some_and(|c| c.signed_out) {
+        let denied = if checks.retired || check.is_some_and(|c| c.signed_out || c.removed) {
             Some("Sign back in to the selected account.")
         } else if self.ctx.automatic()
             && !check.is_some_and(|c| c.ownership == LoginOwnership::Managed)
@@ -686,18 +717,43 @@ impl LoadedAgent {
     }
 
     /// Check freshness and update the model cache in one critical section.
-    fn note_status(&self, generation: u64, result: &Result<AgentStatus, HostError>) -> bool {
+    pub(crate) fn note_status(
+        &self,
+        generation: u64,
+        result: &mut Result<AgentStatus, HostError>,
+    ) -> bool {
         let mut checks = lock(&self.checks);
         if checks.retired {
             return false;
         }
-        let Some(check) = checks.accounts.get_mut(self.account_id()) else {
+        let StatusChecks {
+            accounts, shared, ..
+        } = &mut *checks;
+        let Some(check) = accounts.get_mut(self.account_id()) else {
             return false;
         };
-        if check.latest != generation {
+        if check.latest != generation || check.removed {
             return false;
         }
         if let Ok(status) = result {
+            if self.descriptor.supports_accounts() {
+                let exclusive = matches!(&status.auth, AuthStatus::SignedIn { method_id: Some(id), .. }
+                    if self.descriptor.account_method(id).is_some_and(|m| !m.independent));
+                if exclusive
+                    && shared.get_or_insert_with(|| self.account_id().to_owned())
+                        != self.account_id()
+                {
+                    status.auth = AuthStatus::needs_sign_in(
+                        "This login is already used by another account. Choose an independent sign-in.",
+                        [],
+                    );
+                } else if !exclusive
+                    && shared.as_deref() == Some(self.account_id())
+                    && status.auth.is_signed_in()
+                {
+                    *shared = None;
+                }
+            }
             check.listed = Some(status.available_models.clone());
             check.signed_out = status.auth.is_signed_out();
             check.ownership = self.descriptor.login_ownership(&status.auth);
@@ -1672,6 +1728,23 @@ impl ModuleHost {
         Ok(schema)
     }
 
+    /// A picker on an agent's page belongs to that account's settings.
+    /// Check its module before accepting a selection in the account namespace.
+    fn picker_owner(&self, module: &ModuleId, slot: &str) -> Result<ModuleId, HostError> {
+        let Some(id) = slot
+            .strip_prefix("provider/")
+            .and_then(|s| s.split('/').next())
+            .filter(|id| id.contains(':'))
+        else {
+            return Ok(module.clone());
+        };
+        let agent = self.loaded(id)?;
+        if &agent.module_id != module {
+            return Err(ModuleError::denied("The account belongs to another module.").into());
+        }
+        Ok(agent.settings_id)
+    }
+
     /// Record one explicit choice made in a Bruk credential picker. A saved
     /// form, module service call or checked-in workflow has no such authority.
     /// Call on a worker together with the corresponding field update.
@@ -1688,10 +1761,12 @@ impl ModuleHost {
         if self.module_info(module.as_str()).is_none() {
             return Err(HostError::UnknownModule(module.to_string()));
         }
-        Ok(self
-            .shared
-            .settings
-            .set_picked_secret(module, scope, slot, reference)?)
+        Ok(self.shared.settings.set_picked_secret(
+            &self.picker_owner(module, slot)?,
+            scope,
+            slot,
+            reference,
+        )?)
     }
 
     /// Forget selections on a disconnected source or deleted workflow,
@@ -1705,10 +1780,11 @@ impl ModuleHost {
         if self.is_shut_down() {
             return Err(HostError::ShutDown);
         }
-        Ok(self
-            .shared
-            .settings
-            .clear_picked_secrets(module, scope, prefix)?)
+        Ok(self.shared.settings.clear_picked_secrets(
+            &self.picker_owner(module, prefix)?,
+            scope,
+            prefix,
+        )?)
     }
 
     /// What is saved for the module: its settings pane's values, among whatever else it keeps
@@ -1857,7 +1933,7 @@ impl ModuleHost {
         self.scrubbed(guard(what, f).and_then(|result| result))
     }
 
-    fn begin_status(&self, provider: &str) -> Result<(LoadedAgent, u64), HostError> {
+    pub(crate) fn begin_status(&self, provider: &str) -> Result<(LoadedAgent, u64), HostError> {
         let agent = self.loaded(provider)?;
         let generation = {
             let mut checks = lock(&agent.checks);
@@ -1871,8 +1947,8 @@ impl ModuleHost {
     /// Whether the agent is installed and signed in. Blocks; see [`ModuleHost::refresh_status`].
     pub fn status(&self, provider: &str) -> Result<AgentStatus, HostError> {
         let (agent, generation) = self.begin_status(provider)?;
-        let status = agent.check_status(&self.shared.redactors);
-        agent.note_status(generation, &status);
+        let mut status = agent.check_status(&self.shared.redactors);
+        agent.note_status(generation, &mut status);
         status
     }
 
@@ -1892,8 +1968,8 @@ impl ModuleHost {
             .name(format!("bruk-agent-status-{}", agent.descriptor.id))
             .spawn(move || {
                 let _here = work.map(factory_types::outside::ThreadWork::enter);
-                let result = agent.check_status(&redactors);
-                if agent.note_status(generation, &result) {
+                let mut result = agent.check_status(&redactors);
+                if agent.note_status(generation, &mut result) {
                     on_done(result);
                 }
             })
@@ -1985,6 +2061,7 @@ impl ModuleHost {
             return Err(HostError::InvalidSettings(problems));
         }
         self.save_settings_fields(&agent.settings_id, scope, &schema, stored, own)
+            .inspect(|()| agent.settings_changed())
     }
 
     /// Runs one of the settings page's action buttons with the values on the page.
@@ -2077,13 +2154,29 @@ impl ModuleHost {
         cancel: &CancelToken,
     ) -> Result<AuthStatus, HostError> {
         let (agent, _busy) = self.loaded_busy(provider)?;
+        if agent.removed() {
+            return Err(ModuleError::denied("This account was removed.").into());
+        }
+        if !agent.descriptor.account_methods.is_empty()
+            && agent
+                .descriptor
+                .account_method(&request.method_id)
+                .is_none()
+        {
+            return Err(ModuleError::invalid_input(
+                "This account does not support that sign-in method.",
+            )
+            .into());
+        }
         let shared = !agent
             .descriptor
             .account_method(&request.method_id)
             .is_some_and(|m| m.independent);
-        if shared {
-            agent.reserve_shared()?;
-        }
+        let reserved = if shared {
+            agent.reserve_shared()?
+        } else {
+            false
+        };
         // The provider may retain this value after the sign-in returns,
         // even if it timed out or never wrote to the host's secret store.
         if let Some(key) = &request.secret_input {
@@ -2100,8 +2193,19 @@ impl ModuleHost {
             events,
             cancel,
         );
+        if agent.removed() {
+            return Err(ModuleError::Cancelled.into());
+        }
         if let Ok(auth) = &result {
-            agent.invalidate(auth.is_signed_out(), !shared);
+            agent.invalidate(
+                auth.is_signed_out(),
+                !shared || reserved && auth.is_signed_out(),
+            );
+        } else if reserved {
+            let mut checks = lock(&agent.checks);
+            if checks.shared.as_deref() == Some(agent.account_id()) {
+                checks.shared = None;
+            }
         }
         result
     }
@@ -2158,10 +2262,16 @@ impl ModuleHost {
     /// when people remove it, or reset Settings. Blocks; call it from a worker thread.
     pub fn forget_secrets(&self, provider: &str) -> Result<(), HostError> {
         let (agent, _busy) = self.loaded_busy(provider)?;
+        lock(&agent.checks)
+            .accounts
+            .entry(provider.to_owned())
+            .or_default()
+            .removed = true;
+        self.cancel_sign_in(provider);
+        agent.invalidate(true, true);
         self.call("deleting the agent's secrets", || {
             agent.provider.forget_secrets(&agent.ctx)
         })
-        .inspect(|()| agent.invalidate(true, true))
     }
 }
 
