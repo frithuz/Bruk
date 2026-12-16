@@ -114,8 +114,8 @@ impl DefaultLandingView {
     }
 }
 
-/// One of the agents Bruk runs through its agent module (Claude, Codex, Antigravity, or any other
-/// module's), as Settings › Providers lists it once the user has added it.
+/// One login for an installed agent. The id identifies the account within this profile.
+/// Never derive a directory, a secret key or a saved reference from the editable display name.
 ///
 /// Preferences saved while agents ran through their CLIs carry more about each one (its binary,
 /// login and default model); those fields are no longer read, and go when preferences are next
@@ -139,10 +139,17 @@ pub struct AgentAccount {
 }
 
 impl AgentAccount {
-    /// `provider`'s account, before its module has been asked anything.
-    pub fn new(provider: AgentProviderId) -> Self {
+    /// The original single account is also its provider's original settings and secret namespace.
+    fn original(provider: AgentProviderId) -> Self {
         Self {
             id: provider.as_str().to_owned(),
+            ..Self::new(provider)
+        }
+    }
+
+    pub fn new(provider: AgentProviderId) -> Self {
+        Self {
+            id: format!("{}:{}", provider.as_str(), uuid::Uuid::new_v4().simple()),
             display_name: provider.label(),
             provider,
             available_models: Vec::new(),
@@ -493,6 +500,10 @@ impl AdvancedSettings {
 pub enum PreferencesError {
     #[error("provider account '{0}' was not found")]
     ProviderNotFound(String),
+    #[error("Enter a name for this account.")]
+    BlankAccountName,
+    #[error("{0} already has an account with this name.")]
+    DuplicateAccountName(String),
 }
 
 /// Current persisted preferences schema version.
@@ -507,7 +518,9 @@ pub enum PreferencesError {
 /// - Version 5 runs every agent through its agent module instead of its CLI, and every agent,
 ///   Claude included, is added on request; older rows keep the agents they had and get the
 ///   Inbox › Setup item that says what that means ([`AgentModuleSettings::move_notice_pending`]).
-pub const PREFERENCES_SCHEMA_VERSION: u32 = 5;
+/// - Version 6 keeps an explicit default account id per provider. Existing ids stay in place
+///   so that sessions, Keychain items and agent directories continue to resolve.
+pub const PREFERENCES_SCHEMA_VERSION: u32 = 6;
 
 /// Complete persisted application preferences aggregate.
 ///
@@ -519,9 +532,10 @@ pub struct AppPreferences {
     pub demo_mode: bool,
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
-    /// The agents the user has added, each once, in the order they were added. Any module's
-    /// agent can be one: they're listed by id rather than each in a field of its own.
+    /// Accounts in the order they were added.
     agents: Vec<AgentAccount>,
+    /// Keep deleted default ids unresolved until the user chooses a replacement.
+    agent_defaults: BTreeMap<AgentProviderId, String>,
     pub secrets: SecretsSettings,
     pub machines: MachinesSettings,
     pub modules: ModulesSettings,
@@ -545,6 +559,8 @@ struct SavedPreferences {
     appearance: AppearanceSettings,
     #[serde(default)]
     agents: Vec<AgentAccount>,
+    #[serde(default)]
+    agent_defaults: BTreeMap<AgentProviderId, String>,
     /// Where Claude, Codex and Antigravity were saved, each under a key of its own, before
     /// agents were listed by id. Read in that order, ahead of [`SavedPreferences::agents`], and
     /// saved in the list from then on. Preferences saved before agents were added on request
@@ -574,6 +590,7 @@ impl From<SavedPreferences> for AppPreferences {
             general: saved.general,
             appearance: saved.appearance,
             agents: Vec::new(),
+            agent_defaults: saved.agent_defaults,
             secrets: saved.secrets,
             machines: saved.machines,
             modules: saved.modules,
@@ -581,10 +598,18 @@ impl From<SavedPreferences> for AppPreferences {
             agent_modules: saved.agent_modules,
         };
         let legacy = [saved.claude, saved.codex, saved.antigravity];
+        let migrate = saved.schema_version < 6 || legacy.iter().any(Option::is_some);
         for account in legacy.into_iter().flatten().chain(saved.agents) {
-            if prefs.agent_account_for(&account.provider).is_none() {
-                prefs.agents.push(account);
+            if prefs.agent_account(&account.id).is_some() {
+                continue;
             }
+            if migrate {
+                prefs
+                    .agent_defaults
+                    .entry(account.provider.clone())
+                    .or_insert_with(|| account.id.clone());
+            }
+            prefs.agents.push(account);
         }
         prefs
     }
@@ -605,6 +630,7 @@ impl AppPreferences {
             general: GeneralSettings::default(),
             appearance: AppearanceSettings::default(),
             agents: Vec::new(),
+            agent_defaults: BTreeMap::new(),
             secrets: SecretsSettings::default(),
             machines: MachinesSettings::default(),
             modules: ModulesSettings::empty(),
@@ -640,6 +666,10 @@ impl AppPreferences {
             demo_mode: false,
             general: GeneralSettings::default(),
             appearance: AppearanceSettings::default(),
+            agent_defaults: ["claude", "codex", "antigravity"]
+                .into_iter()
+                .map(|id| (AgentProviderId::from_static(id), id.to_owned()))
+                .collect(),
             agents: vec![
                 AgentAccount {
                     available_models: vec![
@@ -681,7 +711,7 @@ impl AppPreferences {
                         "marketing-site".to_owned(),
                         "mobile-app".to_owned(),
                     ],
-                    ..AgentAccount::new(AgentProviderId::from_static("claude"))
+                    ..AgentAccount::original(AgentProviderId::from_static("claude"))
                 },
                 AgentAccount {
                     available_models: vec![
@@ -724,7 +754,7 @@ impl AppPreferences {
                         ("ultra", "ultra"),
                     ]),
                     used_by_projects: vec!["api-gateway".to_owned(), "mobile-app".to_owned()],
-                    ..AgentAccount::new(AgentProviderId::from_static("codex"))
+                    ..AgentAccount::original(AgentProviderId::from_static("codex"))
                 },
                 AgentAccount {
                     available_models: vec![
@@ -748,7 +778,7 @@ impl AppPreferences {
                         ("extra_high", "Extra high"),
                     ]),
                     used_by_projects: vec!["marketing-site".to_owned()],
-                    ..AgentAccount::new(AgentProviderId::from_static("antigravity"))
+                    ..AgentAccount::original(AgentProviderId::from_static("antigravity"))
                 },
             ],
             secrets: SecretsSettings::default(),
@@ -794,18 +824,22 @@ impl AppPreferences {
         if self.schema_version < 5 {
             self.agent_modules.move_notice_pending = true;
         }
+        // Do this after clearing the historical sample accounts so they leave no defaults.
+        self.agent_defaults = self
+            .agents
+            .iter()
+            .map(|account| (account.provider.clone(), account.id.clone()))
+            .collect();
         self.schema_version = PREFERENCES_SCHEMA_VERSION;
         true
     }
 
     /// `account`'s subtitle in the account lists: what its module's last check found.
     pub fn agent_list_subtitle(&self, account: &AgentAccount) -> String {
-        self.agent_modules
-            .last_check(account.provider.as_str())
-            .map_or_else(
-                || "Not checked yet".to_owned(),
-                AgentModuleCheck::list_subtitle,
-            )
+        self.agent_modules.last_check(&account.id).map_or_else(
+            || "Not checked yet".to_owned(),
+            AgentModuleCheck::list_subtitle,
+        )
     }
 
     /// Puts the models an agent's module listed at a check in its pickers, which keep them until
@@ -850,53 +884,181 @@ impl AppPreferences {
         self.agents.iter().find(|account| account.id == id)
     }
 
-    /// `provider`'s account, when it has been added.
+    pub fn default_agent_account_id(&self, provider: &AgentProviderId) -> Option<&str> {
+        self.agent_defaults.get(provider).map(String::as_str)
+    }
+
+    /// The provider default, only if the selected account still exists and belongs to it.
     pub fn agent_account_for(&self, provider: &AgentProviderId) -> Option<&AgentAccount> {
-        self.agents
-            .iter()
-            .find(|account| account.provider == *provider)
+        self.agent_account(self.default_agent_account_id(provider)?)
+            .filter(|a| a.provider == *provider)
     }
 
     fn agent_account_mut(&mut self, provider: &AgentProviderId) -> Option<&mut AgentAccount> {
+        let id = self.agent_defaults.get(provider)?;
         self.agents
             .iter_mut()
-            .find(|account| account.provider == *provider)
+            .find(|a| a.id == *id && a.provider == *provider)
     }
 
-    /// Adds `provider` to the end of the account lists, when it isn't there yet. Returns its id.
-    pub fn add_agent_account(&mut self, provider: &AgentProviderId) -> String {
-        if let Some(account) = self.agent_account_for(provider) {
-            return account.id.clone();
+    pub fn set_default_agent_account(
+        &mut self,
+        provider: &AgentProviderId,
+        id: &str,
+    ) -> Result<(), PreferencesError> {
+        self.agent_account(id)
+            .filter(|a| a.provider == *provider)
+            .ok_or_else(|| PreferencesError::ProviderNotFound(id.to_owned()))?;
+        self.agent_defaults.insert(provider.clone(), id.to_owned());
+        Ok(())
+    }
+
+    fn account_name(
+        &self,
+        provider: &AgentProviderId,
+        name: &str,
+        except: Option<&str>,
+    ) -> Result<String, PreferencesError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(PreferencesError::BlankAccountName);
         }
-        let account = AgentAccount::new(provider.clone());
+        let folded = name.to_lowercase();
+        if self.agents.iter().any(|a| {
+            a.provider == *provider
+                && Some(a.id.as_str()) != except
+                && a.display_name.trim().to_lowercase() == folded
+        }) {
+            return Err(PreferencesError::DuplicateAccountName(provider.label()));
+        }
+        Ok(name.to_owned())
+    }
+
+    pub fn rename_agent_account(&mut self, id: &str, name: &str) -> Result<(), PreferencesError> {
+        let index = self.account_index(id)?;
+        let name = self.account_name(&self.agents[index].provider, name, Some(id))?;
+        self.agents[index].display_name = name;
+        Ok(())
+    }
+
+    pub fn add_named_agent_account(
+        &mut self,
+        provider: &AgentProviderId,
+        name: &str,
+    ) -> Result<String, PreferencesError> {
+        let display_name = self.account_name(provider, name, None)?;
+        Ok(self.insert_account(AgentAccount {
+            display_name,
+            ..AgentAccount::new(provider.clone())
+        }))
+    }
+
+    fn insert_account(&mut self, account: AgentAccount) -> String {
         let id = account.id.clone();
+        self.agent_defaults
+            .entry(account.provider.clone())
+            .or_insert_with(|| id.clone());
         self.agents.push(account);
         id
     }
 
-    /// Takes `provider` off the account lists. Returns the id of the agent to select next, if
-    /// any is left.
+    /// Single-account setup. Only the first installation can use the original namespace.
+    /// A re-add must not revive a deleted account's references.
+    pub fn add_agent_account(&mut self, provider: &AgentProviderId) -> String {
+        if let Some(account) = self.agent_account_for(provider) {
+            return account.id.clone();
+        }
+        if let Some(account) = self.agents.iter().find(|a| a.provider == *provider) {
+            return account.id.clone();
+        }
+        if self.agent_defaults.contains_key(provider) {
+            self.insert_account(AgentAccount::new(provider.clone()))
+        } else {
+            self.insert_account(AgentAccount::original(provider.clone()))
+        }
+    }
+
+    fn account_index(&self, id: &str) -> Result<usize, PreferencesError> {
+        self.agents
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or_else(|| PreferencesError::ProviderNotFound(id.to_owned()))
+    }
+
+    pub fn remove_agent_account_by_id(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<String>, PreferencesError> {
+        let index = self.account_index(id)?;
+        self.agents.remove(index);
+        self.agent_modules.last_checks.remove(id);
+        self.agent_modules.kept_sign_outs.remove(id);
+        Ok(self.agents.first().map(|a| a.id.clone()))
+    }
+
+    /// Compatibility with callers removing a single provider.
     pub fn remove_agent_account(
         &mut self,
         provider: &AgentProviderId,
     ) -> Result<Option<String>, PreferencesError> {
-        let Some(index) = self
-            .agents
-            .iter()
-            .position(|account| account.provider == *provider)
-        else {
-            return Err(PreferencesError::ProviderNotFound(
-                provider.as_str().to_owned(),
-            ));
-        };
-        self.agents.remove(index);
-        Ok(self.agents.first().map(|account| account.id.clone()))
+        let id = self
+            .agent_account_for(provider)
+            .ok_or_else(|| PreferencesError::ProviderNotFound(provider.as_str().to_owned()))?
+            .id
+            .clone();
+        self.remove_agent_account_by_id(&id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrading_a_profile_preserves_paths_catalogs_and_disabled_accounts() {
+        let sample = AppPreferences::sample();
+        let mut saved = serde_json::to_value(&sample).unwrap();
+        saved["schema_version"] = 5.into();
+        saved.as_object_mut().unwrap().remove("agent_defaults");
+        let mut loaded: AppPreferences = serde_json::from_value(saved).unwrap();
+        assert!(loaded.migrate_legacy_sample_defaults());
+        assert_eq!(loaded, sample);
+        let mut again: AppPreferences =
+            serde_json::from_value(serde_json::to_value(&loaded).unwrap()).unwrap();
+        assert!(!again.migrate_legacy_sample_defaults());
+        assert_eq!(again, sample);
+    }
+
+    #[test]
+    fn names_are_local_to_the_provider_and_never_identify_an_account() {
+        let mut prefs = AppPreferences::empty();
+        let claude = AgentProviderId::from_static("claude");
+        let codex = AgentProviderId::from_static("codex");
+        let work = prefs.add_named_agent_account(&claude, "  Work ").unwrap();
+        assert_eq!(prefs.agent_account(&work).unwrap().display_name, "Work");
+        let home = prefs.add_named_agent_account(&claude, "Home").unwrap();
+        let other = prefs.add_named_agent_account(&codex, "WORK").unwrap();
+        assert!(prefs.add_named_agent_account(&claude, "work").is_err());
+        assert!(prefs.rename_agent_account(&home, " WORK").is_err());
+        assert!(prefs.rename_agent_account(&work, " ").is_err());
+        assert!(prefs.set_default_agent_account(&claude, &other).is_err());
+        prefs.rename_agent_account(&work, "Personal").unwrap();
+        assert_eq!(prefs.agent_account_for(&claude).unwrap().id, work);
+        prefs.remove_agent_account_by_id(&work).unwrap();
+        let replacement = prefs.add_named_agent_account(&claude, "Personal").unwrap();
+        assert_ne!(replacement, work);
+        let mut prefs: AppPreferences =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(prefs.agent_accounts().len(), 3);
+        assert!(prefs.agent_account(&work).is_none());
+        assert!(prefs.agent_account_for(&claude).is_none());
+        assert_eq!(prefs.default_agent_account_id(&claude), Some(work.as_str()));
+        prefs.set_default_agent_account(&claude, &home).unwrap();
+        assert_eq!(prefs.agent_account_for(&claude).unwrap().id, home);
+        assert_eq!(prefs.agent_account_for(&codex).unwrap().id, other);
+        prefs.remove_agent_account(&codex).unwrap();
+        assert_ne!(prefs.add_agent_account(&codex), other);
+    }
 
     #[test]
     fn kept_sign_outs_and_pending_forgets_survive_a_restart() {
@@ -1094,7 +1256,7 @@ mod tests {
         let object = json.as_object_mut().unwrap();
         object.remove("agents");
         for provider in ["antigravity", "codex", "claude"] {
-            let account = AgentAccount::new(AgentProviderId::new(provider).unwrap());
+            let account = AgentAccount::original(AgentProviderId::new(provider).unwrap());
             object.insert(provider.to_owned(), serde_json::to_value(account).unwrap());
         }
         let loaded: AppPreferences = serde_json::from_value(json).unwrap();
