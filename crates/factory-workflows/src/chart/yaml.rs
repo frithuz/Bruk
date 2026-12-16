@@ -24,13 +24,15 @@ pub(super) fn decode(source: &str) -> Result<(Value, BTreeMap<String, Location>)
     };
     reader.next("")?; // StreamStart
     let (event, span) = reader.next("")?;
-    if !matches!(event, Event::DocumentStart(..)) {
+    if !matches!(event, Event::DocumentStart { .. }) {
         return Err(problem("", span.start, "expected a YAML document"));
     }
     let first = reader.next("")?;
     let value = reader.value("", first, None, 0)?;
     let (end, span) = reader.next("")?;
-    if !matches!(end, Event::DocumentEnd) || !matches!(reader.next("")?.0, Event::StreamEnd) {
+    if !matches!(end, Event::DocumentEnd { .. })
+        || !matches!(reader.next("")?.0, Event::StreamEnd { .. })
+    {
         return Err(problem("", span.start, "expected one YAML document"));
     }
     Ok((value, reader.locations))
@@ -72,11 +74,17 @@ impl<'a> Decoder<'a> {
         let mut block = false;
         let mut block_text = false;
         let value = match event {
-            Event::Scalar(text, style, 0, None) => {
+            Event::Scalar {
+                value: text,
+                style,
+                anchor_id: 0,
+                tag: None,
+                ..
+            } => {
                 // A block scalar span can include the indentation of the
                 // following sibling. Its trailing line break belongs to the
                 // document, never consume the next line in a block edit.
-                if matches!(style, ScalarStyle::Literal | ScalarStyle::Folded) {
+                if style.is_literal() || style.is_folded() {
                     block_text = true;
                     range.end = self.source[..range.end]
                         .trim_end_matches([' ', '\t', '\r', '\n'])
@@ -85,12 +93,17 @@ impl<'a> Decoder<'a> {
                 }
                 scalar(&text, style).map_err(|reason| problem(path, first.start, reason))?
             }
-            Event::SequenceStart(style, 0, None) => {
+            Event::SequenceStart {
+                style,
+                anchor_id: 0,
+                tag: None,
+                ..
+            } => {
                 block = style == StructureStyle::Block;
                 let mut items = vec![];
                 loop {
                     let next = self.next(path)?;
-                    if next.0 == Event::SequenceEnd {
+                    if matches!(next.0, Event::SequenceEnd { .. }) {
                         if !block {
                             range.end = bytes(next.1).end;
                         }
@@ -102,21 +115,31 @@ impl<'a> Decoder<'a> {
                 }
                 Value::Array(items)
             }
-            Event::MappingStart(style, 0, None) => {
+            Event::MappingStart {
+                style,
+                anchor_id: 0,
+                tag: None,
+                ..
+            } => {
                 block = style == StructureStyle::Block;
                 let mut map = Map::new();
                 loop {
                     let (event, span) = self.next(path)?;
-                    if event == Event::MappingEnd {
+                    if matches!(event, Event::MappingEnd { .. }) {
                         if !block {
                             range.end = bytes(span).end;
                         }
                         break;
                     }
                     let name = match event {
-                        Event::Scalar(ref text, style, 0, None)
-                            if matches!(scalar(text, style), Ok(Value::String(_)))
-                                && !(style == ScalarStyle::Plain && text == "<<") =>
+                        Event::Scalar {
+                            value: ref text,
+                            style,
+                            anchor_id: 0,
+                            tag: None,
+                            ..
+                        } if matches!(scalar(text, style), Ok(Value::String(_)))
+                            && !(style.is_plain() && text == "<<") =>
                         {
                             text
                         }
@@ -165,7 +188,7 @@ impl<'a> Decoder<'a> {
 /// YAML 1.2 booleans and nulls, finite decimal numbers, and strings. Never
 /// reinterpret a quoted date, a prompt, or an expression as a scalar type.
 pub(super) fn scalar(text: &str, style: ScalarStyle) -> Result<Value, &'static str> {
-    if style == ScalarStyle::Plain {
+    if style.is_plain() {
         match text {
             "~" | "null" | "Null" | "NULL" | "" => return Ok(Value::Null),
             "true" | "True" | "TRUE" => return Ok(Value::Bool(true)),

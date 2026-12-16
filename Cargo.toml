@@ -105,7 +105,7 @@ dirs = "7"
 env_logger = "0.11"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
-granit-parser = "1.3"
+granit-parser = "3.1"
 hex = "0.4"
 imara-diff = "0.2"
 libc = "0.2"

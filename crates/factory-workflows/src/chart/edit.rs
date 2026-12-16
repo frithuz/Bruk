@@ -46,7 +46,10 @@ fn string(text: &str, original: &str) -> String {
         ])
         && !text.contains([',', '[', ']', '{', '}', '#', ':'])
         && !text.chars().any(char::is_control)
-        && matches!(yaml::scalar(text, ScalarStyle::Plain), Ok(Value::String(_)))
+        && matches!(
+            yaml::scalar(text, ScalarStyle::plain()),
+            Ok(Value::String(_))
+        )
     {
         return text.to_owned();
     }
