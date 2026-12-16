@@ -7,7 +7,7 @@ use factory_module_api::{
     artifact::Outcome,
     services::{HttpError, HttpMethod, HttpRequest, HttpResponse},
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 pub(super) struct Client<'a> {
@@ -169,10 +169,7 @@ fn sign(request: &mut HttpRequest, region: &str, access: &str, secret: &str) {
     let uri: http::Uri = request.url.parse().expect("validated S3 URL");
     let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let date = &timestamp[..8];
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(request.body.as_deref().unwrap_or_default())
-    );
+    let digest = hex::encode(Sha256::digest(request.body.as_deref().unwrap_or_default()));
     request
         .headers
         .insert("host".into(), uri.authority().unwrap().to_string());
@@ -200,8 +197,8 @@ fn sign(request: &mut HttpRequest, region: &str, access: &str, secret: &str) {
     );
     let scope = format!("{date}/{region}/s3/aws4_request");
     let message = format!(
-        "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{:x}",
-        Sha256::digest(canonical)
+        "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical))
     );
     let mac = |key: &[u8], input: &str| {
         let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
@@ -212,9 +209,9 @@ fn sign(request: &mut HttpRequest, region: &str, access: &str, secret: &str) {
     for part in [region, "s3", "aws4_request"] {
         key = mac(&key, part);
     }
-    let signature = mac(&key, &message);
+    let signature = hex::encode(mac(&key, &message));
     let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={names}, Signature={signature:x}"
+        "AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={names}, Signature={signature}"
     );
     request
         .headers

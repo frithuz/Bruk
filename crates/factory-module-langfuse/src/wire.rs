@@ -222,7 +222,7 @@ fn event(s: &SpanData, environment: &str, index: usize, event: &Event) -> Value 
         "event:{}:{}:{index}",
         s.context.trace_id, s.context.span_id
     ));
-    let id = format!("{digest:x}");
+    let id = hex::encode(digest);
     let mut attrs = attributes(s, environment, event.operation, event.outcome, "event");
     attrs.metadata("source", event.source.as_str());
     attrs.metadata("event_index", index + 1);
@@ -317,7 +317,7 @@ pub(super) fn attachment(
     let parent = &link.execution.step_execution_id;
     let version = &link.delivery.manifest.version_id;
     let digest = Sha256::digest(format!("artifact:{trace}:{parent}:{version}"));
-    let id = format!("{digest:x}");
+    let id = hex::encode(digest);
     let mut attrs = Attributes::default();
     attrs.set("langfuse.environment", environment);
     attrs.set("langfuse.trace.name", Op::Run.as_str());

@@ -1682,11 +1682,12 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "factory-module-api",
- "hmac 0.12.1",
+ "hex",
+ "hmac 0.13.0",
  "http",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
 ]
 
 [[package]]

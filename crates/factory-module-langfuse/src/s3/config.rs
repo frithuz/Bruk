@@ -114,7 +114,7 @@ impl Bucket {
             self.region, self.endpoint, self.name, self.prefix
         );
         Destination {
-            id: format!("s3-{:x}", Sha256::digest(identity)),
+            id: format!("s3-{}", hex::encode(Sha256::digest(identity))),
             label: format!("s3://{}/{} ({})", self.name, self.prefix, self.region),
             endpoint: Some(endpoint),
         }

@@ -231,7 +231,7 @@ fn read_verified(
 
 fn verify(bytes: &[u8], manifest: &Manifest) -> Result<(), Outcome> {
     if bytes.len() as u64 != manifest.byte_count
-        || format!("{:x}", Sha256::digest(bytes)) != manifest.sha256
+        || hex::encode(Sha256::digest(bytes)) != manifest.sha256
     {
         return Err(Outcome::Rejected {});
     }
