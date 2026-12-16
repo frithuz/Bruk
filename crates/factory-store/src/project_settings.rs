@@ -976,6 +976,60 @@ pub fn set_project_default_provider(provider: AgentProviderId) {
     });
 }
 
+/// Keep the old choice visible on revocation. Clearing it is a separate, explicit edit.
+pub fn set_project_account_default(provider: &AgentProviderId, id: Option<&str>) {
+    edit_project_routing("set default account", |core, settings, _| {
+        if let Some(id) = id {
+            if !settings.account_allowed(provider, id)
+                || !core
+                    .preferences
+                    .agent_account(id)
+                    .is_some_and(|a| &a.provider == provider)
+                || !crate::agent_selectable(provider)
+            {
+                return Err("Choose an available, approved account for this provider.".into());
+            }
+            settings
+                .account_defaults
+                .insert(provider.clone(), id.to_owned());
+        } else {
+            settings.account_defaults.remove(provider);
+        }
+        Ok(())
+    });
+}
+
+pub fn toggle_project_account_restriction(provider: &AgentProviderId) {
+    edit_project_routing("change account restrictions", |_, settings, _| {
+        if settings.approved_accounts.remove(provider).is_none() {
+            settings
+                .approved_accounts
+                .insert(provider.clone(), BTreeSet::new());
+        }
+        Ok(())
+    });
+}
+
+pub fn toggle_project_account_approval(provider: &AgentProviderId, id: &str) {
+    edit_project_routing("change account approval", |core, settings, _| {
+        let approved = settings
+            .approved_accounts
+            .get_mut(provider)
+            .ok_or("Turn on account restrictions first.")?;
+        if !approved.remove(id) {
+            if !core
+                .preferences
+                .agent_account(id)
+                .is_some_and(|a| &a.provider == provider)
+            {
+                return Err("The account is no longer available.".into());
+            }
+            approved.insert(id.to_owned());
+        }
+        Ok(())
+    });
+}
+
 pub fn set_project_model_override(model: &str) {
     let model = model.to_owned();
     core().with_untracked(|core| {

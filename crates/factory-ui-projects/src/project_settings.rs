@@ -1,5 +1,6 @@
 //! Project Settings view inside the main panel with section sidebar and detail panes.
 
+mod accounts;
 mod audit;
 mod completion;
 mod intake_dialog;
@@ -1381,7 +1382,10 @@ fn providers_tab() -> impl IntoElement {
             .into_iter()
             .filter(|provider| {
                 store::agent_selectable(provider)
-                    && (prefs.agent_account_for(provider).is_some()
+                    && (prefs
+                        .agent_accounts()
+                        .into_iter()
+                        .any(|a| &a.provider == provider)
                         || settings.default_provider == *provider)
             })
             .collect::<Vec<AgentProviderId>>();
@@ -1457,34 +1461,8 @@ fn providers_tab() -> impl IntoElement {
                                     ),
                             ),
                     )
-                    .child(dynamic(|| {
-                        let prefs = store::preferences();
-                        let mut accounts_card = grouped_card("Available accounts");
-                        // As Preferences lists them: not those whose module is turned off.
-                        let accounts: Vec<_> = prefs
-                            .agent_accounts()
-                            .into_iter()
-                            .filter(|account| store::agent_selectable(&account.provider))
-                            .collect();
-                        if accounts.is_empty() {
-                            accounts_card = accounts_card.child(card_divider()).child(static_row(
-                                "Agents",
-                                "None added yet · Add one in Settings".to_owned(),
-                                false,
-                            ));
-                        }
-                        for account in accounts {
-                            accounts_card = accounts_card.child(card_divider()).child(static_row(
-                                store::agent_label(&account.provider),
-                                format!(
-                                    "{} · Inherited from Settings",
-                                    prefs.agent_list_subtitle(account)
-                                ),
-                                false,
-                            ));
-                        }
-                        accounts_card
-                    }))
+                    .child(dynamic(accounts::settings))
+                    .child(settings_messages_strip())
                     .child(view().flex_row().justify_end().child(secondary_button(
                         "ps-open-provider-prefs",
                         "Open Provider Settings…",

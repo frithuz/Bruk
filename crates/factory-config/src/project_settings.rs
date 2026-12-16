@@ -1,6 +1,9 @@
 //! Per-project settings domain model and placeholder fixtures.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -166,6 +169,13 @@ pub struct ProjectSettings {
     /// A provider Bruk no longer offers (such as the removed OpenRouter) loads as Claude.
     #[serde(deserialize_with = "deserialize_default_provider")]
     pub default_provider: AgentProviderId,
+    /// Stable local IDs. Keep an absent or revoked default so it can be repaired
+    /// without silently changing the identity of the project's work.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub account_defaults: BTreeMap<AgentProviderId, String>,
+    /// Absent means unrestricted. An explicit empty list denies all accounts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub approved_accounts: BTreeMap<AgentProviderId, BTreeSet<String>>,
     pub model_override: String,
 
     // Workflows
@@ -226,6 +236,14 @@ where
 }
 
 impl ProjectSettings {
+    /// Only checks project policy. The caller must still validate account
+    /// ownership and availability against the current profile.
+    pub fn account_allowed(&self, provider: &AgentProviderId, id: &str) -> bool {
+        self.approved_accounts
+            .get(provider)
+            .is_none_or(|ids| ids.contains(id))
+    }
+
     /// How long an agent step's or chat turn's agent may send nothing before Bruk stops it
     /// (BRUK-116): the project's step timeout, within what Project Settings offers.
     pub fn step_timeout(&self) -> Duration {
@@ -304,6 +322,8 @@ impl ProjectSettings {
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
 
             default_provider: default_provider(),
+            account_defaults: BTreeMap::new(),
+            approved_accounts: BTreeMap::new(),
             model_override: String::new(),
 
             workflows_dir: ".agents/bruk".to_owned(),
@@ -382,6 +402,8 @@ impl ProjectSettings {
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
 
             default_provider: default_provider(),
+            account_defaults: BTreeMap::new(),
+            approved_accounts: BTreeMap::new(),
             model_override: String::new(),
 
             workflows_dir: ".agents/bruk".to_owned(),
@@ -688,6 +710,38 @@ mod tests {
         assert!(saved.get("open_prs_as_draft").is_none());
         assert!(saved.get("link_pr_closes_issue").is_none());
         assert!(saved.get("require_review_before_pr").is_none());
+    }
+
+    #[test]
+    fn project_approvals_are_local_and_fail_closed_for_replacements() {
+        let claude = AgentProviderId::from_static("claude");
+        let codex = AgentProviderId::from_static("codex");
+        let mut prefs = crate::AppPreferences::empty();
+        let work = prefs.add_named_agent_account(&claude, "Work").unwrap();
+        let personal = prefs.add_named_agent_account(&claude, "Personal").unwrap();
+        let mut one = ProjectSettings::empty("one", "/tmp/one", "main");
+        let mut two = ProjectSettings::empty("two", "/tmp/two", "main");
+        one.account_defaults.insert(claude.clone(), work.clone());
+        one.approved_accounts
+            .insert(claude.clone(), BTreeSet::from([work.clone()]));
+        one.approved_accounts.insert(codex.clone(), BTreeSet::new());
+        two.approved_accounts
+            .insert(claude.clone(), BTreeSet::from([personal.clone()]));
+
+        let restored: ProjectSettings =
+            serde_json::from_str(&serde_json::to_string(&one).unwrap()).unwrap();
+        assert_eq!(one, restored);
+        prefs.rename_agent_account(&work, "Team").unwrap();
+        assert!(restored.account_allowed(&claude, &work));
+        assert!(!restored.account_allowed(&claude, &personal));
+        assert!(!restored.account_allowed(&codex, &work));
+        assert!(two.account_allowed(&claude, &personal));
+        assert!(!two.account_allowed(&claude, &work));
+        assert!(two.account_allowed(&codex, "any"));
+        prefs.remove_agent_account_by_id(&work).unwrap();
+        let replacement = prefs.add_named_agent_account(&claude, "Team").unwrap();
+        assert!(!restored.account_allowed(&claude, &replacement));
+        assert_eq!(restored.account_defaults[&claude], work);
     }
 
     #[test]
