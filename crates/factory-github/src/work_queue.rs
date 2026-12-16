@@ -2642,13 +2642,13 @@ impl ProjectWorkQueue {
     pub fn reconcile_intakes(&mut self, previous: &ProjectIntakes, current: &ProjectIntakes) {
         fn enabled(
             rows: &ProjectIntakes,
-        ) -> BTreeMap<(&ProjectSourceId, WorkKind), Vec<&factory_types::ProjectIntake>> {
+        ) -> BTreeMap<(&ProjectSourceId, WorkKind), Vec<factory_types::ProjectIntake>> {
             let mut pairs = BTreeMap::new();
             for row in rows.iter().filter(|row| row.enabled) {
                 pairs
                     .entry((&row.source_id, row.kind))
                     .or_insert_with(Vec::new)
-                    .push(row);
+                    .push(row.for_routing());
             }
             pairs
         }
@@ -2854,6 +2854,34 @@ mod tests {
     fn configure(queue: &mut ProjectWorkQueue, rows: Vec<ProjectIntake>) {
         let previous = queue.intakes.clone();
         queue.reconcile_intakes(&previous, &ProjectIntakes::try_from(rows).unwrap());
+    }
+
+    #[test]
+    fn changing_an_account_keeps_a_verified_remote_match_with_its_winner() {
+        let mut queue = ProjectWorkQueue::empty("app");
+        let mut first = intake("Fix issue", &[]);
+        first
+            .filters
+            .push(IssueFilterClause::raw("remote", "engineering", false));
+        let other = intake("Fallback", &[]);
+        configure(&mut queue, vec![first.clone(), other.clone()]);
+        let issue = labeled_issue(1, &[]);
+        let listing = IntakeListing::read(&[first.clone(), other.clone()], |_| {
+            Ok(IssueList::new("repo", vec![issue.clone()]).with_server_filtered(true))
+        })
+        .unwrap();
+        queue.apply_intake_listing(&first.source_id, WorkKind::Issue, "github", &listing);
+        assert_eq!(
+            queue.work_item(&sample_issue(1)).unwrap().intake_id,
+            Some(first.id)
+        );
+        let before = queue.items.clone();
+        first
+            .accounts
+            .insert(factory_types::default_provider(), "work".into());
+        configure(&mut queue, vec![first.clone(), other]);
+        assert_eq!(queue.items, before);
+        assert_eq!(queue.intakes.get(first.id), Some(&first));
     }
 
     /// A queue whose intake sends every issue to Fix issue, with issues 1 to `count` started.

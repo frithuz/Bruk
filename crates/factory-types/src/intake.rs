@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{ProjectSourceId, WorkKind};
+use crate::{AgentProviderId, ProjectSourceId, WorkKind};
 
 /// Copied at launch so a fresh restart uses the same checkout policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +44,9 @@ pub struct ProjectIntake {
     pub kind: WorkKind,
     pub filters: Vec<IssueFilterClause>,
     pub workflow_name: Option<String>,
+    /// Per-provider local account choices. Never consulted when matching work.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accounts: BTreeMap<AgentProviderId, String>,
     pub enabled: bool,
     pub accept_done: bool,
     pub include_already_completed: bool,
@@ -64,6 +67,7 @@ impl ProjectIntake {
             kind,
             filters: Vec::new(),
             workflow_name: None,
+            accounts: BTreeMap::new(),
             enabled: true,
             accept_done: false,
             include_already_completed: false,
@@ -94,6 +98,15 @@ impl ProjectIntake {
                 || completed_ms
                     .zip(self.accept_done_since_ms)
                     .is_some_and(|(at, since)| at >= since))
+    }
+
+    /// Changing a login must never invalidate a provider's search results or
+    /// reclassify an item by trying to match it from a stale local snapshot.
+    pub fn for_routing(&self) -> Self {
+        Self {
+            accounts: BTreeMap::new(),
+            ..self.clone()
+        }
     }
 
     /// Filter membership alone, before routing and completion rules.
@@ -569,6 +582,35 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn intake_account_choices_follow_ids_through_edits_and_reload() {
+        let first = intake("Review");
+        let mut second = intake("Fix issue");
+        second.kind = WorkKind::Issue;
+        let mut rows = ProjectIntakes::try_from(vec![first.clone(), second.clone()]).unwrap();
+        for (row, account) in [(&first, "personal"), (&second, "work")] {
+            rows.edit(row.id, |draft| {
+                draft
+                    .accounts
+                    .insert(crate::default_provider(), account.into());
+            })
+            .unwrap();
+            assert_eq!(rows.get(row.id).unwrap().for_routing(), *row);
+        }
+        rows.move_to(second.id, 0).unwrap();
+        let saved: ProjectIntakes =
+            serde_json::from_str(&serde_json::to_string(&rows).unwrap()).unwrap();
+        assert_eq!(
+            saved.get(first.id).unwrap().accounts[&crate::default_provider()],
+            "personal"
+        );
+        assert_eq!(
+            saved.get(second.id).unwrap().accounts[&crate::default_provider()],
+            "work"
+        );
+        assert_eq!(saved.iter().next().unwrap().id, second.id);
     }
 
     #[test]

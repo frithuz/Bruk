@@ -2,10 +2,14 @@
 use factory_module_api::issues::{
     IssueFilterClause, IssueFilterQualifier, effective_clauses, find_qualifier,
 };
-use factory_store as store;
+use factory_store::{
+    self as store,
+    accounts::{AccountChoices, AccountRow, workflow_accounts},
+};
 use factory_types::{
     IntakeError, IntakeId, IssueSourceKind, ProjectIntake, ProjectSourceId, WorkKind,
 };
+use factory_ui_common::accounts::account_picker;
 use factory_ui_common::controls::{button, input, select};
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
 use nsh_base::{SelectItem, SelectValue};
@@ -83,6 +87,16 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
     let kind = signal(supported_kind(&initial, row.kind).unwrap_or(row.kind));
     let name = signal(row.name.clone());
     let routing = Routing::new(module, kind, &row, editing);
+    let accounts = signal(row.accounts.clone());
+    let choices = computed(move || {
+        workflow_accounts(
+            &store::active_project_settings(),
+            &routing.workflow.get(),
+            &AccountChoices::new(),
+            Some(&accounts.get()),
+            true,
+        )
+    });
     let accept_done = signal(row.accept_done);
     let history = signal(row.accept_done && row.include_already_completed);
     let retries = signal(row.checkout_retries.to_string());
@@ -147,6 +161,15 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
             draft.kind = take;
             draft.name = name.get_untracked();
             draft.filters = clauses;
+            draft.accounts = accounts.get_untracked();
+            if draft.workflow_name != workflow {
+                // Retain choices shared by both workflows. Don't carry a
+                // hidden override into a later assignment on this intake.
+                let active = choices.get_untracked();
+                draft
+                    .accounts
+                    .retain(|provider, _| active.iter().any(|row| &row.provider == provider));
+            }
             draft.workflow_name = workflow;
             draft.accept_done = accept_done.get_untracked();
             draft.include_already_completed = draft.accept_done && history.get_untracked();
@@ -181,6 +204,7 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
         kind.get();
         routing.filters.with(|_| ());
         routing.workflow.with(|_| ());
+        accounts.with(|_| ());
         accept_done.get();
         history.get();
         retries.with(|_| ());
@@ -236,6 +260,32 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
         }))
         .child(source_fields(module, kind, error, routing))
         .child(routing.fields())
+        .child(dynamic(move || {
+            if routing.workflow.get().is_empty() {
+                return text("Choose a workflow to set the accounts for this intake.")
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted())
+                    .into_element();
+            }
+            let mut block = view().gap(px(8.0));
+            for row in choices.get() {
+                block = block.child(account_picker(
+                    "ps-intake",
+                    row,
+                    true,
+                    move |provider, id| {
+                        accounts.update(|draft| {
+                            if let Some(id) = id {
+                                draft.insert(provider.clone(), id.to_owned());
+                            } else {
+                                draft.remove(provider);
+                            }
+                        });
+                    },
+                ));
+            }
+            block.into_element()
+        }))
         .child(when(
             move || kind.get() == WorkKind::PullRequest,
             move || {
@@ -278,7 +328,9 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
             }
             switches
         }))
-        .child(dynamic(move || preview_status(preview.get())))
+        .child(dynamic(move || {
+            preview_status(preview.get(), &routing.workflow.get(), choices.get())
+        }))
         .child(when(
             move || error.get().is_some(),
             move || {
@@ -379,7 +431,12 @@ fn draft_input(
         )
 }
 
-fn preview_status(state: Preview) -> impl IntoElement {
+fn preview_status(
+    state: Preview,
+    workflow: &str,
+    choices: Vec<AccountRow>,
+) -> impl IntoElement + use<> {
+    let matched = matches!(&state, Preview::Finished(Ok(result)) if result.eligible > 0);
     let (message, color, examples) = match state {
         Preview::Idle => return view().into_element(),
         Preview::Loading => ("Previewing…".to_owned(), palette::text_muted(), vec![]),
@@ -409,6 +466,41 @@ fn preview_status(state: Preview) -> impl IntoElement {
             .text_size(px(12.0))
             .text_color(color),
     );
+    if matched {
+        let needs_setup = choices.iter().any(|row| row.problem.is_some());
+        let note = if workflow.is_empty() {
+            "These items need a workflow before they can start."
+        } else if needs_setup {
+            "Eligible items match this intake and will wait for account setup."
+        } else {
+            "Eligible items match this intake."
+        };
+        status = status.child(
+            text(note)
+                .test_id("ps-intake-preview-readiness")
+                .text_size(px(12.0))
+                .text_color(if needs_setup {
+                    palette::warning_text()
+                } else {
+                    palette::text_secondary()
+                }),
+        );
+        for row in choices {
+            let detail = row.problem.unwrap_or_else(|| {
+                format!(
+                    "{} · {} ({})",
+                    store::agent_label(&row.provider),
+                    row.name,
+                    row.source
+                )
+            });
+            status = status.child(
+                text(detail)
+                    .text_size(px(12.0))
+                    .text_color(palette::text_secondary()),
+            );
+        }
+    }
     for example in examples {
         status = status.child(
             text(format!("{} {}", example.identifier, example.title))

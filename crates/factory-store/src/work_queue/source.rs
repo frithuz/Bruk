@@ -353,7 +353,7 @@ impl Listing {
                     .map(|row| ProjectIntake {
                         failure_streak: 0,
                         suspended: false,
-                        ..row.clone()
+                        ..row.for_routing()
                     })
                     .collect(),
             })
