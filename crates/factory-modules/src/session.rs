@@ -2373,14 +2373,12 @@ impl ModuleHost {
             .unwrap_or_else(|| request.provider.as_str());
         factory_module_api::agent::AccountRef::new(&request.provider, id)?;
         let (agent, _opening) = self.loaded_busy(id)?;
-        if !agent.descriptor.login_environment.is_empty() {
+        let check_environment = |keys: &[String]| -> Result<(), HostError> {
+            if keys.is_empty() {
+                return Ok(());
+            }
             let env = request.environment.agent_env();
-            if let Some(key) = agent
-                .descriptor
-                .login_environment
-                .iter()
-                .find(|key| env.contains_key(key.as_str()))
-            {
+            if let Some(key) = keys.iter().find(|key| env.contains_key(key.as_str())) {
                 return Err(HostError::Agent(AgentError::AuthRequired {
                     message: format!(
                         "Remove `{}` from the project's variables or secrets. It can override the selected {} login.",
@@ -2389,9 +2387,22 @@ impl ModuleHost {
                     ),
                 }));
             }
-        }
+            Ok(())
+        };
+        check_environment(&agent.descriptor.login_environment)?;
         if agent.needs_check(request.automatic) {
             self.status(id)?;
+        }
+        // A cloud SDK's environment can select an entirely different identity.
+        // Only guard its keys for the method using it, or an unverified method.
+        let selected = agent.login_method();
+        let method = selected
+            .as_deref()
+            .and_then(|id| agent.descriptor.account_method(id));
+        for candidate in &agent.descriptor.account_methods {
+            if method.is_none_or(|current| current.id == candidate.id) {
+                check_environment(&candidate.login_environment)?;
+            }
         }
         let agent = agent.for_session(&request.provider, request.automatic)?;
         let descriptor = &agent.descriptor;

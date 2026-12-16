@@ -58,6 +58,33 @@ const LOGIN_ENV: &[&str] = &[
     "AWS_BEARER_TOKEN_BEDROCK",
 ];
 
+const BEDROCK_ENV: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_SECURITY_TOKEN",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_BEDROCK",
+    "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+];
+
+const VERTEX_ENV: &[&str] = &[
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "CLOUDSDK_CONFIG",
+    "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+    "CLOUDSDK_AUTH_ACCESS_TOKEN",
+    "CLOUDSDK_CORE_ACCOUNT",
+];
+
 fn missing_key() -> AgentError {
     AgentError::AuthRequired {
         message: "The selected Claude API key is missing. Sign in again in Settings › Providers."
@@ -67,11 +94,16 @@ fn missing_key() -> AgentError {
 
 // A project or local setting can override even a correctly scoped home.
 // Do not echo a parser error, which can contain the credential itself.
-fn check_repository(request: &SessionStartRequest) -> Result<(), AgentError> {
+fn check_repository(request: &SessionStartRequest, method: Option<&str>) -> Result<(), AgentError> {
     use std::{fs, io::Read};
     if !request.include_repo_instructions {
         return Ok(());
     }
+    let cloud_env = match method {
+        Some(sign_in::BEDROCK_LOGIN) => BEDROCK_ENV,
+        Some(sign_in::VERTEX_LOGIN) => VERTEX_ENV,
+        _ => &[],
+    };
     let root = request
         .working_dir
         .ancestors()
@@ -101,6 +133,7 @@ fn check_repository(request: &SessionStartRequest) -> Result<(), AgentError> {
                 serde_json::from_reader(input).map_err(|_| invalid())?;
             if LOGIN_ENV
                 .iter()
+                .chain(cloud_env)
                 .any(|key| settings["env"].get(*key).is_some())
                 || [
                     "apiKeyHelper",
@@ -233,7 +266,7 @@ impl ClaudeAgent {
     /// sessions offer are read from a session and kept ([`SessionChoices::read`]).
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
-        let mut method = login::method(ctx);
+        let method = login::method(ctx);
         let (credentials, problem) = match Credentials::current(ctx, method.as_deref()) {
             Ok(Some(credentials)) => (credentials, None),
             // A subscription may still be present. Never fall back to it when
@@ -272,15 +305,9 @@ impl ClaudeAgent {
             (Some(reported), Some(own)) if credentials::is_own(own) => {
                 own_status(own, &credentials, &reported, methods)
             }
-            (Some(reported), _) => {
-                let status = sign_in::auth_status(&reported, methods);
-                // Claude's own login is gone, so Bruk forgets how it was made.
-                if status.is_signed_out() {
-                    login::forget(ctx, "signed_out");
-                    method = None;
-                }
-                status
-            }
+            // Status can race a later sign-in. Only an explicit sign-out
+            // or removal is allowed to erase the selected method.
+            (Some(reported), _) => sign_in::auth_status(&reported, methods),
         };
         let status = login::with_method(status, method);
         if status.is_signed_in() {
@@ -313,6 +340,10 @@ impl ClaudeAgent {
                     describe(reported.as_ref())
                 )));
             }
+        }
+        let _login = login::lock(ctx)?;
+        if cancel.is_cancelled() {
+            return Err(ModuleError::Cancelled);
         }
         match &credentials {
             Credentials::ApiKey(key) => credentials::keep_api_key(ctx, key)?,
@@ -534,8 +565,8 @@ impl AgentProvider for ClaudeAgent {
                 .with_account_method(AccountMethod::new(sign_in::API_KEY_LOGIN, LoginOwnership::Managed, true))
                 // Claude stores a keyless Console login outside CLAUDE_CONFIG_DIR.
                 .with_account_method(AccountMethod::new(sign_in::CONSOLE_LOGIN, LoginOwnership::Shared, false))
-                .with_account_method(AccountMethod::new(sign_in::BEDROCK_LOGIN, LoginOwnership::Shared, false))
-                .with_account_method(AccountMethod::new(sign_in::VERTEX_LOGIN, LoginOwnership::Shared, false))
+                .with_account_method(AccountMethod::new(sign_in::BEDROCK_LOGIN, LoginOwnership::Shared, false).with_login_environment(BEDROCK_ENV.iter().copied()))
+                .with_account_method(AccountMethod::new(sign_in::VERTEX_LOGIN, LoginOwnership::Shared, false).with_login_environment(VERTEX_ENV.iter().copied()))
                 .with_removal_note(credentials::REMOVAL_NOTE),
             AgentDescriptor::with_caveat,
         )
@@ -648,6 +679,10 @@ impl AgentProvider for ClaudeAgent {
         )?;
         let status = sign_in::auth_status(&status, methods);
         if status.is_signed_in() {
+            let _login = login::lock(ctx)?;
+            if cancel.is_cancelled() {
+                return Err(ModuleError::Cancelled);
+            }
             drop_api_key(ctx);
             if let Err(err) = login::remember(ctx, &request.method_id) {
                 ctx.log().warn(
@@ -664,6 +699,7 @@ impl AgentProvider for ClaudeAgent {
     /// Code login, and their AWS and Google logins, aren't touched.
     fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
         factory_acp::sign_in::require_live(ctx)?;
+        let _login = login::lock(ctx)?;
         credentials::forget_api_key(ctx)?;
         ctx.log()
             .info("sign-in", "agent.sign_out agent=claude outcome=key_deleted");
@@ -681,6 +717,7 @@ impl AgentProvider for ClaudeAgent {
     /// in its config folder, stays, as what's installed does, and Claude Code's isn't touched:
     /// nothing starts the adapter or sends `logout`.
     fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        let _login = login::lock(ctx)?;
         credentials::forget_api_key(ctx)?;
         if login::method(ctx).as_deref() == Some(sign_in::API_KEY_LOGIN) {
             login::forget(ctx, "removed_key");
@@ -709,8 +746,8 @@ impl AgentProvider for ClaudeAgent {
                 callbacks.on_event(AgentEvent::warning(warning));
             }
         }
-        check_repository(&request)?;
         let method = login::method(ctx);
+        check_repository(&request, method.as_deref())?;
         if ctx.automatic()
             && method.as_deref().is_some_and(|id| {
                 self.descriptor()

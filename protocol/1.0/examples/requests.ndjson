@@ -28,3 +28,5 @@
 {"jsonrpc":"2.0","id":30,"method":"session.close","params":{"session":6}}
 {"jsonrpc":"2.0","id":31,"method":"issues.comment_for_operation","params":{"id":"boards","operation_id":[42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42],"project":{"id":41,"name":"api","root_path":"/work/api"},"target":{"kind":"issue","number":12},"body":"Ready"}}
 {"jsonrpc":"2.0","id":32,"method":"issues.verify","params":{"id":"boards","operation_id":[42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42]}}
+{"jsonrpc":"2.0","id":33,"method":"agent.status","params":{"id":"pilot","account_id":"pilot:0123456789abcdef0123456789abcdef","automatic":false,"pick_context":19}}
+{"jsonrpc":"2.0","id":34,"method":"host.settings.load","params":{"scope":{"scope":"global"},"context":19}}

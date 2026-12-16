@@ -34,6 +34,19 @@ pub(crate) fn method(ctx: &ModuleContext) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Hold only while committing or removing the key and method. A late
+/// cancellation cannot race removal and put the key back afterwards.
+pub(crate) fn lock(ctx: &ModuleContext) -> Result<fs::File, ModuleError> {
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(ctx.account_data_dir()?.join(".bruk-login.lock"))
+        .map_err(crate::home::io_error)?;
+    file.lock().map_err(crate::home::io_error)?;
+    Ok(file)
+}
+
 /// Notes `method_id` as the method Bruk signed in with.
 pub(crate) fn remember(ctx: &ModuleContext, method_id: &str) -> Result<(), ModuleError> {
     let path = ctx.account_data_dir()?.join(LOGIN_FILE);

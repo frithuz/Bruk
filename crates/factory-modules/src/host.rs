@@ -562,6 +562,7 @@ struct AccountCheck {
     signed_out: bool,
     removed: bool,
     ownership: LoginOwnership,
+    method: Option<String>,
 }
 
 /// A reply that cannot be decoded after redaction must never be shown raw.
@@ -599,7 +600,7 @@ impl LoadedAgent {
         Ok(self)
     }
 
-    fn removed(&self) -> bool {
+    pub(crate) fn removed(&self) -> bool {
         lock(&self.checks)
             .accounts
             .get(self.account_id())
@@ -633,9 +634,8 @@ impl LoadedAgent {
         check.latest = 0;
         check.signed_out = signed_out;
         check.ownership = LoginOwnership::Unknown;
-        if signed_out {
-            check.listed = None;
-        }
+        check.method = None;
+        check.listed = None;
     }
 
     pub(crate) fn needs_check(&self, automatic: bool) -> bool {
@@ -663,8 +663,17 @@ impl LoadedAgent {
         if let Some(c) = checks.accounts.get_mut(self.account_id()) {
             c.latest = 0;
             c.ownership = LoginOwnership::Unknown;
+            c.method = None;
             c.listed = None;
         }
+    }
+
+    pub(crate) fn login_method(&self) -> Option<String> {
+        lock(&self.checks)
+            .accounts
+            .get(self.account_id())?
+            .method
+            .clone()
     }
 
     pub(crate) fn check_dispatch(&self) -> Result<(), HostError> {
@@ -757,8 +766,13 @@ impl LoadedAgent {
             check.listed = Some(status.available_models.clone());
             check.signed_out = status.auth.is_signed_out();
             check.ownership = self.descriptor.login_ownership(&status.auth);
+            check.method = match &status.auth {
+                AuthStatus::SignedIn { method_id, .. } => method_id.clone(),
+                _ => None,
+            };
         } else {
             check.ownership = LoginOwnership::Unknown;
+            check.method = None;
         }
         true
     }
@@ -2136,7 +2150,7 @@ impl ModuleHost {
 
     /// Signs in, and blocks until the sign-in ends; call it from a worker thread.
     ///
-    /// One sign-in runs per agent at a time ([`HostError::SignInInProgress`] otherwise). It gives
+    /// One sign-in runs per account at a time ([`HostError::SignInInProgress`] otherwise). It gives
     /// up after the request's timeout, or [`SignInRequest::DEFAULT_TIMEOUT_SECS`] without one, and
     /// stops when `cancel` fires, [`ModuleHost::cancel_sign_in`] is called or Bruk quits: the
     /// module is told to stop, and if it hasn't a few seconds later the call returns anyway

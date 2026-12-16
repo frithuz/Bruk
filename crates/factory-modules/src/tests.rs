@@ -3969,3 +3969,41 @@ fn shared_login_reservations_follow_current_status_and_ignore_late_replies() {
     assert!(second.check_dispatch().is_err());
     assert!(agent.reserve_shared().is_ok());
 }
+
+#[test]
+fn a_cloud_credential_only_conflicts_with_the_method_using_it() {
+    use factory_module_api::agent::{AccountMethod, LoginOwnership};
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+    agent.descriptor = agent
+        .descriptor
+        .with_account_method(AccountMethod::new("key", LoginOwnership::Managed, true))
+        .with_account_method(
+            AccountMethod::new("cloud", LoginOwnership::Shared, false)
+                .with_login_environment(["AWS_PROFILE"]),
+        );
+    let f = host_with(agent);
+    let open = |method: &str| {
+        let (agent, generation) = f.host.begin_status("fake").unwrap();
+        let mut status = Ok(AgentStatus::new(
+            InstallStatus::installed("1"),
+            AuthStatus::SignedIn {
+                method_id: Some(method.into()),
+                account_label: None,
+                plan: None,
+                shared_machine_wide: method == "cloud",
+                linked_login: false,
+            },
+        ));
+        assert!(agent.note_status(generation, &mut status));
+        let req = request(&f, SandboxMode::FullAccess).with_environment(
+            crate::SessionEnvironment::new().with_secret("AWS_PROFILE", "private-profile"),
+        );
+        f.host
+            .open_session(req, collecting().1, &CancelToken::new())
+    };
+    assert!(
+        matches!(open("cloud"),Err(HostError::Agent(AgentError::AuthRequired{message})) if message.contains("AWS_PROFILE") && !message.contains("private-profile"))
+    );
+    open("key").unwrap().close();
+    assert_eq!(lock(&f.agent.starts).len(), 1);
+}

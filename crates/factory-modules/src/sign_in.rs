@@ -311,6 +311,11 @@ pub(crate) fn run(
         provider: agent.account_id(),
         generation,
     };
+    // Removal may have raced registration. From here on the removal
+    // call will find this token and stop it before cleaning up.
+    if agent.removed() {
+        return Err(ModuleError::Cancelled.into());
+    }
     let (tx, rx) = mpsc::channel::<Message>();
     let _wake = {
         let tx = tx.clone();

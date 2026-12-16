@@ -2062,3 +2062,44 @@ fn claude_refuses_a_link_to_another_profiles_configuration() {
     assert!(f.fake.spawned().is_empty());
     assert_eq!(sibling.path().read_dir().unwrap().count(), 0);
 }
+
+#[test]
+fn cloud_logins_reject_project_credentials_and_keep_their_selected_method() {
+    let f = cloud_fixture();
+    let dir = f.workspace.path().join(".claude");
+    fs::create_dir_all(&dir).unwrap();
+    for (method, key) in [
+        (BEDROCK_LOGIN, "AWS_PROFILE"),
+        (BEDROCK_LOGIN, "AWS_ACCESS_KEY_ID"),
+        (VERTEX_LOGIN, "GOOGLE_APPLICATION_CREDENTIALS"),
+    ] {
+        assert!(
+            f.agent
+                .descriptor()
+                .account_method(method)
+                .unwrap()
+                .login_environment
+                .iter()
+                .any(|name| name == key)
+        );
+        login::remember(&f.ctx(), method).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            json!({"env":{(key):"secret-value"}}).to_string(),
+        )
+        .unwrap();
+        let opened = f.agent.open_session(
+            &f.ctx(),
+            f.request(SandboxMode::FullAccess),
+            Arc::new(RecordingSessionCallbacks::new()),
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(opened,Err(AgentError::AuthRequired{message}) if message.contains("settings.json") && !message.contains("secret-value"))
+        );
+    }
+    login::remember(&f.ctx(), SUBSCRIPTION_LOGIN).unwrap();
+    f.fake.set_signed_in(false);
+    assert!(f.agent.status(&f.ctx()).unwrap().auth.is_signed_out());
+    assert_eq!(login::method(&f.ctx()).as_deref(), Some(SUBSCRIPTION_LOGIN));
+}

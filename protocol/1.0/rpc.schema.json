@@ -148,6 +148,18 @@
               "name": {"type": "string", "minLength": 1},
               "short_badge": {"type": "string", "minLength": 1, "maxLength": 2},
               "capabilities": {"type": "object"},
+              "login_environment": {"$ref": "#/$defs/loginEnvironment"},
+              "account_methods": {
+                "type": "array", "items": {
+                  "type": "object", "required": ["id"],
+                  "properties": {
+                    "id": {"type": "string", "minLength": 1},
+                    "independent": {"type": "boolean"},
+                    "ownership": {"enum": ["managed", "linked", "shared", "unknown"]},
+                    "login_environment": {"$ref": "#/$defs/loginEnvironment"}
+                  }
+                }
+              },
               "icon": {
                 "type": "object", "required": ["kind"],
                 "oneOf": [
@@ -189,6 +201,16 @@
       "type": "object",
       "required": ["id"],
       "properties": {"id": {"$ref": "manifest.schema.json#/$defs/id"}}
+    },
+    "loginEnvironment": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "accountCall": {
+      "$ref": "#/$defs/descriptor", "type": "object",
+      "properties": {
+        "account_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}(:[0-9a-f]{32})?$"},
+        "automatic": {"type": "boolean"},
+        "pick_context": {"$ref": "#/$defs/id"}
+      },
+      "dependentRequired": {"account_id": ["pick_context", "automatic"], "automatic": ["account_id"]}
     },
     "stepPort": {
       "type": "object", "required": ["id", "label"],
@@ -601,18 +623,21 @@
         },
         {
           "properties": {
-            "method": {"enum": [
-              "step.settings_schema", "agent.settings_schema", "agent.status", "agent.rollback_version",
-              "agent.sign_out", "agent.forget_secrets"
-            ]},
+            "method": {"enum": ["step.settings_schema", "agent.rollback_version"]},
             "params": {"$ref": "#/$defs/descriptor"}
+          }
+        },
+        {
+          "properties": {
+            "method": {"enum": ["agent.settings_schema", "agent.status", "agent.sign_out", "agent.forget_secrets"]},
+            "params": {"$ref": "#/$defs/accountCall"}
           }
         },
         {
           "properties": {
             "method": {"const": "agent.invoke_setting_action"},
             "params": {
-              "$ref": "#/$defs/descriptor", "type": "object", "required": ["action_id", "values"],
+              "$ref": "#/$defs/accountCall", "type": "object", "required": ["action_id", "values"],
               "properties": {"action_id": {"type": "string"}, "values": {"type": "object"}}
             }
           }
@@ -648,7 +673,7 @@
           "properties": {
             "method": {"const": "agent.sign_in"},
             "params": {
-              "$ref": "#/$defs/descriptor", "type": "object", "required": ["request", "events"],
+              "$ref": "#/$defs/accountCall", "type": "object", "required": ["request", "events"],
               "properties": {
                 "events": {"$ref": "#/$defs/id"},
                 "request": {
@@ -666,7 +691,7 @@
           "properties": {
             "method": {"const": "agent.open_session"},
             "params": {
-              "$ref": "#/$defs/descriptor",
+              "$ref": "#/$defs/accountCall",
               "type": "object", "required": ["session", "request"],
               "properties": {
                 "session": {"$ref": "#/$defs/id"},
@@ -750,7 +775,7 @@
         {
           "properties": {
             "method": {"enum": ["host.settings.load", "host.settings.save"]},
-            "params": {"type": "object", "required": ["scope"], "properties": {"scope": {"$ref": "#/$defs/scope"}, "values": {"type": "object"}}}
+            "params": {"type": "object", "required": ["scope"], "properties": {"context": {"$ref": "#/$defs/id"}, "scope": {"$ref": "#/$defs/scope"}, "values": {"type": "object"}}}
           },
           "if": {"properties": {"method": {"const": "host.settings.save"}}},
           "then": {"properties": {"params": {"type": "object", "required": ["values"]}}}
@@ -790,7 +815,7 @@
         {
           "properties": {
             "method": {"enum": ["host.secrets.get", "host.secrets.delete"]},
-            "params": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}
+            "params": {"type": "object", "required": ["name"], "properties": {"context": {"$ref": "#/$defs/id"}, "name": {"type": "string"}}}
           }
         },
         {
@@ -845,7 +870,7 @@
             "method": {"const": "host.secrets.set"},
             "params": {
               "type": "object", "required": ["name", "label", "value"],
-              "properties": {"name": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}}
+              "properties": {"context": {"$ref": "#/$defs/id"}, "name": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}}
             }
           }
         },

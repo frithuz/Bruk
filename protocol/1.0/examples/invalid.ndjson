@@ -35,3 +35,5 @@
 {"jsonrpc":"2.0","id":32,"method":"issues.verify","params":{"id":"boards","operation_id":[42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42],"body":"Ready"}}
 {"jsonrpc":"2.0","id":33,"method":"step.verify","params":{"id":"summarize","operation_id":[54,79,13,18,119,176,83,32,72,1,17,9,53,120,0,1,5,2,64,57,89,96,32,1,1,5,2,64,57,89,96,32],"request":{"step_id":"report","env_token":"env-34","attempt":1,"operation_id":[54,79,13,18,119,176,83,32,72,1,17,9,53,120,0,1,5,2,64,57,89,96,32,1,1,5,2,64,57,89,96,32]}}}
 {"jsonrpc":"2.0","id":34,"method":"step.verify","params":{"id":"summarize","operation_id":[54,79,13,18,119,176,83,32,72,1,17,9,53,120,0,1,5,2,64,57,89,96,32,1,1,5,2,64,57,89,96,32],"env_token":"env-34"}}
+{"jsonrpc":"2.0","id":35,"method":"agent.status","params":{"id":"pilot","account_id":"../wrong","automatic":false,"pick_context":19}}
+{"jsonrpc":"2.0","id":36,"method":"agent.status","params":{"id":"pilot","account_id":"pilot","automatic":true}}

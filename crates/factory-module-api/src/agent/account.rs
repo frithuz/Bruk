@@ -25,6 +25,9 @@ pub struct AccountMethod {
     pub independent: bool,
     #[serde(default)]
     pub ownership: LoginOwnership,
+    /// Variables or secrets that could change this method's credentials.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_environment: Vec<String>,
 }
 
 impl AccountMethod {
@@ -33,7 +36,18 @@ impl AccountMethod {
             id: id.into(),
             ownership,
             independent,
+            login_environment: vec![],
         }
+    }
+
+    #[must_use]
+    pub fn with_login_environment(
+        mut self,
+        keys: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.login_environment
+            .extend(keys.into_iter().map(Into::into));
+        self
     }
 }
 
