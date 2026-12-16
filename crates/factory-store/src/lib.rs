@@ -5,6 +5,7 @@
 //! own, with the functions the views call, re-exported below. A change to one domain draws again
 //! only what reads that domain.
 
+pub mod accounts;
 mod agent_pages;
 pub mod artifacts;
 pub mod audit;
