@@ -41,6 +41,14 @@ impl ClaudeSession {
         }
     }
 
+    fn check_login(&self) -> Result<(), AgentError> {
+        crate::login::check_identity(
+            &self.ctx,
+            crate::login::method(&self.ctx).as_deref(),
+            self.inner.connection().pushed_auth_status().as_ref(),
+        )
+    }
+
     fn record_cost(&self) {
         if let Some(total) = self.inner.cost_total_micros() {
             self.costs.record(&self.ctx, self.inner.session_id(), total);
@@ -62,12 +70,14 @@ impl AgentSession for ClaudeSession {
         request: PromptRequest,
         cancel: &CancelToken,
     ) -> Result<PromptOutcome, AgentError> {
+        self.check_login()?;
         let outcome = self.inner.prompt(request, cancel);
         self.record_cost();
         outcome
     }
 
     fn steer(&self, note: &str) -> Result<(), AgentError> {
+        self.check_login()?;
         self.inner.steer(note)
     }
 

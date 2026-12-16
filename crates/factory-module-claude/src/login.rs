@@ -105,3 +105,22 @@ pub(crate) fn with_method(status: AuthStatus, method: Option<String>) -> AuthSta
 pub(crate) fn cost_is_estimate(method: Option<&str>) -> bool {
     !matches!(method, Some(CONSOLE_LOGIN | API_KEY_LOGIN))
 }
+
+/// Browser logins may report a stable email and organization. If available,
+/// pin them to the account across sign-out and reconnect.
+pub(crate) fn check_identity(
+    ctx: &ModuleContext,
+    method: Option<&str>,
+    reported: Option<&factory_acp::client::AcpAuthStatus>,
+) -> Result<(), factory_module_api::agent::AgentError> {
+    if ctx.account().is_some()
+        && matches!(
+            method,
+            Some(factory_acp::sign_in::claude::SUBSCRIPTION_LOGIN | CONSOLE_LOGIN)
+        )
+    {
+        let path = ctx.account_data_dir().map_err(ModuleError::from)?;
+        factory_acp::sign_in::check_reported_identity("Claude", &path, None, reported)?;
+    }
+    Ok(())
+}

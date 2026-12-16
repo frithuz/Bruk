@@ -297,6 +297,7 @@ impl ClaudeAgent {
             None => {}
         }
         let reported = running.connection.auth_status(AUTH_STATUS_WAIT, &cancel)?;
+        login::check_identity(ctx, method.as_deref(), reported.as_ref())?;
         let status = match (reported, method.as_deref()) {
             (None, _) => AuthStatus::Unknown {
                 reason: "Claude didn't say whether it is signed in".to_owned(),
@@ -595,9 +596,12 @@ impl AgentProvider for ClaudeAgent {
                         &format!("agent.status_failed agent=claude err={}", err.kind()),
                     )
                 })
-                .unwrap_or_else(|err| AuthStatus::Unknown {
-                    reason: format!("Bruk couldn't ask Claude whether it is signed in: {err}"),
-                    methods: Vec::new(),
+                .unwrap_or_else(|err| match err {
+                    AgentError::AuthRequired { message } => AuthStatus::needs_sign_in(message, []),
+                    _ => AuthStatus::Unknown {
+                        reason: format!("Bruk couldn't ask Claude whether it is signed in: {err}"),
+                        methods: Vec::new(),
+                    },
                 })
         } else {
             AuthStatus::Unknown {
@@ -677,6 +681,7 @@ impl AgentProvider for ClaudeAgent {
             events,
             cancel,
         )?;
+        login::check_identity(ctx, Some(&request.method_id), Some(&status))?;
         let status = sign_in::auth_status(&status, methods);
         if status.is_signed_in() {
             let _login = login::lock(ctx)?;
@@ -787,6 +792,15 @@ impl AgentProvider for ClaudeAgent {
         let connection =
             AcpConnection::spawn(ctx, spec, Self::client_options(ctx), adapter, cancel)?;
 
+        if ctx.account().is_some()
+            && matches!(
+                method.as_deref(),
+                Some(sign_in::SUBSCRIPTION_LOGIN | sign_in::CONSOLE_LOGIN)
+            )
+        {
+            let status = connection.auth_status(AUTH_STATUS_WAIT, cancel)?;
+            login::check_identity(ctx, method.as_deref(), status.as_ref())?;
+        }
         let mut options = SessionOptions::new();
         if let Some(session_id) = &request.resume_session_id
             && let Some(total) = self.costs.total(ctx, session_id)

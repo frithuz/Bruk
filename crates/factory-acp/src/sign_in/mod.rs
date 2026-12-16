@@ -101,3 +101,69 @@ pub(crate) fn stored(
         other => other,
     }
 }
+
+fn identity_changed(provider: &str) -> factory_module_api::agent::AgentError {
+    factory_module_api::agent::AgentError::AuthRequired {
+        message: format!(
+            "{provider} reported a different account or workspace. Restore the original login or add a new account in Settings › Providers."
+        ),
+    }
+}
+
+/// Verify only stable account fields, never labels, plans, tokens or API keys.
+/// Keep digests inside the selected account so reconnecting a different
+/// identity cannot expose an existing conversation.
+pub fn check_reported_identity(
+    provider: &str,
+    home: &std::path::Path,
+    account_id: Option<&str>,
+    reported: Option<&crate::client::AcpAuthStatus>,
+) -> Result<(), factory_module_api::agent::AgentError> {
+    use crate::client::AcpAuthStatus;
+    use factory_module_api::agent::AgentError;
+    use sha2::{Digest, Sha256};
+    use std::{fs, io};
+    let unreadable = || AgentError::AuthRequired {
+        message: format!(
+            "Bruk couldn't verify the selected {provider} login. Check its account folder."
+        ),
+    };
+    let status = reported.filter(|s| s.is_signed_in());
+    let account = status.and_then(AcpAuthStatus::active_account);
+    let email = status
+        .and_then(|s| s.email.as_deref())
+        .or_else(|| account.and_then(|a| a.email.as_deref()))
+        .map(str::to_lowercase);
+    let org = account.and_then(|a| a.organization.as_deref());
+    // Simultaneous sessions may learn the identity at the same time.
+    // Check every available field before committing any new information.
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join(".bruk-identity.lock"))
+        .map_err(|_| unreadable())?;
+    lock.lock().map_err(|_| unreadable())?;
+    let mut missing = Vec::new();
+    for (field, value) in [
+        ("account", account_id),
+        ("identity", email.as_deref()),
+        ("workspace", org),
+    ] {
+        let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        let file = home.join(format!(".bruk-{field}"));
+        let digest = format!("{:x}", Sha256::digest(value.trim().as_bytes()));
+        match fs::read_to_string(&file) {
+            Ok(expected) if expected != digest => return Err(identity_changed(provider)),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => missing.push((file, digest)),
+            Err(_) => return Err(unreadable()),
+        }
+    }
+    for (file, digest) in missing {
+        crate::fsutil::write_atomically(&file, digest.as_bytes()).map_err(|_| unreadable())?;
+    }
+    Ok(())
+}

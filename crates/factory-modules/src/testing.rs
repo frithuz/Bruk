@@ -553,9 +553,13 @@ fn independent_claude_keys_use_separate_homes_and_reopen_the_original_session() 
         (first.join().unwrap(), second)
     });
     let session = business.session_id().to_owned();
+    sign_in("claude", "fake-rotated-key");
+    let prompt = || factory_module_api::agent::PromptRequest::text("hello");
+    assert!(personal.prompt(prompt(), &cancel).is_err());
+    business.prompt(prompt(), &cancel).unwrap();
+    assert_eq!(module.fake().received("session/prompt").len(), 1);
     personal.close();
     business.close();
-    sign_in("claude", "fake-rotated-key");
     host.forget_secrets("claude").unwrap();
     open(request(work).with_resume_session_id(session)).close();
     let specs = module.fake().spawned();

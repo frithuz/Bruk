@@ -479,6 +479,9 @@ pub(crate) struct LoadedAgent {
     pub(crate) ctx: HostContext,
     pub(crate) activity: Arc<ModuleActivity>,
     checks: Arc<Mutex<StatusChecks>>,
+    // A running adapter must never keep using an earlier login after
+    // this account signs out and back in.
+    session_login: Option<u64>,
     pub(crate) settings_id: ModuleId,
 }
 
@@ -563,6 +566,7 @@ struct AccountCheck {
     removed: bool,
     ownership: LoginOwnership,
     method: Option<String>,
+    login_generation: u64,
 }
 
 /// A reply that cannot be decoded after redaction must never be shown raw.
@@ -632,6 +636,7 @@ impl LoadedAgent {
             .entry(self.account_id().to_owned())
             .or_default();
         check.latest = 0;
+        check.login_generation = check.login_generation.wrapping_add(1);
         check.signed_out = signed_out;
         check.ownership = LoginOwnership::Unknown;
         check.method = None;
@@ -681,6 +686,11 @@ impl LoadedAgent {
         let check = checks.accounts.get(self.account_id());
         let denied = if checks.retired || check.is_some_and(|c| c.signed_out || c.removed) {
             Some("Sign back in to the selected account.")
+        } else if self
+            .session_login
+            .is_some_and(|generation| generation != check.map_or(0, |c| c.login_generation))
+        {
+            Some("This session's login changed. Reopen it using the original account.")
         } else if self.ctx.automatic()
             && !check.is_some_and(|c| c.ownership == LoginOwnership::Managed)
         {
@@ -712,6 +722,12 @@ impl LoadedAgent {
             let account = self.ctx.account().expect("account bound by host").clone();
             self.ctx.base = self.ctx.base.clone().with_account(account, true);
         }
+        self.session_login = Some(
+            lock(&self.checks)
+                .accounts
+                .get(self.account_id())
+                .map_or(0, |c| c.login_generation),
+        );
         self.check_dispatch()?;
         Ok(self)
     }
@@ -764,6 +780,9 @@ impl LoadedAgent {
                 }
             }
             check.listed = Some(status.available_models.clone());
+            if !check.signed_out && status.auth.is_signed_out() {
+                check.login_generation = check.login_generation.wrapping_add(1);
+            }
             check.signed_out = status.auth.is_signed_out();
             check.ownership = self.descriptor.login_ownership(&status.auth);
             check.method = match &status.auth {
@@ -1201,6 +1220,7 @@ impl ModuleHost {
                 ctx: entry.ctx.clone(),
                 activity: Arc::clone(&entry.activity),
                 checks: Arc::default(),
+                session_login: None,
                 settings_id: id.clone(),
             });
         }

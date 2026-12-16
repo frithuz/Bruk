@@ -2103,3 +2103,38 @@ fn cloud_logins_reject_project_credentials_and_keep_their_selected_method() {
     assert!(f.agent.status(&f.ctx()).unwrap().auth.is_signed_out());
     assert_eq!(login::method(&f.ctx()).as_deref(), Some(SUBSCRIPTION_LOGIN));
 }
+
+#[test]
+fn a_different_subscription_cannot_reopen_the_original_conversation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let changed = Arc::new(AtomicBool::new(false));
+    let flag = changed.clone();
+    let f = Fixture::on("macos", FakeAcpAgent::new().with_status_for_env(move |_| {
+        let email = if flag.load(Ordering::Relaxed) { "other@example.test" } else { "original@example.test" };
+        Some(json!({"state":"authenticated","accounts":[{"label":"Subscription","email":email,"active":true}]}))
+    }));
+    f.install(VERSION);
+    let account = factory_module_api::agent::AccountRef::new(
+        &factory_module_api::AgentProviderId::from_static("claude"),
+        "claude",
+    )
+    .unwrap();
+    let ctx = f.ctx().with_account(account, false);
+    login::remember(&ctx, SUBSCRIPTION_LOGIN).unwrap();
+    let open = |request| {
+        f.agent.open_session(
+            &ctx,
+            request,
+            Arc::new(RecordingSessionCallbacks::new()),
+            &CancelToken::new(),
+        )
+    };
+    let first = open(f.request(SandboxMode::FullAccess)).unwrap();
+    let mut retry = f.request(SandboxMode::FullAccess);
+    retry.resume_session_id = Some(first.session_id().to_owned());
+    first.close().unwrap();
+    changed.store(true, Ordering::Relaxed);
+    assert!(matches!(open(retry), Err(AgentError::AuthRequired { .. })));
+    assert!(f.fake.received("session/resume").is_empty());
+    assert!(f.agent.status(&ctx).unwrap().auth.is_signed_out());
+}

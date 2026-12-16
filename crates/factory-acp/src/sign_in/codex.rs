@@ -388,11 +388,6 @@ pub fn check_identity(home: &Path, reported: Option<&AcpAuthStatus>) -> Result<(
     let unreadable = || AgentError::AuthRequired {
         message: "Bruk couldn't verify the selected Codex login. Check its account folder.".into(),
     };
-    let changed = || {
-        AgentError::AuthRequired {
-        message: "Codex reported a different account or workspace. Restore the original login or add a new account in Settings › Providers.".into(),
-    }
-    };
     // The adapter can replace a link with a refreshed file. Check both
     // identities before letting an existing session submit another prompt.
     let account_id = |file: &Path| -> Option<String> {
@@ -407,46 +402,14 @@ pub fn check_identity(home: &Path, reported: Option<&AcpAuthStatus>) -> Result<(
     let linked = linked_source(home).map_err(|_| unreadable())?;
     let external = linked.as_deref().and_then(account_id);
     if matches!((&local,&external), (Some(a),Some(b)) if a != b) {
-        return Err(changed());
+        return Err(super::identity_changed("Codex"));
     }
-    let status = reported.filter(|s| s.is_signed_in());
-    let account = status.and_then(AcpAuthStatus::active_account);
-    let email = status
-        .and_then(|s| s.email.as_deref())
-        .or_else(|| account.and_then(|a| a.email.as_deref()))
-        .map(str::to_lowercase);
-    let org = account.and_then(|a| a.organization.as_deref());
-    // Simultaneous sessions may learn the identity at the same time.
-    // Check every available field before committing any new information.
-    let lock = fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(home.join(".bruk-identity.lock"))
-        .map_err(|_| unreadable())?;
-    lock.lock().map_err(|_| unreadable())?;
-    let mut missing = Vec::new();
-    for (field, value) in [
-        ("account", local.as_deref().or(external.as_deref())),
-        ("identity", email.as_deref()),
-        ("workspace", org),
-    ] {
-        let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
-            continue;
-        };
-        let file = home.join(format!(".bruk-{field}"));
-        let digest = format!("{:x}", Sha256::digest(value.trim().as_bytes()));
-        match fs::read_to_string(&file) {
-            Ok(expected) if expected != digest => return Err(changed()),
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => missing.push((file, digest)),
-            Err(_) => return Err(unreadable()),
-        }
-    }
-    for (file, digest) in missing {
-        crate::fsutil::write_atomically(&file, digest.as_bytes()).map_err(|_| unreadable())?;
-    }
-    Ok(())
+    super::check_reported_identity(
+        "Codex",
+        home,
+        local.as_deref().or(external.as_deref()),
+        reported,
+    )
 }
 
 /// What tells the login in `file` from another: the SHA-256 of its refresh token, in lowercase
