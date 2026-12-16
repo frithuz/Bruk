@@ -78,12 +78,14 @@ pub use chats::attachments::{
     add_pasted_chat_attachment, chat_pending_attachments, file_uri_to_path, remove_chat_attachment,
 };
 pub use chats::composer::{
-    NoChatAgent, chat_agent_options, chat_default_effort_label, chat_default_model_label,
-    chat_effort_options, chat_model_options, chat_new_agent, chat_new_effort, chat_new_model,
-    chat_new_provider, chat_new_sandbox, chat_new_workspace, chat_no_agent, chat_provider_options,
-    chat_worktree_available, effort_label, set_active_chat_sandbox, set_chat_new_agent,
-    set_chat_new_effort, set_chat_new_model, set_chat_new_provider, set_chat_new_sandbox,
-    set_chat_new_workspace, watch_chat_new_model_agent,
+    NoChatAgent, account_effort_label, chat_account_options, chat_agent_options,
+    chat_default_effort_label, chat_default_model_label, chat_effort_options, chat_model_options,
+    chat_new_account, chat_new_agent, chat_new_effort, chat_new_model, chat_new_provider,
+    chat_new_sandbox, chat_new_workspace, chat_no_agent, chat_provider_options,
+    chat_worktree_available, effort_label, retry_new_chat_account, set_active_chat_sandbox,
+    set_chat_new_account, set_chat_new_agent, set_chat_new_effort, set_chat_new_model,
+    set_chat_new_provider, set_chat_new_sandbox, set_chat_new_workspace,
+    watch_chat_new_model_agent,
 };
 pub use chats::git::{
     ActiveChatChanges, ChatGitSummary, active_chat_changes, apply_active_chat_to_checkout,

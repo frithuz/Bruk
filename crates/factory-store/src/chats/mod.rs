@@ -46,6 +46,7 @@ pub(crate) struct Chats {
     pub(crate) chat_selected: BTreeMap<ProjectId, String>,
     /// What the next new chat uses; `None` follows the agent, then the project's settings.
     pub(crate) chat_new_provider: Option<AgentProviderId>,
+    pub(crate) chat_new_account: Option<String>,
     pub(crate) chat_new_agent: Option<String>,
     /// Model for the next new chat, with the agent it was picked for, which alone gets it; `None`
     /// keeps the agent's, project's or provider's default.
@@ -207,6 +208,8 @@ pub struct ActiveChatMeta {
     pub title: String,
     pub agent_label: String,
     pub provider: AgentProviderId,
+    pub account_id: String,
+    pub account_name: Option<String>,
     /// The model and effort picked when the chat started, when not the defaults.
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -711,9 +714,7 @@ pub fn try_chat_again(chat_id: &str) {
     let Some((provider, failed)) = chats().with_untracked(|chats| {
         chats.chat_sessions.get(chat_id).map(|chat| {
             (
-                chat.account_id
-                    .clone()
-                    .unwrap_or_else(|| chat.provider.to_string()),
+                chat.pinned_account().to_owned(),
                 chat.status == ChatSessionStatus::Failed
                     && !chat.is_running()
                     && !chat.is_archived(),
@@ -954,6 +955,12 @@ pub fn active_chat_meta() -> Option<ActiveChatMeta> {
                 title: chat.display_title(),
                 agent_label: chat.agent_label(),
                 provider: chat.provider.clone(),
+                account_id: chat.pinned_account().to_owned(),
+                account_name: core
+                    .preferences
+                    .agent_account(chat.pinned_account())
+                    .map(|a| a.display_name.clone())
+                    .or_else(|| chat.account_name.clone()),
                 model: chat.model.clone(),
                 reasoning_effort: chat.reasoning_effort.clone(),
                 sandbox: chat.sandbox,

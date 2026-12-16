@@ -651,7 +651,8 @@ fn provider_and_model_card(picking_model: Signal<bool>) -> impl IntoElement {
                 .py(px(12.0))
                 .gap(px(8.0))
                 .child(setup_section_heading("PROVIDER"))
-                .child(provider_radio_group(providers)),
+                .child(provider_radio_group(providers))
+                .child(when(move || has_provider.get(), account_picker)),
         )
         .child(when(
             move || has_provider.get(),
@@ -1068,6 +1069,33 @@ fn styled_select() -> nsh_base::SelectElement {
         .item_class("px-2.5 py-1.5 rounded-md text-xs text-popover-foreground focus:bg-accent selected:font-medium")
 }
 
+fn account_picker() -> impl IntoElement {
+    styled_select()
+        .test_id("chat-new-account")
+        .accessibility_label("Account")
+        .w_full()
+        .items(|| {
+            store::chat_account_options()
+                .into_iter()
+                .map(|(id, label)| SelectItem::new(id, label))
+                .collect::<Vec<_>>()
+        })
+        .value(|| SelectValue::from(store::chat_new_account().unwrap_or_default()))
+        .on_change(|value: &Option<SharedString>| {
+            if let Some(id) = value.as_deref() {
+                store::set_chat_new_account(id);
+            }
+        })
+        .trigger(field_picker_trigger(|| {
+            let selected = store::chat_new_account();
+            store::chat_account_options()
+                .into_iter()
+                .find(|(id, _)| Some(id) == selected.as_ref())
+                .map(|(_, label)| label)
+                .unwrap_or_else(|| "Choose an approved account".to_owned())
+        }))
+}
+
 fn agent_picker() -> impl IntoElement {
     styled_select()
         .test_id("chat-new-agent")
@@ -1189,9 +1217,9 @@ fn effort_picker() -> impl IntoElement {
 
 /// How `level` reads for the next new chat's agent: the name its settings page gives it.
 fn effort_label(level: &str) -> String {
-    store::chat_new_provider().map_or_else(
+    store::chat_new_account().map_or_else(
         || level.to_owned(),
-        |provider| store::effort_label(&provider, level),
+        |id| store::account_effort_label(&id, level),
     )
 }
 
@@ -1878,10 +1906,22 @@ fn take_lock_action(action: &store::ChatLockAction, meta: Option<ActiveChatMeta>
     match action {
         store::ChatLockAction::AddAgent(provider) => store::add_agent_in_providers(provider),
         store::ChatLockAction::OpenModules => store::open_modules_preferences(),
-        store::ChatLockAction::OpenAgentPage(provider, _) => store::open_agent_page(provider),
+        store::ChatLockAction::OpenAgentPage(provider, _) => {
+            let id = meta.map(|m| m.account_id).or_else(store::chat_new_account);
+            if let Some(id) = id
+                && store::preferences()
+                    .agent_account(&id)
+                    .is_some_and(|a| &a.provider == provider)
+            {
+                store::open_providers_preferences();
+                store::select_provider(id);
+            } else {
+                store::open_agent_page(provider);
+            }
+        }
         store::ChatLockAction::TryAgain(provider) => match meta {
             Some(meta) => store::try_chat_again(&meta.id),
-            None => store::try_agent_again(provider),
+            None => store::retry_new_chat_account(provider),
         },
     }
 }
@@ -2718,14 +2758,20 @@ fn chat_meta_line(meta: &ActiveChatMeta) -> String {
     if meta.agent_label != provider {
         parts.push(meta.agent_label.clone());
     }
-    parts.push(provider);
+    if let Some(account) = &meta.account_name
+        && *account != provider
+    {
+        parts.push(format!("{provider} · {account}"));
+    } else {
+        parts.push(provider);
+    }
     if let Some(model) = meta.model.as_ref() {
         parts.push(model.clone());
     }
     if let Some(effort) = meta.reasoning_effort.as_ref() {
         parts.push(format!(
             "{} effort",
-            store::effort_label(&meta.provider, effort)
+            store::account_effort_label(&meta.account_id, effort)
         ));
     }
     parts.push(match meta.message_count {

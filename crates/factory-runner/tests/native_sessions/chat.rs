@@ -8,6 +8,7 @@ impl Fixture {
     fn chat(&self, sandbox: ProjectSandboxMode) -> ChatTurnRequest {
         let provider = AGENT.provider_id();
         ChatTurnRequest {
+            account: None,
             session_id: "chat-modules".to_owned(),
             project_id: 7,
             provider,

@@ -146,6 +146,7 @@ impl Fixture {
     fn request(&self, sandbox: ProjectSandboxMode) -> ChatTurnRequest {
         let provider = self.agent().provider_id();
         ChatTurnRequest {
+            account: None,
             session_id: "chat-modules".to_owned(),
             project_id: 7,
             provider: provider.clone(),

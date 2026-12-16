@@ -803,6 +803,7 @@ impl AppState {
                 chat_sessions,
                 chat_selected: BTreeMap::new(),
                 chat_new_provider: None,
+                chat_new_account: None,
                 chat_new_agent: None,
                 chat_new_model: None,
                 chat_new_effort: None,

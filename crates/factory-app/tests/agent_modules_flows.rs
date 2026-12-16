@@ -153,6 +153,7 @@ struct FakeState {
 #[derive(Debug, Clone)]
 struct OpenedSession {
     id: String,
+    account: String,
     working_dir: PathBuf,
     additional_dirs: Vec<PathBuf>,
     /// The earlier session it reopens.
@@ -479,6 +480,11 @@ impl AgentProvider for FakeAgent {
                 factory_module_api::agent::LoginOwnership::Managed,
                 !shared_machine_wide,
             ))
+            .with_account_method(factory_module_api::agent::AccountMethod::new(
+                "device",
+                factory_module_api::agent::LoginOwnership::Managed,
+                !shared_machine_wide,
+            ))
             .with_capabilities(
                 AgentCapabilities::new()
                     .with_sign_out(true)
@@ -784,7 +790,7 @@ impl AgentProvider for FakeAgent {
     /// time out (`open_timeouts`).
     fn open_session(
         &self,
-        _ctx: &ModuleContext,
+        ctx: &ModuleContext,
         request: SessionStartRequest,
         callbacks: Arc<dyn AgentSessionCallbacks>,
         _cancel: &CancelToken,
@@ -821,6 +827,7 @@ impl AgentProvider for FakeAgent {
             .unwrap_or_else(|| format!("fake-session-{}", new_sessions + 1));
         state.sessions.push(OpenedSession {
             id: id.clone(),
+            account: ctx.account().unwrap().id().to_owned(),
             working_dir: request.working_dir.clone(),
             additional_dirs: request.additional_dirs.clone(),
             resumed: request.resume_session_id.clone(),
@@ -5384,10 +5391,75 @@ fn a_chat_freezes_while_its_agents_module_is_off_and_goes_on_once_its_back_on() 
     assert_eq!(claude.prompt_texts().len(), 2);
 }
 
-/// A chat whose agent is removed in Settings › Providers freezes, offering to add it again; added
-/// again from the chat, it goes on.
 #[test]
-fn a_chat_freezes_while_its_agent_is_removed_and_goes_on_once_its_added_again() {
+fn named_chats_keep_the_original_login_and_session_after_a_default_change() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("two-chats");
+    std::fs::create_dir_all(&repo).unwrap();
+    let claude = AgentProviderId::from_static("claude");
+    let mut prefs = factory_core::AppPreferences::empty();
+    prefs.add_agent_account(&claude);
+    prefs.rename_agent_account("claude", "Personal").unwrap();
+    let work = prefs.add_named_agent_account(&claude, "Work").unwrap();
+    ProjectDatabase::open(&db_path)
+        .unwrap()
+        .save_preferences(&prefs)
+        .unwrap();
+    let mut app = start_with_db(db_path.clone());
+    wait_until(&mut app, "both accounts ready", || {
+        ProjectDatabase::open(&db_path)
+            .unwrap()
+            .load_preferences()
+            .unwrap()
+            .is_some_and(|p| p.agent_accounts().iter().all(|a| a.automatic_eligible()))
+    });
+    open_chats_for(&mut app, "two-chats", &repo);
+    send_and_wait(&mut app, &fake, "Personal message", 1);
+    let first = only_chat_id(&db_path);
+    app.press("id:chat-new-btn").unwrap();
+    press_for(&mut app, "id:chat-new-account", "role:option[Work]");
+    app.press("role:option[Work]").unwrap();
+    send_and_wait(&mut app, &fake, "Work message", 2);
+    app.press_key("mod+,").unwrap();
+    app.wait_for("role:tab[Work]").unwrap();
+    app.press("role:tab[Work]").unwrap();
+    app.press("id:prefs-account-default").unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.press(&format!("id:chat-row-{first}")).unwrap();
+    send_and_wait(&mut app, &fake, "Personal follow-up", 3);
+    factory_store::flush_chat_saves();
+    let saved = ProjectDatabase::open(&db_path)
+        .unwrap()
+        .list_chat_sessions()
+        .unwrap();
+    assert!(
+        saved
+            .iter()
+            .any(|c| c.account_id.as_deref() == Some(work.as_str()))
+    );
+    assert!(
+        saved
+            .iter()
+            .any(|c| c.id == first && c.account_id.as_deref() == Some("claude"))
+    );
+    let state = fake.state();
+    assert_eq!(state.sessions.len(), 3);
+    assert_eq!(state.sessions[0].account, "claude");
+    assert_eq!(state.sessions[1].account, work);
+    assert_eq!(state.sessions[2].account, "claude");
+    assert_eq!(
+        state.sessions[2].resumed.as_ref(),
+        Some(&state.sessions[0].id)
+    );
+    assert_ne!(state.sessions[1].id, state.sessions[0].id);
+}
+
+/// Reusing a provider and nickname never revives a removed login's conversation.
+#[test]
+fn a_chat_stays_frozen_after_an_account_is_removed_and_recreated() {
     let fake = Fake::ready();
     let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
@@ -5408,20 +5480,16 @@ fn a_chat_freezes_while_its_agent_is_removed_and_goes_on_once_its_added_again() 
     app.choose_alert("Remove");
     app.wait_for_within("No agents yet", WAIT).unwrap();
     app.press_window_close("preferences").unwrap();
-    wait_locked(
-        &mut app,
-        &chat_id,
-        "Frozen",
-        "Claude isn't added in Settings \u{203a} Providers, so this chat is frozen. Add it to keep chatting, or start fresh.",
-    );
+    let message = "The original Claude account is unavailable. Restore access to the original account or start a fresh chat.";
+    wait_locked(&mut app, &chat_id, "Frozen", message);
     assert!(app.screen().matches("id:chat-start-fresh").unwrap());
-
-    // Add Claude adds it in Settings › Providers, on its page, and the chat goes on.
-    app.press("id:chat-locked-add-agent").unwrap();
+    app.press_key("mod+,").unwrap();
+    app.press("role:button[Add Account]").unwrap();
+    app.press("role:menuitem[Add Claude]").unwrap();
     app.wait_for_within("Added Claude.", WAIT).unwrap();
     app.press_window_close("preferences").unwrap();
-    wait_unlocked(&mut app, &chat_id);
-    send_and_wait(&mut app, &fake, "Back again", 2);
+    wait_locked(&mut app, &chat_id, "Frozen", message);
+    assert_eq!(fake.prompt_texts().len(), 1);
 }
 
 /// A chat whose model its agent's module stops listing freezes, offering only Start Fresh, which

@@ -181,6 +181,7 @@ fn check_turn(db: &ProjectDatabase, case: Case, tokens: u64, cost: Option<u64>) 
     );
     let provider = agent.provider_id();
     let req = ChatTurnRequest {
+        account: None,
         session_id: id.clone(),
         project_id: project.id,
         provider: provider.clone(),

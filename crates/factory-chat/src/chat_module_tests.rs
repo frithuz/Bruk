@@ -340,6 +340,7 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
     let repo = temp.join("repo");
     fs::create_dir_all(&repo).unwrap();
     ChatTurnRequest {
+        account: None,
         session_id: "chat-1".to_owned(),
         project_id: 7,
         provider: AgentProviderId::from_static("claude"),

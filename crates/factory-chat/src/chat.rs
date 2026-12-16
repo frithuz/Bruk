@@ -620,6 +620,14 @@ pub struct ChatSessionSummary {
 }
 
 impl ChatSession {
+    /// Before named accounts, a provider had exactly one namespace. Never resolve a legacy
+    /// transcript through today's provider or project default.
+    pub fn pinned_account(&self) -> &str {
+        self.account_id
+            .as_deref()
+            .unwrap_or_else(|| self.provider.as_str())
+    }
+
     /// A chat with no messages yet.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1509,11 +1517,48 @@ pub enum ChatTurnError {
     StepContext(#[from] StepContextError),
 }
 
+/// The login for one conversation. The UI can withdraw access between opening a session
+/// and sending another prompt, including while a subagent waits for a slot.
+#[derive(Debug, Clone)]
+pub struct ChatAccount {
+    id: String,
+    blocked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ChatAccount {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            blocked: Arc::default(),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// A revoked turn cannot become authorized again under a different identity.
+    pub fn block(&self) {
+        self.blocked
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.blocked.load(std::sync::atomic::Ordering::Acquire) {
+            Err("Access to the original chat account changed. Check its sign-in and project permissions before trying again.".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Everything one chat turn needs, resolved by the caller from the session, the project,
 /// and preferences.
 #[derive(Debug, Clone)]
 pub struct ChatTurnRequest {
     pub session_id: String,
+    /// Absent only for single-account hosts.
+    pub account: Option<ChatAccount>,
     pub project_id: ProjectId,
     pub provider: AgentProviderId,
     pub agent: Option<String>,

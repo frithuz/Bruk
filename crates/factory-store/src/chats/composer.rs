@@ -14,7 +14,7 @@ use crate::state::{Core, core};
 use crate::workflows_overview::workflows;
 
 impl ProjectSettingsState {
-    fn selected_project_settings(&self, core: &Core) -> Option<&ProjectSettings> {
+    pub(super) fn selected_project_settings(&self, core: &Core) -> Option<&ProjectSettings> {
         let project = core
             .selected_project
             .and_then(|pid| core.factory.project(pid))?;
@@ -26,16 +26,19 @@ impl Core {
     /// A provider can be picked unless a chat with its default model would already be locked.
     /// In particular, an unknown sign-in or a failed check leaves it available (BRUK-265).
     fn chat_provider_allowed(&self, provider: &AgentProviderId) -> bool {
-        self.chat_lock(provider, None).is_none()
+        self.preferences.agent_accounts().into_iter().any(|a| {
+            &a.provider == provider && self.account_lock(provider, &a.id, None, true).is_none()
+        })
     }
 
     /// The agents a new chat can pick, in Settings' order.
     fn chat_providers(&self) -> impl Iterator<Item = &AgentProviderId> {
+        let mut seen = std::collections::BTreeSet::new();
         self.preferences
             .agent_accounts()
             .into_iter()
             .map(|account| &account.provider)
-            .filter(|provider| self.chat_provider_allowed(provider))
+            .filter(move |provider| seen.insert(*provider) && self.chat_provider_allowed(provider))
     }
 
     /// The last pick (the original chat's provider for Start Fresh), then the project default,
@@ -59,7 +62,7 @@ impl Core {
         let mut locks = Vec::new();
         let mut off = Vec::new();
         for account in self.preferences.agent_accounts() {
-            if let Some(lock) = self.chat_lock(&account.provider, None) {
+            if let Some(lock) = self.account_lock(&account.provider, &account.id, None, true) {
                 if matches!(lock, ChatLock::Frozen(FrozenChat::ModuleOff { .. })) {
                     off.push(account.provider.clone());
                 }
@@ -122,10 +125,52 @@ impl Chats {
         core: &Core,
         settings_state: &ProjectSettingsState,
     ) -> Option<AgentProviderId> {
-        core.runnable_chat_provider(
-            settings_state.selected_project_settings(core),
-            self.chat_new_provider.as_ref(),
+        // Keep a manual choice even if the login was just revoked. Sending must then explain
+        // the problem, never move the draft to a different account.
+        if (self.chat_new_account.is_some() || self.chat_new_agent.is_some())
+            && let Some(provider) = &self.chat_new_provider
+        {
+            return Some(provider.clone());
+        }
+        let settings = settings_state.selected_project_settings(core);
+        if self.chat_new_provider.is_none()
+            && let Some(s) = settings
+            && s.account_defaults.contains_key(&s.default_provider)
+        {
+            return Some(s.default_provider.clone());
+        }
+        core.runnable_chat_provider(settings, self.chat_new_provider.as_ref())
+    }
+
+    pub(super) fn new_account_id(
+        &self,
+        core: &Core,
+        state: &ProjectSettingsState,
+        provider: &AgentProviderId,
+    ) -> Option<String> {
+        crate::accounts::selection(
+            &core.preferences,
+            state.selected_project_settings(core),
+            provider,
+            self.chat_new_account.as_deref(),
+            None,
         )
+        .0
+    }
+
+    pub(super) fn new_account<'a>(
+        &self,
+        core: &'a Core,
+        state: &ProjectSettingsState,
+    ) -> Option<&'a factory_config::AgentAccount> {
+        let provider = self.resolved_chat_new_provider(core, state)?;
+        let id = self.new_account_id(core, state, &provider)?;
+        core.preferences.agent_account(&id).filter(|a| {
+            a.provider == provider
+                && state
+                    .selected_project_settings(core)
+                    .is_none_or(|s| s.account_allowed(&provider, &id))
+        })
     }
 
     pub(crate) fn resolved_chat_new_sandbox(
@@ -161,7 +206,7 @@ impl Chats {
         core: &Core,
         settings: &ProjectSettingsState,
     ) -> Option<String> {
-        let levels = core.effort_levels(&self.resolved_chat_new_provider(core, settings)?);
+        let levels = &self.new_account(core, settings)?.available_efforts;
         self.chat_new_effort
             .clone()
             .filter(|e| levels.iter().any(|level| level.value == *e))
@@ -174,10 +219,11 @@ impl Chats {
         core: &Core,
         settings: &ProjectSettingsState,
     ) -> Vec<(String, String)> {
-        let Some(provider) = self.resolved_chat_new_provider(core, settings) else {
+        let Some(account) = self.new_account(core, settings) else {
             return Vec::new();
         };
-        core.effort_levels(&provider)
+        account
+            .available_efforts
             .iter()
             .filter(|level| level.value != AGENT_DEFAULT_EFFORT)
             .map(|level| (level.value.clone(), effort_name(level)))
@@ -263,6 +309,7 @@ impl Chats {
         provider: AgentProviderId,
     ) {
         if self.resolved_chat_new_provider(core, settings).as_ref() != Some(&provider) {
+            self.chat_new_account = None;
             self.chat_new_model = None;
             self.chat_new_effort = None;
         }
@@ -271,6 +318,7 @@ impl Chats {
 
     pub(crate) fn reset_chat_composer(&mut self) {
         self.chat_new_provider = None;
+        self.chat_new_account = None;
         self.chat_new_agent = None;
         self.chat_new_model = None;
         self.chat_new_effort = None;
@@ -362,6 +410,69 @@ pub fn set_chat_new_provider(provider: AgentProviderId) {
     });
 }
 
+/// The selected provider's permitted accounts. A missing selection remains visible in the
+/// trigger until the operator chooses another account.
+pub fn chat_account_options() -> Vec<(String, String)> {
+    core().with(|core| {
+        project_settings().with(|state| {
+            chats().with(|chats| {
+                let Some(provider) = chats.resolved_chat_new_provider(core, state) else {
+                    return Vec::new();
+                };
+                core.preferences
+                    .agent_accounts()
+                    .into_iter()
+                    .filter(|a| {
+                        a.provider == provider
+                            && state
+                                .selected_project_settings(core)
+                                .is_none_or(|s| s.account_allowed(&provider, &a.id))
+                    })
+                    .map(|a| {
+                        let suffix = if core.account_lock(&provider, &a.id, None, true).is_some() {
+                            " · needs attention"
+                        } else if !a.automatic_eligible() {
+                            " · manual only"
+                        } else {
+                            ""
+                        };
+                        (a.id.clone(), format!("{}{suffix}", a.display_name))
+                    })
+                    .collect()
+            })
+        })
+    })
+}
+
+pub fn chat_new_account() -> Option<String> {
+    core().with(|core| {
+        project_settings().with(|state| {
+            chats().with(|chats| {
+                let provider = chats.resolved_chat_new_provider(core, state)?;
+                chats.new_account_id(core, state, &provider)
+            })
+        })
+    })
+}
+
+pub fn set_chat_new_account(id: &str) {
+    if !chat_account_options()
+        .iter()
+        .any(|(account, _)| account == id)
+    {
+        return;
+    }
+    let Some(provider) = chat_new_provider() else {
+        return;
+    };
+    chats().update(|chats| {
+        chats.chat_new_provider = Some(provider);
+        chats.chat_new_account = Some(id.to_owned());
+        chats.chat_new_model = None;
+        chats.chat_new_effort = None;
+    });
+}
+
 /// Models the next new chat's provider offers, as `(value, name)`: the ones its module listed at
 /// its last check.
 pub fn chat_model_options() -> Vec<(String, String)> {
@@ -369,8 +480,7 @@ pub fn chat_model_options() -> Vec<(String, String)> {
         chats().with(|chats| {
             project_settings().with(|settings| {
                 chats
-                    .resolved_chat_new_provider(core, settings)
-                    .and_then(|provider| core.preferences.agent_account_for(&provider))
+                    .new_account(core, settings)
                     .map(|account| {
                         account
                             .available_models
@@ -480,6 +590,31 @@ pub fn chat_effort_options() -> Vec<(String, String)> {
 
 /// How an effort level reads for `provider`: the name its settings page gives it (`"Extra
 /// high"`), or the level itself tidied up when the page doesn't list it or names it by its value.
+pub fn account_effort_label(id: &str, level: &str) -> String {
+    core().with(|s| {
+        s.preferences
+            .agent_account(id)
+            .and_then(|a| {
+                a.available_efforts
+                    .iter()
+                    .find(|choice| choice.value == level)
+            })
+            .map_or_else(|| tidy_effort_level(level), effort_name)
+    })
+}
+
+pub fn retry_new_chat_account(provider: &AgentProviderId) {
+    if let Some(id) = chat_new_account()
+        && crate::preferences()
+            .agent_account(&id)
+            .is_some_and(|a| &a.provider == provider)
+    {
+        crate::agent_pages::settle_kept_account_sign_out(&id);
+    } else {
+        crate::agent_pages::try_agent_again(provider);
+    }
+}
+
 pub fn effort_label(provider: &AgentProviderId, level: &str) -> String {
     core().with(|s| s.effort_label(provider, level))
 }
@@ -560,9 +695,7 @@ pub fn set_chat_new_agent(agent: Option<String>) {
                                 .ok()
                         });
                         if let Some(resolved) = resolved {
-                            if let Some(provider) =
-                                resolved.provider.filter(|p| core.chat_provider_allowed(p))
-                            {
+                            if let Some(provider) = resolved.provider {
                                 chats.choose_chat_new_provider(core, settings, provider);
                             }
                             if let Some(sandbox) = resolved.sandbox {

@@ -375,6 +375,7 @@ impl Fixture {
     fn request(&self, wait: Duration) -> ChatTurnRequest {
         let provider = AgentProviderId::from_static(self.agent.id());
         ChatTurnRequest {
+            account: None,
             session_id: "chat-subagents".to_owned(),
             project_id: 7,
             provider: provider.clone(),

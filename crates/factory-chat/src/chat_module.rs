@@ -359,7 +359,11 @@ fn chat_children(
         base: base.clone(),
         models: ChildModels::new(
             bundle.model.clone(),
-            host.offered_models(request.provider.as_str()),
+            host.offered_models(
+                base.account_id
+                    .as_deref()
+                    .unwrap_or_else(|| request.provider.as_str()),
+            ),
         ),
         agent: agent.clone(),
         specs: bundle.subagents.clone(),
@@ -1402,6 +1406,11 @@ pub(crate) fn run_module_turn(
     .with_network_policy(request.sandbox_network.clone())
     .with_tool_policy(ToolPolicy::from(&bundle.tools))
     .with_permission_prompter(Arc::new(ChatPrompter { tx: tx.clone() }));
+    if let Some(account) = request.account.clone() {
+        session_request = session_request
+            .with_account_id(account.id())
+            .with_access_check(Arc::new(move || account.check()));
+    }
     session_request.project_root = request
         .worktree
         .as_ref()

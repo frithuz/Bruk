@@ -276,14 +276,30 @@ pub fn clear_preferences_messages() {
 /// Adds an agent to Settings › Providers and selects it. Its module is checked off
 /// the UI thread, so its row says whether it needs installing or signing in.
 pub fn add_agent_account(provider: &AgentProviderId) {
+    // An old transcript with no matching login must never bind to a newly added login.
+    let has_legacy_chat = crate::chats::chats().with_untracked(|chats| {
+        chats
+            .chat_sessions
+            .values()
+            .any(|chat| &chat.provider == provider && chat.pinned_account() == provider.as_str())
+    });
     let mut check_module = false;
     batch(|| {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
                     let new = !core.preferences.agent_accounts().iter().any(|a| &a.provider == provider);
-                    prefs_window.selected_provider_id =
-                        core.preferences.add_agent_account(provider);
+                    prefs_window.selected_provider_id = if new && has_legacy_chat {
+                        match core.preferences.add_named_agent_account(provider, &provider.label()) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                prefs_window.preferences_error = Some(err.to_string());
+                                return;
+                            }
+                        }
+                    } else {
+                        core.preferences.add_agent_account(provider)
+                    };
                     prefs_window.preferences_error = None;
                     if new {
                         log::info!(target: "bruk::preferences", "preferences.changed field=agents op=add agent={}", provider.as_str());

@@ -24,7 +24,7 @@ use factory_config::AgentModuleCheck;
 use factory_types::{AgentProviderId, ProjectId, ProviderLabel};
 use nsh_core::prelude::*;
 
-use crate::agent_pages::{AgentModuleReach, agent_module_reach, refresh_agent_module_status};
+use crate::agent_pages::{AgentModuleReach, agent_module_reach, refresh_account_status};
 use crate::chats::{Chats, chats};
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::shell::{ActiveView, shell};
@@ -340,11 +340,54 @@ fn unreadable_lock(unreadable: Option<&UnreadableProvider>) -> Option<ChatLock> 
 }
 
 impl Core {
-    /// Why chat `chat` can't be sent to, if it can't: as [`Core::chat_lock`] reads its agent and
-    /// model, unless Bruk can't read the agent id it was saved with, which nothing gives back.
+    pub(super) fn locked_chat_account(
+        &self,
+        provider: &AgentProviderId,
+        id: &str,
+        model: Option<&str>,
+        settings: Option<&factory_config::ProjectSettings>,
+    ) -> Option<ChatLock> {
+        if let Some(reason) =
+            crate::accounts::policy_problem(&self.preferences, settings, provider, id, false)
+        {
+            // A missing original login cannot be repaired by adding a new account.
+            let reason = if self.preferences.agent_account(id).is_none() {
+                format!("The original {} account is unavailable", provider.label())
+            } else {
+                reason
+            };
+            return Some(ChatLock::Frozen(FrozenChat::UnavailableAccount {
+                provider: provider.clone(),
+                reason,
+            }));
+        }
+        self.account_lock(provider, id, model, true)
+    }
+
+    pub(crate) fn chat_session_lock_in(
+        &self,
+        chat: &ChatSession,
+        settings: &ProjectSettingsState,
+    ) -> Option<ChatLock> {
+        unreadable_lock(chat.unreadable_provider()).or_else(|| {
+            let project = self
+                .factory
+                .project(chat.project_id)
+                .map_or(chat.project_name.as_str(), |p| p.name.as_str());
+            self.locked_chat_account(
+                &chat.provider,
+                chat.pinned_account(),
+                chat.model.as_deref(),
+                settings.project_settings.get(project),
+            )
+        })
+    }
+
     pub(crate) fn chat_session_lock(&self, chat: &ChatSession) -> Option<ChatLock> {
-        unreadable_lock(chat.unreadable_provider())
-            .or_else(|| self.chat_lock(&chat.provider, chat.model.as_deref()))
+        if let Some(lock) = unreadable_lock(chat.unreadable_provider()) {
+            return Some(lock);
+        }
+        project_settings().with(|settings| self.chat_session_lock_in(chat, settings))
     }
 
     /// Why a chat with `provider` and `model` (`None`: the default) can't be sent to, if it
@@ -484,8 +527,20 @@ pub fn chat_summary_lock(chat: &ChatSessionSummary) -> Option<ChatLock> {
     if chat.archived_at.is_some() {
         return None;
     }
-    unreadable_lock(chat.unreadable_provider.as_ref())
-        .or_else(|| core().with(|core| core.chat_lock(&chat.provider, chat.model.as_deref())))
+    unreadable_lock(chat.unreadable_provider.as_ref()).or_else(|| {
+        core().with(|core| {
+            project_settings().with(|settings| {
+                core.locked_chat_account(
+                    &chat.provider,
+                    chat.account_id
+                        .as_deref()
+                        .unwrap_or_else(|| chat.provider.as_str()),
+                    chat.model.as_deref(),
+                    settings.project_settings.get(&chat.project_name),
+                )
+            })
+        })
+    })
 }
 
 /// Checks the agent of the chat `chat_id` again when what locks the chat comes from the agent's
@@ -498,13 +553,12 @@ pub(crate) fn recheck_locked_chat_agent(chat_id: &str) {
             if chat.is_archived() {
                 return None;
             }
-            core.chat_session_lock(chat)?
-                .agent_to_check_again()
-                .cloned()
+            core.chat_session_lock(chat)?.agent_to_check_again()?;
+            Some(chat.pinned_account().to_owned())
         })
     });
     if let Some(provider) = provider {
-        refresh_agent_module_status(&provider);
+        refresh_account_status(&provider);
     }
 }
 

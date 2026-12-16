@@ -151,6 +151,7 @@ struct ComposerChoices {
     /// The open chat; none is a new one, with the choices that follow.
     chat: Option<String>,
     provider: Option<AgentProviderId>,
+    account: Option<String>,
     agent: Option<String>,
     model: Option<PickedModel>,
     effort: Option<String>,
@@ -165,6 +166,7 @@ impl Chats {
             project: core.selected_project,
             chat: self.active_chat_id(core).cloned(),
             provider: self.chat_new_provider.clone(),
+            account: self.chat_new_account.clone(),
             agent: self.chat_new_agent.clone(),
             model: self.chat_new_model.clone(),
             effort: self.chat_new_effort.clone(),
@@ -201,10 +203,10 @@ impl Chats {
             return self.new_chat_provider(core, settings).err();
         };
         if !chat.is_running() {
-            return self.turn_refusal(core, chat);
+            return self.turn_refusal(core, settings, chat);
         }
         // A running reply takes messages itself.
-        match core.chat_session_lock(chat) {
+        match core.chat_session_lock_in(chat, settings) {
             Some(lock) => Some(ChatSendRefusal::Locked(lock)),
             None => running_chat_turn(&chat.id)
                 .is_none()
@@ -222,9 +224,18 @@ impl Chats {
         let provider = self
             .resolved_chat_new_provider(core, settings)
             .ok_or_else(|| ChatSendRefusal::NoAgent(core.unavailable_chat_agents()))?;
-        if let Some(model) = self.resolved_chat_new_model(core, settings)
-            && let Some(lock) = core.chat_lock(&provider, Some(&model))
-        {
+        let model = self.resolved_chat_new_model(core, settings);
+        let Some(id) = self.new_account_id(core, settings, &provider) else {
+            return Err(ChatSendRefusal::NewChatLocked(ChatLock::Frozen(
+                FrozenChat::NotAdded(provider),
+            )));
+        };
+        if let Some(lock) = core.locked_chat_account(
+            &provider,
+            &id,
+            model.as_deref(),
+            settings.selected_project_settings(core),
+        ) {
             return Err(ChatSendRefusal::NewChatLocked(lock));
         }
         Ok(provider)
@@ -232,7 +243,12 @@ impl Chats {
 
     /// Why `chat` can't start a turn now, if it can't: it's replying, archived, locked, waiting for
     /// a change to the agents' settings to be kept or undone, or being pruned.
-    pub(crate) fn turn_refusal(&self, core: &Core, chat: &ChatSession) -> Option<ChatSendRefusal> {
+    pub(crate) fn turn_refusal(
+        &self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+        chat: &ChatSession,
+    ) -> Option<ChatSendRefusal> {
         if core.pause.blocked() {
             return Some(ChatSendRefusal::NotStarted(crate::pause::BLOCKED.into()));
         }
@@ -242,7 +258,7 @@ impl Chats {
         if chat.is_archived() {
             return Some(ChatSendRefusal::Archived);
         }
-        if let Some(lock) = core.chat_session_lock(chat) {
+        if let Some(lock) = core.chat_session_lock_in(chat, settings) {
             return Some(ChatSendRefusal::Locked(lock));
         }
         if let Some(message) = settings_change_refusal(chat) {

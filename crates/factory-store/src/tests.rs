@@ -2051,6 +2051,92 @@ fn picked_model_state(temp: &TempDir) -> (AppState, ProjectId, ProjectId) {
     (s, web.id, api.id)
 }
 
+#[test]
+fn a_chat_uses_only_its_permitted_accounts_models_and_effort() {
+    use factory_module_api::{agent::LoginOwnership, settings::SelectChoice};
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let (mut state, _, _) = picked_model_state(&temp);
+    let provider = AgentProviderId::from_static("claude");
+    let work = state
+        .core
+        .preferences
+        .add_named_agent_account(&provider, "Work")
+        .unwrap();
+    for (id, model, effort) in [
+        ("claude", "home-only", "low"),
+        (work.as_str(), "work-only", "high"),
+    ] {
+        state.core.preferences.update_account_catalog(
+            id,
+            LoginOwnership::Linked,
+            Some(vec![ClaudeModelOption {
+                value: model.into(),
+                resolved_model: model.into(),
+                display_name: model.into(),
+                description: String::new(),
+            }]),
+            Some(vec![SelectChoice::new(effort, effort)]),
+        );
+    }
+    state
+        .settings
+        .project_settings
+        .get_mut("web")
+        .unwrap()
+        .account_defaults
+        .insert(provider.clone(), work.clone());
+    update_app_state(|s| s.set(state));
+    crate::agent_pages::set_module_agents(std::slice::from_ref(&provider), &[]);
+    assert_eq!(crate::chat_provider_options(), [provider.clone()]);
+    assert_eq!(crate::chat_new_account(), Some(work.clone()));
+    assert_eq!(crate::chat_model_options()[0].0, "work-only");
+    assert_eq!(crate::chat_effort_options()[0].0, "high");
+    crate::set_chat_new_model(Some("home-only".to_owned()));
+    assert!(matches!(
+        crate::chat_send_blocked(),
+        Some(ChatSendRefusal::NewChatLocked(ChatLock::Frozen(
+            FrozenChat::ModelGone { .. }
+        )))
+    ));
+    crate::set_chat_new_account("claude");
+    assert_eq!(crate::chat_new_model(), None);
+    assert_eq!(crate::chat_model_options()[0].0, "home-only");
+    assert_eq!(crate::chat_effort_options()[0].0, "low");
+    assert_eq!(crate::chat_send_blocked(), None);
+    update_app_state(|s| {
+        s.settings
+            .project_settings
+            .get_mut("web")
+            .unwrap()
+            .approved_accounts
+            .insert(provider.clone(), [work.clone()].into());
+    });
+    assert_eq!(crate::chat_new_account().as_deref(), Some("claude"));
+    assert!(matches!(
+        crate::chat_send_blocked(),
+        Some(ChatSendRefusal::NewChatLocked(ChatLock::Frozen(
+            FrozenChat::UnavailableAccount { .. }
+        )))
+    ));
+    assert_eq!(crate::chat_account_options().len(), 1);
+    crate::set_chat_new_account(&work);
+    assert_eq!(crate::chat_send_blocked(), None);
+    update_app_state(|s| {
+        s.core
+            .preferences
+            .remove_agent_account_by_id(&work)
+            .unwrap();
+        s.core
+            .preferences
+            .add_named_agent_account(&provider, "Work")
+            .unwrap();
+    });
+    assert_eq!(crate::chat_new_account(), Some(work));
+    assert!(crate::chat_send_blocked().is_some());
+}
+
 /// The picker and Start Fresh admit unchecked agents and inconclusive checks. A positive
 /// finding blocks even a preferred provider as soon as its module's reach is known (BRUK-265).
 #[test]
@@ -2248,7 +2334,12 @@ fn a_new_chats_model_goes_back_to_default_once_its_agent_changes_on_its_own() {
     assert_eq!(crate::chat_new_provider().as_ref(), Some(&codex));
     assert_eq!(crate::chat_new_model(), None);
     update_app_state(|s| {
-        s.core.preferences.add_agent_account(&claude);
+        let id = s.core.preferences.add_agent_account(&claude);
+        assert!(s.core.preferences.agent_account_for(&claude).is_none());
+        s.core
+            .preferences
+            .set_default_agent_account(&claude, &id)
+            .unwrap();
     });
     assert_eq!(crate::chat_new_provider().as_ref(), Some(&claude));
     assert_eq!(crate::chat_new_model(), None);
@@ -2411,6 +2502,17 @@ fn a_chat_whose_agent_isnt_added_is_frozen_sends_nothing_and_starts_fresh_with_o
     );
     assert_eq!(lock.action().unwrap().label(), "Add Claude");
     assert!(lock.offers_start_fresh());
+
+    // The original login is unknown. Adding the provider would create an unrelated login.
+    let lock = s
+        .core
+        .chat_session_lock_in(&s.chats.chat_sessions["chat-frozen"], &s.settings)
+        .unwrap();
+    assert!(matches!(
+        lock,
+        ChatLock::Frozen(FrozenChat::UnavailableAccount { .. })
+    ));
+    assert!(lock.action().is_none());
 
     // It sends nothing: neither a new message nor the last one again is recorded or started.
     let sent = s.chats.begin_chat_turn(

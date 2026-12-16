@@ -156,14 +156,25 @@ impl Chats {
         )
         .map_err(ChatSendRefusal::Attachment)?;
         let agent = self.chat_new_agent.clone();
-        let agent_name = agent.as_deref().and_then(|reference| {
+        let agent_name = if let Some(reference) = agent.as_deref() {
             let catalog = workflows
                 .catalogs
                 .get(&project.name)
                 .cloned()
                 .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
-            catalog.resolve_agent(reference).ok().map(|a| a.name)
-        });
+            let agent = catalog
+                .resolve_agent(reference)
+                .map_err(|err| ChatSendRefusal::NotStarted(err.to_string()))?;
+            if agent.provider.as_ref().is_some_and(|p| *p != provider) {
+                return Err(ChatSendRefusal::NotStarted("This agent now uses a different provider. Select the agent again and review its account.".to_owned()));
+            }
+            Some(agent.name)
+        } else {
+            None
+        };
+        let account = self.new_account(core, settings).ok_or_else(|| {
+            ChatSendRefusal::NotStarted("Choose an account for this chat.".to_owned())
+        })?;
         let mut session = ChatSession::new(
             id.clone(),
             project.id,
@@ -174,6 +185,8 @@ impl Chats {
             self.resolved_chat_new_sandbox(core, settings),
             now,
         );
+        session.account_id = Some(account.id.clone());
+        session.account_name = Some(account.display_name.clone());
         session.workspace = self.resolved_chat_new_workspace(core);
         session.model = self.resolved_chat_new_model(core, settings);
         session.reasoning_effort = self.resolved_chat_new_effort(core, settings);
@@ -205,7 +218,7 @@ impl Chats {
         now: i64,
     ) -> Result<ChatTurnRequest, ChatSendRefusal> {
         let chat = self.chat_sessions.get(chat_id).ok_or_else(no_such_chat)?;
-        if let Some(refusal) = self.turn_refusal(core, chat) {
+        if let Some(refusal) = self.turn_refusal(core, settings, chat) {
             return Err(refusal);
         }
         if !self.load_chat_transcript(core, chat_id) {
@@ -290,13 +303,18 @@ impl Chats {
     /// Gives a message to the open chat's running reply, when it has one. `None` when the chat
     /// isn't replying; an error when its reply hasn't started taking messages yet or the message
     /// has only attachments, which wait for the next turn.
-    fn message_running_chat(&self, core: &Core, text: &str) -> Option<Result<(), ChatSendRefusal>> {
+    fn message_running_chat(
+        &self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+        text: &str,
+    ) -> Option<Result<(), ChatSendRefusal>> {
         let chat_id = self.active_chat_id(core)?.clone();
         let chat = self.chat_sessions.get(&chat_id)?;
         if !chat.is_running() {
             return None;
         }
-        if let Some(lock) = core.chat_session_lock(chat) {
+        if let Some(lock) = core.chat_session_lock_in(chat, settings) {
             return Some(Err(ChatSendRefusal::Locked(lock)));
         }
         let Some(control) = running_chat_turn(&chat_id) else {
@@ -373,6 +391,7 @@ impl Chats {
 
         Ok(ChatTurnRequest {
             session_id: chat_id.to_owned(),
+            account: Some(factory_chat::ChatAccount::new(session.pinned_account())),
             project_id: project.id,
             provider: session.provider,
             agent: session.agent.clone(),
@@ -455,7 +474,7 @@ impl Chats {
         if session.is_archived() {
             return Err("This chat is archived. Unarchive it to keep chatting.".to_owned());
         }
-        if let Some(lock) = core.chat_session_lock(session) {
+        if let Some(lock) = core.chat_session_lock_in(session, settings) {
             return Err(lock.message());
         }
         if let Some(refusal) = settings_change_refusal(session) {
@@ -545,7 +564,7 @@ impl Chats {
         if text.is_empty() && self.chat_pending_attachments.is_empty() {
             return Err(ChatSendRefusal::NothingToSend);
         }
-        if let Some(result) = self.message_running_chat(core, text) {
+        if let Some(result) = self.message_running_chat(core, settings, text) {
             return result.map(|()| ChatMessageSent::ToRunningReply);
         }
         let sources: Vec<std::path::PathBuf> = self
@@ -657,6 +676,38 @@ fn start_turn(
         )
     });
     let work = Arc::new(TurnWork::start(name.clone()));
+    // Own this effect for exactly the lifetime of the turn. It cannot authorize a revoked
+    // conversation under a new default, even while a provider is still starting.
+    let (access_owner, _) = nsh_core::element::create_root({
+        let account = request.account.clone();
+        let provider = request.provider.clone();
+        let project_id = request.project_id;
+        let model = request.model.clone();
+        move || {
+            effect(move || {
+                let Some(account) = &account else {
+                    return;
+                };
+                let blocked = core().with(|s| {
+                    crate::project_settings::project_settings().with(|state| {
+                        let Some(project) = s.factory.project(project_id) else {
+                            return true;
+                        };
+                        s.locked_chat_account(
+                            &provider,
+                            account.id(),
+                            model.as_deref(),
+                            state.project_settings.get(&project.name),
+                        )
+                        .is_some()
+                    })
+                });
+                if blocked {
+                    account.block();
+                }
+            })
+        }
+    });
     let (control, rx) = spawn_chat_turn_from(request, saved);
     if let Ok(mut reg) = chat_registry().lock() {
         reg.active.insert(chat_id.clone(), control.clone());
@@ -849,11 +900,7 @@ fn start_turn(
                             .chat_sessions
                             .get(&chat_id)
                             .or_else(|| chats.deleted_chat_turns.get(&chat_id))
-                            .map(|chat| {
-                                chat.account_id
-                                    .clone()
-                                    .unwrap_or_else(|| chat.provider.to_string())
-                            })
+                            .map(|chat| chat.pinned_account().to_owned())
                     });
                     if let Some(provider) = provider {
                         account_found_signed_out(&provider);
@@ -865,6 +912,7 @@ fn start_turn(
                     break;
                 }
             }
+            access_owner.dispose();
             if let Some(dir) = pasted_dir {
                 for source in &pasted {
                     remove_pasted_attachment(&dir, source);

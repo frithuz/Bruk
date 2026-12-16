@@ -296,6 +296,7 @@ impl Probe {
         let provider = AgentProviderId::from_static("fixture");
         for resume in [false, true] {
             let request = ChatTurnRequest {
+                account: None,
                 session_id: "probe".into(),
                 project_id,
                 provider: provider.clone(),
