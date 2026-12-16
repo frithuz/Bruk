@@ -93,8 +93,8 @@ pub struct AgentModulePage {
     pub feedback: Option<String>,
     /// A check the user asked for hasn't answered yet, so the answer that lands says what it found.
     explicit_check: bool,
-    // A worker can finish fetching the effort schema after a later check already landed.
-    last_status: u64,
+    // UI request order is independent of the host's checks for session opens.
+    requested_check: u64,
     /// The page waits for the module host to start, to read itself once it has.
     waiting_for_host: bool,
 }
@@ -668,6 +668,8 @@ pub(crate) fn check_agent_module_on_launch(provider: &AccountRef) {
 }
 
 fn check_status(provider: &AccountRef, explicit: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_CHECK: AtomicU64 = AtomicU64::new(1);
     if !exists(provider) {
         return;
     }
@@ -693,7 +695,9 @@ fn check_status(provider: &AccountRef, explicit: bool) {
             return;
         }
     };
+    let request = NEXT_CHECK.fetch_add(1, Ordering::Relaxed);
     update_page(provider, |page| {
+        page.requested_check = request;
         page.checking_status = true;
         if explicit {
             page.explicit_check = true;
@@ -716,11 +720,10 @@ fn check_status(provider: &AccountRef, explicit: bool) {
             let slug = id.id();
             let forgot = forget_first.then(|| host.forget_secrets(slug));
             let (answer, answered) = mpsc::channel();
-            let (generation, status) =
-                match host.refresh_status(slug, move |status| drop(answer.send(status))) {
-                    Ok(generation) => (generation, answered.recv().ok()),
-                    Err(err) => (0, Some(Err(err))),
-                };
+            let status = match host.refresh_status(slug, move |status| drop(answer.send(status))) {
+                Ok(_) => answered.recv().ok(),
+                Err(err) => Some(Err(err)),
+            };
             // The effort levels it offers, for the agent's pickers: as its check listed them, or
             // else as its settings page does (BRUK-98, BRUK-138).
             let efforts = match &status {
@@ -733,24 +736,21 @@ fn check_status(provider: &AccountRef, explicit: bool) {
                     .map(|schema| effort_choices(&schema)),
                 _ => None,
             };
-            (generation, status, efforts, forgot)
+            (status, efforts, forgot)
         },
         move |answer| {
             if !revision.current() || !exists(&provider) {
                 return;
             }
-            let (generation, status, efforts, forgot) = answer
-                .unwrap_or_else(|panicked| (0, Some(Err(panicked_call(panicked))), None, None));
+            let (status, efforts, forgot) =
+                answer.unwrap_or_else(|panicked| (Some(Err(panicked_call(panicked))), None, None));
             if let Some(forgot) = forgot {
                 settle_pending_forget(&provider, forgot);
             }
+            if page_untracked(&provider).requested_check != request {
+                return;
+            }
             if let Some(status) = status {
-                if generation > 0 && generation < page_untracked(&provider).last_status {
-                    return;
-                }
-                update_page(&provider, |page| {
-                    page.last_status = page.last_status.max(generation)
-                });
                 let ownership = status
                     .as_ref()
                     .ok()
@@ -758,6 +758,12 @@ fn check_status(provider: &AccountRef, explicit: bool) {
                     .map(|(status, descriptor)| descriptor.login_ownership(&status.auth))
                     .unwrap_or_default();
                 apply_status(&provider, status, efforts, ownership);
+            } else {
+                // A session may have verified this login while the UI was
+                // waiting. The host suppresses our stale callback and sends
+                // its newer answer only to that session. Ask again so the
+                // page and cached launch policy can settle too.
+                check_status(&provider, false);
             }
         },
     );
@@ -2008,7 +2014,8 @@ fn set_forget_pending(providers: &[AccountRef], pending: bool) {
 /// sign-in or action still running are kept.
 pub(crate) fn forget_agent_module_pages(provider: Option<&AgentProviderId>) {
     let forgets = |slug: &str, page: &AgentModulePage| {
-        let busy = page.install.is_some()
+        let busy = page.checking_status
+            || page.install.is_some()
             || page.sign_in.is_some()
             || page.signing_out
             || page.action_running.is_some();

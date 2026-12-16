@@ -450,6 +450,9 @@ impl FakeAgent {
             return AuthStatus::signed_out(methods());
         }
         if let Some(problem) = &state.sign_in_problem {
+            if state.linked_login {
+                return AuthStatus::needs_sign_in(problem.clone(), []);
+            }
             return AuthStatus::needs_sign_in(problem.clone(), methods());
         }
         match &state.account {
@@ -473,13 +476,14 @@ impl AgentProvider for FakeAgent {
     fn descriptor(&self) -> AgentDescriptor {
         let (id, name) = self.0.agent();
         let shared_machine_wide = self.0.state().shared_machine_wide;
+        let linked = self.0.state().linked_login;
         let version_choice = self.0.state().version_choice;
         AgentDescriptor::new(AgentProviderId::from_static(id), name, &name[..2])
             .with_description(format!("A fake {name} for UI tests."))
             .with_account_method(factory_module_api::agent::AccountMethod::new(
                 "browser",
                 factory_module_api::agent::LoginOwnership::Managed,
-                !shared_machine_wide,
+                !shared_machine_wide && !linked,
             ))
             .with_account_method(factory_module_api::agent::AccountMethod::new(
                 "key",
@@ -793,7 +797,11 @@ impl AgentProvider for FakeAgent {
         if let Some(problem) = self.0.state().sign_out_problem.clone() {
             return Err(ModuleError::other(problem));
         }
-        self.0.state().account = None;
+        {
+            let mut state = self.0.state();
+            state.account = None;
+            state.sign_in_problem = None;
+        }
         Ok(self.auth())
     }
 
@@ -1594,6 +1602,27 @@ fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
 }
 
 #[test]
+fn an_unavailable_link_can_be_disconnected_before_signing_in_again() {
+    let fake = Fake::ready();
+    fake.state().linked_login = true;
+    fake.state().sign_in_problem = Some("The original CLI login is missing.".into());
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+    app.wait_for("The original CLI login is missing.").unwrap();
+    let alert = app.open_alert("id:prefs-claude-module-sign-out");
+    assert!(
+        alert
+            .message
+            .unwrap()
+            .contains("Disconnect this Claude login")
+    );
+    app.choose_alert("Sign Out");
+    app.wait_for("id:prefs-claude-module-sign-in-browser")
+        .unwrap();
+}
+
+#[test]
 fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_be_signed_out() {
     let fake = Fake::ready();
     fake.state().shared_machine_wide = true;
@@ -1826,6 +1855,33 @@ fn checking_again_says_what_the_module_found_and_saves_it() {
     wait_until(&mut app, "checking after the setting changed", || {
         fake.state().status_calls > before
     });
+}
+
+#[test]
+fn a_session_superseding_the_launch_check_still_updates_the_account_page() {
+    let fake = Fake::ready();
+    fake.state().linked_login = true;
+    fake.state().hold_next_status = true;
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("launch-check");
+    std::fs::create_dir_all(&repo).unwrap();
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "the launch check waiting", || {
+        fake.state().holding
+    });
+    open_chats_for(&mut app, "launch-check", &repo);
+    send_and_wait(&mut app, &fake, "Manual message", 1);
+    assert!(fake.state().holding);
+    assert!(fake.state().status_calls >= 2);
+    fake.state().release_status = true;
+    wait_until(&mut app, "the newer status saved", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    app.press_key("mod+,").unwrap();
+    app.wait_for("Linked CLI login").unwrap();
+    app.wait_for("Ready").unwrap();
 }
 
 #[test]

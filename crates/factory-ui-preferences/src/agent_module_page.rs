@@ -895,6 +895,22 @@ impl AccountShown {
     }
 }
 
+fn sign_in_label(method: Option<&str>) -> &str {
+    match method {
+        Some("claude-ai-login") => "Claude subscription",
+        Some("console-login") => "Anthropic Console",
+        Some("bruk-claude-api-key") => "Anthropic API key",
+        Some("bruk-claude-bedrock") => "Amazon Bedrock",
+        Some("bruk-claude-vertex") => "Google Vertex AI",
+        Some("chat-gpt") => "ChatGPT",
+        Some("chat-gpt-device-code") => "ChatGPT device code",
+        Some("api-key") => "API key",
+        Some("bruk-codex-user-login") => "Codex CLI",
+        Some(id) => id,
+        None => "Provider login",
+    }
+}
+
 fn account_card(provider: &AccountRef, shown: &AccountShown, ui: AgentModulePageUi) -> View {
     let (capabilities, name) = (&shown.capabilities, shown.name.as_str());
     let card = card("Account")
@@ -914,17 +930,13 @@ fn account_card(provider: &AccountRef, shown: &AccountShown, ui: AgentModulePage
         AuthStatus::SignedIn {
             account_label,
             plan,
-            shared_machine_wide,
-            linked_login,
             method_id,
             ..
         } => signed_in(
             provider,
             card.child(value_row(
                 "Sign-in method",
-                method_id
-                    .clone()
-                    .unwrap_or_else(|| "Provider login".to_owned()),
+                sign_in_label(method_id.as_deref()).to_owned(),
                 false,
             ))
             .child(muted_row(match shown.ownership {
@@ -942,8 +954,8 @@ fn account_card(provider: &AccountRef, shown: &AccountShown, ui: AgentModulePage
             name,
             account_label.as_deref(),
             plan.as_deref(),
-            *shared_machine_wide || capabilities.machine_wide_login,
-            *linked_login,
+            shown.ownership,
+            method_id.as_deref(),
             shown.signing_out,
         ),
         AuthStatus::SignedOut { methods, reason } => {
@@ -952,6 +964,23 @@ fn account_card(provider: &AccountRef, shown: &AccountShown, ui: AgentModulePage
             if let Some(reason) = reason {
                 card = card.child(muted_row(reason));
                 if methods.is_empty() {
+                    // An unavailable linked login can still be disconnected.
+                    if shown.installed && capabilities.supports_sign_out {
+                        let warning = if capabilities.machine_wide_login {
+                            format!(
+                                "Other apps on this Mac that run the same {name} server share its login, so signing out here signs them out too."
+                            )
+                        } else {
+                            format!(
+                                "Disconnect this {name} login from Bruk? You can then sign in again."
+                            )
+                        };
+                        card = card.child(card_divider()).child(sign_out_control(
+                            provider,
+                            warning,
+                            shown.signing_out,
+                        ));
+                    }
                     return card;
                 }
             }
@@ -992,8 +1021,8 @@ fn signed_in(
     name: &str,
     account: Option<&str>,
     plan: Option<&str>,
-    shared_machine_wide: bool,
-    linked_login: bool,
+    ownership: LoginOwnership,
+    method: Option<&str>,
     signing_out: bool,
 ) -> View {
     card = card.child(value_row(
@@ -1006,6 +1035,9 @@ fn signed_in(
             .child(card_divider())
             .child(value_row("Plan", plan.to_owned(), false));
     }
+    let linked_login = ownership == LoginOwnership::Linked;
+    let shared_machine_wide = ownership == LoginOwnership::Shared;
+    let cloud = matches!(method, Some("bruk-claude-bedrock" | "bruk-claude-vertex"));
     let scope = if linked_login {
         "Linked CLI login"
     } else if shared_machine_wide {
@@ -1019,6 +1051,11 @@ fn signed_in(
     let note = if linked_login {
         Some(format!(
             "Bruk uses your own {name} login, linked into its folder rather than copied."
+        ))
+    } else if cloud {
+        Some(format!(
+            "{} uses the cloud credentials available on this Mac.",
+            sign_in_label(method)
         ))
     } else if shared_machine_wide {
         Some(format!(
@@ -1037,6 +1074,8 @@ fn signed_in(
         format!(
             "Signing out only unlinks your {name} login from Bruk. You stay signed in to {name} itself."
         )
+    } else if cloud {
+        "Signing out disconnects this account from Bruk. Your AWS and Google Cloud credentials stay signed in.".to_owned()
     } else if shared_machine_wide {
         format!(
             "Other apps on this Mac that run the same {name} server share this login, so signing out here signs them out too."
