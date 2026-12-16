@@ -6,10 +6,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use common::{App, ApplicationMenu, RUN_WAIT, init_origin_repo, start_with_db};
+use common::{App, ApplicationMenu, Layout, RUN_WAIT, init_origin_repo, start_with_db};
 use factory_core::ProjectDatabase;
 use factory_workflows::chart::Document;
-use nsh_core::file_dialog::{FileFilter, FileRequest};
+use nsh_core::{
+    file_dialog::{FileFilter, FileRequest},
+    prelude::{point, px},
+};
 use tempfile::TempDir;
 
 const WORKFLOW: &str = r#"id: ship
@@ -177,6 +180,9 @@ fn export_import_publish_run_duplicate_and_reopen() {
         app.press("id:wfo-row-ship").unwrap();
         action(&mut app, "duplicate");
         app.wait_for("id:wfo-row-ship-copy-2").unwrap();
+        // The rows no longer all fit, so the table scrolls to the new one.
+        app.wait_until_idle().unwrap();
+        Layout::of(app.screen()).assert_inside("id:wfo-row-ship-copy-2", "id:wfo-table");
         app.press("id:wfo-inspector-edit").unwrap();
         edit(&mut app, "/meta/bruk/name", "Second copy");
         edit(&mut app, "/description", "Independent edits");
@@ -206,7 +212,13 @@ fn export_import_publish_run_duplicate_and_reopen() {
                 "Test the build"
             }
         );
-        app.press(&format!("id:wfo-row-{id}")).unwrap();
+        let row = format!("id:wfo-row-{id}");
+        // The table draws only the rows near those in view.
+        if !app.screen().matches(&row).unwrap() {
+            app.wheel("id:wfo-table", point(px(0.0), px(600.0)))
+                .unwrap();
+        }
+        app.press(&row).unwrap();
         assert_eq!(
             app.screen().matches("id:wfo-recent-run-1").unwrap(),
             suffix.is_empty()

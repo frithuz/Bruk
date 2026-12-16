@@ -38,9 +38,10 @@ reload is off.
 ## Duplicating and publishing
 
 Choose **More › Duplicate workflow** or **Workflow › Duplicate** to make a draft with
-its own ID, name and project file. It copies the saved definition. Runs, history and
-intake assignments stay with the original. Choose **Edit** (⌘E) to change the copy's
-display name, description or steps. Keep its ID unchanged.
+its own ID, name and project file. Bruk selects the copy and scrolls the list to it.
+The copy has the saved definition. Runs, history and intake assignments stay with the
+original. Choose **Edit** (⌘E) to change the copy's display name, description or steps.
+Keep its ID unchanged.
 
 **More › Move to draft** prevents new runs, even with the project's switch on. Existing
 runs keep their saved definitions. Queued items wait in **Ready for agents**. For a

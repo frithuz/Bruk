@@ -12,10 +12,13 @@ use factory_workflows::{
     WorkflowTemplateKind, WorkflowsFilter, WorkflowsSort,
 };
 use nsh_base::{
-    DataTableCell, DataTableColumn, DataTableHeaderCell, DataTablePress, DataTableRows,
-    DataTableSelection, SelectItem, SelectValue,
+    DataTable, DataTableApi, DataTableCell, DataTableColumn, DataTableHeaderCell, DataTablePress,
+    DataTableRows, DataTableSelection, SelectItem, SelectValue,
 };
-use nsh_core::{element::Input, prelude::*};
+use nsh_core::{
+    element::{Input, request_animation_frame},
+    prelude::*,
+};
 
 use factory_store as store;
 use factory_ui_common::{
@@ -607,6 +610,21 @@ fn workflows_table_card() -> impl IntoElement {
             store::select_workflow_overview(&id);
         }
     };
+    // The table scrolls to a row its own keys select, but not to one the app selects. A new copy,
+    // import or template would otherwise stay out of sight below the others. The next frame has
+    // the table's new rows and height. A live run that moves the row leaves the scroll alone.
+    let table = component_ref::<DataTable>();
+    let selected_id = computed(store::selected_workflow_overview_id);
+    effect(move || {
+        selected_id.with(|_| ());
+        request_animation_frame(move |_| {
+            if let Some(row) = untracked(selected)
+                && let Some(api) = table.api::<DataTableApi>()
+            {
+                api.select(Some(selection(Some(row))));
+            }
+        });
+    });
     let height = computed(move || {
         rows.with(|rows| {
             let inputs = rows.iter().map(|w| w.inputs.len()).max().unwrap_or(0);
@@ -621,6 +639,7 @@ fn workflows_table_card() -> impl IntoElement {
         .bg(palette::card_bg())
         .child(
             data_table("Workflows")
+                .component_ref(&table)
                 .test_id("wfo-table")
                 .h(move || {
                     let count = rows.with(|rows| rows.len());

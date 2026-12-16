@@ -3426,6 +3426,10 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     .unwrap();
     app.wait_for("Nightly smoke tests").unwrap();
     assert!(app.screen().shows("api-gateway · 8 workflows · 3 running"));
+    // The table scrolls to the new workflow, below the ones that fit.
+    app.wait_for("id:wfo-row-nightly-smoke-tests").unwrap();
+    app.wait_until_idle().unwrap();
+    Layout::of(app.screen()).assert_inside("id:wfo-row-nightly-smoke-tests", "id:wfo-table");
 
     // Hide and restore the inspector via View › Hide Inspector (⌥⌘I).
     assert!(app.screen().shows("Recent runs"));
@@ -3434,7 +3438,12 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     app.press_key("alt+mod+i").unwrap();
     app.wait_for("Recent runs").unwrap();
 
-    // Clicking a recent run on Fix issue navigates to the live WorkflowRun view.
+    // Clicking a recent run on Fix issue, back at the top, navigates to the live WorkflowRun view.
+    app.wheel(
+        "id:wfo-table",
+        nsh_core::prelude::point(nsh_core::prelude::px(0.0), nsh_core::prelude::px(-2000.0)),
+    )
+    .unwrap();
     app.press("id:wfo-row-fix-issue").unwrap();
     app.wait_for("id:wfo-recent-run-44").unwrap();
     app.press("id:wfo-recent-run-44").unwrap();
