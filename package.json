@@ -38,7 +38,7 @@
     "bats": "1.13.0",
     "cargo-about": "gh-release:EmbarkStudios/cargo-about@0.9.3",
     "cargo-deny": "gh-release:EmbarkStudios/cargo-deny@0.22.3",
-    "cargo-nextest": "gh-release:nextest-rs/nextest@cargo-nextest-0.9.152",
+    "cargo-nextest": "gh-release:nextest-rs/nextest@cargo-nextest-0.9.154",
     "git-cliff": "gh-release:orhun/git-cliff@2.14.2",
     "jq": "gh-release:jqlang/jq@jq-1.8.2",
     "nsh": "gh-release:longbridge/nsh@0.10.0",
