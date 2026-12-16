@@ -298,10 +298,15 @@ pub(super) fn exercise(
             })
     })
     .map_err(|_| "reissue held gate")?;
-    app.wait_for_within("id:wf-approve-gate-btn", LIMIT)
+    // The reissued gate and the asynchronously verified files can
+    // appear on different frames. Corrupt the copy only once this
+    // review is ready to take a press, so we exercise the second check.
+    let ready = |screen: &nsh_testing::Screen| {
+        screen.matches("id:wf-artifact-0-compare").unwrap_or(false)
+            && screen.enabled("id:wf-approve-gate-btn").unwrap_or(false)
+    };
+    app.wait_until("resumed approval", LIMIT, ready)
         .map_err(|_| "resumed approval")?;
-    app.wait_for_within("id:wf-artifact-0-compare", LIMIT)
-        .map_err(|_| "resumed files")?;
     corrupt()?;
     app.press("id:wf-approve-gate-btn")
         .map_err(|_| "corrupted approval")?;
@@ -309,7 +314,7 @@ pub(super) fn exercise(
         .map_err(|_| "run accepted corrupt plan")?;
     restore()?;
     press(app, "id:wf-artifact-refresh")?;
-    app.wait_for("id:wf-artifact-0-compare")
+    app.wait_until("restored plan", LIMIT, ready)
         .map_err(|_| "restored plan")?;
     press(app, "id:wf-approve-gate-btn")?;
     if saved(&desktop, RunExecutionState::Succeeded)? != run {
