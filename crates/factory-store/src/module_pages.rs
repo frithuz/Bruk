@@ -472,11 +472,11 @@ fn load_module_pane(module: &ModuleInfo) {
 
 /// An install queued in the store may not have reached the host yet.
 fn installing_agent(manifest: &ModuleManifest) -> Option<&AgentProviderId> {
-    manifest.contributions.agent_providers.iter().find(|agent| {
-        crate::agent_pages::agent_module_page(agent)
-            .install
-            .is_some()
-    })
+    manifest
+        .contributions
+        .agent_providers
+        .iter()
+        .find(|agent| crate::agent_pages::installing(agent))
 }
 
 /// Turns `module` on or off. The host refuses to turn a module off while one of its agents runs

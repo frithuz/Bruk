@@ -15,7 +15,7 @@ use factory_secrets::ChatSecretsCache;
 use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
 
-use crate::agent_pages::agent_found_signed_out;
+use crate::agent_pages::account_found_signed_out;
 use crate::chats::attachments::{pasted_attachments_dir, remove_pasted_attachment};
 use crate::chats::git::refresh_chat_git_status;
 use crate::chats::refusal::ChatSendRefusal;
@@ -849,10 +849,14 @@ fn start_turn(
                             .chat_sessions
                             .get(&chat_id)
                             .or_else(|| chats.deleted_chat_turns.get(&chat_id))
-                            .map(|chat| chat.provider.clone())
+                            .map(|chat| {
+                                chat.account_id
+                                    .clone()
+                                    .unwrap_or_else(|| chat.provider.to_string())
+                            })
                     });
                     if let Some(provider) = provider {
-                        agent_found_signed_out(&provider);
+                        account_found_signed_out(&provider);
                     }
                 }
                 if finished {

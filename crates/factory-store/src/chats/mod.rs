@@ -711,7 +711,9 @@ pub fn try_chat_again(chat_id: &str) {
     let Some((provider, failed)) = chats().with_untracked(|chats| {
         chats.chat_sessions.get(chat_id).map(|chat| {
             (
-                chat.provider.clone(),
+                chat.account_id
+                    .clone()
+                    .unwrap_or_else(|| chat.provider.to_string()),
                 chat.status == ChatSessionStatus::Failed
                     && !chat.is_running()
                     && !chat.is_archived(),
@@ -720,7 +722,7 @@ pub fn try_chat_again(chat_id: &str) {
     }) else {
         return;
     };
-    crate::agent_pages::settle_kept_sign_out(&provider);
+    crate::agent_pages::settle_kept_account_sign_out(&provider);
     if !failed {
         return;
     }

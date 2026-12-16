@@ -5,6 +5,7 @@ use factory_machines::{
     CoreUpdatePolicy, MachineAgentKind, MachineConnectionStatus, MachinePlatform, MachineRecord,
     SchemaCompatibility,
 };
+use factory_module_api::agent::AccountRef;
 use factory_types::{
     AgentProviderId, AppearanceMode, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY,
     FontPreference,
@@ -305,7 +306,11 @@ fn providers_left_rail(add_account: ElementRef) -> impl IntoElement {
                 |row: &AgentRow| row.id.clone(),
                 move |row, _| {
                     [
-                        provider_group_header(&row.get_untracked().provider).into_element(),
+                        when(
+                            move || row.with(|r| r.group_size != 0),
+                            move || provider_group_header(&row.get_untracked().provider, row),
+                        )
+                        .into_element(),
                         provider_list_row(row).into_element(),
                     ]
                 },
@@ -367,14 +372,18 @@ fn add_account_menu(add_account: ElementRef) -> impl IntoElement {
                 .count(offered.len() as u32)
                 .render_item(move |entry: &nsh_base::MenuListEntry| {
                     let provider = offered[entry.index as usize].clone();
-                    let added = store::preferences().agent_account_for(&provider).is_some();
-                    let action = if added { "Show" } else { "Add" };
+                    let added = store::preferences()
+                        .agent_accounts()
+                        .into_iter()
+                        .find(|a| a.provider == provider)
+                        .map(|a| a.id.clone());
+                    let action = if added.is_some() { "Show" } else { "Add" };
                     let label = format!("{action} {}", store::agent_label(&provider));
                     nsh_base::menu_item()
                         .accessibility_label(label.clone())
                         .on_select(move || {
-                            if added {
-                                store::select_provider(provider.as_str().to_owned());
+                            if let Some(id) = &added {
+                                store::select_provider(id.clone());
                             } else {
                                 store::add_agent_account(&provider);
                             }
@@ -417,7 +426,20 @@ struct AgentRow {
     provider: AgentProviderId,
     title: String,
     subtitle: String,
+    group_size: usize,
     selected: bool,
+}
+
+fn account_label(account: &AgentAccount) -> String {
+    if account.id == account.provider.as_str()
+        && account
+            .display_name
+            .eq_ignore_ascii_case(account.provider.as_str())
+    {
+        store::agent_label(&account.provider)
+    } else {
+        account.display_name.clone()
+    }
 }
 
 /// The rows of Settings › Providers' left rail: the listed agents, the one whose page shows
@@ -426,31 +448,46 @@ fn agent_rows() -> Vec<AgentRow> {
     let prefs = store::preferences();
     let accounts = listed_agent_accounts(&prefs);
     let selected = shown_agent_id(&accounts, &store::selected_provider_id());
-    accounts
-        .into_iter()
-        .map(|account| AgentRow {
-            id: account.id.clone(),
-            provider: account.provider.clone(),
-            title: if store::agent_selectable(&account.provider) {
-                store::agent_label(&account.provider)
-            } else {
-                account.display_name.clone()
-            },
-            subtitle: prefs.agent_list_subtitle(account),
-            selected: account.id == selected,
-        })
-        .collect()
+    let mut rows = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for account in &accounts {
+        let provider = &account.provider;
+        if !seen.insert(provider) {
+            continue;
+        }
+        let group: Vec<_> = accounts
+            .iter()
+            .filter(|a| &a.provider == provider)
+            .collect();
+        for (index, account) in group.iter().enumerate() {
+            let mut subtitle = prefs.agent_list_subtitle(account);
+            if group.len() > 1
+                && prefs.default_agent_account_id(provider) == Some(account.id.as_str())
+            {
+                subtitle = format!("Default · {subtitle}");
+            }
+            rows.push(AgentRow {
+                id: account.id.clone(),
+                provider: provider.clone(),
+                title: account_label(account),
+                subtitle,
+                group_size: if index == 0 { group.len() } else { 0 },
+                selected: account.id == selected,
+            });
+        }
+    }
+    rows
 }
 
 /// The provider of the listed agent whose page shows (see [`shown_agent_id`]), if any.
-fn shown_agent() -> Option<AgentProviderId> {
+fn shown_agent() -> Option<AccountRef> {
     let prefs = store::preferences();
     let accounts = listed_agent_accounts(&prefs);
     let shown = shown_agent_id(&accounts, &store::selected_provider_id());
     accounts
         .into_iter()
         .find(|account| account.id == shown)
-        .map(|account| account.provider.clone())
+        .and_then(|account| AccountRef::new(&account.provider, &account.id).ok())
 }
 
 /// The id of the listed agent whose page shows: the one selected, or the first when that one
@@ -488,7 +525,10 @@ fn agents_footer(offered: &[AgentProviderId]) -> String {
 
 /// An agent's name over its row in the list, which follows its module naming it while the row
 /// stays. A long name is cut with an ellipsis, so "· one account" stays whole beside it.
-fn provider_group_header(kind: &AgentProviderId) -> impl IntoElement {
+fn provider_group_header(
+    kind: &AgentProviderId,
+    row: ReadSignal<AgentRow>,
+) -> impl IntoElement + use<> {
     let name = {
         let kind = kind.clone();
         move || store::agent_label(&kind)
@@ -508,10 +548,15 @@ fn provider_group_header(kind: &AgentProviderId) -> impl IntoElement {
                 .text_color(palette::text_primary()),
         )
         .child(
-            text("· one account")
-                .flex_shrink_0()
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
+            text(move || {
+                row.with(|r| match r.group_size {
+                    1 => "· one account".to_owned(),
+                    n => format!("· {n} accounts"),
+                })
+            })
+            .flex_shrink_0()
+            .text_size(px(11.5))
+            .text_color(palette::text_muted()),
         )
 }
 
@@ -548,7 +593,7 @@ pub(super) fn rail_tab(
 
 fn provider_list_row(row: ReadSignal<AgentRow>) -> impl IntoElement {
     let AgentRow { id, provider, .. } = row.get_untracked();
-    let badge_id = format!("prefs-provider-row-{}-badge", provider.as_str());
+    let badge_id = format!("prefs-provider-row-{id}-badge");
     let selected = move || row.with(|row| row.selected);
     let title_color = move || {
         if selected() {
@@ -559,7 +604,7 @@ fn provider_list_row(row: ReadSignal<AgentRow>) -> impl IntoElement {
     };
 
     rail_tab(move || row.with(|row| row.title.clone()), selected)
-        .test_id(&format!("prefs-provider-row-{}", provider.as_str()))
+        .test_id(&format!("prefs-provider-row-{id}"))
         .accessibility_description(move || Some(row.with(|row| row.subtitle.clone()).into()))
         .on_press(move || store::select_provider(id.clone()))
         .child(
@@ -597,12 +642,14 @@ fn provider_list_row(row: ReadSignal<AgentRow>) -> impl IntoElement {
                         .gap(px(1.5))
                         .child(
                             text(move || row.with(|row| row.title.clone()))
+                                .shrink_and_truncate_middle()
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(title_color),
                         )
                         .child(
                             text(move || row.with(|row| row.subtitle.clone()))
+                                .shrink_and_truncate_middle()
                                 .text_size(px(11.5))
                                 .text_color(move || {
                                     if selected() {
@@ -666,7 +713,7 @@ fn agents_empty_pane() -> impl IntoElement {
 /// An agent's page: what its module reports (see [`crate::agent_module_page`]), the projects that
 /// use it, and a way to take it off the list.
 fn agent_detail_pane(
-    provider: AgentProviderId,
+    provider: AccountRef,
     add_account: ElementRef,
     module_ui: AgentModulePageUi,
 ) -> AnyElement {
@@ -674,7 +721,7 @@ fn agent_detail_pane(
         let provider = provider.clone();
         move || {
             store::preferences()
-                .agent_account_for(&provider)
+                .agent_account(provider.id())
                 .map(|account| account.used_by_projects.clone())
                 .unwrap_or_default()
         }
@@ -682,6 +729,7 @@ fn agent_detail_pane(
     view()
         .gap(px(14.0))
         .child(module_detail_header(&provider))
+        .child(account_choices(&provider))
         .child(agent_module_page(provider.clone(), module_ui))
         .child(
             grouped_card("Used by")
@@ -702,11 +750,105 @@ fn agent_detail_pane(
         .into_element()
 }
 
+/// The provider owns one installation. The rest of this page is for just the selected account.
+fn account_choices(account: &AccountRef) -> impl IntoElement {
+    let editor = signal(None::<bool>);
+    let draft = signal(String::new());
+    let account = account.clone();
+    let details = computed({
+        let account = account.clone();
+        move || {
+            let prefs = store::preferences();
+            let active = prefs
+                .agent_account(account.id())
+                .map(account_label)
+                .unwrap_or_default();
+            let default = prefs.default_agent_account_id(account.provider()) == Some(account.id());
+            let multiple = store::agent_module_page(&account)
+                .descriptor
+                .is_some_and(|d| d.supports_accounts());
+            (active, default, multiple)
+        }
+    });
+    dynamic(move || {
+        let (name, default, multiple) = details.get();
+        if let Some(adding) = editor.get() {
+            let account = account.clone();
+            return inline_single_field_editor(
+                "Account name",
+                draft,
+                "Personal or Work",
+                false,
+                if adding { "Add" } else { "Save" },
+                move || {
+                    let name = draft.get_untracked();
+                    let ok = if adding {
+                        store::add_named_agent_account(account.provider(), &name)
+                    } else {
+                        store::rename_agent_account(&account, &name)
+                    };
+                    if ok {
+                        editor.set(None);
+                    }
+                },
+                move || {
+                    store::clear_preferences_messages();
+                    editor.set(None);
+                },
+            )
+            .into_element();
+        }
+        let mut row = view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                text(if default {
+                    format!("{name} · Default")
+                } else {
+                    name.clone()
+                })
+                .flex_1()
+                .shrink_and_truncate_middle()
+                .text_size(px(13.0))
+                .text_color(palette::text_primary()),
+            )
+            .child(
+                secondary_button("Rename", move || {
+                    store::clear_preferences_messages();
+                    draft.set(name.clone());
+                    editor.set(Some(false));
+                })
+                .test_id("prefs-account-rename"),
+            );
+        if !default {
+            let account = account.clone();
+            row = row.child(
+                secondary_button("Make Default", move || {
+                    store::set_default_agent_account(&account)
+                })
+                .test_id("prefs-account-default"),
+            );
+        }
+        if multiple {
+            row = row.child(
+                secondary_button("Add Another Account", move || {
+                    store::clear_preferences_messages();
+                    draft.set(String::new());
+                    editor.set(Some(true));
+                })
+                .test_id("prefs-account-add"),
+            );
+        }
+        row.into_element()
+    })
+}
+
 /// Remove..., which asks first.
-fn remove_agent_button(provider: &AgentProviderId, add_account: ElementRef) -> impl IntoElement {
+fn remove_agent_button(provider: &AccountRef, add_account: ElementRef) -> impl IntoElement {
     view().flex_row().items_center().child(
         button()
-            .test_id(&format!("prefs-{}-remove", provider.as_str()))
+            .test_id(&format!("prefs-{}-remove", provider.provider().as_str()))
             .on_press({
                 let provider = provider.clone();
                 move || {
@@ -719,13 +861,19 @@ fn remove_agent_button(provider: &AgentProviderId, add_account: ElementRef) -> i
                         .unwrap_or_else(|| {
                             "Installed files stay available if you add this agent again.".into()
                         });
+                    let usage = store::accounts::account_usage(provider.id());
+                    let note = if usage.is_empty() {note} else {
+                        format!("{note}\n\nThese references will need attention and cannot switch automatically.\n{}", usage.join("\n"))
+                    };
+                    let name = store::preferences().agent_account(provider.id()).map(account_label)
+                        .unwrap_or_else(|| store::agent_label(provider.provider()));
                     confirm_destructive(
-                        format!("Remove {} from Bruk?", store::agent_label(&provider)),
+                        format!("Remove {name} from Bruk?"),
                         note,
                         "Remove",
                         move || {
                             store::remove_agent_account(&provider);
-                            if store::preferences().agent_account_for(&provider).is_none() {
+                            if store::preferences().agent_account(provider.id()).is_none() {
                                 add_account.focus();
                             }
                         },
@@ -752,7 +900,7 @@ fn remove_agent_button(provider: &AgentProviderId, add_account: ElementRef) -> i
 /// The agent's name and what it is, whether it's ready, and Check Again. Each is drawn again only
 /// when it changes, and Check Again stays the same button while it says it's checking, so a check
 /// landing doesn't swap it out from under a press.
-fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
+fn module_detail_header(provider: &AccountRef) -> impl IntoElement {
     let about = {
         let provider = provider.clone();
         computed(move || {
@@ -763,7 +911,7 @@ fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
                 .map(|descriptor| descriptor.description.clone())
                 .filter(|description| !description.is_empty())
                 .unwrap_or_else(|| "Runs through its agent module.".to_owned());
-            (page.name(&provider), description)
+            (page.name(provider.provider()), description)
         })
     };
     let state = {
@@ -779,7 +927,7 @@ fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .child(detail_badge(provider))
+        .child(detail_badge(provider.provider()))
         .child(
             view()
                 .flex_1()
@@ -813,7 +961,8 @@ fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
                         .gap(px(10.0))
                         .child(dynamic(move || {
                             let (state, ready) = state.get();
-                            module_readiness(&readiness_provider, state, ready).into_element()
+                            module_readiness(readiness_provider.provider(), state, ready)
+                                .into_element()
                         }))
                         .child(
                             secondary_button(
@@ -829,7 +978,10 @@ fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
                                     move || store::check_agent_module_status(&provider)
                                 },
                             )
-                            .test_id(&format!("prefs-{}-module-check", provider.as_str())),
+                            .test_id(&format!(
+                                "prefs-{}-module-check",
+                                provider.provider().as_str()
+                            )),
                         ),
                 ),
         )

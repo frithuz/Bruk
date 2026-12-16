@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use factory_config::{
     AppPreferences, DefaultLandingView, PreferencesTab, ProjectSettings, display_with_tilde,
 };
+use factory_module_api::agent::AccountRef;
 use factory_secrets::SecretId;
 use factory_types::{AgentProviderId, AppearanceSettings, ProviderLabel, expand_tilde};
 use nsh_core::prelude::*;
@@ -187,7 +188,12 @@ pub fn open_modules_preferences() {
 /// signed in.
 pub fn open_agent_page(provider: &AgentProviderId) {
     open_providers_preferences();
-    select_provider(provider.as_str().to_owned());
+    select_provider(
+        preferences()
+            .agent_account_for(provider)
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| provider.as_str().to_owned()),
+    );
 }
 
 /// Adds `provider` in Settings › Providers and opens Preferences on its page there, saying so.
@@ -275,7 +281,7 @@ pub fn add_agent_account(provider: &AgentProviderId) {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    let new = core.preferences.agent_account_for(provider).is_none();
+                    let new = !core.preferences.agent_accounts().iter().any(|a| &a.provider == provider);
                     prefs_window.selected_provider_id =
                         core.preferences.add_agent_account(provider);
                     prefs_window.preferences_error = None;
@@ -295,34 +301,90 @@ pub fn add_agent_account(provider: &AgentProviderId) {
     }
 }
 
-/// Takes an agent off Settings › Providers, and has its module delete the secrets it keeps for
-/// it (Claude's API key), so it isn't signed in with them when it's added again: at once, or, while
-/// its module is turned off or hasn't loaded, once it loads (BRUK-157). What its module installed
-/// stays, for when it's added again.
-pub fn remove_agent_account(provider: &AgentProviderId) {
-    let mut removed = false;
+/// Edits persist only after validation. Keep the user's draft and the selected account on error.
+fn edit_account(
+    edit: impl FnOnce(
+        &mut AppPreferences,
+    ) -> Result<Option<String>, factory_config::preferences::PreferencesError>,
+) -> bool {
+    let mut saved = false;
     batch(|| {
         core().update(|core| {
-            preferences_window().update(|prefs_window| {
-                secrets().update(
-                    |secrets| match core.preferences.remove_agent_account(provider) {
-                        Ok(next_selected) => {
-                            log::info!(target: "bruk::preferences", "preferences.changed field=agents op=remove agent={}", provider.as_str());
-                            prefs_window.selected_provider_id = next_selected.unwrap_or_default();
-                            prefs_window.preferences_error = None;
-                            prefs_window.preferences_feedback =
-                                Some(format!("Removed {}.", provider.label()));
-                            core.persist_preferences(prefs_window, secrets);
-                            removed = true;
+            preferences_window().update(|window| {
+                secrets().update(|secrets| {
+                    let previous = core.preferences.clone();
+                    window.preferences_feedback = None;
+                    window.preferences_error = None;
+                    match edit(&mut core.preferences) {
+                        Ok(selected) => {
+                            core.persist_preferences(window, secrets);
+                            if window.preferences_error.is_some() {
+                                core.preferences = previous;
+                                return;
+                            }
+                            if let Some(id) = selected {
+                                window.selected_provider_id = id;
+                            }
+                            saved = true;
                         }
-                        Err(err) => prefs_window.preferences_error = Some(err.to_string()),
-                    },
-                )
+                        Err(err) => window.preferences_error = Some(err.to_string()),
+                    }
+                })
             })
         })
     });
-    if removed {
-        crate::agent_pages::forget_agent_secrets(vec![provider.clone()]);
+    saved
+}
+
+pub fn add_named_agent_account(provider: &AgentProviderId, name: &str) -> bool {
+    let Some(host) = module_host_slot().current() else {
+        return false;
+    };
+    if !host
+        .agent(provider.as_str())
+        .is_some_and(|a| a.descriptor.supports_accounts())
+    {
+        return false;
+    }
+    let added = edit_account(|prefs| prefs.add_named_agent_account(provider, name).map(Some));
+    if added && !core().with_untracked(|s| s.demo_mode) {
+        crate::agent_pages::refresh_account_status(&selected_provider_id());
+    }
+    added
+}
+
+pub fn rename_agent_account(account: &AccountRef, name: &str) -> bool {
+    edit_account(|prefs| prefs.rename_agent_account(account.id(), name).map(|_| None))
+}
+
+pub fn set_default_agent_account(account: &AccountRef) {
+    edit_account(|prefs| {
+        prefs
+            .set_default_agent_account(account.provider(), account.id())
+            .map(|_| None)
+    });
+}
+
+pub fn remove_agent_account(account: &AccountRef) {
+    let demo = core().with_untracked(|s| s.demo_mode);
+    if edit_account(|prefs| {
+        let next = prefs.remove_agent_account_by_id(account.id())?;
+        if !demo {
+            prefs
+                .agent_modules
+                .pending_forgets
+                .insert(account.id().to_owned());
+        }
+        Ok(Some(next.unwrap_or_default()))
+    }) {
+        core().update(|s| {
+            s.unchecked_sign_outs.remove(account.id());
+        });
+        crate::agent_pages::cancel_agent_module_sign_in(account);
+        crate::agent_pages::forget_agent_secrets(vec![account.clone()]);
+        preferences_window().update(|window| {
+            window.preferences_feedback = Some(format!("Removed {}.", account.provider().label()));
+        });
     }
 }
 
@@ -574,6 +636,14 @@ pub fn reset_preferences_to_defaults() {
     let mut unreferenced: Vec<SecretId> = Vec::new();
     let agents = crate::agent_pages::agents_to_forget();
     let later = crate::agent_pages::agents_to_forget_later();
+    let accounts = core().with_untracked(|s| {
+        s.preferences
+            .agent_accounts()
+            .into_iter()
+            .filter_map(|a| AccountRef::new(&a.provider, &a.id).ok())
+            .collect::<Vec<_>>()
+    });
+    crate::agent_pages::cancel_installs_and_sign_ins();
     let feedback = std::iter::once("Restored default settings.")
         .chain(
             agents
@@ -599,10 +669,8 @@ pub fn reset_preferences_to_defaults() {
                     } else {
                         let referenced = core.preferences.secrets.referenced_secret_ids();
                         // Forgets still waiting for their modules to load wait on.
-                        let pending =
-                            std::mem::take(&mut core.preferences.agent_modules.pending_forgets);
-                        core.preferences = AppPreferences::empty();
-                        core.preferences.agent_modules.pending_forgets = pending;
+                        core.preferences = core.preferences.reset_for_new_accounts();
+                        core.unchecked_sign_outs.clear();
                         let still_referenced = core.preferences.secrets.referenced_secret_ids();
                         unreferenced = referenced.difference(&still_referenced).cloned().collect();
                     }
@@ -618,9 +686,7 @@ pub fn reset_preferences_to_defaults() {
     });
     // Only once the preferences no longer refer to them.
     delete_secrets_in_background(unreferenced);
-    crate::agent_pages::forget_agent_secrets(
-        agents.into_iter().map(|(id, _)| id).chain(later).collect(),
-    );
+    crate::agent_pages::forget_agent_secrets(accounts);
     apply_appearance_settings(&AppearanceSettings::default());
     check_agents_async();
 }

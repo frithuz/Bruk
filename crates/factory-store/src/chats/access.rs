@@ -51,6 +51,11 @@ pub enum ChatLock {
 pub enum FrozenChat {
     /// Its agent isn't added in Settings › Providers.
     NotAdded(AgentProviderId),
+    /// The account pinned to this conversation or run is gone or no longer permitted.
+    UnavailableAccount {
+        provider: AgentProviderId,
+        reason: String,
+    },
     /// Its agent runs through the module named, which is turned off in Settings › Modules.
     ModuleOff {
         provider: AgentProviderId,
@@ -146,6 +151,7 @@ impl ChatLock {
     /// What can't be reached, naming the agent or the model: `"Claude isn't signed in"`.
     pub(crate) fn cause(&self) -> String {
         match self {
+            Self::Frozen(FrozenChat::UnavailableAccount { reason, .. }) => reason.clone(),
             Self::Frozen(FrozenChat::NotAdded(provider)) => format!(
                 "{} isn't added in Settings \u{203a} Providers",
                 provider.label()
@@ -219,6 +225,9 @@ impl ChatLock {
     pub fn message(&self) -> String {
         let cause = self.explained_cause();
         match self {
+            Self::Frozen(FrozenChat::UnavailableAccount { .. }) => {
+                format!("{cause}. Restore access to the original account or start a fresh chat.")
+            }
             Self::Frozen(FrozenChat::NotAdded(_)) => {
                 format!("{cause}, so this chat is frozen. Add it to keep chatting, or start fresh.")
             }
@@ -288,7 +297,11 @@ impl ChatLock {
             Self::Frozen(FrozenChat::ModuleOff { .. } | FrozenChat::NoModule(_)) => {
                 Some(ChatLockAction::OpenModules)
             }
-            Self::Frozen(FrozenChat::ModelGone { .. } | FrozenChat::UnreadableAgent { .. }) => None,
+            Self::Frozen(
+                FrozenChat::ModelGone { .. }
+                | FrozenChat::UnavailableAccount { .. }
+                | FrozenChat::UnreadableAgent { .. },
+            ) => None,
             Self::NeedsSignIn {
                 provider,
                 reason: SignInNeeded::Refused,
@@ -365,25 +378,23 @@ impl Core {
     /// login works, which stands as refused (BRUK-157).
     pub(crate) fn sign_in_needed(
         &self,
-        provider: &AgentProviderId,
+        id: impl AsRef<str>,
         with_findings: bool,
     ) -> Option<SignInNeeded> {
-        if !with_findings && self.sign_out_found(provider) {
+        let id = id.as_ref();
+        if !with_findings && self.sign_out_found(id) {
             return None;
         }
-        let check = self
-            .preferences
-            .agent_modules
-            .last_check(provider.as_str())?;
-        if self.sign_out_kept(provider) && matches!(check, AgentModuleCheck::SignedOut { .. }) {
+        let check = self.preferences.agent_modules.last_check(id)?;
+        if self.account_sign_out_kept(id) && matches!(check, AgentModuleCheck::SignedOut { .. }) {
             return Some(SignInNeeded::Refused);
         }
         SignInNeeded::from_check(check)
     }
 
     /// Why `provider` needs signing in, as its last check found, when its module said.
-    pub(crate) fn sign_in_reason(&self, provider: &AgentProviderId) -> Option<String> {
-        match self.preferences.agent_modules.last_check(provider.as_str()) {
+    pub(crate) fn sign_in_reason(&self, id: impl AsRef<str>) -> Option<String> {
+        match self.preferences.agent_modules.last_check(id.as_ref()) {
             Some(AgentModuleCheck::SignedOut { reason, .. }) => reason.clone(),
             _ => None,
         }
@@ -396,8 +407,28 @@ impl Core {
         model: Option<&str>,
         with_findings: bool,
     ) -> Option<ChatLock> {
-        let Some(account) = self.preferences.agent_account_for(provider) else {
+        let Some(id) = self.preferences.default_agent_account_id(provider) else {
             return Some(ChatLock::Frozen(FrozenChat::NotAdded(provider.clone())));
+        };
+        self.account_lock(provider, id, model, with_findings)
+    }
+
+    pub(crate) fn account_lock(
+        &self,
+        provider: &AgentProviderId,
+        id: &str,
+        model: Option<&str>,
+        with_findings: bool,
+    ) -> Option<ChatLock> {
+        let Some(account) = self
+            .preferences
+            .agent_account(id)
+            .filter(|a| a.provider == *provider)
+        else {
+            return Some(ChatLock::Frozen(FrozenChat::UnavailableAccount {
+                provider: provider.clone(),
+                reason: format!("The selected {} account is unavailable", provider.label()),
+            }));
         };
         match agent_module_reach(provider) {
             // While Bruk starts its modules, work waits for them rather than freezing.
@@ -415,11 +446,11 @@ impl Core {
         }
         // A signed-out agent may list fewer models than it offers once signed in, so signing in
         // comes before its models are trusted.
-        if let Some(reason) = self.sign_in_needed(provider, with_findings) {
+        if let Some(reason) = self.sign_in_needed(id, with_findings) {
             return Some(ChatLock::NeedsSignIn {
                 provider: provider.clone(),
                 reason,
-                why: self.sign_in_reason(provider),
+                why: self.sign_in_reason(id),
             });
         }
         let model = model.map(str::trim).filter(|model| !model.is_empty())?;

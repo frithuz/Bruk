@@ -8,7 +8,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use factory_module_api::settings::SelectChoice;
+use factory_module_api::{
+    agent::{AccountRef, LoginOwnership},
+    settings::SelectChoice,
+};
 use factory_secrets::SecretsSettings;
 
 use crate::bruk_home::BrukHome;
@@ -125,6 +128,9 @@ pub struct AgentAccount {
     pub id: String,
     pub provider: AgentProviderId,
     pub display_name: String,
+    /// Last reported sign-in ownership. Unknown or stale checks never authorize automation.
+    #[serde(default)]
+    pub login_ownership: LoginOwnership,
     /// The models the agent's module listed at its last check, as the agent's sessions offer them,
     /// for the agent's pickers and Validate. Saved with the account, so they're there at launch
     /// before the module is asked again; each check replaces them (BRUK-138).
@@ -139,6 +145,10 @@ pub struct AgentAccount {
 }
 
 impl AgentAccount {
+    pub fn automatic_eligible(&self) -> bool {
+        self.login_ownership == LoginOwnership::Managed
+    }
+
     /// The original single account is also its provider's original settings and secret namespace.
     fn original(provider: AgentProviderId) -> Self {
         Self {
@@ -151,6 +161,7 @@ impl AgentAccount {
         Self {
             id: format!("{}:{}", provider.as_str(), uuid::Uuid::new_v4().simple()),
             display_name: provider.label(),
+            login_ownership: LoginOwnership::Unknown,
             provider,
             available_models: Vec::new(),
             available_efforts: Vec::new(),
@@ -600,7 +611,9 @@ impl From<SavedPreferences> for AppPreferences {
         let legacy = [saved.claude, saved.codex, saved.antigravity];
         let migrate = saved.schema_version < 6 || legacy.iter().any(Option::is_some);
         for account in legacy.into_iter().flatten().chain(saved.agents) {
-            if prefs.agent_account(&account.id).is_some() {
+            if prefs.agent_account(&account.id).is_some()
+                || AccountRef::new(&account.provider, &account.id).is_err()
+            {
                 continue;
             }
             if migrate {
@@ -882,6 +895,45 @@ impl AppPreferences {
     /// Looks up an added agent by id (`"claude"`, `"codex"`, `"antigravity"`, ...).
     pub fn agent_account(&self, id: &str) -> Option<&AgentAccount> {
         self.agents.iter().find(|account| account.id == id)
+    }
+
+    /// Apply a check only to its original account. Deleted accounts discard late replies.
+    pub fn update_account_catalog(
+        &mut self,
+        id: &str,
+        ownership: LoginOwnership,
+        models: Option<Vec<ClaudeModelOption>>,
+        efforts: Option<Vec<SelectChoice>>,
+    ) -> bool {
+        let Some(account) = self.agents.iter_mut().find(|account| account.id == id) else {
+            return false;
+        };
+        let mut changed = account.login_ownership != ownership;
+        account.login_ownership = ownership;
+        if let Some(models) = models {
+            changed |= account.available_models != models;
+            account.available_models = models;
+        }
+        if let Some(efforts) = efforts {
+            changed |= account.available_efforts != efforts;
+            account.available_efforts = efforts;
+        }
+        changed
+    }
+
+    /// Reset settings without recycling a retired namespace or forgetting a deferred cleanup.
+    pub fn reset_for_new_accounts(&self) -> Self {
+        let mut reset = Self::empty();
+        reset.agent_defaults.clone_from(&self.agent_defaults);
+        reset
+            .agent_modules
+            .pending_forgets
+            .clone_from(&self.agent_modules.pending_forgets);
+        reset
+            .agent_modules
+            .pending_forgets
+            .extend(self.agents.iter().map(|a| a.id.clone()));
+        reset
     }
 
     pub fn default_agent_account_id(&self, provider: &AgentProviderId) -> Option<&str> {

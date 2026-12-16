@@ -39,8 +39,8 @@ use factory_config::AgentModuleCheck;
 use factory_module_api::{
     CancelToken, Module, ModuleError, ProgressReport, ProgressSink,
     agent::{
-        AgentDescriptor, AgentError, AgentStatus, AuthEvent, AuthMethodKind, AuthStatus,
-        InstallRequest, InstallStatus, SignInRequest,
+        AccountRef, AgentDescriptor, AgentError, AgentStatus, AuthEvent, AuthMethodKind,
+        AuthStatus, InstallRequest, InstallStatus, LoginOwnership, SignInRequest,
     },
     secret::SecretString,
     services::SettingsScope,
@@ -93,6 +93,8 @@ pub struct AgentModulePage {
     pub feedback: Option<String>,
     /// A check the user asked for hasn't answered yet, so the answer that lands says what it found.
     explicit_check: bool,
+    // A worker can finish fetching the effort schema after a later check already landed.
+    last_status: u64,
     /// The page waits for the module host to start, to read itself once it has.
     waiting_for_host: bool,
 }
@@ -156,29 +158,74 @@ impl SignInActivity {
 }
 
 #[derive(Clone, Default)]
-struct AgentPages(BTreeMap<AgentProviderId, AgentModulePage>);
+struct AgentPages(BTreeMap<String, AgentModulePage>);
+
+fn account_ref(id: &str) -> Option<AccountRef> {
+    let provider = AgentProviderId::new(id.split(':').next()?).ok()?;
+    AccountRef::new(&provider, id).ok()
+}
+
+fn accounts_for(provider: &AgentProviderId) -> Vec<AccountRef> {
+    core().with_untracked(|s| {
+        s.preferences
+            .agent_accounts()
+            .into_iter()
+            .filter(|a| a.provider == *provider)
+            .filter_map(|a| AccountRef::new(provider, &a.id).ok())
+            .collect()
+    })
+}
+
+fn exists(account: &AccountRef) -> bool {
+    core().with_untracked(|s| {
+        s.preferences
+            .agent_account(account.id())
+            .is_some_and(|a| &a.provider == account.provider())
+    })
+}
+
+/// An installation belongs to the provider. Its progress follows every account page.
+pub(crate) fn installing(provider: &AgentProviderId) -> bool {
+    installs()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(provider.as_str())
+}
+
+fn shared_install(pages: &AgentPages, provider: &AgentProviderId) -> Option<InstallActivity> {
+    pages.0.iter().find_map(|(id, page)| {
+        page.install
+            .as_ref()
+            .filter(|_| id.split(':').next() == Some(provider.as_str()))
+            .cloned()
+    })
+}
 
 fn pages() -> Signal<AgentPages> {
     global::<AgentPages>()
 }
 
 /// `provider`'s page as it stands (empty until [`ensure_agent_module_page`] has read it).
-pub fn agent_module_page(provider: &AgentProviderId) -> AgentModulePage {
-    pages().with(|pages| pages.0.get(provider.as_str()).cloned().unwrap_or_default())
+pub fn agent_module_page(provider: &AccountRef) -> AgentModulePage {
+    pages().with(|pages| {
+        let mut page = pages.0.get(provider.id()).cloned().unwrap_or_default();
+        page.install = shared_install(pages, provider.provider());
+        page
+    })
 }
 
-fn page_untracked(provider: &AgentProviderId) -> AgentModulePage {
-    pages().with_untracked(|pages| pages.0.get(provider.as_str()).cloned().unwrap_or_default())
+fn page_untracked(provider: &AccountRef) -> AgentModulePage {
+    pages().with_untracked(|pages| pages.0.get(provider.id()).cloned().unwrap_or_default())
 }
 
 /// Changes `provider`'s page, and draws it again only when something changed.
-fn update_page(provider: &AgentProviderId, f: impl FnOnce(&mut AgentModulePage)) {
+fn update_page(provider: &AccountRef, f: impl FnOnce(&mut AgentModulePage)) {
     let mut page = page_untracked(provider);
     let before = page.clone();
     f(&mut page);
     if page != before {
         pages().update(|pages| {
-            pages.0.insert(provider.clone(), page);
+            pages.0.insert(provider.id().to_owned(), page);
         });
     }
 }
@@ -274,7 +321,7 @@ enum Unavailable {
 /// Reads `provider`'s page from its module unless it has been read (or is being read) already.
 /// Called when the page is shown. A check already running (the one at launch) gives the page its
 /// status, so the page asks for none of its own.
-pub fn ensure_agent_module_page(provider: &AgentProviderId) {
+pub fn ensure_agent_module_page(provider: &AccountRef) {
     let page = page_untracked(provider);
     if page.loading || page.descriptor.is_some() {
         return;
@@ -283,7 +330,7 @@ pub fn ensure_agent_module_page(provider: &AgentProviderId) {
 }
 
 /// Reads `provider`'s page from its module again: who it is, its settings and its status.
-pub fn load_agent_module_page(provider: &AgentProviderId) {
+pub fn load_agent_module_page(provider: &AccountRef) {
     load_page(provider, Reading::Again);
 }
 
@@ -298,8 +345,8 @@ enum Reading {
     Again,
 }
 
-fn load_page(provider: &AgentProviderId, reading: Reading) {
-    let host = match host_for(provider) {
+fn load_page(provider: &AccountRef, reading: Reading) {
+    let host = match host_for(provider.provider()) {
         Ok(host) => host,
         Err(Unavailable::Starting(reason)) => {
             let waiting = page_untracked(provider).waiting_for_host;
@@ -340,19 +387,21 @@ fn load_page(provider: &AgentProviderId, reading: Reading) {
         page.unavailable = None;
     });
     let id = provider.clone();
-    let revision = ProviderRevision::capture(&host, provider);
+    let revision = ProviderRevision::capture(&host, provider.provider());
     let provider = provider.clone();
     run_in_background(
-        format!("{}'s page: reading it", id.as_str()),
+        format!("{}'s page: reading it", id.id()),
         move || {
-            let slug = id.as_str();
-            let descriptor = host.agent(slug).map(|info| info.descriptor);
+            let slug = id.id();
+            let descriptor = host
+                .agent(id.provider().as_str())
+                .map(|info| info.descriptor);
             let schema = host.settings_schema(slug);
             let values = host.settings(slug, SettingsScope::Global);
             (descriptor, schema, values)
         },
         move |answer| {
-            if !revision.current() {
+            if !revision.current() || !exists(&provider) {
                 return;
             }
             let provider = &provider;
@@ -386,7 +435,7 @@ fn load_page(provider: &AgentProviderId, reading: Reading) {
             });
             // A page first shown while a check runs (the launch's) gets its status from that one.
             if reading == Reading::Again || !page_untracked(provider).checking_status {
-                refresh_agent_module_status(provider);
+                check_status(provider, false);
             }
         },
     );
@@ -396,61 +445,63 @@ fn load_page(provider: &AgentProviderId, reading: Reading) {
 /// in Settings › Modules: its page is read again if it was shown, and an added agent is checked
 /// again.
 pub(crate) fn agent_module_switched(provider: &AgentProviderId) {
-    let shown = pages().with_untracked(|pages| pages.0.contains_key(provider.as_str()));
-    if shown {
-        if let Some(cancel) = installs()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(provider.as_str())
-        {
-            cancel.cancel();
+    if let Some(cancel) = installs()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(provider.as_str())
+    {
+        cancel.cancel();
+    }
+    for account in accounts_for(provider) {
+        if pages().with_untracked(|p| p.0.contains_key(account.id())) {
+            update_page(&account, |page| *page = AgentModulePage::default());
+            load_agent_module_page(&account);
+        } else {
+            check_status(&account, false);
         }
-        update_page(provider, |page| *page = AgentModulePage::default());
-        load_agent_module_page(provider);
-    }
-    let added = core().with_untracked(|s| s.preferences.agent_account_for(provider).is_some());
-    if added && !shown {
-        refresh_agent_module_status(provider);
     }
 }
 
-/// Asks the module again whether the agent is installed and signed in, as Bruk does by itself:
-/// when the page opens, and after an install, sign-in or settings change.
 pub fn refresh_agent_module_status(provider: &AgentProviderId) {
-    check_status(provider, false);
+    for account in accounts_for(provider) {
+        check_status(&account, false);
+    }
 }
 
-/// A session or turn of `provider`'s found it signed out (BRUK-117): ACP's auth error, or its
-/// module's own judgment. It counts as signed out at once for its chats, which freeze, and for the
-/// workflows that need it, which are held back and which intake passes over, without waiting for
-/// a check; and it is checked again, whose answer says whether it still is. Runs already going
-/// stop before their next step only once that check confirms it (BRUK-125), so a finding the check
-/// overturns holds none of them ([`Core::step_lock`]).
-pub(crate) fn agent_found_signed_out(provider: &AgentProviderId) {
+pub(crate) fn refresh_account_status(id: &str) {
+    if let Some(account) = account_ref(id).filter(exists) {
+        check_status(&account, false);
+    }
+}
+
+pub(crate) fn account_found_signed_out(id: &str) {
+    let Some(account) = account_ref(id).filter(exists) else {
+        return;
+    };
     let version = core().with_untracked(|s| {
         s.preferences
             .agent_modules
-            .last_check(provider.as_str())
+            .last_check(id)
             .and_then(AgentModuleCheck::version)
             .map(str::to_owned)
     });
     log::info!(
         target: "bruk::modules",
         "agent.found_signed_out agent={} version={version:?}",
-        provider.as_str()
+        account.provider().as_str()
     );
     batch(|| {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    if core.note_found_signed_out(provider) {
+                    if core.note_found_signed_out(id) {
                         core.persist_preferences(prefs_window, secrets);
                     }
                 })
             })
         })
     });
-    refresh_agent_module_status(provider);
+    check_status(&account, false);
 }
 
 impl Core {
@@ -459,11 +510,11 @@ impl Core {
     /// signing in, when that one said so). Unless that one said signed out already, runs already
     /// going don't count it until a check confirms it (BRUK-125). Says whether its last check
     /// changed, so it is saved.
-    pub(crate) fn note_found_signed_out(&mut self, provider: &AgentProviderId) -> bool {
-        let slug = provider.as_str();
+    pub(crate) fn note_found_signed_out(&mut self, provider: impl AsRef<str>) -> bool {
+        let slug = provider.as_ref();
         let last = self.preferences.agent_modules.last_check(slug);
-        let confirmed = matches!(last, Some(AgentModuleCheck::SignedOut { .. }))
-            && !self.sign_out_found(provider);
+        let confirmed =
+            matches!(last, Some(AgentModuleCheck::SignedOut { .. })) && !self.sign_out_found(slug);
         let version = last
             .and_then(AgentModuleCheck::version)
             .map(str::to_owned)
@@ -473,7 +524,7 @@ impl Core {
             _ => None,
         };
         if !confirmed {
-            self.unchecked_sign_outs.insert(provider.clone());
+            self.unchecked_sign_outs.insert(slug.to_owned());
         }
         self.preferences
             .agent_modules
@@ -491,13 +542,13 @@ impl Core {
     /// BRUK-157). Any other check settles it.
     pub(crate) fn note_agent_check(
         &mut self,
-        provider: &AgentProviderId,
+        provider: impl AsRef<str>,
         check: AgentModuleCheck,
         sign_in_unverified: Option<&str>,
     ) -> bool {
-        let slug = provider.as_str();
-        let found = self.sign_out_found(provider);
-        self.unchecked_sign_outs.remove(provider);
+        let slug = provider.as_ref();
+        let found = self.sign_out_found(slug);
+        self.unchecked_sign_outs.remove(slug);
         let modules = &mut self.preferences.agent_modules;
         if found
             && check.is_ready()
@@ -520,28 +571,29 @@ impl Core {
 
     /// Whether a session or turn found `provider` signed out and no check has settled it: none
     /// has answered since (BRUK-125), or the one that did couldn't tell (BRUK-157).
-    pub(crate) fn sign_out_found(&self, provider: &AgentProviderId) -> bool {
-        self.unchecked_sign_outs.contains(provider) || self.sign_out_kept(provider)
+    pub(crate) fn sign_out_found(&self, provider: impl AsRef<str>) -> bool {
+        self.unchecked_sign_outs.contains(provider.as_ref())
+            || self.account_sign_out_kept(provider.as_ref())
     }
 
     /// Whether a sign-out a session or turn found stands because `provider`'s check couldn't tell
     /// whether its login works (BRUK-157), until people try again.
-    pub(crate) fn sign_out_kept(&self, provider: &AgentProviderId) -> bool {
+    pub(crate) fn account_sign_out_kept(&self, provider: &str) -> bool {
         self.preferences
             .agent_modules
             .kept_sign_outs
-            .contains_key(provider.as_str())
+            .contains_key(provider)
     }
 
     /// Settles a sign-out a session or turn found that `provider`'s check couldn't (BRUK-157), as
     /// people try again or sign in again: its last check is what that check found. Says whether
     /// there was one, so it is saved.
-    pub(crate) fn settle_kept_sign_out(&mut self, provider: &AgentProviderId) -> bool {
-        let slug = provider.as_str();
+    pub(crate) fn settle_kept_sign_out(&mut self, provider: impl AsRef<str>) -> bool {
+        let slug = provider.as_ref();
         let Some(check) = self.preferences.agent_modules.kept_sign_outs.remove(slug) else {
             return false;
         };
-        self.unchecked_sign_outs.remove(provider);
+        self.unchecked_sign_outs.remove(slug);
         self.preferences.agent_modules.record_check(slug, check);
         true
     }
@@ -550,8 +602,8 @@ impl Core {
 /// Lets `provider` be tried again after a sign-out a session or turn found that its check
 /// couldn't settle (BRUK-157): Retry Step, Try Again in a chat or on a held-back workflow, and a
 /// sign-in on its page. Says whether there was one.
-pub(crate) fn settle_kept_sign_out(provider: &AgentProviderId) -> bool {
-    if !core().with_untracked(|s| s.sign_out_kept(provider)) {
+pub(crate) fn settle_kept_account_sign_out(provider: &str) -> bool {
+    if !core().with_untracked(|s| s.account_sign_out_kept(provider)) {
         return false;
     }
     batch(|| {
@@ -568,7 +620,7 @@ pub(crate) fn settle_kept_sign_out(provider: &AgentProviderId) -> bool {
     log::info!(
         target: "bruk::modules",
         "agent.kept_sign_out_settled agent={}",
-        provider.as_str()
+        provider.split(':').next().unwrap_or_default()
     );
     true
 }
@@ -577,20 +629,26 @@ pub(crate) fn settle_kept_sign_out(provider: &AgentProviderId) -> bool {
 /// `provider`'s check couldn't settle (BRUK-157): the agent is tried again by the next run, chat
 /// or step that reaches it.
 pub fn try_agent_again(provider: &AgentProviderId) {
-    settle_kept_sign_out(provider);
+    if let Some(id) = core().with_untracked(|s| {
+        s.preferences
+            .default_agent_account_id(provider)
+            .map(str::to_owned)
+    }) {
+        settle_kept_account_sign_out(&id);
+    }
 }
 
 /// Checks whether the agent is installed and signed in because the user asked (Check Again, or
 /// Test): the page says what the check found, and the result is saved.
-pub fn check_agent_module_status(provider: &AgentProviderId) {
+pub fn check_agent_module_status(provider: &AccountRef) {
     check_status(provider, true);
 }
 
 /// Checks an agent at launch through its module, as soon as the module host has started. It
 /// waits up to [`factory_modules::HOST_START_LIMIT`], as runs and chats do.
-pub(crate) fn check_agent_module_on_launch(provider: &AgentProviderId) {
-    if !matches!(host_for(provider), Err(Unavailable::Starting(_))) {
-        refresh_agent_module_status(provider);
+pub(crate) fn check_agent_module_on_launch(provider: &AccountRef) {
+    if !matches!(host_for(provider.provider()), Err(Unavailable::Starting(_))) {
+        check_status(provider, false);
         return;
     }
     let provider = provider.clone();
@@ -609,8 +667,11 @@ pub(crate) fn check_agent_module_on_launch(provider: &AgentProviderId) {
     });
 }
 
-fn check_status(provider: &AgentProviderId, explicit: bool) {
-    let host = match host_for(provider) {
+fn check_status(provider: &AccountRef, explicit: bool) {
+    if !exists(provider) {
+        return;
+    }
+    let host = match host_for(provider.provider()) {
         Ok(host) => host,
         Err(Unavailable::Missing(reason)) => {
             record_check(
@@ -643,20 +704,23 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
     // A forget Reset Settings left for when the agent's module loads goes first, so no check
     // finds it signed in with what it was to forget.
     let forget_first = forget_pending(provider);
+    let descriptor = host
+        .agent(provider.provider().as_str())
+        .map(|a| a.descriptor);
     let id = provider.clone();
-    let revision = ProviderRevision::capture(&host, provider);
+    let revision = ProviderRevision::capture(&host, provider.provider());
     let provider = provider.clone();
     run_in_background(
-        format!("{}'s page: checking its status", id.as_str()),
+        format!("{}'s page: checking its status", id.provider().as_str()),
         move || {
-            let slug = id.as_str();
+            let slug = id.id();
             let forgot = forget_first.then(|| host.forget_secrets(slug));
             let (answer, answered) = mpsc::channel();
-            let status = match host.refresh_status(slug, move |status| drop(answer.send(status))) {
-                // No answer means a newer check overtook this one; the newer one's is shown.
-                Ok(_) => answered.recv().ok(),
-                Err(err) => Some(Err(err)),
-            };
+            let (generation, status) =
+                match host.refresh_status(slug, move |status| drop(answer.send(status))) {
+                    Ok(generation) => (generation, answered.recv().ok()),
+                    Err(err) => (0, Some(Err(err))),
+                };
             // The effort levels it offers, for the agent's pickers: as its check listed them, or
             // else as its settings page does (BRUK-98, BRUK-138).
             let efforts = match &status {
@@ -669,19 +733,31 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
                     .map(|schema| effort_choices(&schema)),
                 _ => None,
             };
-            (status, efforts, forgot)
+            (generation, status, efforts, forgot)
         },
         move |answer| {
-            if !revision.current() {
+            if !revision.current() || !exists(&provider) {
                 return;
             }
-            let (status, efforts, forgot) =
-                answer.unwrap_or_else(|panicked| (Some(Err(panicked_call(panicked))), None, None));
+            let (generation, status, efforts, forgot) = answer
+                .unwrap_or_else(|panicked| (0, Some(Err(panicked_call(panicked))), None, None));
             if let Some(forgot) = forgot {
                 settle_pending_forget(&provider, forgot);
             }
             if let Some(status) = status {
-                apply_status(&provider, status, efforts);
+                if generation > 0 && generation < page_untracked(&provider).last_status {
+                    return;
+                }
+                update_page(&provider, |page| {
+                    page.last_status = page.last_status.max(generation)
+                });
+                let ownership = status
+                    .as_ref()
+                    .ok()
+                    .zip(descriptor.as_ref())
+                    .map(|(status, descriptor)| descriptor.login_ownership(&status.auth))
+                    .unwrap_or_default();
+                apply_status(&provider, status, efforts, ownership);
             }
         },
     );
@@ -690,9 +766,10 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
 /// Shows a check's answer on the page, saying what it found when the user asked for it, and keeps
 /// it for the agent's row, with the models and effort levels it listed.
 fn apply_status(
-    provider: &AgentProviderId,
+    provider: &AccountRef,
     status: Result<AgentStatus, HostError>,
     efforts: Option<Vec<SelectChoice>>,
+    ownership: LoginOwnership,
 ) {
     let check = module_check(&status);
     let unverified = status
@@ -702,12 +779,12 @@ fn apply_status(
     // A sign-in the module can't vouch for leaves a sign-out a session found standing (BRUK-157).
     let keeps_sign_out = unverified.is_some()
         && check.is_ready()
-        && core().with_untracked(|s| s.sign_out_found(provider));
+        && core().with_untracked(|s| s.sign_out_found(provider.id()));
     let mut explicit = false;
     update_page(provider, |page| {
         page.checking_status = false;
         explicit = std::mem::take(&mut page.explicit_check);
-        let name = page.name(provider);
+        let name = page.name(provider.provider());
         match &status {
             Ok(status) => {
                 if explicit && keeps_sign_out {
@@ -734,6 +811,7 @@ fn apply_status(
             models,
             efforts,
             unverified,
+            ownership,
         },
         explicit,
     );
@@ -756,6 +834,7 @@ fn kept_sign_out_feedback(name: &str, status: &AgentStatus) -> String {
 /// what the pickers have.
 #[derive(Default)]
 struct Offered {
+    ownership: LoginOwnership,
     models: Option<Vec<ClaudeModelOption>>,
     efforts: Option<Vec<SelectChoice>>,
     /// The module couldn't ask the agent's provider whether the login works, and what to do when
@@ -847,23 +926,23 @@ fn model_options(models: &[SelectChoice]) -> Vec<ClaudeModelOption> {
 /// is saved, the lists with it, when it changed, and after every check the user asked for. Then it
 /// says the check landed to this Bruk's subscribers ([`AppEvent::AgentCheckLanded`]), whether it
 /// changed anything or not.
-fn record_check(
-    provider: &AgentProviderId,
-    check: AgentModuleCheck,
-    offered: Offered,
-    explicit: bool,
-) {
-    let slug = provider.as_str();
+fn record_check(provider: &AccountRef, check: AgentModuleCheck, offered: Offered, explicit: bool) {
+    if !exists(provider) {
+        return;
+    }
+    let slug = provider.id();
     let Offered {
         models,
         efforts,
         unverified,
+        ownership,
     } = offered;
     let differs = core().with_untracked(|s| {
         let prefs = &s.preferences;
-        let account = prefs.agent_account_for(provider);
+        let account = prefs.agent_account(slug);
         // It settles a sign-out a session or turn found, or keeps it, whatever it found.
-        s.sign_out_found(provider)
+        s.sign_out_found(slug)
+            || account.is_some_and(|a| a.login_ownership != ownership)
             || prefs.agent_modules.last_check(slug) != Some(&check)
             || models.as_ref().is_some_and(|models| {
                 account.is_some_and(|account| &account.available_models != models)
@@ -873,7 +952,7 @@ fn record_check(
             })
     });
     let landed = AppEvent::AgentCheckLanded {
-        agent: provider.clone(),
+        agent: provider.provider().clone(),
         status: check.clone(),
     };
     if !differs && !explicit {
@@ -884,13 +963,10 @@ fn record_check(
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    let mut changed = core.note_agent_check(provider, check, unverified.as_deref());
-                    if let Some(models) = models {
-                        changed |= core.preferences.set_agent_module_models(provider, models);
-                    }
-                    if let Some(efforts) = efforts {
-                        changed |= core.preferences.set_agent_module_efforts(provider, efforts);
-                    }
+                    let mut changed = core.note_agent_check(slug, check, unverified.as_deref());
+                    changed |= core
+                        .preferences
+                        .update_account_catalog(slug, ownership, models, efforts);
                     if changed || explicit {
                         core.persist_preferences(prefs_window, secrets);
                     }
@@ -901,23 +977,23 @@ fn record_check(
     publish(landed);
 }
 
-fn reload_schema(provider: &AgentProviderId) {
-    let Ok(host) = host_for(provider) else {
+fn reload_schema(provider: &AccountRef) {
+    let Ok(host) = host_for(provider.provider()) else {
         return;
     };
     let id = provider.clone();
-    let revision = ProviderRevision::capture(&host, provider);
+    let revision = ProviderRevision::capture(&host, provider.provider());
     let provider = provider.clone();
     run_in_background(
-        format!("{}'s page: reading its settings again", id.as_str()),
+        format!("{}'s page: reading its settings again", id.id()),
         move || {
             (
-                host.settings_schema(id.as_str()),
-                host.settings(id.as_str(), SettingsScope::Global),
+                host.settings_schema(id.id()),
+                host.settings(id.id(), SettingsScope::Global),
             )
         },
         move |answer| {
-            if !revision.current() {
+            if !revision.current() || !exists(&provider) {
                 return;
             }
             let provider = &provider;
@@ -952,11 +1028,11 @@ fn page_saves() -> Arc<SettingsSaves<String>> {
 /// Only what changed is checked, here and by the host, so a value saved earlier that its field no
 /// longer offers stays as it is, with a hint ([`AgentModulePage::hints`], BRUK-158).
 pub fn set_agent_module_setting(
-    provider: &AgentProviderId,
+    provider: &AccountRef,
     field_id: &str,
     change: crate::SettingChange,
 ) {
-    let Ok(host) = host_for(provider) else {
+    let Ok(host) = host_for(provider.provider()) else {
         return;
     };
     let page = page_untracked(provider);
@@ -974,7 +1050,7 @@ pub fn set_agent_module_setting(
             return;
         }
     };
-    let Some(owner) = host.agent(provider.as_str()) else {
+    let Some(owner) = host.agent(provider.provider().as_str()) else {
         return;
     };
     let pick = pick.map(|pick| {
@@ -982,7 +1058,7 @@ pub fn set_agent_module_setting(
             &host,
             owner.module_id,
             SettingsScope::Global,
-            &format!("provider/{}", provider.as_str()),
+            &format!("provider/{}", provider.id()),
         )
     });
 
@@ -992,9 +1068,9 @@ pub fn set_agent_module_setting(
         page.error = None;
     });
     let saves = page_saves();
-    let key = provider.as_str().to_owned();
+    let key = provider.id().to_owned();
     saves.queue(key.clone(), values, pick);
-    let revision = ProviderRevision::capture(&host, provider);
+    let revision = ProviderRevision::capture(&host, provider.provider());
     let provider = provider.clone();
     run_in_background(
         "an agent's page: saving a setting",
@@ -1006,7 +1082,7 @@ pub fn set_agent_module_setting(
             })
         },
         move |saved| {
-            if !revision.current() {
+            if !revision.current() || !exists(&provider) {
                 return;
             }
             let provider = &provider;
@@ -1019,15 +1095,15 @@ pub fn set_agent_module_setting(
             });
             // A setting can change whether the agent can run (a pinned version, a gateway).
             if ok {
-                refresh_agent_module_status(provider);
+                check_status(provider, false);
             }
         },
     );
 }
 
 /// Runs one of the page's action buttons, with the values on the page.
-pub fn run_agent_module_action(provider: &AgentProviderId, action_id: &str) {
-    let Ok(host) = host_for(provider) else {
+pub fn run_agent_module_action(provider: &AccountRef, action_id: &str) {
+    let Ok(host) = host_for(provider.provider()) else {
         return;
     };
     let page = page_untracked(provider);
@@ -1044,8 +1120,8 @@ pub fn run_agent_module_action(provider: &AgentProviderId, action_id: &str) {
         page.error = None;
         page.feedback = None;
     });
-    let id = provider.as_str().to_owned();
-    let revision = ProviderRevision::capture(&host, provider);
+    let id = provider.id().to_owned();
+    let revision = ProviderRevision::capture(&host, provider.provider());
     let provider = provider.clone();
     let saves = page_saves();
     run_in_background(
@@ -1055,7 +1131,7 @@ pub fn run_agent_module_action(provider: &AgentProviderId, action_id: &str) {
             host.invoke_setting_action(&id, &action_id, &values)
         },
         move |outcome| {
-            if !revision.current() {
+            if !revision.current() || !exists(&provider) {
                 return;
             }
             let provider = &provider;
@@ -1068,7 +1144,7 @@ pub fn run_agent_module_action(provider: &AgentProviderId, action_id: &str) {
             });
             match outcome {
                 Ok(SettingActionOutcome::RefreshSchema) => reload_schema(provider),
-                Ok(SettingActionOutcome::RefreshStatus) => refresh_agent_module_status(provider),
+                Ok(SettingActionOutcome::RefreshStatus) => check_status(provider, false),
                 _ => {}
             }
         },
@@ -1210,11 +1286,11 @@ fn installs() -> Arc<Mutex<BTreeMap<String, CancelToken>>> {
 }
 
 /// Installs or updates the agent, or checks for an update, following its progress.
-pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest) {
-    let Ok(host) = host_for(provider) else {
+pub fn install_agent_module(provider: &AccountRef, request: InstallRequest) {
+    let Ok(host) = host_for(provider.provider()) else {
         return;
     };
-    if page_untracked(provider).install.is_some() {
+    if installing(provider.provider()) {
         return;
     }
     let checking = matches!(request, InstallRequest::CheckForUpdate);
@@ -1233,7 +1309,7 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
     installs
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(provider.as_str().to_owned(), cancel.clone());
+        .insert(provider.provider().as_str().to_owned(), cancel.clone());
     let doing = if checking {
         "checking for an update"
     } else {
@@ -1241,13 +1317,14 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
     };
     let (followed, changes) = Followed::new(format!(
         "{}'s page: what {doing} reports, on its way",
-        provider.as_str()
+        provider.provider().as_str()
     ));
-    let installing = work_in_flight().start(format!("{}'s page: {doing}", provider.as_str()));
+    let installing =
+        work_in_flight().start(format!("{}'s page: {doing}", provider.provider().as_str()));
     let sink = FollowedProgress(followed.clone());
     let id = provider.clone();
     let ticking = provider.clone();
-    let revision = ProviderRevision::capture(&host, provider);
+    let revision = ProviderRevision::capture(&host, provider.provider());
     let progress_revision = revision.clone();
     let provider = provider.clone();
     follow(
@@ -1255,7 +1332,7 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
         changes,
         false,
         installing,
-        move || host.install_or_update(id.as_str(), request, &sink, &cancel),
+        move || host.install_or_update(id.provider().as_str(), request, &sink, &cancel),
         move |followed| {
             if !progress_revision.current() {
                 return;
@@ -1276,10 +1353,10 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
             installs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(provider.as_str());
+                .remove(provider.provider().as_str());
             update_page(provider, |page| {
                 page.install = None;
-                let name = page.name(provider);
+                let name = page.name(provider.provider());
                 match result {
                     Ok(install) => {
                         page.feedback = Some(match (&install, checking) {
@@ -1322,71 +1399,75 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
                     Err(err) => page.error = Some(err.to_string()),
                 }
             });
-            refresh_agent_module_status(provider);
+            refresh_agent_module_status(provider.provider());
         },
     );
 }
 
 /// Stops the agent's install, update or update check.
-pub fn cancel_agent_module_install(provider: &AgentProviderId) {
+pub fn cancel_agent_module_install(provider: &AccountRef) {
     let token = installs()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(provider.as_str())
+        .get(provider.provider().as_str())
         .cloned();
     if let Some(token) = token {
         token.cancel();
-        update_page(provider, |page| {
-            if let Some(install) = page.install.as_mut() {
-                install.stopping = true;
+        pages().update(|p| {
+            for (id, page) in &mut p.0 {
+                if id.split(':').next() == Some(provider.provider().as_str())
+                    && let Some(install) = &mut page.install
+                {
+                    install.stopping = true;
+                }
             }
         });
     }
 }
 
 /// Keeps the agent at `version`, or lets it update again with `None`.
-pub fn pin_agent_module_version(provider: &AgentProviderId, version: Option<String>) {
-    let Ok(host) = host_for(provider) else {
+pub fn pin_agent_module_version(provider: &AccountRef, version: Option<String>) {
+    let Ok(host) = host_for(provider.provider()) else {
         return;
     };
     let id = provider.clone();
-    let revision = ProviderRevision::capture(&host, provider);
+    let revision = ProviderRevision::capture(&host, provider.provider());
     let provider = provider.clone();
     run_in_background(
-        format!("{}'s page: pinning its version", id.as_str()),
-        move || host.pin_version(id.as_str(), version),
+        format!("{}'s page: pinning its version", id.provider().as_str()),
+        move || host.pin_version(id.provider().as_str(), version),
         move |result| {
             if !revision.current() {
                 return;
             }
             apply_install_change(&provider, host_answer(result));
-            refresh_agent_module_status(&provider);
+            refresh_agent_module_status(provider.provider());
         },
     );
 }
 
 /// Goes back to the version installed before the last update.
-pub fn rollback_agent_module_version(provider: &AgentProviderId) {
-    let Ok(host) = host_for(provider) else {
+pub fn rollback_agent_module_version(provider: &AccountRef) {
+    let Ok(host) = host_for(provider.provider()) else {
         return;
     };
     let id = provider.clone();
-    let revision = ProviderRevision::capture(&host, provider);
+    let revision = ProviderRevision::capture(&host, provider.provider());
     let provider = provider.clone();
     run_in_background(
-        format!("{}'s page: rolling it back", id.as_str()),
-        move || host.rollback_version(id.as_str()),
+        format!("{}'s page: rolling it back", id.provider().as_str()),
+        move || host.rollback_version(id.provider().as_str()),
         move |result| {
             if !revision.current() {
                 return;
             }
             apply_install_change(&provider, host_answer(result));
-            refresh_agent_module_status(&provider);
+            refresh_agent_module_status(provider.provider());
         },
     );
 }
 
-fn apply_install_change(provider: &AgentProviderId, result: Result<InstallStatus, HostError>) {
+fn apply_install_change(provider: &AccountRef, result: Result<InstallStatus, HostError>) {
     update_page(provider, |page| match result {
         Ok(install) => {
             page.error = None;
@@ -1511,8 +1592,8 @@ pub fn open_agent_module_sign_in_url(url: &str) {
 
 /// Signs in with one of the methods the agent offers. `secret` is what was typed for an API-key
 /// method; it goes straight to the module and isn't kept.
-pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret: Option<String>) {
-    let Ok(host) = host_for(provider) else {
+pub fn sign_in_agent_module(provider: &AccountRef, method_id: &str, secret: Option<String>) {
+    let Ok(host) = host_for(provider.provider()) else {
         return;
     };
     let page = page_untracked(provider);
@@ -1560,19 +1641,19 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
     let watcher = host.clone();
     let (followed, changes) = Followed::new(format!(
         "{}'s page: what signing in reports, on its way",
-        provider.as_str()
+        provider.id()
     ));
     // Each page the sign-in asks to have opened, and each thing it shows, wakes it.
     open_pages_for(&followed.changed);
     // It waits for a person in the browser: parked, until what it reports is on its way.
     let signing_in = work_in_flight().start_parked(format!(
         "{}'s page: signing in, waiting for the browser",
-        provider.as_str()
+        provider.id()
     ));
     let events = followed.clone();
     let id = provider.clone();
     let ticking = provider.clone();
-    let revision = ProviderRevision::capture(&host, provider);
+    let revision = ProviderRevision::capture(&host, provider.provider());
     let progress_revision = revision.clone();
     let provider = provider.clone();
     follow(
@@ -1582,18 +1663,18 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
         signing_in,
         move || {
             host.sign_in(
-                id.as_str(),
+                id.id(),
                 request,
                 &|_: AuthEvent| events.wake(),
                 &CancelToken::new(),
             )
         },
         move |_| {
-            if !progress_revision.current() {
+            if !progress_revision.current() || !exists(&ticking) {
                 return;
             }
             open_pages_waiting();
-            let progress = watcher.sign_in_progress(ticking.as_str());
+            let progress = watcher.sign_in_progress(ticking.id());
             update_page(&ticking, |page| {
                 if let (Some(activity), Some(progress)) = (page.sign_in.as_mut(), &progress) {
                     activity.update_from(progress);
@@ -1601,7 +1682,7 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
             });
         },
         move |result| {
-            if !revision.current() {
+            if !revision.current() || !exists(&provider) {
                 return;
             }
             let provider = &provider;
@@ -1611,7 +1692,7 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
             let mut check_again = false;
             update_page(provider, |page| {
                 page.sign_in = None;
-                let name = page.name(provider);
+                let name = page.name(provider.provider());
                 match result {
                     Ok(auth) => {
                         match &auth {
@@ -1654,10 +1735,10 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
             if signed_in {
                 // Signed in again: a sign-out a step or chat found that the check couldn't
                 // settle goes (BRUK-157).
-                settle_kept_sign_out(provider);
+                settle_kept_account_sign_out(provider.id());
             }
             if signed_in || check_again {
-                refresh_agent_module_status(provider);
+                check_status(provider, false);
             }
         },
     );
@@ -1675,11 +1756,11 @@ fn is_timeout(err: &HostError) -> bool {
 }
 
 /// Cancels the agent's sign-in (the page's Cancel).
-pub fn cancel_agent_module_sign_in(provider: &AgentProviderId) {
-    let Ok(host) = host_for(provider) else {
+pub fn cancel_agent_module_sign_in(provider: &AccountRef) {
+    let Ok(host) = host_for(provider.provider()) else {
         return;
     };
-    if host.cancel_sign_in(provider.as_str()) {
+    if host.cancel_sign_in(provider.id()) {
         update_page(provider, |page| {
             if let Some(activity) = page.sign_in.as_mut() {
                 activity.stopping = true;
@@ -1689,8 +1770,8 @@ pub fn cancel_agent_module_sign_in(provider: &AgentProviderId) {
 }
 
 /// Signs the agent out.
-pub fn sign_out_agent_module(provider: &AgentProviderId) {
-    let Ok(host) = host_for(provider) else {
+pub fn sign_out_agent_module(provider: &AccountRef) {
+    let Ok(host) = host_for(provider.provider()) else {
         return;
     };
     if page_untracked(provider).signing_out {
@@ -1702,20 +1783,20 @@ pub fn sign_out_agent_module(provider: &AgentProviderId) {
         page.feedback = None;
     });
     let id = provider.clone();
-    let revision = ProviderRevision::capture(&host, provider);
+    let revision = ProviderRevision::capture(&host, provider.provider());
     let provider = provider.clone();
     run_in_background(
-        format!("{}'s page: signing it out", id.as_str()),
-        move || host.sign_out(id.as_str()),
+        format!("{}'s page: signing it out", id.id()),
+        move || host.sign_out(id.id()),
         move |result| {
-            if !revision.current() {
+            if !revision.current() || !exists(&provider) {
                 return;
             }
             let provider = &provider;
             let result = host_answer(result);
             update_page(provider, |page| {
                 page.signing_out = false;
-                let name = page.name(provider);
+                let name = page.name(provider.provider());
                 match result {
                     Ok(auth) => {
                         page.feedback = Some(format!("Signed out of {name}."));
@@ -1726,7 +1807,7 @@ pub fn sign_out_agent_module(provider: &AgentProviderId) {
                     Err(err) => page.error = Some(format!("Couldn't sign out: {err}")),
                 }
             });
-            refresh_agent_module_status(provider);
+            check_status(provider, false);
         },
     );
 }
@@ -1777,7 +1858,7 @@ pub(crate) fn agents_to_forget_later() -> Vec<AgentProviderId> {
 /// with Preferences, which its module does as soon as it loads ([`forget_pending_agent_secrets`])
 /// and before any check of the agent (BRUK-157). Nothing is deleted in Demo Mode. A secret a
 /// module couldn't delete (the Keychain was locked, say) is shown on Preferences.
-pub(crate) fn forget_agent_secrets(providers: Vec<AgentProviderId>) {
+pub(crate) fn forget_agent_secrets(providers: Vec<AccountRef>) {
     if providers.is_empty() || core().with_untracked(|s| s.demo_mode) {
         return;
     }
@@ -1787,12 +1868,12 @@ pub(crate) fn forget_agent_secrets(providers: Vec<AgentProviderId>) {
     };
     let (now, later): (Vec<_>, Vec<_>) = providers.into_iter().partition(|provider| {
         host.as_ref()
-            .is_some_and(|host| host.provides(provider.as_str()))
+            .is_some_and(|host| host.provides(provider.provider().as_str()))
     });
     if !later.is_empty() {
         log::info!(
             target: "bruk::modules",
-            "agent.secrets_forget_pending agents={later:?}"
+            "agent.secrets_forget_pending count={}", later.len()
         );
         set_forget_pending(&later, true);
     }
@@ -1808,7 +1889,7 @@ pub(crate) fn forget_pending_agent_secrets() {
     let HostState::Ready(host) = module_host_slot().state() else {
         return;
     };
-    let pending: Vec<AgentProviderId> = core().with_untracked(|s| {
+    let pending: Vec<AccountRef> = core().with_untracked(|s| {
         if s.demo_mode {
             return Vec::new();
         }
@@ -1816,8 +1897,8 @@ pub(crate) fn forget_pending_agent_secrets() {
             .agent_modules
             .pending_forgets
             .iter()
-            .filter(|id| host.provides(id))
-            .filter_map(|id| AgentProviderId::new(id.clone()).ok())
+            .filter_map(|id| account_ref(id))
+            .filter(|a| host.provides(a.provider().as_str()))
             .collect()
     });
     forget_in_background(&host, pending);
@@ -1825,14 +1906,14 @@ pub(crate) fn forget_pending_agent_secrets() {
 
 /// Asks `host` to have each of `providers`' modules delete what it keeps for it, each on a worker
 /// thread.
-fn forget_in_background(host: &Arc<ModuleHost>, providers: Vec<AgentProviderId>) {
+fn forget_in_background(host: &Arc<ModuleHost>, providers: Vec<AccountRef>) {
     for provider in providers {
         let host = Arc::clone(host);
-        let revision = ProviderRevision::capture(&host, &provider);
+        let revision = ProviderRevision::capture(&host, provider.provider());
         let id = provider.clone();
         run_in_background(
-            format!("{}: forgetting what its module keeps", id.as_str()),
-            move || host.forget_secrets(id.as_str()),
+            format!("{}: forgetting what its module keeps", id.id()),
+            move || host.forget_secrets(id.id()),
             move |result| {
                 if revision.current() {
                     settle_pending_forget(&provider, host_answer(result));
@@ -1844,21 +1925,21 @@ fn forget_in_background(host: &Arc<ModuleHost>, providers: Vec<AgentProviderId>)
 
 /// Whether `provider`'s module is still to delete the secrets it keeps for it, as
 /// [`forget_agent_secrets`] left it to do once it loads. Never in Demo Mode.
-fn forget_pending(provider: &AgentProviderId) -> bool {
+fn forget_pending(provider: &AccountRef) -> bool {
     core().with_untracked(|s| {
         !s.demo_mode
             && s.preferences
                 .agent_modules
                 .pending_forgets
-                .contains(provider.as_str())
+                .contains(provider.id())
     })
 }
 
 /// Keeps what came of asking `provider`'s module to delete the secrets it keeps for it: done, its
 /// forget no longer waits; no module that is on provides it now, or the host has shut down, so it
 /// waits for its module to load; any other error is shown on Preferences.
-fn settle_pending_forget(provider: &AgentProviderId, forgot: Result<(), HostError>) {
-    let agent = provider.as_str();
+fn settle_pending_forget(provider: &AccountRef, forgot: Result<(), HostError>) {
+    let agent = provider.provider().as_str();
     match forgot {
         Ok(()) => {
             log::info!(target: "bruk::modules", "agent.secrets_forgotten agent={agent}");
@@ -1881,7 +1962,7 @@ fn settle_pending_forget(provider: &AgentProviderId, forgot: Result<(), HostErro
             preferences_window().update(|prefs_window| {
                 prefs_window.preferences_error = Some(format!(
                     "Couldn't delete the secrets Bruk keeps for {}: {err}",
-                    provider.label()
+                    provider.provider().label()
                 ));
             });
         }
@@ -1890,13 +1971,13 @@ fn settle_pending_forget(provider: &AgentProviderId, forgot: Result<(), HostErro
 
 /// Keeps whether each of `providers`' modules is still to delete what it keeps for it, and saves
 /// Preferences when that changed.
-fn set_forget_pending(providers: &[AgentProviderId], pending: bool) {
+fn set_forget_pending(providers: &[AccountRef], pending: bool) {
     let changes = core().with_untracked(|s| {
         providers.iter().any(|provider| {
             s.preferences
                 .agent_modules
                 .pending_forgets
-                .contains(provider.as_str())
+                .contains(provider.id())
                 != pending
         })
     });
@@ -1910,9 +1991,9 @@ fn set_forget_pending(providers: &[AgentProviderId], pending: bool) {
                     let waiting = &mut core.preferences.agent_modules.pending_forgets;
                     for provider in providers {
                         if pending {
-                            waiting.insert(provider.as_str().to_owned());
+                            waiting.insert(provider.id().to_owned());
                         } else {
-                            waiting.remove(provider.as_str());
+                            waiting.remove(provider.id());
                         }
                     }
                     core.persist_preferences(prefs_window, secrets);
@@ -1931,7 +2012,7 @@ pub(crate) fn forget_agent_module_pages(provider: Option<&AgentProviderId>) {
             || page.sign_in.is_some()
             || page.signing_out
             || page.action_running.is_some();
-        !busy && provider.is_none_or(|provider| provider.as_str() == slug)
+        !busy && provider.is_none_or(|provider| Some(provider.as_str()) == slug.split(':').next())
     };
     let any =
         pages().with_untracked(|pages| pages.0.iter().any(|(id, page)| forgets(id.as_str(), page)));
@@ -1952,7 +2033,9 @@ pub(crate) fn cancel_installs_and_sign_ins() {
     }
     if let Some(host) = module_host_slot().current() {
         for agent in host.agents() {
-            host.cancel_sign_in(agent.descriptor.id.as_str());
+            for account in accounts_for(&agent.descriptor.id) {
+                host.cancel_sign_in(account.id());
+            }
         }
     }
 }
@@ -2276,9 +2359,13 @@ mod tests {
             account: Some("me@example.com".to_owned()),
             plan: None,
         };
-        record_check(&claude, ready.clone(), Offered::default(), false);
+        let account = AccountRef::new(&claude, "claude").unwrap();
+        core().update(|s| {
+            s.preferences.add_agent_account(&claude);
+        });
+        record_check(&account, ready.clone(), Offered::default(), false);
         // The same again changes nothing, and still landed.
-        record_check(&claude, ready.clone(), Offered::default(), false);
+        record_check(&account, ready.clone(), Offered::default(), false);
         let landed = AppEvent::AgentCheckLanded {
             agent: claude.clone(),
             status: ready.clone(),
@@ -2296,6 +2383,78 @@ mod tests {
                 .cloned()),
             Some(ready)
         );
+    }
+
+    #[test]
+    fn checks_catalogs_and_refusals_follow_the_account_across_removal_and_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let db = temp.path().join("factory.db");
+        let mut state = crate::tests::state_for(&db);
+        let provider = AgentProviderId::from_static("pilot");
+        let work = state
+            .core
+            .preferences
+            .add_named_agent_account(&provider, "Work")
+            .unwrap();
+        let home = state
+            .core
+            .preferences
+            .add_named_agent_account(&provider, "Home")
+            .unwrap();
+        crate::state::update_app_state(|s| s.set(state));
+        let work = AccountRef::new(&provider, &work).unwrap();
+        let home = AccountRef::new(&provider, &home).unwrap();
+        let check = |account: &AccountRef, model: &str, ownership| {
+            record_check(
+                account,
+                AgentModuleCheck::Ready {
+                    version: "1".to_owned(),
+                    account: None,
+                    plan: None,
+                },
+                Offered {
+                    ownership,
+                    models: Some(model_options(&[SelectChoice::new(model, model)])),
+                    efforts: Some(vec![SelectChoice::new(model, model)]),
+                    unverified: None,
+                },
+                false,
+            );
+        };
+        check(&home, "small", LoginOwnership::Linked);
+        check(&work, "large", LoginOwnership::Managed);
+        core().update(|s| {
+            s.note_found_signed_out(home.id());
+            assert!(s.sign_out_found(home.id()));
+            assert!(!s.sign_out_found(work.id()));
+            assert!(
+                !s.preferences
+                    .agent_account(home.id())
+                    .unwrap()
+                    .automatic_eligible()
+            );
+            assert_eq!(
+                s.preferences
+                    .agent_account(home.id())
+                    .unwrap()
+                    .available_models[0]
+                    .value,
+                "small"
+            );
+            s.preferences.remove_agent_account_by_id(home.id()).unwrap();
+        });
+        check(&home, "late", LoginOwnership::Managed);
+        check(&work, "new", LoginOwnership::Managed);
+        let loaded = crate::tests::state_for(&db);
+        let prefs = &loaded.core.preferences;
+        assert!(prefs.agent_account(home.id()).is_none());
+        assert!(prefs.agent_modules.last_check(home.id()).is_none());
+        let account = prefs.agent_account_for(&provider).unwrap();
+        assert!(account.automatic_eligible());
+        assert_eq!(account.available_models[0].value, "new");
+        assert_eq!(account.available_efforts[0].value, "new");
     }
 
     #[test]
@@ -2510,11 +2669,11 @@ mod tests {
         }
         {
             let _entered = ours.enter();
-            cancel_agent_module_install(&claude);
+            cancel_agent_module_install(&AccountRef::new(&claude, "claude").unwrap());
         }
         assert!(!running.is_cancelled());
         let _entered = theirs.enter();
-        cancel_agent_module_install(&claude);
+        cancel_agent_module_install(&AccountRef::new(&claude, "claude").unwrap());
         assert!(running.is_cancelled());
     }
 

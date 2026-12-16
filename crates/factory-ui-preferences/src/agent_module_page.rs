@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use factory_module_api::agent::{AccountRef, LoginOwnership};
 use factory_module_api::{
     ProgressReport, ProgressUnit,
     agent::{
@@ -19,7 +20,6 @@ use factory_module_api::{
     settings::{FieldProblem, Notice, SettingsMap, SettingsSchema},
 };
 use factory_store::{self as store, AgentModulePage, InstallActivity, SignInActivity};
-use factory_types::AgentProviderId;
 use factory_ui_common::confirmation::confirm_destructive;
 use factory_ui_common::controls::input;
 use factory_ui_common::settings_form::{
@@ -55,8 +55,8 @@ impl Default for AgentModulePageUi {
     }
 }
 
-fn id(provider: &AgentProviderId, rest: &str) -> String {
-    format!("prefs-{}-module-{rest}", provider.as_str())
+fn id(provider: &AccountRef, rest: &str) -> String {
+    format!("prefs-{}-module-{rest}", provider.provider().as_str())
 }
 
 /// One line saying whether the agent is ready, for the page's header.
@@ -97,7 +97,7 @@ pub fn readiness(page: &AgentModulePage) -> (String, bool) {
 /// runs at launch, the one the page asks for as it opens, Check Again) or a setting saved draws
 /// again only the parts it changed, so it doesn't swap out the buttons and fields of the others
 /// while people press or type in them.
-pub fn agent_module_page(provider: AgentProviderId, ui: AgentModulePageUi) -> impl IntoElement {
+pub fn agent_module_page(provider: AccountRef, ui: AgentModulePageUi) -> impl IntoElement {
     store::ensure_agent_module_page(&provider);
     let shown = page_part(&provider, PageShown::of);
     dynamic(move || match shown.get() {
@@ -114,8 +114,8 @@ pub fn agent_module_page(provider: AgentProviderId, ui: AgentModulePageUi) -> im
 /// What `of` takes from `provider`'s page, kept up to date: what reads it is drawn again only
 /// when that changes, not with every change to the page.
 fn page_part<T: PartialEq + 'static>(
-    provider: &AgentProviderId,
-    of: impl Fn(&AgentModulePage, &AgentProviderId) -> T + 'static,
+    provider: &AccountRef,
+    of: impl Fn(&AgentModulePage, &AccountRef) -> T + 'static,
 ) -> Memo<T> {
     let provider = provider.clone();
     computed(move || of(&store::agent_module_page(&provider), &provider))
@@ -130,7 +130,7 @@ enum PageShown {
 }
 
 impl PageShown {
-    fn of(page: &AgentModulePage, provider: &AgentProviderId) -> Self {
+    fn of(page: &AgentModulePage, provider: &AccountRef) -> Self {
         if let Some(reason) = &page.unavailable {
             return Self::Unavailable {
                 reason: reason.clone(),
@@ -138,14 +138,14 @@ impl PageShown {
             };
         }
         if page.descriptor.is_none() {
-            return Self::Loading(page.name(provider));
+            return Self::Loading(page.name(provider.provider()));
         }
         Self::Ready
     }
 }
 
 /// Why the page can't be shown, with Try Again unless it is being read.
-fn unavailable_card(provider: &AgentProviderId, reason: String, loading: bool) -> AnyElement {
+fn unavailable_card(provider: &AccountRef, reason: String, loading: bool) -> AnyElement {
     let mut body = card("Agent module")
         .test_id(&id(provider, "unavailable"))
         .child(card_divider())
@@ -172,7 +172,7 @@ fn unavailable_card(provider: &AgentProviderId, reason: String, loading: bool) -
 
 /// The page once its module has said who the agent is: its warnings, installation, account,
 /// settings and caveats, and what the last thing done on it said, each drawn on its own.
-fn page_body(provider: &AgentProviderId, ui: AgentModulePageUi) -> AnyElement {
+fn page_body(provider: &AccountRef, ui: AgentModulePageUi) -> AnyElement {
     let warnings = page_part(provider, |page, _| {
         page.status
             .as_ref()
@@ -270,12 +270,12 @@ struct FormShown {
 }
 
 impl FormShown {
-    fn of(page: &AgentModulePage, provider: &AgentProviderId) -> Self {
+    fn of(page: &AgentModulePage, provider: &AccountRef) -> Self {
         Self {
             schema: page.schema.clone(),
             values: page.values.clone(),
             problems: page.problems.clone(),
-            hints: page.hints(provider),
+            hints: page.hints(provider.provider()),
             action_running: page.action_running.clone(),
         }
     }
@@ -283,14 +283,14 @@ impl FormShown {
 
 /// The module's settings, when it has any.
 fn settings_form(
-    provider: &AgentProviderId,
+    provider: &AccountRef,
     shown: FormShown,
     ui: AgentModulePageUi,
 ) -> Option<AnyElement> {
     let schema = shown.schema.filter(|schema| !schema.is_empty())?;
     Some(
         SettingsForm::new(
-            format!("prefs-{}-setting", provider.as_str()),
+            format!("prefs-{}-setting", provider.id()),
             schema,
             shown.values,
             ui.form,
@@ -314,7 +314,7 @@ fn settings_form(
 }
 
 /// The module's caveats, when it has any.
-fn caveats_card(provider: &AgentProviderId, caveats: &[Notice]) -> Option<View> {
+fn caveats_card(provider: &AccountRef, caveats: &[Notice]) -> Option<View> {
     if caveats.is_empty() {
         return None;
     }
@@ -345,18 +345,18 @@ struct InstallShown {
 }
 
 impl InstallShown {
-    fn of(page: &AgentModulePage, provider: &AgentProviderId) -> Self {
+    fn of(page: &AgentModulePage, provider: &AccountRef) -> Self {
         Self {
             install: page.install.clone(),
             status: page.status.as_ref().map(|status| status.install.clone()),
             checking: page.status.is_none() && page.checking_status,
             capabilities: capabilities(page),
-            name: page.name(provider),
+            name: page.name(provider.provider()),
         }
     }
 }
 
-fn install_card(provider: &AgentProviderId, shown: &InstallShown, ui: AgentModulePageUi) -> View {
+fn install_card(provider: &AccountRef, shown: &InstallShown, ui: AgentModulePageUi) -> View {
     let (capabilities, name) = (&shown.capabilities, shown.name.as_str());
     let with_version_choice = |card: View| {
         if capabilities.supports_version_choice {
@@ -478,11 +478,7 @@ fn install_card(provider: &AgentProviderId, shown: &InstallShown, ui: AgentModul
     }
 }
 
-fn download_consent(
-    provider: &AgentProviderId,
-    preview: &DownloadPreview,
-    name: &str,
-) -> AnyElement {
+fn download_consent(provider: &AccountRef, preview: &DownloadPreview, name: &str) -> AnyElement {
     let mut details = view()
         .test_id(&id(provider, "download-preview"))
         .gap(px(0.0))
@@ -550,9 +546,9 @@ fn download_consent(
 }
 
 /// A box to type a version in, to install it and keep the agent there.
-fn version_choice(provider: &AgentProviderId, name: &str, ui: AgentModulePageUi) -> View {
+fn version_choice(provider: &AccountRef, name: &str, ui: AgentModulePageUi) -> View {
     let versions = ui.versions;
-    let agent = provider.as_str().to_owned();
+    let agent = provider.provider().as_str().to_owned();
     let typed = move || {
         versions
             .with(|versions| versions.get(&agent).cloned())
@@ -562,13 +558,13 @@ fn version_choice(provider: &AgentProviderId, name: &str, ui: AgentModulePageUi)
         let provider = provider.clone();
         move || {
             let version = versions
-                .with_untracked(|versions| versions.get(provider.as_str()).cloned())
+                .with_untracked(|versions| versions.get(provider.provider().as_str()).cloned())
                 .unwrap_or_default();
             if version.trim().is_empty() {
                 return;
             }
             versions.update(|versions| {
-                versions.remove(provider.as_str());
+                versions.remove(provider.provider().as_str());
             });
             store::install_agent_module(&provider, InstallRequest::InstallVersion { version });
         }
@@ -578,7 +574,7 @@ fn version_choice(provider: &AgentProviderId, name: &str, ui: AgentModulePageUi)
         let typed = typed.clone();
         move || typed().trim().is_empty()
     };
-    let changed = provider.as_str().to_owned();
+    let changed = provider.provider().as_str().to_owned();
     view()
         .px(px(16.0))
         .py(px(11.0))
@@ -625,7 +621,7 @@ fn version_choice(provider: &AgentProviderId, name: &str, ui: AgentModulePageUi)
 }
 
 fn install_progress(
-    provider: &AgentProviderId,
+    provider: &AccountRef,
     activity: &InstallActivity,
     target_version: Option<&str>,
 ) -> AnyElement {
@@ -744,7 +740,7 @@ fn format_size(bytes: u64) -> String {
 }
 
 fn installed_actions(
-    provider: &AgentProviderId,
+    provider: &AccountRef,
     capabilities: &AgentCapabilities,
     name: &str,
     version: &str,
@@ -842,6 +838,7 @@ struct AccountShown {
     sign_in: Option<SignInActivity>,
     /// What the last check found.
     auth: Option<AuthStatus>,
+    ownership: LoginOwnership,
     /// The last check found a version installed that runs.
     installed: bool,
     /// No check has answered yet, and one is running.
@@ -852,13 +849,19 @@ struct AccountShown {
 }
 
 impl AccountShown {
-    fn of(page: &AgentModulePage, provider: &AgentProviderId) -> Self {
+    fn of(page: &AgentModulePage, provider: &AccountRef) -> Self {
         Self {
             sign_in: page.sign_in.clone().map(|mut activity| {
                 activity.seconds_left = 0;
                 activity
             }),
             auth: page.status.as_ref().map(|status| status.auth.clone()),
+            ownership: page
+                .status
+                .as_ref()
+                .zip(page.descriptor.as_ref())
+                .map(|(s, d)| d.login_ownership(&s.auth))
+                .unwrap_or_default(),
             installed: page
                 .status
                 .as_ref()
@@ -866,12 +869,12 @@ impl AccountShown {
             checking: page.status.is_none() && page.checking_status,
             signing_out: page.signing_out,
             capabilities: capabilities(page),
-            name: page.name(provider),
+            name: page.name(provider.provider()),
         }
     }
 }
 
-fn account_card(provider: &AgentProviderId, shown: &AccountShown, ui: AgentModulePageUi) -> View {
+fn account_card(provider: &AccountRef, shown: &AccountShown, ui: AgentModulePageUi) -> View {
     let (capabilities, name) = (&shown.capabilities, shown.name.as_str());
     let card = card("Account")
         .test_id(&id(provider, "account"))
@@ -892,10 +895,28 @@ fn account_card(provider: &AgentProviderId, shown: &AccountShown, ui: AgentModul
             plan,
             shared_machine_wide,
             linked_login,
+            method_id,
             ..
         } => signed_in(
             provider,
-            card,
+            card.child(value_row(
+                "Sign-in method",
+                method_id
+                    .clone()
+                    .unwrap_or_else(|| "Provider login".to_owned()),
+                false,
+            ))
+            .child(muted_row(match shown.ownership {
+                LoginOwnership::Managed => {
+                    "Bruk manages this login. It can start work automatically."
+                }
+                LoginOwnership::Linked => "Linked login. Only manual runs and chats can use it.",
+                LoginOwnership::Shared => "Shared login. Only manual runs and chats can use it.",
+                LoginOwnership::Unknown => {
+                    "Bruk cannot verify who manages this login. Start work manually."
+                }
+            }))
+            .child(card_divider()),
             capabilities,
             name,
             account_label.as_deref(),
@@ -944,7 +965,7 @@ fn account_card(provider: &AgentProviderId, shown: &AccountShown, ui: AgentModul
 
 #[allow(clippy::too_many_arguments)]
 fn signed_in(
-    provider: &AgentProviderId,
+    provider: &AccountRef,
     mut card: View,
     capabilities: &AgentCapabilities,
     name: &str,
@@ -1007,7 +1028,7 @@ fn signed_in(
 }
 
 /// The Sign Out button explains the login scope before proceeding.
-fn sign_out_control(provider: &AgentProviderId, warning: String, signing_out: bool) -> View {
+fn sign_out_control(provider: &AccountRef, warning: String, signing_out: bool) -> View {
     view().px(px(16.0)).py(px(11.0)).gap(px(8.0)).child(
         view().flex_row().child(
             secondary_button(
@@ -1021,7 +1042,7 @@ fn sign_out_control(provider: &AgentProviderId, warning: String, signing_out: bo
                     move || {
                         let provider = provider.clone();
                         confirm_destructive(
-                            format!("Sign out of {}?", store::agent_label(&provider)),
+                            format!("Sign out of {}?", store::agent_label(provider.provider())),
                             warning.clone(),
                             "Sign Out",
                             move || store::sign_out_agent_module(&provider),
@@ -1036,7 +1057,7 @@ fn sign_out_control(provider: &AgentProviderId, warning: String, signing_out: bo
 }
 
 fn sign_in_methods(
-    provider: &AgentProviderId,
+    provider: &AccountRef,
     mut card: View,
     installed: bool,
     methods: &[AuthMethod],
@@ -1061,11 +1082,7 @@ fn sign_in_methods(
     card
 }
 
-fn sign_in_method(
-    provider: &AgentProviderId,
-    method: &AuthMethod,
-    ui: AgentModulePageUi,
-) -> AnyElement {
+fn sign_in_method(provider: &AccountRef, method: &AuthMethod, ui: AgentModulePageUi) -> AnyElement {
     let hint = match method.kind {
         AuthMethodKind::BrowserOAuth | AuthMethodKind::EnterpriseOAuth => {
             Some("Opens your browser to sign in.")
@@ -1097,7 +1114,7 @@ fn sign_in_method(
     let sign_in_id = id(provider, &format!("sign-in-{}", method.id));
     let control: AnyElement = if method.kind == AuthMethodKind::ApiKey {
         let keys = ui.api_keys;
-        let key = method.id.clone();
+        let key = format!("{}:{}", provider.id(), method.id);
         let change_key = key.clone();
         let submit_key = key.clone();
         let submit_method = method_id.clone();
@@ -1197,7 +1214,7 @@ fn sign_in_link(label: &'static str, url: String) -> nsh_base::LinkElement {
         )
 }
 
-fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> AnyElement {
+fn sign_in_progress(provider: &AccountRef, activity: &SignInActivity) -> AnyElement {
     let mut block = view()
         .test_id(&id(provider, "sign-in-progress"))
         .px(px(16.0))

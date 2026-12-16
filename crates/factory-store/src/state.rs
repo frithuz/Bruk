@@ -14,7 +14,7 @@ use factory_config::{
 use factory_runner_api::Runner;
 use factory_secrets::{MemoryStore, SecretStore, profile_secret_store};
 use factory_storage::ProjectDatabase;
-use factory_types::{AgentProviderId, CommandPath, ProjectId};
+use factory_types::{CommandPath, ProjectId};
 use factory_workflows::FactoryState;
 use nsh_core::prelude::*;
 
@@ -97,7 +97,7 @@ pub(crate) struct Core {
     /// The agents a session or turn found signed out (BRUK-117) that no check has answered for
     /// since: their last check says signed out, but only chats and new runs count it yet. Runs
     /// already going count it once a check confirms it (BRUK-125).
-    pub(crate) unchecked_sign_outs: BTreeSet<AgentProviderId>,
+    pub(crate) unchecked_sign_outs: BTreeSet<String>,
 }
 
 /// The signal that holds [`Core`]: what reads it draws again when it changes, and only then.

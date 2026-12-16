@@ -488,6 +488,11 @@ pub struct ChatSession {
     #[serde(default)]
     pub title: String,
     pub provider: AgentProviderId,
+    /// Pinned at the first turn. Older conversations used the provider's original namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
     /// Catalog reference of the agent the chat talks to; `None` uses the provider's own
     /// default behavior.
     #[serde(default)]
@@ -600,6 +605,9 @@ pub struct ChatSessionSummary {
     pub title: String,
     pub agent_label: String,
     pub provider: AgentProviderId,
+    pub project_name: String,
+    pub account_id: Option<String>,
+    pub account_name: Option<String>,
     /// The model picked when the chat started, when not the default.
     pub model: Option<String>,
     pub status: ChatSessionStatus,
@@ -630,6 +638,8 @@ impl ChatSession {
             project_name: project_name.into(),
             title: String::new(),
             provider,
+            account_id: None,
+            account_name: None,
             agent: agent.filter(|a| !a.trim().is_empty()),
             agent_name: agent_name.filter(|a| !a.trim().is_empty()),
             model: None,
@@ -827,6 +837,9 @@ impl ChatSession {
             title: self.display_title(),
             agent_label: self.agent_label(),
             provider: self.provider.clone(),
+            project_name: self.project_name.clone(),
+            account_id: self.account_id.clone(),
+            account_name: self.account_name.clone(),
             model: self.model.clone(),
             status: self.status,
             preview: self.preview(),

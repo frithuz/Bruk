@@ -8,9 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use factory_module_api::agent::AccountRef;
 use factory_module_api::settings::SettingsMap;
 use factory_modules::{HOST_START_LIMIT, HostState, HostWaitError, ModuleHost, ModuleHostSlot};
-use factory_types::AgentProviderId;
 use factory_workflows::{BrukCatalog, ModuleDefinitions};
 use nsh_core::prelude::*;
 
@@ -356,14 +356,14 @@ fn wait_panicked(panicked: WorkerPanicked) -> Result<Arc<ModuleHost>, HostWaitEr
 /// Checks each added agent through its module on a background thread once the module host has
 /// started, without blocking GUI startup.
 pub(crate) fn check_agents_async() {
-    let added: Vec<AgentProviderId> = core().with_untracked(|s| {
+    let added: Vec<AccountRef> = core().with_untracked(|s| {
         if s.demo_mode {
             return Vec::new();
         }
         s.preferences
             .agent_accounts()
             .into_iter()
-            .map(|account| account.provider.clone())
+            .filter_map(|account| AccountRef::new(&account.provider, &account.id).ok())
             .collect()
     });
     for provider in &added {

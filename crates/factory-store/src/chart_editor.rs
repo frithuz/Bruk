@@ -439,22 +439,29 @@ fn project_sandbox_mode(project: &str) -> factory_types::ProjectSandboxMode {
 /// agent, for steps that name none, and the models each added agent listed at its last check, but
 /// for an agent that needs signing in, which may list fewer than it offers once signed in.
 fn agent_models(core: &Core, project: &str) -> AgentModels {
-    let default_provider = project_settings().with_untracked(|settings| {
-        settings
-            .project_settings
-            .get(project)
-            .map(|settings| settings.default_provider.clone())
-    });
+    let settings = project_settings().with_untracked(|s| s.project_settings.get(project).cloned());
+    let default_provider = settings.as_ref().map(|s| s.default_provider.clone());
     let preferences = &core.preferences;
     preferences
         .agent_accounts()
         .into_iter()
         .filter(|account| {
-            preferences
-                .agent_modules
-                .last_check(account.provider.as_str())
-                .and_then(SignInNeeded::from_check)
-                .is_none()
+            let (id, _) = crate::accounts::selection(
+                preferences,
+                settings.as_ref(),
+                &account.provider,
+                None,
+                None,
+            );
+            id.as_deref() == Some(account.id.as_str())
+                && settings
+                    .as_ref()
+                    .is_none_or(|s| s.account_allowed(&account.provider, &account.id))
+                && preferences
+                    .agent_modules
+                    .last_check(&account.id)
+                    .and_then(SignInNeeded::from_check)
+                    .is_none()
         })
         .fold(AgentModels::new(default_provider), |models, account| {
             models.with_offered(account.provider.clone(), &account.available_models)
