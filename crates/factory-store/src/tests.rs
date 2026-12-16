@@ -2764,6 +2764,7 @@ states:
         workflow_name: "Review it".to_owned(),
         step: "Plan".to_owned(),
         lock,
+        account: None,
     };
     let signed_out = held_for(ChatLock::NeedsSignIn {
         provider: claude.clone(),

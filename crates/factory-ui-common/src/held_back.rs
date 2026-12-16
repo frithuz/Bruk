@@ -61,23 +61,13 @@ pub fn held_back_banner(
             store::ChatLockAction::TryAgain(_) => "held-try-again",
         };
         let label = action.label();
+        let hold = hold.clone();
         banner = banner.child(
             view().flex_row().child(
                 button()
                     .test_id(&format!("{prefix}-{suffix}"))
                     .accessibility_label(label.clone())
-                    .on_press(move || match &action {
-                        store::ChatLockAction::AddAgent(provider) => {
-                            store::add_agent_in_providers(provider);
-                        }
-                        store::ChatLockAction::OpenModules => store::open_modules_preferences(),
-                        store::ChatLockAction::OpenAgentPage(provider, _) => {
-                            store::open_agent_page(provider);
-                        }
-                        store::ChatLockAction::TryAgain(provider) => {
-                            store::try_agent_again(provider);
-                        }
-                    })
+                    .on_press(move || hold.repair())
                     .px(px(12.0))
                     .py(px(6.0))
                     .rounded(px(7.0))

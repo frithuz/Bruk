@@ -6,6 +6,8 @@
 //! would reach the ACP Registry), so the tests here run side by side. Tests in the other binaries
 //! run with no agent modules at all.
 
+#[path = "agent_modules_flows/accounts_queue.rs"]
+mod accounts_queue;
 #[path = "agent_modules_flows/artifacts.rs"]
 mod artifacts;
 mod common;
@@ -82,6 +84,7 @@ struct FakeState {
     rollback: Option<String>,
     account: Option<String>,
     linked_login: bool,
+    linked_account: Option<String>,
     /// The login is kept machine-wide and shared with other apps that run the agent
     /// (Antigravity's).
     shared_machine_wide: bool,
@@ -625,12 +628,19 @@ impl AgentProvider for FakeAgent {
         }
     }
 
-    fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+    fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
         let (models, cloud) = {
             let state = self.0.state();
             (state.models.clone(), state.cloud_sign_in)
         };
-        let mut status = AgentStatus::new(self.0.install_status(), self.auth())
+        let mut auth = self.auth();
+        if let AuthStatus::SignedIn { linked_login, .. } = &mut auth
+            && let Some(account) = self.0.state().linked_account.as_deref()
+            && ctx.account().is_some_and(|a| a.id() == account)
+        {
+            *linked_login = true;
+        }
+        let mut status = AgentStatus::new(self.0.install_status(), auth)
             .with_models(models)
             .with_warning(Notice::new(
                 "quota",
@@ -6016,11 +6026,15 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
     // Restart Fresh starts no new run while the workflow can't run (BRUK-106): it says why,
     // and the frozen run stays as it is.
     app.press("id:wf-held-restart-fresh").unwrap();
+    app.wait_for_within("Review accounts", WAIT).unwrap();
     app.wait_for_within(
-        "'review-it' is frozen. Step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules. Turn the module on to run this workflow.",
+        "id:manual-start-dialog >> text:/Fake Claude module, which is turned off/",
         WAIT,
     )
     .unwrap();
+    assert!(!app.screen().matches("role:button[Run Once]").unwrap());
+    app.press("id:manual-start-dialog >> role:button[Cancel]")
+        .unwrap();
     assert!(app.screen().matches("id:wf-held-banner").unwrap());
     assert_eq!(
         ProjectDatabase::open(&db_path)

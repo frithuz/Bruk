@@ -23,7 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueItem, WorkQueueStage};
-use factory_types::{AgentProviderId, ProjectId, WorkKey, WorkKind, default_provider};
+use factory_types::{
+    AgentProviderId, ProjectId, ProviderLabel, WorkKey, WorkKind, default_provider,
+};
 use factory_workflows::{
     BrukCatalog, RunExecutionState, StepAgentDefaults, WorkflowDef, case_agent_steps,
     definite_agent_steps_from_start,
@@ -47,9 +49,30 @@ pub struct WorkflowHold {
     /// The step's name.
     pub step: String,
     pub lock: ChatLock,
+    /// Bind repair actions to the same selection that produced this hold.
+    pub(crate) account: Option<(String, String)>,
 }
 
 impl WorkflowHold {
+    pub fn repair(&self) {
+        match self.action() {
+            Some(ChatLockAction::AddAgent(provider)) => crate::add_agent_in_providers(&provider),
+            Some(ChatLockAction::OpenModules) => crate::open_modules_preferences(),
+            Some(ChatLockAction::OpenAgentPage(..)) => {
+                if let Some((id, _)) = &self.account {
+                    crate::open_providers_preferences();
+                    crate::select_provider(id.clone());
+                }
+            }
+            Some(ChatLockAction::TryAgain(_)) => {
+                if let Some((id, _)) = &self.account {
+                    crate::agent_pages::settle_kept_account_sign_out(id);
+                }
+            }
+            None => {}
+        }
+    }
+
     /// Frozen, or needing sign-in, as a run held for the same reason is.
     pub fn state(&self) -> RunExecutionState {
         if self.lock.is_frozen() {
@@ -102,8 +125,15 @@ impl WorkflowHold {
                 SignInNeeded::Refused => "Try Again once that's fixed to run this workflow.",
             },
         };
+        let account = self.account.as_ref().map_or_else(String::new, |(_, name)| {
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!(" with {name}")
+            }
+        });
         format!(
-            "Step '{}' can't run: {}. {fix}",
+            "Step '{}' can't run{account}: {}. {fix}",
             self.step,
             self.lock.explained_cause()
         )
@@ -291,6 +321,9 @@ impl Core {
             title.get_or_insert(step.title.clone());
             let cause = match blocked.id.as_deref() {
                 Some(id) => {
+                    if settings.is_some_and(|s| !s.account_allowed(&blocked.provider, id)) {
+                        break;
+                    }
                     self.account_lock(&blocked.provider, id, step.agent.model.as_deref(), true)
                 }
                 None => Some(ChatLock::Frozen(FrozenChat::NotAdded(
@@ -306,6 +339,16 @@ impl Core {
         Some(WorkflowHold {
             workflow_name: workflow.name.clone(),
             step: title.unwrap_or_else(|| blocked.name.clone()),
+            account: blocked.id.as_ref().and_then(|id| {
+                self.preferences.agent_account(id).map(|a| {
+                    let name = if blocked.name == blocked.provider.label() {
+                        String::new()
+                    } else {
+                        a.display_name.clone()
+                    };
+                    (id.clone(), name)
+                })
+            }),
             lock: lock.unwrap_or_else(|| {
                 ChatLock::Frozen(FrozenChat::UnavailableAccount {
                     provider: blocked.provider.clone(),
@@ -679,6 +722,15 @@ fn held_back_auto_started_work(
         .filter_map(|(name, queue)| {
             let held: BTreeSet<WorkKey> = waiting_queue_items(core, settings, workflows, queue)
                 .into_keys()
+                // Startup checks can complete before the first sync. A saved
+                // card from an unverified source does not become launchable
+                // just because an account's status has arrived.
+                .filter(|key| {
+                    settings.project_settings[name]
+                        .sources
+                        .get(&key.source_id)
+                        .is_some_and(|source| source.settings.connected)
+                })
                 .collect();
             (!held.is_empty()).then(|| (name.clone(), held))
         })
