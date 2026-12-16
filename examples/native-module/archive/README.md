@@ -40,7 +40,7 @@ and receipt restoration. A changed destination or receipt must fail to restore.
 
 ## What the module does
 
-Bruk negotiates module API 0.8, protocol 1.0 and the required
+Bruk negotiates module API 0.9, protocol 1.0 and the required
 `artifact.export.v1` feature. The module re-reads the port on each call.
 For original files it sends one binary PUT to
 `/archive/<delivery_id>/<byte_offset>` per reader chunk. The receiver accepts
