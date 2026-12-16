@@ -543,6 +543,9 @@ pub enum WorkflowRunError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkflowRunViewData {
+    /// Present on runs launched with explicit account binding. Historical labels are local only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<crate::run_accounts::RunAccounts>,
     pub project_name: String,
     pub workflow_name: String,
     pub run_number: u32,
@@ -597,6 +600,7 @@ impl WorkflowRunViewData {
             subtitle: "No runs recorded for this workflow yet".to_owned(),
             worktree_name: String::new(),
             branch_name: String::new(),
+            accounts: None,
             active_provider_name: String::new(),
             attempt_summary: None,
             machine_wait: None,
@@ -1149,6 +1153,7 @@ impl WorkflowRunViewData {
             subtitle: "Started 4 min ago by you on This Mac · No issue attached · Inputs: version 2.8.0, branch release/2.8".to_owned(),
             worktree_name: "run-42".to_owned(),
             branch_name: "release/2.8".to_owned(),
+            accounts: None,
             active_provider_name: "Codex".to_owned(),
             attempt_summary: Some("attempt 2 of 5".to_owned()),
             machine_wait: None,

@@ -56,6 +56,9 @@ pub struct OperationObservation {
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostState {
+    /// Absent in old checkpoints. Omit when absent to preserve their checksum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<factory_workflows::run_accounts::RunAccounts>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub conversations: BTreeMap<usize, crate::conversation::Conversation>,
     /// Only turns that explicitly acknowledged durable suspension, by row.
