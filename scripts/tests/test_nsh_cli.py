@@ -157,6 +157,14 @@ class NshCliTests(TempDirTestCase):
         self.assertIn("nsh 0.6.1", proc.stderr)
         self.assertNotIn("args:", proc.stdout)
 
+    def test_check_refuses_a_second_nsh_core_even_when_the_first_matches(self) -> None:
+        (self.tmp / "Cargo.lock").write_text(
+            CARGO_LOCK + '\n[[package]]\nname = "nsh-core"\nversion = "0.7.0"\n', encoding="utf-8"
+        )
+        proc = self.run_nsh_cli("--check")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("multiple copies of nsh-core", proc.stderr)
+
     def test_fails_when_cargo_lock_locks_no_nsh_core(self) -> None:
         (self.tmp / "Cargo.lock").write_text(
             'version = 4\n\n[[package]]\nname = "nsh-cli"\nversion = "9.9.9"\n', encoding="utf-8"

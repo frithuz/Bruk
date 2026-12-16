@@ -22,7 +22,8 @@ trap 'rm -rf "$scratch"' EXIT
 bundle="$scratch/$name.app"
 output=".nsh/out/$name.app"
 
-bash scripts/nsh-cli.sh package --target macos --out "$scratch" "$@"
+# strip-macos-app.sh preserves metadata from this intermediate ad hoc signature.
+bash scripts/nsh-cli.sh package --target macos --sign - --out "$scratch" "$@"
 bash scripts/add-internet-access-policy.sh "$bundle"
 bash scripts/strip-macos-app.sh "$bundle"
 bash scripts/apply-macos-icon.sh "$bundle" "assets/${name// /}.icon"

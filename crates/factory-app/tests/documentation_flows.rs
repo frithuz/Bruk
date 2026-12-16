@@ -15,11 +15,20 @@ fn palette(app: &mut App, query: &str, command: &str) {
 fn command_search_keeps_focus_and_only_return_activates_the_highlight() {
     let tmp = TempDir::new().unwrap();
     let mut app = start_with_db(tmp.path().join("empty.db"));
-    app.press_key("tab").unwrap(); // Toggle Sidebar
+    let field = "label:Search commands";
+    // A shortcut after a click still sends the next key to the search field.
+    app.press("id:sidebar-dashboard-btn").unwrap();
+    app.press_key("mod+k").unwrap();
+    app.wait_for(field).unwrap();
+    app.press_key("n").unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some("n"));
+    app.press("role:button[Close Command Palette]").unwrap();
+
+    let toggle = "role:button[Toggle Sidebar]";
+    app.assert_focus_after("tab", toggle);
     app.press_key("mod+k").unwrap();
     app.wait_for("role:dialog[Command Palette]").unwrap();
     app.wait_for("role:listbox[Commands]").unwrap();
-    let field = "label:Search commands";
     // Check the first step in the displayed order independently of where Inbox is.
     let commands = app
         .screen()
@@ -59,6 +68,7 @@ fn command_search_keeps_focus_and_only_return_activates_the_highlight() {
     assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
     app.press_key("escape").unwrap();
     assert!(!app.screen().matches("id:command-palette").unwrap());
+    assert!(app.has_focus_ring(toggle));
     app.press_key("space").unwrap();
     assert!(!app.screen().matches("id:sidebar").unwrap());
 }

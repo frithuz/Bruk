@@ -68,13 +68,12 @@ Developer ID, notarization and the configured updater keys.
   packages the `.app` bundle (`pnpm package`) and runs the app through nsh (`pnpm dev:nsh`), from
   nsh's GitHub release: `ghReleaseTools` in `pnpm-workspace.yaml` names the asset, and pnpm keeps
   the runtimes nsh looks for next to it.
-- nsh packages the app with the nsh crates the app is built with, so the version `package.json`
-  installs nsh at (`gh-release:longbridge/nsh@<version>`) is always the version of `nsh-core` in
-  `Cargo.lock`. While the two differ, the tasks that run nsh (through `scripts/nsh-cli.sh`) refuse
-  to, and so do `pnpm lint:nsh`, `pnpm pipeline` and CI. To move nsh, change both together: the nsh
-  crates' version in `Cargo.toml` and nsh's in `package.json`, then `pnpm install`. Move the
+- The nsh CLI in `package.json` (`gh-release:longbridge/nsh@<version>`) must match the single
+  copy of `nsh-core` in `Cargo.lock`. The tasks that run nsh through `scripts/nsh-cli.sh`,
+  `pnpm lint:nsh`, `pnpm pipeline` and CI reject a mismatch or duplicate. To upgrade nsh,
+  change the crates in `Cargo.toml` and the CLI in `package.json` together. Move the
   versions in `crates/factory-nsh-runners/Cargo.toml` along with them, or it keeps the old nsh
-  locked beside the new one. If `Cargo.lock` still names the old nsh crates after that, move
+  locked beside the new one. Run `pnpm install`. If `Cargo.lock` still names the old nsh crates, move
   `.pnpm/crates/config.toml`, which keeps Cargo to the vendored crates, aside while `pnpm exec cargo
   metadata` locks the new ones, put it back and run `pnpm install` again. `pnpm update` on the nsh
   crates alone can leave two versions of nsh locked. nsh builds the app through a workspace it
@@ -83,7 +82,8 @@ Developer ID, notarization and the configured updater keys.
   ones pnpm vendors, so `factory-nsh-runners` locks those too, and the tasks start the workspace's
   `Cargo.lock` from the repository's (`scripts/nsh.sh`). After moving nsh to another version, run
   `pnpm package` so nsh writes its workspace, then `pnpm exec bash scripts/sync-nsh-runners.sh`, which
-  rewrites that crate from it.
+  rewrites that crate from it. Run `pnpm install` again to vendor any changes. The sync script's
+  `--check` option compares the generated dependencies with the runner manifest.
 - Python 3, for the other CI and release scripts and their tests.
 
 The project's tasks are the scripts in `package.json`, which pnpm runs with the toolchain and the
@@ -106,6 +106,11 @@ pnpm's Cargo support is experimental and may change what it writes, so its versi
 and moved on purpose.
 
 ## Release builds
+
+Both packaging paths request an intermediate ad hoc signature with `--sign -` so the strip
+script can preserve its metadata. Dev and Release each sign the finished bundle separately.
+Release discards nsh's preliminary archive and generates the update manifest from a fresh
+archive of the signed, stapled app.
 
 Cargo's release profile strips debug info, which rustc does on macOS with the toolchain's
 `rust-objcopy`. Rust 1.100's can't load `libLLVM.dylib`

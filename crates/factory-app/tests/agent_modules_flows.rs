@@ -4340,6 +4340,11 @@ impl ModuleSettingsHandler for WebhookSettings {
                     .with_default("eu"),
                 )
                 .with_item(Field::new(
+                    "zone",
+                    "Availability zone",
+                    FieldKind::choice([]),
+                ))
+                .with_item(Field::new(
                     "datacenter",
                     "Data center",
                     FieldKind::Choice {
@@ -4635,6 +4640,11 @@ fn a_long_pop_up_narrows_its_choices_to_what_is_typed() {
     app.wait_for_within("id:prefs-module-acme-webhook-setting-section-hook", WAIT)
         .unwrap();
 
+    // A fixed list with no choices cannot take input or open a popup.
+    let empty = "role:combobox[Availability zone]";
+    assert!(!app.screen().enabled(empty).unwrap());
+    assert!(app.press(empty).is_err());
+
     // A short list uses the same native combobox. Escape preserves the current choice.
     press_for(&mut app, REGION, &option("region", "us"));
     assert!(app.screen().matches(&option("region", "eu")).unwrap());
@@ -4654,7 +4664,10 @@ fn a_long_pop_up_narrows_its_choices_to_what_is_typed() {
 
     // Typing narrows them to the ones with the text in their label, value, description or group,
     // ignoring case, under the headings of the groups still listed.
-    app.type_text(CENTER, "asia").unwrap();
+    for key in ["a", "s", "i", "a"] {
+        app.press_key(key).unwrap();
+    }
+    assert_eq!(app.screen().input_text(CENTER).unwrap(), Some("asia"));
     app.wait_for_gone(&option("datacenter", "fra"), WAIT)
         .unwrap();
     assert_eq!(data_centers_listed(&app), ["nrt", "sin", "syd"]);
@@ -9499,6 +9512,7 @@ fn chat_history_has_one_keyboard_stop_for_all_visible_conversations() {
     app.assert_focus_after("down", middle);
     app.wait_for("id:chat-header >> text:Middle").unwrap();
     app.wait_for("id:chat-composer-input").unwrap();
+    assert!(app.has_focus_ring(middle));
     assert!(selected(&app, middle));
     app.assert_focus_after("tab", archive);
     app.assert_focus_after("shift+tab", middle);

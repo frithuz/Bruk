@@ -766,7 +766,8 @@ states:
         app.wait_for(&format!("id:wfo-row-{workflow}")).unwrap();
         app.press(&format!("id:wfo-row-{workflow}")).unwrap();
         app.press("id:wfo-inspector-run").unwrap();
-        app.press("id:wfo-run-issue-search-item").unwrap();
+        let search = "id:wfo-run-issue-search-item";
+        app.press(search).unwrap();
         let pick = format!(
             "id:wfo-run-issue-item-{}-{}-12",
             key.source_id.as_str(),
@@ -785,6 +786,10 @@ states:
                 .unwrap(),
             key.kind == WorkKind::PullRequest
         );
+        // Filtering from the keyboard must leave the search field focused.
+        app.press_key("1").unwrap();
+        app.press_key("2").unwrap();
+        assert_eq!(app.screen().input_text(search).unwrap(), Some("12"));
         app.press(&pick).unwrap();
         app.press("id:wfo-run-start").unwrap();
         app.wait_for_within("Review required", RUN_WAIT).unwrap();
@@ -2380,6 +2385,16 @@ fn intake_dialog_rejects_duplicate_names_discards_drafts_and_preserves_identity(
         assert!(!app.screen().matches("id:ps-intake-dialog").unwrap());
         assert_eq!(saved().iter().collect::<Vec<_>>(), [&review, &bugs]);
     }
+    app.press(&edit).unwrap();
+    app.wait_for("Edit Intake").unwrap();
+    assert_eq!(app.screen().input_text(name).unwrap(), Some("Review"));
+    app.clear(name).unwrap();
+    app.type_text(name, "Discard this edit").unwrap();
+    app.press_key("escape").unwrap();
+    assert!(!app.screen().matches("id:ps-intake-dialog").unwrap());
+    app.wait_until_idle().unwrap();
+    assert_eq!(saved().iter().collect::<Vec<_>>(), [&review, &bugs]);
+
     app.press(&edit).unwrap();
     app.wait_for("Edit Intake").unwrap();
     assert_eq!(app.screen().input_text(name).unwrap(), Some("Review"));

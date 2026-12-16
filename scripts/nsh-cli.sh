@@ -12,9 +12,13 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-version="$(awk -F'"' '$0 == "name = \"nsh-core\"" { found=1; next } found && /^version = "/ { print $2; exit }' "$root/Cargo.lock")"
+version="$(awk -F'"' '$0 == "name = \"nsh-core\"" { found=1; next } found && /^version = "/ { print $2; found=0 }' "$root/Cargo.lock")"
 if [[ -z "$version" ]]; then
   echo "error: Cargo.lock locks no nsh-core, so there's no nsh version to use." >&2
+  exit 1
+fi
+if [[ "$version" == *$'\n'* ]]; then
+  echo "error: Cargo.lock locks multiple copies of nsh-core. Move the workspace and factory-nsh-runners pins together as docs/building.md describes." >&2
   exit 1
 fi
 

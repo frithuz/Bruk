@@ -1,6 +1,6 @@
 //! Native Shell (`nsh-updater`) self-update engine for packaged macOS builds.
 //!
-//! `nsh package --target macos` writes `Contents/Resources/nsh/assets/nsh-updater.json`
+//! `nsh package --target macos --sign -` writes `Contents/Resources/nsh/assets/nsh-updater.json`
 //! from `nsh.json`'s `"updater"` section. At runtime this module:
 //!
 //! 1. Reads that shipped configuration and checks `releases/latest/download/latest.json`
@@ -12,9 +12,8 @@
 //!    and SHA-256 incrementally with `nsh_updater::Download`.
 //! 3. Checks that the app in the archive satisfies the running app's own designated
 //!    requirement, which names Bruk's Developer ID team (`signer`).
-//! 4. Atomically replaces `Bruk.app` via `nsh_updater::install::Installation` (either
-//!    immediately before `nsh_core::element::desktop::restart()`, or staged to swap cleanly
-//!    when the app quits).
+//! 4. Swaps the contents of `Bruk.app` via `nsh_updater::install::Installation` before
+//!    restart or on quit. The bundle directory stays in place unless its name changes.
 //!
 //! The release job puts the key in `nsh.json` and refuses to build without one. A bundle without
 //! it would take any manifest, so it neither checks for updates nor installs them.
@@ -1755,10 +1754,31 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn inode(path: impl AsRef<Path>) -> u64 {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(path).unwrap().ino()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn launch_signed(app: &Path) -> Vec<u8> {
+        use std::process::Command;
+        let signature = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(app)
+            .output()
+            .unwrap();
+        assert!(signature.status.success(), "{signature:?}");
+        let output = Command::new(app.join("Contents/MacOS/Bruk"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn dev_cannot_touch_a_staged_release_or_update_itself() {
         use signer::test_apps::{app_with_channel, bruk_app, tar_gz};
-        use std::{os::unix::fs::MetadataExt as _, process::Command};
         if updates_enabled() {
             return;
         }
@@ -1768,17 +1788,11 @@ mod tests {
         let installed = bruk_app(&applications, &raw, "1", true);
         // A stray copy of the real updater config must not activate Dev updates.
         let dev = app_with_channel(&applications, &raw, "1", true, Channel::Dev, "dev");
-        let launch = |app: &Path| {
-            let output = Command::new(app.join("Contents/MacOS/Bruk"))
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            output.stdout
-        };
         // Ad hoc signatures match by hash, so use inode changes to detect the replacement.
-        let inode = |app: &Path| fs::metadata(app.join("Contents/MacOS/Bruk")).unwrap().ino();
-        let original = inode(&installed);
-        let original_dev = inode(&dev);
+        let bundle = inode(&installed);
+        let contents = installed.join("Contents");
+        let original = inode(&contents);
+        let original_dev = inode(dev.join("Contents/MacOS/Bruk"));
         let shipped = shipped_config(raw, installed.join("Contents/MacOS/Bruk"));
         let archive = tar_gz(&installed, &tmp.path().join("update.tar.gz"));
         stage_shipped_update(&shipped, "0.2.0".into(), archive.clone()).unwrap();
@@ -1786,8 +1800,8 @@ mod tests {
         let swapped = tar_gz(&dev, &tmp.path().join("swapped.tar.gz"));
         assert!(stage_shipped_update(&shipped, "0.3.0".into(), swapped.clone()).is_err());
         assert!(install_shipped_update(&shipped, &swapped, || panic!("unexpected swap")).is_err());
-        assert_eq!(inode(&installed), original);
-        assert_eq!(launch(&dev), b"BRUK-CHANNEL:dev!\n");
+        assert_eq!(inode(&contents), original);
+        assert_eq!(launch_signed(&dev), b"BRUK-CHANNEL:dev!\n");
         assert!(!has_packaged_updater_config());
         assert!(matches!(
             check_for_update(),
@@ -1810,13 +1824,15 @@ mod tests {
             None
         );
         assert!(archive.is_file());
+        assert_eq!(inode(&contents), original);
         let mut swapped = false;
         assert_eq!(finish_pending_update(|| swapped = true), None);
         assert!(swapped);
         assert!(!archive.exists());
-        assert_eq!(inode(&dev), original_dev);
-        assert_ne!(inode(&installed), original);
-        assert_eq!(launch(&installed), b"BRUK-CHANNEL:release!\n");
+        assert_eq!(inode(dev.join("Contents/MacOS/Bruk")), original_dev);
+        assert_eq!(inode(&installed), bundle);
+        assert_ne!(inode(&contents), original);
+        assert_eq!(launch_signed(&installed), b"BRUK-CHANNEL:release!\n");
     }
 
     #[cfg(target_os = "macos")]
@@ -1843,13 +1859,15 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn an_update_signed_as_the_running_app_is_installs() {
+    fn an_immediate_update_swaps_contents_and_keeps_the_bundle_directory() {
         use signer::test_apps::{bruk_app, tar_gz};
 
         let tmp = TempDir::new().unwrap();
         let raw = shipped_config_json("0.1.0", true);
         let installed = bruk_app(&tmp.path().join("Applications"), &raw, "1", true);
         let shipped = shipped_config(raw, installed.join("Contents/MacOS/Bruk"));
+        let bundle = inode(&installed);
+        let contents = inode(installed.join("Contents"));
         // The app as it was signed: a release would be a newer build signed by the same team.
         let archive = tar_gz(&installed, &tmp.path().join("update.tar.gz"));
 
@@ -1857,7 +1875,9 @@ mod tests {
         let renamed = install_shipped_update(&shipped, &archive, || swapped = true).unwrap();
         assert!(swapped);
         assert_eq!(renamed, None);
-        assert!(installed.join("Contents/MacOS/Bruk").is_file());
+        assert_eq!(inode(&installed), bundle);
+        assert_ne!(inode(installed.join("Contents")), contents);
+        assert_eq!(launch_signed(&installed), b"BRUK-CHANNEL:release!\n");
         assert!(!archive.exists());
     }
 
@@ -1885,7 +1905,7 @@ mod tests {
         let renamed = install_shipped_update(&shipped, &archive, || {}).unwrap();
 
         assert_eq!(renamed, Some(apps.join("Bruk Next.app")));
-        assert!(apps.join("Bruk Next.app/Contents/MacOS/Bruk").is_file());
+        assert_eq!(launch_signed(&renamed.unwrap()), b"BRUK-CHANNEL:release!\n");
         assert!(!installed.exists());
     }
 

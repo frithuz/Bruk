@@ -286,7 +286,8 @@ jobs:
           # With the nsh CLI setup-rust's pnpm install put in node_modules/.bin, once it's checked
           # to be the nsh-core version in Cargo.lock. scripts/nsh.sh starts nsh's own workspace
           # from Cargo.lock, whose crates pnpm vendored.
-          bash scripts/nsh-cli.sh package --target macos
+          # strip-macos-app.sh preserves metadata from this intermediate ad hoc signature.
+          bash scripts/nsh-cli.sh package --target macos --sign -
           # Drop the pre-signing ad-hoc archive created by `nsh package`; we re-archive
           # Bruk.app below after applying Assets.car, Developer ID signing, and stapling.
           rm -f .nsh/out/*.tar.gz

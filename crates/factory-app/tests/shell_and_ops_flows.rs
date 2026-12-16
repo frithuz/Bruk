@@ -1154,6 +1154,35 @@ fn projects_open_on_their_workspace_and_run_history_from_every_entry_point() {
 }
 
 #[test]
+fn menubar_popover_dismisses_on_escape_or_blur_and_open_inbox_focuses_main() {
+    let temp = TempDir::new().unwrap();
+    for action in ["escape", "blur", "open"] {
+        let db = temp.path().join(format!("{action}.db"));
+        enable_demo_mode_in_db(&db);
+        let mut app = start_menubar_popover(db);
+        app.wait_for("id:menubar-open-inbox").unwrap();
+        assert!(
+            app.window_state("menubar-popover")
+                .unwrap()
+                .unwrap()
+                .focused
+        );
+        match action {
+            "escape" => app.press_key("escape").unwrap(),
+            "blur" => app.press("id:sidebar-dashboard-btn").unwrap(),
+            _ => app.press("id:menubar-open-inbox").unwrap(),
+        }
+        app.wait_until_idle().unwrap();
+        assert!(app.window_state("menubar-popover").unwrap().is_none());
+        assert!(app.window_state("main").unwrap().unwrap().focused);
+        assert_eq!(
+            app.screen().matches("id:inbox-list").unwrap(),
+            action == "open"
+        );
+    }
+}
+
+#[test]
 fn menubar_popover_handles_quick_answers_and_opens_inbox_in_primary_window() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -2201,9 +2230,13 @@ fn inbox_split_supports_drag_and_keyboard_limits_without_stealing_navigation() {
             .matches("role:group[Inbox list width keyboard controls]")
             .unwrap()
     );
-    app.tab_to("id:split-Inbox list width");
+    // NSH mounts the handle after both panes. Only the grip is a Tab stop on macOS.
+    app.tab_to("id:inbox-waiting-rules-btn");
+    app.assert_focus_after("tab", "id:split-Inbox list width");
     app.press_key("left").unwrap();
     assert_eq!(width(&app), 346.0);
+    app.press_key("right").unwrap();
+    assert_eq!(width(&app), 356.0);
     app.press_keys(&["home", "left"]).unwrap();
     assert_eq!(width(&app), 226.0);
     app.press_keys(&["end", "right"]).unwrap();
@@ -2224,7 +2257,8 @@ fn inbox_split_supports_drag_and_keyboard_limits_without_stealing_navigation() {
         layout.assert_within_sides(action, detail);
     }
     let final_width = width(&app);
-    app.press_keys(&["tab", "left"]).unwrap();
+    app.assert_focus_after("tab", "role:button[Toggle Sidebar]");
+    app.press_key("left").unwrap();
     assert_eq!(width(&app), final_width);
 }
 

@@ -97,7 +97,7 @@ impl Split {
             )
     }
 
-    // NSH's desktop handle supports drag and accessibility actions, but
+    // NSH's macOS handle supports drag and accessibility actions, but
     // does not bind arrow keys. Give its grip a Tab stop and capture just
     // the resizing keys. The enclosing handle remains the only adjustable.
     fn keyboard_grip(self, room: Signal<f32>, width: Signal<Points>) -> View {

@@ -171,6 +171,17 @@ fn start(app: &mut Headless, last: &'static str) -> Check {
     Ok(())
 }
 
+// The producer can show a preview before the reviewers finish. The gate replaces
+// that panel, and resuming a held gate can replace it again. Let the run park
+// and apply its last redraw before interacting with the review's files.
+fn wait_for_review(app: &mut Headless, work: &factory_store::WorkInFlight) -> Check {
+    app.wait_for_within("id:wf-approve-gate-btn", LIMIT)
+        .map_err(|_| "review gate")?;
+    work.wait_until_idle(LIMIT).map_err(|_| "background work")?;
+    app.settle();
+    Ok(())
+}
+
 pub(super) fn saved(desktop: &Desktop, expected: RunExecutionState) -> Check<String> {
     let event = desktop
         .events
@@ -211,6 +222,7 @@ pub(super) fn exercise(
     let app = &mut desktop.app;
     start(app, "id:wfo-inspector-run")?;
     press(app, "id:wfo-run-start")?;
+    wait_for_review(app, &desktop.work)?;
     press(app, "role:button[Preview plan · v1]")?;
     app.wait_for("text:/PRIVATE-draft/")
         .map_err(|_| "first draft")?;
@@ -298,6 +310,7 @@ pub(super) fn exercise(
             })
     })
     .map_err(|_| "reissue held gate")?;
+    wait_for_review(app, &desktop.work)?;
     // The reissued gate and the asynchronously verified files can
     // appear on different frames. Corrupt the copy only once this
     // review is ready to take a press, so we exercise the second check.
