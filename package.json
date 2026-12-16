@@ -34,7 +34,7 @@
   },
   "devDependencies": {
     "@statelyai/graph": "2.7.1",
-    "ajv": "8.18.0",
+    "ajv": "8.20.0",
     "bats": "1.13.0",
     "cargo-about": "gh-release:EmbarkStudios/cargo-about@0.9.3",
     "cargo-deny": "gh-release:EmbarkStudios/cargo-deny@0.22.3",
