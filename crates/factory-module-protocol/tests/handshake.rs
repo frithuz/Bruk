@@ -243,3 +243,26 @@ fn artifact_registration_requires_its_own_capability_feature_and_version() {
         assert_eq!(format!("{receipt:?}"), "Receipt(..)");
     }
 }
+
+/// The SDK examples use ModuleManifest::new, which advertises the current
+/// API. A stale package version makes the host refuse their startup reply.
+#[test]
+fn packaged_sdk_examples_match_the_api_their_executables_advertise() {
+    for source in [
+        include_str!("../../../examples/native-module/module.json"),
+        include_str!("../../../examples/native-module/archive/module.json"),
+        include_str!("../../../examples/native-module/greeting/module.json"),
+        include_str!("../../../examples/native-module/relay/module.json"),
+    ] {
+        let package: Value = serde_json::from_str(source).unwrap();
+        let manifest: factory_module_api::ModuleManifest =
+            serde_json::from_value(package["manifest"].clone()).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(
+            manifest.api_version,
+            factory_module_api::API_VERSION,
+            "{}",
+            manifest.id
+        );
+    }
+}

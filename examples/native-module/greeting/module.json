@@ -7,7 +7,7 @@
     "id": "acme.greeting",
     "name": "Greeting",
     "version": "1.2.0",
-    "api_version": {"major": 0, "minor": 8},
+    "api_version": {"major": 0, "minor": 9},
     "contributions": {
       "settings_pane": true,
       "commands": [{"id": "greet", "title": "Show greeting"}]
