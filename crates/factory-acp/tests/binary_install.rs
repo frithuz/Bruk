@@ -512,6 +512,14 @@ fn installing_a_version_takes_one_on_disk_or_the_registry_latest() {
     let status = install_version("1.1.0").unwrap();
     assert_eq!(installed(&status).0, "1.1.0");
     assert_eq!(installed(&status).2, Some("1.1.0"));
+
+    // To one that has to be downloaded too.
+    serve_version(&host, "1.2.0");
+    let status = install_version("1.2.0").unwrap();
+    assert_eq!(
+        installed(&status),
+        ("1.2.0", None, Some("1.2.0"), Some("1.1.0"))
+    );
 }
 
 #[test]

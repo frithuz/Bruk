@@ -1693,6 +1693,7 @@ fn steering_and_refusals_reach_the_running_turn() {
     });
     let caps = f.agent.descriptor().capabilities;
     assert!(caps.supports_steering && caps.refusal_cancels_turn);
+    assert!(caps.supports_version_pinning && caps.supports_version_choice);
     assert!(!caps.supports_cost_reporting && !caps.supports_mcp_sse);
     let callbacks = Arc::new(RecordingSessionCallbacks::new());
     let cancel = CancelToken::new();

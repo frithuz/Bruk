@@ -19,8 +19,6 @@ pub(super) struct Failure {
     pub(super) version: String,
     pub(super) message: String,
     pub(super) retryable: bool,
-    /// When trying again can work, if that's known (a release too new to install yet).
-    pub(super) retry_after_unix: Option<u64>,
 }
 
 /// Passes progress on, naming the phase, and remembers the latest report for

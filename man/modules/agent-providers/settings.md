@@ -45,7 +45,8 @@ description, whether the agent is ready, and *Check Again*. Above the schema's s
 from what `status` and the descriptor say, the installed version with *Update to* the
 `available_update` when there is one and *Check for Updates* otherwise, and, as the capabilities
 allow, *Keep This Version* (`pin_version`, which *Let It Update* undoes) and *Go Back to* the
-version before (`rollback_version`, after asking); before the first install, the
+version before (`rollback_version`, after asking); with `supports_version_choice`, a box for a
+version to install and keep, whether or not one is installed; before the first install, the
 `DownloadPreview` (what, from where, how big, under which license) and a *Download and Install*
 button that calls `install_or_update` with its progress and a Cancel; after a failed install, the
 error, the version that still works and, when it's `retryable`, *Try Again*; the sign-in state

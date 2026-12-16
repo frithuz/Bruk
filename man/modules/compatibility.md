@@ -37,6 +37,10 @@ The optional [artifact exporter](artifact-exporters.md) adds a separate
 exporter declaration and `telemetry.export.v2`. Existing modules can retain
 their API version and feature lists.
 
+An agent can set the optional `supports_version_choice` capability to let people
+[install a version they name](agent-providers/installing.md). It needs no newer API
+version: a Bruk that doesn't know it leaves the choice off the agent's page.
+
 ## Module API 0.7
 
 The optional [OpenTelemetry exporter](exporters.md) adds signal registration,

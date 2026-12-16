@@ -25,7 +25,8 @@ use crate::{
     fsutil::{io_error, lock, lock_cancellable},
     registry::{Freshness, Platform, RegistryAgent, RegistryClient, RegistrySnapshot},
     toolchain::{
-        NODE_MIN_MAJOR, PnpmFailure, ResolvedTool, Tool, ToolOrigin, Toolchain, classify_failure,
+        NODE_MIN_MAJOR, PnpmFailure, ResolvedTool, Tool, ToolOrigin, Toolchain, Version,
+        classify_failure,
     },
 };
 
@@ -150,12 +151,14 @@ impl NpmAgentSpec {
 /// - **Node.js `engines`.** pnpm checks every package against the Node.js that will run it. When
 ///   one refuses the user's Node.js, the install is tried again with Bruk's copy, and that
 ///   version runs on Bruk's copy; the settings page says why.
-/// - **New releases.** pnpm refuses anything published in the last day. The install then fails
-///   as [`InstallError::TooNew`], saying when it can work ([`NpmAgentInstaller::retry_after_unix`]),
-///   and the version already installed keeps running.
+/// - **New releases** install as soon as the registry lists them, with whatever they bring.
 /// - **Updating, pinning and rolling back** work as for [`BinaryAgentInstaller`]: a new version
 ///   is installed beside the current one, the previous one is kept, and older ones are pruned
 ///   once no session uses them.
+/// - **Choosing a version.** npm keeps every version published, so
+///   [`InstallRequest::InstallVersion`] installs any of them, not only the registry's latest, and
+///   pins the agent to it. An agent module that uses this installer can set
+///   [`AgentCapabilities::supports_version_choice`].
 /// - **Starting.** [`NpmAgentInstaller::launch`] runs the package's entry point (its `bin`) with
 ///   Node.js directly, not through `npx`.
 ///
@@ -163,6 +166,7 @@ impl NpmAgentSpec {
 /// [`Capability::Storage`], and [`Capability::network`] for [`REGISTRY_HOST`],
 /// [`NODE_DIST_HOST`] and [`NPM_REGISTRY_HOST`]. pnpm downloads the packages itself.
 ///
+/// [`AgentCapabilities::supports_version_choice`]: factory_module_api::agent::AgentCapabilities::supports_version_choice
 /// [`BinaryAgentInstaller`]: super::BinaryAgentInstaller
 /// [`Capability::Process`]: factory_module_api::Capability::Process
 /// [`Capability::Storage`]: factory_module_api::Capability::Storage
@@ -217,16 +221,6 @@ impl NpmAgentInstaller {
 
     pub fn store(&self) -> &VersionStore {
         &self.store
-    }
-
-    /// When installing again can work, after an install failed because a release was too new
-    /// (seconds since the Unix epoch). Nothing retries by itself: the next install or update people
-    /// start after then can work, and until one does, the version already installed keeps running.
-    pub fn retry_after_unix(&self) -> Option<u64> {
-        lock(&self.activity)
-            .failure
-            .as_ref()
-            .and_then(|failure| failure.retry_after_unix)
     }
 
     /// The agent's install status, for [`AgentStatus::install`]. Uses the registry copy the
@@ -342,14 +336,21 @@ impl NpmAgentInstaller {
     }
 
     /// Carries out an [`InstallRequest`], for [`AgentProvider::install_or_update`], and returns
-    /// the new status. Requests mean what they do for [`BinaryAgentInstaller`]. Switching to a
-    /// version that's already installed also gets the Node.js it runs on, if that's Bruk's copy
-    /// and it isn't here.
+    /// the new status.
+    ///
+    /// - `InstallOrUpdate` installs the registry's latest version, or switches to it when it is
+    ///   already here. A pinned agent stays on its pinned version, which is installed again if it
+    ///   has gone.
+    /// - `InstallVersion` installs or switches to that version, whichever one npm has, and pins
+    ///   the agent to it. When it fails, the version installed and any pin stay as they were.
+    /// - `CheckForUpdate` fetches the registry, so the status shows any update.
+    ///
+    /// Switching to a version that's already installed also gets the Node.js it runs on, if
+    /// that's Bruk's copy and it isn't here.
     ///
     /// One install runs at a time; a second call waits for the first.
     ///
     /// [`AgentProvider::install_or_update`]: factory_module_api::agent::AgentProvider::install_or_update
-    /// [`BinaryAgentInstaller`]: super::BinaryAgentInstaller
     pub fn install_or_update(
         &self,
         ctx: &ModuleContext,
@@ -537,17 +538,16 @@ impl NpmAgentInstaller {
         cancel: &CancelToken,
     ) -> Result<(), InstallError> {
         let state = self.store.load(ctx)?;
-        let (wanted, move_pin) = match request {
+        // A version people choose is one to stay on, so it's pinned once it's installed.
+        let (wanted, pin) = match request {
             InstallRequest::InstallOrUpdate => (state.pinned.clone(), false),
-            InstallRequest::InstallVersion { version } => {
-                (Some(version.clone()), state.pinned.is_some())
-            }
+            InstallRequest::InstallVersion { version } => (Some(self.exact(version)?), true),
             _ => return Err(ModuleError::unsupported("this kind of install request").into()),
         };
         if let Some(version) = &wanted
             && state.is_installed(version)
         {
-            return self.switch_to(ctx, version, move_pin, progress, cancel);
+            return self.switch_to(ctx, version, pin, progress, cancel);
         }
 
         progress.report(ProgressReport::indeterminate(REGISTRY_PHASE));
@@ -555,40 +555,35 @@ impl NpmAgentInstaller {
         let agent = self.entry(&snapshot)?;
         let version = wanted.unwrap_or_else(|| agent.version.clone());
         if state.is_installed(&version) {
-            return self.switch_to(ctx, &version, move_pin, progress, cancel);
+            return self.switch_to(ctx, &version, pin, progress, cancel);
         }
-        if version != agent.version {
-            return Err(InstallError::VersionUnavailable {
-                source_name: self.registry.source_name().to_owned(),
-                name: self.spec.name.clone(),
-                requested: version,
-                latest: agent.version.clone(),
-            });
-        }
-        // Remembered for the status, so the agent shows as failed (with Retry) rather than as
-        // never installed, and for when to try again.
-        if let Err(err) = self.install_package(ctx, agent, progress, cancel) {
-            if err != InstallError::Cancelled {
-                let retry_after_unix = match &err {
-                    InstallError::TooNew {
-                        available_after_unix,
-                        ..
-                    } => *available_after_unix,
-                    _ => None,
-                };
+        if let Err(err) = self.install_package(ctx, agent, &version, progress, cancel) {
+            // Remembered for the status, so the agent shows as failed (with Retry) rather than as
+            // never installed. Not for a version people chose: Retry would install another one.
+            if !pin && err != InstallError::Cancelled {
                 lock(&self.activity).failure = Some(Failure {
                     version,
                     message: err.to_string(),
                     retryable: err.is_retryable(),
-                    retry_after_unix,
                 });
             }
             return Err(err);
         }
-        if move_pin {
+        if pin {
             self.store.pin(ctx, Some(&version))?;
         }
         Ok(())
+    }
+
+    /// `version` as npm writes it, when it's one whole version. pnpm would take a range or a tag
+    /// too, and install whichever version that means today.
+    fn exact(&self, version: &str) -> Result<String, InstallError> {
+        Version::parse(version)
+            .map(|version| version.to_string())
+            .ok_or_else(|| InstallError::InexactVersion {
+                name: self.spec.name.clone(),
+                requested: version.trim().to_owned(),
+            })
     }
 
     /// Makes an installed version current, and gets the Node.js it runs on if that's Bruk's
@@ -614,19 +609,24 @@ impl NpmAgentInstaller {
         Ok(())
     }
 
+    /// Installs `version` of `agent`'s package, which needn't be the one the registry lists. The
+    /// registry gives only its latest version's arguments and environment, so others get those.
     fn install_package(
         &self,
         ctx: &ModuleContext,
         agent: &RegistryAgent,
+        version: &str,
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<(), InstallError> {
         let name = &self.spec.name;
-        let package = self.package(agent)?;
-        let version = &agent.version;
+        let package = Package {
+            version: version.to_owned(),
+            ..self.package(agent)?
+        };
         check_version(version).map_err(|err| self.invalid(err.to_string()))?;
         let label = format!("{name} {version}");
-        lock(&self.activity).installing = Some((version.clone(), None));
+        lock(&self.activity).installing = Some((version.to_owned(), None));
         let tracked = Tracked {
             activity: &self.activity,
             inner: progress,
@@ -774,13 +774,6 @@ impl NpmAgentInstaller {
         }
         Err(match classify_failure(&output) {
             PnpmFailure::Engine(detail) => Attempt::Engine(detail),
-            PnpmFailure::TooNew {
-                available_after_unix,
-            } => Attempt::Failed(InstallError::TooNew {
-                name: self.spec.name.clone(),
-                version: package.version.clone(),
-                available_after_unix,
-            }),
             PnpmFailure::Other { message, retryable } => {
                 Attempt::Failed(InstallError::PackageManager {
                     name: label,

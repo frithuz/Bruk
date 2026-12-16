@@ -101,6 +101,8 @@ struct FakeState {
     /// through Amazon Bedrock): the status says so ([`CLOUD_FIX`]).
     cloud_sign_in: bool,
     finish_install: bool,
+    /// Any published version can be installed, as npm's can for Codex. `9.9.9` isn't one.
+    version_choice: bool,
     /// What an install says it's doing, in place of downloading the agent.
     install_phase: Option<String>,
     finish_sign_in: bool,
@@ -464,6 +466,7 @@ impl AgentProvider for FakeAgent {
     fn descriptor(&self) -> AgentDescriptor {
         let (id, name) = self.0.agent();
         let shared_machine_wide = self.0.state().shared_machine_wide;
+        let version_choice = self.0.state().version_choice;
         AgentDescriptor::new(AgentProviderId::from_static(id), name, &name[..2])
             .with_description(format!("A fake {name} for UI tests."))
             .with_capabilities(
@@ -472,6 +475,7 @@ impl AgentProvider for FakeAgent {
                     // Antigravity's login is shared machine-wide, whatever its status can tell.
                     .with_machine_wide_login(shared_machine_wide)
                     .with_version_pinning(true)
+                    .with_version_choice(version_choice)
                     .with_rollback(true)
                     .with_mcp_stdio(true)
                     // Claude and Codex run commands in a sandbox of their own; Antigravity doesn't.
@@ -672,10 +676,19 @@ impl AgentProvider for FakeAgent {
         {
             let mut state = self.0.state();
             state.finish_install = false;
-            let target = state
-                .available_update
-                .take()
-                .unwrap_or_else(|| "1.2.0".to_owned());
+            let target = if let InstallRequest::InstallVersion { version } = request {
+                if version == "9.9.9" {
+                    return Err(ModuleError::other("Claude 9.9.9 isn't published"));
+                }
+                state.available_update = Some("1.3.0".to_owned());
+                state.pinned = Some(version.clone());
+                version
+            } else {
+                state
+                    .available_update
+                    .take()
+                    .unwrap_or_else(|| "1.2.0".to_owned())
+            };
             state.rollback = state.installed.replace(target);
         }
         Ok(self.0.install_status())
@@ -1611,6 +1624,12 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
     ] {
         assert!(app.shows(shown), "the page doesn't show {shown:?}");
     }
+    // Its module can't install whichever version people name.
+    assert!(
+        !app.screen()
+            .matches("id:prefs-claude-module-version")
+            .unwrap()
+    );
 
     // Installing shows its progress, and can be cancelled.
     press_for(
@@ -1675,6 +1694,61 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
     app.choose_alert("Go Back to 1.2.0");
     app.wait_for_within("1.2.0 (kept at this version)", WAIT)
         .unwrap();
+}
+
+#[test]
+fn a_version_typed_on_the_page_is_installed_and_kept() {
+    const VERSION: &str = "id:prefs-claude-module-version";
+    const INSTALL: &str = "id:prefs-claude-module-install-version";
+    const PROGRESS: &str = "id:prefs-claude-module-install-progress";
+    let fake = Fake::default();
+    fake.state().version_choice = true;
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+
+    // Offered beside the latest before the first install. One that isn't published says so, and
+    // both are still offered.
+    app.wait_for_within("id:prefs-claude-module-install-button", WAIT)
+        .unwrap();
+    app.type_text(VERSION, "9.9.9").unwrap();
+    press_for(&mut app, INSTALL, PROGRESS);
+    fake.state().finish_install = true;
+    app.wait_for_within("Claude 9.9.9 isn't published", WAIT)
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:prefs-claude-module-install-button")
+            .unwrap()
+    );
+    assert!(fake.state().installed.is_none());
+
+    app.type_text(VERSION, "1.1.0").unwrap();
+    press_for(&mut app, INSTALL, PROGRESS);
+    fake.state().finish_install = true;
+    app.wait_for_within(
+        "Claude 1.1.0 is installed. Bruk keeps it there until you let it update.",
+        WAIT,
+    )
+    .unwrap();
+    app.wait_for_within("1.1.0 (kept at this version)", WAIT)
+        .unwrap();
+    assert!(!app.shows("Claude 9.9.9 isn't published"));
+    assert!(!app.shows("Update to 1.3.0"));
+
+    // Over the one that's installed and kept, too.
+    app.type_text(VERSION, "1.0.0").unwrap();
+    press_for(&mut app, INSTALL, PROGRESS);
+    fake.state().finish_install = true;
+    app.wait_for_within("1.0.0 (kept at this version)", WAIT)
+        .unwrap();
+
+    press_for(
+        &mut app,
+        "id:prefs-claude-module-unpin",
+        "id:prefs-claude-module-update",
+    );
+    assert!(app.shows("Update to 1.3.0"));
 }
 
 #[test]

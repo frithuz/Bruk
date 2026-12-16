@@ -5,7 +5,7 @@ use factory_module_api::{
     services::{HttpError, ProcessError, StorageError},
 };
 
-use crate::{archive::UnpackError, fsutil::describe_time, registry::RegistryError};
+use crate::{archive::UnpackError, registry::RegistryError};
 
 /// Why installing, pinning or rolling back an agent failed. [`InstallError::is_retryable`] says
 /// whether trying again might work.
@@ -33,6 +33,12 @@ pub enum InstallError {
         requested: String,
         latest: String,
     },
+    /// What was asked for isn't one whole version: a range, a tag or part of a version, which npm
+    /// would turn into some version of its own choosing.
+    #[error(
+        "`{requested}` isn't an exact version of {name}. Give the whole version, such as 1.2.3."
+    )]
+    InexactVersion { name: String, requested: String },
     #[error("{name} {version} isn't installed")]
     VersionNotInstalled { name: String, version: String },
     #[error("there's no earlier version of {name} to roll back to")]
@@ -59,18 +65,6 @@ pub enum InstallError {
         reference: String,
         expected: String,
         actual: String,
-    },
-    /// The release, or a package it brings, came out less than a day ago: Bruk installs only
-    /// what has been published for at least a day.
-    #[error(
-        "{name} {version}, or something it needs, came out less than a day ago. Bruk waits a day before installing a release, so {name} {version} will be available {}",
-        available(.available_after_unix)
-    )]
-    TooNew {
-        name: String,
-        version: String,
-        /// When everything it needs will be a day old, if pnpm said when each was published.
-        available_after_unix: Option<u64>,
     },
     /// A package's `engines` don't accept the Node.js it would run on.
     #[error("{name} {version} doesn't accept Node.js {node_version}: {detail}")]
@@ -125,7 +119,6 @@ impl InstallError {
             Self::Registry(_)
             | Self::ChecksumMismatch { .. }
             | Self::VerificationFailed { .. }
-            | Self::TooNew { .. }
             | Self::Cancelled => true,
             Self::PackageManager { retryable, .. } | Self::Runtime { retryable, .. } => *retryable,
             Self::Download { error, .. } => match error {
@@ -147,13 +140,6 @@ impl InstallError {
             ),
             _ => false,
         }
-    }
-}
-
-fn available(after: &Option<u64>) -> String {
-    match after {
-        Some(after) => format!("after {}.", describe_time(*after)),
-        None => "within a day.".to_owned(),
     }
 }
 
@@ -244,39 +230,6 @@ mod tests {
                 reason: "no storage".into()
             }))
             .is_retryable()
-        );
-    }
-
-    #[test]
-    fn releases_too_new_to_install_say_when_they_will_be() {
-        let soon = InstallError::TooNew {
-            name: "Codex".into(),
-            version: "2.13.0".into(),
-            available_after_unix: Some(1_795_688_606),
-        };
-        assert!(soon.is_retryable());
-        let message = soon.to_string();
-        assert!(
-            message
-                .starts_with("Codex 2.13.0, or something it needs, came out less than a day ago."),
-            "{message}"
-        );
-        assert!(
-            message.ends_with(&format!(
-                "Codex 2.13.0 will be available after {}.",
-                describe_time(1_795_688_606)
-            )),
-            "{message}"
-        );
-        let unknown = InstallError::TooNew {
-            name: "Codex".into(),
-            version: "2.13.0".into(),
-            available_after_unix: None,
-        };
-        assert!(
-            unknown
-                .to_string()
-                .ends_with("will be available within a day.")
         );
         assert!(
             !InstallError::UnsupportedNode {

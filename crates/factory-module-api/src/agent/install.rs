@@ -122,7 +122,9 @@ impl InstallStatus {
 pub enum InstallRequest {
     /// Install the latest version, or update to it (unless pinned).
     InstallOrUpdate,
-    /// Install exactly this version.
+    /// Install exactly this version. With
+    /// [`AgentCapabilities::supports_version_choice`](super::AgentCapabilities::supports_version_choice),
+    /// it can be any version published, and the agent is pinned to it.
     InstallVersion { version: String },
     /// Only find out whether an update is available, and report it in
     /// [`InstallStatus::Installed::available_update`].

@@ -472,7 +472,7 @@ fn pnpm_that_doesnt_match_its_integrity_isnt_installed() {
 }
 
 #[test]
-fn installs_get_brukss_store_no_new_releases_and_the_node_version_with_engine_strict() {
+fn installs_get_brukss_store_no_release_wait_and_the_node_version_with_engine_strict() {
     let dir = tempfile::tempdir().unwrap();
     let host = host(dir.path());
     let settings = toolchain()
@@ -489,7 +489,7 @@ fn installs_get_brukss_store_no_new_releases_and_the_node_version_with_engine_st
         [
             "pmOnFail: ignore".to_owned(),
             format!("storeDir: \"{}\"", store.display()),
-            "minimumReleaseAge: 1440".to_owned(),
+            "minimumReleaseAge: 0".to_owned(),
             "nodeVersion: \"22.11.0\"".to_owned(),
             "engineStrict: true".to_owned(),
         ]

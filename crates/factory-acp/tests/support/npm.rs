@@ -285,8 +285,12 @@ pub enum PnpmBehaviour {
         codex: &'static str,
         min_node_major: u64,
     },
-    /// Refuses with ERR_PNPM_NO_MATURE_MATCHING_VERSION: the adapter was published then.
-    TooNew { published_unix: u64 },
+    /// Installs as `Install` does, the adapter having been published this many minutes ago: a
+    /// longer `minimumReleaseAge` refuses it, as does leaving it out, which means a day.
+    Fresh {
+        codex: &'static str,
+        minutes_ago: u64,
+    },
     /// Fails with this output.
     Fail(&'static str),
 }
@@ -361,14 +365,25 @@ pub fn fake_pnpm_install(host: &TestHost, behaviour: PnpmBehaviour) -> FakePnpm 
                     ProcessOutput::ok("Packages: +25\nDone in 1.9s using pnpm v12.21.0\n")
                 }
             }
-            PnpmBehaviour::TooNew { published_unix } => ProcessOutput::new(
-                ProcessExit::exited(1),
-                format!(
-                    "Error: ERR_PNPM_NO_MATURE_MATCHING_VERSION\n\n  × installing dependencies\n  ╰─▶ 1 versions do not meet the minimumReleaseAge constraint:\n        {ADAPTER}@{version} was published at {}, within the minimumReleaseAge cutoff\n",
-                    timestamp(published_unix)
-                ),
-                "",
-            ),
+            PnpmBehaviour::Fresh { codex, minutes_ago } => {
+                let minimum: u64 = workspace
+                    .lines()
+                    .find_map(|line| line.strip_prefix("minimumReleaseAge: "))
+                    .map_or(1440, |minutes| minutes.parse().unwrap());
+                if minutes_ago < minimum {
+                    ProcessOutput::new(
+                        ProcessExit::exited(1),
+                        format!(
+                            "Error: ERR_PNPM_NO_MATURE_MATCHING_VERSION\n\n  × installing dependencies\n  ╰─▶ 1 versions do not meet the minimumReleaseAge constraint:\n        {ADAPTER}@{version} was published at {}, within the minimumReleaseAge cutoff\n",
+                            timestamp(now() - minutes_ago * 60)
+                        ),
+                        "",
+                    )
+                } else {
+                    lay_out(&dir, &version, codex);
+                    ProcessOutput::ok("Packages: +25\nDone in 1.9s using pnpm v12.21.0\n")
+                }
+            }
             PnpmBehaviour::Fail(output) => {
                 ProcessOutput::new(ProcessExit::exited(1), output, "")
             }

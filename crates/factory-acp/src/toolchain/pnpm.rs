@@ -24,8 +24,10 @@ use crate::{
 /// itself installs packages from whatever registry `~/.npmrc` names.
 pub const NPM_REGISTRY_HOST: &str = "registry.npmjs.org";
 
-/// How long a release has to have been out before Bruk installs it, in minutes: a day.
-pub const MINIMUM_RELEASE_AGE_MINUTES: u64 = 1440;
+/// How long a pnpm release has to have been out before Bruk downloads it as its own copy, in
+/// minutes: a day. An older pnpm does just as well meanwhile. The packages pnpm installs don't
+/// wait ([`workspace_settings`]).
+const MINIMUM_RELEASE_AGE_MINUTES: u64 = 1440;
 
 /// The folder in the module's cache folder for pnpm: `home/` (`PNPM_CONFIG_HOME`) and
 /// `store/` (`storeDir`).
@@ -251,7 +253,9 @@ pub(super) fn pnpm_command(
 }
 
 /// The `pnpm-workspace.yaml` for an install folder: Bruk's own store, no package-manager
-/// switching, nothing published in the last day, and `node_version`'s `engines` enforced.
+/// switching, releases installed however new they are, and `node_version`'s `engines` enforced.
+///
+/// `minimumReleaseAge` is written although it's 0: without it, pnpm 12 applies a day of its own.
 pub(super) fn workspace_settings(
     ctx: &ModuleContext,
     node_version: &str,
@@ -263,7 +267,7 @@ pub(super) fn workspace_settings(
         "# Written by Bruk for this install. Bruk ignores changes to it.\n\
          pmOnFail: ignore\n\
          storeDir: {}\n\
-         minimumReleaseAge: {MINIMUM_RELEASE_AGE_MINUTES}\n\
+         minimumReleaseAge: 0\n\
          nodeVersion: {}\n\
          engineStrict: true\n",
         quote(&store.display().to_string()),
@@ -276,11 +280,6 @@ pub(super) fn workspace_settings(
 pub(crate) enum PnpmFailure {
     /// `ERR_PNPM_UNSUPPORTED_ENGINE`: a package's `engines` don't accept the Node.js version.
     Engine(String),
-    /// `ERR_PNPM_NO_MATURE_MATCHING_VERSION`: something was published less than a day ago. When
-    /// it all will be a day old, if pnpm said when each package was published.
-    TooNew {
-        available_after_unix: Option<u64>,
-    },
     Other {
         message: String,
         retryable: bool,
@@ -301,12 +300,6 @@ pub(crate) fn classify_failure(output: &ProcessOutput) -> PnpmFailure {
     let text = format!("{}\n{}", output.stdout, output.stderr);
     if text.contains("ERR_PNPM_UNSUPPORTED_ENGINE") {
         return PnpmFailure::Engine(summary(&text, "ERR_PNPM_UNSUPPORTED_ENGINE"));
-    }
-    if text.contains("ERR_PNPM_NO_MATURE_MATCHING_VERSION") {
-        return PnpmFailure::TooNew {
-            available_after_unix: latest_publication(&text)
-                .map(|published| published + MINIMUM_RELEASE_AGE_MINUTES * 60),
-        };
     }
     let code = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -366,25 +359,6 @@ fn shorten(message: &str) -> String {
     format!("{cut}…")
 }
 
-/// The latest "was published at <time>" in pnpm's list of packages too new to install. pnpm
-/// wraps its lines, sometimes inside a timestamp, so whitespace is dropped before reading.
-fn latest_publication(text: &str) -> Option<u64> {
-    const MARKER: &str = "publishedat";
-    let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    squeezed
-        .match_indices(MARKER)
-        .filter_map(|(at, _)| {
-            let rest = &squeezed[at + MARKER.len()..];
-            let end = rest
-                .find(|c: char| {
-                    !(c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | 'T' | 'Z' | '+'))
-                })
-                .unwrap_or(rest.len());
-            parse_timestamp(&rest[..end])
-        })
-        .max()
-}
-
 #[cfg(test)]
 mod tests {
     use factory_module_api::services::ProcessExit;
@@ -405,27 +379,6 @@ mod tests {
             PnpmFailure::Engine(
                 "Unsupported engine for bundle-name@4.1.1: wanted: {\"node\":\">=18\"} (current: {\"node\":\"14.0.0\"})".into()
             )
-        );
-    }
-
-    #[test]
-    fn releases_too_new_say_when_the_last_one_matures() {
-        // As pnpm 12.21 prints it, wrapped at 80 columns.
-        let output = failed(
-            "Progress: resolved 0, reused 0, downloaded 1, added 0\nError: ERR_PNPM_NO_MATURE_MATCHING_VERSION\n\n  × installing dependencies\n  ╰─▶ 2 versions do not meet the minimumReleaseAge constraint:\n        @agentclientprotocol/codex-acp@2.13.0 was published at 2026-11-\n      29T10:23:26.599Z, within the minimumReleaseAge cutoff (2026-11-\n      28T12:00:00.000Z)\n        @openai/codex@0.173.0 was published at 2026-11-28T20:09:39.503Z,\n      within the minimumReleaseAge cutoff (2026-11-28T12:00:00.000Z)\n  help: Run the install interactively to approve these picks, add them to\n        minimumReleaseAgeExclude in pnpm-workspace.yaml, or wait for the\n        packages to mature.\n",
-        );
-        let published = parse_timestamp("2026-11-29T10:23:26.599Z").unwrap();
-        assert_eq!(
-            classify_failure(&output),
-            PnpmFailure::TooNew {
-                available_after_unix: Some(published + 86_400)
-            }
-        );
-        assert_eq!(
-            classify_failure(&failed("Error: ERR_PNPM_NO_MATURE_MATCHING_VERSION\n")),
-            PnpmFailure::TooNew {
-                available_after_unix: None
-            }
         );
     }
 

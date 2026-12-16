@@ -35,6 +35,8 @@ use nsh_core::prelude::*;
 pub struct AgentModulePageUi {
     form: SettingsFormState,
     api_keys: Signal<BTreeMap<String, String>>,
+    /// The version typed to install, by agent.
+    versions: Signal<BTreeMap<String, String>>,
 }
 
 impl AgentModulePageUi {
@@ -42,6 +44,7 @@ impl AgentModulePageUi {
         Self {
             form: SettingsFormState::new(),
             api_keys: signal(BTreeMap::new()),
+            versions: signal(BTreeMap::new()),
         }
     }
 }
@@ -208,7 +211,7 @@ fn page_body(provider: &AgentProviderId, ui: AgentModulePageUi) -> AnyElement {
         }))
         .child(dynamic({
             let provider = provider.clone();
-            move || install.with(|shown| install_card(&provider, shown))
+            move || install.with(|shown| install_card(&provider, shown, ui))
         }))
         .child(dynamic({
             let provider = provider.clone();
@@ -353,8 +356,16 @@ impl InstallShown {
     }
 }
 
-fn install_card(provider: &AgentProviderId, shown: &InstallShown) -> View {
+fn install_card(provider: &AgentProviderId, shown: &InstallShown, ui: AgentModulePageUi) -> View {
     let (capabilities, name) = (&shown.capabilities, shown.name.as_str());
+    let with_version_choice = |card: View| {
+        if capabilities.supports_version_choice {
+            card.child(card_divider())
+                .child(version_choice(provider, name, ui))
+        } else {
+            card
+        }
+    };
     let card = card("Installation")
         .test_id(&id(provider, "install"))
         .child(card_divider());
@@ -372,9 +383,10 @@ fn install_card(provider: &AgentProviderId, shown: &InstallShown) -> View {
         InstallStatus::NotInstalled { download_preview } => {
             let card = card.child(value_row("Status", "Not installed".to_owned(), false));
             match download_preview {
-                Some(preview) => card
-                    .child(card_divider())
-                    .child(download_consent(provider, preview, name)),
+                Some(preview) => with_version_choice(
+                    card.child(card_divider())
+                        .child(download_consent(provider, preview, name)),
+                ),
                 None => card.child(card_divider()).child(muted_row(&format!(
                     "Bruk can\u{2019}t install {name} itself. Install it, then check again."
                 ))),
@@ -414,7 +426,7 @@ fn install_card(provider: &AgentProviderId, shown: &InstallShown) -> View {
                     .child(card_divider())
                     .child(value_row("Source", detail.clone(), false));
             }
-            card.child(card_divider()).child(installed_actions(
+            with_version_choice(card.child(card_divider()).child(installed_actions(
                 provider,
                 capabilities,
                 name,
@@ -422,7 +434,7 @@ fn install_card(provider: &AgentProviderId, shown: &InstallShown) -> View {
                 available_update.as_deref(),
                 pinned_version.as_deref(),
                 rollback_version.as_deref(),
-            ))
+            )))
         }
         InstallStatus::Error {
             message,
@@ -460,7 +472,7 @@ fn install_card(provider: &AgentProviderId, shown: &InstallShown) -> View {
                     ),
                 );
             }
-            card
+            with_version_choice(card)
         }
         _ => card.child(muted_row("Bruk doesn\u{2019}t know this install state.")),
     }
@@ -535,6 +547,81 @@ fn download_consent(
             ),
         )
         .into_element()
+}
+
+/// A box to type a version in, to install it and keep the agent there.
+fn version_choice(provider: &AgentProviderId, name: &str, ui: AgentModulePageUi) -> View {
+    let versions = ui.versions;
+    let agent = provider.as_str().to_owned();
+    let typed = move || {
+        versions
+            .with(|versions| versions.get(&agent).cloned())
+            .unwrap_or_default()
+    };
+    let install = {
+        let provider = provider.clone();
+        move || {
+            let version = versions
+                .with_untracked(|versions| versions.get(provider.as_str()).cloned())
+                .unwrap_or_default();
+            if version.trim().is_empty() {
+                return;
+            }
+            versions.update(|versions| {
+                versions.remove(provider.as_str());
+            });
+            store::install_agent_module(&provider, InstallRequest::InstallVersion { version });
+        }
+    };
+    let press = install.clone();
+    let blank = {
+        let typed = typed.clone();
+        move || typed().trim().is_empty()
+    };
+    let changed = provider.as_str().to_owned();
+    view()
+        .px(px(16.0))
+        .py(px(11.0))
+        .gap(px(8.0))
+        .child(
+            text(format!(
+                "To use another version, enter its number. Bruk keeps {name} there until you let it update."
+            ))
+            .text_size(px(12.5))
+            .text_color(palette::text_secondary()),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    input(format!("{name} version to install"))
+                        .test_id(&id(provider, "version"))
+                        .value(typed)
+                        .on_change(move |text: &str| {
+                            versions.update(|versions| {
+                                versions.insert(changed.clone(), text.to_owned());
+                            })
+                        })
+                        .on_submit(move |_: &str| install())
+                        .placeholder("Version")
+                        .w(px(140.0))
+                        .px(px(9.0))
+                        .py(px(6.0))
+                        .border_1()
+                        .border_color(palette::border_color())
+                        .bg(palette::card_inset_bg())
+                        .rounded(px(7.0))
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    secondary_button("Install This Version".to_owned(), press)
+                        .test_id(&id(provider, "install-version"))
+                        .disabled(blank),
+                ),
+        )
 }
 
 fn install_progress(

@@ -5,6 +5,25 @@ with pnpm and runs it with Node.js: your own Node.js 22+ and pnpm 12 when they'r
 otherwise private copies from nodejs.org and the npm registry. Codex keeps its configuration and
 sessions in a private Codex home in the module's data folder.
 
+## Choosing a version
+
+**Download and Install** and **Update to** get the latest version the ACP Registry lists, even one
+that has only just come out.
+
+To use another version, for example when a new one gives you trouble:
+
+1. Open Settings › Providers › Codex. You can do this before the first install too.
+2. Enter the whole version number, such as `2.12.1`. A range or a name like `latest` isn't accepted.
+3. Choose **Install This Version**.
+
+Bruk installs it and keeps Codex there until you choose **Let It Update**. If it can't be installed,
+the page says why, and the version you had stays as it was. The other buttons work as they do for
+[every agent](README.md#updating).
+
+The number is the version of the Codex adapter, not of the Codex CLI. npm lists
+[every version of the adapter](https://www.npmjs.com/package/@agentclientprotocol/codex-acp?activeTab=versions).
+Each brings a Codex CLI that suits it, and the page shows the two you have under **Installed**.
+
 ## Signing in
 
 Bruk and named Bruk Dev profiles can link to the same Codex CLI login. Each keeps its own

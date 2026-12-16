@@ -441,7 +441,6 @@ impl BinaryAgentInstaller {
                     version,
                     message: err.to_string(),
                     retryable: err.is_retryable(),
-                    retry_after_unix: None,
                 });
             }
             return Err(err);

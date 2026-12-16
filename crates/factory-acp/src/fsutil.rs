@@ -56,19 +56,6 @@ pub(crate) fn parse_timestamp(text: &str) -> Option<u64> {
     u64::try_from(time.timestamp()).ok()
 }
 
-/// A moment for people, in the Mac's time zone (`"30 November 2026 at 10:23"`).
-pub(crate) fn describe_time(unix: u64) -> String {
-    use chrono::TimeZone;
-
-    i64::try_from(unix)
-        .ok()
-        .and_then(|secs| chrono::Local.timestamp_opt(secs, 0).single())
-        .map_or_else(
-            || format!("{unix} seconds after 1970"),
-            |time| time.format("%-d %B %Y at %H:%M").to_string(),
-        )
-}
-
 /// Writes `bytes` to a temporary file beside `path` and renames it into place, so readers see
 /// either the old contents or the new ones.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {

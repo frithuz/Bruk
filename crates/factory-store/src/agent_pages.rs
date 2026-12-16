@@ -1218,6 +1218,7 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
         return;
     }
     let checking = matches!(request, InstallRequest::CheckForUpdate);
+    let chosen = matches!(request, InstallRequest::InstallVersion { .. });
     update_page(provider, |page| {
         page.install = Some(InstallActivity {
             checking,
@@ -1282,6 +1283,10 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
                 match result {
                     Ok(install) => {
                         page.feedback = Some(match (&install, checking) {
+                            // Any newer version is held back, which the page says above.
+                            (InstallStatus::Installed { version, .. }, _) if chosen => format!(
+                                "{name} {version} is installed. Bruk keeps it there until you let it update."
+                            ),
                             (
                                 InstallStatus::Installed {
                                     available_update: Some(update),

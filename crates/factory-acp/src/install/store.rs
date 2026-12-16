@@ -287,7 +287,9 @@ impl VersionStore {
     }
 
     /// Moves a staged version into place as `versions/<version>/`, records it, makes it current
-    /// (unless the agent is pinned to another version), and prunes.
+    /// (unless the agent is pinned to another version), and prunes. The version itself stays even
+    /// when a pin keeps it from being current, so [`VersionStore::pin`] can move the pin to it;
+    /// the next change prunes it otherwise.
     pub fn commit(
         &self,
         ctx: &ModuleContext,
@@ -316,6 +318,7 @@ impl VersionStore {
         state.versions.insert(version.clone(), installed);
         state.make_current(&version);
         self.save(ctx, &state)?;
+        let _kept = self.lease(&version);
         self.prune_locked(ctx, &mut state)?;
         Ok(state)
     }

@@ -39,11 +39,17 @@ InstallStatus::NotInstalled {
 
 `install_or_update` gets an `InstallRequest` (install or update to the latest, install an exact
 version, or only check for an update) and returns the new `InstallStatus`. Bruk calls it only when
-people press *Download and Install*, *Update to* a version, *Check for Updates* or *Try Again* on
-the agent's page, so nothing installs or updates by itself, and Cancel fires its token. Report
-progress as you go; Bruk throttles what it shows. A module that keeps earlier versions in
-`data_dir` can also offer `pin_version` and `rollback_version` (and sets
+people press *Download and Install*, *Update to* a version, *Install This Version*, *Check for
+Updates* or *Try Again* on the agent's page, so nothing installs or updates by itself, and Cancel
+fires its token. Report progress as you go; Bruk throttles what it shows. A module that keeps earlier
+versions in `data_dir` can also offer `pin_version` and `rollback_version` (and sets
 `supports_version_pinning` and `supports_rollback`).
+
+A module that can install any version published, not only the latest, can set
+`supports_version_choice`. The page then has a box to type a version in, before the first install too,
+and *Install This Version* sends what was typed as `InstallRequest::InstallVersion`. Check it,
+install that version and pin the agent to it. If that fails, return an error that says why, and
+leave the installed version and any pin as they were.
 
 ## Agents from the ACP Registry
 
@@ -150,7 +156,7 @@ if let Some(outcome) = installer.invoke_setting_action(ctx, action_id) {
 - **Every pnpm** Bruk runs, its own or the user's, gets `PNPM_CONFIG_HOME` in the module's cache
   folder (so the user's global `config.yaml` and `auth.ini` aren't read), no `pnpm_config_*` or
   `npm_config_*` variables, and `--ignore-scripts`. The install folder's `pnpm-workspace.yaml`
-  sets `pmOnFail: ignore`, Bruk's own `storeDir`, `minimumReleaseAge: 1440` and the Node.js
+  sets `pmOnFail: ignore`, Bruk's own `storeDir`, `minimumReleaseAge: 0` and the Node.js
   version as `nodeVersion` with `engineStrict: true`. `~/.npmrc` still applies, so private
   registries and proxies keep working. `ProcessSpec::with_env_keep` is what keeps
   `PNPM_CONFIG_HOME` while the `pnpm_config_` prefix goes.
@@ -159,13 +165,16 @@ if let Some(outcome) = installer.invoke_setting_action(ctx, action_id) {
 - **Installing** puts the registry's package, at the registry's version, in
   `<data>/versions/<version>/` with its `package.json`, `pnpm-workspace.yaml` and pnpm's lockfile.
   Updates, pinning, rollback and pruning work as for binary agents.
+- **Choosing a version**: `InstallVersion` installs any version of the registry's package on npm, not
+  only the one the registry lists, and pins the agent to it, so a module using this installer can
+  set `supports_version_choice`. It takes a whole version (`2.12.1`) and refuses a range or a tag.
+  The registry gives arguments and environment only for the version it lists, so the others start
+  with those too.
 - **`engines`**: when a package doesn't accept the user's Node.js, the install is tried again with
   Bruk's copy, and that version runs on Bruk's copy until the next update. The settings page says
   why.
-- **New releases**: pnpm installs nothing published in the last day, transitive dependencies
-  included. The install then fails with `InstallError::TooNew`, whose message says when the
-  release will be available; `retry_after_unix` says when to try again, and the version already
-  installed keeps running meanwhile.
+- **New releases** install as soon as the registry lists them, with whatever they depend on.
+  `minimumReleaseAge: 0` turns off the day pnpm 12 waits by default.
 - **Settings**: `settings_sections` shows the Node.js and pnpm in use (version and path), **Use
   mine** or **Use Bruk's copy** for each, **Re-detect**, and the installed adapter's and its
   components' versions (Codex's `@openai/codex`).

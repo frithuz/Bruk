@@ -97,6 +97,11 @@ pub struct AgentCapabilities {
     /// Since API 0.3.
     pub machine_wide_login: bool,
     pub supports_version_pinning: bool,
+    /// [`InstallRequest::InstallVersion`](super::InstallRequest::InstallVersion) takes any version
+    /// published, not only the latest or one already installed, and pins the agent to it. The
+    /// settings page then has a box to type one in. Optional: a host that doesn't know it ignores
+    /// it.
+    pub supports_version_choice: bool,
     pub supports_rollback: bool,
     pub prompt: PromptCapabilities,
 }
@@ -132,6 +137,7 @@ setters!(AgentCapabilities {
     with_sign_out(supports_sign_out): exact bool;
     with_machine_wide_login(machine_wide_login): exact bool;
     with_version_pinning(supports_version_pinning): exact bool;
+    with_version_choice(supports_version_choice): exact bool;
     with_rollback(supports_rollback): exact bool;
     with_prompt(prompt): exact PromptCapabilities;
 });

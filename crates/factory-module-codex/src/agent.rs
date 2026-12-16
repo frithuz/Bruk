@@ -245,6 +245,7 @@ impl AgentProvider for CodexAgent {
             .with_refusal_cancels_turn(true)
             .with_sign_out(true)
             .with_version_pinning(true)
+            .with_version_choice(true)
             .with_rollback(true)
             .with_prompt(
                 PromptCapabilities::new()

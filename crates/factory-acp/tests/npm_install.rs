@@ -1,7 +1,7 @@
 //! Installing an agent the registry distributes only on npm, through the module test host, as the
 //! Codex module does: the first-launch preview, pnpm installs with the user's Node.js and pnpm or
-//! Bruk's copies, Node.js `engines`, releases too new to install, updates side by side and
-//! rolling back, and starting the entry point with Node.js.
+//! Bruk's copies, Node.js `engines`, releases just out, updates side by side and rolling back,
+//! choosing a version, and starting the entry point with Node.js.
 
 mod support;
 
@@ -32,9 +32,10 @@ use support::{
 };
 
 const ESTIMATE: u64 = 160 * 1024 * 1024;
-/// When a release too new to install came out (2025-11-29 10:40 UTC). Nothing compares it with
-/// the clock, so it's a fixed time.
-const PUBLISHED: u64 = 1_764_412_800;
+const OFFLINE: &str =
+    "Error: ERR_PNPM_META_FETCH_FAIL\n  × request to the registry failed: ECONNRESET\n";
+/// As pnpm 12.28 prints it.
+const NOT_PUBLISHED: &str = "Error: ERR_PNPM_NO_MATCHING_VERSION\n\n  × installing dependencies\n  ╰─▶ Failed to resolve dependency tree: No matching version found for @agentclientprotocol/codex-acp@9.9.9 while fetching it from https://registry.npmjs.org/\n\n      Failed to resolve @agentclientprotocol/codex-acp@9.9.9\n  help: The latest release of @agentclientprotocol/codex-acp is \"2.16.1\".\n";
 const ENTRY: &str = "node_modules/@agentclientprotocol/codex-acp/dist/index.js";
 
 fn installer(toolchain: Arc<Toolchain>) -> NpmAgentInstaller {
@@ -54,6 +55,21 @@ fn install(
     installer.install_or_update(
         ctx,
         InstallRequest::InstallOrUpdate,
+        &NoProgress,
+        &CancelToken::new(),
+    )
+}
+
+fn install_version(
+    installer: &NpmAgentInstaller,
+    ctx: &ModuleContext,
+    version: &str,
+) -> Result<InstallStatus, ModuleError> {
+    installer.install_or_update(
+        ctx,
+        InstallRequest::InstallVersion {
+            version: version.to_owned(),
+        },
         &NoProgress,
         &CancelToken::new(),
     )
@@ -119,6 +135,22 @@ fn installed(status: &InstallStatus) -> (&str, Option<&str>, Option<&str>) {
             rollback_version.as_deref(),
             detail.as_deref(),
         ),
+        other => panic!("expected an installed agent, got {other:?}"),
+    }
+}
+
+fn pinned(status: &InstallStatus) -> Option<&str> {
+    match status {
+        InstallStatus::Installed { pinned_version, .. } => pinned_version.as_deref(),
+        other => panic!("expected an installed agent, got {other:?}"),
+    }
+}
+
+fn update(status: &InstallStatus) -> Option<&str> {
+    match status {
+        InstallStatus::Installed {
+            available_update, ..
+        } => available_update.as_deref(),
         other => panic!("expected an installed agent, got {other:?}"),
     }
 }
@@ -218,7 +250,7 @@ fn installs_with_the_users_node_and_pnpm_and_starts_the_entry_point_with_node() 
         run.workspace
     );
     assert!(run.workspace.contains("engineStrict: true\n"));
-    assert!(run.workspace.contains("minimumReleaseAge: 1440\n"));
+    assert!(run.workspace.contains("minimumReleaseAge: 0\n"));
     assert_eq!(run.manifest["dependencies"][ADAPTER], "2.12.1");
     assert_eq!(run.manifest["private"], true);
 
@@ -355,44 +387,35 @@ fn falls_back_to_brukss_node_when_a_package_doesnt_accept_the_users() {
 }
 
 #[test]
-fn a_release_too_new_to_install_says_when_it_will_be_available() {
+fn installs_and_updates_to_releases_that_have_only_just_come_out() {
     let dir = tempfile::tempdir().unwrap();
     let host = host(dir.path());
     let ctx = host.context();
     serve_codex(&host, "2.12.1");
     users_tools(&host, dir.path(), "22.11.0");
-    fake_pnpm_install(
+    let fake = fake_pnpm_install(
         &host,
-        PnpmBehaviour::TooNew {
-            published_unix: PUBLISHED,
+        PnpmBehaviour::Fresh {
+            codex: "0.172.0",
+            minutes_ago: 5,
         },
     );
     let installer = installer(toolchain());
+    let status = install(&installer, &ctx).unwrap();
+    assert_eq!(installed(&status).0, "2.12.1");
 
-    let err = install(&installer, &ctx).unwrap_err();
-    assert!(
-        err.to_string().contains("came out less than a day ago"),
-        "{err}"
-    );
-    assert_eq!(installer.retry_after_unix(), Some(PUBLISHED + 86_400));
-
-    let status = installer.status(&ctx);
-    let (message, retryable, usable) = error(&status);
-    assert!(retryable);
-    assert_eq!(usable, None);
-    assert!(
-        message.starts_with("Codex 2.12.1, or something it needs, came out less than a day ago. Bruk waits a day before installing a release, so Codex 2.12.1 will be available after "),
-        "{message}"
-    );
-    assert!(
-        versions_on_disk(&host).is_empty(),
-        "{:?}",
-        versions_on_disk(&host)
-    );
+    serve_codex(&host, "2.13.0");
+    fake.set(PnpmBehaviour::Fresh {
+        codex: "0.173.0",
+        minutes_ago: 0,
+    });
+    let status = install(&installer, &ctx).unwrap();
+    assert_eq!(installed(&status).0, "2.13.0");
+    assert_eq!((pinned(&status), update(&status)), (None, None));
 }
 
 #[test]
-fn keeps_running_the_installed_version_while_an_update_is_too_new() {
+fn keeps_running_the_installed_version_when_an_update_fails() {
     let dir = tempfile::tempdir().unwrap();
     let host = host(dir.path());
     let ctx = host.context();
@@ -403,19 +426,9 @@ fn keeps_running_the_installed_version_while_an_update_is_too_new() {
     install(&installer, &ctx).unwrap();
 
     serve_codex(&host, "2.13.0");
-    fake.set(PnpmBehaviour::TooNew {
-        published_unix: PUBLISHED,
-    });
-    let err = installer
-        .install_or_update(
-            &ctx,
-            InstallRequest::InstallOrUpdate,
-            &NoProgress,
-            &CancelToken::new(),
-        )
-        .unwrap_err();
+    fake.set(PnpmBehaviour::Fail(OFFLINE));
+    let err = install(&installer, &ctx).unwrap_err();
     assert!(err.to_string().contains("Codex 2.13.0"), "{err}");
-    assert!(installer.retry_after_unix().is_some());
 
     let status = installer.status(&ctx);
     let (message, retryable, usable) = error(&status);
@@ -425,11 +438,144 @@ fn keeps_running_the_installed_version_while_an_update_is_too_new() {
     assert_eq!(installer.launch(&ctx).unwrap().version, "2.12.1");
     assert_eq!(versions_on_disk(&host), ["2.12.1"]);
 
-    // A day on, it goes through.
     fake.set(installs("0.173.0"));
     let status = install(&installer, &ctx).unwrap();
     assert_eq!(installed(&status).0, "2.13.0");
-    assert_eq!(installer.retry_after_unix(), None);
+}
+
+#[test]
+fn a_version_chosen_for_the_first_install_is_kept_until_unpinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(dir.path());
+    let ctx = host.context();
+    serve_codex(&host, "2.16.1");
+    users_tools(&host, dir.path(), "22.11.0");
+    let fake = fake_pnpm_install(&host, installs("0.172.0"));
+    let installer = installer(toolchain());
+
+    // As people might type it.
+    let status = install_version(&installer, &ctx, " v2.12.1 ").unwrap();
+    assert_eq!(installed(&status).0, "2.12.1");
+    assert_eq!(pinned(&status), Some("2.12.1"));
+    assert_eq!(update(&status), Some("2.16.1"));
+    assert_eq!(
+        fake.runs()[0].manifest["dependencies"][ADAPTER],
+        "2.12.1",
+        "pnpm is given the exact version"
+    );
+    assert_eq!(
+        state(&host)["versions"]["2.12.1"]["source"],
+        "npm:@agentclientprotocol/codex-acp@2.12.1"
+    );
+    assert_eq!(installer.launch(&ctx).unwrap().version, "2.12.1");
+
+    // Updating leaves it there, until it's let update.
+    let status = install(&installer, &ctx).unwrap();
+    assert_eq!(installed(&status).0, "2.12.1");
+    assert_eq!(fake.runs().len(), 1);
+    let status = installer.pin_version(&ctx, None).unwrap();
+    assert_eq!((installed(&status).0, pinned(&status)), ("2.12.1", None));
+    fake.set(installs("0.178.0"));
+    let status = install(&installer, &ctx).unwrap();
+    assert_eq!((installed(&status).0, pinned(&status)), ("2.16.1", None));
+}
+
+#[test]
+fn choosing_another_version_moves_the_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(dir.path());
+    let ctx = host.context();
+    serve_codex(&host, "2.16.1");
+    users_tools(&host, dir.path(), "22.11.0");
+    let fake = fake_pnpm_install(&host, installs("0.178.0"));
+    let installer = installer(toolchain());
+    install(&installer, &ctx).unwrap();
+    installer
+        .pin_version(&ctx, Some("2.16.1".to_owned()))
+        .unwrap();
+
+    // Not installed yet, while another version is pinned.
+    let status = install_version(&installer, &ctx, "2.12.1").unwrap();
+    assert_eq!(
+        (installed(&status).0, installed(&status).1, pinned(&status)),
+        ("2.12.1", Some("2.16.1"), Some("2.12.1"))
+    );
+    assert_eq!(versions_on_disk(&host), ["2.12.1", "2.16.1"]);
+
+    // One that's installed already needs no pnpm.
+    let runs = fake.runs().len();
+    let status = install_version(&installer, &ctx, "2.16.1").unwrap();
+    assert_eq!(
+        (installed(&status).0, installed(&status).1, pinned(&status)),
+        ("2.16.1", Some("2.12.1"), Some("2.16.1"))
+    );
+    assert_eq!(fake.runs().len(), runs);
+
+    // A pinned version whose folder has gone is installed again, though it isn't the latest.
+    install_version(&installer, &ctx, "2.12.1").unwrap();
+    fs::remove_dir_all(versions_dir(&host).join("2.12.1")).unwrap();
+    let status = install(&installer, &ctx).unwrap();
+    assert_eq!(
+        (installed(&status).0, pinned(&status)),
+        ("2.12.1", Some("2.12.1"))
+    );
+}
+
+#[test]
+fn a_version_that_cant_be_installed_leaves_the_current_one_and_its_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(dir.path());
+    let ctx = host.context();
+    serve_codex(&host, "2.16.1");
+    users_tools(&host, dir.path(), "22.11.0");
+    let fake = fake_pnpm_install(&host, PnpmBehaviour::Fail(NOT_PUBLISHED));
+    let installer = installer(toolchain());
+
+    // Before the first install, it's still offered.
+    let err = install_version(&installer, &ctx, "9.9.9").unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("pnpm couldn't install Codex 9.9.9: ")
+            && err
+                .to_string()
+                .contains("No matching version found for @agentclientprotocol/codex-acp@9.9.9"),
+        "{err}"
+    );
+    assert!(matches!(
+        installer.status(&ctx),
+        InstallStatus::NotInstalled { .. }
+    ));
+
+    fake.set(installs("0.172.0"));
+    install_version(&installer, &ctx, "2.12.1").unwrap();
+    let before = installer.status(&ctx);
+    fake.set(PnpmBehaviour::Fail(NOT_PUBLISHED));
+    install_version(&installer, &ctx, "9.9.9").unwrap_err();
+    assert_eq!(installer.status(&ctx), before);
+
+    // Anything npm would pick a version for is refused before pnpm runs.
+    let runs = fake.runs().len();
+    for inexact in [
+        "",
+        "latest",
+        "2.12",
+        "^2.12.1",
+        "2.12.x",
+        "2.12.1 || 2.16.1",
+        "../2.12.1",
+    ] {
+        let err = install_version(&installer, &ctx, inexact).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "`{inexact}` isn't an exact version of Codex. Give the whole version, such as 1.2.3."
+            )
+        );
+    }
+    assert_eq!(fake.runs().len(), runs);
+    assert_eq!(installer.status(&ctx), before);
+    assert_eq!(versions_on_disk(&host), ["2.12.1"]);
+    assert_eq!(installer.launch(&ctx).unwrap().version, "2.12.1");
 }
 
 #[test]
@@ -603,9 +749,7 @@ fn pnpm_failures_say_what_went_wrong_and_whether_to_retry() {
     );
     assert!(!retryable);
 
-    fake.set(PnpmBehaviour::Fail(
-        "Error: ERR_PNPM_META_FETCH_FAIL\n  × request to the registry failed: ECONNRESET\n",
-    ));
+    fake.set(PnpmBehaviour::Fail(OFFLINE));
     let err = install(&installer, &ctx).unwrap_err();
     assert!(err.to_string().contains("ECONNRESET"), "{err}");
     assert!(error(&installer.status(&ctx)).1);

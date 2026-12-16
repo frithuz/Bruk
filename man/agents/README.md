@@ -45,11 +45,26 @@ big it is and under which license, then **Download and Install**. Bruk gets Clau
 registry’s SHA-256. It downloads Antigravity CLI from Google’s release feed and checks the
 archive against Google’s SHA-512. Bruk installs Codex with pnpm and runs it with Node.js. Codex is the only agent
 that needs them; Bruk uses your own Node.js 22+ and pnpm 12 when they're suitable, and otherwise
-private copies. Everything goes in `modules/<id>/` in the Bruk folder, and the same page updates
-the agent, keeps a version, or goes back to the previous one.
+private copies. Everything goes in `modules/<id>/` in the Bruk folder.
 
 Bruk keeps a copy of the ACP Registry for offline use and refreshes it in the background. A
 download shows its progress on the agent's page, with a Cancel.
+
+## Updating
+
+Installing an agent gets its latest version. After that, nothing updates until you say so, on the
+agent's page:
+
+- **Check for Updates** looks for a newer version. When there is one, **Update to** that version
+  takes its place.
+- **Keep This Version** keeps the agent where it is. The page still says when a newer version is
+  out, and **Let It Update** offers it again.
+- **Go Back to** the version you had before the last update asks first, then keeps the agent there
+  until you choose **Let It Update**.
+
+An update installs beside the version you have, which keeps working meanwhile and stays if the
+update fails. Steps and chat sessions already running finish on the version they started with. For
+Codex you can also [choose any version](openai-codex.md#choosing-a-version).
 
 ## Signing in
 

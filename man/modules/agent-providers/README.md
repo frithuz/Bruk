@@ -19,9 +19,10 @@ The SDK routes setup calls by provider `id`. For a direct protocol implementatio
 the settings and available models through `agent.settings_schema` and `agent.status`.
 Use `agent.invoke_setting_action` for an action with its current values. During
 `agent.install_or_update`, send `callback.progress` updates to the supplied `progress`
-handle. Pinning (`agent.pin_version`, with a null version to unpin) and rolling back
-(`agent.rollback_version`) change the agent installation. Replacing your module package
-leaves the installed agent version alone.
+handle. Its `install_version` request names the version to install; with
+`supports_version_choice`, pin the agent to that version too. Pinning (`agent.pin_version`, with a
+null version to unpin) and rolling back (`agent.rollback_version`) change the agent
+installation. Replacing your module package leaves the installed agent version alone.
 
 Send sign-in instructions through `callback.sign_in` on the `events` handle from
 `agent.sign_in`. Stop on cancellation or timeout. Keep secrets out of events and logs.
@@ -96,6 +97,9 @@ A few capabilities change what Bruk does:
   names it stops and offers to start without it.
 - `supports_sign_out`, `supports_version_pinning` and `supports_rollback`: whether the agent's
   page offers Sign Out, Keep This Version and going back to the version before the last update.
+- `supports_version_choice`: set it when `InstallRequest::InstallVersion` can install any version
+  published (Codex's, from npm) and pins the agent to it. The agent's page then has a box to type a
+  version in (see [Status, installing and updating](installing.md)).
 - `side_effects.git_exclude_paths`: files the agent writes into the folder it works in, each with
   why, as a sentence that names the agent (`GitExcludePath::reason`, since API 0.3; a module built
   before it sends a bare path). In a git working directory, a worktree or someone's own checkout

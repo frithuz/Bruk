@@ -19,7 +19,7 @@
 //!
 //! Every pnpm Bruk runs, its own or the user's, gets the same settings: a `PNPM_CONFIG_HOME` in
 //! the module's cache folder, no `pnpm_config_*` or `npm_config_*` variables, and a
-//! `pnpm-workspace.yaml` in the install folder with Bruk's own store, `minimumReleaseAge`, and
+//! `pnpm-workspace.yaml` in the install folder with Bruk's own store, no `minimumReleaseAge`, and
 //! the Node.js version with `engineStrict` (see [`Toolchain::workspace_settings`]).
 //!
 //! The module's data folder holds Bruk's copies, each in a [`VersionStore`] of its own:
@@ -58,8 +58,9 @@ use serde::{Deserialize, Serialize};
 
 pub use detect::{Detection, FoundTool, PassedOver, SearchConfig};
 pub use node::{NODE_DIST_HOST, NODE_INDEX_URL};
-pub use pnpm::{MINIMUM_RELEASE_AGE_MINUTES, NPM_REGISTRY_HOST, PNPM_CACHE_DIR};
+pub use pnpm::{NPM_REGISTRY_HOST, PNPM_CACHE_DIR};
 pub(crate) use pnpm::{PnpmFailure, classify_failure};
+pub(crate) use version::Version;
 
 use crate::{
     fsutil::{io_error, lock, lock_cancellable, unix_now, write_atomically},
@@ -512,8 +513,8 @@ impl Toolchain {
     ///
     /// - `pmOnFail: ignore`, so pnpm doesn't switch itself to another version;
     /// - `storeDir`: Bruk's own store, in the module's cache folder;
-    /// - `minimumReleaseAge`: [`MINIMUM_RELEASE_AGE_MINUTES`], so nothing published in the last
-    ///   day is installed, transitive dependencies included (only an explicit value is enforced);
+    /// - `minimumReleaseAge: 0`, so a release installs as soon as it's out, transitive
+    ///   dependencies included (left out, pnpm 12 applies a day of its own);
     /// - `nodeVersion` with `engineStrict: true`, so the install fails when a package's
     ///   `engines` don't accept the Node.js that will run it.
     pub fn workspace_settings(
