@@ -44,7 +44,9 @@ pub(crate) fn shared(method_id: &str) -> bool {
 }
 
 fn check_access(ctx: &ModuleContext, method: &str) -> Result<(), ModuleError> {
-    if !ctx.host().provider_logins.allows_shared() && shared(method) {
+    if !ctx.host().provider_logins.allows_shared()
+        && (shared(method) || method == factory_acp::sign_in::claude::CONSOLE_LOGIN)
+    {
         return Err(ModuleError::denied(
             "Open a named Bruk Dev profile to use an existing cloud login.",
         ));
@@ -182,15 +184,7 @@ impl Credentials {
     pub(crate) fn account_label(&self) -> Option<String> {
         match self {
             Self::ClaudeLogin => None,
-            Self::ApiKey(key) => {
-                let chars: Vec<char> = key.expose().chars().collect();
-                Some(if chars.len() >= 12 {
-                    let last: String = chars[chars.len() - 4..].iter().collect();
-                    format!("Anthropic API key (\u{2026}{last})")
-                } else {
-                    "Anthropic API key".to_owned()
-                })
-            }
+            Self::ApiKey(_) => Some("Anthropic API key".to_owned()),
             Self::Bedrock { region, profile } => Some(match profile {
                 Some(profile) => format!("Amazon Bedrock \u{b7} {region} \u{b7} profile {profile}"),
                 None => format!("Amazon Bedrock \u{b7} {region}"),
@@ -225,29 +219,7 @@ mod tests {
         let spec = key.apply(base());
         assert_eq!(spec.env[API_KEY_ENV], "sk-ant-api03-abcdefghijkl");
         assert!(spec.removes_var(USE_BEDROCK_ENV) && spec.removes_var(USE_VERTEX_ENV));
-        assert_eq!(
-            key.account_label().as_deref(),
-            Some("Anthropic API key (\u{2026}ijkl)")
-        );
-        assert_eq!(
-            Credentials::ApiKey(SecretString::new("short"))
-                .account_label()
-                .as_deref(),
-            Some("Anthropic API key")
-        );
-        // Characters, not bytes, decide whether the key is long enough to show its end.
-        assert_eq!(
-            Credentials::ApiKey(SecretString::new("🔑".repeat(11)))
-                .account_label()
-                .as_deref(),
-            Some("Anthropic API key")
-        );
-        assert_eq!(
-            Credentials::ApiKey(SecretString::new("🔑".repeat(12)))
-                .account_label()
-                .as_deref(),
-            Some("Anthropic API key (\u{2026}🔑🔑🔑🔑)")
-        );
+        assert_eq!(key.account_label().as_deref(), Some("Anthropic API key"));
 
         let bedrock = Credentials::Bedrock {
             region: "us-east-1".into(),

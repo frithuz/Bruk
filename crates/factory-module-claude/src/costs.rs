@@ -44,7 +44,7 @@ impl CostLedger {
     }
 
     fn path(ctx: &ModuleContext) -> Result<PathBuf, ModuleError> {
-        Ok(ctx.storage().data_dir()?.join(COSTS_FILE))
+        Ok(ctx.account_data_dir()?.join(COSTS_FILE))
     }
 
     /// Where `session_id`'s total stood, in millionths of a dollar.

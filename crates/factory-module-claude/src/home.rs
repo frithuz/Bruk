@@ -58,8 +58,7 @@ impl ClaudeHome {
     /// The folder, created when needed, without touching what's in it.
     pub(crate) fn locate(ctx: &ModuleContext) -> Result<Self, ModuleError> {
         let dir = ctx
-            .storage()
-            .data_dir()?
+            .account_data_dir()?
             .canonicalize()
             .map_err(io_error)?
             .join(CONFIG_DIR);

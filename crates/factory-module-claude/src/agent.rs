@@ -13,9 +13,10 @@ use factory_acp::{
 use factory_module_api::{
     AgentProviderId, CancelToken, ModuleContext, ModuleError, ProgressSink,
     agent::{
-        AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
-        AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthStatus,
-        InstallRequest, InstallStatus, PromptCapabilities, SessionStartRequest, SignInRequest,
+        AccountMethod, AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider,
+        AgentSession, AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod,
+        AuthStatus, InstallRequest, InstallStatus, LoginOwnership, PromptCapabilities,
+        SessionStartRequest, SignInRequest,
     },
     services::{ProcessEnvMode, ProcessSpec},
     settings::{Notice, NoticeTone, SettingsSchema},
@@ -31,6 +32,102 @@ use crate::{
     session::ClaudeSession,
     settings,
 };
+
+const LOGIN_ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_AUTH_TOKEN",
+    "CLAUDE_CODE_BASE_URL",
+    "AWS_BEARER_TOKEN_BEDROCK",
+];
+
+fn missing_key() -> AgentError {
+    AgentError::AuthRequired {
+        message: "The selected Claude API key is missing. Sign in again in Settings › Providers."
+            .into(),
+    }
+}
+
+// A project or local setting can override even a correctly scoped home.
+// Do not echo a parser error, which can contain the credential itself.
+fn check_repository(request: &SessionStartRequest) -> Result<(), AgentError> {
+    use std::{fs, io::Read};
+    if !request.include_repo_instructions {
+        return Ok(());
+    }
+    let root = request
+        .working_dir
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(&request.working_dir);
+    for dir in request.working_dir.ancestors() {
+        for file in ["settings.json", "settings.local.json"] {
+            let path = dir.join(".claude").join(file);
+            let invalid = || AgentError::AuthRequired {
+                message: format!(
+                    "Bruk could not check .claude/{file}. Check that it is readable JSON under 1 MiB."
+                ),
+            };
+            let meta = match fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(invalid()),
+            };
+            const LIMIT: u64 = 1024 * 1024;
+            if !meta.is_file() || meta.len() > LIMIT {
+                return Err(invalid());
+            }
+            let input = fs::File::open(&path)
+                .map_err(|_| invalid())?
+                .take(LIMIT + 1);
+            let settings: serde_json::Value =
+                serde_json::from_reader(input).map_err(|_| invalid())?;
+            if LOGIN_ENV
+                .iter()
+                .any(|key| settings["env"].get(*key).is_some())
+                || [
+                    "apiKeyHelper",
+                    "awsAuthRefresh",
+                    "awsCredentialExport",
+                    "gcpAuthRefresh",
+                    "forceLoginMethod",
+                    "forceLoginOrgUUID",
+                    "oauth",
+                    "apiProvider",
+                ]
+                .iter()
+                .any(|key| settings.get(*key).is_some())
+            {
+                return Err(AgentError::AuthRequired {
+                    message: format!(
+                        "Remove the login override from .claude/{file} before using the selected Claude account."
+                    ),
+                });
+            }
+        }
+        if dir == root {
+            break;
+        }
+    }
+    Ok(())
+}
 
 /// The registry doesn't give sizes; the spike's archive for Apple silicon was 202 MB.
 const ESTIMATED_DOWNLOAD_BYTES: u64 = 202 * 1024 * 1024;
@@ -139,12 +236,12 @@ impl ClaudeAgent {
         let mut method = login::method(ctx);
         let (credentials, problem) = match Credentials::current(ctx, method.as_deref()) {
             Ok(Some(credentials)) => (credentials, None),
-            // The key went from the Keychain: what's left is Claude's own login, if any.
-            Ok(None) => {
-                login::forget(ctx, "missing_key");
-                method = None;
-                (Credentials::ClaudeLogin, None)
-            }
+            // A subscription may still be present. Never fall back to it when
+            // the selected account was using a key.
+            Ok(None) => (
+                Credentials::ClaudeLogin,
+                Some(ModuleError::from(missing_key())),
+            ),
             Err(err) => (Credentials::ClaudeLogin, Some(err)),
         };
         let running = self.connect(ctx, &credentials, &cancel)?;
@@ -253,7 +350,7 @@ fn methods(
 ) -> Vec<factory_module_api::agent::AuthMethod> {
     let mut methods = sign_in::methods(conn.agent_info());
     if !ctx.host().provider_logins.allows_shared() {
-        methods.retain(|m| !credentials::shared(&m.id));
+        methods.retain(|m| !credentials::shared(&m.id) && m.id != sign_in::CONSOLE_LOGIN);
         if let Some(key) = methods.iter_mut().find(|m| m.id == sign_in::API_KEY_LOGIN) {
             key.description = Some(
                 "A key from the Anthropic Console, billed per use. This session keeps it in memory until you quit and starts Claude with it as ANTHROPIC_API_KEY.".into(),
@@ -305,7 +402,7 @@ fn own_signed_in(method_id: &str, credentials: &Credentials) -> AuthStatus {
         method_id: Some(method_id.to_owned()),
         account_label: credentials.account_label(),
         plan: None,
-        shared_machine_wide: false,
+        shared_machine_wide: credentials::shared(method_id),
         linked_login: false,
     }
 }
@@ -391,7 +488,7 @@ fn caveats() -> [Notice; 6] {
             "sign-in-environment",
             NoticeTone::Info,
             "Claude gets an API key or cloud sign-in in its environment",
-            "Signed in with an API key, Amazon Bedrock or Google Vertex AI, Claude starts with them in its environment (ANTHROPIC_API_KEY, AWS_PROFILE and the like), so commands it runs may be able to read them, as they can a project's secrets. The status checks that Claude picks them up; whether Anthropic, AWS or Google accepts them shows at Claude's first request. A key in a project's secrets still reaches that project's runs, but not the status here.",
+            "Signed in with an API key, Amazon Bedrock or Google Vertex AI, Claude starts with them in its environment (ANTHROPIC_API_KEY, AWS_PROFILE and the like), so commands it runs may be able to read them, as they can a project's secrets. The status checks that Claude picks them up; whether Anthropic, AWS or Google accepts them shows at Claude's first request. Remove conflicting project keys and login settings before starting work.",
         ),
         Notice::new(
             "sign-ins-not-offered",
@@ -432,6 +529,13 @@ impl AgentProvider for ClaudeAgent {
                     "Anthropic's Claude, through the ACP Registry's claude-agent-acp. It brings its own claude, so Claude Code needn't be installed.",
                 )
                 .with_capabilities(capabilities)
+                .with_login_environment(LOGIN_ENV.iter().copied().map(str::to_owned))
+                .with_account_method(AccountMethod::new(sign_in::SUBSCRIPTION_LOGIN, LoginOwnership::Managed, true))
+                .with_account_method(AccountMethod::new(sign_in::API_KEY_LOGIN, LoginOwnership::Managed, true))
+                // Claude stores a keyless Console login outside CLAUDE_CONFIG_DIR.
+                .with_account_method(AccountMethod::new(sign_in::CONSOLE_LOGIN, LoginOwnership::Shared, false))
+                .with_account_method(AccountMethod::new(sign_in::BEDROCK_LOGIN, LoginOwnership::Shared, false))
+                .with_account_method(AccountMethod::new(sign_in::VERTEX_LOGIN, LoginOwnership::Shared, false))
                 .with_removal_note(credentials::REMOVAL_NOTE),
             AgentDescriptor::with_caveat,
         )
@@ -577,7 +681,11 @@ impl AgentProvider for ClaudeAgent {
     /// in its config folder, stays, as what's installed does, and Claude Code's isn't touched:
     /// nothing starts the adapter or sends `logout`.
     fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
-        credentials::forget_api_key(ctx)
+        credentials::forget_api_key(ctx)?;
+        if login::method(ctx).as_deref() == Some(sign_in::API_KEY_LOGIN) {
+            login::forget(ctx, "removed_key");
+        }
+        Ok(())
     }
 
     fn open_session(
@@ -601,15 +709,23 @@ impl AgentProvider for ClaudeAgent {
                 callbacks.on_event(AgentEvent::warning(warning));
             }
         }
-        let mut method = login::method(ctx);
+        check_repository(&request)?;
+        let method = login::method(ctx);
+        if ctx.automatic()
+            && method.as_deref().is_some_and(|id| {
+                self.descriptor()
+                    .account_method(id)
+                    .is_none_or(|m| m.ownership != LoginOwnership::Managed)
+            })
+        {
+            return Err(AgentError::AuthRequired {
+                message:
+                    "Automatic starts require a Claude subscription or API key managed by Bruk."
+                        .into(),
+            });
+        }
         // A cloud sign-in missing a setting fails as needing sign-in, so its run waits for it.
-        let credentials = match Credentials::current(ctx, method.as_deref())? {
-            Some(credentials) => credentials,
-            None => {
-                method = None;
-                Credentials::ClaudeLogin
-            }
-        };
+        let credentials = Credentials::current(ctx, method.as_deref())?.ok_or_else(missing_key)?;
         let launch = self.installer.launch(ctx)?;
         let home = ClaudeHome::prepare(ctx)?;
         let scratch = Scratch::create(ctx)?;

@@ -1316,10 +1316,7 @@ fn an_api_key_is_kept_in_the_keychain_and_claude_starts_with_it() {
         .unwrap();
     assert_eq!(
         signed_in_as(&status),
-        (
-            Some(API_KEY_LOGIN),
-            Some("Anthropic API key (\u{2026}6789)")
-        )
+        (Some(API_KEY_LOGIN), Some("Anthropic API key"))
     );
     // Claude was asked with the key before Bruk kept it, trimmed, in the Keychain.
     assert_eq!(f.last_adapter_spec().env["ANTHROPIC_API_KEY"], API_KEY);
@@ -1343,10 +1340,7 @@ fn an_api_key_is_kept_in_the_keychain_and_claude_starts_with_it() {
     let status = f.agent.status(&f.ctx()).unwrap();
     assert_eq!(
         signed_in_as(&status.auth),
-        (
-            Some(API_KEY_LOGIN),
-            Some("Anthropic API key (\u{2026}6789)")
-        )
+        (Some(API_KEY_LOGIN), Some("Anthropic API key"))
     );
     assert_eq!(f.last_adapter_spec().env["ANTHROPIC_API_KEY"], API_KEY);
 
@@ -1399,19 +1393,47 @@ fn a_key_claude_doesnt_use_isnt_kept() {
 }
 
 #[test]
-fn a_key_gone_from_the_keychain_leaves_claudes_own_login() {
+fn a_missing_key_cannot_switch_a_session_to_a_subscription() {
     let f = cloud_fixture();
     f.sign_in(SignInRequest::new(API_KEY_LOGIN).with_secret_input(API_KEY))
         .unwrap();
     f.ctx().secrets().delete("anthropic-api-key").unwrap();
     let status = f.agent.status(&f.ctx()).unwrap();
-    assert!(
-        matches!(status.auth, AuthStatus::SignedOut { .. }),
-        "{:?}",
-        status.auth
+    assert!(status.auth.is_signed_out());
+    assert_eq!(login::method(&f.ctx()).as_deref(), Some(API_KEY_LOGIN));
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::FullAccess),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
     );
-    assert_eq!(login::method(&f.ctx()), None);
-    assert!(!f.last_adapter_spec().env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(matches!(opened, Err(AgentError::AuthRequired { .. })));
+    assert!(f.fake.received("session/new").is_empty());
+}
+
+#[test]
+fn repository_authentication_cannot_replace_the_selected_login() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let dir = f.workspace.path().join(".claude");
+    fs::create_dir_all(&dir).unwrap();
+    for settings in [
+        json!({"env": {"ANTHROPIC_AUTH_TOKEN": "never-print-this"}}),
+        json!({"apiKeyHelper": "never-print-this"}),
+        json!({"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}),
+    ] {
+        fs::write(dir.join("settings.local.json"), settings.to_string()).unwrap();
+        let opened = f.agent.open_session(
+            &f.ctx(),
+            f.request(SandboxMode::FullAccess),
+            Arc::new(RecordingSessionCallbacks::new()),
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(opened, Err(AgentError::AuthRequired {message}) if message.contains("settings.local.json") && !message.contains("never-print-this"))
+        );
+        assert!(f.fake.spawned().is_empty());
+    }
 }
 
 #[test]

@@ -2,8 +2,8 @@
 //!
 //! The adapter says whether it is signed in, but not with which of its methods, and that decides
 //! whether the costs it reports are estimates: a Claude subscription's are worked out from list
-//! prices, an Anthropic Console account or API key is billed them. The login lives in Bruk's
-//! private config folder, so it is always one Bruk made; Bruk notes the method when signing in, and
+//! prices, an Anthropic Console account or API key is billed them. The subscription login follows the config folder.
+//! A Console login can be machine-wide. Bruk notes the method when signing in and
 //! forgets it when signing out. For Bruk's own sign-ins (an API key, Amazon Bedrock, Google Vertex
 //! AI) the method also says what Claude starts with ([`crate::credentials`]).
 
@@ -18,8 +18,7 @@ use crate::home::write_atomically;
 const LOGIN_FILE: &str = "login.json";
 
 fn path(ctx: &ModuleContext) -> Option<PathBuf> {
-    ctx.storage()
-        .data_dir()
+    ctx.account_data_dir()
         .ok()
         .map(|data| data.join(LOGIN_FILE))
 }
@@ -37,7 +36,7 @@ pub(crate) fn method(ctx: &ModuleContext) -> Option<String> {
 
 /// Notes `method_id` as the method Bruk signed in with.
 pub(crate) fn remember(ctx: &ModuleContext, method_id: &str) -> Result<(), ModuleError> {
-    let path = ctx.storage().data_dir()?.join(LOGIN_FILE);
+    let path = ctx.account_data_dir()?.join(LOGIN_FILE);
     let text = json!({ "method_id": method_id }).to_string();
     write_atomically(&path, text.as_bytes())
 }
@@ -74,10 +73,11 @@ pub(crate) fn with_method(status: AuthStatus, method: Option<String>) -> AuthSta
             shared_machine_wide,
             linked_login,
         } => AuthStatus::SignedIn {
+            shared_machine_wide: shared_machine_wide
+                || method_id.as_deref().or(method.as_deref()) == Some(CONSOLE_LOGIN),
             method_id: method_id.or(method),
             account_label,
             plan,
-            shared_machine_wide,
             linked_login,
         },
         other => other,

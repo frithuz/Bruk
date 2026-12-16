@@ -503,3 +503,86 @@ impl Module for ModuleUnderTest {
         vec![Arc::clone(&self.inner) as Arc<dyn AgentProvider>]
     }
 }
+
+#[cfg(test)]
+#[test]
+fn independent_claude_keys_use_separate_homes_and_reopen_the_original_session() {
+    use crate::{ModuleHost, ModuleHostConfig, SessionRequest};
+    use factory_acp::sign_in::claude::API_KEY_LOGIN;
+    use factory_module_api::agent::SandboxMode;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = BuiltinAgent::Claude.fake().with_status_for_env(|env| {
+        env.contains_key("ANTHROPIC_API_KEY").then(||json!({
+            "state":"authenticated", "accounts":[{"label":"API key", "active":true, "_meta":{"kind":"api_key"}}]
+        }))
+    });
+    let module = ModuleUnderTest::new(BuiltinAgent::Claude, fake);
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(dir.path().join("modules")),
+        vec![module.module()],
+    );
+    let work = "claude:11111111111111111111111111111111";
+    let cancel = CancelToken::new();
+    let sign_in = |id, key: &str| {
+        host.sign_in(
+            id,
+            SignInRequest::new(API_KEY_LOGIN).with_secret_input(key),
+            &|_| {},
+            &cancel,
+        )
+        .unwrap()
+    };
+    sign_in("claude", "fake-personal-key");
+    sign_in(work, "fake-work-key");
+    let request = |id: &str| {
+        SessionRequest::new(
+            BuiltinAgent::Claude.provider_id(),
+            dir.path(),
+            SandboxMode::FullAccess,
+        )
+        .with_account_id(id)
+    };
+    let open = |request| {
+        host.open_session(request, Arc::new(|_| {}), &cancel)
+            .unwrap()
+    };
+    let (personal, business) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| open(request("claude")));
+        let second = open(request(work));
+        (first.join().unwrap(), second)
+    });
+    let session = business.session_id().to_owned();
+    personal.close();
+    business.close();
+    sign_in("claude", "fake-rotated-key");
+    host.forget_secrets("claude").unwrap();
+    open(request(work).with_resume_session_id(session)).close();
+    let specs = module.fake().spawned();
+    let homes = |key: &str| {
+        specs
+            .iter()
+            .filter(|spec| {
+                spec.env
+                    .get("ANTHROPIC_API_KEY")
+                    .is_some_and(|value| value == key)
+            })
+            .map(|spec| spec.env["CLAUDE_CONFIG_DIR"].clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let work_homes = homes("fake-work-key");
+    let personal_homes = homes("fake-personal-key");
+    assert_eq!(work_homes.len(), 1);
+    assert_eq!(personal_homes.len(), 1);
+    assert_eq!(personal_homes, homes("fake-rotated-key"));
+    assert_ne!(work_homes, personal_homes);
+    assert!(
+        personal_homes
+            .first()
+            .unwrap()
+            .ends_with("bruk.claude/data/config")
+    );
+    assert_eq!(
+        specs.last().unwrap().env["ANTHROPIC_API_KEY"],
+        "fake-work-key"
+    );
+}
