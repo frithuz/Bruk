@@ -380,6 +380,75 @@ fn refresh_token(bytes: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Keep a digest of each stable identity the adapter can report in the
+/// private home. Token refreshes, display labels and subscription changes
+/// are not identities. Neither credentials nor raw account labels are saved.
+/// A different identity must use a new Bruk account and new sessions.
+pub fn check_identity(home: &Path, reported: Option<&AcpAuthStatus>) -> Result<(), AgentError> {
+    let unreadable = || AgentError::AuthRequired {
+        message: "Bruk couldn't verify the selected Codex login. Check its account folder.".into(),
+    };
+    let changed = || {
+        AgentError::AuthRequired {
+        message: "Codex reported a different account or workspace. Restore the original login or add a new account in Settings › Providers.".into(),
+    }
+    };
+    // The adapter can replace a link with a refreshed file. Check both
+    // identities before letting an existing session submit another prompt.
+    let account_id = |file: &Path| -> Option<String> {
+        let value = serde_json::from_slice::<Value>(&fs::read(file).ok()?).ok()?;
+        value
+            .pointer("/tokens/account_id")?
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    };
+    let local = account_id(&home.join(AUTH_FILE));
+    let linked = linked_source(home).map_err(|_| unreadable())?;
+    let external = linked.as_deref().and_then(account_id);
+    if matches!((&local,&external), (Some(a),Some(b)) if a != b) {
+        return Err(changed());
+    }
+    let status = reported.filter(|s| s.is_signed_in());
+    let account = status.and_then(AcpAuthStatus::active_account);
+    let email = status
+        .and_then(|s| s.email.as_deref())
+        .or_else(|| account.and_then(|a| a.email.as_deref()))
+        .map(str::to_lowercase);
+    let org = account.and_then(|a| a.organization.as_deref());
+    // Simultaneous sessions may learn the identity at the same time.
+    // Check every available field before committing any new information.
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join(".bruk-identity.lock"))
+        .map_err(|_| unreadable())?;
+    lock.lock().map_err(|_| unreadable())?;
+    let mut missing = Vec::new();
+    for (field, value) in [
+        ("account", local.as_deref().or(external.as_deref())),
+        ("identity", email.as_deref()),
+        ("workspace", org),
+    ] {
+        let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        let file = home.join(format!(".bruk-{field}"));
+        let digest = format!("{:x}", Sha256::digest(value.trim().as_bytes()));
+        match fs::read_to_string(&file) {
+            Ok(expected) if expected != digest => return Err(changed()),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => missing.push((file, digest)),
+            Err(_) => return Err(unreadable()),
+        }
+    }
+    for (file, digest) in missing {
+        crate::fsutil::write_atomically(&file, digest.as_bytes()).map_err(|_| unreadable())?;
+    }
+    Ok(())
+}
+
 /// What tells the login in `file` from another: the SHA-256 of its refresh token, in lowercase
 /// hex, which signing in again (`codex login`) replaces while a refresh may keep it; or of the
 /// whole file, for one without a refresh token. `None` when it can't be read.
@@ -449,7 +518,7 @@ pub fn link_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<P
     let mut current = PrivateLogin::read(codex_home)?;
     if current == PrivateLogin::Own && same_login(&codex_home.join(AUTH_FILE), user_auth_file) {
         // The user's login in a file Bruk has no record of linking: theirs, not Bruk's own.
-        record_source(codex_home)?;
+        record_source(codex_home, user_auth_file)?;
         current = PrivateLogin::ReplacedLink;
     }
     if current == PrivateLogin::Own || codex_home.join(UNLINKED_MARKER).exists() {
@@ -479,7 +548,7 @@ pub fn link_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<P
     match &current {
         // A link made before Bruk recorded where its login came from gets the record now.
         PrivateLogin::Linked { target } if target == user_auth_file => {
-            record_source(codex_home)?;
+            record_source(codex_home, user_auth_file)?;
             Ok(current)
         }
         _ => replace_with_link(codex_home, user_auth_file),
@@ -519,8 +588,8 @@ fn replace_with_link(codex_home: &Path, user_auth_file: &Path) -> io::Result<Pri
     remove_if_present(&staged)?;
     symlink(user_auth_file, &staged)?;
     // Record where the login comes from first, so the link is never in place without the record.
-    let linked =
-        record_source(codex_home).and_then(|()| fs::rename(&staged, codex_home.join(AUTH_FILE)));
+    let linked = record_source(codex_home, user_auth_file)
+        .and_then(|()| fs::rename(&staged, codex_home.join(AUTH_FILE)));
     if let Err(err) = linked {
         let _ = fs::remove_file(&staged);
         return Err(err);
@@ -532,12 +601,26 @@ fn replace_with_link(codex_home: &Path, user_auth_file: &Path) -> io::Result<Pri
 }
 
 /// Records that the private home's login is the user's, for [`PrivateLogin::ReplacedLink`].
-fn record_source(codex_home: &Path) -> io::Result<()> {
+fn record_source(codex_home: &Path, user_auth_file: &Path) -> io::Result<()> {
     let marker = codex_home.join(SOURCE_MARKER);
-    if marker.try_exists()? {
+    let target = user_auth_file.to_str().unwrap_or_default().as_bytes();
+    if fs::read(&marker).is_ok_and(|current| current == target) {
         return Ok(());
     }
-    fs::write(marker, b"")
+    crate::fsutil::write_atomically(&marker, target)
+}
+
+/// The original CLI file, including when refresh replaced or removed the link.
+/// Older markers identified ownership alone and contain no path.
+pub fn linked_source(codex_home: &Path) -> io::Result<Option<PathBuf>> {
+    if codex_home.join(UNLINKED_MARKER).try_exists()? {
+        return Ok(None);
+    }
+    match fs::read_to_string(codex_home.join(SOURCE_MARKER)) {
+        Ok(source) => Ok(Some(PathBuf::from(source)).filter(|path| path.is_absolute())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -564,11 +647,11 @@ fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
 /// to compare against) without revoking it, and remembers not to link it again until it's chosen
 /// with [`USER_LOGIN`]. Says whether there was one. Leaves a login of Bruk's own alone.
 pub fn unlink_user_login(codex_home: &Path, user_auth_file: Option<&Path>) -> io::Result<bool> {
-    if !holds_user_login(codex_home, user_auth_file)? {
+    if !holds_user_login(codex_home, user_auth_file)? && linked_source(codex_home)?.is_none() {
         return Ok(false);
     }
     fs::write(codex_home.join(UNLINKED_MARKER), b"")?;
-    fs::remove_file(codex_home.join(AUTH_FILE))?;
+    remove_if_present(&codex_home.join(AUTH_FILE))?;
     log::info!(target: "bruk::modules", "codex.login.unlinked reason=user");
     Ok(true)
 }
@@ -627,7 +710,22 @@ pub fn auth_status(
     login: &PrivateLogin,
     methods: Vec<AuthMethod>,
 ) -> AuthStatus {
-    let status = super::stored(status.to_auth_status(methods), false, login.is_user_login());
+    let kind = status.account_kind.as_deref();
+    let mut status = super::stored(status.to_auth_status(methods), false, login.is_user_login());
+    if let AuthStatus::SignedIn {
+        method_id,
+        linked_login: false,
+        ..
+    } = &mut status
+    {
+        *method_id = match kind {
+            Some("api_key" | "apiKey" | "api-key") => Some(API_KEY.into()),
+            Some("account" | "chatgpt" | "chat_gpt" | "chat-gpt") => Some(BROWSER_LOGIN.into()),
+            // A linked login was already identified from its source marker.
+            // Never infer management from a missing or unrecognized method.
+            _ => None,
+        };
+    }
     match status {
         AuthStatus::SignedIn {
             method_id: None,

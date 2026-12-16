@@ -15,9 +15,9 @@ use factory_acp::{
 use factory_module_api::{
     AgentProviderId, CancelToken, ModuleContext, ModuleError, ProgressSink,
     agent::{
-        AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
+        AccountMethod, AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEventSink, AuthMethod, AuthStatus, InstallRequest,
-        InstallStatus, PromptCapabilities, SessionStartRequest, SignInRequest,
+        InstallStatus, LoginOwnership, PromptCapabilities, SessionStartRequest, SignInRequest,
     },
     settings::{Notice, NoticeTone, SettingActionOutcome, SettingsMap, SettingsSchema},
 };
@@ -29,6 +29,67 @@ use crate::{
     session::CodexSession,
     settings,
 };
+
+// The browser flow listens on one fixed callback port on this machine.
+// Only browser logins contend. Device codes and API keys stay independent.
+pub(crate) static BROWSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const METHOD: &str = ".bruk-login-method";
+
+fn apply_method(
+    method: &str,
+    auth: &mut AuthStatus,
+    reported_kind: Option<&str>,
+) -> Result<(), AgentError> {
+    if let AuthStatus::SignedIn {
+        method_id,
+        linked_login: false,
+        ..
+    } = auth
+        && matches!(
+            method,
+            login::API_KEY | login::DEVICE_CODE | login::BROWSER_LOGIN
+        )
+    {
+        if reported_kind.is_some()
+            && method_id
+                .as_deref()
+                .is_none_or(|reported| (reported == login::API_KEY) != (method == login::API_KEY))
+        {
+            return Err(AgentError::AuthRequired {
+                message: "Codex reported a different sign-in method. Restore the selected login in Settings › Providers.".into(),
+            });
+        }
+        *method_id = Some(method.to_owned());
+    }
+    Ok(())
+}
+
+fn check_login(
+    path: &Path,
+    login: &login::PrivateLogin,
+    conn: &AcpConnection,
+    auth: &mut AuthStatus,
+) -> Result<(), AgentError> {
+    let status = conn.pushed_auth_status();
+    login::check_identity(path, status.as_ref())?;
+    if !login.is_user_login()
+        && let Ok(method) = std::fs::read_to_string(path.join(METHOD))
+    {
+        apply_method(
+            &method,
+            auth,
+            status.as_ref().and_then(|s| s.account_kind.as_deref()),
+        )?;
+    }
+    Ok(())
+}
+
+fn clear_method(path: &Path) -> Result<(), ModuleError> {
+    match std::fs::remove_file(path.join(METHOD)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(storage_error(err)),
+        _ => Ok(()),
+    }
+}
 
 /// Codex provider backed by the ACP Registry’s npm distribution.
 pub struct CodexAgent {
@@ -152,6 +213,9 @@ impl CodexAgent {
         let options = ClientOptions::for_host(ctx.host()).with_elicitation_url(true);
         let linked = match login::PrivateLogin::read(&home.path).map_err(storage_error)? {
             login::PrivateLogin::Linked { target } => Some((home.path.clone(), target)),
+            login::PrivateLogin::ReplacedLink => login::linked_source(&home.path)
+                .map_err(storage_error)?
+                .map(|target| (home.path.clone(), target)),
             _ => None,
         };
         AcpConnection::spawn(
@@ -206,9 +270,16 @@ impl CodexAgent {
         let login = home.current_login(user_file.as_deref())?;
         let dead = self.dead_login(&home, user_file.as_deref())?;
         let offered = self.offered_user_file(&home, user_file.as_deref())?;
+        if ctx.account().is_some() {
+            login::check_identity(&home.path, None)?;
+        }
         let conn = self.connect(ctx, &home, None, &cancel)?;
+        let path = home.path.clone();
         drop(home);
-        let status = self.read_status(&conn, &login, offered, &cancel)?;
+        let mut status = self.read_status(&conn, &login, offered, &cancel)?;
+        if ctx.account().is_some() && status.is_signed_in() {
+            check_login(&path, &login, &conn, &mut status)?;
+        }
         let status = match dead {
             Some(file) if !status.is_signed_in() => AuthStatus::needs_sign_in(
                 login::dead_user_login_reason(file),
@@ -257,6 +328,13 @@ impl AgentProvider for CodexAgent {
             .with_description("OpenAI’s Codex, installed with its ACP adapter.")
             .with_removal_note("Bruk disconnects any linked Codex login in this profile. Your Codex CLI stays signed in.")
             .with_capabilities(capabilities)
+            .with_account_method(AccountMethod::new(login::BROWSER_LOGIN, LoginOwnership::Managed, true))
+            .with_account_method(AccountMethod::new(login::DEVICE_CODE, LoginOwnership::Managed, true))
+            .with_account_method(AccountMethod::new(login::API_KEY, LoginOwnership::Managed, true))
+            .with_account_method(AccountMethod::new(login::USER_LOGIN, LoginOwnership::Linked, false))
+            .with_login_environment(["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE",
+                "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "CODEX_HOME", "CODEX_CONFIG", "CHATGPT_BASE_URL",
+                "CODEX_AUTH_TOKEN", "OPENAI_AUTH_TOKEN", "CODEX_ACCESS_TOKEN"])
             .with_caveat(Notice::new("temporary-files", NoticeTone::Info, "Writable temporary folders",
                 "Workspace-write sessions can write to /tmp and $TMPDIR."))
             .with_caveat(Notice::new("keychain-login", NoticeTone::Info, "Codex logins in the Keychain",
@@ -303,9 +381,12 @@ impl AgentProvider for CodexAgent {
                         &format!("agent.status_failed agent=codex err={}", err.kind()),
                     )
                 })
-                .unwrap_or_else(|err| AuthStatus::Unknown {
-                    reason: err.to_string(),
-                    methods: vec![],
+                .unwrap_or_else(|err| match err {
+                    AgentError::AuthRequired { message } => AuthStatus::needs_sign_in(message, []),
+                    _ => AuthStatus::Unknown {
+                        reason: err.to_string(),
+                        methods: vec![],
+                    },
                 })
         } else {
             AuthStatus::Unknown {
@@ -350,6 +431,16 @@ impl AgentProvider for CodexAgent {
         cancel: &CancelToken,
     ) -> Result<AuthStatus, ModuleError> {
         factory_acp::sign_in::require_live(ctx)?;
+        let _browser = if request.method_id == login::BROWSER_LOGIN {
+            Some(BROWSER.try_lock().map_err(|_| ModuleError::denied(
+                "Another Codex account is using the browser login port. Finish it or use a device code.",
+            ))?)
+        } else {
+            None
+        };
+        if cancel.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
         let options = login::sign_in_options(&request)?;
         let home = LockedHome::open(ctx, cancel)?;
         let user_file = self.user_auth_file(ctx, &home);
@@ -377,8 +468,24 @@ impl AgentProvider for CodexAgent {
                 }
             }
             let login = login::use_user_login(&home.path, file).map_err(storage_error)?;
-            let conn = self.connect(ctx, &home, None, cancel)?;
-            return Ok(self.read_status(&conn, &login, Some(file), cancel)?);
+            let linked = (|| -> Result<AuthStatus, ModuleError> {
+                if ctx.account().is_some() {
+                    login::check_identity(&home.path, None)?;
+                }
+                let conn = self.connect(ctx, &home, None, cancel)?;
+                let mut status = self.read_status(&conn, &login, Some(file), cancel)?;
+                if ctx.account().is_some() {
+                    check_login(&home.path, &login, &conn, &mut status)?;
+                }
+                if cancel.is_cancelled() {
+                    return Err(ModuleError::Cancelled);
+                }
+                Ok(status)
+            })();
+            if linked.is_err() {
+                login::unlink_user_login(&home.path, None).map_err(storage_error)?;
+            }
+            return linked;
         }
         let mut conn = self.connect(ctx, &home, None, cancel)?;
         let methods = self.methods(&conn, self.offered_user_file(&home, user_file.as_deref())?);
@@ -404,11 +511,20 @@ impl AgentProvider for CodexAgent {
             events.emit(event);
         }
         let status = conn.sign_in(&request.method_id, options, events, cancel)?;
-        Ok(login::auth_status(
-            &status,
-            &login::PrivateLogin::Own,
-            methods,
-        ))
+        let mut auth = login::auth_status(&status, &login::PrivateLogin::Own, methods);
+        if ctx.account().is_some() && status.is_signed_in() {
+            if cancel.is_cancelled() {
+                return Err(ModuleError::Cancelled);
+            }
+            login::check_identity(&home.path, Some(&status))?;
+            apply_method(
+                &request.method_id,
+                &mut auth,
+                status.account_kind.as_deref(),
+            )?;
+            std::fs::write(home.path.join(METHOD), &request.method_id).map_err(storage_error)?;
+        }
+        Ok(auth)
     }
 
     fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
@@ -425,6 +541,7 @@ impl AgentProvider for CodexAgent {
             logged_out = Some(conn);
             Ok(())
         })?;
+        clear_method(&home.path)?;
         let outcome = match outcome {
             login::SignedOut::Unlinked => "unlinked",
             login::SignedOut::LoggedOut => "logged_out",
@@ -469,7 +586,16 @@ impl AgentProvider for CodexAgent {
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         factory_acp::sign_in::require_live(ctx)?;
         let home = LockedHome::open(ctx, cancel)?;
-        home.current_login(self.user_auth_file(ctx, &home).as_deref())?;
+        let login = home.current_login(self.user_auth_file(ctx, &home).as_deref())?;
+        if ctx.automatic() && login.is_user_login() {
+            return Err(AgentError::AuthRequired {
+                message: "A linked Codex login can only be used for manual work.".into(),
+            });
+        }
+        let path = ctx.account().map(|_| home.path.clone());
+        if let Some(path) = &path {
+            login::check_identity(path, None)?;
+        }
         let failures = TurnFailures::default();
         let conn = self.connect_with(
             ctx,
@@ -480,7 +606,18 @@ impl AgentProvider for CodexAgent {
             cancel,
         )?;
         drop(home);
+        if let Some(path) = &path {
+            let mut auth = self.read_status(&conn, &login, None, cancel)?;
+            check_login(path, &login, &conn, &mut auth)?;
+            if ctx.automatic()
+                && self.descriptor().login_ownership(&auth) != LoginOwnership::Managed
+            {
+                return Err(AgentError::AuthRequired {
+                    message: "Automatic starts require a Codex login managed by Bruk.".into(),
+                });
+            }
+        }
         let session = conn.open_session(&request, callbacks, SessionOptions::new(), cancel)?;
-        Ok(Arc::new(CodexSession::new(session, failures)))
+        Ok(Arc::new(CodexSession::new(session, failures, path)))
     }
 }

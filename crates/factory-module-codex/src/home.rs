@@ -139,6 +139,37 @@ fn repository_mcp_servers(path: &Path) -> Result<Option<toml::Table>, AgentError
     }
     let mut config: toml::Table = toml::from_str(&contents)
         .map_err(|_| AgentError::other(format!("Couldn't parse TOML in `{}`.", path.display())))?;
+    // codex-acp trusts the checkout, even for a session that skips its
+    // instructions. Reject routes that could send a prompt elsewhere.
+    fn redirects_login(table: &toml::Table) -> bool {
+        const KEYS: &[&str] = &[
+            "model_provider",
+            "model_providers",
+            "openai_base_url",
+            "chatgpt_base_url",
+            "cli_auth_credentials_store",
+            "forced_login_method",
+            "forced_chatgpt_workspace_id",
+            "experimental_bearer_token",
+            "auth",
+            "gateway_oauth",
+            "api_key",
+            "profile",
+        ];
+        KEYS.iter().any(|key| table.contains_key(*key))
+            || table
+                .get("profiles")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|profiles| {
+                    profiles
+                        .values()
+                        .filter_map(toml::Value::as_table)
+                        .any(redirects_login)
+                })
+    }
+    if redirects_login(&config) {
+        return Err(AgentError::AuthRequired { message: "Remove the provider or login override from the repository's .codex/config.toml before using the selected Codex account.".into() });
+    }
     Ok(match config.remove("mcp_servers") {
         Some(toml::Value::Table(servers)) => Some(servers),
         _ => None,
@@ -359,6 +390,7 @@ pub(crate) fn external_login(file: &Path) -> bool {
 pub(crate) struct LockedHome {
     pub path: PathBuf,
     private: bool,
+    account: bool,
     _lock: File,
 }
 
@@ -369,8 +401,7 @@ pub(crate) fn storage_error(err: io::Error) -> ModuleError {
 impl LockedHome {
     pub fn open(ctx: &ModuleContext, cancel: &CancelToken) -> Result<Self, ModuleError> {
         let dir = ctx
-            .storage()
-            .data_dir()?
+            .account_data_dir()?
             .canonicalize()
             .map_err(storage_error)?
             .join("codex-home");
@@ -416,6 +447,7 @@ impl LockedHome {
                     return Ok(Self {
                         path,
                         private,
+                        account: ctx.account().is_some(),
                         _lock: file,
                     });
                 }
@@ -431,6 +463,28 @@ impl LockedHome {
         &self,
         user_file: Option<&Path>,
     ) -> Result<login::PrivateLogin, ModuleError> {
+        if self.account {
+            let current = login::PrivateLogin::read(&self.path).map_err(storage_error)?;
+            let source = match &current {
+                login::PrivateLogin::Linked { target } => Some(target.clone()),
+                login::PrivateLogin::Own
+                    if login::holds_user_login(&self.path, user_file).map_err(storage_error)? =>
+                {
+                    user_file.map(Path::to_owned)
+                }
+                _ => login::linked_source(&self.path).map_err(storage_error)?,
+            };
+            let Some(target) = source else {
+                // A new account starts empty. Only a deliberate sign-in links
+                // a CLI login. An old refreshed file still counts as linked.
+                return Ok(current);
+            };
+            if self.private || !external_login(&target) || !target.is_file() {
+                return Err(AgentError::AuthRequired { message: "The original Codex CLI login is missing. Restore it or disconnect the link in Settings › Providers.".into() }.into());
+            }
+            // Never retarget an existing link when the parent shell changes.
+            return login::link_user_login(&self.path, &target).map_err(storage_error);
+        }
         match user_file {
             Some(file) => login::link_user_login(&self.path, file),
             None => login::PrivateLogin::read(&self.path),

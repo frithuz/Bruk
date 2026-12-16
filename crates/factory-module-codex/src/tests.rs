@@ -1492,9 +1492,11 @@ fn a_linked_login_found_dead_isnt_linked_again_until_codex_login_replaces_it() {
         r#"{"tokens":{"access_token":"a1","refresh_token":"r1"}}"#,
     )
     .unwrap();
+    let ctx = f.account("codex", false);
+    login::use_user_login(&f.home, &f.user_file).unwrap();
     let reason = login::dead_user_login_reason(&f.user_file);
     let opened = f.agent.open_session(
-        &f.ctx,
+        &ctx,
         f.request(),
         Arc::new(RecordingSessionCallbacks::new()),
         &CancelToken::new(),
@@ -1512,7 +1514,7 @@ fn a_linked_login_found_dead_isnt_linked_again_until_codex_login_replaces_it() {
     // to run codex login, without offering the dead login.
     f.fake.set_signed_in(false);
     for _ in 0..2 {
-        let status = f.agent.status(&f.ctx).unwrap();
+        let status = f.agent.status(&ctx).unwrap();
         match &status.auth {
             AuthStatus::SignedOut {
                 reason: Some(said),
@@ -1531,7 +1533,7 @@ fn a_linked_login_found_dead_isnt_linked_again_until_codex_login_replaces_it() {
         assert!(fs::symlink_metadata(f.home.join("auth.json")).is_err());
     }
     let chosen = f.agent.sign_in(
-        &f.ctx,
+        &ctx,
         SignInRequest::new(login::USER_LOGIN),
         &|_| {},
         &CancelToken::new(),
@@ -1548,7 +1550,7 @@ fn a_linked_login_found_dead_isnt_linked_again_until_codex_login_replaces_it() {
     )
     .unwrap();
     f.fake.set_signed_in(true);
-    let status = f.agent.status(&f.ctx).unwrap();
+    let status = f.agent.status(&ctx).unwrap();
     assert!(
         matches!(
             &status.auth,
@@ -1891,4 +1893,181 @@ fn a_profile_uses_the_external_cli_login_and_detaches_without_logging_out() {
         "synthetic-refresh"
     );
     assert_eq!(fs::read_to_string(&private).unwrap(), "synthetic-parent");
+}
+
+const WORK: &str = "codex:11111111111111111111111111111111";
+
+impl Fixture {
+    fn account(&self, id: &str, automatic: bool) -> ModuleContext {
+        use factory_module_api::{AgentProviderId, agent::AccountRef};
+        let account = AccountRef::new(&AgentProviderId::from_static("codex"), id).unwrap();
+        self.ctx.clone().with_account(account, automatic)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn accounts_keep_their_homes_across_refresh_disconnect_and_reopen() {
+    let f = Fixture::new();
+    let cancel = CancelToken::new();
+    let personal = f.account("codex", false);
+    let work = f.account(WORK, false);
+    let work_home = work
+        .account_data_dir()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("codex-home");
+    assert_ne!(work_home, f.home);
+    // Migration leaves an existing link in the legacy home.
+    fs::create_dir_all(&f.home).unwrap();
+    let original = r#"{"tokens":{"account_id":"one","refresh_token":"r1"}}"#;
+    fs::write(&f.user_file, original).unwrap();
+    std::os::unix::fs::symlink(&f.user_file, f.home.join("auth.json")).unwrap();
+    f.fake.set_signed_in(true);
+    let open = |ctx: &ModuleContext, request| {
+        f.agent.open_session(
+            ctx,
+            request,
+            Arc::new(RecordingSessionCallbacks::new()),
+            &cancel,
+        )
+    };
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| open(&personal, f.request()).unwrap());
+        let second = open(&work, f.request()).unwrap();
+        (first.join().unwrap(), second)
+    });
+    let session = second.session_id().to_owned();
+    assert_eq!(
+        fs::read_link(f.home.join("auth.json")).unwrap(),
+        f.user_file
+    );
+    assert!(!work_home.join("auth.json").exists());
+    assert!(work_home.join("config.toml").is_file());
+    assert!(matches!(
+        open(&f.account("codex", true), f.request()),
+        Err(AgentError::AuthRequired { .. })
+    ));
+
+    // Atomic token refresh replaces the link with a regular file. Restart
+    // must preserve the external classification even after that rename.
+    let refresh = f.home.join("refresh");
+    fs::write(&refresh, original.replace("r1", "r2")).unwrap();
+    fs::rename(&refresh, f.home.join("auth.json")).unwrap();
+    let restarted = CodexAgent::new().with_user_auth_files([f.user_file.clone()]);
+    let status = restarted.status(&personal).unwrap();
+    assert!(matches!(
+        status.auth,
+        AuthStatus::SignedIn {
+            linked_login: true,
+            ..
+        }
+    ));
+    fs::write(&f.user_file, original.replace("one", "different")).unwrap();
+    let changed = first.prompt(PromptRequest::text("do not send"), &cancel);
+    assert!(matches!(changed, Err(AgentError::AuthRequired { .. })));
+    assert!(f.fake.received("session/prompt").is_empty());
+    assert!(matches!(
+        open(&personal, f.request()),
+        Err(AgentError::AuthRequired { .. })
+    ));
+    second.prompt(PromptRequest::text("work"), &cancel).unwrap();
+    first.close().unwrap();
+    second.close().unwrap();
+    restarted.forget_secrets(&personal).unwrap();
+    assert!(!f.home.join("auth.json").exists());
+    assert!(f.fake.received("logout").is_empty());
+    assert_eq!(
+        fs::read_to_string(&f.user_file).unwrap(),
+        original.replace("one", "different")
+    );
+    // A rename only changes the display name. Rebuild the context by ID.
+    let mut request = f.request();
+    request.resume_session_id = Some(session);
+    open(&f.account(WORK, false), request)
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(
+        Path::new(&f.fake.spawned().last().unwrap().env["CODEX_HOME"]),
+        work_home
+    );
+    assert_eq!(f.fake.received("session/resume").len(), 1);
+}
+
+#[test]
+fn a_changed_workspace_and_repository_login_route_block_before_a_prompt() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let changed = Arc::new(AtomicBool::new(false));
+    let flag = changed.clone();
+    let f = Fixture::with(|fake| {
+        fake.with_status_for_env(move |_| {
+        let org = if flag.load(Ordering::Relaxed) {"two"} else {"one"};
+        Some(json!({"state":"authenticated","accounts":[{"label":"Work", "email":"agent@example.test","organization":org,"_meta":{"kind":"account"}}]}))
+    })
+    });
+    let ctx = f.account(WORK, true);
+    let open = || {
+        f.agent.open_session(
+            &ctx,
+            f.request(),
+            Arc::new(RecordingSessionCallbacks::new()),
+            &CancelToken::new(),
+        )
+    };
+    open().unwrap().close().unwrap();
+    changed.store(true, Ordering::Relaxed);
+    assert!(matches!(open(), Err(AgentError::AuthRequired { .. })));
+    assert_eq!(f.fake.received("session/new").len(), 1);
+    let repo = f.workspace.join(".codex");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        repo.join("config.toml"),
+        "[profiles.local]\nmodel_provider='secret-route'",
+    )
+    .unwrap();
+    let before = f.fake.spawned().len();
+    assert!(
+        matches!(open(), Err(AgentError::AuthRequired{message}) if message.contains(".codex/config.toml") && !message.contains("secret-route"))
+    );
+    assert_eq!(f.fake.spawned().len(), before);
+}
+
+#[test]
+fn browser_port_contention_and_cancellation_leave_other_methods_available() {
+    let f = Fixture::new();
+    let sign_in = |id, request, cancel: &CancelToken| {
+        f.agent
+            .sign_in(&f.account(id, false), request, &|_| {}, cancel)
+    };
+    let cancel = CancelToken::new();
+    let port = crate::agent::BROWSER.lock().unwrap();
+    let err = sign_in("codex", SignInRequest::new(login::BROWSER_LOGIN), &cancel).unwrap_err();
+    assert!(err.to_string().contains("device code"));
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        sign_in(WORK, SignInRequest::new(login::DEVICE_CODE), &cancelled),
+        Err(ModuleError::Cancelled)
+    ));
+    assert!(f.fake.spawned().is_empty());
+    let key = sign_in(
+        WORK,
+        SignInRequest::new(login::API_KEY).with_secret_input("fake-key"),
+        &cancel,
+    )
+    .unwrap();
+    assert!(
+        matches!(key, AuthStatus::SignedIn{method_id:Some(method), ..} if method == login::API_KEY)
+    );
+    drop(port);
+    let chatgpt = sign_in("codex", SignInRequest::new(login::BROWSER_LOGIN), &cancel).unwrap();
+    assert!(
+        matches!(chatgpt, AuthStatus::SignedIn{method_id:Some(method), ..} if method == login::BROWSER_LOGIN)
+    );
+    let status = f.agent.status(&f.account(WORK, false)).unwrap();
+    assert!(
+        matches!(status.auth, AuthStatus::SignedIn{method_id:Some(method), ..} if method == login::API_KEY)
+    );
 }

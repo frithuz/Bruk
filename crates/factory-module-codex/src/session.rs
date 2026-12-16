@@ -19,11 +19,30 @@ use crate::adapter::TurnFailures;
 pub(crate) struct CodexSession {
     inner: Arc<AcpSession>,
     failures: TurnFailures,
+    home: Option<std::path::PathBuf>,
 }
 
 impl CodexSession {
-    pub(crate) fn new(inner: Arc<AcpSession>, failures: TurnFailures) -> Self {
-        Self { inner, failures }
+    pub(crate) fn new(
+        inner: Arc<AcpSession>,
+        failures: TurnFailures,
+        home: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            inner,
+            failures,
+            home,
+        }
+    }
+
+    fn check_account(&self) -> Result<(), AgentError> {
+        if let Some(path) = &self.home {
+            factory_acp::sign_in::codex::check_identity(
+                path,
+                self.inner.connection().pushed_auth_status().as_ref(),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -41,6 +60,7 @@ impl AgentSession for CodexSession {
         request: PromptRequest,
         cancel: &CancelToken,
     ) -> Result<PromptOutcome, AgentError> {
+        self.check_account()?;
         self.failures.start_turn();
         let outcome = self.inner.prompt(request, cancel);
         let error = self.failures.end_turn();
@@ -54,6 +74,7 @@ impl AgentSession for CodexSession {
     }
 
     fn steer(&self, note: &str) -> Result<(), AgentError> {
+        self.check_account()?;
         self.inner.steer(note)
     }
 
