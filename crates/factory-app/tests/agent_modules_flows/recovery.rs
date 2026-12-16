@@ -105,3 +105,339 @@ states:
         "started\n"
     );
 }
+
+const REPLY_SECRET: &str = "sample-private-value-98765";
+
+fn restart_at_questions(
+    fake: &Fake,
+    root: &Path,
+) -> (App, PathBuf, Arc<factory_core::secrets::MemoryStore>) {
+    const QUESTIONS_CHILD: &str = "BRUK_QUESTIONS_CHILD";
+    fake.script(|turn| {
+        if turn.text == "Make a plan" {
+            let reply = turn.bruk().call(
+                "ask_questions",
+                json!({"questions":[
+                    {"question":"Scope?", "options":["Small","Large"]},
+                    {"question":"Deadline?"}
+                ]}),
+            );
+            assert!(reply.contains("recorded"), "{reply}");
+            turn.reply("Waiting for scope.");
+        } else if turn.text.contains("Small") && turn.text.contains("Friday") {
+            turn.hold();
+            turn.bruk().call(
+                "ask_questions",
+                json!({"questions":[{"question":"Time zone?", "options":[REPLY_SECRET]}]}),
+            );
+            turn.reply("One more question.");
+        } else if turn.text.contains("Eastern") {
+            turn.reply("Draft one");
+        } else if turn.text.contains("Include dates") {
+            turn.reply("Revised draft");
+        } else {
+            panic!("unexpected prompt {:?}", turn.text);
+        }
+        turn.usage(used(100, 20).with_cost_micros(500));
+        done()
+    });
+    if let Some(root) = std::env::var_os(QUESTIONS_CHILD).map(PathBuf::from) {
+        let path = root.join("bruk.db");
+        let repo = root.join("checkout");
+        let workflows = repo.join(".agents/bruk/workflows");
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(
+            workflows.join("review.yaml"),
+            r#"id: review
+meta: {bruk: {name: Review}}
+initial: plan
+states:
+  plan:
+    invoke:
+      id: planner
+      src: bruk.agent
+      input: {provider: claude, prompt: Make a plan, conversation: true}
+      onDone: {target: review}
+  review:
+    invoke:
+      id: review
+      src: bruk.gate
+      input: {revise: planner, prompt: "{{ steps.planner.output }}"}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+          target: plan
+        - target: done
+  done: {type: final}
+"#,
+        )
+        .unwrap();
+        let mut app = start_with_claude(path.clone());
+        wait_until(&mut app, "checking Claude at launch", || {
+            saved_check(&path) == Some(ready_as("me@example.com"))
+        });
+        link_project(&mut app, "checkout", &repo);
+        start_run(&mut app, "review");
+        app.press("id:sidebar-inbox-btn").unwrap();
+        app.wait_for_within("id:inbox-send-answers", WAIT).unwrap();
+        std::process::exit(71);
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "recovery::workflow_questions_survive_restart_and_answers_do_not_approve_review",
+            "--nocapture",
+        ])
+        .env(QUESTIONS_CHILD, root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(71),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+
+    // A fresh resolver has never read the project's secret before this answer.
+    use factory_core::secrets::{MemoryStore, SecretStore, keychain_account_key};
+    let path = root.join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db.list_all_workflow_runs().unwrap()[0].project_id;
+    let secret = factory_core::SecretRecord::new_keychain(
+        "REPLY_TOKEN",
+        factory_core::SecretKind::Env {
+            scope: factory_core::EnvScope::Project(project),
+            exposure: factory_core::Exposure::AgentAndSteps,
+        },
+        0,
+    );
+    db.insert_secret_row(&secret).unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let key = keychain_account_key(&db.ensure_db_instance_id().unwrap(), &secret.id);
+    store
+        .set(&key, &secret.name, &REPLY_SECRET.to_owned().into())
+        .unwrap();
+    let mut app = start_with_db_and_secret_store(path.clone(), store.clone());
+    wait_until(&mut app, "checking Claude at restart", || {
+        saved_check(&path) == Some(ready_as("me@example.com"))
+    });
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for_within("id:inbox-answer-1", WAIT).unwrap();
+    (app, path, store)
+}
+
+#[test]
+fn workflow_questions_can_be_stopped_after_restart() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let (mut app, path, _) = restart_at_questions(&fake, temp.path());
+    app.press("id:inbox-stop-conversation").unwrap();
+    app.wait_for_gone("id:inbox-send-answers", WAIT).unwrap();
+    let id = wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Stopped);
+    let db = ProjectDatabase::open(&path).unwrap();
+    let run = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    let journal = db.workflow_journal(run.project_id, &id).unwrap().unwrap();
+    assert!(journal.checkpoint().host().questions().next().is_none());
+    assert!(fake.prompt_texts().is_empty());
+}
+
+#[test]
+fn workflow_questions_survive_restart_and_answers_do_not_approve_review() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let (mut app, path, store) = restart_at_questions(&fake, temp.path());
+    app.press("id:inbox-suggestion-0-0").unwrap();
+    app.paste(
+        "id:inbox-answer-1",
+        &nsh_core::PasteEvent::new(format!("Friday {REPLY_SECRET}")),
+    )
+    .unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    let run = db.list_all_workflow_runs().unwrap().pop().unwrap();
+    let checkpoint = || {
+        db.workflow_journal(run.project_id, &run.id)
+            .unwrap()
+            .unwrap()
+    };
+    let revision = checkpoint().revision();
+    store.set_status(factory_core::secrets::StoreStatus::Locked);
+    app.press("id:inbox-send-answers").unwrap();
+    app.wait_for_within("text:/Could not check project secrets/", WAIT)
+        .unwrap();
+    assert_eq!(checkpoint().revision(), revision);
+    assert!(fake.prompt_texts().is_empty());
+    store.set_status(factory_core::secrets::StoreStatus::Available);
+    app.press("id:inbox-send-answers").unwrap();
+    wait_until(&mut app, "agent received the redacted answer", || {
+        fake.state().turn_held
+    });
+    let saved = serde_json::to_string(&checkpoint()).unwrap();
+    for text in [&saved, &fake.prompt_texts()[0]] {
+        assert!(!text.contains(REPLY_SECRET));
+        assert!(text.contains("Friday [secret:REPLY_TOKEN]"));
+    }
+    fake.state().release_turn = true;
+    app.wait_for_within("Time zone?", WAIT).unwrap();
+    let saved = serde_json::to_string(&checkpoint()).unwrap();
+    assert!(!saved.contains(REPLY_SECRET));
+    let pending = checkpoint();
+    let (_, _, questions) = pending.checkpoint().host().questions().next().unwrap();
+    assert_eq!(questions[0].options, ["[secret:REPLY_TOKEN]"]);
+    app.paste(
+        "id:inbox-answer-0",
+        &nsh_core::PasteEvent::new(format!("Eastern {REPLY_SECRET}")),
+    )
+    .unwrap();
+    app.press("id:inbox-send-answers").unwrap();
+    app.wait_for_within("id:inbox-approve-review", WAIT)
+        .unwrap();
+    app.wait_for("Draft one").unwrap();
+    app.paste(
+        "id:inbox-note-input",
+        &nsh_core::PasteEvent::new("Include dates"),
+    )
+    .unwrap();
+    app.press("id:inbox-request-changes").unwrap();
+    app.wait_for_within("Revised draft", WAIT).unwrap();
+    app.press("id:inbox-approve-review").unwrap();
+    let id = wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
+    let db = ProjectDatabase::open(&path).unwrap();
+    let run = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    assert_eq!(run.view.usage.tokens, 4 * 120);
+    assert_eq!(run.view.usage.spent_micros, 4 * 500);
+    assert_eq!(run.view.steps[0].progress.tokens_used, 3 * 120);
+    assert_eq!(run.view.steps[2].progress.tokens_used, 120);
+    assert!(run.view.steps[0].next_callout.is_none());
+    assert_eq!(fake.prompt_texts().len(), 3);
+    assert!(fake.prompt_texts()[1].contains("Eastern [secret:REPLY_TOKEN]"));
+    assert!(
+        fake.prompt_texts()
+            .iter()
+            .all(|text| !text.contains(REPLY_SECRET))
+    );
+    assert_eq!(
+        fake.state().sessions[0].resumed.as_deref(),
+        Some("fake-session-1")
+    );
+    let transcript = format!("{:?}", run.view.steps[0].transcript);
+    for text in [
+        "Waiting for scope.",
+        "Friday",
+        "One more question.",
+        "Eastern",
+        "Draft one",
+    ] {
+        assert_eq!(transcript.matches(text).count(), 1, "{transcript}");
+    }
+}
+
+#[test]
+fn workflow_questions_acknowledged_before_a_pause_survive_turn_continuation() {
+    resume_first_turn(false);
+}
+
+#[test]
+fn a_suspended_first_turn_cannot_reopen_under_a_different_sandbox() {
+    resume_first_turn(true);
+}
+
+fn resume_first_turn(change_sandbox: bool) {
+    use factory_core::RunExecutionState as State;
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    fake.script(|turn| {
+        if turn.text == "Interview" {
+            let reply = turn.bruk().call(
+                "ask_questions",
+                json!({"questions":[
+                    {"question":"When?", "options":["Today"]}, {"question":"Who?"}
+                ]}),
+            );
+            assert!(reply.contains("recorded"));
+            turn.hold();
+            return PromptOutcome::new(StopReason::Suspended);
+        }
+        turn.reply("Ready");
+        done()
+    });
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("bruk.db");
+    let repo = temp.path().join("checkout");
+    let workflows = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&workflows).unwrap();
+    fs::write(
+        workflows.join("interview.yaml"),
+        r#"id: interview
+meta: {bruk: {name: Interview}}
+initial: ask
+states:
+  ask:
+    invoke:
+      id: interviewer
+      src: bruk.agent
+      input: {provider: claude, prompt: Interview, conversation: true}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    )
+    .unwrap();
+    {
+        let mut app = start_with_claude(path.clone());
+        wait_until(&mut app, "checking Claude", || {
+            saved_check(&path) == Some(ready_as("me@example.com"))
+        });
+        link_project(&mut app, "checkout", &repo);
+        start_run(&mut app, "interview");
+        wait_until(&mut app, "questions recorded", || fake.state().turn_held);
+        app.press_key("mod+i").unwrap();
+        app.press("id:inbox-pause-all").unwrap();
+        app.wait_for("Pausing…").unwrap();
+        fake.state().release_turn = true;
+        wait_for_run_saved(&mut app, 1, State::Paused);
+        app.wait_for_within("Paused · progress saved. Safe to quit Bruk.", WAIT)
+            .unwrap();
+        assert!(!app.screen().matches("id:inbox-send-answers").unwrap());
+    }
+    if change_sandbox {
+        use factory_types::ProjectSandboxMode;
+        let db = ProjectDatabase::open(&path).unwrap();
+        let project = db.list_all_workflow_runs().unwrap()[0].project_id;
+        let mut settings = db
+            .load_project_settings(project)
+            .unwrap()
+            .unwrap_or_else(|| {
+                factory_config::ProjectSettings::for_project(
+                    "checkout",
+                    repo.to_str().unwrap(),
+                    "main",
+                )
+            });
+        settings.sandbox_mode = match settings.sandbox_mode {
+            ProjectSandboxMode::ReadOnly => ProjectSandboxMode::WorkspaceWrite,
+            _ => ProjectSandboxMode::ReadOnly,
+        };
+        db.save_project_settings(project, &settings).unwrap();
+    }
+    let mut app = start_with_db(path);
+    app.press_key("mod+i").unwrap();
+    app.wait_for("Resume All Work").unwrap();
+    app.press("id:inbox-pause-all").unwrap();
+    if change_sandbox {
+        wait_for_run_saved(&mut app, 1, State::Failed);
+        assert_eq!(fake.state().sessions.len(), 1);
+        return;
+    }
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for_within("id:inbox-answer-1", WAIT).unwrap();
+    assert_eq!(fake.prompt_texts(), ["Interview"]);
+    app.press("id:inbox-suggestion-0-0").unwrap();
+    app.paste("id:inbox-answer-1", &nsh_core::PasteEvent::new("The team"))
+        .unwrap();
+    app.press("id:inbox-send-answers").unwrap();
+    wait_for_run_saved(&mut app, 1, State::Succeeded);
+    let prompts = fake.prompt_texts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("Today") && prompts[1].contains("The team"));
+}

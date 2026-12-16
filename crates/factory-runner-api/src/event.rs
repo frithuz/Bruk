@@ -343,6 +343,23 @@ pub enum RunnerEvent {
         lane: String,
         diffs: Vec<DiffFileChange>,
     },
+    /// Delivered only after the harness has closed and the round is durable.
+    QuestionsRequested {
+        id: String,
+        step_index: usize,
+        node_path: NodePath,
+        step_title: String,
+        provider: AgentProviderId,
+        questions: Vec<factory_types::AgentQuestion>,
+        usage: factory_workflows::RunUsage,
+        elapsed_ms: u64,
+    },
+    /// The runner committed the reply and can dispatch it. Never include the answers here.
+    AnswersSaved {
+        id: String,
+        step_index: usize,
+        node_path: NodePath,
+    },
     ApprovalRequested {
         gate_id: String,
         step_index: usize,
@@ -423,6 +440,8 @@ impl RunnerEvent {
             | Self::SubagentFinished { node_path, .. }
             | Self::StepFinished { node_path, .. }
             | Self::StepStatusChanged { node_path, .. }
+            | Self::QuestionsRequested { node_path, .. }
+            | Self::AnswersSaved { node_path, .. }
             | Self::ApprovalRequested { node_path, .. }
             | Self::RunResumed { node_path, .. } => Some(node_path),
             Self::SecretProblem { node_path, .. } => node_path.as_ref(),

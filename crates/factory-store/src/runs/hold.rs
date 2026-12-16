@@ -794,7 +794,7 @@ impl Inbox {
         self.file_saved_request(run.attention_request())
     }
 
-    fn file_saved_request(
+    pub(crate) fn file_saved_request(
         &mut self,
         req: AttentionRequest,
     ) -> Option<nsh_core::notifications::Notification> {
@@ -1028,6 +1028,9 @@ pub(crate) fn file_held_run_items(
 ) {
     for item in held.interrupted.values() {
         let run = &item.saved;
+        if let Some(journal) = &item.journal {
+            inbox.restore_questions(run, journal);
+        }
         let why = item.error.as_ref().unwrap_or(&run.summary).clone();
         let title = format!("Run #{} was interrupted", run.run_number);
         let state = run.status.label().to_owned();
@@ -1059,7 +1062,17 @@ pub(crate) fn file_held_run_items(
         });
     }
     for run in held.runs.values() {
-        let _ = inbox.file_held_run(run);
+        let journal = db.and_then(|db| {
+            db.workflow_journal(run.saved.project_id, &run.saved.id)
+                .ok()
+                .flatten()
+        });
+        if !journal.as_ref().is_some_and(|j| j.waiting_for_answers()) {
+            let _ = inbox.file_held_run(run);
+        }
+        if let Some(journal) = journal {
+            inbox.restore_questions(&run.saved, &journal);
+        }
         // Reconstruct the original review alongside the hold. Only the
         // pending occurrence may reappear, never an earlier revision.
         let saved = &run.saved;
@@ -1667,6 +1680,7 @@ fn end_saved_run(
         s.run_views
             .replace_shown_run(&key, saved.run_number, &saved.view);
         closed = s.inbox.settle_held_run(&run_id, outcome);
+        closed_gates.extend(s.inbox.close_questions(&run_id, None));
         // The approval gates it was held waiting at (BRUK-175) wait no more.
         let gates: Vec<String> = s
             .inbox

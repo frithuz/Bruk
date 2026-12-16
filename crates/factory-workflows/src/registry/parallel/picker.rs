@@ -40,6 +40,9 @@ impl Work {
             && let Some(map) = args.as_object_mut()
         {
             map.remove("artifact_versions");
+            // Conversation identities and routing belong to the workflow host.
+            map.remove("conversation");
+            map.remove("revise");
             if self.src != "bruk.shell" {
                 map.remove("artifacts");
             }

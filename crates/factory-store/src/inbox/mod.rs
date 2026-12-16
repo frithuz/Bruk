@@ -1,5 +1,6 @@
 //! The Inbox: what runs and chats ask of the user, selecting an item, and answering it.
 
+pub(crate) mod conversations;
 pub(crate) mod modules;
 pub(crate) mod permissions;
 pub(crate) mod setup;
@@ -37,6 +38,8 @@ pub(crate) struct Inbox {
     pub(crate) inbox_always_allow_pattern: String,
     pub(crate) inbox_note_draft: String,
     pub(crate) inbox_question_choice: Option<String>,
+    pub(crate) conversation_drafts: std::collections::BTreeMap<String, Vec<String>>,
+    pub(crate) sending_answers: std::collections::BTreeMap<String, conversations::Submission>,
     pub(crate) inbox_feedback: Option<String>,
 }
 
@@ -572,6 +575,12 @@ pub fn inbox_deny_selected() {
 }
 
 pub fn inbox_answer_question() {
+    if let Some(req) = inbox_selected_pending()
+        && matches!(req.body, AttentionRequestBody::Conversation { .. })
+    {
+        conversations::send_answers(&req.id);
+        return;
+    }
     let mut closed_id = None;
     batch(|| {
         shell().update(|shell| {
@@ -599,6 +608,11 @@ pub fn inbox_answer_question() {
 }
 
 pub fn inbox_let_agent_decide() {
+    if inbox_selected_pending()
+        .is_some_and(|req| matches!(req.body, AttentionRequestBody::Conversation { .. }))
+    {
+        return;
+    }
     let mut closed_id = None;
     batch(|| {
         shell().update(|shell| {
@@ -780,6 +794,12 @@ pub fn inbox_secondary_deny_shortcut() {
 }
 
 pub fn inbox_open_selected_run() {
+    if let Some(AttentionRequestBody::Conversation { run_id, .. }) =
+        inbox_selected_pending().map(|r| r.body)
+    {
+        crate::runs::view::open_workflow_run_by_id(&run_id);
+        return;
+    }
     let target = inbox().with(|s| {
         let id = s.inbox_selected_id.as_deref()?;
         if let Some(req) = s.inbox.pending_by_id(id) {

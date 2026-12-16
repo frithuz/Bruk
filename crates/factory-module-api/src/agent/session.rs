@@ -203,6 +203,11 @@ pub struct SessionStartRequest {
     /// it. It isn't in [`mcp_servers`](Self::mcp_servers).
     #[serde(default)]
     pub bruk_mcp_server: Option<McpServerConfig>,
+    /// This workflow step can ask the operator questions between turns. Refuse
+    /// to open if the session cannot be reopened or the provider would omit
+    /// Bruk's MCP server, including when repository rules deny its tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow_conversation: bool,
     /// The tools the Bruk agent's definition lets the agent use and keeps it from. The host
     /// refuses permission requests they rule out; modules also pass them on to agents that take
     /// them, and warn about what their agent can't be held to (see [`ToolPolicy`]).
@@ -246,6 +251,7 @@ impl SessionStartRequest {
             config_overrides: SettingsMap::new(),
             mcp_servers: Vec::new(),
             bruk_mcp_server: None,
+            workflow_conversation: false,
             tool_policy: ToolPolicy::default(),
             env_token,
             resume_session_id: None,
@@ -273,6 +279,7 @@ setters!(SessionStartRequest {
     with_reasoning_effort(reasoning_effort): some String;
     with_mcp_server(mcp_servers): push McpServerConfig;
     with_bruk_mcp_server(bruk_mcp_server): some McpServerConfig;
+    with_workflow_conversation(workflow_conversation): exact bool;
     with_tool_policy(tool_policy): exact ToolPolicy;
     with_resume_session_id(resume_session_id): some String;
     with_replay_history(replay_history): exact bool;

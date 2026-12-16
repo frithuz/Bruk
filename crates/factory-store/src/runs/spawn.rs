@@ -877,7 +877,8 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
         saved.run_number,
         held.record.resume.is_some()
     );
-    start_machine(launch, true, config);
+    // Keep the Inbox open for any follow-up questions after a restart.
+    start_machine(launch, !saved.view.waiting_for_answers(), config);
     Ok(())
 }
 
@@ -1062,12 +1063,6 @@ fn start_machine(
                         agent_found_signed_out(&report.blocked.agent.provider);
                     }
                 }
-                if let RunnerEvent::StepFinished { tokens_used, .. } = &event
-                    && let Ok(mut reg) = runner_registry().lock()
-                    && let Some(run) = reg.active_runs.get_mut(&run_id)
-                {
-                    run.record.tokens = run.record.tokens.saturating_add(*tokens_used);
-                }
                 if let RunnerEvent::RunStarted {
                     is_isolated_worktree: true,
                     ref worktree_path,
@@ -1083,6 +1078,17 @@ fn start_machine(
                     });
                 }
                 match &event {
+                    RunnerEvent::AnswersSaved { id, .. } => crate::inbox::conversations::sent(id),
+                    RunnerEvent::QuestionsRequested { id, step_index, step_title, provider, questions, .. } => {
+                        let mut notification = None;
+                        inbox().update(|s| {
+                            notification = s.file_questions(&PermissionContext {
+                                project_name: &proj_name, workflow_name: &wf_name, run_number,
+                                work: work_key.as_ref(), step_title, provider: provider.clone(),
+                            }, &run_id, *step_index, id, questions);
+                        });
+                        post_mcp_notifications(notification.into_iter().collect());
+                    }
                     RunnerEvent::McpProblem {
                         step_title,
                         problem,
@@ -1256,6 +1262,7 @@ fn start_machine(
                         }
                     }
                     RunnerEvent::StepStatusChanged { step_index, status: RunStepStatus::Stopped, .. } => {
+                        inbox().update(|s| close_notifications(s.close_questions(&run_id, Some(*step_index))));
                         let gate_id = runner_registry().lock().ok().and_then(|mut reg| {
                             let id = reg.review_gate_for(&run_id, *step_index)?;
                             reg.gates_by_id.remove(&id);
@@ -1569,7 +1576,13 @@ fn start_machine(
                 } else {
                     // Every other event changes the run's view alone.
                     run_views().update(|s| {
-                        s.apply_run_event(&run_key, &run_id, &event);
+                        let view = s.apply_run_event(&run_key, &run_id, &event);
+                        if matches!(event, RunnerEvent::StepFinished { .. } | RunnerEvent::QuestionsRequested { .. })
+                            && let Ok(mut reg) = runner_registry().lock()
+                            && let Some(run) = reg.active_runs.get_mut(&run_id)
+                        {
+                            run.record.tokens = view.usage.tokens;
+                        }
                     });
                 }
 
@@ -1588,6 +1601,11 @@ fn start_machine(
 
                 if is_finished {
                     let mut questions = Vec::new();
+                    if matches!(&event, RunnerEvent::RunFinished { status, .. } if status.is_terminal()) {
+                        inbox().update(|s| close_notifications(s.close_questions(&run_id, None)));
+                    } else {
+                        inbox().update(|s| s.release_unsaved_answers(&run_id));
+                    }
                     if let Ok(mut reg) = runner_registry().lock() {
                         reg.active_runs.remove(&run_id);
                         reg.gates_by_id.retain(|_, gate| gate.run_id != run_id);

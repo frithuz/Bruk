@@ -1,7 +1,9 @@
 //! Agent steps through agent modules.
 //!
-//! Every agent step runs through the agent's module: the runner opens one session per step
-//! through the module host ([`ModuleHost::open_session`]) and sees only the module API. The host redacts every event with the run's redactor, answers
+//! The runner opens the step's session through the module host ([`ModuleHost::open_session`]).
+//! Conversational steps can reopen that session after a completed turn, once the operator
+//! answers the questions collected by the parent session's MCP tool. No session stays open
+//! during that wait. The host redacts every event with the run's redactor, answers
 //! permission requests from the step's sandbox mode and the project's network policy, and prompts
 //! the agent again after a refusal ends its turn; the runner turns what comes back into the
 //! step's transcript, usage and outcome. Requests the network policy leaves to people go to the
@@ -47,6 +49,8 @@
 //! out, or the branch's history rewritten) holds the run at it, frozen, for people to put the
 //! checkout back and Retry Step.
 
+mod questions;
+
 use std::{
     collections::HashMap,
     sync::{Arc, mpsc},
@@ -60,8 +64,8 @@ use factory_config::mcp::{
 use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
-        AgentDescriptor, AgentError, AgentEvent, FileDiff, McpServerState, PromptRequest,
-        SandboxMode, StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport,
+        AgentDescriptor, AgentError, AgentEvent, BRUK_MCP_SERVER, FileDiff, McpServerState,
+        PromptRequest, SandboxMode, StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport,
     },
 };
 use factory_modules::{
@@ -630,6 +634,8 @@ struct StepTranscript<'a> {
     message: String,
     tools: Vec<PendingTool>,
     mcp_failures: McpFailureTracker,
+    // The internal server is outside the project's optional MCP server list.
+    question_tool_failed: bool,
     /// Servers the step needs that the agent couldn't start.
     mcp_blocking: Vec<McpProblem>,
     /// The step timeout after which the host cancelled the step's last turn, because its agent
@@ -875,6 +881,10 @@ impl<'a> StepTranscript<'a> {
         reason: String,
         blocks_session: bool,
     ) {
+        if server == BRUK_MCP_SERVER {
+            self.question_tool_failed = true;
+            return;
+        }
         let failure = McpRuntimeFailure { server, reason };
         match self.mcp_failures.record(&self.mcp, &failure) {
             Some(mut problem) => {
@@ -1220,6 +1230,9 @@ fn run_session(
             .with_replay_history(false),
         None => request,
     };
+    let needs_questions = request.workflow_conversation;
+    transcript.question_tool_failed = false;
+    let expected = request.resume_session_id.clone();
     let opened = host.open_session(request, sink, &cancel);
     drain(env, &rx, transcript);
     let session = match opened {
@@ -1247,12 +1260,18 @@ fn run_session(
     if let Some(audit) = &transcript.audit {
         audit.session(&session, &env.redactor);
     }
-    if let Some(turn) = &env.control.suspended
-        && turn.session != transcript.session_id
+    if expected
+        .as_ref()
+        .is_some_and(|id| *id != transcript.session_id)
     {
         close_children(transcript);
         session.close();
         return SessionEnd::Turn(None);
+    }
+    if needs_questions && transcript.question_tool_failed {
+        close_children(transcript);
+        session.close();
+        return SessionEnd::NotOpened(HostError::BrukTools(questions::UNAVAILABLE.into()));
     }
     if !transcript.mcp_blocking.is_empty() {
         // A server the step needs failed while the session opened: don't let the agent start.
@@ -1282,11 +1301,14 @@ fn run_session(
     let turn_cancel = CancelToken::new();
     let worker_session = Arc::clone(&session);
     let worker_cancel = turn_cancel.clone();
+    // Recheck saved replies against the credentials resolved for this turn.
+    let reply = (expected.is_some() && env.control.suspended.is_none())
+        .then(|| env.redactor.redact(prompt));
     let prompt = env
         .control
         .suspended
         .is_none()
-        .then(|| PromptRequest::text(prompt.to_owned()));
+        .then(|| PromptRequest::text(reply.as_deref().unwrap_or(prompt).to_owned()));
     let pause = env.control.shared.pause_signal.clone();
     let spawned = std::thread::Builder::new()
         .name("bruk-agent-step".to_owned())
@@ -1312,6 +1334,9 @@ fn run_session(
         .into())));
     }
 
+    if let Some(reply) = reply {
+        transcript.append(env, StepTranscriptEntry::UserSteering { message: reply });
+    }
     let mut steering_open = session.agent().capabilities.supports_steering;
     // Stop and steering notes wake this thread, as the turn's events and end do.
     let _steering_wake = steering_open.then(|| {
@@ -1601,13 +1626,20 @@ fn wait_to_try_again(
     true
 }
 
+#[derive(Default)]
+struct Effects {
+    settings_change: Option<StepSettingsChange>,
+    turn: Option<super::ConversationTurn>,
+}
+
 impl Step for AgentTaskStepDef {
     fn run(&self, env: &mut StepEnv<'_>, input: &StepInput<'_>) -> StepResult {
-        let mut settings_change = None;
-        let outcome = run_agent_step(env, self, input, &mut settings_change);
+        let mut effects = Effects::default();
+        let outcome = run_agent_step(env, self, input, &mut effects);
         StepResult {
             outcome,
-            settings_change,
+            settings_change: effects.settings_change,
+            turn: effects.turn,
         }
     }
 }
@@ -1619,12 +1651,13 @@ fn run_agent_step(
     env: &mut StepEnv<'_>,
     step: &AgentTaskStepDef,
     input: &StepInput<'_>,
-    settings_change: &mut Option<StepSettingsChange>,
+    effects: &mut Effects,
 ) -> Result<StepOutput, RunnerError> {
     let started = Instant::now();
 
     let mut effective_step = step.clone();
-    let steering = if env.control.suspended.is_none() {
+    let previous = input.machine.and_then(|(_, op)| op.conversation.as_ref());
+    let steering = if env.control.suspended.is_none() && previous.is_none() {
         env.control.drain_steering()
     } else {
         vec![]
@@ -1666,10 +1699,17 @@ fn run_agent_step(
             env: &env.request.project_env,
             resolved_secrets: resolved_secrets_opt.as_ref(),
             project_id: Some(env.request.project_id),
-            left_out: &[],
+            left_out: env
+                .control
+                .suspended
+                .as_ref()
+                .map(|s| s.left_out.as_slice())
+                .or_else(|| previous.map(|c| c.identity.left_out.as_slice()))
+                .unwrap_or_default(),
             sandbox: None,
         },
-    )?;
+    )
+    .map_err(|error| questions::setup_error(env, input, error.into()))?;
     if let Some(context) = &env.telemetry
         && let Some(agent) = &bundle.agent
     {
@@ -1679,7 +1719,8 @@ fn run_agent_step(
     }
     // The built-in reviewer has file tools but no shell. Give it the actual
     // proposal, even when the author's branch doesn't exist on origin.
-    if env.request.pull_request.is_some()
+    if !questions::reopening(env, input)
+        && env.request.pull_request.is_some()
         && bundle
             .agent
             .as_ref()
@@ -1722,7 +1763,7 @@ fn run_agent_step(
         resolved_secrets_opt,
         &steering,
         started,
-        settings_change,
+        effects,
     )
 }
 
@@ -1942,7 +1983,7 @@ fn run_through_module(
     resolved: Option<ResolvedSecrets>,
     steering: &[String],
     started: Instant,
-    settings_change: &mut Option<StepSettingsChange>,
+    effects: &mut Effects,
 ) -> Result<StepOutput, RunnerError> {
     let StepInput {
         index: step_index,
@@ -1951,6 +1992,12 @@ fn run_through_module(
         max_attempts,
         ..
     } = *input;
+    let conversational = input
+        .machine
+        .is_some_and(|(w, _)| w.input["conversation"] == true);
+    let previous = input.machine.and_then(|(_, op)| op.conversation.as_ref());
+    let saved = env.control.suspended.clone();
+    let reopening = questions::reopening(env, input);
     let provider = bundle.provider.clone();
     let modules = &env.request.agent_modules;
     let module_of = |host: &ModuleHost| {
@@ -1978,7 +2025,8 @@ fn run_through_module(
         started,
         attempt,
         max_attempts,
-    )?;
+    )
+    .map_err(|error| questions::setup_error(env, input, error))?;
     report_command_path_problem(env, step_index, node_path);
     let no_usage = StepUsage::default();
     let mut availability = None;
@@ -2010,6 +2058,9 @@ fn run_through_module(
     let host = match host {
         Ok(host) => host,
         Err(NoHost::Stopped) => return Err(stop_before_turn(env, step_index, node_path, started)),
+        Err(NoHost::Unavailable(reason)) if reopening => {
+            return Err(RunnerError::ConversationLost(reason));
+        }
         Err(NoHost::Unavailable(reason)) => {
             return Err(fail_before_turn(
                 env, step_index, node_path, started, reason, &no_usage,
@@ -2039,17 +2090,31 @@ fn run_through_module(
         );
     }
 
-    let saved = env.control.suspended.clone();
-    if let Some(turn) = &saved
-        && (turn.provider != provider.as_str()
-            || module.as_deref() != Some(&turn.module)
-            || !agent
+    let can_resume = |original: &str, owner: &str| {
+        original == provider.as_str()
+            && module.as_deref() == Some(owner)
+            && agent
                 .as_ref()
-                .is_some_and(|a| a.descriptor.capabilities.supports_session_load))
+                .is_some_and(|a| a.descriptor.capabilities.supports_session_load)
+    };
+    if previous.is_some_and(|c| {
+        !can_resume(c.identity.provider.as_str(), &c.identity.module)
+            || saved
+                .as_ref()
+                .is_some_and(|turn| turn.session != c.identity.session)
+    }) || saved
+        .as_ref()
+        .is_some_and(|turn| !can_resume(&turn.provider, &turn.module))
     {
+        if reopening {
+            return Err(RunnerError::ConversationLost(
+                "The original provider, module or session is unavailable.".into(),
+            ));
+        }
         return Err(RunnerError::OperationInterrupted);
     }
-    let exchange = super::artifacts::Exchange::prepare(env, input)?;
+    let exchange = super::artifacts::Exchange::prepare(env, input)
+        .map_err(|error| questions::setup_error(env, input, error))?;
     let mut transcript = StepTranscript {
         private_reply: exchange.reply(),
         audit: input.audit(env).map(|audit| {
@@ -2065,7 +2130,11 @@ fn run_through_module(
         step_name: &step.name,
         provider: provider.clone(),
         mcp: bundle.mcp.clone(),
-        started_without: Vec::new(),
+        started_without: saved
+            .as_ref()
+            .map(|s| s.left_out.clone())
+            .or_else(|| previous.map(|c| c.identity.left_out.clone()))
+            .unwrap_or_default(),
         attempt_banner: attempt.filter(|&a| a > 1).map(|a| AttemptBanner {
             summary: format!("Attempt {a}"),
             details: "Re-running with previous attempt outputs".to_owned(),
@@ -2073,6 +2142,7 @@ fn run_through_module(
         message: String::new(),
         tools: Vec::new(),
         mcp_failures: McpFailureTracker::default(),
+        question_tool_failed: false,
         mcp_blocking: Vec::new(),
         went_quiet: None,
         quiet_subagents: Vec::new(),
@@ -2103,12 +2173,19 @@ fn run_through_module(
     let mut resolved = resolved;
     let mut used = saved
         .as_ref()
-        .map_or_else(StepUsage::default, |turn| StepUsage {
-            tokens: turn.usage.tokens,
-            cost_micros: turn.usage.spent_micros,
-            cost_is_estimate: turn.usage.cost_is_estimate,
-            cost_unreported: turn.usage.cost_unreported,
+        .map(|s| &s.usage)
+        .or_else(|| previous.map(|c| &c.usage))
+        .map_or_else(StepUsage::default, |usage| StepUsage {
+            tokens: usage.tokens,
+            cost_micros: usage.spent_micros,
+            cost_is_estimate: usage.cost_is_estimate,
+            cost_unreported: usage.cost_unreported,
         });
+    // A durable continuation resumes the same turn. Each replacement
+    // session after a setup failure owns a fresh batch.
+    let mut questions =
+        questions::Questions::from_saved(saved.as_ref().map_or(&[], |s| s.questions.as_slice()));
+    let mut access = String::new();
     let mut waits = 0;
     let end = loop {
         if env.control.is_paused() && !env.control.is_stopped() {
@@ -2142,15 +2219,39 @@ fn run_through_module(
                     .as_ref()
                     .is_some_and(|a| a.descriptor.capabilities.prompt.additional_directories),
             );
-            let request = match &children {
+            let mut request = match &children {
                 Some(children) => request.with_bruk_tools(children.subagents.bruk_tools()),
                 None => request,
             };
+            let mut prompt = &bundle.rendered_prompt;
+            if conversational {
+                access = questions::access(env, &bundle, &request, children.as_ref());
+                if previous.is_some_and(|c| c.identity.access != access)
+                    || saved.as_ref().is_some_and(|turn| {
+                        turn.conversation_access.as_deref() != Some(access.as_str())
+                    })
+                {
+                    return Err(RunnerError::ConversationLost(
+                        "The worktree or access rules changed.".into(),
+                    ));
+                }
+                questions.attach(&mut request);
+                if let Some(c) = previous {
+                    let factory_workflow_runtime::conversation::State::Reply(reply) = &c.state
+                    else {
+                        return Err(RunnerError::ConversationLost("No reply is pending.".into()));
+                    };
+                    request = request
+                        .with_resume_session_id(&c.identity.session)
+                        .with_replay_history(false);
+                    prompt = reply;
+                }
+            }
             let end = run_session(
                 env,
                 &host,
                 request,
-                &bundle.rendered_prompt,
+                prompt,
                 &mut transcript,
                 children.as_ref(),
                 signals,
@@ -2181,6 +2282,23 @@ fn run_through_module(
         if env.control.is_paused() && matches!(end, SessionEnd::Blocked) {
             env.control.requeue_steering(steering.to_vec());
             return Err(RunnerError::HeldAtGate);
+        }
+        if reopening
+            && matches!(
+                end,
+                SessionEnd::NotOpened(_) | SessionEnd::Turn(None) | SessionEnd::Blocked
+            )
+        {
+            let reason = match &end {
+                SessionEnd::NotOpened(err) => env.redactor.redact(&err.to_string()),
+                SessionEnd::Blocked => "Required tools are unavailable.".into(),
+                _ => "The agent did not return the saved session.".into(),
+            };
+            return Err(RunnerError::ConversationLost(reason));
+        }
+        if previous.is_some() {
+            // The reply was dispatched. Never retry it via a setup or timeout hold.
+            break end;
         }
         if saved.is_some() && !matches!(end, SessionEnd::Turn(Some(Ok(_)))) {
             return Err(RunnerError::OperationInterrupted);
@@ -2216,6 +2334,7 @@ fn run_through_module(
             }
             break end;
         }
+        questions = questions::Questions::default();
         waits += 1;
         resolved = env.request.secret_resolver.as_ref().map(|resolver| {
             let resolved = resolver.resolve_for_execution(
@@ -2234,7 +2353,7 @@ fn run_through_module(
         .as_ref()
         .and_then(|snapshot| snapshot.changes_redacted(|text| env.redactor.redact(text)))
     {
-        *settings_change = note_settings_change(env, step, &transcript, change);
+        effects.settings_change = note_settings_change(env, step, &transcript, change);
     }
     // What the read-only check after the turn found and put back reaches the transcript however
     // the turn ended (BRUK-131): in a turn that finishes, as the step's failure.
@@ -2258,6 +2377,11 @@ fn run_through_module(
         && !in_failure
     {
         transcript.notice(env, env.redactor.redact(&report));
+    }
+    if previous.is_some() && holds {
+        return Err(RunnerError::ConversationLost(
+            "The follow-up turn was interrupted before it finished.".into(),
+        ));
     }
     // A step whose agent turned out to be signed out holds the run at it (BRUK-117), whether its
     // own session or turn found it or one of its subagents' did (BRUK-126).
@@ -2342,6 +2466,9 @@ fn run_through_module(
         }
         return Err(RunnerError::Suspended(Box::new(
             factory_workflow_runtime::checkpoint::SuspendedTurn {
+                conversation_access: conversational.then_some(access),
+                questions: questions.take(env),
+                left_out: transcript.started_without,
                 provider: provider.to_string(),
                 module: module.ok_or(RunnerError::OperationInterrupted)?,
                 session: transcript.session_id,
@@ -2462,6 +2589,54 @@ fn run_through_module(
         )));
     }
 
+    let elapsed_ms = duration_ms.saturating_add(previous.map_or(0, |c| c.elapsed_ms));
+    let questions = questions.take(env);
+    // Some providers only report a server startup failure during the turn.
+    // Keep any acknowledged questions, but never accept a silent omission.
+    let failure = failure.or_else(|| {
+        (conversational && !stopped && transcript.question_tool_failed && questions.is_empty())
+            .then(|| questions::UNAVAILABLE.to_owned())
+    });
+    if conversational && !stopped && failure.is_none() {
+        let waiting = !questions.is_empty();
+        if transcript.session_id.trim().is_empty() {
+            return Err(RunnerError::ConversationLost(
+                "The agent did not provide a session ID.".into(),
+            ));
+        }
+        for item in &questions {
+            let mut message = item.question.clone();
+            if !item.options.is_empty() {
+                message.push_str(&format!("\nOptions: {}", item.options.join(", ")));
+            }
+            transcript.notice(env, message);
+        }
+        effects.turn = Some(super::ConversationTurn {
+            identity: factory_workflow_runtime::conversation::Identity {
+                provider: bundle.provider.clone(),
+                module: module.ok_or_else(|| {
+                    RunnerError::ConversationLost("The module is unavailable.".into())
+                })?,
+                session: transcript.session_id.clone(),
+                left_out: transcript.started_without.clone(),
+                access,
+            },
+            questions,
+            usage: factory_workflows::RunUsage {
+                tokens: tokens_used,
+                spent_micros: cost_micros,
+                cost_is_estimate,
+                cost_unreported,
+                estimated_micros: if cost_is_estimate { cost_micros } else { 0 },
+            },
+            elapsed_ms,
+        });
+        if waiting {
+            emit_live_diffs(env);
+            // No result, private reply, artifact or StepFinished before the last turn.
+            return Ok(StepOutput::default());
+        }
+    }
     let mut output = env.redactor.redact(&message_text);
     let versions = if !stopped && failure.is_none() {
         exchange.capture(env, input, Some(&output))
@@ -2473,7 +2648,8 @@ fn run_through_module(
         // or future prompts rendered from those outputs.
         output.clear();
     }
-    let duration_ms = started.elapsed().as_millis() as u64;
+    let duration_ms =
+        (started.elapsed().as_millis() as u64).saturating_add(previous.map_or(0, |c| c.elapsed_ms));
     let stderr = failure
         .as_deref()
         .map(|reason| env.redactor.redact(reason))

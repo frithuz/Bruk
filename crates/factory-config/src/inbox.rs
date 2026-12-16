@@ -172,6 +172,11 @@ pub struct LoopExhaustedDetail {
 pub enum AttentionRequestBody {
     Permission(PermissionDetail),
     Question(QuestionDetail),
+    Conversation {
+        run_id: String,
+        step_index: usize,
+        questions: Vec<factory_types::AgentQuestion>,
+    },
     Review(ReviewDetail),
     LoopExhausted(LoopExhaustedDetail),
     McpProblem(McpProblemDetail),

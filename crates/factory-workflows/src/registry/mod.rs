@@ -294,6 +294,14 @@ impl Descriptor {
                 }
             }
             Operation::Gate => {
+                if let Some(target) = values.get("revise") {
+                    if validate_identifier(target.as_str().unwrap_or_default()).is_err() {
+                        return Err("/revise: expected an agent invocation ID".into());
+                    }
+                    if values.contains_key("choices") {
+                        return Err("/revise: revision requires Approve and Request Changes".into());
+                    }
+                }
                 if values.contains_key("lanes") && input["choices"] != "lanes" {
                     return Err("/choices: expected lanes when supplying lane options".into());
                 }
@@ -479,6 +487,7 @@ impl Default for Registry {
             &[
                 ("prompt", Text, true, Expression),
                 ("agent", Text, false, Literal),
+                ("conversation", Bool, false, Literal),
                 ("provider", Text, false, Literal),
                 ("model", Text, false, Literal),
                 ("skills", StringList, false, Literal),
@@ -511,6 +520,7 @@ impl Default for Registry {
             &[
                 ("prompt", Text, false, Expression),
                 ("choices", Json, false, Literal),
+                ("revise", Text, false, Literal),
                 ("lanes", Json, false, Expression),
                 ("artifacts", Json, false, Literal),
             ],

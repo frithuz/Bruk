@@ -369,3 +369,107 @@ states:
         view.errors
     );
 }
+
+const REVISION: &str = r#"
+id: review
+initial: plan
+states:
+  plan:
+    invoke:
+      id: planner
+      src: bruk.agent
+      input: {conversation: true, prompt: Plan}
+      onDone: {target: review}
+  review:
+    invoke:
+      id: signoff
+      src: bruk.gate
+      input: {revise: planner}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+          target: plan
+        - target: done
+  done: {type: final}
+"#;
+
+#[test]
+fn a_revision_requires_a_conversation_and_a_return_transition() {
+    let chart = REVISION;
+    let registry = Registry::default();
+    registry.compile(&Document::parse(chart).unwrap()).unwrap();
+    for invalid in [
+        chart.replace("conversation: true", "conversation: false"),
+        chart.replace("revise: planner", "revise: plan"),
+        chart.replace("target: plan", "target: done"),
+        chart.replace(
+            "revise: planner",
+            "revise: planner, choices: [accept, pass]",
+        ),
+    ] {
+        let doc = Document::parse(&invalid).unwrap();
+        assert!(registry.compile(&doc).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn revision_requires_a_completed_conversation_on_the_way_to_the_gate() {
+    let registry = Registry::default();
+    for invalid in [
+        REVISION.replace("initial: plan", "initial: review"),
+        REVISION.replace("onDone: {target: review}", "onError: {target: review}"),
+        REVISION.replace(
+            "onDone: {target: review}",
+            "onDone: {target: review}\n      onError: {target: review}",
+        ),
+    ] {
+        let doc = Document::parse(&invalid).unwrap();
+        let diagnostic = registry.compile(&doc).err().expect(&invalid);
+        assert_eq!(diagnostic.pointer, "/states/review/invoke/input/revise");
+        assert!(diagnostic.message.contains("'planner' to complete"));
+    }
+}
+
+#[test]
+fn request_changes_must_be_able_to_reach_the_planner_in_branch_order() {
+    let registry = Registry::default();
+    let returning_on_fallback = REVISION.replace(
+        "target: plan\n        - target: done",
+        "target: done\n        - target: plan",
+    );
+    let condition = "event.output.choice == 'request_changes'";
+    for invalid in [
+        REVISION.replace(condition, "event.output.choice == 'approve'"),
+        REVISION.replace(condition, "steps.signoff.choice != 'request_changes'"),
+        REVISION.replace(
+            condition,
+            "context.ready && event.output.choice == 'approve'",
+        ),
+        // The first matching branch shadows the return edge.
+        returning_on_fallback.clone(),
+        returning_on_fallback.replace(
+            condition,
+            "context.skip || !(event.output.choice == 'approve')",
+        ),
+    ] {
+        let doc = Document::parse(&invalid).unwrap();
+        let view = Projection::build(&doc, &registry);
+        let diagnostic = view.validate().expect_err(&invalid);
+        assert_eq!(diagnostic.pointer, "/states/review/invoke/input/revise");
+        assert!(diagnostic.message.contains("Request Changes"));
+        assert_eq!(registry.compile(&doc).err(), Some(diagnostic));
+    }
+    for valid in [
+        returning_on_fallback.replace(condition, "'approve' == event.output.choice"),
+        REVISION.replace(condition, "steps['signoff'].choice != 'approve'"),
+        // The operator's note and the context are unknown until the run.
+        REVISION.replace(
+            condition,
+            "event.output.choice == 'request_changes' && (context.ready ?? false)",
+        ),
+        REVISION.replace(condition, "exists(context.revision)"),
+        returning_on_fallback.replace(condition, "event.output.note == 'skip'"),
+    ] {
+        let doc = Document::parse(&valid).unwrap();
+        registry.compile(&doc).unwrap();
+    }
+}

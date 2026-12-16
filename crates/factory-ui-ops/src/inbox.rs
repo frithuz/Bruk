@@ -17,7 +17,7 @@ use factory_ui_common::controls::{
     button, detail_tab_with_ref, detail_tabs, focus_ring, input, segment,
 };
 use nsh_core::{
-    element::{KeyOptions, after_answer, on_key_with},
+    element::{IntoProp, KeyOptions, after_answer, on_key_with},
     keymap::When,
     prelude::*,
 };
@@ -851,6 +851,11 @@ fn pending_detail_surface(req: &AttentionRequest, feedback: Option<String>) -> i
         AttentionRequestBody::Permission(detail) => {
             body = body.child(permission_detail_section(req, detail));
         }
+        AttentionRequestBody::Conversation {
+            run_id, questions, ..
+        } => {
+            body = body.child(conversation_section(req, run_id, questions));
+        }
         AttentionRequestBody::Question(detail) => {
             body = body.child(question_detail_section(req, detail));
         }
@@ -1551,6 +1556,107 @@ fn always_allow_scope_button(scope: AlwaysAllowScope) -> impl IntoElement {
 
 // --- Question Detail --------------------------------------------------------------------
 
+fn conversation_section(
+    req: &AttentionRequest,
+    run_id: &str,
+    questions: &[factory_types::AgentQuestion],
+) -> impl IntoElement {
+    let round = req.id.clone();
+    let sending = computed(move || store::sending_answers(&round));
+    let mut form = view().gap(px(14.0));
+    for (index, item) in questions.iter().enumerate() {
+        let mut card = view()
+            .p(px(16.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::card_bg())
+            .gap(px(10.0))
+            .child(
+                text(format!("{}. {}", index + 1, item.question))
+                    .shrink_and_wrap()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary()),
+            );
+        if !item.options.is_empty() {
+            let mut choices = view().flex_row().flex_wrap().gap(px(8.0));
+            for (option, label) in item.options.iter().enumerate() {
+                let id = req.id.clone();
+                let answer = label.clone();
+                choices = choices.child(
+                    button()
+                        .test_id(&format!("inbox-suggestion-{index}-{option}"))
+                        .disabled(sending)
+                        .accessibility_label(label.clone())
+                        .on_press(move || store::set_answer_draft(&id, index, answer.clone()))
+                        .max_w(relative(1.0))
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(palette::border_color())
+                        .bg(palette::control_bg())
+                        .hover(|s| s.bg(palette::subtle_surface_bg()))
+                        .child(
+                            text(label.clone())
+                                .shrink_and_wrap()
+                                .text_size(px(13.0))
+                                .text_color(palette::text_primary()),
+                        ),
+                );
+            }
+            card = card.child(choices);
+        }
+        let read = req.id.clone();
+        let write = read.clone();
+        form = form.child(
+            card.child(
+                input(format!("Answer to {}", item.question))
+                    .test_id(&format!("inbox-answer-{index}"))
+                    .readonly(sending)
+                    .placeholder("Type your answer…")
+                    .value(move || store::answer_draft(&read, index))
+                    .on_change(move |value: &str| {
+                        store::set_answer_draft(&write, index, value.into())
+                    })
+                    .h(px(36.0))
+                    .px(px(12.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(palette::field_border())
+                    .bg(palette::control_bg())
+                    .text_size(px(13.0))
+                    .text_color(palette::text_primary()),
+            ),
+        );
+    }
+    let id = req.id.clone();
+    let run = run_id.to_owned();
+    form.child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(review_answer_button(
+                "inbox-send-answers",
+                "Send Answers",
+                true,
+                sending,
+                move || store::send_answers(&id),
+            ))
+            .child(review_answer_button(
+                "inbox-stop-conversation",
+                "Stop Run",
+                false,
+                false,
+                move || {
+                    store::stop_workflow_run_by_id(&run);
+                },
+            )),
+    )
+}
+
 fn question_detail_section(req: &AttentionRequest, detail: &QuestionDetail) -> impl IntoElement {
     let chosen = computed(store::inbox_question_choice);
 
@@ -1795,14 +1901,14 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
                 "inbox-approve-review",
                 req.primary_action_label(),
                 true,
-                Some(blocked),
+                blocked,
                 move || store::inbox_answer_review(&approve, store::ReviewAction::Approve),
             ))
             .child(review_answer_button(
                 "inbox-request-changes",
                 "Request Changes",
                 false,
-                None,
+                false,
                 move || store::inbox_answer_review(&revise, store::ReviewAction::RequestChanges),
             ));
     } else {
@@ -1813,7 +1919,7 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
                 &format!("inbox-gate-choice-{}", choice.id),
                 &choice.label,
                 index == 0,
-                Some(blocked),
+                blocked,
                 move || store::inbox_answer_review(&gate, store::ReviewAction::Choice(&id)),
             ));
         }
@@ -1940,17 +2046,17 @@ fn review_file_row(path: &str, additions: u64, deletions: u64) -> impl IntoEleme
 }
 
 /// A button that answers a review: the main one filled, the others outlined.
-fn review_answer_button(
+fn review_answer_button<M>(
     test_id: &str,
     label: &str,
     main: bool,
-    blocked: Option<Signal<bool>>,
+    blocked: impl IntoProp<bool, M>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let button = button()
         .test_id(test_id)
         .accessibility_label(label.to_owned())
-        .disabled(move || blocked.is_some_and(|blocked| blocked.get()))
+        .disabled(blocked)
         .disabled_style(|s| s.opacity(0.5))
         .on_press(on_press)
         .h(px(34.0))

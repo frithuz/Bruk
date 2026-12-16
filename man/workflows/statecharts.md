@@ -123,6 +123,75 @@ waiting. Replace that automatic transition with the gate above, or put a positiv
 a fresh invocation on a self-transition. Bruk rejects provable automatic cycles and limits how
 many automatic transitions can follow one event.
 
+## Conversational agent steps
+
+Set `conversation: true` to let an agent use Bruk's `ask_questions` tool. The agent can ask
+several questions together and follow up after you reply. When the turn ends, Bruk releases
+the agent and keeps the step open. Time spent waiting for you doesn't count toward the step
+timeout. You can quit Bruk and return to the questions in the Inbox. The agent must support
+reopening a session and have access to Bruk's question tool. If repository settings block
+that tool, the step fails before the agent receives the prompt. For a read-only conversation,
+use an agent that enforces read-only access or give the step an isolated worktree that no
+other lane shares. A temporary copy would disappear between turns.
+
+Find the workflow run and step in the Inbox. Pick a suggestion or type an answer for each
+question. You can edit a suggestion before choosing **Send Answers**. Bruk sends the answers
+together in the original session, with the same working directory and access rules. Bruk
+redacts recognized secrets before saving or sending your answers. If it can't check the
+project's secrets or save the answers, the questions stay open. Fix the problem and choose
+**Send Answers** again. **Answers sent** means Bruk has saved the answers for delivery.
+
+The first successful turn with no questions publishes the result. **Stop Run** closes pending
+questions. If Bruk can't reopen the original session with the same access, the run ends.
+Changing the sandbox, removing a required MCP server or changing the environment variable
+that selects a server can prevent a session from reopening. Start a new workflow run to try again.
+
+Use a separate `bruk.gate` to require approval. In this example the reviewer checks each plan
+before you see it. Answering questions never approves a plan.
+
+```yaml
+id: plan_review
+initial: plan
+states:
+  plan:
+    invoke:
+      id: planner
+      src: bruk.agent
+      input:
+        conversation: true
+        prompt: "Use ask_questions to clarify scope, then propose a plan."
+      onDone: {target: critique}
+  critique:
+    invoke:
+      id: reviewer
+      src: bruk.agent
+      input: {prompt: "Critique this plan. {{ steps.planner.output }}"}
+      onDone: {target: review}
+  review:
+    invoke:
+      id: review
+      src: bruk.gate
+      input:
+        revise: planner
+        prompt: |
+          Proposed plan
+          {{ steps.planner.output }}
+
+          Reviewer feedback
+          {{ steps.reviewer.output }}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+          target: plan
+        - target: done
+  done: {type: final}
+```
+
+`revise` names the earlier **invocation** (`planner`). The planner must finish successfully
+on every path to the review gate. Route **Request Changes** back to its
+**state** (`plan`) in the same lane. Bruk sends your note to the planner's original session,
+then runs the reviewer again. You can repeat this cycle until you choose **Approve**.
+Without an explicit revision reference, visiting the same state again starts a fresh session.
+
 ## Expressions and data
 
 Read launch arguments from `inputs`, completed results from `steps`, and your own fields from

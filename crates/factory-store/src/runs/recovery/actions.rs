@@ -89,6 +89,16 @@ impl Interrupted {
                 None => "Awaiting verification",
                 _ => "Outcome unknown",
             };
+            if point.host().conversation(id).is_some()
+                && request.uncertain()
+                && request.evidence().is_some()
+            {
+                banner.operations.push(RecoveryAction {
+                    summary: format!("{action} · The agent may have received the reply. Stop this run and start a new one."),
+                    retry: None,
+                });
+                continue;
+            }
             let retry = (self.checking.is_none()
                 && journal.phase() == Phase::Interrupted
                 && request.uncertain()

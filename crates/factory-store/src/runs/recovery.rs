@@ -38,6 +38,19 @@ pub(super) fn keep_interrupted(
             matches!(j.phase(), Phase::Interrupted | Phase::Running)
                 && j.checkpoint().host().work_key == saved.work_key
         });
+    // A failed answer write may leave exactly the same safe wait we
+    // discover on restart. A retry can resume it once the answers commit.
+    if let Some(journal) = &journal
+        && journal.waiting_for_answers()
+        && let Ok(record) = restore_hold(journal, &[])
+    {
+        let mut saved = saved;
+        saved.status = RunExecutionState::Paused;
+        saved.view.execution_state = saved.status;
+        held.interrupted.remove(&id);
+        held.runs.insert(id, HeldRun { saved, record });
+        return;
+    }
     let error = journal
         .is_none()
         .then(|| "Cannot read the interrupted operation. Check storage and reopen Bruk.".into());
@@ -170,6 +183,7 @@ fn project_saved(
     saved.total_tokens = host.usage.tokens;
     saved.total_cost_micros = host.usage.spent_micros;
     let status = match journal.phase() {
+        Phase::Running if journal.waiting_for_answers() => RunExecutionState::Paused,
         Phase::Running | Phase::Interrupted => {
             *result = Some(journal);
             return Ok(true);
@@ -256,34 +270,39 @@ pub(super) fn paused_record(db: &ProjectDatabase, saved: &PersistedWorkflowRun) 
 fn restore_hold(journal: &Journal, events: &[RunnerEvent]) -> Result<HeldRunRecord, String> {
     let checkpoint = journal.checkpoint();
     let host = checkpoint.host();
-    let (report, before_step, resume) = if journal.phase() == Phase::Paused {
-        let row = host.rows.last_key_value();
-        let before = factory_workflows::run_hold::HeldStep {
-            index: row.map_or(host.next_step_index, |(&index, _)| index),
-            title: "Paused workflow".into(),
-            path: row.map(|(_, work)| work.path.clone()).unwrap_or_default(),
+    let (report, before_step, resume) =
+        if journal.phase() == Phase::Paused || journal.waiting_for_answers() {
+            let row = host
+                .questions()
+                .next()
+                .and_then(|(index, _, _)| host.rows.get_key_value(&index))
+                .or_else(|| host.rows.last_key_value());
+            let before = factory_workflows::run_hold::HeldStep {
+                index: row.map_or(host.next_step_index, |(&index, _)| index),
+                title: "Paused workflow".into(),
+                path: row.map(|(_, work)| work.path.clone()).unwrap_or_default(),
+            };
+            (
+                None,
+                before,
+                (!host.working_dir.as_os_str().is_empty())
+                    .then(|| factory_runner_api::resume_info(host)),
+            )
+        } else {
+            events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    RunnerEvent::RunHeld { report } if journal.phase() == Phase::Held => {
+                        Some((Some(report), report.before.clone(), report.resume.clone()))
+                    }
+                    RunnerEvent::RunFailedAtStep { report } if journal.phase() == Phase::Failed => {
+                        Some((None, report.step.clone(), Some(report.resume.clone())))
+                    }
+                    _ => None,
+                })
+                .ok_or("Missing hold details")?
         };
-        (
-            None,
-            before,
-            (!host.working_dir.as_os_str().is_empty())
-                .then(|| factory_runner_api::resume_info(host)),
-        )
-    } else {
-        events
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                RunnerEvent::RunHeld { report } if journal.phase() == Phase::Held => {
-                    Some((Some(report), report.before.clone(), report.resume.clone()))
-                }
-                RunnerEvent::RunFailedAtStep { report } if journal.phase() == Phase::Failed => {
-                    Some((None, report.step.clone(), Some(report.resume.clone())))
-                }
-                _ => None,
-            })
-            .ok_or("Missing hold details")?
-    };
     Ok(HeldRunRecord {
         task: host.task.clone(),
         work_key: host.work_key.clone(),

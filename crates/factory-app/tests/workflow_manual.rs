@@ -43,7 +43,7 @@ fn examples() -> (Catalog, Registry) {
             ids.push(id);
         }
     }
-    assert_eq!(ids.len(), 11);
+    assert_eq!(ids.len(), 12);
     let catalog = Catalog::load(None, &definitions, &[], registry.clone());
     assert!(catalog.diagnostics.is_empty(), "{:#?}", catalog.diagnostics);
     for id in ids {
@@ -88,6 +88,23 @@ fn manual_machines_bind_and_route_actual_outcomes() {
         json!({"choice":"approve", "output":"ok"}),
     );
     assert_eq!(review.execution.status(), Status::Done);
+
+    let mut plan = start("plan_review");
+    for (draft, choice) in [("draft", "request_changes"), ("revision", "approve")] {
+        assert_eq!(plan.execution.pending()[0].input["conversation"], true);
+        complete(&mut plan, "planner", json!({"output":draft}));
+        complete(&mut plan, "reviewer", json!({"output":"critique"}));
+        let gate = &plan.execution.pending()[0];
+        assert_eq!(gate.input["revise"], "planner");
+        let prompt = gate.input["prompt"].as_str().unwrap();
+        assert!(prompt.contains(draft) && prompt.contains("critique"));
+        complete(
+            &mut plan,
+            "review",
+            json!({"choice":choice, "note":"more detail"}),
+        );
+    }
+    assert_eq!(plan.execution.status(), Status::Done);
 
     let mut lanes = start("reviews");
     complete(&mut lanes, "backend_review", json!({"output":"second"}));

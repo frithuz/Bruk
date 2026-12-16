@@ -26,6 +26,25 @@ fn wait_label(wait_ms: Option<u64>) -> String {
     }
 }
 
+// A follow-up reports cumulative usage for the same row. Replace the
+// previous subtotal, including when replaying a saved wait at startup.
+fn replace_usage(total: &mut RunUsage, previous: Option<RunUsage>, current: &RunUsage) {
+    let previous = previous.unwrap_or_default();
+    total.tokens = total
+        .tokens
+        .saturating_add(current.tokens.saturating_sub(previous.tokens));
+    total.spent_micros = total
+        .spent_micros
+        .saturating_add(current.spent_micros.saturating_sub(previous.spent_micros));
+    total.estimated_micros = total.estimated_micros.saturating_add(
+        current
+            .estimated_micros
+            .saturating_sub(previous.estimated_micros),
+    );
+    total.cost_is_estimate |= current.cost_is_estimate;
+    total.cost_unreported |= current.cost_unreported;
+}
+
 fn end_machine_wait(view: &mut WorkflowRunViewData) {
     view.machine_wait = None;
     for step in &mut view.steps {
@@ -332,14 +351,21 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     });
                 }
             }
-            let usage = &mut view.usage;
-            usage.tokens = usage.tokens.saturating_add(*tokens_used);
-            usage.spent_micros = usage.spent_micros.saturating_add(*cost_micros);
-            usage.cost_is_estimate |= *cost_is_estimate;
-            if *cost_is_estimate {
-                usage.estimated_micros = usage.estimated_micros.saturating_add(*cost_micros);
-            }
-            usage.cost_unreported |= *cost_unreported;
+            let previous = view
+                .steps
+                .get_mut(*step_index)
+                .and_then(|s| s.progress.conversation_usage.take());
+            replace_usage(
+                &mut view.usage,
+                previous,
+                &RunUsage {
+                    tokens: *tokens_used,
+                    spent_micros: *cost_micros,
+                    cost_is_estimate: *cost_is_estimate,
+                    estimated_micros: if *cost_is_estimate { *cost_micros } else { 0 },
+                    cost_unreported: *cost_unreported,
+                },
+            );
             // Once no step runs, a gate waiting for a person shows (BRUK-175).
             view.settle_status();
         }
@@ -364,9 +390,13 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 step.agent.agent_name.clone_from(&plan.actor_badge);
             }
             if let Some(step) = view.steps.get_mut(*step_index) {
+                if step.status == RunStepStatus::WaitingForAnswers
+                    || *status == RunStepStatus::Stopped
+                {
+                    step.next_callout = None;
+                }
                 step.status = *status;
                 if *status == RunStepStatus::Stopped {
-                    step.next_callout = None;
                     step.gate_choices.clear();
                 }
             }
@@ -431,6 +461,37 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             lane,
             diffs,
         } => view.set_lane_diff(block, block_name, lane, diffs.clone()),
+        RunnerEvent::QuestionsRequested {
+            step_index,
+            usage,
+            elapsed_ms,
+            ..
+        } => {
+            if let Some(step) = view.steps.get_mut(*step_index) {
+                step.status = RunStepStatus::WaitingForAnswers;
+                let previous = step.progress.conversation_usage.replace(usage.clone());
+                replace_usage(&mut view.usage, previous, usage);
+                step.next_callout = Some((
+                    step.status.label().into(),
+                    "Reply to the agent in the Inbox.".into(),
+                ));
+                step.progress.tokens_used = usage.tokens;
+                step.progress.tokens = format!("{} tok", usage.tokens);
+                step.progress.cost_micros = usage.spent_micros;
+                step.progress.cost_is_estimate = usage.cost_is_estimate;
+                step.progress.elapsed = format_duration_ms(*elapsed_ms);
+            }
+            view.settle_status();
+        }
+        RunnerEvent::AnswersSaved { step_index, .. } => {
+            if let Some(step) = view.steps.get_mut(*step_index)
+                && step.status == RunStepStatus::WaitingForAnswers
+            {
+                step.status = RunStepStatus::Queued;
+                step.next_callout = None;
+            }
+            view.settle_status();
+        }
         RunnerEvent::ApprovalRequested {
             step_index,
             gate_id,

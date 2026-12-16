@@ -16,6 +16,7 @@ use factory_workflows::{
 use serde_json::{Value, json};
 
 mod controls;
+mod conversations;
 pub(super) mod events;
 mod trace;
 pub use controls::agents;
@@ -70,6 +71,7 @@ struct Driver<'a> {
     start_ms: u64,
     held: Option<Box<RunHeldAt>>,
     uncertain: bool,
+    fatal: Option<String>,
     limit: usize,
 }
 
@@ -165,7 +167,24 @@ impl<'a> Driver<'a> {
             })
             .collect::<Vec<_>>();
         let timed = matches!(event, Event::Time(_));
-        let emitted = self.session.apply(event)?;
+        let revision =
+            completing.and_then(|id| {
+                self.session.execution.pending().iter().find(|w| {
+                    w.id == *id && w.src == "bruk.gate" && w.input.get("revise").is_some()
+                })?;
+                self.host
+                    .rows
+                    .iter()
+                    .find_map(|(&row, other)| (other == id).then_some(row))
+            });
+        let emitted = match self.host.transition(&mut self.session, event) {
+            Ok(emitted) => emitted,
+            Err(message) if let Some(row) = revision => {
+                return self
+                    .lost_conversation(row, RunnerError::ConversationLost(message).to_string());
+            }
+            Err(message) => return Err(message),
+        };
         if timed {
             self.expire_workers();
         }
@@ -173,6 +192,13 @@ impl<'a> Driver<'a> {
             if self.active(&id) {
                 continue;
             }
+            self.env
+                .control
+                .shared
+                .questions
+                .lock()
+                .expect("questions")
+                .retain(|key, _| self.host.questions().any(|(_, pending, _)| &pending == key));
             for event in self.lanes.withdrawn(&id, &self.session.execution) {
                 let _ = self.env.tx.send(event);
             }
@@ -232,6 +258,7 @@ impl<'a> Driver<'a> {
         }
         let initial = self.session.execution.take_emitted();
         self.observe(initial);
+        self.restore_questions();
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|scope| {
             let result = self.turns(scope, &tx, &rx);
@@ -239,6 +266,16 @@ impl<'a> Driver<'a> {
             // dependent request or wait indefinitely on an unanswered gate.
             if result.is_err() {
                 self.env.control.stop()
+            } else {
+                // A hold can end the segment just after its last poll. No
+                // later submission on this handle can reach the journal.
+                self.env
+                    .control
+                    .shared
+                    .questions
+                    .lock()
+                    .expect("questions")
+                    .clear();
             }
             result
         })
@@ -259,6 +296,7 @@ impl<'a> Driver<'a> {
         let mut was_paused = false;
         loop {
             self.flush_events()?;
+            self.accept_answers()?;
             match self.env.control.run_stop() {
                 Some(RunStop::Interrupt) => {
                     for job in std::mem::take(&mut self.running).into_values() {
@@ -271,6 +309,14 @@ impl<'a> Driver<'a> {
                     if let Some(saved) = &mut self.host.workflow_logs {
                         saved.buffered.clear();
                     }
+                    self.host.conversations.clear();
+                    self.env
+                        .control
+                        .shared
+                        .questions
+                        .lock()
+                        .expect("questions")
+                        .clear();
                     self.session.execution.stop()?;
                     self.save(Phase::Running)?;
                 }
@@ -329,7 +375,10 @@ impl<'a> Driver<'a> {
                     {
                         break;
                     }
-                    if self.running.contains_key(&work.id) || !self.active(&work.id) {
+                    if self.running.contains_key(&work.id)
+                        || !self.active(&work.id)
+                        || self.waiting_for_answer(&work.id)
+                    {
                         continue;
                     }
                     let gate = work.gate_id().is_some();
@@ -390,9 +439,7 @@ impl<'a> Driver<'a> {
                     && now > self.session.execution.now()
                     && !self.env.control.is_stopped()
                 {
-                    let emitted = self.session.apply(Event::Time(now))?;
-                    self.expire_workers();
-                    self.observe(emitted);
+                    self.transition(Event::Time(now))?;
                     if !self.active(&outcome.work.id) {
                         self.save(Phase::Running)?
                     }
@@ -426,6 +473,16 @@ impl<'a> Driver<'a> {
         self.env.control.end_step(index);
         self.failed(&id, index, code);
         let message = self.env.redactor.redact(message);
+        if self.host.conversations.contains_key(&index)
+            || self
+                .host
+                .suspended
+                .get(&index)
+                .is_some_and(|s| s.conversation_access.is_some())
+        {
+            return self
+                .lost_conversation(index, RunnerError::ConversationLost(message).to_string());
+        }
         if code == "artifact_input" {
             // The view keeps transcript entries even if onError handles
             // the failure and the run subsequently completes.
@@ -559,7 +616,12 @@ impl<'a> Driver<'a> {
             self.store,
             &self.batch,
         )?;
-        let operation = StepDispatch { id, module, files };
+        let operation = StepDispatch {
+            id,
+            module,
+            files,
+            conversation: self.host.conversations.get(&index).cloned(),
+        };
         self.committed();
         self.batch.clear();
         // Count visits to this invocation, including re-entry and reissue.
@@ -750,10 +812,21 @@ impl<'a> Driver<'a> {
         ) {
             self.host.suspended.remove(&job.index);
         }
+        if result.outcome.is_ok()
+            && let Some(turn) = result.turn
+            && self.record_turn(&work, job.index, turn)?
+        {
+            job.trace.suspend(End::Held);
+            return Ok(());
+        }
         if result.outcome.is_err() {
             self.lanes.stopped(&work.id);
         }
         let raw = match result.outcome {
+            Err(error @ RunnerError::ConversationLost(_)) => {
+                job.trace.finish(End::Failure);
+                return self.lost_conversation(job.index, error.to_string());
+            }
             Err(RunnerError::Stopped) => {
                 job.trace.finish(End::Cancelled);
                 self.env.control.stop();

@@ -113,6 +113,8 @@ pub enum RunnerError {
     HeldAtGate,
     #[error("The files for the saved review could not be verified")]
     UnverifiedReview,
+    #[error("The original agent conversation could not be reopened. {0} Start a new workflow run.")]
+    ConversationLost(String),
     #[error("The agent saved its turn")]
     Suspended(Box<factory_workflow_runtime::checkpoint::SuspendedTurn>),
 }
@@ -256,6 +258,12 @@ enum RunStop {
     Interrupt,
 }
 
+struct QuestionSlot {
+    row: usize,
+    count: usize,
+    answers: Option<Vec<String>>,
+}
+
 struct ControlShared {
     // Publish cancellation and its cause together. Only an operator Stop
     // may discard pending work from the recovery checkpoint.
@@ -266,6 +274,7 @@ struct ControlShared {
     /// Cancelled on Stop: stops an agent module session that is still starting, and a running
     /// shell command the moment Stop is pressed.
     agent_cancel: CancelToken,
+    questions: Mutex<BTreeMap<String, QuestionSlot>>,
     gates: Mutex<Gates>,
     gate_cv: Condvar,
     steering_queue: Mutex<Vec<SteeringNote>>,
@@ -395,6 +404,7 @@ impl RunControlHandle {
                 pause_signal: CancelToken::new(),
                 cancel: CancellationToken::new(),
                 agent_cancel: CancelToken::new(),
+                questions: Mutex::default(),
                 gates: Mutex::default(),
                 gate_cv: Condvar::new(),
                 steering_queue: Mutex::new(Vec::new()),
@@ -458,6 +468,24 @@ impl RunControlHandle {
         self.step
             .as_ref()
             .is_some_and(|(_, step)| step.held.load(Ordering::SeqCst))
+    }
+
+    /// Claims the round. Wait for [`RunnerEvent::AnswersSaved`] before discarding drafts.
+    pub fn answer_questions(&self, id: &str, answers: Vec<String>) -> bool {
+        let mut rounds = self.shared.questions.lock().expect("questions");
+        let Some(round) = rounds.get_mut(id) else {
+            return false;
+        };
+        if self.is_stopped()
+            || self.is_paused()
+            || round.answers.is_some()
+            || answers.len() != round.count
+            || answers.iter().any(|answer| answer.trim().is_empty())
+        {
+            return false;
+        }
+        round.answers = Some(answers);
+        true
     }
 
     /// Unblocks the gate `gate_id` with the operator's decision, and returns whether it did.

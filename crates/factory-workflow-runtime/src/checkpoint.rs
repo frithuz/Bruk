@@ -56,6 +56,8 @@ pub struct OperationObservation {
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostState {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub conversations: BTreeMap<usize, crate::conversation::Conversation>,
     /// Only turns that explicitly acknowledged durable suspension, by row.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub suspended: BTreeMap<usize, SuspendedTurn>,
@@ -98,6 +100,14 @@ pub struct HostState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuspendedTurn {
+    /// A first turn can suspend before there is a completed conversation round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_access: Option<String>,
+    /// MCP calls already acknowledged before the provider suspended this turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<factory_types::AgentQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
     pub provider: String,
     pub module: String,
     pub session: String,
@@ -121,9 +131,27 @@ impl HostState {
     fn check(&self, session: &SessionState) -> Result<(), String> {
         let mut seen = BTreeSet::new();
         let visits = &session.snapshot;
-        let issued: BTreeSet<_> = visits.history().iter().map(|v| &v.work.id).collect();
+        let issued: BTreeMap<_, _> = visits.history().iter().map(|v| (&v.work.id, v)).collect();
         if issued.len() != visits.history().len() || self.next_step_index == usize::MAX {
             return Err("Duplicate execution attempt or invalid row counter".into());
+        }
+        for (index, turn) in &self.conversations {
+            use crate::conversation::State;
+            let visit = self
+                .rows
+                .get(index)
+                .and_then(|id| issued.get(id))
+                .ok_or("Missing conversation attempt")?;
+            if visit.work.src != "bruk.agent"
+                || visit.work.input["conversation"] != true
+                || turn.identity.session.trim().is_empty()
+                || turn.identity.module.is_empty()
+                || turn.identity.access.is_empty()
+                || (!matches!(turn.state, State::Complete) && visit.ended_ms.is_some())
+                || matches!(&turn.state, State::Waiting(items) if items.is_empty() || turn.round == 0)
+            {
+                return Err("Invalid workflow conversation".into());
+            }
         }
         for (index, turn) in &self.suspended {
             if !self.rows.contains_key(index)
@@ -138,19 +166,14 @@ impl HostState {
             if index >= self.next_step_index
                 || id.run_id != visits.run_id()
                 || !seen.insert(id)
-                || !issued.contains(id)
+                || !issued.contains_key(id)
             {
                 return Err("Invalid workflow row or attempt identity".into());
             }
         }
         let mut buffered = BTreeSet::new();
         for (id, _) in &self.buffered {
-            if !buffered.insert(id)
-                || !visits
-                    .history()
-                    .iter()
-                    .any(|v| v.work.id == *id && v.ended_ms.is_none())
-            {
+            if !buffered.insert(id) || issued.get(id).is_none_or(|v| v.ended_ms.is_some()) {
                 return Err("Invalid deferred workflow result".into());
             }
         }
@@ -218,6 +241,20 @@ impl Checkpoint {
         ))
         .map_err(|e| format!("Cannot encode workflow checkpoint: {e}"))?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    pub(crate) fn close_conversations(&mut self) -> Result<(), String> {
+        if !self.host.conversations.is_empty() {
+            self.host.conversations.clear();
+            self.checksum = self.digest()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn answer_questions(&mut self, key: &str, answers: &[String]) -> Result<(), String> {
+        self.host.answer_questions(key, answers)?;
+        self.checksum = self.digest()?;
+        Ok(())
     }
 
     pub(crate) fn keep_gate_answer(

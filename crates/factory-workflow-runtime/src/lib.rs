@@ -4,6 +4,7 @@
 pub mod artifact;
 pub mod audit;
 pub mod checkpoint;
+pub mod conversation;
 pub mod execution;
 pub mod journal;
 pub mod session;

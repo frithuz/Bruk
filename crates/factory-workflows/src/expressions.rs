@@ -159,6 +159,29 @@ impl Expression {
         self.required(scope, &mut Budget(BYTES))
     }
 
+    /// Infer a guard from a partial scope. Missing fields are unknown, even
+    /// inside exists() or ??, because the run may still supply them.
+    pub(crate) fn known_boolean(&self, scope: &Value) -> Option<bool> {
+        match &self.node {
+            Node::Unary("!", arg) => arg.known_boolean(scope).map(|v| !v),
+            Node::Binary(op @ ("&&" | "||"), left, right) => {
+                // Either side can rule out a conjunction or establish a disjunction.
+                let decisive = *op == "||";
+                match left.known_boolean(scope) {
+                    Some(value) if value == decisive => Some(value),
+                    Some(_) => right.known_boolean(scope),
+                    None => right.known_boolean(scope).filter(|&v| v == decisive),
+                }
+            }
+            _ => {
+                for path in self.references() {
+                    path.iter().try_fold(scope, |v, key| v.get(key))?;
+                }
+                self.evaluate(scope).ok()?.as_bool()
+            }
+        }
+    }
+
     pub(crate) fn evaluate_optional(&self, scope: &Value) -> Result<Option<Value>, String> {
         self.eval(scope, &mut Budget(BYTES))
     }

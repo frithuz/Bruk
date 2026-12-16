@@ -73,6 +73,10 @@ impl RunControl for RunControlHandle {
         self.resolve_gate(gate_id, decision)
     }
 
+    fn answer_questions(&self, id: &str, answers: Vec<String>) -> bool {
+        self.answer_questions(id, answers)
+    }
+
     fn push_steering(&self, note: String) {
         self.push_steering(note);
     }

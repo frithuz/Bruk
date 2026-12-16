@@ -46,6 +46,12 @@ impl Session {
         Ok(session)
     }
 
+    /// A terminal host failure cannot be handled or retried in the chart.
+    pub fn abort(&mut self) -> Result<(), String> {
+        self.retry = None;
+        self.execution.stop()
+    }
+
     pub fn state(&self) -> SessionState {
         SessionState {
             snapshot: self.execution.snapshot(),

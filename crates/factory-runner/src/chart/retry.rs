@@ -41,6 +41,8 @@ pub(super) fn rewind(
             .iter()
             .any(|v| v.work.gate_id().as_ref() == Some(id))
     });
+    host.conversations
+        .retain(|row, _| host.rows.contains_key(row));
     host.buffered.clear();
     Ok(restored)
 }

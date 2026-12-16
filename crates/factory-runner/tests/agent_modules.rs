@@ -235,9 +235,15 @@ fn agent_workflow(
 /// Collects a run's events until it finishes, calling `on_event` with each as it arrives.
 fn run_with(
     req: WorkflowRunRequest,
+    on_event: impl FnMut(&RunControlHandle, &RunnerEvent),
+) -> Vec<RunnerEvent> {
+    collect_events(spawn_workflow_run(req), on_event)
+}
+
+fn collect_events(
+    (control, rx): (RunControlHandle, mpsc::Receiver<RunnerEvent>),
     mut on_event: impl FnMut(&RunControlHandle, &RunnerEvent),
 ) -> Vec<RunnerEvent> {
-    let (control, rx) = spawn_workflow_run(req);
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut events = Vec::new();
     loop {
@@ -1253,3 +1259,6 @@ fn a_failed_turn_fails_its_step_however_each_agent_reports_it() {
         }
     }
 }
+
+#[path = "agent_modules/conversations.rs"]
+mod conversations;

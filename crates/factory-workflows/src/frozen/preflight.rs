@@ -4,8 +4,7 @@
 use super::{Definition, Frozen};
 use crate::{
     NodePath,
-    expressions::Expression,
-    projection::{Projection, StateKind, Transition},
+    projection::{Projection, StateKind, Transition, completion_scope, possible_targets},
     registry::{Kind, Operation, Registry, sites},
 };
 use serde_json::{Value, json};
@@ -322,35 +321,14 @@ fn successful_scopes(job: &PlannedWork, operation: &Operation) -> Vec<Value> {
             if let Some(choice) = choice {
                 result["choice"] = json!(choice);
             }
-            json!({"event":{"output":result},"steps":{(job.path.id().unwrap()):result}})
+            completion_scope(job.path.id().unwrap(), &result)
         })
         .collect()
 }
 
-// Intersect all possible branches, respecting declaration order. Reading
-// unknown data is never proof that a guard will pass or fail.
 fn options(edges: &[&Transition], ids: &BTreeMap<&NodePath, usize>, scope: &Value) -> Routes {
-    let mut result = vec![];
-    for edge in edges {
-        let known = match &edge.guard {
-            None => Some(true),
-            Some(guard) => guard["params"]["expr"]
-                .as_str()
-                .and_then(|s| Expression::parse(s).ok())
-                .filter(|expr| {
-                    expr.references()
-                        .iter()
-                        .all(|path| path.iter().try_fold(scope, |v, key| v.get(key)).is_some())
-                })
-                .and_then(|expr| expr.evaluate(scope).ok()?.as_bool()),
-        };
-        if known != Some(false) {
-            result.push(edge.to.iter().map(|p| ids[p]).collect());
-        }
-        if known == Some(true) {
-            return result;
-        }
-    }
-    result.push(vec![]);
-    result
+    possible_targets(edges.iter().copied(), scope)
+        .into_iter()
+        .map(|route| route.iter().map(|path| ids[path]).collect())
+        .collect()
 }

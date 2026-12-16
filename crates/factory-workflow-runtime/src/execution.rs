@@ -146,6 +146,17 @@ impl Execution {
         }
     }
 
+    pub fn conversation_scope(&self, id: &WorkId) -> Result<crate::conversation::Scope, String> {
+        let owner = self.owner(id)?;
+        Ok(crate::conversation::Scope {
+            frame: self
+                .children
+                .get(&owner)
+                .map(|child| child.invocation.id.attempt.clone()),
+            lanes: self.lane_stack(id)?,
+        })
+    }
+
     pub fn owner(&self, id: &WorkId) -> Result<NodePath, String> {
         self.descriptor(id)?;
         if self.root.is_pending(id) {

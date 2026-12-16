@@ -1,5 +1,5 @@
 mod events;
-use super::{Projection, StateKind};
+use super::{Projection, StateKind, completion_scope, possible_targets};
 use crate::{
     NodePath,
     artifacts::{Artifacts, FileSpec},
@@ -76,6 +76,7 @@ impl Projection {
                     continue;
                 }
                 Kind::Invoke => {
+                    self.check_revision(doc, site, sites, &reads.guaranteed);
                     reads.check_artifacts(self, site);
                     ("/input", &site.value["input"])
                 }
@@ -172,6 +173,65 @@ impl Projection {
             }
         }
         reached
+    }
+
+    fn check_revision(
+        &mut self,
+        doc: &Document,
+        site: &Site<'_>,
+        sites: &[Site<'_>],
+        guaranteed: &Guaranteed,
+    ) {
+        let Some(id) = site.value["input"]["revise"].as_str() else {
+            return;
+        };
+        if site.value["src"] != "bruk.gate" {
+            return;
+        }
+        let target = sites.iter().find(|s| {
+            s.kind == Kind::Invoke
+                && s.value["id"] == id
+                && s.value["src"] == "bruk.agent"
+                && s.value["input"]["conversation"] == true
+        });
+        let valid = target.is_some_and(|target| {
+            let same_lane = self
+                .states
+                .iter()
+                .filter(|s| s.kind == StateKind::Parallel)
+                .all(|s| region(&s.path, &site.state) == region(&s.path, &target.state));
+            let Some(gate) = site.value["id"].as_str() else {
+                return false;
+            };
+            let done = self.transitions.iter().filter(|edge| {
+                edge.from == site.state
+                    && edge.trigger == "onDone"
+                    && edge.invoke_id.as_deref() == Some(gate)
+            });
+            let scope = completion_scope(
+                gate,
+                &serde_json::json!({"choice":"request_changes","status":"completed","exit_code":0}),
+            );
+            same_lane
+                && possible_targets(done, &scope)
+                    .iter()
+                    .any(|targets| targets.contains(&target.state))
+        });
+        let at = format!("{}/input/revise", site.pointer);
+        if !valid {
+            self.errors.push(doc.diagnostic(
+                &at,
+                "Reference a conversational agent in this lane and route Request Changes back to its state in onDone",
+            ));
+        } else if guaranteed
+            .get(&site.state)
+            .is_some_and(|ids| !ids.contains(id))
+        {
+            self.errors.push(doc.diagnostic(
+                &at,
+                format!("Request Changes requires conversation '{id}' to complete successfully on every path to this gate"),
+            ));
+        }
     }
 
     fn check_writes(&mut self, doc: &Document, sites: &[Site<'_>]) {

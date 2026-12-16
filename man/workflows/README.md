@@ -333,6 +333,11 @@ step (see [Held runs](held-runs.md#read-only-steps-that-move-their-checkout)). A
 hand them work, each in a session of its own; the step's transcript shows what each did, and the
 step inspector what each used (see [Subagents](../agents/subagents.md)).
 
+By default an agent finishes its step in one turn. Set `conversation: true` in the invocation's
+`input` to let it ask questions in the Inbox and continue in the same session. Add a separate
+`bruk.gate` wherever the operator must review the result. See
+[Conversational agent steps](statecharts.md#conversational-agent-steps).
+
 **Stop** cancels the step's turn, ending its subagents first. Steering a run reaches the running
 turn when the agent can take it, and otherwise goes with the next agent step's prompt.
 

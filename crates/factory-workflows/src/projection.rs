@@ -1,6 +1,6 @@
 //! Read-only view of a single machine. The graph records every declared
 //! alternative, including edges out of nested states and repeated visits.
-//! It never evaluates guards, starts actors or supplies a destination to a run.
+//! Static checks use only known values. The interpreter selects transitions at runtime.
 
 mod checks;
 mod cycles;
@@ -10,10 +10,11 @@ mod tests;
 use crate::{
     NodePath,
     chart::{Diagnostic, Document},
+    expressions::Expression,
     machine::invocation_paths,
     registry::{Kind, Registry, Site, sites},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +61,37 @@ pub struct Transition {
     pub trigger: String,
     pub invoke_id: Option<String>,
     pub guard: Option<Value>,
+}
+
+/// Completion guards can read the same result through either selector.
+pub(crate) fn completion_scope(id: &str, output: &Value) -> Value {
+    json!({"event":{"output":output},"steps":{(id):output}})
+}
+
+/// Alternatives are tried in order. An unknown guard leaves both branches
+/// possible. An empty destination list also represents falling through.
+pub(crate) fn possible_targets<'a>(
+    edges: impl IntoIterator<Item = &'a Transition>,
+    scope: &Value,
+) -> Vec<&'a [NodePath]> {
+    let mut targets = Vec::new();
+    for edge in edges {
+        let known = match &edge.guard {
+            None => Some(true),
+            Some(guard) => guard["params"]["expr"]
+                .as_str()
+                .and_then(|source| Expression::parse(source).ok())
+                .and_then(|expr| expr.known_boolean(scope)),
+        };
+        if known != Some(false) {
+            targets.push(edge.to.as_slice());
+        }
+        if known == Some(true) {
+            return targets;
+        }
+    }
+    targets.push(&[]);
+    targets
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

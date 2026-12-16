@@ -100,7 +100,7 @@ fn list(a: Filter) -> Result<Value, &'static str> {
 fn shipped_examples_bind() {
     use factory_workflows::{DefinitionOrigin, WorkflowDef};
     assert!(EXAMPLES.windows(2).all(|pair| pair[0].id != pair[1].id));
-    assert_eq!(EXAMPLES.iter().filter(|e| e.kind == "manual").count(), 11);
+    assert_eq!(EXAMPLES.iter().filter(|e| e.kind == "manual").count(), 12);
     assert!(OFFLINE.diagnostics.is_empty());
     for e in EXAMPLES.iter().filter(|e| e.kind != "composite") {
         OFFLINE

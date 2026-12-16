@@ -28,6 +28,9 @@ pub(super) fn spawn_with_control(
             let initial = (!resumed && launch.store.captures_audit())
                 .then(|| (launch.store.clone(), launch.frozen.digest.clone()));
             if let Err(message) = execute(request, launch, worker.clone(), &tx, &mut trace) {
+                // A failed answer checkpoint leaves the last saved round
+                // open. Preserve its recovery controls and workspace.
+                let waiting = !worker.shared.questions.lock().expect("questions").is_empty();
                 if let Some((store, digest)) = initial
                     && store.launch_failed(&run_id, &digest).is_err()
                 {
@@ -35,7 +38,7 @@ pub(super) fn spawn_with_control(
                 }
                 if worker.is_interrupted() {
                     trace.suspend(End::Interrupted);
-                } else if resumed {
+                } else if resumed || waiting {
                     trace.suspend(End::Failure);
                 } else {
                     trace.finish(End::Failure);
@@ -47,7 +50,7 @@ pub(super) fn spawn_with_control(
                 if !worker.is_interrupted() {
                     let _ = tx.send(RunnerEvent::RunFinished {
                         workflow_started: false,
-                        status: if worker.is_paused() { RunExecutionState::Interrupted } else { RunExecutionState::Failed },
+                        status: if worker.is_paused() || waiting { RunExecutionState::Interrupted } else { RunExecutionState::Failed },
                         total_duration_ms: 0,
                         total_tokens: 0,
                         total_cost_micros: 0,
@@ -398,6 +401,7 @@ fn execute(
         start_ms,
         held,
         uncertain: false,
+        fatal: None,
         limit: request.parallel_steps,
     };
     d.save(Phase::Running)?;
@@ -409,7 +413,14 @@ fn execute(
                 steps::emit_live_diffs(&d.env);
             }
             d.trace.executing(resumed);
-            d.drive()?;
+            if let Err(error) = d.drive() {
+                // As on interruption, a concurrent fork can temporarily
+                // retain the file even after this worker has returned.
+                lease
+                    .unlock()
+                    .map_err(|_| "Cannot release workflow lease")?;
+                return Err(error);
+            }
         }
     }
     d.terminal(failure, lease)
@@ -421,12 +432,19 @@ impl Driver<'_> {
         if stop == Some(RunStop::Interrupt) {
             log::info!(target:"bruk::workflow",
                 "workflow.machine.interrupted run_id={} stage=running", self.env.request.run_id.escape_debug());
-            return Ok(());
+            // All step workers have joined. A concurrent fork can still hold a
+            // copy until exec, so release the lock explicitly before recovery.
+            return lease
+                .unlock()
+                .map_err(|_| "Cannot release workflow lease".into());
         }
         self.flush_events()?;
         self.snapshot_lanes()?;
         let started = error.is_none() && !self.host.working_dir.as_os_str().is_empty();
-        let (phase, event, summary) = if stop == Some(RunStop::Operator)
+        let (phase, event, summary) = if let Some(message) = self.fatal.take() {
+            error = Some(message.clone());
+            (Phase::Failed, RunStatusEvent::Failed, message)
+        } else if stop == Some(RunStop::Operator)
             || self.session.execution.status() == Status::Stopped
         {
             (

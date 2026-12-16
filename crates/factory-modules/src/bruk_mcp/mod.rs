@@ -14,8 +14,8 @@
 //!   then relays MCP messages both ways until its stdin closes or the app closes the socket. The
 //!   app gives agents its own binary only once it knows the binary answers as the relay
 //!   ([`McpRelay::current_exe`]), never one that would start the app. A host without a relay, or
-//!   an agent that can't start stdio servers, opens the session without Bruk's tools, with a
-//!   warning that subagents aren't available.
+//!   an agent that can't start stdio servers, can omit optional tools with a warning. A
+//!   conversational workflow requires its question tool before it can send the first prompt.
 //! - **The token** is a secret: the session's redactor removes it from events, errors and the
 //!   log, and it's never written to a file. It's in the relay's environment, though, which the
 //!   user's other processes can read (`ps -E`). What keeps such a process out is that the relay
@@ -157,8 +157,50 @@ impl BrukTools {
         self
     }
 
+    /// Add an independently handled tool without losing the original
+    /// handler's session, telemetry, or quiet-time accounting.
+    #[must_use]
+    pub fn with_handler(mut self, tool: BrukTool, handler: Arc<dyn BrukToolHandler>) -> Self {
+        self.handler = Arc::new(Dispatch {
+            name: tool.name.clone(),
+            handler,
+            other: self.handler,
+        });
+        self.with_tool(tool)
+    }
+
     pub fn tools(&self) -> &[BrukTool] {
         &self.tools
+    }
+}
+
+struct Dispatch {
+    name: String,
+    handler: Arc<dyn BrukToolHandler>,
+    other: Arc<dyn BrukToolHandler>,
+}
+
+impl BrukToolHandler for Dispatch {
+    fn call(&self, call: &BrukToolCall, cancel: &CancelToken) -> Result<String, String> {
+        if call.tool == self.name {
+            self.handler.call(call, cancel)
+        } else {
+            self.other.call(call, cancel)
+        }
+    }
+
+    fn set_parent(&self, key: u64) {
+        self.other.set_parent(key);
+        self.handler.set_parent(key);
+    }
+
+    fn set_telemetry(&self, parent: Option<crate::telemetry::Context>) {
+        self.other.set_telemetry(parent.clone());
+        self.handler.set_telemetry(parent);
+    }
+
+    fn work_running(&self) -> bool {
+        self.other.work_running() || self.handler.work_running()
     }
 }
 

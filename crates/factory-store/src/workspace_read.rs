@@ -213,7 +213,7 @@ fn step_state(status: RunStepStatus) -> StepState {
     match status {
         RunStepStatus::Done => StepState::Done,
         RunStepStatus::Running => StepState::Running,
-        RunStepStatus::Paused => StepState::Paused,
+        RunStepStatus::WaitingForAnswers | RunStepStatus::Paused => StepState::Paused,
         RunStepStatus::NeedsApproval => StepState::NeedsApproval,
         RunStepStatus::Queued => StepState::Queued,
         RunStepStatus::Failed => StepState::Failed,

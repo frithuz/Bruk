@@ -253,6 +253,12 @@ impl Journal {
             })
             .ok_or("This operation no longer needs a retry decision")?;
         let mut session = self.authorized(live, access)?;
+        if self.checkpoint.host().conversation(&request.work).is_some() {
+            return Err(
+                "The agent may have received this reply. Stop the run to avoid sending it twice."
+                    .into(),
+            );
+        }
         let original = pending(&session, &request.work)?.clone();
         let replacement = session.execution.reissue(&request.work)?;
         let mut host = self.checkpoint.host().clone();
@@ -369,7 +375,7 @@ impl Journal {
     }
 
     pub fn stop_held(&mut self, store: &dyn Store, events: &[String]) -> Result<(), String> {
-        if !self.phase.is_held() {
+        if !self.phase.is_held() && !self.waiting_for_answers() {
             return Err("This run is no longer held".into());
         }
         self.stop_saved(store, events)
@@ -378,6 +384,7 @@ impl Journal {
     fn stop_saved(&mut self, store: &dyn Store, events: &[String]) -> Result<(), String> {
         let previous = self.phase;
         let mut next = self.clone();
+        next.checkpoint.close_conversations()?;
         next.phase = Phase::Stopped;
         *self = next.save(store, events)?;
         log::info!(
@@ -408,7 +415,7 @@ fn replay(
         .filter(|job| &job.id != completing)
         .map(|job| (job.id.clone(), job.gate_id()))
         .collect::<Vec<_>>();
-    let emitted = session.apply(event)?;
+    let emitted = host.transition(session, event)?;
     let mut withdrawn = vec![];
     for (id, gate) in siblings {
         if session.execution.pending().iter().any(|work| work.id == id) {

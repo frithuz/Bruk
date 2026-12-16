@@ -90,6 +90,7 @@ fn controlled(
         start_ms: 0,
         held: None,
         uncertain: false,
+        fatal: None,
         limit: request.parallel_steps,
     };
     std::thread::scope(|scope| {

@@ -2,6 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// One question in an agent's completed turn. Options are suggestions only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentQuestion {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
 /// The id of the issue source Bruk's GitHub module contributes, which projects use unless they
 /// pick another.
 pub const GITHUB_ISSUE_SOURCE: &str = "github";

@@ -383,6 +383,33 @@ impl Journal {
         next.seal()
     }
 
+    /// After shutdown, a wait with no outstanding effects is safe to
+    /// present like a pause. Other interrupted work still needs recovery.
+    pub fn waiting_for_answers(&self) -> bool {
+        self.phase == Phase::Running
+            && self.issued.is_empty()
+            && self.checkpoint.host().questions().next().is_some()
+    }
+
+    pub fn answer_questions(
+        &self,
+        key: &str,
+        answers: &[String],
+        store: &dyn Store,
+    ) -> Result<Self, String> {
+        self.verify()?;
+        let mut next = self.clone();
+        if self.waiting_for_answers() {
+            next.phase = Phase::Paused;
+        } else if !self.phase.is_held()
+            && !matches!(self.phase, Phase::Running | Phase::Interrupted)
+        {
+            return Err("This run is no longer waiting".into());
+        }
+        next.checkpoint.answer_questions(key, answers)?;
+        next.save(store, &[])
+    }
+
     fn check_pause(&self) -> Result<(), String> {
         if self.phase == Phase::Paused && !self.issued.is_empty() {
             return Err("Cannot pause with an operation still outstanding".into());

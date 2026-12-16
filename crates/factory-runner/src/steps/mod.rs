@@ -201,6 +201,7 @@ pub(crate) struct StepDispatch {
     pub(crate) id: factory_module_api::verification::OperationId,
     pub(crate) module: Option<factory_module_api::ModuleId>,
     pub(crate) files: artifacts::BoundFiles,
+    pub(crate) conversation: Option<factory_workflow_runtime::conversation::Conversation>,
 }
 
 /// What a step runs as besides its definition, as the runner gives it from where the run is in its
@@ -217,6 +218,13 @@ pub(crate) struct StepInput<'a> {
     pub(crate) max_attempts: Option<u32>,
 }
 
+pub(crate) struct ConversationTurn {
+    pub identity: factory_workflow_runtime::conversation::Identity,
+    pub questions: Vec<factory_types::AgentQuestion>,
+    pub usage: factory_workflows::RunUsage,
+    pub elapsed_ms: u64,
+}
+
 /// How a step ended.
 pub(crate) struct StepResult {
     /// What it gave, or why it failed, stopped or held the run. A step that holds the run at
@@ -226,6 +234,7 @@ pub(crate) struct StepResult {
     /// What it changed in the agents' settings, hooks or rules (BRUK-154), however it ended: the
     /// run stops before its next agent step until someone keeps the change or undoes it.
     pub(crate) settings_change: Option<StepSettingsChange>,
+    pub(crate) turn: Option<ConversationTurn>,
 }
 
 impl From<Result<StepOutput, RunnerError>> for StepResult {
@@ -233,6 +242,7 @@ impl From<Result<StepOutput, RunnerError>> for StepResult {
         Self {
             outcome,
             settings_change: None,
+            turn: None,
         }
     }
 }

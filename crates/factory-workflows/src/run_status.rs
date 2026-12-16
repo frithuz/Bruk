@@ -161,7 +161,7 @@ impl RunExecutionState {
             }
             Event::Retried if going || self == State::Failed => Some(State::Running),
             Event::StepStarted if live => Some(State::Running),
-            Event::SetupRequested if going => Some(State::WaitingForSetup),
+            Event::SetupRequested if live => Some(State::WaitingForSetup),
             Event::Unpaused if going => Some(State::Running),
             Event::ApprovalRequested if live => Some(State::NeedsApproval),
             Event::Approved if live => Some(State::Succeeded),
@@ -291,7 +291,7 @@ mod tests {
             E::Resumed => [R, R, NO, NO, NO, NO, R, R, R, R, R, NO, R, NO, R],
             E::Retried => [R, R, NO, NO, R, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
             E::StepStarted => [R, R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::SetupRequested => [P, P, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::SetupRequested => [P, P, P, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
             E::Unpaused => [R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
             E::ApprovalRequested => [A, A, A, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
             E::Approved => [OK, OK, OK, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
@@ -395,10 +395,10 @@ mod tests {
         );
         assert_eq!(state, S::NeedsApproval);
         assert_eq!(
-            state.change(E::SetupRequested, "run_id=run-1"),
+            state.change(E::Unpaused, "run_id=run-1"),
             Err(RunStatusRefused {
                 from: S::NeedsApproval,
-                event: E::SetupRequested,
+                event: E::Unpaused,
             })
         );
         assert_eq!(state, S::NeedsApproval);

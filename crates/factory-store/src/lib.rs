@@ -137,6 +137,7 @@ pub use home::{
 };
 pub use host::{module_host, module_host_slot};
 pub use in_flight::{StillBusy, WorkInFlight, wait_outside, work_in_flight};
+pub use inbox::conversations::{answer_draft, send_answers, sending_answers, set_answer_draft};
 pub use inbox::setup::{inbox_dismiss_setup_item, inbox_fix_setup_item};
 pub use inbox::{
     ReviewAction, inbox_allow_for_run, inbox_allow_once, inbox_always_allow,

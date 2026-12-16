@@ -895,7 +895,9 @@ fn step_status_color(status: RunStepStatus) -> AdaptiveColor {
     match status {
         RunStepStatus::Done => palette::success_text(),
         RunStepStatus::Running => palette::link_blue(),
-        RunStepStatus::Paused | RunStepStatus::NeedsApproval => palette::review_amber(),
+        RunStepStatus::WaitingForAnswers | RunStepStatus::Paused | RunStepStatus::NeedsApproval => {
+            palette::review_amber()
+        }
         RunStepStatus::Queued | RunStepStatus::Stopped | RunStepStatus::Skipped => {
             palette::text_muted()
         }
@@ -910,7 +912,9 @@ fn step_status_icon(status: RunStepStatus) -> AnyElement {
     match status {
         RunStepStatus::Done => icons::status_merged(color).into_element(),
         RunStepStatus::Running => icons::status_running(color).into_element(),
-        RunStepStatus::Paused => icons::pause(color).into_element(),
+        RunStepStatus::WaitingForAnswers | RunStepStatus::Paused => {
+            icons::pause(color).into_element()
+        }
         RunStepStatus::NeedsApproval => icons::shield_approval(color).into_element(),
         RunStepStatus::Queued => icons::status_queued(color).into_element(),
         RunStepStatus::Failed | RunStepStatus::TimedOut | RunStepStatus::NeedsSignIn => {

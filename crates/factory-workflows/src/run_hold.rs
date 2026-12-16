@@ -78,6 +78,7 @@ pub fn preflight_agent(
 ) -> Option<AgentTaskStepDef> {
     let map = input.as_object_mut()?;
     map.remove("lanes");
+    map.remove("conversation");
     map.remove("artifacts");
     map.remove("artifact_versions");
     map.insert("inputs".into(), serde_json::json!({}));

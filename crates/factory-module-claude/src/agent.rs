@@ -591,10 +591,15 @@ impl AgentProvider for ClaudeAgent {
         // The repository's deny rules would beat Bruk's allow for its own tools, so a session whose
         // repository has them goes without them, and a new one says so (BRUK-156).
         let mut request = request;
-        if let Some(warning) = sandbox::leave_out_denied_bruk_tools(&mut request)
-            && request.resume_session_id.is_none()
-        {
-            callbacks.on_event(AgentEvent::warning(warning));
+        if let Some(warning) = sandbox::leave_out_denied_bruk_tools(&mut request) {
+            if request.workflow_conversation {
+                return Err(AgentError::other(
+                    "The repository's Claude settings deny Bruk's MCP tools. This workflow requires ask_questions.",
+                ));
+            }
+            if request.resume_session_id.is_none() {
+                callbacks.on_event(AgentEvent::warning(warning));
+            }
         }
         let mut method = login::method(ctx);
         // A cloud sign-in missing a setting fails as needing sign-in, so its run waits for it.

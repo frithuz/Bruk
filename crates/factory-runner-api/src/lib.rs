@@ -55,6 +55,9 @@ pub trait RunControl: Send + Sync {
     fn is_paused(&self) -> bool;
     /// Returns false for a stale gate or a decision the gate doesn't offer.
     fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool;
+    /// Claims the round for submission. Only [`RunnerEvent::AnswersSaved`]
+    /// confirms persistence. A segment can end before the claim is saved.
+    fn answer_questions(&self, id: &str, answers: Vec<String>) -> bool;
     fn push_steering(&self, note: String);
     fn push_steering_to(&self, step_index: usize, note: String);
 }

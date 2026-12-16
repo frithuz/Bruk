@@ -850,6 +850,8 @@ impl AppState {
                 inbox_always_allow_pattern,
                 inbox_note_draft: String::new(),
                 inbox_question_choice,
+                conversation_drafts: Default::default(),
+                sending_answers: Default::default(),
                 inbox_feedback: None,
             },
             machines: MachinesPage {

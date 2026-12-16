@@ -947,6 +947,18 @@ impl AcpConnection {
         let shared = &self.shared;
         let label = shared.label.clone();
         let info = &self.info;
+        if request.workflow_conversation {
+            if request.bruk_mcp_server.is_none() {
+                return Err(AgentError::other(
+                    "This workflow requires Bruk's MCP question tool.",
+                ));
+            }
+            if !info.load_session && !info.resume_session {
+                return Err(AgentError::Unsupported {
+                    operation: format!("reopening a {label} workflow conversation"),
+                });
+            }
+        }
         let (kind, mut warnings) = match &request.resume_session_id {
             None => (OpenKind::New, Vec::new()),
             Some(_) if !request.replay_history && info.resume_session => {
@@ -1022,9 +1034,16 @@ impl AcpConnection {
             adapter.apply_system_prompt(&text, &mut params);
         }
 
+        // A failed Bruk server is also a setup failure when the step needs ask_questions.
         let mcp_servers: Vec<String> = request
             .mcp_servers
             .iter()
+            .chain(
+                request
+                    .bruk_mcp_server
+                    .iter()
+                    .filter(|_| request.workflow_conversation),
+            )
             .map(|server| server.name.clone())
             .collect();
         let core = Arc::new(SessionCore {

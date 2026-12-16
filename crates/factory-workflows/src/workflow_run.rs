@@ -127,6 +127,7 @@ pub enum RunStepStatus {
     Done,
     Running,
     Paused,
+    WaitingForAnswers,
     NeedsApproval,
     #[default]
     Queued,
@@ -148,6 +149,7 @@ impl RunStepStatus {
             Self::Done => "Done",
             Self::Running => "Running",
             Self::Paused => "Waiting for setup",
+            Self::WaitingForAnswers => "Waiting for answers",
             Self::NeedsApproval => "Needs approval",
             Self::Queued => "Queued",
             Self::Failed => "Failed",
@@ -270,6 +272,9 @@ pub struct StepGitInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StepProgressInfo {
+    /// Completed conversation turns already counted in the run totals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_usage: Option<RunUsage>,
     pub loop_label: Option<String>,
     pub exit_when: Option<String>,
     pub elapsed: String,
@@ -1278,7 +1283,7 @@ impl WorkflowRunViewData {
             RunExecutionState::Paused
             | RunExecutionState::Pausing
             | RunExecutionState::Resuming
-            | RunExecutionState::WaitingForSetup => self.execution_state.label().into(),
+            | RunExecutionState::WaitingForSetup => self.status_label(),
             RunExecutionState::NeedsApproval => {
                 format!("Needs approval · step {step_num} of {total}")
             }
@@ -1348,6 +1353,9 @@ impl WorkflowRunViewData {
                 }
             }
             RunExecutionState::Resuming => "Checking the workspace and agent access…".into(),
+            RunExecutionState::WaitingForSetup if self.waiting_for_answers() => {
+                "Reply to the agent in the Inbox.".into()
+            }
             RunExecutionState::WaitingForSetup => "Waiting for a session setup decision".into(),
             RunExecutionState::Paused => {
                 "Progress saved. You can quit Bruk and resume this run later.".into()
@@ -1412,9 +1420,19 @@ impl WorkflowRunViewData {
             .count()
     }
 
+    pub fn waiting_for_answers(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.status == RunStepStatus::WaitingForAnswers)
+    }
+
     /// What the run's status says (BRUK-175): its state's label, and while several of its steps
     /// run at once, how many (`Running · 3 steps`).
     pub fn status_label(&self) -> String {
+        if self.execution_state == RunExecutionState::WaitingForSetup && self.waiting_for_answers()
+        {
+            return RunStepStatus::WaitingForAnswers.label().into();
+        }
         let label = self.execution_state.label();
         match self.running_steps() {
             running if running > 1 && self.execution_state == RunExecutionState::Running => {
@@ -1441,7 +1459,7 @@ impl WorkflowRunViewData {
             RunStatusEvent::StepStarted
         } else if waiting(RunStepStatus::NeedsApproval) {
             RunStatusEvent::ApprovalRequested
-        } else if waiting(RunStepStatus::Paused) {
+        } else if waiting(RunStepStatus::Paused) || self.waiting_for_answers() {
             RunStatusEvent::SetupRequested
         } else {
             return;
@@ -1475,6 +1493,12 @@ impl WorkflowRunViewData {
     /// wait before its next attempt (BRUK-144): what stopping the run stops with it.
     pub fn stop_current_step(&mut self) {
         self.machine_wait = None;
+        for step in &mut self.steps {
+            if step.status == RunStepStatus::WaitingForAnswers {
+                step.status = RunStepStatus::Stopped;
+                step.next_callout = None;
+            }
+        }
         if let Some(step) = self.steps.get_mut(self.active_step_index) {
             step.status = RunStepStatus::Stopped;
             step.settle_subagents();
@@ -1574,6 +1598,13 @@ mod tests {
         run.steps[1].status = RunStepStatus::Done;
         run.settle_status();
         assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
+
+        run.steps.push(step(RunStepStatus::WaitingForAnswers));
+        run.settle_status();
+        assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
+        run.steps[2].status = RunStepStatus::Done;
+        run.settle_status();
+        assert_eq!(run.status_pill_label(), "Waiting for answers");
     }
 
     /// A step's subagent runs, with their own entries, are saved with its transcript and read back

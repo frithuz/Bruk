@@ -109,7 +109,12 @@ impl RunState {
                 self.answered_gates.clear();
                 self.running.insert(*step_index);
             }
-            RunnerEvent::ApprovalRequested {
+            RunnerEvent::QuestionsRequested {
+                id: gate_id,
+                step_index,
+                ..
+            }
+            | RunnerEvent::ApprovalRequested {
                 gate_id,
                 step_index,
                 ..
@@ -141,7 +146,10 @@ impl RunState {
             RunnerEvent::StepStatusChanged {
                 step_index, status, ..
             } => match status {
-                RunStepStatus::Running | RunStepStatus::Paused | RunStepStatus::NeedsApproval => {
+                RunStepStatus::Running
+                | RunStepStatus::Paused
+                | RunStepStatus::WaitingForAnswers
+                | RunStepStatus::NeedsApproval => {
                     self.started = true;
                     self.running.insert(*step_index);
                 }
@@ -185,6 +193,7 @@ fn step_of(event: &RunnerEvent) -> Option<usize> {
         | RunnerEvent::SubagentFinished { step_index, .. }
         | RunnerEvent::StepStatusChanged { step_index, .. }
         | RunnerEvent::StepFinished { step_index, .. }
+        | RunnerEvent::QuestionsRequested { step_index, .. }
         | RunnerEvent::ApprovalRequested { step_index, .. }
         | RunnerEvent::RunResumed { step_index, .. } => Some(*step_index),
         _ => None,

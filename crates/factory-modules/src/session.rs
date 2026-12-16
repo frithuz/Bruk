@@ -177,6 +177,8 @@ pub struct SessionRequest {
     pub permission_timeout: Duration,
     /// Tools of Bruk's for the agent to call, through Bruk's own MCP server (BRUK-110).
     pub bruk_tools: Option<BrukTools>,
+    /// The parent must be able to ask questions and reopen this session.
+    pub workflow_conversation: bool,
     /// The id of the subagent whose session this is. A read-only one on an agent that doesn't
     /// enforce read-only works in a throwaway copy named after it even in a worktree of its own,
     /// where its parent and its other subagents work alongside it (BRUK-122).
@@ -381,6 +383,7 @@ impl SessionRequest {
             permission_timeout: SandboxNetworkPolicy::default().prompt_timeout(),
             tool_policy: ToolPolicy::default(),
             bruk_tools: None,
+            workflow_conversation: false,
             subagent_id: None,
         }
     }
@@ -409,8 +412,8 @@ impl SessionRequest {
     /// open, never asking anyone about their calls, and outside the agent's tool lists and the
     /// step's `mcp:` list. The host needs an [`McpRelay`](crate::McpRelay) for it
     /// ([`ModuleHostConfig::with_mcp_relay`](crate::ModuleHostConfig::with_mcp_relay)), and the
-    /// agent has to start stdio MCP servers: otherwise the session opens without them, with a
-    /// warning that subagents aren't available.
+    /// agent has to start stdio MCP servers. Otherwise the host omits optional tools with a
+    /// warning and refuses to start a workflow conversation.
     #[must_use]
     pub fn with_bruk_tools(mut self, tools: BrukTools) -> Self {
         self.bruk_tools = Some(tools);
@@ -2321,6 +2324,20 @@ impl ModuleHost {
             tools.handler.set_parent(session_key);
         }
 
+        let needs_copy = request.sandbox_mode == SandboxMode::ReadOnly
+            && !capabilities.enforces_read_only
+            && (request.subagent_id.is_some()
+                || !request.is_isolated_worktree
+                || request.shared_working_dir);
+        // A throwaway checkout disappears when this turn closes. A resumed
+        // conversation must still be able to use paths from earlier turns.
+        if needs_copy && request.workflow_conversation {
+            return Err(HostError::Workspace(format!(
+                "{} needs an isolated, unshared worktree for a read-only workflow conversation. Use a dedicated worktree or an agent that enforces read-only access.",
+                descriptor.name
+            )));
+        }
+
         // The files the agent writes where it works: never over a file the repository tracks,
         // kept out of git, and in the user's own checkout deleted once the last session writing
         // them there has closed (BRUK-139). A worktree (a run's or chat's, or a throwaway copy)
@@ -2331,12 +2348,7 @@ impl ModuleHost {
         // A read-only session on an agent that doesn't enforce read-only, where people or other
         // sessions may work meanwhile, works in a throwaway copy. This includes subagents, chats
         // and steps in the checkout, and parallel read-only lanes sharing a worktree.
-        let copy = if request.sandbox_mode == SandboxMode::ReadOnly
-            && !capabilities.enforces_read_only
-            && (request.subagent_id.is_some()
-                || !request.is_isolated_worktree
-                || request.shared_working_dir)
-        {
+        let copy = if needs_copy {
             let copy = self
                 .copies_dir
                 .copy(&request.working_dir, request.subagent_id.as_deref())
@@ -2463,8 +2475,26 @@ impl ModuleHost {
             ));
         }
 
-        // Bruk's own MCP server, when the session is given tools of Bruk's. A session that can't
-        // have it starts without it: subagents are all it serves.
+        // Subagents are optional. A workflow can require the internal server for questions.
+        if request.workflow_conversation {
+            if !capabilities.supports_session_load {
+                return Err(HostError::Agent(AgentError::Unsupported {
+                    operation: format!(
+                        "Reopening a workflow conversation with {}",
+                        descriptor.name
+                    ),
+                }));
+            }
+            if request.bruk_tools.is_none()
+                || !capabilities.supports_mcp_stdio
+                || !self.shared.bruk_mcp.has_relay()
+            {
+                return Err(HostError::BrukTools(format!(
+                    "{} needs Bruk's stdio MCP server to ask workflow questions.",
+                    descriptor.name
+                )));
+            }
+        }
         let bruk_mcp = match &request.bruk_tools {
             Some(_) if !capabilities.supports_mcp_stdio => {
                 left_out(BRUK_MCP_SERVER, "unsupported_transport");
@@ -2582,6 +2612,7 @@ impl ModuleHost {
         start.config_overrides = request.config_overrides.clone();
         start.mcp_servers = servers;
         start.bruk_mcp_server = bruk_mcp.as_ref().map(BrukMcpEndpoint::server_config);
+        start.workflow_conversation = request.workflow_conversation;
         start.tool_policy = tool_policy;
         start.resume_session_id = request.resume_session_id.clone();
         start.replay_history = request.replay_history;
