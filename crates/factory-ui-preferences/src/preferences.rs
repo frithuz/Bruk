@@ -787,7 +787,8 @@ fn account_choices(account: &AccountRef) -> impl IntoElement {
                     } else {
                         store::rename_agent_account(&account, &name)
                     };
-                    if ok {
+                    // Adding selects the new page and disposes this editor.
+                    if ok && !adding {
                         editor.set(None);
                     }
                 },

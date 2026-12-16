@@ -451,7 +451,7 @@ impl FakeAgent {
                 methods: methods(),
             },
             Some(account) => AuthStatus::SignedIn {
-                method_id: None,
+                method_id: Some("browser".to_owned()),
                 account_label: Some(account.clone()),
                 plan: Some("Max".to_owned()),
                 shared_machine_wide: state.shared_machine_wide,
@@ -469,6 +469,16 @@ impl AgentProvider for FakeAgent {
         let version_choice = self.0.state().version_choice;
         AgentDescriptor::new(AgentProviderId::from_static(id), name, &name[..2])
             .with_description(format!("A fake {name} for UI tests."))
+            .with_account_method(factory_module_api::agent::AccountMethod::new(
+                "browser",
+                factory_module_api::agent::LoginOwnership::Managed,
+                !shared_machine_wide,
+            ))
+            .with_account_method(factory_module_api::agent::AccountMethod::new(
+                "key",
+                factory_module_api::agent::LoginOwnership::Managed,
+                !shared_machine_wide,
+            ))
             .with_capabilities(
                 AgentCapabilities::new()
                     .with_sign_out(true)
@@ -1964,6 +1974,59 @@ fn add_claude_again(app: &mut App) {
     assert!(!app.shows("API key user"));
 }
 
+#[test]
+fn named_accounts_share_one_installation_and_keep_their_own_settings() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut app = open_module_page(db_path.clone());
+    let accounts = || {
+        ProjectDatabase::open(&db_path)
+            .unwrap()
+            .load_preferences()
+            .unwrap()
+            .unwrap()
+    };
+    app.tab_to("id:prefs-account-add");
+    app.press_key("space").unwrap();
+    app.wait_for("id:prefs-inline-input").unwrap();
+    app.press("role:button[Add]").unwrap();
+    app.wait_for("Enter a name for this account.").unwrap();
+    app.type_text("id:prefs-inline-input", " clAuDe ").unwrap();
+    app.press("role:button[Add]").unwrap();
+    app.wait_for("Claude already has an account with this name.")
+        .unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    assert_eq!(accounts().agent_accounts().len(), 1);
+    app.press("id:prefs-account-add").unwrap();
+    app.type_text("id:prefs-inline-input", " Work ").unwrap();
+    app.press("role:button[Add]").unwrap();
+    app.wait_for("role:tab[Work]").unwrap();
+    app.wait_for("· 2 accounts").unwrap();
+    app.press("id:prefs-account-default").unwrap();
+    let claude = AgentProviderId::from_static("claude");
+    let id = accounts().agent_account_for(&claude).unwrap().id.clone();
+    assert_ne!(id, "claude");
+    app.press("id:prefs-account-rename").unwrap();
+    app.type_text("id:prefs-inline-input", "Team").unwrap();
+    app.press("role:button[Save]").unwrap();
+    app.wait_for("role:tab[WorkTeam]").unwrap();
+    assert_eq!(
+        accounts().agent_account(&id).unwrap().display_name,
+        "WorkTeam"
+    );
+    app.press("role:tab[Claude]").unwrap();
+    app.wait_for("id:prefs-account-default").unwrap();
+    let alert = app.open_alert("id:prefs-claude-remove");
+    assert_eq!(alert.title.as_deref(), Some("Remove Claude from Bruk?"));
+    app.choose_alert("Remove");
+    app.wait_for("role:tab[WorkTeam]").unwrap();
+    let after = accounts();
+    assert!(after.agent_account("claude").is_none());
+    assert_eq!(after.agent_account_for(&claude).unwrap().id, id);
+}
+
 /// Removing an agent says what its module deletes, then has it delete the key it keeps, so added
 /// again the agent isn't signed in with it (BRUK-135).
 #[test]
@@ -1976,7 +2039,8 @@ fn removing_an_agent_deletes_the_key_its_module_keeps_so_added_again_it_isnt_sig
 
     let alert = app.open_alert("id:prefs-claude-remove");
     assert_eq!(alert.title.as_deref(), Some("Remove Claude from Bruk?"));
-    assert_eq!(alert.message.as_deref(), Some(REMOVAL_NOTE));
+    let message = alert.message.as_deref().unwrap();
+    assert!(message.contains(REMOVAL_NOTE) && message.contains("Claude default"));
     assert_eq!(fake.kept_key().as_deref(), Some("sk-test-123"));
     app.choose_alert("Remove");
     app.wait_for_within("No agents yet", WAIT).unwrap();

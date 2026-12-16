@@ -839,6 +839,7 @@ struct AccountShown {
     /// What the last check found.
     auth: Option<AuthStatus>,
     ownership: LoginOwnership,
+    restricted_methods: Vec<String>,
     /// The last check found a version installed that runs.
     installed: bool,
     /// No check has answered yet, and one is running.
@@ -850,7 +851,27 @@ struct AccountShown {
 
 impl AccountShown {
     fn of(page: &AgentModulePage, provider: &AccountRef) -> Self {
+        let mut restricted_methods = Vec::new();
+        if let Some(descriptor) = &page.descriptor
+            && descriptor.supports_accounts()
+            && store::preferences().agent_accounts().into_iter().any(|a| {
+                &a.provider == provider.provider()
+                    && a.id != provider.id()
+                    && matches!(
+                        a.login_ownership,
+                        LoginOwnership::Linked | LoginOwnership::Shared
+                    )
+            })
+        {
+            restricted_methods = descriptor
+                .account_methods
+                .iter()
+                .filter(|m| !m.independent)
+                .map(|m| m.id.clone())
+                .collect();
+        }
         Self {
+            restricted_methods,
             sign_in: page.sign_in.clone().map(|mut activity| {
                 activity.seconds_left = 0;
                 activity
@@ -934,7 +955,7 @@ fn account_card(provider: &AccountRef, shown: &AccountShown, ui: AgentModulePage
                     return card;
                 }
             }
-            sign_in_methods(provider, card, shown.installed, methods, name, ui)
+            sign_in_methods(provider, card, shown, methods, name, ui)
         }
         AuthStatus::Unknown { reason, methods } => {
             let mut card = card.child(muted_row(reason));
@@ -957,7 +978,7 @@ fn account_card(provider: &AccountRef, shown: &AccountShown, ui: AgentModulePage
             if methods.is_empty() {
                 return card;
             }
-            sign_in_methods(provider, card, shown.installed, methods, name, ui)
+            sign_in_methods(provider, card, shown, methods, name, ui)
         }
         _ => card.child(muted_row("Bruk doesn\u{2019}t know this sign-in state.")),
     }
@@ -1059,12 +1080,12 @@ fn sign_out_control(provider: &AccountRef, warning: String, signing_out: bool) -
 fn sign_in_methods(
     provider: &AccountRef,
     mut card: View,
-    installed: bool,
+    shown: &AccountShown,
     methods: &[AuthMethod],
     name: &str,
     ui: AgentModulePageUi,
 ) -> View {
-    if !installed {
+    if !shown.installed {
         return card
             .child(card_divider())
             .child(muted_row(&format!("Install {name} to sign in.")));
@@ -1074,7 +1095,18 @@ fn sign_in_methods(
             "{name} offers no way to sign in from Bruk."
         )));
     }
-    for method in methods {
+    if methods
+        .iter()
+        .any(|m| shown.restricted_methods.contains(&m.id))
+    {
+        card = card.child(muted_row(
+            "Another account uses a linked or shared login. Use an independent login here.",
+        ));
+    }
+    for method in methods
+        .iter()
+        .filter(|m| !shown.restricted_methods.contains(&m.id))
+    {
         card = card
             .child(card_divider())
             .child(sign_in_method(provider, method, ui));
