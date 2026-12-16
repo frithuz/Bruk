@@ -10,6 +10,80 @@ fn select_account(app: &mut App, prefix: &str, name: &str) {
 }
 
 #[test]
+fn approval_changes_apply_to_runs_and_the_original_chat_account() {
+    let fake = Fake::ready();
+    let _modules = with_fake_and_issues(&fake);
+    let (temp, db, project) = completion_project();
+    let path = temp.path().join("factory.db");
+    let claude = AgentProviderId::from_static("claude");
+    let mut prefs = factory_core::AppPreferences::empty();
+    let personal = prefs.add_agent_account(&claude);
+    prefs.rename_agent_account(&personal, "Personal").unwrap();
+    let work = prefs.add_named_agent_account(&claude, "Work").unwrap();
+    db.save_preferences(&prefs).unwrap();
+    let mut app = start_with_db(path);
+    wait_until(&mut app, "both logins ready", || {
+        db.load_preferences()
+            .unwrap()
+            .unwrap()
+            .agent_accounts()
+            .iter()
+            .all(|a| a.automatic_eligible())
+    });
+    let providers = |app: &mut App| {
+        app.press_key("mod+shift+,").unwrap();
+        press_for(app, "id:ps-tab-providers", "Available accounts");
+    };
+    app.press("id:sidebar-project-1").unwrap();
+    providers(&mut app);
+    app.press("id:ps-restrict-claude").unwrap();
+    app.wait_for("Approve an account to use this provider in the project.")
+        .unwrap();
+    app.press("role:checkbox[Work]").unwrap();
+    select_account(&mut app, "ps", "Work");
+    let settings = db.load_project_settings(project).unwrap().unwrap();
+    assert!(settings.account_allowed(&claude, &work));
+    assert!(!settings.account_allowed(&claude, &personal));
+    assert_eq!(settings.account_defaults[&claude], work);
+
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.press("id:wfo-row-review-it").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("Inherit · Work (Project)").unwrap();
+    press_for(&mut app, "id:wfo-account-claude", "role:option[Work]");
+    assert!(!app.screen().matches("role:option[Personal]").unwrap());
+    app.press_key("escape").unwrap();
+    app.press("id:wfo-run-start").unwrap();
+    wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
+
+    app.press("id:sidebar-chats-1").unwrap();
+    press_for(&mut app, "id:chat-new-account", "role:option[Work]");
+    assert!(!app.screen().matches("role:option[Personal]").unwrap());
+    app.press_key("escape").unwrap();
+    send_and_wait(&mut app, &fake, "Check this work", 2);
+    providers(&mut app);
+    app.press("role:checkbox[Work]").unwrap();
+    app.press("role:checkbox[Personal]").unwrap();
+    app.wait_for("Work needs approval for this project.")
+        .unwrap();
+    select_account(&mut app, "ps", "Personal");
+    app.press("id:sidebar-chats-1").unwrap();
+    app.wait_for("id:chat-locked-banner").unwrap();
+    app.wait_for("text:/Work isn't approved/").unwrap();
+    assert_eq!(fake.state().sessions.len(), 2);
+    providers(&mut app);
+    app.press("role:checkbox[Work]").unwrap();
+    app.press("id:sidebar-chats-1").unwrap();
+    send_and_wait(&mut app, &fake, "Continue the same work", 3);
+    let state = fake.state();
+    assert!(state.sessions.iter().all(|s| s.account == work));
+    assert_eq!(
+        state.sessions[2].resumed.as_ref(),
+        Some(&state.sessions[1].id)
+    );
+}
+
+#[test]
 fn queued_accounts_are_resolved_at_start_and_overrides_last_one_run() {
     let fake = Fake::ready();
     fake.state().linked_account = Some("claude".into());
