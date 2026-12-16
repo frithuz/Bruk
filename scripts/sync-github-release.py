@@ -5,7 +5,6 @@ Uses only the Python 3 standard library so it can run directly on ubuntu-slim
 without installing extra packages or depending on jq.
 
 Subcommands:
-  check-tag    Check whether a v* tag already has a published release with assets.
   check-draft  Check whether the rolling draft release needs creation or update.
   sync         Create/update a rolling draft release or atomically publish one.
 """
@@ -142,11 +141,6 @@ class GitHubClient:
             match = NEXT_LINK_RE.search(link)
             next_url = match.group(1) if match else None
         return releases
-
-    def get_published_release_by_tag(self, repo: str, tag: str) -> dict[str, Any] | None:
-        encoded = urllib.parse.quote(tag, safe="")
-        data, _ = self.request_json("GET", f"repos/{repo}/releases/tags/{encoded}", allow_404=True)
-        return data if isinstance(data, dict) else None
 
     def list_release_assets(self, repo: str, release_id: int) -> list[dict[str, Any]]:
         assets: list[dict[str, Any]] = []
@@ -467,32 +461,6 @@ def evaluate_draft_staleness(
     )
 
 
-def cmd_check_tag(args: argparse.Namespace) -> int:
-    token = os.environ.get("GH_TOKEN", "").strip()
-    client = GitHubClient(token=token)
-    published = client.get_published_release_by_tag(args.repo, args.tag)
-    asset_count = 0
-    if published is not None and published.get("draft") is not True:
-        asset_count = len(published.get("assets") or [])
-
-    if asset_count > 0:
-        print(
-            f"Published GitHub Release {args.tag} already exists with {asset_count} asset(s); skipping duplicate release."
-        )
-        write_github_output(args.github_output, {"should_release": "false"})
-        return 0
-
-    print(f"Tag {args.tag} has no published release assets yet; proceeding with release.")
-    write_github_output(
-        args.github_output,
-        {
-            "should_release": "true",
-            "release_mode": "publish-tag",
-        },
-    )
-    return 0
-
-
 def cmd_check_draft(args: argparse.Namespace) -> int:
     token = os.environ.get("GH_TOKEN", "").strip()
     if not token:
@@ -537,17 +505,6 @@ def _delete_all_assets(client: GitHubClient, repo: str, release: dict[str, Any])
         client.delete_asset(repo, int(asset_id))
 
 
-def _delete_conflicting_assets(
-    client: GitHubClient, repo: str, release_id: int, new_names: set[str]
-) -> None:
-    for asset in client.list_release_assets(repo, release_id):
-        name = asset.get("name")
-        asset_id = asset.get("id")
-        if name in new_names and asset_id is not None:
-            print(f"Deleting conflicting asset '{name}' (id={asset_id}) from release {release_id}...")
-            client.delete_asset(repo, int(asset_id))
-
-
 def _upload_all_assets(
     client: GitHubClient, repo: str, release: dict[str, Any], asset_paths: list[Path]
 ) -> None:
@@ -571,63 +528,10 @@ def sync_release(
         if not path.is_file():
             raise FileNotFoundError(f"Release asset not found: {path}")
 
-    prerelease = is_prerelease_tag(tag)
-    new_asset_names = {p.name for p in asset_paths}
-
-    if mode == "publish-tag":
-        published = client.get_published_release_by_tag(repo, tag)
-        if published is not None and published.get("draft") is not True:
-            release_id = int(published["id"])
-            print(f"Attaching assets to existing published release {tag} (id={release_id})...")
-            _delete_conflicting_assets(client, repo, release_id, new_asset_names)
-            _upload_all_assets(client, repo, published, asset_paths)
-            return published
-
-        releases = client.list_releases(repo)
-        matching_drafts = [
-            r for r in releases if r.get("draft") is True and r.get("tag_name") == tag
-        ]
-        if matching_drafts:
-            matching_drafts.sort(key=lambda r: int(r.get("id") or 0))
-            draft = matching_drafts[-1]
-            release_id = int(draft["id"])
-            print(f"Uploading assets to matching draft release {tag} (id={release_id}) before publishing...")
-            _delete_all_assets(client, repo, draft)
-            _upload_all_assets(client, repo, draft, asset_paths)
-            patch_payload: dict[str, Any] = {
-                "draft": False,
-                "prerelease": prerelease,
-                "make_latest": make_latest(releases, tag),
-            }
-            if notes and not str(draft.get("body") or "").strip():
-                patch_payload["body"] = notes
-            result = client.update_release(repo, release_id, patch_payload)
-            print(f"Published release {tag}: {result.get('html_url', '')}")
-            return result
-
-        create_payload: dict[str, Any] = {
-            "tag_name": tag,
-            "target_commitish": target_sha,
-            "name": tag,
-            "draft": True,
-            "prerelease": prerelease,
-        }
-        if notes:
-            create_payload["body"] = notes
-        else:
-            create_payload["generate_release_notes"] = True
-        print(f"Creating draft release {tag} to attach assets atomically before publishing...")
-        draft = client.create_release(repo, create_payload)
-        _upload_all_assets(client, repo, draft, asset_paths)
-        result = client.update_release(
-            repo, int(draft["id"]), {"draft": False, "make_latest": make_latest(releases, tag)}
-        )
-        print(f"Published release {tag}: {result.get('html_url', '')}")
-        return result
-
     if mode not in ("draft", "publish-rolling"):
-        raise ValueError(f"Invalid mode '{mode}' (expected draft, publish-rolling, or publish-tag)")
+        raise ValueError(f"Invalid mode '{mode}' (expected draft or publish-rolling)")
 
+    prerelease = is_prerelease_tag(tag)
     releases = client.list_releases(repo)
     existing_draft = find_rolling_draft(releases, prerelease=prerelease)
 
@@ -706,12 +610,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_tag = sub.add_parser("check-tag", help="Check if a v* tag already has a published release with assets")
-    p_tag.add_argument("--repo", required=True, help="GitHub repository (owner/name)")
-    p_tag.add_argument("--tag", required=True, help="Git tag name (vX.Y.Z)")
-    p_tag.add_argument("--github-output", help="Optional path to $GITHUB_OUTPUT")
-    p_tag.set_defaults(func=cmd_check_tag)
-
     p_draft = sub.add_parser("check-draft", help="Check if the rolling draft release needs creation or update")
     p_draft.add_argument("--repo", required=True, help="GitHub repository (owner/name)")
     p_draft.add_argument("--expected-tag", required=True, help="Computed next release tag (vX.Y.Z)")
@@ -728,7 +626,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument(
         "--mode",
         required=True,
-        choices=("draft", "publish-rolling", "publish-tag"),
+        choices=("draft", "publish-rolling"),
         help="Synchronization mode",
     )
     p_sync.add_argument("--notes-file", default=None, help="Path to Markdown release notes")

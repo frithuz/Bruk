@@ -159,10 +159,6 @@ class GitHubClientTests(StubGitHubTestCase):
         self.assertIn("Bad credentials", str(raised.exception))
         self.assertEqual(len(self.github.requests), 1)
 
-    def test_a_missing_release_is_none_and_the_tag_is_url_encoded(self) -> None:
-        self.github.respond("GET", f"/repos/{REPO}/releases/tags/v1.0.0%2Bbuild.1", (404, {}))
-        self.assertIsNone(self.client.get_published_release_by_tag(REPO, "v1.0.0+build.1"))
-
     def test_network_errors_are_retried_then_reported(self) -> None:
         refused = mock.patch.object(
             sync.urllib.request, "urlopen", side_effect=urllib.error.URLError("Connection refused")
@@ -403,13 +399,6 @@ class FakeClient:
         self.calls: list[tuple[Any, ...]] = []
         self._next_id = 100
 
-    def get_published_release_by_tag(self, repo: str, tag: str) -> dict[str, Any] | None:
-        self.calls.append(("get_by_tag", tag))
-        for release in self.releases.values():
-            if release.get("tag_name") == tag and not release.get("draft"):
-                return release
-        return None
-
     def list_releases(self, repo: str) -> list[dict[str, Any]]:
         self.calls.append(("list_releases",))
         return list(self.releases.values())
@@ -562,75 +551,17 @@ class SyncReleaseTests(TempDirTestCase):
         self.sync_release(client, "publish-rolling", tag="v1.3.0-rc.1")
         self.assertEqual(client.calls[-1][2], {"draft": False, "make_latest": "false"})
 
+    def test_publish_rolling_does_not_make_an_older_release_latest(self) -> None:
+        newer = {"id": 3, "draft": False, "prerelease": False, "tag_name": "v1.3.0", "assets": []}
+        draft = {"id": 5, "draft": True, "tag_name": "v1.2.0", "assets": []}
+        client = FakeClient([newer, draft])
+        self.sync_release(client, "publish-rolling")
+        self.assertEqual(client.calls[-1], ("update", 5, {"draft": False, "make_latest": "false"}))
+
     def test_draft_makes_nothing_latest(self) -> None:
         client = FakeClient()
         self.sync_release(client, "draft")
         self.assertFalse(any("make_latest" in call[-1] for call in client.calls if call[0] in ("create", "update")))
-
-    def test_publish_tag_adds_assets_to_a_published_release(self) -> None:
-        client = FakeClient(
-            [
-                {
-                    "id": 4,
-                    "draft": False,
-                    "tag_name": "v1.2.0",
-                    "assets": [{"id": 41, "name": "latest.json"}, {"id": 42, "name": "keep.txt"}],
-                }
-            ]
-        )
-        self.sync_release(client, "publish-tag")
-        self.assertEqual(
-            client.calls[1:],
-            [
-                ("delete_asset", 41),
-                ("upload", 4, "Bruk-v1.2.0-macos-arm64.dmg"),
-                ("upload", 4, "latest.json"),
-            ],
-        )
-
-    def test_publish_tag_publishes_the_matching_draft_keeping_its_notes(self) -> None:
-        client = FakeClient(
-            [
-                {"id": 5, "draft": True, "tag_name": "v1.2.0", "body": "Curated", "assets": [{"id": 51}]},
-                {"id": 6, "draft": True, "tag_name": "v1.2.0", "body": "", "assets": [{"id": 61}]},
-            ]
-        )
-        self.sync_release(client, "publish-tag", notes="Generated")
-        self.assertEqual(
-            client.calls[2:],
-            [
-                ("delete_asset", 61),
-                ("upload", 6, "Bruk-v1.2.0-macos-arm64.dmg"),
-                ("upload", 6, "latest.json"),
-                ("update", 6, {"draft": False, "prerelease": False, "make_latest": "true", "body": "Generated"}),
-            ],
-        )
-
-        client = FakeClient([{"id": 5, "draft": True, "tag_name": "v1.2.0", "body": "Curated", "assets": []}])
-        self.sync_release(client, "publish-tag", notes="Generated")
-        self.assertEqual(
-            client.calls[-1], ("update", 5, {"draft": False, "prerelease": False, "make_latest": "true"})
-        )
-
-    def test_publish_tag_does_not_make_an_older_release_latest(self) -> None:
-        newer = {"id": 3, "draft": False, "prerelease": False, "tag_name": "v1.3.0", "assets": []}
-        client = FakeClient([newer, {"id": 5, "draft": True, "tag_name": "v1.2.0", "body": "", "assets": []}])
-        self.sync_release(client, "publish-tag")
-        self.assertEqual(
-            client.calls[-1], ("update", 5, {"draft": False, "prerelease": False, "make_latest": "false"})
-        )
-
-        client = FakeClient([newer])
-        self.sync_release(client, "publish-tag")
-        self.assertEqual(client.calls[-1][2], {"draft": False, "make_latest": "false"})
-
-    def test_publish_tag_attaches_assets_to_a_new_draft_before_publishing(self) -> None:
-        client = FakeClient()
-        self.sync_release(client, "publish-tag")
-        self.assertEqual(client.kinds(), ["get_by_tag", "list_releases", "create", "upload", "upload", "update"])
-        self.assertEqual(client.calls[2][1]["target_commitish"], SHA)
-        self.assertIs(client.calls[2][1]["draft"], True)
-        self.assertEqual(client.calls[-1][2], {"draft": False, "make_latest": "true"})
 
 
 # --- The command line -----------------------------------------------------------------------
@@ -652,32 +583,6 @@ class CommandLineTests(StubGitHubTestCase):
         path = self.tmp / "github_output"
         path.write_text("", encoding="utf-8")
         return path
-
-    def test_check_tag_skips_a_tag_whose_release_has_assets(self) -> None:
-        self.github.respond(
-            "GET",
-            f"/repos/{REPO}/releases/tags/v1.2.0",
-            (200, {"id": 1, "draft": False, "assets": [{"id": 2}]}),
-        )
-        output = self.output_file()
-        code, stdout, _ = self.run_main("check-tag", "--repo", REPO, "--tag", "v1.2.0", "--github-output", str(output))
-        self.assertEqual(code, 0)
-        self.assertIn("skipping duplicate release", stdout)
-        self.assertEqual(read_github_output(output), {"should_release": "false"})
-
-    def test_check_tag_releases_a_new_tag_or_one_with_only_a_draft(self) -> None:
-        for response in ((404, {}), (200, {"id": 1, "draft": True, "assets": [{"id": 2}]})):
-            with self.subTest(response=response):
-                self.github.respond("GET", f"/repos/{REPO}/releases/tags/v1.2.0", response)
-                output = self.output_file()
-                code, _, _ = self.run_main(
-                    "check-tag", "--repo", REPO, "--tag", "v1.2.0", "--github-output", str(output)
-                )
-                self.assertEqual(code, 0)
-                self.assertEqual(
-                    read_github_output(output),
-                    {"should_release": "true", "release_mode": "publish-tag"},
-                )
 
     def test_check_draft_without_a_token_builds_the_draft(self) -> None:
         output = self.output_file()

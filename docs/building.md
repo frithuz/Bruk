@@ -255,7 +255,7 @@ Each push to `main` runs Lint and Test in the CI workflow. At 11 PM New York tim
 Release checks the latest CI run for the exact commit it would build. If CI passed and the
 draft needs an update, Release queues the macOS build with Blacksmith flex scheduling.
 A manual release cancels any queued or running nightly or manual release and uses standard
-scheduling. Each `v*` tag push runs independently with standard scheduling.
+scheduling. Publishing a draft creates the tag without starting another Release run.
 
 A commit can carry a `Version-Bump` trailer (`Major`, `Minor` or `Patch`) with one or more
 `Changelog` trailers; CI checks them, and releases take their version and release notes from them.
