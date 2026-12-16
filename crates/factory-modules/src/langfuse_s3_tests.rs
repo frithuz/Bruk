@@ -182,7 +182,7 @@ fn configure(host: &ModuleHost, service: &RustFs) -> SettingsMap {
 fn item(data: &[u8]) -> Manifest {
     Manifest {
         version_id: Uuid::new_v4().to_string(),
-        sha256: format!("{:x}", Sha256::digest(data)),
+        sha256: hex::encode(Sha256::digest(data)),
         byte_count: data.len() as u64,
         media_type: Some("text/markdown".into()),
         schema_version: Some(2),
@@ -280,7 +280,7 @@ fn reads_inventory_then_two_immutable_versions_from_an_independent_profile() {
         let received = std::fs::read(&local).unwrap();
         assert_eq!(
             manifest["artifact"]["sha256"],
-            format!("{:x}", Sha256::digest(&received))
+            hex::encode(Sha256::digest(&received))
         );
         assert_eq!(manifest["artifact"]["byte_count"], received.len());
     }

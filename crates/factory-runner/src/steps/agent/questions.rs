@@ -148,5 +148,5 @@ pub(super) fn access(
             .map(|s| servers(&s.mcp, child_env))
             .collect::<Vec<_>>()
     ]);
-    format!("{:x}", Sha256::digest(policy.to_string()))
+    hex::encode(Sha256::digest(policy.to_string()))
 }

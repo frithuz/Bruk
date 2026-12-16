@@ -344,6 +344,6 @@ fn repository(dir: &Path, inspect_changes: bool) -> Option<Repository> {
         dirty: diff.as_ref().map(|bytes| !bytes.is_empty()),
         snapshot_sha256: diff
             .filter(|bytes| !bytes.is_empty())
-            .map(|bytes| format!("{:x}", Sha256::digest(bytes))),
+            .map(|bytes| hex::encode(Sha256::digest(bytes))),
     })
 }

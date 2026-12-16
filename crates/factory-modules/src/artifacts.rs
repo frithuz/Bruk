@@ -73,7 +73,7 @@ impl Offer {
             sha256,
         ))
         .expect("receipt scope consists of strings");
-        format!("{:x}", Sha256::digest(scope))
+        hex::encode(Sha256::digest(scope))
     }
 }
 
@@ -330,7 +330,7 @@ impl ModuleHost {
         if approval.contents != bytes.is_some()
             || bytes.as_ref().is_some_and(|data| {
                 data.len() as u64 != manifest.byte_count
-                    || format!("{:x}", Sha256::digest(data)) != manifest.sha256
+                    || hex::encode(Sha256::digest(data)) != manifest.sha256
             })
         {
             return Outcome::Rejected {};
@@ -608,7 +608,7 @@ mod tests {
         let mut item = Manifest {
             version_id: Uuid::new_v4().to_string(),
             byte_count: 0,
-            sha256: format!("{:x}", Sha256::digest([])),
+            sha256: hex::encode(Sha256::digest([])),
             media_type: None,
             schema_version: None,
             executions: vec![],
@@ -634,7 +634,7 @@ mod tests {
         );
         assert!(host.restore_artifact_receipt(&first).unwrap());
         assert!(!host.restore_artifact_receipt(&other).unwrap());
-        item.sha256 = format!("{:x}", Sha256::digest([1]));
+        item.sha256 = hex::encode(Sha256::digest([1]));
         assert!(
             !host
                 .restore_artifact_receipt(&approve("test.first", &item).unwrap())

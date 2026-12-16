@@ -143,7 +143,7 @@ fn checks_sha512_release_archives_before_installing() {
     target.remove("sha256");
     target.insert(
         "sha512".into(),
-        format!("{:x}", Sha512::digest(&archive)).into(),
+        hex::encode(Sha512::digest(&archive)).into(),
     );
     serve_registry(&host, &registry(vec![entry]));
     let installer = installer();

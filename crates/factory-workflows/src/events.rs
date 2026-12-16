@@ -40,7 +40,7 @@ impl Frozen {
 
 fn digest(definition: &impl Serialize) -> Option<String> {
     let bytes = serde_json::to_vec(definition).ok()?;
-    Some(format!("{:x}", Sha256::digest(bytes)))
+    Some(hex::encode(Sha256::digest(bytes)))
 }
 
 /// Include inherited definitions in root-to-leaf order, before rendering

@@ -258,7 +258,7 @@ states:
     };
     assert_eq!(
         launch.composites[0].source_sha256,
-        Some(format!("{:x}", Sha256::digest(child)))
+        Some(hex::encode(Sha256::digest(child)))
     );
     let repository = launch.repository.as_ref().unwrap();
     assert_eq!(repository.base_commit.as_deref(), Some(head.as_str()));

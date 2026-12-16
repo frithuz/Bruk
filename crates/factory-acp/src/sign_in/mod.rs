@@ -154,7 +154,7 @@ pub fn check_reported_identity(
             continue;
         };
         let file = home.join(format!(".bruk-{field}"));
-        let digest = format!("{:x}", Sha256::digest(value.trim().as_bytes()));
+        let digest = hex::encode(Sha256::digest(value.trim().as_bytes()));
         match fs::read_to_string(&file) {
             Ok(expected) if expected != digest => return Err(identity_changed(provider)),
             Ok(_) => {}

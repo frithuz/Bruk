@@ -254,6 +254,6 @@ impl Document {
     }
 
     pub fn digest(&self) -> String {
-        format!("{:x}", Sha256::digest(self.machine.to_string()))
+        hex::encode(Sha256::digest(self.machine.to_string()))
     }
 }

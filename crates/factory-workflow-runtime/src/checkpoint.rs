@@ -243,7 +243,7 @@ impl Checkpoint {
             &self.host,
         ))
         .map_err(|e| format!("Cannot encode workflow checkpoint: {e}"))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(hex::encode(Sha256::digest(bytes)))
     }
 
     pub(crate) fn close_conversations(&mut self) -> Result<(), String> {

@@ -169,7 +169,7 @@ fn validate(db: &ProjectDatabase, root: &Path, path: &Path) -> Checked<Policy> {
     // Compare-and-advance in SQLite, including across restarts and signing
     // key rotation. The same revision may only mean the same exact bytes.
     let stale = "Reused or outdated evidence revision";
-    let digest = format!("{:x}", Sha256::digest(&envelope.body));
+    let digest = hex::encode(Sha256::digest(&envelope.body));
     let changed = db
         .conn
         .execute(

@@ -251,7 +251,7 @@ fn malformed_oversized_and_identifying_launch_fields_are_rejected() {
 fn grouping_keys_are_opaque_stable_across_visits_and_scoped_to_a_run_and_field() {
     let issue = |run, field, key| {
         reference(run, field, key, |kind, local| {
-            format!("{:x}", Sha256::digest(format!("salt-{kind}-{local}")))[..32].to_owned()
+            hex::encode(Sha256::digest(format!("salt-{kind}-{local}")))[..32].to_owned()
         })
     };
     let first = issue("r1", "finding", "private_key").unwrap();
@@ -295,13 +295,12 @@ fn inherited_agents_and_skills_hash_the_resolved_launch_inputs() {
     .unwrap();
     assert_eq!(
         agent_sha256(&catalog, &agent),
-        Some(format!("{:x}", Sha256::digest(bytes)))
+        Some(hex::encode(Sha256::digest(bytes)))
     );
     assert_eq!(
         skill_sha256(skill),
-        Some(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(skill).unwrap())
-        ))
+        Some(hex::encode(Sha256::digest(
+            serde_json::to_vec(skill).unwrap()
+        )))
     );
 }

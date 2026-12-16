@@ -74,8 +74,8 @@ impl Destination {
         }
         Ok(Self {
             provider: provider.to_owned(),
-            account: format!("{:x}", Sha256::digest(account)),
-            target: format!("{:x}", Sha256::digest(target)),
+            account: hex::encode(Sha256::digest(account)),
+            target: hex::encode(Sha256::digest(target)),
             module: None,
         })
     }
@@ -368,7 +368,7 @@ impl Journal {
     fn digest(&self) -> Result<String, String> {
         let data = serde_json::to_vec(&(self.revision, &self.checkpoint, self.phase, &self.issued))
             .map_err(|_| "Could not encode run journal")?;
-        Ok(format!("{:x}", Sha256::digest(data)))
+        Ok(hex::encode(Sha256::digest(data)))
     }
 
     /// Prepare a compare-and-swap of a held run. Do not resume, settle an

@@ -42,6 +42,7 @@ factory-module-langfuse = { workspace = true, optional = true }
 factory-module-protocol.workspace = true
 factory-secrets.workspace = true
 factory-types.workspace = true
+hex.workspace = true
 httparse = "1.10"
 httpdate = "1"
 prost = "0.14"

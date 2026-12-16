@@ -83,12 +83,11 @@ impl Span {
 // Compare within the established trace only. Never publish either provider
 // identifier and never use this tag to infer or repair ancestry.
 fn conversation(trace: &str, session: &str) -> String {
-    format!(
-        "{:x}",
+    hex::encode(
         Sha256::new()
             .chain_update(trace)
             .chain_update(session)
-            .finalize()
+            .finalize(),
     )
 }
 impl Launch {

@@ -26,6 +26,7 @@ factory-secrets.workspace = true
 factory-types.workspace = true
 factory-workflow-runtime.workspace = true
 factory-workflows.workspace = true
+hex.workspace = true
 log.workspace = true
 secrecy.workspace = true
 serde.workspace = true

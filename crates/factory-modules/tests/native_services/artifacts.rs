@@ -182,7 +182,7 @@ impl Exporter for Archive {
                 hash.update(chunk);
             }
             assert_eq!(count as u64, delivery.manifest.byte_count);
-            assert_eq!(format!("{:x}", hash.finalize()), delivery.manifest.sha256);
+            assert_eq!(hex::encode(hash.finalize()), delivery.manifest.sha256);
         }
         values.insert("delivery".into(), json!(delivery));
         ctx.settings().save(SCOPE, &values).unwrap();
@@ -260,7 +260,7 @@ fn exercise(remote: bool) {
     let mut manifest = Manifest {
         version_id: Uuid::new_v4().to_string(),
         byte_count: bytes.len() as u64,
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        sha256: hex::encode(Sha256::digest(&bytes)),
         media_type: Some("text/plain".into()),
         schema_version: Some(1),
         executions: vec![],
@@ -334,7 +334,7 @@ fn exercise(remote: bool) {
         &Manifest {
             version_id: Uuid::new_v4().to_string(),
             byte_count: binary.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(&binary)),
+            sha256: hex::encode(Sha256::digest(&binary)),
             ..manifest.clone()
         },
     )
@@ -390,7 +390,7 @@ fn exercise(remote: bool) {
     // with a small, different version and reject synthetic credentials.
     manifest.version_id = Uuid::new_v4().to_string();
     manifest.byte_count = 1;
-    manifest.sha256 = format!("{:x}", Sha256::digest([3]));
+    manifest.sha256 = hex::encode(Sha256::digest([3]));
     for (name, expected) in [
         ("partial", Outcome::Partial {}),
         ("retryable", Outcome::Retryable {}),

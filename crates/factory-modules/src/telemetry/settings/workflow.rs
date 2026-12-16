@@ -156,10 +156,9 @@ fn preview(
     if redactors.matches_bytes(description.as_bytes()) {
         return Err("Remove private values from the destination or workflow event selection.");
     }
-    let binding = format!(
-        "{:x}",
-        Sha256::digest(json!([profile, recipient, scope]).to_string())
-    );
+    let binding = hex::encode(Sha256::digest(
+        json!([profile, recipient, scope]).to_string(),
+    ));
     Ok(Preview {
         binding,
         description,

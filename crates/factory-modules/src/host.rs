@@ -595,7 +595,7 @@ impl LoadedAgent {
             // SettingsBackend keys are validated module IDs up to 64 bytes.
             // Include the module as well as the provider and account ID.
             let hash = Sha256::digest(format!("{}:{id}", self.module_id));
-            self.settings_id = ModuleId::new(format!("{hash:x}")).expect("sha256 in hex");
+            self.settings_id = ModuleId::new(hex::encode(hash)).expect("sha256 in hex");
         }
         self.ctx.bind_account(account, &self.settings_id);
         if !self.descriptor.supports_accounts() && !self.removed() {

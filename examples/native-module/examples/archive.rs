@@ -160,7 +160,7 @@ impl Archive {
                 offset += size;
             }
             if offset != item.manifest.byte_count
-                || format!("{:x}", hash.finalize()) != item.manifest.sha256
+                || hex::encode(hash.finalize()) != item.manifest.sha256
             {
                 return Err(if offset == 0 {
                     Outcome::Rejected {}

@@ -10,6 +10,7 @@ doctest = false
 [dependencies]
 ed25519-dalek = "3"
 getrandom = "0.4"
+hex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 ureq.workspace = true

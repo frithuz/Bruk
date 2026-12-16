@@ -143,7 +143,7 @@ impl Telemetry {
             .chain_update([0])
             .chain_update(id)
             .finalize();
-        format!("{bytes:x}")[..32].to_owned()
+        hex::encode(&bytes[..16])
     }
     /// Attempt tokens are fresh on retries and rewinds. Use the same opaque
     /// span ID when resolving a confirmed artifact after a restart.
