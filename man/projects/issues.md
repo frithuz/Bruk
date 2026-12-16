@@ -42,13 +42,19 @@ error instead of handing that work to a later intake.
 or **Take** removes unsupported filters and resets an incompatible workflow to
 **Unassigned**. Review the remaining filters before saving.
 
+For a workflow with agent steps, choose an [account](../agents/accounts.md) for each
+provider or leave it on **Inherit** to follow the project or provider default. Each
+intake can use different accounts for the same workflow. The editor checks the accounts
+for automatic starts, including those used only on conditional paths.
+
 Choose **Preview** to check your unsaved intake against the source without saving, changing
 the Work Queue or starting runs. **Matching** counts work that passes the filters. **Eligible**
 counts matches this intake would take after Bruk checks trusted authors, completion settings
 and earlier intakes. Bruk shows up to three eligible examples by identifier and title.
 **Partial results** cover only the items Bruk could check. More matches may exist even if
 the preview shows zero. After changing the intake or fixing a source error, choose **Preview**
-again to refresh the results.
+again to refresh the results. Check the account messages as well as **Eligible**.
+Matching work can wait for account setup.
 
 Use the switch beside an intake to turn matching on or off. Turning off or removing the
 last enabled intake for a source and kind stops discovery and clears its waiting and
@@ -95,8 +101,12 @@ access to comment or change labels and status, including on pull requests from f
   **Can't take issues** or **Can't take pull requests**. A workflow that's switched off shows
   **Off**. Moving a workflow to **Draft** keeps the assignment and pauses new starts
   until you [publish it](../workflows/README.md#duplicating-and-publishing).
-  For these and [held-back workflows](../workflows/held-runs.md#held-back-workflows),
-  **Start Now** is unavailable and the item's inspector says why.
+  For these, **Start Now** is unavailable and the item's inspector says why.
+- A [held-back workflow](../workflows/held-runs.md#held-back-workflows) can be ready
+  for one intake and waiting for a login in another. Waiting items use the latest account
+  choices when they start. An account problem leaves the item with the intake that matched it.
+  **Start Now** lets you choose another approved account for this run when available.
+  An automatic start always needs a [Bruk-managed login](../agents/accounts.md#repair-automatic-starts).
 - For pull request intakes, **Checkout retries** (0–5, default 3) counts extra attempts to
   fetch and check out the pull request. Set it to 0 for just the first attempt. **Retry delay**
   (10–60 seconds, default 10) applies only between attempts. **Run…** always uses 3 retries
@@ -166,6 +176,8 @@ In **Workflows**, choose a workflow and **Run…** to pick work directly. Each i
 open work of its kind across sources, including unmatched work, regardless of queue filters.
 Search by title, number or tracker key such as `MKT-12`. Check the source and kind beside
 the identifier before choosing a result. If work is missing, sync from the Work Queue.
+**Run…** uses the project's account choices even for an item in the queue. To start
+with the intake's choices, use **Start Now** on the queued item.
 
 ## Syncing
 

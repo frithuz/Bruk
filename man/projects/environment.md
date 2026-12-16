@@ -16,6 +16,11 @@ from.
   `LANG` and `TMPDIR` (see [What an agent sees](../agents/README.md#what-an-agent-sees)). So do
   the programs a module step starts for the run.
 
+An agent can refuse a variable or secret that would change its login, such as
+`ANTHROPIC_API_KEY` for Claude or `OPENAI_API_KEY` for Codex. Check the name in the
+message and remove that override from the agent's environment. Use **Settings › Providers**
+to sign in with the [selected account](../agents/accounts.md#repair-automatic-starts).
+
 ## Git and GitHub in shell steps
 
 Shell steps use the SSH agent socket (`SSH_AUTH_SOCK`) from **Settings › Advanced › SSH Agent**.

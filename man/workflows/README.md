@@ -75,6 +75,11 @@ A run saves its workflow and the composites it uses. Both ways to start use the 
   Two consecutive failures [pause automatic starts](../projects/issues.md#runs-that-fail-in-a-row)
   for that intake. Other intakes can still start the same workflow.
 
+Check the [accounts for this run](../agents/accounts.md#route-two-intakes-to-one-workflow).
+**Run…** starts with project or provider defaults. **Start Now** also takes the queued
+item's intake into account. Changing an account here applies to one run. All steps for
+that provider, including subagents, use the same account. A conditional step may never run.
+
 The Workflows page lists each workflow's inputs, and its inspector says whether it starts from
 intake or only from Run…; the **Picks up issues** filter shows the workflows an issue can run.
 A workflow switched off in Project Settings › Workflows starts no run from anywhere, and the
@@ -205,6 +210,11 @@ Nested states and repeated names are identified by their full path. Use the visi
 attempt ran, the result it returned and the route taken. A skipped path differs from a step that
 ran and failed. Follow a wait to its gate, timer or held operation. A new run picks up edits
 to the source. Earlier runs keep their diagram and history.
+
+For a run with agents, compare **Configured** at launch with **Used** for actual attempts.
+An account on a skipped path can be configured without being used. Check any
+[account changes](held-runs.md#account-changes) and select a step to see its **Account**
+or **Accounts** across attempts.
 
 Select a visit and open **Output** to see its **Local files**. The list shows the producer,
 attempt, version, media type, size and availability. A [review gate](statecharts.md#files-at-a-review-gate)

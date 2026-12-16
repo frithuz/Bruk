@@ -5,20 +5,27 @@ The Claude module (`bruk.claude`) runs the ACP Registry's `claude-acp` entry, th
 
 ## Signing in
 
-Each profile has its own Claude config folder. Sign in separately in Bruk and each Bruk Dev
-profile. Claude Code's login and settings stay in Claude Code. Choose a method in Settings ›
-Providers › Claude.
+Each Claude account has its own config folder. Select the account in **Settings › Providers**
+and choose a method. Claude Code's login and settings stay in Claude Code.
 
-- Use a Claude subscription or Anthropic Console account through Claude's browser login.
-- Enter an Anthropic API key. Bruk saves it in the Keychain for this profile. A fresh Bruk Dev
+- Use a Claude subscription through Claude's browser login.
+- Enter an Anthropic API key. Bruk saves it in the Keychain for this account. A fresh Bruk Dev
   session keeps it in memory until you quit.
-- In Bruk or a named Bruk Dev profile, use Amazon Bedrock or Google Vertex AI. After signing
+- In Bruk or a named Bruk Dev profile, choose Anthropic Console for a browser login.
+  For Amazon Bedrock or Google Vertex AI, after signing
   in with the AWS CLI or `gcloud auth application-default login`, fill in the region, AWS profile
   or Google Cloud project on Claude's settings page. Profiles can use the same cloud account.
 
-Each sign-in replaces the one before it, a kept key included. **Sign Out** signs Claude's own login
-out and deletes a kept key; your Claude Code, AWS and Google logins aren't touched. Removing Claude
-from Settings › Providers, or **Reset Settings to Defaults** in Settings › Advanced, deletes
+Use a subscription or API key for [separate accounts and automatic starts](accounts.md).
+Console, Bedrock and Vertex use shared credentials. Only one account can use a shared
+sign-in at a time, for manual runs and chats. If a login override in `.claude/settings.json`
+or `.claude/settings.local.json` stops a session, remove the override, such as `apiKeyHelper`
+or an `ANTHROPIC_API_KEY` entry in `env`, and retry.
+
+Each sign-in replaces the previous one for that account, a kept key included. **Sign Out**
+signs Claude's own login out and deletes a kept key. Your Claude Code, AWS and Google logins
+aren't touched. Removing a Claude account from Settings › Providers, or choosing **Reset
+Settings to Defaults** in Settings › Advanced, deletes
 the kept key too, as the confirmation and the reset's message say, so Claude added again isn't
 signed in with it. With Claude's module turned off, or not loaded yet, the key goes as soon as the
 module loads. Only that key goes: Claude's own login stays in its config folder, as what's

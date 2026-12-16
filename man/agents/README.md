@@ -4,6 +4,7 @@ Bruk works with three agents: Claude, Codex and Antigravity. Each runs through a
 module that talks to it over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP).
 Bruk installs the agents it needs, including its own copy of the Antigravity CLI.
 
+- [Personal and Work accounts](accounts.md) for projects, intakes, runs and chats
 - [Claude](anthropic-claude.md)
 - [Codex](openai-codex.md)
 - [Antigravity](google-antigravity.md)
@@ -16,10 +17,12 @@ Bruk installs the agents it needs, including its own copy of the Antigravity CLI
 
 ## Adding an agent
 
-Settings › Providers lists only the agents you added there; a new Bruk folder has none, Claude
-included. **Add Account** adds Claude, Codex or Antigravity, and each agent's page can remove it;
-what its module installed stays, for when it's added again. Removing an agent deletes Claude's saved
-API key, disconnects a linked Codex login or forgets Antigravity's sign-in method in this profile.
+Settings › Providers lists only accounts you added there. A new Bruk folder has none.
+**Add Account** adds Claude, Codex or Antigravity. Choose **Add Another Account** on Claude's
+or Codex's page to keep [separate logins](accounts.md) for the same provider. Installation,
+updates and version choices apply to all its accounts. Removing one account leaves the
+installation in place and deletes that account's saved Claude API key, disconnects a linked
+Codex login or forgets Antigravity's sign-in method in this profile.
 The confirmation explains what goes. Your other apps stay signed in. **Reset
 Settings to Defaults** in Settings › Advanced takes every agent off the list the same way,
 and its message says what goes. A module that is turned off, or hasn't loaded yet (Bruk is still
@@ -116,10 +119,10 @@ stand in until the first check that can. So a model an agent adds, or gets from 
 (Codex from OpenAI, Antigravity from Google with a Google login), shows without a Bruk update, and
 one it drops goes.
 
-That one list is used everywhere: the agent's pickers, the new chat's Effort picker included (so
-Antigravity offers its thinking levels), the model and effort on the agent's settings page,
-Validate, and the model a subagent runs on in a running step or chat (see
-[Subagents](subagents.md#what-a-subagent-works-with)).
+Each account has its own list. Check it when changing accounts in a new chat or running a
+workflow with a specific model. A model available to Work might be missing from Personal.
+[Subagents](subagents.md#what-a-subagent-works-with) use the account of the step or chat
+that started them.
 
 A session asked for an effort its agent doesn't offer, such as an agent's or chat's `minimal` from
 Codex's CLI, uses the nearest level the agent does, or its default when Bruk can't place the level,

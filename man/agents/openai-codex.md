@@ -26,12 +26,13 @@ Each brings a Codex CLI that suits it, and the page shows the two you have under
 
 ## Signing in
 
-Bruk and named Bruk Dev profiles can link to the same Codex CLI login. Each keeps its own
-settings, sessions and link. A login you created inside another Bruk profile stays there.
-In a fresh Bruk Dev session, sign in separately with ChatGPT or an OpenAI API key.
+Each Codex account has its own settings, sessions and private Codex home. For
+[separate accounts and automatic starts](accounts.md), sign in inside Bruk with
+ChatGPT or an OpenAI API key. A fresh Bruk Dev session also uses these methods.
 
-When your Codex keeps its login in a file, Bruk links your existing Codex login into its private
-home (**Use your Codex login**). It looks for `auth.json` in `$CODEX_HOME`, when Bruk's own
+In Bruk and named Bruk Dev profiles, **Use your Codex login** links one account to your
+Codex CLI login for manual runs and chats. Bruk keeps an existing link when you upgrade.
+It looks for `auth.json` in `$CODEX_HOME`, when Bruk's own
 environment sets it, and then in `~/.codex`, and links the first it finds. Bruk opened from the
 Finder doesn't see the `CODEX_HOME` your shell's startup files set, only one set for apps with
 `launchctl setenv`. A login your Codex keeps in the Keychain (`cli_auth_credentials_store` set to
@@ -62,10 +63,10 @@ When that was your linked login, your `auth.json` still holds the tokens Codex j
 linking it again would only fail the same way. Bruk remembers which login it was, by a hash of its
 refresh token (never the token itself), and doesn't link that file again: Codex's page, and the
 banners of the runs and chats waiting for it, say your Codex login no longer works and to run
-`codex login` in your own Codex, and **Use your Codex login** isn't offered for it. Once
-`codex login` has written a new login to that file (a new refresh token), Bruk's next check of
-Codex links it by itself, with nothing to choose, and **Retry Step** or the chat goes on. Signing in
-to Bruk's own Codex instead works too.
+`codex login` in your own Codex, and **Use your Codex login** isn't offered for it.
+Sign back in to the same account and workspace, then choose **Check Again** in Bruk
+and **Use your Codex login** if needed. A different identity or workspace needs its own
+account. Return to the run for **Retry Step** or continue the chat.
 
 Codex (`codex-acp` 2.13.0) also logs out when it can't load a workspace's cloud requirements, an
 error that ends in the same "Please log out and sign in again": its logout revokes the tokens of a

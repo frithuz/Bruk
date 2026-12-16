@@ -15,6 +15,9 @@ a Google login with the CLI. This selects the method for this profile. The CLI m
 account in the Keychain, and other profiles and apps can use it too. A fresh Bruk Dev session
 can install Antigravity but needs a named profile to use that shared account.
 
+Antigravity supports one shared account. Use it for chats and manual runs. A workflow
+that can use Antigravity [waits for a manual start](accounts.md#repair-automatic-starts).
+
 To sign in again, use **Sign In** on the provider page to choose a Google login, Gemini Enterprise or Agent
 Platform. For Enterprise and Agent Platform, enter the Google Cloud project and location on
 that page. The CLI keeps its method and cloud settings under `antigravity-cli/settings.json` in

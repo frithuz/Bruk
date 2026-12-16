@@ -39,12 +39,28 @@ opens it. It doesn't go on by itself: once everything it needs
 is reachable again, **Resume** goes on from the step it stopped before (or starts it, if it never
 started), with the workflow it started with. **Restart Fresh** starts a new run of the workflow
 with the inputs the held one was started with, for the same issue, and stops the held one, leaving
-its worktree as it is; a workflow switched off since starts none. **Stop Run** ends it, as it would any run. While an agent it needs is signed
-out, it offers only that agent's page in Settings › Providers (and Stop Run), and opening the run
-checks the agent again.
+its worktree as it is. Review the previous account choices when prompted. A workflow switched
+off since starts none. **Stop Run** ends it, as it would any run. Opening a run that needs
+sign-in checks the account again.
 
 Earlier workflow files and saved positions cannot resume. Recreate the workflow as a
 [statechart](statecharts.md) and check previous effects before starting a new run.
+
+## Account changes
+
+Runs keep their original [accounts](../agents/accounts.md) when defaults change. To restore
+a login, open the account in **Settings › Providers**, sign back in with the same identity
+and choose **Check Again**. For an approval problem, check **Project Settings › Providers**.
+
+If you can't restore the account, open the held run and look for an approved replacement
+for that provider. Choose, for example, **Use Claude · Work…**. Review the affected steps
+and choose **Change Account**. Automatic runs still need a Bruk-managed login.
+
+The run stays held. Check any other problems before you choose **Resume** or **Retry Step**.
+The replacement applies to remaining steps with that provider and their subagents. They
+open fresh sessions. A pending conversation with that provider restarts its step without
+copying the conversation or its replies. Completed work, other providers and the project's
+defaults stay as they were. [Open the run](README.md#a-runs-view) to see who ran each attempt.
 
 ## Pausing work
 
@@ -138,8 +154,8 @@ Bruk stops the step's other subagents and its turn rather than handing its agent
 failure, the step's transcript names the subagent that found it ("Claude isn't signed in, as its
 subagent Reviewer (reviewer-1) found"), and what the step and its subagents used counts.
 
-Bruk counts the agent as signed out at once and checks it again, so its chats freeze, workflows
-with a step that uses it are held back, and intake passes over their issues, without waiting for
+Bruk counts the account as signed out at once and checks it again, so its chats freeze, workflows
+that need that account are held back, and intake passes over their issues, without waiting for
 the check. Other runs that will definitely reach a step that uses it keep going until the check
 answers: once it finds the agent signed out too, they stop before their next step, whatever kind it
 is, and one that reaches a step of the agent before that and finds it signed out itself is held at
@@ -154,11 +170,12 @@ sign-in, and its banner says Claude's sign-in was refused and what to do: refres
 in the region. **Retry Step** is offered at once and tries the agent again once that's fixed; if
 it's still refused, the run is held at the step again. Until someone tries again (here, with Try
 Again in a chat, or on a held-back workflow, or by signing in again on the agent's page), the
-agent's chats stay frozen and its workflows held back, though no other run already going stops for
+account's chats stay frozen and its workflows held back, though no other run already going stops for
 it. Checking again from the agent's page says so, rather than that it's signed in.
 
-While the agent is signed out, the run offers only its page in Settings › Providers and **Stop
-Run**. Once it's signed in again (or its check no longer finds it signed out), **Retry Step** runs
+While the account is signed out, open its page in Settings › Providers or check for
+[a replacement](#account-changes). **Stop Run** also stays available.
+Once the account is ready, **Retry Step** runs
 the whole step again, its subagents included, as the same step of the run view and with what the
 steps before it gave. Restart Fresh isn't offered.
 
@@ -307,26 +324,26 @@ Once resolved, the run continues from the saved merge. Restart Fresh isn't offer
 
 ## Held-back workflows
 
-A workflow with a step that a run of it would be held for, read the same way, starts no new run
-at all, however the run would start, and neither does one with a step whose agent a session or
-turn has just found signed out, before the check that starts has answered. The Workflows page
+Bruk checks the accounts required for each start. A workflow can run with one set of
+accounts while work assigned to another waits. A session that has just found an account
+signed out blocks new starts with it while Bruk checks. When a required step has no
+usable account, the Workflows page
 marks it **Frozen** or **Needs sign-in**, and its inspector, like the workflow editor, names the
 step and what to fix, with what gives it back (adding the agent, Open Modules, the agent's page,
 or **Try Again** when a step or chat found the agent's sign-in refused and its check can't tell,
-see [Runs whose agent turns out to be signed out](#runs-whose-agent-turns-out-to-be-signed-out)). **Run…** is unavailable on the
-Workflows page and in the editor until it can run, and a run started any other way (Restart Fresh,
-say) is refused, saying why. Work queue issues routed to it stay
-in Ready for agents, marked as held back: **Start Now** is unavailable and the issue's inspector
-says why, **Start Next Queued Issue** starts the next issue that can start instead, and a sync, a
-check for new issues Bruk makes by itself or a run that ends, when they start matching work, pass
-them over (see [Syncing](../projects/issues.md#syncing)). In a project that starts matching work
+see [Runs whose agent turns out to be signed out](#runs-whose-agent-turns-out-to-be-signed-out)).
+When available, **Run…** and **Start Now** let you choose another approved account for
+one run. The Work Queue inspector explains why an issue waits. **Start Next Queued Issue**
+and [automatic starts](../projects/issues.md#syncing) skip blocked items.
+In a project that starts matching work
 by itself (**Start matching work automatically** in Project Settings › Issues & intake),
 eligible items can start as soon as the workflow is available and a slot opens. An intake
 [paused after two failures](../projects/issues.md#runs-that-fail-in-a-row) still needs
 **Resume automatic starting**. You can also start an individual item with **Start Now**.
 
-A step that only a branch's case runs doesn't hold its workflow back, since a run is held for it
-only once it takes that case. While its agent or model can't be reached, the Workflows page's
+A step that only a branch's case runs can wait until a run takes that case. Automatic
+starts still need an approved, Bruk-managed login for every provider, including conditional
+ones. While a conditional step's agent or model can't be reached, the Workflows page's
 inspector, the workflow editor and the inspector of an issue waiting for the workflow in Ready for
 agents warn instead, as **Held if taken**, naming the step and what can't be reached ("Runs that
 take 'Write docs' will be held there while Antigravity isn't signed in."). Run… stays available,

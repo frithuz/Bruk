@@ -10,9 +10,12 @@ while Bruk starts up, before their first check, or if a check fails. You can als
 [Antigravity](../agents/google-antigravity.md#signing-in) with a saved sign-in method while
 its sign-in is still unknown.
 
-If your provider becomes unavailable, Bruk picks the project's default if available, then
-the first available provider in Settings. Your draft stays in place. If none are available,
-the list shows why and where to fix each one. See
+Pick **Account** before sending the first message. Bruk uses the project's choice
+or the provider default until you choose another [approved account](../agents/accounts.md).
+Check the model and effort for that account. The chat and its subagents keep that account
+even if defaults change. Start a new chat to use another account.
+
+If no provider is available, the list shows why and where to fix each one. See
 [When a message can't be sent](#when-a-message-cant-be-sent).
 
 You can pick a model, an effort level if offered, and an optional agent from the project's
@@ -178,6 +181,11 @@ Every token and cent a chat uses is recorded per turn and counted on the Dashboa
 
 ## Frozen chats
 
+Check the account named in the chat. If it needs sign-in, open that account in
+**Settings › Providers** and sign back in with the same identity. If the project no
+longer allows it, check **Project Settings › Providers**. Removing the account leaves
+the transcript readable. Adding another account with the same name can't reopen the session.
+
 A chat whose agent can't be reached is **Frozen**: its agent isn't added in Settings › Providers
 any more, its agent's module is turned off in Settings › Modules or didn't load, or the
 agent's module no longer lists the chat's model (before the module has listed any models, the
@@ -185,8 +193,8 @@ model counts as unknown, not gone). A chat whose agent's last check found it sig
 installed, still installing or failed to install **Needs sign-in**, and so does one whose message
 just found its agent signed out, itself or through one of its subagents: its reply fails (one of
 its subagents finding it stops the others and the reply, and the reply's notice names that
-subagent), and Bruk counts the agent as signed out at once and checks it again, so every chat with
-that agent freezes and workflows that use it start no new
+subagent), and Bruk counts the account as signed out at once and checks it again, so every chat with
+that account freezes and workflows that require it start no new
 runs, without waiting for the check. Runs already going stop only once the check finds it signed
 out too (see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
 Only the agent's own sign-in error counts, not an error that only reads like one (an MCP
