@@ -1,6 +1,6 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.8 supports these contributions:
+//! A module adds behaviour to Bruk through contribution points. Version 0.9 supports these contributions:
 //!
 //! - [`artifact::Exporter`], which delivers approved workflow file versions and manifests
 //!   to the module's destination.

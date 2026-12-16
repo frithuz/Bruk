@@ -59,6 +59,12 @@ impl HostSecretsService {
         }
     }
 
+    pub(crate) fn for_account(mut self, id: &str, settings_id: &ModuleId) -> Self {
+        self.namespace = format!("{}:module:{}:account:{id}", self.namespace, self.module_id);
+        self.module_id = settings_id.clone();
+        self
+    }
+
     pub(crate) fn with_picked(mut self, picked: Option<Arc<dyn PickedSecrets>>) -> Self {
         self.picked = picked;
         self

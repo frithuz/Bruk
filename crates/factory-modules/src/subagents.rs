@@ -574,6 +574,7 @@ impl State {
 struct Inner {
     pause: CancelToken,
     parent: OnceLock<u64>,
+    account: OnceLock<(String, bool, Option<crate::AccessCheck>)>,
     prompt: Mutex<Option<Context>>,
     host: Arc<ModuleHost>,
     /// Each subagent under its start tool's name.
@@ -624,6 +625,7 @@ impl Subagents {
             inner: Arc::new(Inner {
                 pause: CancelToken::new(),
                 parent: OnceLock::new(),
+                account: OnceLock::new(),
                 prompt: Mutex::default(),
                 host,
                 subagents: start_tool_names(subagents),
@@ -869,6 +871,10 @@ impl BrukToolHandler for Handler {
         *lock(&self.0.prompt) = parent;
     }
 
+    fn set_account(&self, id: &str, automatic: bool, access: Option<crate::AccessCheck>) {
+        let _ = self.0.account.set((id.to_owned(), automatic, access));
+    }
+
     fn set_parent(&self, session_key: u64) {
         let _ = self.0.parent.set(session_key);
     }
@@ -1053,6 +1059,10 @@ impl Inner {
                 .failed("session_request");
             }
         };
+        if let Some((id, automatic, access)) = self.account.get() {
+            request.access_check = access.clone();
+            request = request.with_account_id(id).with_automatic(*automatic);
+        }
         // One level only: a child never gets Bruk's tools.
         request.bruk_tools = None;
         // What a child does counts toward its parent's quiet timeout, through the clock its

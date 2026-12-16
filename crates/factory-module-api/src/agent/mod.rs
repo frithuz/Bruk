@@ -12,6 +12,7 @@
 //! tool lists ([`ToolPolicy`]), and checks a read-only step's workspace afterwards when the agent
 //! doesn't enforce read-only itself.
 
+mod account;
 mod auth;
 mod descriptor;
 mod error;
@@ -23,6 +24,7 @@ mod tools;
 
 use std::sync::Arc;
 
+pub use account::{AccountMethod, AccountRef, LoginOwnership};
 pub use auth::{AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind, AuthStatus, SignInRequest};
 pub use descriptor::{
     AgentCapabilities, AgentDescriptor, GitExcludePath, IconRef, PromptCapabilities,

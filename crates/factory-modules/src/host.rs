@@ -20,8 +20,8 @@ use factory_module_api::{
     ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler, ProgressReport, ProgressSink,
     ProviderLogins,
     agent::{
-        AgentDescriptor, AgentProvider, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
-        InstallStatus, SignInRequest,
+        AccountRef, AgentDescriptor, AgentProvider, AgentStatus, AuthEventSink, AuthStatus,
+        InstallRequest, InstallStatus, LoginOwnership, SignInRequest,
     },
     commands::CommandHandler,
     definitions::DefinitionBundle,
@@ -311,6 +311,29 @@ impl HostContext {
             .map_err(|reason| factory_module_api::services::ProcessError::Denied { reason })
     }
 
+    // Rebuild only the two mutable services. Installer storage, process
+    // tracking, permission gates and all redactors belong to the module.
+    fn bind_account(&mut self, account: AccountRef, settings_id: &ModuleId) {
+        let mut services = self.services().clone();
+        if !account.is_legacy() {
+            let settings = ModuleSettings::new(settings_id.clone(), self.picks.settings.clone());
+            let secrets = self
+                .picks
+                .secrets
+                .clone()
+                .for_account(account.id(), settings_id);
+            self.picks = Arc::new(PickerAccess {
+                settings: self.picks.settings.clone(),
+                secrets: secrets.clone(),
+            });
+            services = services
+                .with_settings(Arc::new(Gated::new(Arc::new(settings), self.gate.clone())))
+                .with_secrets(Arc::new(Gated::new(Arc::new(secrets), self.gate.clone())));
+        }
+        self.base = ModuleContext::new(self.module_id().clone(), self.host().clone(), services)
+            .with_account(account, false);
+    }
+
     pub(crate) fn for_project(&self, project: Option<u64>) -> Self {
         let Some(project) = project else {
             return self.clone();
@@ -323,8 +346,12 @@ impl HostContext {
             .with_bindings(self.picks.settings.clone(), SettingsScope::Project(project));
         let scoped = Gated::new(Arc::new(secrets), self.gate.clone()).while_picking_for(&lease);
         let services = self.services().clone().with_secrets(Arc::new(scoped));
+        let mut base = ModuleContext::new(self.module_id().clone(), self.host().clone(), services);
+        if let Some(account) = self.account() {
+            base = base.with_account(account.clone(), self.automatic());
+        }
         Self {
-            base: ModuleContext::new(self.module_id().clone(), self.host().clone(), services),
+            base,
             picks: self.picks.clone(),
             gate: self.gate.clone(),
             environments: self.environments.clone(),
@@ -452,6 +479,7 @@ pub(crate) struct LoadedAgent {
     pub(crate) ctx: HostContext,
     pub(crate) activity: Arc<ModuleActivity>,
     checks: Arc<Mutex<StatusChecks>>,
+    pub(crate) settings_id: ModuleId,
 }
 
 /// A module the host registered: on, or turned off in Settings › Modules.
@@ -520,9 +548,19 @@ impl ModuleInfo {
 /// has the very same ID. Withdrawal retires any outstanding status checks.
 #[derive(Default)]
 struct StatusChecks {
-    latest: u64,
     retired: bool,
+    accounts: BTreeMap<String, AccountCheck>,
+    // A legacy provider can only serve one account per profile. A provider
+    // with mixed methods can reserve a single non-isolating login as well.
+    shared: Option<String>,
+}
+
+#[derive(Default)]
+struct AccountCheck {
+    latest: u64,
     listed: Option<Vec<SelectChoice>>,
+    signed_out: bool,
+    ownership: LoginOwnership,
 }
 
 /// A reply that cannot be decoded after redaction must never be shown raw.
@@ -538,6 +576,106 @@ pub(crate) fn agent_reply<T: serde::Serialize + serde::de::DeserializeOwned>(
 }
 
 impl LoadedAgent {
+    pub(crate) fn account_id(&self) -> &str {
+        self.ctx
+            .account()
+            .map_or_else(|| self.descriptor.id.as_str(), AccountRef::id)
+    }
+
+    fn bind(mut self, id: &str) -> Result<Self, HostError> {
+        use sha2::{Digest, Sha256};
+        let account = AccountRef::new(&self.descriptor.id, id)?;
+        if !account.is_legacy() {
+            // SettingsBackend keys are validated module IDs up to 64 bytes.
+            // Include the module as well as the provider and account ID.
+            let hash = Sha256::digest(format!("{}:{id}", self.module_id));
+            self.settings_id = ModuleId::new(format!("{hash:x}")).expect("sha256 in hex");
+        }
+        self.ctx.bind_account(account, &self.settings_id);
+        if !self.descriptor.supports_accounts() {
+            self.reserve_shared()?;
+        }
+        Ok(self)
+    }
+
+    fn reserve_shared(&self) -> Result<(), HostError> {
+        let mut checks = lock(&self.checks);
+        let current = checks
+            .shared
+            .get_or_insert_with(|| self.account_id().to_owned());
+        if current != self.account_id() {
+            return Err(ModuleError::denied(
+                "This sign-in method can only be used by one account.",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn invalidate(&self, signed_out: bool, release: bool) {
+        let mut checks = lock(&self.checks);
+        if release && checks.shared.as_deref() == Some(self.account_id()) {
+            checks.shared = None;
+        }
+        let check = checks
+            .accounts
+            .entry(self.account_id().to_owned())
+            .or_default();
+        check.latest = 0;
+        check.signed_out = signed_out;
+        check.ownership = LoginOwnership::Unknown;
+        if signed_out {
+            check.listed = None;
+        }
+    }
+
+    pub(crate) fn needs_check(&self) -> bool {
+        !lock(&self.checks)
+            .accounts
+            .get(self.account_id())
+            .is_some_and(|c| c.ownership == LoginOwnership::Managed)
+    }
+
+    pub(crate) fn check_dispatch(&self) -> Result<(), HostError> {
+        let checks = lock(&self.checks);
+        let check = checks.accounts.get(self.account_id());
+        let denied = if checks.retired || check.is_some_and(|c| c.signed_out) {
+            Some("Sign back in to the selected account.")
+        } else if self.ctx.automatic()
+            && !check.is_some_and(|c| c.ownership == LoginOwnership::Managed)
+        {
+            Some("Automatic starts require a verified Bruk-managed login for the selected account.")
+        } else {
+            None
+        };
+        if let Some(message) = denied {
+            return Err(factory_module_api::agent::AgentError::AuthRequired {
+                message: message.into(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_session(
+        mut self,
+        provider: &AgentProviderId,
+        automatic: bool,
+    ) -> Result<Self, HostError> {
+        if &self.descriptor.id != provider {
+            return Err(ModuleError::invalid_input(
+                "The selected account belongs to another provider.",
+            )
+            .into());
+        }
+        if automatic {
+            let account = self.ctx.account().expect("account bound by host").clone();
+            self.ctx.base = self.ctx.base.clone().with_account(account, true);
+        }
+        self.check_dispatch()?;
+        Ok(self)
+    }
+
     fn check_status(&self, redactors: &ActiveRedactors) -> Result<AgentStatus, HostError> {
         guard("checking the agent's status", || {
             self.provider.status(&self.ctx)
@@ -550,11 +688,21 @@ impl LoadedAgent {
     /// Check freshness and update the model cache in one critical section.
     fn note_status(&self, generation: u64, result: &Result<AgentStatus, HostError>) -> bool {
         let mut checks = lock(&self.checks);
-        if checks.retired || checks.latest != generation {
+        if checks.retired {
+            return false;
+        }
+        let Some(check) = checks.accounts.get_mut(self.account_id()) else {
+            return false;
+        };
+        if check.latest != generation {
             return false;
         }
         if let Ok(status) = result {
-            checks.listed = Some(status.available_models.clone());
+            check.listed = Some(status.available_models.clone());
+            check.signed_out = status.auth.is_signed_out();
+            check.ownership = self.descriptor.login_ownership(&status.auth);
+        } else {
+            check.ownership = LoginOwnership::Unknown;
         }
         true
     }
@@ -949,6 +1097,16 @@ impl ModuleHost {
                     "module `{id}` returned sensitive agent metadata"
                 )));
             }
+            let mut methods = BTreeSet::new();
+            if descriptor
+                .account_methods
+                .iter()
+                .any(|m| m.id.trim().is_empty() || !methods.insert(&m.id))
+            {
+                return Err(invalid(format!(
+                    "module `{id}` declared an invalid or repeated sign-in method"
+                )));
+            }
             let agent = descriptor.id.clone();
             if agents.iter().any(|loaded| loaded.descriptor.id == agent) {
                 return Err(invalid(format!(
@@ -973,6 +1131,7 @@ impl ModuleHost {
                 ctx: entry.ctx.clone(),
                 activity: Arc::clone(&entry.activity),
                 checks: Arc::default(),
+                settings_id: id.clone(),
             });
         }
         if let Some(missing) = declared.into_iter().next() {
@@ -1237,15 +1396,24 @@ impl ModuleHost {
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(HostError::ShutDown);
         }
-        if let Some(agent) = self.agents_ref().get(provider) {
-            return Ok(agent.clone());
+        let key = provider
+            .split_once(':')
+            .map_or(provider, |(owner, _)| owner);
+        if let Some(agent) = self.agents_ref().get(key) {
+            return agent.clone().bind(provider);
         }
-        Err(self.missing_agent(provider))
+        Err(self.missing_agent(key))
     }
 
     /// [`ModuleHost::loaded`], counting as work its module can't be turned off during until the
     /// [`Busy`] is dropped.
-    pub(crate) fn loaded_busy(&self, provider: &str) -> Result<(LoadedAgent, Busy), HostError> {
+    pub(crate) fn loaded_busy(&self, id: &str) -> Result<(LoadedAgent, Busy), HostError> {
+        let key = id.split_once(':').map_or(id, |(owner, _)| owner);
+        let (agent, busy) = self.provider_busy(key)?;
+        Ok((agent.bind(id)?, busy))
+    }
+
+    fn provider_busy(&self, provider: &str) -> Result<(LoadedAgent, Busy), HostError> {
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(HostError::ShutDown);
         }
@@ -1693,8 +1861,9 @@ impl ModuleHost {
         let agent = self.loaded(provider)?;
         let generation = {
             let mut checks = lock(&agent.checks);
-            checks.latest = self.next_status.fetch_add(1, Ordering::Relaxed);
-            checks.latest
+            let check = checks.accounts.entry(provider.to_owned()).or_default();
+            check.latest = self.next_status.fetch_add(1, Ordering::Relaxed);
+            check.latest
         };
         Ok((agent, generation))
     }
@@ -1762,7 +1931,11 @@ impl ModuleHost {
         let Ok(agent) = self.loaded(provider) else {
             return Vec::new();
         };
-        if let Some(listed) = lock(&agent.checks).listed.clone() {
+        if let Some(listed) = lock(&agent.checks)
+            .accounts
+            .get(provider)
+            .and_then(|c| c.listed.clone())
+        {
             return listed;
         }
         let Ok(schema) = self.settings_schema(provider) else {
@@ -1781,7 +1954,7 @@ impl ModuleHost {
     /// The values saved on the agent's settings page for `scope`.
     pub fn settings(&self, provider: &str, scope: SettingsScope) -> Result<SettingsMap, HostError> {
         let agent = self.loaded(provider)?;
-        Ok(self.shared.settings.load(&agent.module_id, scope)?)
+        Ok(self.shared.settings.load(&agent.settings_id, scope)?)
     }
 
     /// Saves what people entered on the agent's settings page. Only the page's own fields are
@@ -1802,7 +1975,7 @@ impl ModuleHost {
             .filter(|(id, _)| schema.field(id).is_some())
             .map(|(id, value)| (id.clone(), value.clone()))
             .collect();
-        let stored = self.shared.settings.load(&agent.module_id, scope)?;
+        let stored = self.shared.settings.load(&agent.settings_id, scope)?;
         let problems: Vec<_> = schema
             .check_values(&own)
             .into_iter()
@@ -1811,7 +1984,7 @@ impl ModuleHost {
         if !problems.is_empty() {
             return Err(HostError::InvalidSettings(problems));
         }
-        self.save_settings_fields(&agent.module_id, scope, &schema, stored, own)
+        self.save_settings_fields(&agent.settings_id, scope, &schema, stored, own)
     }
 
     /// Runs one of the settings page's action buttons with the values on the page.
@@ -1836,7 +2009,7 @@ impl ModuleHost {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<InstallStatus, HostError> {
-        let result = self.loaded_busy(provider).and_then(|(agent, _busy)| {
+        let result = self.provider_busy(provider).and_then(|(agent, _busy)| {
             let report = |mut update: ProgressReport| {
                 update.phase = self.shared.redactors.redact(&update.phase);
                 progress.report(update);
@@ -1862,7 +2035,7 @@ impl ModuleHost {
         } else {
             "agent.version_unpinned"
         };
-        let result = self.loaded_busy(provider).and_then(|(agent, _busy)| {
+        let result = self.provider_busy(provider).and_then(|(agent, _busy)| {
             self.call("pinning the agent's version", || {
                 agent.provider.pin_version(&agent.ctx, version)
             })
@@ -1874,7 +2047,7 @@ impl ModuleHost {
 
     pub fn rollback_version(&self, provider: &str) -> Result<InstallStatus, HostError> {
         let event = "agent.version_rolled_back";
-        let result = self.loaded_busy(provider).and_then(|(agent, _busy)| {
+        let result = self.provider_busy(provider).and_then(|(agent, _busy)| {
             self.call("rolling the agent back", || {
                 agent.provider.rollback_version(&agent.ctx)
             })
@@ -1904,6 +2077,13 @@ impl ModuleHost {
         cancel: &CancelToken,
     ) -> Result<AuthStatus, HostError> {
         let (agent, _busy) = self.loaded_busy(provider)?;
+        let shared = !agent
+            .descriptor
+            .account_method(&request.method_id)
+            .is_some_and(|m| m.independent);
+        if shared {
+            agent.reserve_shared()?;
+        }
         // The provider may retain this value after the sign-in returns,
         // even if it timed out or never wrote to the host's secret store.
         if let Some(key) = &request.secret_input {
@@ -1912,14 +2092,18 @@ impl ModuleHost {
                 &secrecy::SecretString::from(key.expose().to_owned()),
             );
         }
-        sign_in::run(
+        let result = sign_in::run(
             &self.sign_ins,
             &self.shared.redactors,
             &agent,
             request,
             events,
             cancel,
-        )
+        );
+        if let Ok(auth) = &result {
+            agent.invalidate(auth.is_signed_out(), !shared);
+        }
+        result
     }
 
     /// The agent's sign-in, while one runs: the method, what it has shown, and when it gives up.
@@ -1950,6 +2134,12 @@ impl ModuleHost {
             .loaded_busy(provider)
             .and_then(|(agent, _busy)| {
                 self.call("signing out", || agent.provider.sign_out(&agent.ctx))
+                    .inspect(|auth| {
+                        agent.invalidate(
+                            auth.is_signed_out(),
+                            agent.descriptor.supports_accounts() && auth.is_signed_out(),
+                        )
+                    })
             })
             .and_then(|status| agent_reply(&self.shared.redactors, status));
         match &result {
@@ -1971,6 +2161,7 @@ impl ModuleHost {
         self.call("deleting the agent's secrets", || {
             agent.provider.forget_secrets(&agent.ctx)
         })
+        .inspect(|()| agent.invalidate(true, true))
     }
 }
 

@@ -27,9 +27,19 @@ pub(super) fn install(
     services: HostServices,
     pick_context: Option<u64>,
 ) -> HostServices {
+    install_scoped(peer, services, pick_context, false)
+}
+
+pub(super) fn install_scoped(
+    peer: &Peer,
+    services: HostServices,
+    pick_context: Option<u64>,
+    account: bool,
+) -> HostServices {
     let remote = Arc::new(Remote {
         peer: peer.clone(),
         pick_context,
+        account,
     });
     services
         .with_storage(remote.clone())
@@ -45,12 +55,27 @@ pub(super) fn install(
 struct Remote {
     peer: Peer,
     pick_context: Option<u64>,
+    account: bool,
 }
 
 impl Remote {
+    fn scoped(&self, method: &str, mut params: Value) -> Value {
+        if self.account
+            && (method.starts_with("host.settings.") || method.starts_with("host.secrets."))
+        {
+            params["context"] = json!(self.pick_context);
+        }
+        params
+    }
+
     fn storage<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, StorageError> {
         self.peer
-            .request(method, params, &CancelToken::new(), SERVICE_TIMEOUT)
+            .request(
+                method,
+                self.scoped(method, params),
+                &CancelToken::new(),
+                SERVICE_TIMEOUT,
+            )
             .map_err(|error| {
                 error.decode().unwrap_or_else(|| {
                     if error.code == RpcError::protocol().code {
@@ -73,7 +98,12 @@ impl Remote {
             SERVICE_TIMEOUT
         };
         self.peer
-            .call(method, params, &CancelToken::new(), timeout)
+            .call(
+                method,
+                self.scoped(method, params),
+                &CancelToken::new(),
+                timeout,
+            )
             .and_then(|result| {
                 // Serde accepts positional arrays for structs. A workspace
                 // snapshot must be an object or null, even for an empty diff.

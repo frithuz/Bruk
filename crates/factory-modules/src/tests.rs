@@ -3827,3 +3827,80 @@ fn a_session_that_cant_have_bruks_tools_opens_without_them_and_says_so() {
         ]
     );
 }
+
+#[test]
+fn two_accounts_keep_session_settings_and_access_checks_separate() {
+    use factory_module_api::agent::{AccountMethod, LoginOwnership};
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+    agent.descriptor = agent.descriptor.with_account_method(AccountMethod::new(
+        "key",
+        LoginOwnership::Managed,
+        true,
+    ));
+    let f = host_with(agent);
+    let work = "fake:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (id, model) in [("fake", "personal"), (work, "work")] {
+        f.host
+            .save_settings(id, SettingsScope::Global, &map(&[("model", json!(model))]))
+            .unwrap();
+    }
+    let allowed = Arc::new(AtomicBool::new(true));
+    let check = allowed.clone();
+    let build = |id| request(&f, SandboxMode::FullAccess).with_account_id(id);
+    let (personal, _) = open(&f, build("fake"));
+    let (work_session, _) = open(
+        &f,
+        build(work).with_access_check(Arc::new(move || {
+            check
+                .load(Ordering::SeqCst)
+                .then_some(())
+                .ok_or_else(|| "Approval withdrawn".to_owned())
+        })),
+    );
+    let models = lock(&f.agent.starts)
+        .iter()
+        .map(|s| s.model.clone().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(models, ["personal", "work"]);
+    let cancel = CancelToken::new();
+    allowed.store(false, Ordering::SeqCst);
+    assert!(
+        work_session
+            .prompt(PromptRequest::text("blocked"), &cancel)
+            .is_err()
+    );
+    personal
+        .prompt(PromptRequest::text("allowed"), &cancel)
+        .unwrap();
+    assert_eq!(lock(&f.agent.prompts).len(), 1);
+    for invalid in [
+        build("other"),
+        build("fake:bad"),
+        build("fake").with_automatic(true),
+    ] {
+        assert!(
+            f.host
+                .open_session(invalid, collecting().1, &cancel)
+                .is_err()
+        );
+    }
+    assert_eq!(lock(&f.agent.starts).len(), 2);
+}
+
+#[test]
+fn a_legacy_provider_cannot_open_a_second_account() {
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new(),
+        Arc::new(end_turn),
+    ));
+    f.host.status("fake").unwrap();
+    let other = request(&f, SandboxMode::FullAccess)
+        .with_account_id("fake:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert!(
+        f.host
+            .open_session(other, collecting().1, &CancelToken::new())
+            .is_err()
+    );
+    assert!(lock(&f.agent.starts).is_empty());
+}

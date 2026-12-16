@@ -287,16 +287,38 @@ impl NativeModule {
             return Err(RpcError::invalid());
         }
         let args = params.as_object_mut().ok_or_else(RpcError::invalid)?;
+        if let Some(account) = ctx.account() {
+            args.insert("account_id".into(), json!(account.id()));
+            args.insert("automatic".into(), json!(ctx.automatic()));
+        }
         let ctx = ctx.clone();
         let lease = self
             .peer()
             .callbacks()
-            .register(PICKED, cancel, move |params| {
-                services::dispatch(&ctx, PICKED, params)
+            .register(PICKED, cancel, move |mut value| {
+                let method = value["method"]
+                    .as_str()
+                    .ok_or_else(RpcError::invalid)?
+                    .to_owned();
+                if method != PICKED && (ctx.account().is_none() || !account_service(&method)) {
+                    return Err(RpcError::invalid());
+                }
+                services::dispatch(&ctx, &method, value["params"].take())
             })?;
         args.insert("pick_context".into(), json!(lease.id()));
         Ok(lease)
     }
+}
+
+fn account_service(method: &str) -> bool {
+    matches!(
+        method,
+        "host.settings.load"
+            | "host.settings.save"
+            | "host.secrets.get"
+            | "host.secrets.set"
+            | "host.secrets.delete"
+    )
 }
 
 fn dispatch(
@@ -315,12 +337,13 @@ fn dispatch(
     if method.starts_with("host.http.") {
         return http::dispatch(context, peer, method, params, cancel);
     }
-    if method == PICKED
+    if (method == PICKED || account_service(method))
         && let Some(handle) = params.as_object_mut().and_then(|p| p.remove("context"))
     {
-        return peer
-            .callbacks()
-            .dispatch(PICKED, json!({"handle":handle,"value":params}));
+        return peer.callbacks().dispatch(
+            PICKED,
+            json!({"handle":handle,"value":{"method":method,"params":params}}),
+        );
     }
     if method.starts_with("session.") {
         return sessions::dispatch(peer, method, params);

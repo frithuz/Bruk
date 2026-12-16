@@ -252,6 +252,9 @@ pub struct AgentDescriptor {
     /// they have reset Settings. Empty when the module keeps no secrets for it. Since API 0.3.
     #[serde(default)]
     pub removal_note: String,
+    /// Since API 0.9. Empty for legacy single-account providers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_methods: Vec<super::AccountMethod>,
 }
 
 impl AgentDescriptor {
@@ -276,11 +279,13 @@ impl AgentDescriptor {
             side_effects: WorkspaceSideEffects::default(),
             caveats: Vec::new(),
             removal_note: String::new(),
+            account_methods: Vec::new(),
         }
     }
 }
 
 setters!(AgentDescriptor {
+    with_account_method(account_methods): push super::AccountMethod;
     with_icon(icon): exact IconRef;
     with_description(description): into String;
     with_terms_url(terms_url): some String;

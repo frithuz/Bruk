@@ -101,6 +101,9 @@ pub trait BrukToolHandler: Send + Sync {
     /// Identifies the parent session in diagnostics before the first tool call.
     fn set_parent(&self, _session_key: u64) {}
 
+    /// Bind the parent account before any subagent can be launched.
+    fn set_account(&self, _id: &str, _automatic: bool, _access: Option<crate::AccessCheck>) {}
+
     /// Parent for calls started during this prompt. Never forwarded to the relay.
     fn set_telemetry(&self, _parent: Option<crate::telemetry::Context>) {}
 
@@ -187,6 +190,11 @@ impl BrukToolHandler for Dispatch {
         } else {
             self.other.call(call, cancel)
         }
+    }
+
+    fn set_account(&self, id: &str, automatic: bool, access: Option<crate::AccessCheck>) {
+        self.other.set_account(id, automatic, access.clone());
+        self.handler.set_account(id, automatic, access);
     }
 
     fn set_parent(&self, key: u64) {

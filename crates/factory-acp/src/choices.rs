@@ -88,7 +88,7 @@ impl SessionChoices {
     /// returns what earlier checks kept.
     pub fn read(ctx: &ModuleContext, connection: &AcpConnection, cancel: &CancelToken) -> Self {
         let read = || -> Result<Self, ModuleError> {
-            let dir = ctx.storage().data_dir()?.join(CHECK_DIR);
+            let dir = ctx.account_data_dir()?.join(CHECK_DIR);
             fs::create_dir_all(&dir).map_err(fsutil::io_error)?;
             let offered = connection.session_choices(&dir, cancel)?;
             Ok(offered.keep(ctx)?)
@@ -133,7 +133,7 @@ impl SessionChoices {
 }
 
 fn file(ctx: &ModuleContext) -> Result<PathBuf, StorageError> {
-    Ok(ctx.storage().data_dir()?.join(CHOICES_FILE))
+    Ok(ctx.account_data_dir()?.join(CHOICES_FILE))
 }
 
 #[cfg(test)]

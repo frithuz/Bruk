@@ -99,6 +99,23 @@ where
     }
 }
 
+/// Recheck account permissions against the current profile before each
+/// dispatch, including calls a subagent starts during its parent's turn.
+#[derive(Clone)]
+pub struct AccessCheck(Arc<dyn Fn() -> Result<(), String> + Send + Sync>);
+
+impl fmt::Debug for AccessCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccessCheck")
+    }
+}
+
+impl AccessCheck {
+    fn run(&self) -> Result<(), HostError> {
+        (self.0)().map_err(|message| HostError::Agent(AgentError::AuthRequired { message }))
+    }
+}
+
 /// A session Bruk wants: which agent, where, in what mode, and with what environment.
 ///
 /// The host turns it into the module's
@@ -113,6 +130,10 @@ pub struct SessionRequest {
     private_artifacts: bool,
     pub(crate) agent_id: Option<String>,
     pub provider: AgentProviderId,
+    /// A host-validated account, separate from all per-agent session options.
+    pub account_id: Option<String>,
+    pub automatic: bool,
+    pub(crate) access_check: Option<AccessCheck>,
     pub working_dir: PathBuf,
     /// Original project checkout when the working directory is a separate worktree.
     /// For trust configuration only. This does not grant access to another directory.
@@ -353,6 +374,9 @@ impl SessionRequest {
     ) -> Self {
         Self {
             provider,
+            account_id: None,
+            automatic: false,
+            access_check: None,
             telemetry: None,
             private_artifacts: false,
             agent_id: None,
@@ -386,6 +410,28 @@ impl SessionRequest {
             workflow_conversation: false,
             subagent_id: None,
         }
+    }
+
+    /// Recheck the current project permissions before sending work.
+    #[must_use]
+    pub fn with_access_check(
+        mut self,
+        check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Self {
+        self.access_check = Some(AccessCheck(check));
+        self
+    }
+
+    #[must_use]
+    pub fn with_account_id(mut self, id: impl Into<String>) -> Self {
+        self.account_id = Some(id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_automatic(mut self, automatic: bool) -> Self {
+        self.automatic = automatic;
+        self
     }
 
     /// The session startup and first turn share this parent across worker threads.
@@ -1370,6 +1416,7 @@ fn recovery_prompt(refusals: &[Refusal], mode: SandboxMode) -> String {
 }
 
 pub(crate) struct SessionInner {
+    access_check: Option<AccessCheck>,
     child: bool,
     trace: SessionTrace,
     session: Arc<dyn AgentSession>,
@@ -1860,6 +1907,10 @@ impl HostSession {
         if inner.closed.load(Ordering::SeqCst) {
             return Err(HostError::SessionClosed.into());
         }
+        if let Some(check) = &inner.access_check {
+            check.run()?;
+        }
+        inner.agent.check_dispatch()?;
         inner.stop_requested.store(false, Ordering::SeqCst);
         let turn = inner.turn.begin();
         let _turn = TurnGuard(&inner.turn);
@@ -2309,7 +2360,19 @@ impl ModuleHost {
             return Err(HostError::ShutDown);
         }
         // Held until the session is in the host's list, so its module isn't turned off meanwhile.
-        let (agent, _opening) = self.loaded_busy(request.provider.as_str())?;
+        if let Some(check) = &request.access_check {
+            check.run()?;
+        }
+        let id = request
+            .account_id
+            .as_deref()
+            .unwrap_or_else(|| request.provider.as_str());
+        factory_module_api::agent::AccountRef::new(&request.provider, id)?;
+        let (agent, _opening) = self.loaded_busy(id)?;
+        if request.automatic && agent.needs_check() {
+            self.status(id)?;
+        }
+        let agent = agent.for_session(&request.provider, request.automatic)?;
         let descriptor = &agent.descriptor;
         let capabilities = &descriptor.capabilities;
         let session_key = NEXT_SESSION_KEY.fetch_add(1, Ordering::SeqCst);
@@ -2322,6 +2385,9 @@ impl ModuleHost {
         );
         if let Some(tools) = &request.bruk_tools {
             tools.handler.set_parent(session_key);
+            tools
+                .handler
+                .set_account(id, request.automatic, request.access_check.clone());
         }
 
         let needs_copy = request.sandbox_mode == SandboxMode::ReadOnly
@@ -2627,6 +2693,9 @@ impl ModuleHost {
         let watch = session_ctx
             .disconnected()
             .map(|_| callbacks.watch_cancel(cancel));
+        if let Some(check) = &request.access_check {
+            check.run()?;
+        }
         let opened = guard("starting a session", || {
             agent.provider.open_session(
                 &session_ctx,
@@ -2668,6 +2737,7 @@ impl ModuleHost {
             launch.session_opened(session.session_id());
         }
         let inner = Arc::new(SessionInner {
+            access_check: request.access_check,
             child: request.subagent_id.is_some(),
             trace,
             session,
@@ -2771,7 +2841,7 @@ impl ModuleHost {
         let load = |scope| {
             self.shared
                 .settings
-                .load(&agent.module_id, scope)
+                .load(&agent.settings_id, scope)
                 .unwrap_or_else(|_| {
                     log::warn!(
                         target: "bruk::modules",

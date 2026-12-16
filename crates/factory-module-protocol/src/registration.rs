@@ -69,7 +69,12 @@ fn read_bundle<'de, D: serde::Deserializer<'de>>(
 fn valid_agent(agent: &AgentDescriptor) -> bool {
     let label = |text: &str| !text.trim().is_empty() && !text.contains(char::is_control);
     let badge = |text: &str| label(text) && text.chars().count() <= 2;
+    let mut methods = std::collections::BTreeSet::new();
     label(&agent.name)
+        && agent
+            .account_methods
+            .iter()
+            .all(|m| label(&m.id) && methods.insert(&m.id))
         && badge(&agent.short_badge)
         && match &agent.icon {
             IconRef::Named { name } => label(name),
@@ -109,6 +114,12 @@ impl Registration {
             || self.views == c.views.is_empty()
             || self.commands == c.commands.is_empty()
             || !self.agent_providers.iter().all(valid_agent)
+            || (selected.api_version < factory_module_api::ApiVersion::new(0, 9)
+                || manifest.api_version < factory_module_api::ApiVersion::new(0, 9))
+                && self
+                    .agent_providers
+                    .iter()
+                    .any(|agent| !agent.account_methods.is_empty())
             || !same(
                 self.agent_providers.iter().map(|d| &d.id),
                 &c.agent_providers,

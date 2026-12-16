@@ -308,12 +308,13 @@ struct AgentUnderTest {
     init: Option<Arc<InitHook>>,
     /// Every session asked for, as the host passed it on.
     starts: Mutex<Vec<SessionStartRequest>>,
+    accounts: Mutex<Vec<String>>,
 }
 
 impl AgentUnderTest {
     /// `ctx` with the fake agent as its process service and log, on [`AgentUnderTest::os`].
     fn ctx(&self, ctx: &ModuleContext) -> ModuleContext {
-        ModuleContext::new(
+        let scoped = ModuleContext::new(
             ctx.module_id().clone(),
             // Only the fake process service sees this. The fake Codex has no external
             // login candidates, and the other adapters use the test's own fixtures.
@@ -322,7 +323,11 @@ impl AgentUnderTest {
                 .with_os(self.os.clone())
                 .with_provider_logins(factory_module_api::ProviderLogins::Shared),
             self.fake.services(ctx.services().clone()),
-        )
+        );
+        match ctx.account() {
+            Some(account) => scoped.with_account(account.clone(), ctx.automatic()),
+            None => scoped,
+        }
     }
 }
 
@@ -333,12 +338,20 @@ impl AgentProvider for AgentUnderTest {
 
     /// Installed at the tested version and signed in, offering the fake's models and levels.
     fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
-        Ok(AgentStatus::new(
-            InstallStatus::installed(self.agent.tested_version()),
-            AuthStatus::signed_in(),
+        let mut auth = AuthStatus::signed_in();
+        if let AuthStatus::SignedIn { method_id, .. } = &mut auth {
+            *method_id = self
+                .descriptor()
+                .account_methods
+                .iter()
+                .find(|m| m.ownership == factory_module_api::agent::LoginOwnership::Managed)
+                .map(|m| m.id.clone());
+        }
+        Ok(
+            AgentStatus::new(InstallStatus::installed(self.agent.tested_version()), auth)
+                .with_models(BuiltinAgent::choices(self.agent.models().1))
+                .with_efforts(BuiltinAgent::choices(self.agent.efforts().1)),
         )
-        .with_models(BuiltinAgent::choices(self.agent.models().1))
-        .with_efforts(BuiltinAgent::choices(self.agent.efforts().1)))
     }
 
     fn sign_in(
@@ -368,6 +381,7 @@ impl AgentProvider for AgentUnderTest {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        lock(&self.accounts).push(ctx.account().map_or(self.agent.id(), |a| a.id()).to_owned());
         lock(&self.starts).push(request.clone());
         self.real
             .provider()
@@ -395,6 +409,7 @@ impl ModuleUnderTest {
                 os: DEFAULT_OS.to_owned(),
                 init: None,
                 starts: Mutex::default(),
+                accounts: Mutex::default(),
             }),
         }
     }
@@ -438,7 +453,13 @@ impl ModuleUnderTest {
         lock(&self.inner.starts).clone()
     }
 
+    /// Account IDs at the adapter boundary, including subagents.
+    pub fn account_ids(&self) -> Vec<String> {
+        lock(&self.inner.accounts).clone()
+    }
+
     pub fn clear_starts(&self) {
+        lock(&self.inner.accounts).clear();
         lock(&self.inner.starts).clear();
     }
 

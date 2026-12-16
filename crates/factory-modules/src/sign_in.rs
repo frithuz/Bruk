@@ -124,7 +124,7 @@ struct Active {
 
 /// The sign-ins running, one per agent at most.
 pub(crate) struct SignIns {
-    active: Mutex<BTreeMap<AgentProviderId, Active>>,
+    active: Mutex<BTreeMap<String, Active>>,
     generations: AtomicU64,
     opener: RwLock<Option<Arc<dyn BrowserOpener>>>,
     stop_grace: Duration,
@@ -193,18 +193,19 @@ impl SignIns {
     fn begin(
         &self,
         provider: &AgentProviderId,
+        account: &str,
         method_id: &str,
         timeout: Duration,
     ) -> Result<(u64, CancelToken), HostError> {
         let mut active = lock(&self.active);
-        if active.contains_key(provider) {
+        if active.contains_key(account) {
             return Err(HostError::SignInInProgress(provider.clone()));
         }
         let generation = self.generations.fetch_add(1, Ordering::Relaxed);
         let token = CancelToken::new();
         let started = self.clock.now();
         active.insert(
-            provider.clone(),
+            account.to_owned(),
             Active {
                 generation,
                 token: token.clone(),
@@ -303,10 +304,11 @@ pub(crate) fn run(
         .timeout_secs
         .get_or_insert(SignInRequest::DEFAULT_TIMEOUT_SECS);
     let timeout = request.timeout();
-    let (generation, token) = sign_ins.begin(&provider, &request.method_id, timeout)?;
+    let (generation, token) =
+        sign_ins.begin(&provider, agent.account_id(), &request.method_id, timeout)?;
     let _ending = Ending {
         sign_ins,
-        provider: provider.as_str(),
+        provider: agent.account_id(),
         generation,
     };
     let (tx, rx) = mpsc::channel::<Message>();
@@ -369,7 +371,7 @@ pub(crate) fn run(
         };
         let shown = present(sign_ins, event, &mut opened);
         for event in shown {
-            sign_ins.update(provider.as_str(), generation, |progress| {
+            sign_ins.update(agent.account_id(), generation, |progress| {
                 if progress.events.len() == KEPT_EVENTS {
                     progress.events.remove(0);
                 }
@@ -386,7 +388,7 @@ pub(crate) fn run(
                 token.cancel();
             }
             if token.is_cancelled() {
-                sign_ins.update(provider.as_str(), generation, |progress| {
+                sign_ins.update(agent.account_id(), generation, |progress| {
                     progress.stopping = true;
                 });
                 give_up_at = Some(now + sign_ins.stop_grace);

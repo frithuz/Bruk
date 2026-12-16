@@ -33,6 +33,7 @@ pub(super) fn check_shapes(result: &Value, descriptors: &[AgentDescriptor]) -> R
             || raw["capabilities"]["prompt"].is_array()
             || raw["side_effects"].is_array()
             || !named_entries(&raw["caveats"])
+            || !named_entries(&raw["account_methods"])
             || raw["side_effects"]["git_exclude_paths"]
                 .as_array()
                 .is_some_and(|paths| paths.iter().any(Value::is_array))
@@ -97,15 +98,26 @@ fn check_login(
 impl Provider {
     fn request<T: DeserializeOwned>(
         &self,
+        ctx: &ModuleContext,
         method: &str,
         mut params: Value,
         timeout: Duration,
     ) -> Result<T, ModuleError> {
         self.native.context.check_active()?;
         params["id"] = json!(self.descriptor.id);
+        let cancel = CancelToken::new();
+        let _lease = if ctx.account().is_some() && !self.descriptor.account_methods.is_empty() {
+            Some(
+                self.native
+                    .bind_context(ctx, &mut params, &cancel)
+                    .map_err(module_error)?,
+            )
+        } else {
+            None
+        };
         self.native
             .peer()
-            .request(method, params, &CancelToken::new(), timeout)
+            .request(method, params, &cancel, timeout)
             .map_err(module_error)
     }
 
@@ -123,8 +135,8 @@ impl AgentProvider for Provider {
         self.descriptor.clone()
     }
 
-    fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
-        let reply: Value = self.request("agent.settings_schema", json!({}), SHORT_TIMEOUT)?;
+    fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        let reply: Value = self.request(ctx, "agent.settings_schema", json!({}), SHORT_TIMEOUT)?;
         if !reply.is_object() || !named_entries(&reply["sections"]) {
             return Err(module_error(RpcError::protocol()));
         }
@@ -139,19 +151,20 @@ impl AgentProvider for Provider {
 
     fn invoke_setting_action(
         &self,
-        _ctx: &ModuleContext,
+        ctx: &ModuleContext,
         action_id: &str,
         values: &SettingsMap,
     ) -> Result<SettingActionOutcome, ModuleError> {
         self.request(
+            ctx,
             "agent.invoke_setting_action",
             json!({"action_id":action_id,"values":values}),
             ACTION_TIMEOUT,
         )
     }
 
-    fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
-        let reply: Value = self.request("agent.status", json!({}), ACTION_TIMEOUT)?;
+    fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        let reply: Value = self.request(ctx, "agent.status", json!({}), ACTION_TIMEOUT)?;
         if !reply.is_object()
             || !named_entries(&reply["available_models"])
             || !named_entries(&reply["available_efforts"])
@@ -196,29 +209,30 @@ impl AgentProvider for Provider {
 
     fn pin_version(
         &self,
-        _ctx: &ModuleContext,
+        ctx: &ModuleContext,
         version: Option<String>,
     ) -> Result<InstallStatus, ModuleError> {
         if !self.descriptor.capabilities.supports_version_pinning {
             return Err(ModuleError::unsupported("pinning this agent's version"));
         }
         self.request(
+            ctx,
             "agent.pin_version",
             json!({"version": version}),
             ACTION_TIMEOUT,
         )
     }
 
-    fn rollback_version(&self, _ctx: &ModuleContext) -> Result<InstallStatus, ModuleError> {
+    fn rollback_version(&self, ctx: &ModuleContext) -> Result<InstallStatus, ModuleError> {
         if !self.descriptor.capabilities.supports_rollback {
             return Err(ModuleError::unsupported("rolling this agent back"));
         }
-        self.request("agent.rollback_version", json!({}), ACTION_TIMEOUT)
+        self.request(ctx, "agent.rollback_version", json!({}), ACTION_TIMEOUT)
     }
 
     fn sign_in(
         &self,
-        _ctx: &ModuleContext,
+        ctx: &ModuleContext,
         request: SignInRequest,
         events: &dyn AuthEventSink,
         cancel: &CancelToken,
@@ -235,33 +249,39 @@ impl AgentProvider for Provider {
             cancel,
             |event: AuthEvent| events.emit(event),
             move |handle, stop| {
-                peer.request(
-                    "agent.sign_in",
-                    json!({"id": self.descriptor.id, "request": request, "events": handle}),
-                    stop,
-                    timeout,
-                )
-                .map_err(module_error)
+                let mut params =
+                    json!({"id": self.descriptor.id, "request": request, "events": handle});
+                let _lease = if self.descriptor.account_methods.is_empty() {
+                    None
+                } else {
+                    Some(
+                        self.native
+                            .bind_context(ctx, &mut params, stop)
+                            .map_err(module_error)?,
+                    )
+                };
+                peer.request("agent.sign_in", params, stop, timeout)
+                    .map_err(module_error)
             },
         )?;
         self.check_login(Some(&status))?;
         Ok(status)
     }
 
-    fn sign_out(&self, _ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
+    fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
         if !self.descriptor.capabilities.supports_sign_out {
             return Err(ModuleError::unsupported("signing out of this agent"));
         }
         self.check_login(None)?;
-        let status = self.request("agent.sign_out", json!({}), ACTION_TIMEOUT)?;
+        let status = self.request(ctx, "agent.sign_out", json!({}), ACTION_TIMEOUT)?;
         self.check_login(Some(&status))?;
         Ok(status)
     }
 
-    fn forget_secrets(&self, _ctx: &ModuleContext) -> Result<(), ModuleError> {
+    fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
         // This call only deletes module-owned credentials, even if the agent
         // also uses a shared login. Never turn a removal into a sign-out.
-        self.request("agent.forget_secrets", json!({}), ACTION_TIMEOUT)
+        self.request(ctx, "agent.forget_secrets", json!({}), ACTION_TIMEOUT)
     }
 
     fn open_session(

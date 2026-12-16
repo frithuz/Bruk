@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use factory_module_api::{
     AgentProviderId, ProgressReport, ProgressSink,
     agent::{
-        AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
+        AccountMethod, AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
-        AuthStatus, DownloadPreview, InstallRequest, InstallStatus, SessionStartRequest,
-        SignInRequest,
+        AuthStatus, DownloadPreview, InstallRequest, InstallStatus, LoginOwnership,
+        SessionStartRequest, SignInRequest,
     },
     settings::{Notice, NoticeTone, SelectChoice, SettingAction, SettingActionOutcome},
 };
@@ -121,6 +121,9 @@ impl AgentProvider for Pilot {
                 .with_version_pinning(true)
                 .with_rollback(true),
         )
+        .with_account_method(AccountMethod::new("key", LoginOwnership::Managed, true))
+        .with_account_method(AccountMethod::new("device", LoginOwnership::Managed, true))
+        .with_account_method(AccountMethod::new("cli", LoginOwnership::Shared, false))
         .with_removal_note("Removing Pilot deletes its saved API key.")
     }
 
@@ -554,6 +557,14 @@ fn credentials(host: &ModuleHost, store: &MemoryStore, policy: ProviderLogins) {
     assert_redacted(&format!("{signed_in:?}"));
     assert!(host.status(AGENT).unwrap().is_ready());
     assert!(store.get(ACCOUNT).unwrap().is_some());
+    let second = "pilot:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert!(host.status(second).unwrap().auth.is_signed_out());
+    host.sign_in(second, key(PICKED), &|_| {}, &CancelToken::new())
+        .unwrap();
+    assert!(host.status(second).unwrap().auth.is_signed_in());
+    host.forget_secrets(second).unwrap();
+    assert!(host.status(second).unwrap().auth.is_signed_out());
+    assert!(host.status(AGENT).unwrap().is_ready());
     let signed_out = host.sign_out(AGENT).unwrap();
     assert!(signed_out.is_signed_out());
     assert_redacted(signed_out.reason().unwrap());

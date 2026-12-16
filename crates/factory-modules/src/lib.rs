@@ -156,8 +156,8 @@ pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS, internal_credentials
 pub use routing::{AgentModules, NoHost, NotProvided, sandbox_mode};
 pub use secrets::PickedSecrets;
 pub use session::{
-    HostSession, MAX_REFUSAL_RECOVERIES, PromptChannel, Refusal, SessionEventSink, SessionRequest,
-    TurnError, TurnOutcome, unreachable_mcp_servers,
+    AccessCheck, HostSession, MAX_REFUSAL_RECOVERIES, PromptChannel, Refusal, SessionEventSink,
+    SessionRequest, TurnError, TurnOutcome, unreachable_mcp_servers,
 };
 pub use settings::{MemorySettings, SettingsBackend, SqliteSettings};
 pub use sign_in::{BrowserOpener, SignInProgress};

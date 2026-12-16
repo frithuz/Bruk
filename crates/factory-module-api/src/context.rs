@@ -247,6 +247,8 @@ pub struct ModuleContext {
     module_id: ModuleId,
     host: HostInfo,
     services: HostServices,
+    account: Option<crate::agent::AccountRef>,
+    automatic: bool,
 }
 
 impl ModuleContext {
@@ -255,7 +257,49 @@ impl ModuleContext {
             module_id,
             host,
             services,
+            account: None,
+            automatic: false,
         }
+    }
+
+    /// The host binds this once per operation or session. Neither a
+    /// workflow input nor module settings can change the selection.
+    #[must_use]
+    pub fn with_account(mut self, account: crate::agent::AccountRef, automatic: bool) -> Self {
+        self.account = Some(account);
+        self.automatic = automatic;
+        self
+    }
+
+    pub fn account(&self) -> Option<&crate::agent::AccountRef> {
+        self.account.as_ref()
+    }
+    pub fn automatic(&self) -> bool {
+        self.automatic
+    }
+
+    /// The private home for credentials, conversations and model caches.
+    /// Installers continue to use the module's shared storage directory.
+    pub fn account_data_dir(&self) -> Result<std::path::PathBuf, crate::services::StorageError> {
+        use std::{fs, io::ErrorKind};
+        let mut path = self.storage().data_dir()?;
+        if let Some(account) = self.account().filter(|a| !a.is_legacy()) {
+            for part in ["accounts", &account.id().replace(':', "-")] {
+                path.push(part);
+                if let Err(err) = fs::create_dir(&path)
+                    && err.kind() != ErrorKind::AlreadyExists
+                {
+                    return Err(err.into());
+                }
+                if !fs::symlink_metadata(&path)?.is_dir() {
+                    return Err(crate::services::StorageError::InvalidPath {
+                        path: path.display().to_string(),
+                        reason: "Account storage must stay inside this profile.".into(),
+                    });
+                }
+            }
+        }
+        Ok(path)
     }
 
     pub fn module_id(&self) -> &ModuleId {

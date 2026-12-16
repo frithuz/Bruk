@@ -141,6 +141,32 @@ impl Session {
                     return handlers.dispatch(ctx, peer, method, params, cancel);
                 }
                 let mut params = params;
+                let account = if let Some(id) = params.get("account_id") {
+                    if !method.starts_with("agent.")
+                        || matches!(
+                            method,
+                            "agent.install_or_update"
+                                | "agent.pin_version"
+                                | "agent.rollback_version"
+                        )
+                        || params.get("pick_context").is_none()
+                    {
+                        return Err(RpcError::invalid());
+                    }
+                    let provider = factory_module_api::AgentProviderId::new(
+                        params["id"].as_str().ok_or_else(RpcError::invalid)?,
+                    )
+                    .map_err(|_| RpcError::invalid())?;
+                    Some(
+                        factory_module_api::agent::AccountRef::new(
+                            &provider,
+                            id.as_str().ok_or_else(RpcError::invalid)?,
+                        )
+                        .map_err(|_| RpcError::invalid())?,
+                    )
+                } else {
+                    None
+                };
                 let scoped;
                 let ctx = if let Some(handle) = params
                     .as_object_mut()
@@ -150,9 +176,24 @@ impl Session {
                         .as_u64()
                         .filter(|id| (1..=factory_module_protocol::MAX_ID).contains(id))
                         .ok_or_else(RpcError::invalid)?;
-                    let services = services::install(peer, ctx.services().clone(), Some(id));
-                    scoped =
+                    let services = services::install_scoped(
+                        peer,
+                        ctx.services().clone(),
+                        Some(id),
+                        account.is_some(),
+                    );
+                    let base =
                         ModuleContext::new(ctx.module_id().clone(), ctx.host().clone(), services);
+                    scoped = if let Some(account) = account {
+                        base.with_account(
+                            account,
+                            params["automatic"]
+                                .as_bool()
+                                .ok_or_else(RpcError::invalid)?,
+                        )
+                    } else {
+                        base
+                    };
                     &scoped
                 } else {
                     ctx
