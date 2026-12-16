@@ -4,8 +4,8 @@ use super::*;
 use factory_module_api::{
     agent::UsageReport,
     telemetry::{
-        Area, Confidence, Event, Fields, Operation as Op, Outcome as End, Record, Resource, Role,
-        SCOPE, Source, SpanContext, SpanData,
+        Area, Confidence, Content, Event, Fields, Operation as Op, Outcome as End, Record,
+        Resource, Role, SCOPE, Source, SpanContext, SpanData,
     },
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -233,6 +233,10 @@ fn sample(start: u64) -> Batch {
         },
         vec![],
     );
+    batch(records)
+}
+
+fn batch(records: Vec<Record>) -> Batch {
     Batch {
         destination: Destination {
             endpoint: format!("http://127.0.0.1:34554{PATH}"),
@@ -247,6 +251,61 @@ fn sample(start: u64) -> Batch {
         },
         records,
     }
+}
+
+const CHAT: [(&str, &str, u64); 2] = [
+    ("What color is the sky?", "Blue.", 57_168),
+    ("And the grass?", "Green.", 32_700),
+];
+
+fn chat_sample(start: u64) -> Batch {
+    let mut records = vec![];
+    for (i, (prompt, reply, tokens)) in CHAT.into_iter().enumerate() {
+        let time = start + i as u64 * 2_000_000_000;
+        let id = |n: u64| format!("{:016x}", time + n);
+        let content = Content {
+            prompt: Some(prompt.into()),
+            reply: Some(reply.into()),
+            ..Default::default()
+        };
+        for (depth, operation) in [(2, Op::Prompt), (1, Op::Turn), (0, Op::Chat)] {
+            let mut fields = Fields {
+                provider: Some("claude".into()),
+                session_id: Some(format!("{start:032x}")),
+                role: Some(Role::Lead),
+                requested_model: Some("claude-opus-5-5".into()),
+                ..Default::default()
+            };
+            if operation == Op::Turn {
+                fields.source = Some(Source::Acp);
+                fields.reported_model = fields.requested_model.clone();
+                fields.usage = Some(
+                    UsageReport::default()
+                        .with_input_tokens(tokens - 20)
+                        .with_output_tokens(20)
+                        .with_cost_micros(2088)
+                        .with_cost_is_estimate(true),
+                );
+            } else {
+                fields.content = content.clone();
+            }
+            records.push(Record::Trace(Box::new(SpanData {
+                context: SpanContext {
+                    trace_id: format!("{}{}", id(3), id(4)),
+                    span_id: id(depth),
+                },
+                parent_id: (depth > 0).then(|| id(depth - 1)),
+                area: Area::Chat,
+                operation,
+                start_ns: time + depth * 1_000_000,
+                end_ns: time + (1000 - depth) * 1_000_000,
+                outcome: End::Success,
+                fields,
+                events: vec![],
+            })));
+        }
+    }
+    batch(records)
 }
 
 fn attr<'a>(s: &'a Value, key: &str) -> Option<&'a str> {
@@ -315,6 +374,64 @@ fn stable_observations_account_once_across_providers() {
         Some("DEFAULT")
     );
     assert!(!json.to_string().contains("observation.input"));
+    assert!(!json.to_string().contains("observation.output"));
+}
+
+#[test]
+fn approved_chat_roots_stand_alone_and_only_turns_count() {
+    let sample = chat_sample(1_800_000_000_000_000_000);
+    assert!(sample.valid(TRACES));
+    // A root may be the only record in a delivery, long after the attempt.
+    let spans: Vec<_> = sample
+        .records
+        .into_iter()
+        .map(|record| {
+            let mut encoded = wire::encode(&batch(vec![record]), "test");
+            let spans = encoded["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array_mut()
+                .unwrap();
+            assert_eq!(spans.len(), 1);
+            spans.pop().unwrap()
+        })
+        .collect();
+    let groups = spans.as_chunks::<3>().0;
+    assert_eq!(groups.len(), CHAT.len());
+    assert_ne!(groups[0][2]["traceId"], groups[1][2]["traceId"]);
+    let session = attr(&spans[0], "langfuse.session.id").unwrap();
+    for (group, (input, output, tokens)) in groups.iter().zip(CHAT) {
+        let [prompt, turn, root] = group;
+        assert_eq!(root["name"], "chat.turn");
+        assert!(root.get("parentSpanId").is_none());
+        assert_eq!(turn["parentSpanId"], root["spanId"]);
+        assert_eq!(prompt["parentSpanId"], turn["spanId"]);
+        for span in group {
+            assert_eq!(span["traceId"], root["traceId"]);
+            assert_eq!(attr(span, "langfuse.session.id"), Some(session));
+            assert_eq!(attr(span, "langfuse.observation.model.name"), None);
+            assert_eq!(attr(span, "langfuse.observation.cost_details"), None);
+        }
+        for span in [root, prompt] {
+            assert_eq!(attr(span, "langfuse.observation.input"), Some(input));
+            assert_eq!(attr(span, "langfuse.observation.output"), Some(output));
+            assert_eq!(attr(span, "langfuse.observation.usage_details"), None);
+        }
+        let usage: Value =
+            serde_json::from_str(attr(turn, "langfuse.observation.usage_details").unwrap())
+                .unwrap();
+        assert_eq!(usage["total"], tokens);
+        assert_eq!(
+            attr(turn, "langfuse.observation.metadata.reported_model"),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            attr(turn, "langfuse.observation.metadata.cost_source"),
+            Some("estimate")
+        );
+        assert_eq!(
+            attr(turn, "langfuse.observation.metadata.estimated_cost_usd"),
+            Some("0.002088")
+        );
+    }
 }
 
 #[test]
@@ -330,6 +447,10 @@ fn print_module_replay() {
         .as_nanos() as u64
         - 10_000_000_000;
     println!("OTLP {}", wire::encode(&sample(start), "test"));
+    println!(
+        "CHAT {}",
+        wire::encode(&chat_sample(start + 2_000_000_000), "test")
+    );
 }
 
 /// Replay the model, title and tool paths from two isolated managed launches.
@@ -346,8 +467,7 @@ fn managed_ancestry_replay() {
         .unwrap()
         .as_nanos() as u64
         - 10_000_000_000;
-    let mut batch = sample(start);
-    batch.records.clear();
+    let mut batch = batch(vec![]);
     let cases: Value = serde_json::from_str(include_str!(
         "../../../scripts/telemetry/langfuse/managed.json"
     ))
@@ -432,13 +552,20 @@ fn managed_ancestry_replay() {
 }
 
 #[test]
-fn workflow_text_cannot_create_external_media_references() {
-    let mut batch = sample(100);
-    let Record::Trace(span) = &mut batch.records[0] else {
-        unreachable!()
-    };
-    span.fields.content.prompt = Some("![file](s3://unapproved/prompt.md)".into());
-    span.fields.content.reply = Some("S3://unapproved/reply.json".into());
-    let body = wire::encode(&batch, "test").to_string();
-    assert!(!body.contains("unapproved"));
+fn workflow_and_chat_text_cannot_create_external_media_references() {
+    for mut batch in [sample(100), chat_sample(100)] {
+        for record in &mut batch.records {
+            if let Record::Trace(span) = record
+                && span.parent_id.is_none()
+            {
+                span.fields.content.prompt = Some("![file](s3://unapproved/prompt.md)".into());
+                span.fields.content.reply = Some("S3://unapproved/reply.json".into());
+            }
+        }
+        assert!(
+            !wire::encode(&batch, "test")
+                .to_string()
+                .contains("unapproved")
+        );
+    }
 }

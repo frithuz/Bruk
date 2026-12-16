@@ -700,6 +700,50 @@ fn child<'a>(
 }
 
 #[test]
+fn only_the_leads_answer_previews_the_chat_turn() {
+    use factory_modules::telemetry::{Capture, Grant, Operation, Role};
+
+    let f = fixture(Agent::Claude, |turn| {
+        if turn.prompt_text() == CHAT_PROMPT {
+            let server = turn.mcp_server("bruk").unwrap();
+            let id = delegate(&server, "delegate_to_helper", "Inspect files.");
+            let (report, _) = collect(&server, vec![id]);
+            assert!(report.contains("Helper result"));
+            turn.message("Lead answer");
+        } else {
+            turn.message("Helper result");
+        }
+        FakeTurnEnd::end_turn()
+    });
+    let capture = Capture {
+        prompts: true,
+        replies: true,
+        ..Capture::default()
+    };
+    f.host.telemetry.set_capture(capture);
+    let sink = f.host.telemetry.record_with(
+        "chat",
+        Grant {
+            traces: true,
+            capture,
+            ..Grant::default()
+        },
+    );
+    let events = turn(f.request(Duration::from_secs(10)));
+    assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
+    let spans = sink.spans();
+    let root = spans
+        .iter()
+        .find(|s| s.operation == Operation::Chat)
+        .unwrap();
+    assert_eq!(root.fields.content.prompt.as_deref(), Some(CHAT_PROMPT));
+    assert_eq!(root.fields.content.reply.as_deref(), Some("Lead answer"));
+    assert!(spans.iter().any(|s| s.operation == Operation::Prompt
+        && s.fields.role == Some(Role::Child)
+        && s.fields.content.reply.as_deref() == Some("Helper result")));
+}
+
+#[test]
 fn a_chat_hands_work_to_its_subagents_and_their_usage_counts_toward_the_turn_and_the_chat() {
     for agent in AGENTS {
         let announced = Arc::new(Flag::default());

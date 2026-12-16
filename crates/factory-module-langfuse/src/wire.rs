@@ -155,7 +155,12 @@ fn usage(a: &mut Attributes, s: &SpanData) {
                 "reported"
             },
         );
-        if measured && !usage.cost_is_estimate {
+        if usage.cost_is_estimate {
+            a.metadata(
+                "estimated_cost_usd",
+                format!("{}.{:06}", cost / 1_000_000, cost % 1_000_000),
+            );
+        } else if measured {
             a.set(
                 "langfuse.observation.cost_details",
                 json!({"total":cost as f64/1_000_000.0}),

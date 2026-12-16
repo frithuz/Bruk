@@ -24,7 +24,7 @@ use factory_module_api::{
         ToolKind, UsageReport, UsageScope, WorkspaceSideEffects,
     },
 };
-use factory_modules::telemetry::{Capture, Operation, Outcome};
+use factory_modules::telemetry::{Capture, Grant, Operation, Outcome, Recording, SpanData};
 use factory_modules::{
     AgentModules, FakeClock, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer,
     PermissionPrompt, PromptSettled, STARTING_AGENTS, SubagentSettings,
@@ -901,6 +901,7 @@ fn attachments_go_in_the_prompt_as_content_the_agent_takes() {
             .with_additional_directories(true),
     );
     let (host, rec) = fake_host(temp.path(), capabilities, Arc::clone(&script));
+    let sink = record_chat_text(&host);
     let mut req = request(temp.path(), modules(&host));
     let image = attach(&req, "shot.png", "image/png", b"\x89PNG fake");
     let log = attach(&req, "build.log", "text/plain", b"error: nope\n");
@@ -919,6 +920,10 @@ fn attachments_go_in_the_prompt_as_content_the_agent_takes() {
     req.attachments = vec![image.clone(), log.clone(), code.clone(), pdf.clone()];
     let (status, events) = run(&req);
     assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    let spans = sink.spans();
+    assert!(spans.iter().all(|s| s.fields.content.prompt.is_none()));
+    let root = only_span(&spans, Operation::Chat);
+    assert_eq!(root.fields.content.reply.as_deref(), Some("I see them."));
 
     let start = rec.start();
     assert_eq!(start.additional_dirs, [req.runtime_dir.join("attachments")]);
@@ -1293,6 +1298,7 @@ fn a_cost_reported_after_the_reply_counts_toward_the_chat() {
         turn.send(AgentEvent::message("The tests run in the background."));
         lock(&turn.rec.after_answer).push(AgentEvent::Usage(
             UsageReport::new(UsageScope::AfterTurn)
+                .with_model("claude-haiku-5-5")
                 .with_cost_micros(2_500)
                 .with_cost_is_estimate(true),
         ));
@@ -1310,15 +1316,17 @@ fn a_cost_reported_after_the_reply_counts_toward_the_chat() {
     assert_eq!(rec.closes.load(Ordering::SeqCst), 1);
     assert_eq!(usage(&events), [(120, 12_500, true, false)]);
     let spans = sink.spans();
-    let root = spans
-        .iter()
-        .find(|s| s.operation == Operation::Chat)
-        .unwrap();
+    let root = only_span(&spans, Operation::Chat);
     let late = spans
         .iter()
         .find(|s| s.operation == Operation::Usage)
         .unwrap();
     assert_eq!(late.parent_id.as_ref(), Some(&root.context.span_id));
+    assert_eq!(
+        late.fields.reported_model.as_deref(),
+        Some("claude-haiku-5-5")
+    );
+    assert_eq!(late.fields.tokens_reported, Some(false));
     assert_eq!(
         late.fields.usage.as_ref().unwrap().scope,
         UsageScope::AfterTurn
@@ -2629,6 +2637,306 @@ fn a_turn_that_changes_the_agents_settings_leaves_the_chat_a_change_to_settle() 
             .iter()
             .any(|event| matches!(event, ChatEvent::AgentSettingsChanged(_)))
     );
+}
+
+fn chat_text(prompts: bool, replies: bool) -> Capture {
+    Capture {
+        prompts,
+        replies,
+        ..Capture::default()
+    }
+}
+
+fn chat_grant(capture: Capture) -> Grant {
+    Grant {
+        traces: true,
+        metrics: false,
+        capture,
+    }
+}
+
+fn record_chat_text(host: &ModuleHost) -> Recording {
+    let capture = chat_text(true, true);
+    host.telemetry.set_capture(capture);
+    host.telemetry.record_with("chat", chat_grant(capture))
+}
+
+fn only_span(spans: &[SpanData], operation: Operation) -> &SpanData {
+    let mut matches = spans.iter().filter(|s| s.operation == operation);
+    let span = matches.next().unwrap();
+    assert!(matches.next().is_none(), "repeated {operation:?}");
+    span
+}
+
+#[test]
+fn chat_traces_intersect_prompt_and_reply_permissions_for_each_recipient() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _) = fake_host(
+        dir.path(),
+        caps(),
+        Arc::new(|turn| {
+            turn.send(AgentEvent::message("Final answer"));
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }),
+    );
+    let req = request(dir.path(), modules(&host));
+    let choices = [
+        chat_text(false, false),
+        chat_text(true, false),
+        chat_text(false, true),
+        chat_text(true, true),
+    ];
+    for capture in choices {
+        host.telemetry.set_capture(capture);
+        let sinks = choices.map(|grant| {
+            let name = format!("{}-{}", grant.prompts, grant.replies);
+            (grant, host.telemetry.record_with(&name, chat_grant(grant)))
+        });
+        assert_eq!(run(&req).0, ChatSessionStatus::Idle);
+        for (grant, sink) in sinks {
+            let prompt = (capture.prompts && grant.prompts).then_some(req.prompt.as_str());
+            let reply = (capture.replies && grant.replies).then_some("Final answer");
+            let spans = sink.spans();
+            for operation in [Operation::Chat, Operation::Prompt] {
+                let content = &only_span(&spans, operation).fields.content;
+                assert_eq!(content.prompt.as_deref(), prompt);
+                assert_eq!(content.reply.as_deref(), reply);
+            }
+            let json = serde_json::to_string(&spans).unwrap();
+            assert_eq!(json.contains(&req.prompt), prompt.is_some());
+            assert_eq!(json.contains("Final answer"), reply.is_some());
+        }
+    }
+}
+
+#[test]
+fn chat_traces_keep_recovery_and_intermediate_messages_off_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _) = fake_host(
+        dir.path(),
+        caps().with_refusal_cancels_turn(true),
+        Arc::new(|turn| {
+            if lock(&turn.rec.prompts).len() == 1 {
+                turn.send(AgentEvent::message("First attempt"));
+                turn.callbacks.request_permission(
+                    PermissionRequest::new("del", "Delete /etc/hosts", ToolKind::Delete)
+                        .with_option(PermissionOption::new(
+                            "reject",
+                            "Reject",
+                            PermissionOptionKind::RejectOnce,
+                        )),
+                );
+                return Ok(PromptOutcome::new(StopReason::Cancelled));
+            }
+            turn.send(AgentEvent::thought("Thinking"));
+            turn.send(AgentEvent::message("Looking"));
+            // ACP ends the progress message before announcing the call.
+            turn.send(AgentEvent::MessageBoundary);
+            turn.send(AgentEvent::ToolCallStarted(ToolCall::new(
+                "tool",
+                "Private file",
+                ToolKind::Read,
+            )));
+            turn.send(AgentEvent::ToolCallUpdated(
+                ToolCallUpdate::new("tool")
+                    .with_status(ToolCallStatus::Completed)
+                    .with_output_text("Tool result"),
+            ));
+            turn.send(AgentEvent::message("Final "));
+            turn.send(AgentEvent::message("answer"));
+            lock(&turn.rec.after_answer).push(AgentEvent::Usage(
+                UsageReport::new(UsageScope::AfterTurn).with_output_tokens(3),
+            ));
+            Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(
+                UsageReport::default()
+                    .with_model("claude-opus-5-5")
+                    .with_input_tokens(20)
+                    .with_cost_micros(50)
+                    .with_cost_is_estimate(true),
+            ))
+        }),
+    );
+    let sink = record_chat_text(&host);
+    let mut req = request(dir.path(), modules(&host));
+    req.model = Some("claude-opus-5-5-private".into());
+    assert_eq!(run(&req).0, ChatSessionStatus::Idle);
+    let spans = sink.spans();
+    let root = only_span(&spans, Operation::Chat);
+    assert_eq!(
+        root.fields.content.prompt.as_deref(),
+        Some(req.prompt.as_str())
+    );
+    assert_eq!(root.fields.content.reply.as_deref(), Some("Final answer"));
+    assert!(root.fields.usage.is_none());
+    let attempts: Vec<_> = spans
+        .iter()
+        .filter(|s| s.operation == Operation::Prompt)
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        attempts[0].fields.content.reply.as_deref(),
+        Some("First attempt")
+    );
+    assert!(
+        attempts[1]
+            .fields
+            .content
+            .prompt
+            .as_ref()
+            .unwrap()
+            .contains("Bruk refused")
+    );
+    let turn = only_span(&spans, Operation::Turn);
+    let late = only_span(&spans, Operation::Usage);
+    assert_eq!(turn.fields.usage.as_ref().unwrap().total_tokens(), 20);
+    assert_eq!(late.fields.usage.as_ref().unwrap().total_tokens(), 3);
+    assert_eq!(spans.iter().filter(|s| s.fields.usage.is_some()).count(), 2);
+    assert_eq!(
+        turn.fields.reported_model.as_deref(),
+        Some("claude-opus-5-5")
+    );
+    assert!(
+        !serde_json::to_string(&spans)
+            .unwrap()
+            .contains("claude-opus-5-5-private")
+    );
+}
+
+#[test]
+fn chat_traces_redact_before_truncating_root_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _) = fake_host(
+        dir.path(),
+        caps(),
+        Arc::new(|turn| {
+            turn.send(AgentEvent::message("Answer CANARY_"));
+            turn.send(AgentEvent::warning("Still working"));
+            turn.send(AgentEvent::message("VALUE"));
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }),
+    );
+    let redactor = Arc::new(factory_secrets::SecretRedactor::from_raw_pairs([(
+        "KEY".into(),
+        "CANARY_VALUE".into(),
+    )]));
+    host.set_app_redactor(Some(redactor.clone()));
+    let sink = record_chat_text(&host);
+    let mut req = request(dir.path(), modules(&host));
+    req.prompt = format!("{}CANARY_VALUE", "a".repeat(4090));
+    assert_eq!(run(&req).0, ChatSessionStatus::Idle);
+    let spans = sink.spans();
+    let content = &only_span(&spans, Operation::Chat).fields.content;
+    let expected = redactor.redact(&req.prompt);
+    assert_eq!(
+        content.prompt.as_deref(),
+        Some(&expected[..expected.floor_char_boundary(4096)])
+    );
+    assert_eq!(
+        content.reply.as_ref().unwrap(),
+        &redactor.redact("Answer CANARY_VALUE")
+    );
+    assert_eq!(
+        content.reply,
+        only_span(&spans, Operation::Prompt).fields.content.reply
+    );
+    let json = serde_json::to_string(&spans).unwrap();
+    assert!(!json.contains("CANARY") && !json.contains("VALUE"));
+}
+
+#[test]
+fn chat_traces_redact_across_steering_and_tool_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _) = fake_host(
+        dir.path(),
+        caps().with_steering(true),
+        Arc::new(|turn| {
+            turn.send(AgentEvent::message("Progress"));
+            turn.send(AgentEvent::MessageBoundary);
+            turn.send(AgentEvent::message("Answer CAN"));
+            assert_eq!(
+                turn.wait_for_steering(Duration::from_secs(10)),
+                ["Continue"]
+            );
+            turn.send(AgentEvent::message("ARY_"));
+            // A module can interleave a call without ending the message.
+            turn.send(AgentEvent::ToolCallStarted(ToolCall::new(
+                "t",
+                "Read",
+                ToolKind::Read,
+            )));
+            turn.send(AgentEvent::message("VALUE"));
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }),
+    );
+    host.set_app_redactor(Some(Arc::new(
+        factory_secrets::SecretRedactor::from_raw_pairs([("KEY".into(), "CANARY_VALUE".into())]),
+    )));
+    let sink = record_chat_text(&host);
+    let (_, events) = run_spawned(request(dir.path(), modules(&host)), |control, event| {
+        if matches!(event, ChatEvent::AssistantDelta { text } if text == "Answer CAN") {
+            assert!(control.push_message("Continue"));
+        }
+    });
+    assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
+    let spans = sink.spans();
+    assert_eq!(
+        only_span(&spans, Operation::Steering).outcome,
+        Outcome::Success
+    );
+    let root = only_span(&spans, Operation::Chat);
+    assert_eq!(
+        root.fields.content.reply.as_deref(),
+        Some("Answer [secret:KEY]")
+    );
+}
+
+#[test]
+fn chat_traces_only_export_a_deferred_prompt_when_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, rec) = fake_host(
+        dir.path(),
+        caps(),
+        Arc::new(|turn| {
+            turn.send(AgentEvent::message("Sent once"));
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }),
+    );
+    let sink = record_chat_text(&host);
+    let req = request(dir.path(), modules(&host));
+    let control = ChatTurnControl::new();
+    control.pause();
+    let (tx, _rx) = mpsc::channel();
+    assert_eq!(
+        execute_chat_turn_blocking(&req, &control, &tx),
+        ChatSessionStatus::Idle
+    );
+    let paused = control.paused_turn();
+    assert!(matches!(paused, Some(crate::PausedChatTurn::Unsent)));
+    assert!(lock(&rec.prompts).is_empty());
+    let spans = sink.spans();
+    assert!(spans.iter().all(|s| s.operation != Operation::Prompt));
+    assert_eq!(
+        only_span(&spans, Operation::Chat).fields.content,
+        Default::default()
+    );
+
+    let prompt = req.prompt.clone();
+    let (_, events) = crate::spawn_chat_turn_from(req, paused);
+    assert_eq!(
+        finished(&events.into_iter().collect::<Vec<_>>()),
+        (ChatSessionStatus::Idle, None)
+    );
+    assert_eq!(lock(&rec.prompts).len(), 1);
+    let spans = sink.spans();
+    let attempt = only_span(&spans, Operation::Prompt);
+    let roots: Vec<_> = spans
+        .iter()
+        .filter(|s| s.operation == Operation::Chat)
+        .collect();
+    assert_eq!(roots.len(), 2);
+    assert_eq!(roots[1].context.trace_id, attempt.context.trace_id);
+    assert_eq!(roots[1].fields.content.prompt.as_ref(), Some(&prompt));
+    assert_eq!(roots[1].fields.content.reply.as_deref(), Some("Sent once"));
 }
 
 #[test]

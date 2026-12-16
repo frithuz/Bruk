@@ -102,6 +102,18 @@ checks IDs, parents, levels, observation types, total tokens and prices
 through the observations API. The fixture uses synthetic clock offsets,
 models and IDs. No agent or model request runs.
 
+Run `python3 verify_module.py --chat --port 34554` to check two synthetic
+Claude turns with prompt and reply text enabled. The replay sends the
+attempts and agent turns first, then the completed roots. It checks the
+stored input and output, session and trace IDs, token totals and estimate
+metadata. Omit `--port` to print the payload without sending it.
+
+On 16 December 2026 the Langfuse 4.98.0 viewer showed each question and
+answer on the `chat.turn` Preview tab. The session grouped two distinct
+trace IDs. The observations API confirmed that only the two `agent.turn`
+observations counted toward the 89,868 tokens (57,168 and 32,700).
+Both estimates appeared in metadata and reported cost stayed empty.
+
 On 14 December 2026 Langfuse 4.98.0 accepted all 31 distinct observations.
 The signed-in viewer and the API agreed on the following results.
 

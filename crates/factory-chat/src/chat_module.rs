@@ -735,6 +735,23 @@ impl ChildChatLog {
     }
 }
 
+/// A notice or steering message may split the display in the middle of a
+/// secret. Only a complete lead message can go through telemetry redaction.
+#[derive(Default)]
+struct TraceReply {
+    current: String,
+    last: Option<String>,
+}
+
+impl TraceReply {
+    fn boundary(&mut self) {
+        let message = std::mem::take(&mut self.current);
+        if !message.trim().is_empty() {
+            self.last = Some(message);
+        }
+    }
+}
+
 /// Turns a session's events, already redacted by the host, into the chat's events.
 struct TurnTranscript<'a> {
     chat_id: &'a str,
@@ -746,6 +763,7 @@ struct TurnTranscript<'a> {
     model: Option<String>,
     /// The reply block shown so far.
     message: String,
+    trace_reply: Option<TraceReply>,
     /// The reasoning block so far, shown once complete.
     thought: String,
     tools: Vec<RunningTool>,
@@ -778,6 +796,7 @@ impl<'a> TurnTranscript<'a> {
             mcp,
             model,
             message: String::new(),
+            trace_reply: None,
             thought: String::new(),
             tools: Vec::new(),
             mcp_failures: McpFailureTracker::default(),
@@ -964,11 +983,19 @@ impl<'a> TurnTranscript<'a> {
         match event {
             AgentEvent::MessageChunk { text } => {
                 if !text.is_empty() {
+                    if let Some(reply) = &mut self.trace_reply {
+                        reply.current.push_str(&text);
+                    }
                     self.message.push_str(&text);
                     self.send(ChatEvent::AssistantDelta { text });
                 }
             }
-            AgentEvent::MessageBoundary => self.close_message(),
+            AgentEvent::MessageBoundary => {
+                if let Some(reply) = &mut self.trace_reply {
+                    reply.boundary();
+                }
+                self.close_message();
+            }
             AgentEvent::ThoughtChunk { text } => self.thought.push_str(&text),
             AgentEvent::ThoughtBoundary => self.close_thought(),
             AgentEvent::ToolCallStarted(call) => {
@@ -1544,6 +1571,12 @@ pub(crate) fn run_module_turn(
     let worker_cancel = turn_cancel.clone();
     let pause = control.pause_signal().clone();
     let prompt = (!continuing).then(|| prompt_request(request, &capabilities.prompt));
+    let trace_prompt = prompt.as_ref().and_then(|p| session.trace_prompt(trace, p));
+    // Start after session open so replayed history cannot become the reply.
+    transcript.trace_reply = trace
+        .context()
+        .captures(|c| c.replies)
+        .then(TraceReply::default);
     let spawned = std::thread::Builder::new()
         .name("bruk-chat-turn".to_owned())
         .spawn(move || {
@@ -1687,6 +1720,14 @@ pub(crate) fn run_module_turn(
     // turn ended, or before this thread saw it.
     let child_signed_out = signed_out_child().filter(|_| !stopped);
     transcript.close_blocks();
+    // A pause can fence the first attempt while the session opens. Only the
+    // resumed turn sends that message and owns its preview.
+    let reply = transcript.trace_reply.take().and_then(|reply| reply.last);
+    if !matches!(&result, Some(Ok(outcome)) if outcome.deferred) {
+        let content = &mut trace.fields().content;
+        content.prompt = trace_prompt;
+        content.reply = reply;
+    }
     session.close();
     // What the agent reported before its session closed still counts: what it used after its
     // answer, such as Claude's own work once the turn was over.
@@ -1836,6 +1877,7 @@ pub(crate) fn run_module_turn(
     for delta in &transcript.after_turn {
         let mut usage = trace.child(Operation::Usage);
         usage.fields().source = Some(Source::Module);
+        usage.fields().reported_model = delta.model.clone();
         usage.fields().tokens_reported = Some(delta.total_tokens() > 0);
         usage.fields().usage = Some(delta.clone());
         usage.finish(Outcome::Success);

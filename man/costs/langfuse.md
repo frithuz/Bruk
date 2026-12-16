@@ -169,6 +169,13 @@ hold and resume. A chat opens a session containing its exported turns.
 Sign in to the matching project in your browser. A newly accepted batch
 can take a few seconds to appear.
 
+To preview a conversation, allow **Chats** and choose **Prompt text**,
+**Reply text** or both under capture and for Langfuse. Each `chat.turn`
+shows the approved parts of the original message and the lead agent's
+last reply. Bruk omits prompts with attachments. Expand `agent.turn`
+to inspect individual `agent.prompt` attempts, including retries.
+With both text options off, the previews stay empty.
+
 **No Langfuse trace yet** can mean the work predates approval, delivery
 is still pending or the project changed. Use **Refresh** in OpenTelemetry
 to check delivery. Bruk remembers up to 4,096 recent trace and session
@@ -198,8 +205,9 @@ generation. A late batch can fill in previously missing ancestors.
 Check [provider coverage](opentelemetry.md#provider-coverage) before
 expecting native requests. Antigravity has no native tracing.
 
-An unknown price stays unknown in Bruk. An estimate is marked
-`cost_source = estimate` in metadata. A price calculated from a viewer's
+An unknown price stays unknown in Bruk. Look for `estimated_cost_usd`
+and `cost_source = estimate` in the usage observation's metadata.
+Bruk leaves the reported cost empty for estimates. A price calculated from a viewer's
 rate table is separate from [Bruk's totals](README.md#tokens-and-cost).
 If you query raw observations, count each trace ID and observation ID
 pair once. A repeated upload can appear twice in query results.

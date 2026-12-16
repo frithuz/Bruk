@@ -111,13 +111,18 @@ impl SessionTrace {
     }
 }
 
-pub(super) fn capture_prompt(span: &mut Span, request: &PromptRequest, callbacks: &HostCallbacks) {
-    if request.content.len() == 1
-        && span.context().captures(|c| c.prompts)
-        && let Some(PromptContent::Text { text }) = request.content.first()
-    {
-        // Attachments, copied files and system instructions are never prompt text.
-        span.fields().content.prompt = Some(lock(&callbacks.state).redactor.text(text));
+impl HostSession {
+    /// Apply the same plain-text and session redaction rules to the original
+    /// chat request and each individual prompt attempt.
+    pub fn trace_prompt(&self, span: &Span, request: &PromptRequest) -> Option<String> {
+        if let [PromptContent::Text { text }] = request.content.as_slice()
+            && !self.inner.trace.private_artifacts
+            && span.context().captures(|c| c.prompts)
+        {
+            Some(lock(&self.inner.callbacks.state).redactor.text(text))
+        } else {
+            None
+        }
     }
 }
 

@@ -1885,7 +1885,7 @@ impl HostSession {
             let mut attempt = operation.child(Operation::Prompt);
             attempt.fields().attempt = Some(outcome.recovery_prompts + 1);
             if let Some(request) = &request {
-                observation::capture_prompt(&mut attempt, request, &inner.callbacks);
+                attempt.fields().content.prompt = self.trace_prompt(&attempt, request);
             }
             inner.callbacks.begin_turn(attempt.context());
             if let Some(handler) = &inner.callbacks.bruk_handler {
