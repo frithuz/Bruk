@@ -137,7 +137,22 @@ impl Chats {
                 .map(|request| (chat_id, request));
         }
 
-        let provider = self.new_chat_provider(core, settings)?;
+        let agent = self.chat_new_agent.clone();
+        let resolved = if let Some(reference) = agent.as_deref() {
+            let catalog = workflows
+                .catalogs
+                .get(&project.name)
+                .cloned()
+                .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
+            Some(
+                catalog
+                    .resolve_agent(reference)
+                    .map_err(|err| ChatSendRefusal::NotStarted(err.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let provider = self.new_chat_provider(core, settings, resolved.as_ref())?;
         let seq = chat_registry()
             .lock()
             .map(|mut reg| {
@@ -155,23 +170,6 @@ impl Chats {
             attachment_sources,
         )
         .map_err(ChatSendRefusal::Attachment)?;
-        let agent = self.chat_new_agent.clone();
-        let agent_name = if let Some(reference) = agent.as_deref() {
-            let catalog = workflows
-                .catalogs
-                .get(&project.name)
-                .cloned()
-                .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
-            let agent = catalog
-                .resolve_agent(reference)
-                .map_err(|err| ChatSendRefusal::NotStarted(err.to_string()))?;
-            if agent.provider.as_ref().is_some_and(|p| *p != provider) {
-                return Err(ChatSendRefusal::NotStarted("This agent now uses a different provider. Select the agent again and review its account.".to_owned()));
-            }
-            Some(agent.name)
-        } else {
-            None
-        };
         let account = self.new_account(core, settings).ok_or_else(|| {
             ChatSendRefusal::NotStarted("Choose an account for this chat.".to_owned())
         })?;
@@ -181,7 +179,7 @@ impl Chats {
             project.name.clone(),
             provider,
             agent,
-            agent_name,
+            resolved.map(|agent| agent.name),
             self.resolved_chat_new_sandbox(core, settings),
             now,
         );
@@ -708,6 +706,7 @@ fn start_turn(
             })
         }
     });
+    let turn_account = request.account.clone();
     let (control, rx) = spawn_chat_turn_from(request, saved);
     if let Ok(mut reg) = chat_registry().lock() {
         reg.active.insert(chat_id.clone(), control.clone());
@@ -891,9 +890,12 @@ fn start_turn(
                 // at once, which freezes this chat and the others with it and holds back the
                 // workflows that need it, and is checked again. Runs already going stop for it
                 // only once that check confirms it (BRUK-125).
-                if batch
-                    .iter()
-                    .any(|event| matches!(event, ChatEvent::AgentSignedOut))
+                // A local permission change also stops the provider with an
+                // auth error. It says nothing about this login elsewhere.
+                if turn_account.as_ref().is_none_or(|a| a.check().is_ok())
+                    && batch
+                        .iter()
+                        .any(|event| matches!(event, ChatEvent::AgentSignedOut))
                 {
                     let provider = chats().with_untracked(|chats| {
                         chats

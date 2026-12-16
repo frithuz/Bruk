@@ -200,7 +200,7 @@ impl Chats {
             .active_chat_id(core)
             .and_then(|id| self.chat_sessions.get(id))
         else {
-            return self.new_chat_provider(core, settings).err();
+            return self.new_chat_provider(core, settings, None).err();
         };
         if !chat.is_running() {
             return self.turn_refusal(core, settings, chat);
@@ -220,22 +220,35 @@ impl Chats {
         &self,
         core: &Core,
         settings: &ProjectSettingsState,
+        agent: Option<&factory_workflows::ResolvedAgent>,
     ) -> Result<AgentProviderId, ChatSendRefusal> {
         let provider = self
             .resolved_chat_new_provider(core, settings)
             .ok_or_else(|| ChatSendRefusal::NoAgent(core.unavailable_chat_agents()))?;
-        let model = self.resolved_chat_new_model(core, settings);
+        if agent
+            .and_then(|a| a.provider.as_ref())
+            .is_some_and(|p| *p != provider)
+        {
+            return Err(ChatSendRefusal::NotStarted("This agent now uses a different provider. Select the agent again and review its account.".to_owned()));
+        }
+        // The agent is resolved at Send. Until then only apply the project's
+        // model when there is no agent that might override it.
+        let project = settings.selected_project_settings(core);
+        let picked = self.resolved_chat_new_model(core, settings);
+        let model = picked
+            .as_deref()
+            .or_else(|| agent?.model.as_deref().filter(|m| !m.trim().is_empty()))
+            .or_else(|| {
+                project
+                    .filter(|_| agent.is_some() || self.chat_new_agent.is_none())
+                    .map(|s| s.model_override.as_str())
+            });
         let Some(id) = self.new_account_id(core, settings, &provider) else {
             return Err(ChatSendRefusal::NewChatLocked(ChatLock::Frozen(
                 FrozenChat::NotAdded(provider),
             )));
         };
-        if let Some(lock) = core.locked_chat_account(
-            &provider,
-            &id,
-            model.as_deref(),
-            settings.selected_project_settings(core),
-        ) {
+        if let Some(lock) = core.locked_chat_account(&provider, &id, model, project) {
             return Err(ChatSendRefusal::NewChatLocked(lock));
         }
         Ok(provider)

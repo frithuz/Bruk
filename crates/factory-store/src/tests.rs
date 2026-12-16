@@ -2093,6 +2093,29 @@ fn a_chat_uses_only_its_permitted_accounts_models_and_effort() {
     assert_eq!(crate::chat_new_account(), Some(work.clone()));
     assert_eq!(crate::chat_model_options()[0].0, "work-only");
     assert_eq!(crate::chat_effort_options()[0].0, "high");
+    update_app_state(|s| {
+        s.settings
+            .project_settings
+            .get_mut("web")
+            .unwrap()
+            .model_override = "home-only".into();
+    });
+    assert!(matches!(
+        crate::chat_send_blocked(),
+        Some(ChatSendRefusal::NewChatLocked(ChatLock::Frozen(
+            FrozenChat::ModelGone { .. }
+        )))
+    ));
+    crate::set_chat_new_model(Some("work-only".to_owned()));
+    assert_eq!(crate::chat_send_blocked(), None);
+    update_app_state(|s| {
+        s.settings
+            .project_settings
+            .get_mut("web")
+            .unwrap()
+            .model_override
+            .clear();
+    });
     crate::set_chat_new_model(Some("home-only".to_owned()));
     assert!(matches!(
         crate::chat_send_blocked(),
