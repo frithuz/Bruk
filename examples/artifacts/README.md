@@ -59,3 +59,9 @@ This scenario uses canned test cases and a simulated transient failure. It edits
 code, performs no independent validation of the suggestions and opens no pull request.
 See the manual for [authoring](../../man/workflows/artifact-cycle.md) and
 [reviewing](../../man/workflows/reviewing-artifacts.md) the example.
+
+To send only the approved second plan and the passing report, run the
+[packaged archive example](../native-module/archive/README.md#verify-both-exporters-in-packaged-bruk-dev).
+It compares the offline package with an independent module and Langfuse using
+disposable loopback receivers. For analysis without files, see the
+[Collector queries](../workflow-events/queries/README.md).

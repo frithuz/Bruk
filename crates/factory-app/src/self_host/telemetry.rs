@@ -85,18 +85,19 @@ impl AgentSession for Peer {
     }
 }
 
-fn install(host: &Arc<ModuleHost>, root: &Path, peer: u16, collector: u16) -> Check {
-    let package = root.join(ID);
-    let executable = package.join("bin/relay");
+pub(super) fn install_bridge(
+    host: &Arc<ModuleHost>,
+    root: &Path,
+    peer: u16,
+    entry: &str,
+    manifest: &str,
+) -> Check {
+    let package = root.join("sdk-example");
+    let executable = package.join("bin").join(entry);
     // The desktop installs a fixed stdio bridge, never an executable supplied
     // on stdin. The launcher's unmodified SDK example handles every RPC.
     fs::create_dir_all(package.join("bin"))
-        .and_then(|()| {
-            fs::write(
-                package.join("module.json"),
-                include_str!("../../../../examples/native-module/relay/module.json"),
-            )
-        })
+        .and_then(|()| fs::write(package.join("module.json"), manifest))
         .and_then(|()| {
             fs::write(
                 &executable,
@@ -114,6 +115,10 @@ fn install(host: &Arc<ModuleHost>, root: &Path, peer: u16, collector: u16) -> Ch
             .map_err(|_| "relay review")?,
     )
     .map_err(|_| "relay approval")?;
+    register_bridge(host)
+}
+
+pub(super) fn register_bridge(host: &Arc<ModuleHost>) -> Check {
     let (tx, rx) = mpsc::channel();
     host.rescan_native(move || {
         let _ = tx.send(());
@@ -121,6 +126,17 @@ fn install(host: &Arc<ModuleHost>, root: &Path, peer: u16, collector: u16) -> Ch
     for _ in 0..2 {
         rx.recv_timeout(LIMIT).map_err(|_| "relay registration")?;
     }
+    Ok(())
+}
+
+fn install(host: &Arc<ModuleHost>, root: &Path, peer: u16, collector: u16) -> Check {
+    install_bridge(
+        host,
+        root,
+        peer,
+        "relay",
+        include_str!("../../../../examples/native-module/relay/module.json"),
+    )?;
     host.save_module_settings(
         ID,
         &[("port".into(), json!(collector.to_string()))]

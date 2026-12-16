@@ -37,6 +37,15 @@ class NativeSdk(unittest.TestCase):
                 "--scenario", str(EXAMPLE / "relay/scenario.json"),
             ], cwd=ROOT, check=True, timeout=60)
 
+    def test_archive_protocol(self):
+        with tempfile.TemporaryDirectory() as out:
+            subprocess.run([
+                "python3", str(EXAMPLE / "package.py"), "--example", "archive", out,
+            ], cwd=EXAMPLE, check=True, timeout=300)
+            subprocess.run([
+                "python3", str(EXAMPLE / "archive/check.py"), str(Path(out) / "acme.archive"),
+            ], cwd=ROOT, check=True, timeout=90)
+
     def test_standalone(self):
         self.assertEqual(Path(self.metadata["workspace_root"]), EXAMPLE)
         bruk = [p["name"] for p in self.metadata["packages"] if p["name"].startswith("factory-")]

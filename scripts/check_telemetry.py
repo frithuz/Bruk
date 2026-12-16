@@ -58,12 +58,12 @@ def receiver(mode, records):
 
 
 @contextmanager
-def example(binary, cwd, timeout):
+def example(binary, cwd, timeout, connections=1, frames=None):
     # Run the standalone SDK executable outside the app's private HOME.
     # Its stdin and stdout connect to the package's fixed loopback bridge.
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
+        listener.listen(connections)
         listener.settimeout(timeout)
         def serve():
             try:
@@ -72,14 +72,32 @@ def example(binary, cwd, timeout):
                 return
             with connection:
                 connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                subprocess.run([binary], stdin=connection, stdout=connection,
-                               stderr=subprocess.DEVNULL, env={"HOME": str(cwd)},
-                               cwd=cwd, timeout=timeout)
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
+                params = dict(stdout=connection, stderr=subprocess.DEVNULL, env={"HOME": str(cwd)}, cwd=cwd)
+                if frames is None:
+                    subprocess.run([binary], stdin=connection, timeout=timeout, **params)
+                    return
+                # Observe requests and callback results, including every
+                # reader chunk delivered to the SDK before HTTP publication.
+                connection.settimeout(timeout)
+                with subprocess.Popen([binary], stdin=subprocess.PIPE, **params) as child:
+                    try:
+                        with connection.makefile("rb") as stream:
+                            for line in stream:
+                                frames.append(json.loads(line))
+                                child.stdin.write(line)
+                                child.stdin.flush()
+                        child.stdin.close()
+                        child.wait(timeout=3)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+        workers = [threading.Thread(target=serve, daemon=True) for _ in range(connections)]
+        for thread in workers:
+            thread.start()
         yield listener.getsockname()[1]
-        thread.join(3)
-        require(not thread.is_alive(), "relay failed to stop")
+        for thread in workers:
+            thread.join(3)
+            require(not thread.is_alive(), "SDK example failed to stop")
 
 
 def exercise(root, exe, launch, timeout):

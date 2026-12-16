@@ -158,7 +158,7 @@ impl AgentSession for Turn {
     }
 }
 
-fn press(app: &mut Headless, target: &'static str) -> Check {
+pub(super) fn press(app: &mut Headless, target: &'static str) -> Check {
     app.wait_for_within(target, LIMIT)
         .and_then(|()| app.press(target))
         .map_err(|_| target)
@@ -194,11 +194,15 @@ pub(super) fn exercise(
     launch: &Launch,
     mut desktop: Desktop,
     probe: Option<&workflow_events::Probe>,
+    archive: Option<&archive::Probe>,
 ) -> Check {
     let profile = launch.profile().ok_or("missing profile")?;
     let home = profile.home();
     let open = || ProjectDatabase::open_profile(profile).map_err(|_| "open");
     let restart = || {
+        if let Some(archive) = archive {
+            return archive.restart(launch);
+        }
         let agents = probe
             .map(|p| Agents::for_collector(p.recorder.clone(), false))
             .unwrap_or_default();
@@ -314,6 +318,9 @@ pub(super) fn exercise(
     if let Some(probe) = probe {
         probe.finished(&mut desktop, &db, &run)?;
     }
+    if let Some(archive) = archive {
+        archive.publish(&mut desktop, &db, &run)?;
+    }
     drop(desktop);
     if worktree.exists() {
         return Err("worktree cleanup");
@@ -323,7 +330,11 @@ pub(super) fn exercise(
     }
     drop(db);
     let mut history = restart()?;
-    verify(&mut history.app, &open()?, &run)
+    let db = open()?;
+    if let Some(archive) = archive {
+        archive.recover(&mut history, &db)?;
+    }
+    verify(&mut history.app, &db, &run, archive.is_some())
 }
 
 // Bind the example's short labels to opaque IDs by producer and attempt.
@@ -402,7 +413,7 @@ fn check_attempts(
     Ok(())
 }
 
-fn verify(app: &mut Headless, db: &ProjectDatabase, run: &str) -> Check {
+fn verify(app: &mut Headless, db: &ProjectDatabase, run: &str, export: bool) -> Check {
     let record = db
         .get_workflow_run_by_id(run)
         .map_err(|_| "read run")?
@@ -472,6 +483,9 @@ fn verify(app: &mut Headless, db: &ProjectDatabase, run: &str) -> Check {
         "role:button[Preview plan · v2]",
         "text:/PRIVATE-approved/",
     )?;
+    if export {
+        archive::offline(app, db.profile().ok_or("profile")?.home().root(), &versions)?;
+    }
     if db.sweep_artifacts(cutoff).map_err(|_| "expiry")? != versions.len() {
         return Err("expiry count");
     }
@@ -527,7 +541,7 @@ mod tests {
     fn artifact_cycle_survives_restart_and_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let (launch, desktop) = setup(dir.path(), Agents::default());
-        exercise(&launch, desktop, None).unwrap();
+        exercise(&launch, desktop, None, None).unwrap();
     }
 
     #[test]

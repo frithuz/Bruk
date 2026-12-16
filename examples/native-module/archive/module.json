@@ -1,0 +1,21 @@
+{
+  "entrypoint": "bin/archive",
+  "protocol": {"major": 1, "minor": 0},
+  "features": ["artifact.export.v1"],
+  "required_features": ["artifact.export.v1"],
+  "manifest": {
+    "id": "acme.archive",
+    "name": "Local file archive",
+    "version": "1.2.0",
+    "api_version": {"major": 0, "minor": 8},
+    "contributions": {
+      "settings_pane": true,
+      "artifact_exporter": {"version": 1, "contents": true}
+    },
+    "capabilities": [
+      {"kind": "artifact_export"},
+      {"kind": "settings"},
+      {"kind": "network", "hosts": ["127.0.0.1"]}
+    ]
+  }
+}

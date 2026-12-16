@@ -94,6 +94,14 @@ reference was recorded. The manifest omits answers and original filenames.
 | `expired` | Local retention retired the bytes. |
 | `unavailable` | Bruk could not read or verify this version. |
 
+To compare with a module delivery, match the package's `version_id`,
+`byte_count` and `sha256` to the archive's inventory. A delivery ID identifies
+a send to one destination. A version ID identifies the file across exports.
+For a [Langfuse S3 archive](../costs/langfuse.md#publish-artifacts-to-s3),
+check the manifest's `artifact` fields and require `verified` coverage before
+using the object. The [local exporter example](../../examples/native-module/archive/README.md)
+checks both destinations against the same package.
+
 Only originals are included. For all omissions, `file` and `representation`
 are null. A checksum match shows that bytes agree with the manifest. Anyone
 able to replace the package can replace its checksums too. Use independent

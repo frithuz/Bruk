@@ -49,7 +49,8 @@ def digest(paths, root):
 
 
 def source_digest():
-    inputs = [ROOT / name for name in ("examples/native-module/relay/module.json", "build-channel", "channels.json", "nsh.json",
+    inputs = [ROOT / name for name in ("examples/native-module/relay/module.json",
+              "examples/native-module/archive/module.json", "build-channel", "channels.json", "nsh.json",
               "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml",
               "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml")]
     for folder in ("crates", "assets", "man", "examples/artifacts"):
@@ -154,9 +155,11 @@ def event(child, deadline, token, name, home, links=False, receiver=False):
     if (message["event"], message["channel"], message["token"], message["pid"]) != (
             name, "dev", token, child.pid):
         raise ValueError(f"wrong {name} event identity")
-    expected = ["fixture.offline"] + (["bruk.langfuse"] if links else [])
+    expected = ["fixture.offline"]
     if receiver:
         expected.append("fixture.receiver")
+    if links:
+        expected.append("bruk.langfuse")
     profile = Path(message["profile"])
     sessions = home / "Library/Application Support" / channel.CHANNELS["dev"]["name"] / "Sessions"
     if (profile.parent != sessions or profile.resolve() != profile
@@ -191,7 +194,8 @@ def check_module_exit(profile):
         time.sleep(0.05)
 
 
-def launch(exe, home, timeout, modules=False, links=False, probe=None, artifacts=False, workflow_events=None):
+def launch(exe, home, timeout, modules=False, links=False, probe=None, artifacts=False,
+           workflow_events=None, archive=None):
     token = secrets.token_hex(16)
     work = home / "tmp"
     work.mkdir(parents=True)
@@ -208,19 +212,22 @@ def launch(exe, home, timeout, modules=False, links=False, probe=None, artifacts
         policy = "(version 1) (allow default) (deny network* (local ip) (remote ip))"
         args = ["/usr/bin/sandbox-exec", "-p", policy, *args, "--artifacts"]
     viewer = probe and probe.startswith("viewer ")
-    if workflow_events:
+    if archive:
+        args.append("--archive")
+    elif workflow_events:
         args.append("--document-events" if workflow_events.startswith("document ") else "--workflow-events")
     elif probe:
         args.append("--telemetry-viewer" if viewer else "--telemetry")
+    services = (bool(links or viewer or archive), bool(workflow_events or archive))
     with owned_process(args, cwd=home, env=env,
                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                        stderr=subprocess.DEVNULL) as child:
-        profile = event(child, deadline, token, "ready", home, links or viewer, bool(workflow_events))
-        options = workflow_events or probe or ("modules" if modules else "")
+        profile = event(child, deadline, token, "ready", home, *services)
+        options = archive or workflow_events or probe or ("modules" if modules else "")
         ack = token + (" " + options if options else "")
         child.stdin.write((ack + "\n").encode())
         child.stdin.flush()
-        if event(child, deadline, token, "complete", home, links or viewer, bool(workflow_events)) != profile:
+        if event(child, deadline, token, "complete", home, *services) != profile:
             raise ValueError("profile changed during run")
         if child.wait(timeout=max(0, deadline - time.monotonic())):
             raise ValueError("Dev shutdown failed")

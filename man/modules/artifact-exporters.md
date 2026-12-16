@@ -9,6 +9,16 @@ copy. Automatic delivery starts off. Neither installing the module nor enabling
 your module settings. Only the user can approve individual or automatic
 delivery for the selected project and destination.
 
+## Try the standalone exporter
+
+Run [Local file archive](../../examples/native-module/archive/README.md)
+with a disposable HTTP receiver. The [Rust example](../../examples/native-module/examples/archive.rs)
+reads its own port setting and streams a version in chunks through the SDK.
+It works with Langfuse off and needs no changes to Bruk or the workflow.
+The [protocol checks](../../examples/native-module/archive/check.py) run
+without a receiver. Use the packaged exercise to compare both exporters
+against the same [portable manifest](../workflows/exporting-artifacts.md#read-the-manifest).
+
 ## Register the exporter
 
 Use module API 0.8 and [protocol 1.0](protocol.md). Include
@@ -37,7 +47,12 @@ must accept inventory without file access. In Rust, request
 `Capability::ArtifactExport`, use `ModuleManifest::with_artifact_exporter`
 and return your [handler](../../crates/factory-module-api/src/artifact.rs)
 from `Module::artifact_exporter`. Leave the method at its default for
-modules without this contribution.
+modules without this contribution. Bruk and the executable must agree on
+the protocol major and negotiate the lower minor. The host must support
+your requested module API and every required feature. If initialization
+fails, check those versions and compare the packaged feature lists and
+contribution with the executable's registration. Run the
+[conformance check](testing.md) again before granting access.
 
 Configure the service in your [settings pane](settings-panes.md). Use the
 [host services](host-services.md) for secret selection and network access.

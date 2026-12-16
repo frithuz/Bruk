@@ -29,9 +29,9 @@ assert not any(key in os.environ for key in ("BRUK_HOME", "CODEX_HOME", "NSH_APP
 assert sys.argv[1] == "--self-host"
 profile = Path.home() / "Library/Application Support/Bruk Dev/Sessions" / str(uuid.uuid4())
 profile.mkdir(parents=True)
-def send(kind, token=sys.argv[2]):
+def send(kind, token=sys.argv[2], modules=None):
     print(json.dumps(dict(event=kind, channel="dev", token=token, pid=os.getpid(),
-        db=str(profile / "bruk.db"), modules=["fixture.offline"], profile=str(profile),
+        db=str(profile / "bruk.db"), modules=modules or ["fixture.offline"], profile=str(profile),
         secrets="memory")), flush=True)
 """ + body)
         self.exe.chmod(0o755)
@@ -65,6 +65,22 @@ assert input() == sys.argv[2]
 send("complete")
 """)
         self.assertEqual(launcher.launch(self.exe, self.home, 10, artifacts=True)["artifacts"], "passed")
+
+    def test_archive_key_only_crosses_private_handshake_for_expected_services(self):
+        options = "both 1 2 3 4 5 " + "a" * 32
+        self.fixture("""
+assert sys.argv[3:] == ["--archive"]
+assert "a" * 32 not in str(os.environ)
+services = ["fixture.offline", "fixture.receiver", "bruk.langfuse"]
+send("ready", modules=services)
+assert input() == sys.argv[2] + " both 1 2 3 4 5 " + "a" * 32
+send("complete", modules=services)
+""")
+        result = launcher.launch(self.exe, self.home, 10, archive=options)
+        self.assertEqual(result["result"], "succeeded")
+        self.fixture('send("ready")')
+        with self.assertRaisesRegex(ValueError, "unexpected ready"):
+            launcher.launch(self.exe, self.home.parent / "other", 10, archive=options)
 
     def test_module_checks_require_traces_and_no_remaining_children(self):
         self.fixture("""

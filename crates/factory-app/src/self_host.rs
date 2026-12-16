@@ -1,6 +1,7 @@
 //! Dev-only smoke test. Mount the actual desktop root on a headless Native Shell engine.
 //! The launcher owns stdin and the temporary HOME. No path, command or workflow is taken
 //! from the caller or a saved project.
+mod archive;
 mod artifacts;
 mod contributions;
 mod lifecycle;
@@ -286,11 +287,12 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     let root = profile.home().root();
     restrict(root);
     let repo = profile.home().projects_dir().join("fixture");
+    let archive = option == Some(OsStr::new("--archive"));
     let artifacts = option == Some(OsStr::new("--artifacts"));
     let document = option == Some(OsStr::new("--document-events"));
     let events = document || option == Some(OsStr::new("--workflow-events"));
     let recorder = workflow_events::Recorder::default();
-    let provider = if events {
+    let provider = if events || archive {
         Offline::Artifacts(artifacts::Agents::for_collector(recorder.clone(), document))
     } else if artifacts {
         Offline::Artifacts(artifacts::Agents::default())
@@ -303,7 +305,7 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     if links {
         trace_links::save_chat(&db, project.id)?;
     }
-    let desktop = mount(&launch, provider, links, viewer)?;
+    let mut desktop = mount(&launch, provider, links, viewer || archive)?;
     let db_path = desktop.mounted.db.clone();
     let modules = desktop.modules.clone();
     let report = |event| -> Result<(), &'static str> {
@@ -316,13 +318,22 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     };
     report("ready")?;
     let options = ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
+    if archive {
+        let probe = archive::Probe::configure(&mut desktop, &db, &options, recorder, root)?;
+        drop(db);
+        artifacts::exercise(&launch, desktop, probe.events.as_ref(), Some(&probe))?;
+        if let Some(events) = &probe.events {
+            events.save_recording(root)?;
+        }
+        return report("complete");
+    }
     if events {
         let probe = workflow_events::Probe::configure(&desktop, &options, recorder, document)?;
         if document {
             probe.document(desktop, &db)?;
         } else {
             drop(db);
-            artifacts::exercise(&launch, desktop, Some(&probe))?;
+            artifacts::exercise(&launch, desktop, Some(&probe), None)?;
         }
         probe.save_recording(root)?;
         return report("complete");
@@ -332,7 +343,7 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
             return Err("invalid artifact options");
         }
         drop(db);
-        artifacts::exercise(&launch, desktop, None)?;
+        artifacts::exercise(&launch, desktop, None, None)?;
         return report("complete");
     }
 

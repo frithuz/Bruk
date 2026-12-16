@@ -159,29 +159,7 @@ pub(super) fn routes(
         .and_then(|p| p.parse::<u16>().ok())
         .filter(|p| *p != 0)
         .ok_or("viewer port")?;
-    app.press_key("mod+,").map_err(|_| "settings")?;
-    press(app, "id:prefs-tab-secrets")?;
-    press(app, "id:prefs-secrets-add-credential-btn")?;
-    press(app, "id:prefs-secrets-credential-kind-api_key")?;
-    app.type_text("id:prefs-secrets-credential-name-input", "Trace fixture")
-        .map_err(|_| "credential name")?;
-    app.paste(
-        "id:prefs-secrets-credential-value-input",
-        &nsh_core::PasteEvent::new("VIEWER_CANARY"),
-    )
-    .map_err(|_| "credential value")?;
-    press(app, "id:prefs-secrets-credential-save")?;
-    app.wait_for_within("Saved API key 'Trace fixture' in Keychain.", LIMIT)
-        .map_err(|_| "credential save")?;
-    app.press_window_close("preferences")
-        .map_err(|_| "close secrets")?;
-    let reference = db
-        .list_secrets()
-        .map_err(|_| "secret lookup")?
-        .into_iter()
-        .find(|s| s.name == "Trace fixture")
-        .ok_or("missing fixture credential")?
-        .id;
+    let reference = credential(app, db, "Trace fixture", "VIEWER_CANARY")?;
     host.set_module_enabled(ID, true)
         .map_err(|_| "enable viewer")?;
     let settings = serde_json::from_value(json!({
@@ -229,7 +207,7 @@ fn subscribe(host: &ModuleHost) -> Check {
     clippy::disallowed_methods,
     reason = "Poll loopback delivery under a bounded deadline without advancing the UI clock."
 )]
-fn until(message: &'static str, ready: impl Fn() -> bool) -> Check {
+pub(super) fn until(message: &'static str, ready: impl Fn() -> bool) -> Check {
     let start = std::time::Instant::now();
     while !ready() {
         if start.elapsed() > LIMIT {
@@ -374,4 +352,37 @@ fn scenario(host: &ModuleHost) -> Check {
     step.finish(Outcome::Success);
     run.finish(Outcome::Success);
     Ok(())
+}
+
+pub(super) fn credential(
+    app: &mut Headless,
+    db: &ProjectDatabase,
+    name: &str,
+    value: &str,
+) -> Result<String, &'static str> {
+    app.press_key("mod+,").map_err(|_| "settings")?;
+    press(app, "id:prefs-tab-secrets")?;
+    press(app, "id:prefs-secrets-add-credential-btn")?;
+    press(app, "id:prefs-secrets-credential-kind-api_key")?;
+    app.type_text("id:prefs-secrets-credential-name-input", name)
+        .map_err(|_| "credential name")?;
+    app.paste(
+        "id:prefs-secrets-credential-value-input",
+        &nsh_core::PasteEvent::new(value),
+    )
+    .map_err(|_| "credential value")?;
+    press(app, "id:prefs-secrets-credential-save")?;
+    app.wait_for_within(&format!("Saved API key '{name}' in Keychain."), LIMIT)
+        .map_err(|_| "credential save")?;
+    app.press_window_close("preferences")
+        .map_err(|_| "close secrets")?;
+    let reference = db
+        .list_secrets()
+        .map_err(|_| "secret lookup")?
+        .into_iter()
+        .find(|s| s.name == name)
+        .ok_or("missing fixture credential")?
+        .id;
+
+    Ok(reference)
 }
