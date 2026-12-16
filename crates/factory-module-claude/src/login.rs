@@ -106,6 +106,12 @@ pub(crate) fn cost_is_estimate(method: Option<&str>) -> bool {
     !matches!(method, Some(CONSOLE_LOGIN | API_KEY_LOGIN))
 }
 
+/// A login without a marker can be a legacy browser login or one the
+/// adapter wrote just before a failed reconnect. Check either as well.
+pub(crate) fn checks_identity(ctx: &ModuleContext, method: Option<&str>) -> bool {
+    ctx.account().is_some() && !method.is_some_and(crate::credentials::is_own)
+}
+
 /// Browser logins may report a stable email and organization. If available,
 /// pin them to the account across sign-out and reconnect.
 pub(crate) fn check_identity(
@@ -113,12 +119,7 @@ pub(crate) fn check_identity(
     method: Option<&str>,
     reported: Option<&factory_acp::client::AcpAuthStatus>,
 ) -> Result<(), factory_module_api::agent::AgentError> {
-    if ctx.account().is_some()
-        && matches!(
-            method,
-            Some(factory_acp::sign_in::claude::SUBSCRIPTION_LOGIN | CONSOLE_LOGIN)
-        )
-    {
+    if checks_identity(ctx, method) {
         let path = ctx.account_data_dir().map_err(ModuleError::from)?;
         factory_acp::sign_in::check_reported_identity("Claude", &path, None, reported)?;
     }

@@ -2134,6 +2134,10 @@ fn a_different_subscription_cannot_reopen_the_original_conversation() {
     retry.resume_session_id = Some(first.session_id().to_owned());
     first.close().unwrap();
     changed.store(true, Ordering::Relaxed);
+    assert!(f.agent.status(&ctx).unwrap().auth.is_signed_out());
+    // A failed browser reconnect may have saved a different login in
+    // Claude itself while Bruk has no successful method to remember.
+    login::forget(&ctx, "sign_out");
     assert!(matches!(open(retry), Err(AgentError::AuthRequired { .. })));
     assert!(f.fake.received("session/resume").is_empty());
     assert!(f.agent.status(&ctx).unwrap().auth.is_signed_out());

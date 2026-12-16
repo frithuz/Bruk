@@ -792,12 +792,7 @@ impl AgentProvider for ClaudeAgent {
         let connection =
             AcpConnection::spawn(ctx, spec, Self::client_options(ctx), adapter, cancel)?;
 
-        if ctx.account().is_some()
-            && matches!(
-                method.as_deref(),
-                Some(sign_in::SUBSCRIPTION_LOGIN | sign_in::CONSOLE_LOGIN)
-            )
-        {
+        if login::checks_identity(ctx, method.as_deref()) {
             let status = connection.auth_status(AUTH_STATUS_WAIT, cancel)?;
             login::check_identity(ctx, method.as_deref(), status.as_ref())?;
         }
