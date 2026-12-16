@@ -112,20 +112,41 @@ impl HeldRun {
     /// The first step it would definitely reach that can't run now, with why, as Bruk's settings
     /// say.
     fn locked_step(&self, core: &Core) -> Option<(AgentStepRef, ChatLock)> {
-        project_settings().with(|state| {
-            let settings = state.project_settings.get(&self.saved.project_name);
+        if self.record.ahead.is_empty() {
+            return None;
+        }
+        // Discovery builds the held-run index before the desktop installs
+        // project settings. The live banner reads policy reactively, and
+        // resume always checks it again before dispatch.
+        let check = |settings: Option<&factory_config::ProjectSettings>| {
             self.record.ahead.iter().find_map(|step| {
-                let id = self.account_id(&step.agent.provider).unwrap_or_default();
-                let automatic = self
-                    .saved
-                    .view
-                    .accounts
-                    .as_ref()
-                    .map_or_else(|| self.saved.work_key.is_some(), |a| a.automatic);
-                core.bound_lock(&id, automatic, settings, &step.agent, true)
-                    .map(|lock| (step.clone(), lock))
+                let provider = &step.agent.provider;
+                let id = self.account_id(provider).unwrap_or_default();
+                let lock = if let Some(accounts) = &self.saved.view.accounts {
+                    core.bound_lock(&id, accounts.automatic, settings, &step.agent, true)
+                } else if !core
+                    .preferences
+                    .agent_accounts()
+                    .iter()
+                    .any(|a| &a.provider == provider)
+                {
+                    Some(ChatLock::Frozen(FrozenChat::NotAdded(provider.clone())))
+                } else {
+                    core.bound_lock(
+                        &id,
+                        settings.is_some() && self.saved.work_key.is_some(),
+                        settings,
+                        &step.agent,
+                        true,
+                    )
+                };
+                lock.map(|lock| (step.clone(), lock))
             })
-        })
+        };
+        match try_global::<crate::project_settings::ProjectSettingsState>() {
+            Some(state) => state.with(|s| check(s.project_settings.get(&self.saved.project_name))),
+            None => check(None),
+        }
     }
 
     /// Lets the agents of the steps ahead be tried again whose sign-out a step or chat found and

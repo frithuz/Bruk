@@ -313,7 +313,7 @@ pub(crate) fn draft_message(name: &str) -> String {
 pub(crate) enum NotStarted {
     /// Its workflow is held back: a step a run of it will definitely reach can't run now
     /// (BRUK-106).
-    HeldBack(WorkflowHold),
+    HeldBack(Box<WorkflowHold>),
     Accounts(String),
     /// Its workflow is switched off in Project Settings › Workflows.
     SwitchedOff(String),
@@ -479,7 +479,7 @@ pub(crate) fn spawn_real_workflow_run(
                             && row.options.len() <= 1
                             && let Some(hold) = core.workflow_hold(settings, &catalog, &workflow)
                         {
-                            return Some(Err(NotStarted::HeldBack(hold)));
+                            return Some(Err(NotStarted::HeldBack(Box::new(hold))));
                         }
                         return Some(Err(NotStarted::Accounts(row.problem.clone().unwrap())));
                     }

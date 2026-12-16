@@ -397,6 +397,21 @@ impl Journal {
         // Reissue just those pending calls so even an old callback with the
         // same round number cannot answer a question on the fresh session.
         let mut restart = std::collections::BTreeSet::new();
+        // A sign-in failure can hold an already dispatched invocation
+        // before it has created a conversation. Give its retry a new ID
+        // too. Buffered results have finished and must be delivered once.
+        for work in session.execution.pending() {
+            if let Some(dispatch) = accounts
+                .dispatches
+                .iter()
+                .rev()
+                .find(|d| &d.provider == provider && d.attempt == work.id.attempt)
+                && host.rows.get(&dispatch.row) == Some(&work.id)
+                && !host.buffered.iter().any(|(id, _)| id == &work.id)
+            {
+                restart.insert(dispatch.row);
+            }
+        }
         host.conversations.retain(|row, turn| {
             if &turn.identity.provider != provider {
                 return true;

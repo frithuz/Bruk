@@ -126,7 +126,12 @@ fn run_canvas(
         store::workflow_run_selected_step().min(steps.saturating_sub(1))
     });
     let recovery = computed(store::active_recovery_banner);
-    let held = computed(store::active_held_run_banner);
+    let held = computed(|| {
+        store::active_held_run_banner().map(|banner| {
+            let offers = store::accounts::account_change_offers(&banner.run_id);
+            (banner, offers)
+        })
+    });
     let failed = computed(store::active_failed_run_banner);
     view()
         .test_id("wf-run-canvas")
@@ -145,8 +150,9 @@ fn run_canvas(
         ))
         .child(dynamic(move || recovery.get().map(recovery_banner)))
         .child(dynamic(move || {
-            held.get()
-                .map(|banner| held_run_banner(banner, ui.collapsed_settings_files))
+            held.get().map(|(banner, offers)| {
+                held_run_banner(banner, offers, ui.collapsed_settings_files)
+            })
         }))
         .child(dynamic(move || failed.get().map(failed_run_banner)))
         .child(run_diagram(run, selected))
@@ -527,6 +533,7 @@ fn recovery_banner(banner: store::RecoveryBanner) -> impl IntoElement {
 /// Resume for once people have resolved it themselves.
 fn held_run_banner(
     banner: store::HeldRunBanner,
+    offers: Vec<store::accounts::AccountChangeOffer>,
     collapsed_settings_files: Signal<BTreeSet<String>>,
 ) -> impl IntoElement {
     // Buttons that don't fit on a line, as with a Keep <lane>'s version for each of three lanes,
@@ -594,10 +601,7 @@ fn held_run_banner(
                 ),
         );
     }
-    for (index, offer) in store::accounts::account_change_offers(&banner.run_id)
-        .into_iter()
-        .enumerate()
-    {
+    for (index, offer) in offers.into_iter().enumerate() {
         if let Some(reason) = &offer.blocked {
             actions = actions.child(
                 text(format!("{} {reason}", offer.label))
