@@ -3,8 +3,8 @@
 Check [the host's login policy](../compatibility.md) before checking status,
 looking up an account, starting a session or changing a login. In an isolated host, tests
 provide fake adapters and their own credentials. In a fresh Bruk Dev session offer only a
-separate login. Codex uses a private file store there and Claude leaves out AWS and Google
-Cloud. Antigravity requires a shared CLI account, so it explains how to use a named profile.
+separate login. Codex uses a private file store there and Claude leaves out Console, AWS and
+Google Cloud. Antigravity requires a shared CLI account, so it explains how to use a named profile.
 
 `AuthStatus::SignedOut` lists the `AuthMethod`s the agent offers. `sign_in` gets the chosen
 method, plus what the user typed for an API key (`SignInRequest::secret_input`, a `SecretString`
@@ -15,8 +15,11 @@ the agent can't keep it itself. Send what people need to see while it runs throu
 command, cancel the request. Return `AgentError`s as `ModuleError::Agent` (`?` converts them), so
 a timeout reads as one.
 
-The host runs every sign-in on a thread of its own, one per agent at a time, and always sets a
-timeout: the one asked for, or `SignInRequest::DEFAULT_TIMEOUT_SECS` (15 minutes, as long as an
+The host runs one sign-in per [account](README.md#account-lifecycle) at a time.
+If two logins need the same browser callback port, explain how to finish the first or use
+a device code. Keep cancellation and progress tied to the original account.
+
+Each sign-in has its own thread and timeout, the one asked for, or `SignInRequest::DEFAULT_TIMEOUT_SECS` (15 minutes, as long as an
 OpenAI device code stays valid). It fires the token when people press Cancel on the settings page,
 when the timeout passes and when Bruk quits. A module that is still signing in a few seconds later
 is left behind, and the call returns `AgentError::Timeout` or `Cancelled` anyway, so an abandoned
@@ -60,10 +63,10 @@ the `AgentError::AuthRequired` say where to sign in again.
 
 What Bruk does with the status:
 
-- `SignedOut` stops runs with a step of the agent ahead before their next step, locks its chats as
-  needing sign-in and holds back new runs of workflows that use it. The chats and workflows go on
-  once a check finds it signed in again; the runs wait for Resume.
-- `Unknown` holds nothing back, since the agent may well be signed in. Keep it for when it may be.
+- `SignedOut` holds work that needs this account. Chats keep the original account.
+  Signing in to another account leaves the hold in place. Other accounts can keep working.
+- `Unknown` allows manual use when the agent may still be signed in. Automatic starts wait
+  for a verified managed login.
 - A login the module knows can't work (a cloud sign-in missing a setting, or the agent reporting
   another login than the one chosen) needs signing in, not `Unknown`: return
   `AuthStatus::needs_sign_in(reason, methods)`, a `SignedOut` whose `reason` (since API 0.3) the
@@ -82,9 +85,9 @@ What Bruk does with the status:
 
 ## Removing the agent
 
-When people remove the agent in Settings › Providers, or reset Settings, which takes every agent
-off the list, Bruk calls `forget_secrets` (since API 0.3) on a worker thread. Delete the secrets the
-module keeps for the agent with `ctx.secrets()`, such as an API key it signs in with, so the agent
+When people remove an account in Settings › Providers, or reset Settings, Bruk calls
+`forget_secrets` (since API 0.3) on a worker thread for each removed account. Delete the
+secrets the module keeps for that account with `ctx.secrets()`, such as an API key it signs in with, so the agent
 added again isn't signed in with them, and say what goes in `AgentDescriptor::removal_note`, as
 sentences that name the agent: Bruk shows them when it asks people to confirm removing the agent,
 and in its message once Settings are reset. Leave what's installed, and a login the agent keeps
@@ -106,7 +109,7 @@ fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
 A session that won't open, or a turn that fails, with `AgentError::AuthRequired`, a subagent's as
 well as a step's or chat's own, holds its workflow run at that step as needing sign-in (Retry Step
 runs the step again once the agent is signed in), or locks its chat as needing sign-in, and Bruk checks the agent again at once, counting it as signed
-out until the check answers, so its other chats, runs and held-back workflows follow straight away.
+out until the check answers. This affects only work using the same account.
 So return `AuthRequired` only when signing in would help: ACP's authentication error (`-32000`),
 which `factory_acp`'s client turns into it, or what the module itself knows means it (a cloud
 sign-in missing a setting, say). Don't decide it from what any error or reply happens to say: an
@@ -174,7 +177,7 @@ no methods without it) and `with_elicitation_url` (Codex's device code).
 | `methods` offers | subscription and Console logins with a terminal command, then Bruk's own (`own_methods`) for an Anthropic API key, Amazon Bedrock and Google Vertex AI | the user's own login when there's one to link (`USER_LOGIN`), then the device code, the browser and an API key | Google login, Gemini Enterprise and Agent Platform |
 | Signing in | `sign_in_options`: the command's URLs are only shown; Bruk's own methods start the adapter with the key or the cloud settings instead | `prepare_private_sign_in` first, `sign_in_status` while the browser login waits, `sign_in_options` (the key in `_meta`); the adapter's `sign_in_output_events` come from here | the client's default: the URL on stderr is opened by Bruk |
 | `classify_error` | a session refused for its organization (`org_pin_mismatch`, `org_config_refused`) isn't a sign-in; cloud credentials that fail (`cloud_credential_error`) are | a sign-in that didn't complete (`-32000` from `authenticate`) is a failed sign-in, and port 1455 taken says so; a session codex-acp logged out of (`LOGGED_OUT`) is a sign-out | only `logged_out`, `onboarding_failed` and no method chosen (`NO_METHOD`) are sign-outs. A session's server gets `NO_BROWSER`, and `starts_sign_in` finds the sign-in it starts by itself. `reply_reports_lost_login` reads a login lost mid-turn in the server's error, which only the module tells from the reply: the turn's last message, when the server logged during the turn that it failed |
-| `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module says signed out when its `settings.json` names no method (`auth.type`, which both the server and the module write after signing in), signed in when it names one and a turn has worked since launch or the last sign-in, and unknown before that, and forgets the method when a session finds the login gone (`-32000`) |
+| `auth_status` | Managed subscription or API key, shared Console, Bedrock or Vertex login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module says signed out when its `settings.json` names no method (`auth.type`, which both the server and the module write after signing in), signed in when it names one and a turn has worked since launch or the last sign-in, and unknown before that, and forgets the method when a session finds the login gone (`-32000`) |
 | Signing out | `logout` | `sign_out`: the user's own login is only removed from the private home, never `logout` (it revokes the user's tokens with OpenAI), even after a token refresh replaced the link with a file; Bruk's own gets `logout` | `logout` |
 
 Where the CLI offers Google login, Antigravity adds **Use Antigravity CLI login**. It sets

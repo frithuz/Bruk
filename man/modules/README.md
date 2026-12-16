@@ -23,7 +23,7 @@ package the executable with its resources, then try it in an isolated profile.
 ## Contribution guides
 
 Built-in and standalone modules support the same fifteen contribution points in module
-API 0.8. Pick the ones your module needs.
+API 0.9. Pick the ones your module needs.
 
 | To add | Read |
 | --- | --- |

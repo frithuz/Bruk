@@ -12,15 +12,12 @@ opening a session to read what the agent offers (see [Agent settings](settings.m
 effort levels fill the agent's pickers, and what the call found, those lists included, is saved for
 the agent's row in Settings › Providers.
 
-What the last call found also decides whether chats with the agent take messages, whether workflow
-runs with a step ahead that uses it go on, and whether workflows that use it start new runs. While
-it says the agent isn't installed (or is installing, or failed to install) or
-`AuthStatus::SignedOut`, those runs stop before their next step and wait there for Resume, and until
-a later call finds the agent ready, those chats need sign-in and send nothing and those workflows
-start no new runs; `AuthStatus::Unknown`, or a call that fails, leaves them alone. Once the models
-list isn't empty, a chat on a model that isn't in it is frozen, and so is a run with a step ahead on
-one, so list every model the agent takes, or none: an empty list leaves every model unknown rather
-than gone.
+Installation and version changes apply to all accounts of this provider. Report the
+[login](signing-in.md), models and effort levels for the [selected account](README.md#account-lifecycle).
+A signed-out account can hold its own chats and runs while another account continues.
+An automatic start needs a verified managed login. Return every model the account can
+use, or an empty list if you cannot tell. Once the list has entries, Bruk can stop a chat
+or run that needs a model missing from the list.
 
 When the agent isn't installed and the module can install it, return
 `InstallStatus::NotInstalled` with a `DownloadPreview`: what will be downloaded, from where, how

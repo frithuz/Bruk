@@ -141,6 +141,37 @@ For [workflow Logs](exporters.md#accept-workflow-logs), require and negotiate
 Use `telemetry.logs`, `telemetry.flush_logs` and `telemetry.shutdown_logs`.
 Trace and metric callbacks still use version 1 batches for those signals.
 
+## Agent account calls
+
+With API 0.9, register [account methods](agent-providers/README.md#account-lifecycle)
+in each provider descriptor's `account_methods` array. Each object gives the method
+`id`, `independent` boolean and `ownership` (`managed`, `linked`, `shared` or `unknown`).
+The optional `login_environment` array on the descriptor or method lists names of
+project variables and secrets that could override the selected login.
+
+Bruk adds `account_id`, `automatic` and `pick_context` beside the provider `id` in
+`agent.status`, `agent.settings_schema`, `agent.invoke_setting_action`, `agent.sign_in`,
+`agent.sign_out`, `agent.forget_secrets` and `agent.open_session`. An upgraded account
+keeps the provider ID. New accounts have the provider ID followed by a colon and
+32 lowercase hexadecimal digits. Keep the ID unchanged, including on resume. Install,
+pin and rollback calls still apply to the entire provider.
+
+```json
+{"jsonrpc":"2.0","id":33,"method":"agent.status","params":{"id":"pilot","account_id":"pilot:0123456789abcdef0123456789abcdef","automatic":false,"pick_context":19}}
+```
+
+Pass this call's `pick_context` as `context` on `host.settings.load`, `host.settings.save`,
+`host.secrets.get`, `host.secrets.set`, `host.secrets.delete` and `host.secrets.get_picked`.
+The Rust SDK does this for you. A handle expires when the call or open session ends.
+
+```json
+{"jsonrpc":"2.0","id":34,"method":"host.settings.load","params":{"scope":{"scope":"global"},"context":19}}
+```
+
+Omitting `account_methods` retains the single-account calls for manual use. Bruk omits
+`account_id` and `automatic` in those calls. Sessions can still receive the project
+picker handle described below.
+
 ## Host calls, callbacks and closing
 
 Call `host.<service>.<method>` with named arguments, for example

@@ -1,5 +1,9 @@
 # Agent settings
 
+The [account](README.md#account-lifecycle) selected in Settings › Providers determines
+which settings, actions, secret selections and model choices Bruk loads. Keep using
+the context passed to the action even if the user switches pages before it finishes.
+
 An agent's settings page is a `SettingsSchema` that Bruk draws with its own controls, so a module
 never depends on Bruk's UI. A schema has sections, and a section has:
 

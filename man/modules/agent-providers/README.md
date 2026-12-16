@@ -31,6 +31,72 @@ machine-wide or linked login accurately. Only a profile that allows shared accou
 use one. Keep `agent.sign_out` separate from `agent.forget_secrets`, which must only
 delete credentials belonging to your module. Removal and reset leave shared logins alone.
 
+## Account lifecycle
+
+A provider identifies the agent you install. A person may give two accounts of that provider
+names such as Personal and Work. See [Personal and Work accounts](../../agents/accounts.md)
+for how Bruk chooses one. From module API 0.9 you can declare which sign-in methods support
+that arrangement.
+
+```rust
+use factory_module_api::{
+    AgentProviderId,
+    agent::{AccountMethod, AgentDescriptor, LoginOwnership},
+};
+
+fn descriptor(&self) -> AgentDescriptor {
+    AgentDescriptor::new(AgentProviderId::from_static("pilot"), "Pilot", "Pi")
+        .with_account_method(AccountMethod::new("api-key", LoginOwnership::Managed, true))
+        .with_account_method(AccountMethod::new("cli", LoginOwnership::Linked, false))
+        .with_login_environment(["PILOT_API_KEY".to_owned(), "PILOT_HOME".to_owned()])
+}
+```
+
+Use the same method IDs on the descriptor, the offered `AuthMethod`s and
+`AuthStatus::SignedIn.method_id`. Declare a method independent only if two accounts can
+use it concurrently without sharing credentials, refresh state, settings or sessions.
+Here two accounts can each use an API key. Only one can link the CLI. Bruk allows one
+account for the provider's non-independent methods in a profile.
+
+| Ownership | What to report |
+| --- | --- |
+| `Managed` | Bruk controls the login in this account's private storage. Only verified managed logins can start work automatically. |
+| `Linked` | Another app owns the login. Set `linked_login` and disconnect locally, even if token refresh replaced a link with a file. |
+| `Shared` | The method uses credentials available to other processes or profiles. Set `shared_machine_wide`. |
+| `Unknown` | You can't establish who owns the login. Bruk leaves automatic work waiting. |
+
+A linked or shared status takes precedence over a managed declaration. If you omit
+`account_methods`, the provider can still serve one account for manual work. Existing
+standalone providers keep [their original calls](../compatibility.md#module-api-09).
+
+1. Use `ctx.account()` in status, settings, settings actions, sign-in, sign-out,
+   `forget_secrets` and session open or resume. The host validates the provider and
+   supplies an `AccountRef`. Treat `id()` as opaque. The ID stays fixed through a rename
+   or default change. A newly added account gets its own ID even if its name was used before.
+2. Use `ctx.settings()` and `ctx.secrets()` for that account's values. Keep the agent's
+   configuration, refresh tokens, locks, models and transcripts under
+   `ctx.account_data_dir()?`. It preserves the original directory on upgrade
+   (`is_legacy()`), which matters for Keychain items named from a path. Keep installation,
+   version pins and rollback shared under `ctx.storage().data_dir()?`.
+3. Expect calls for different accounts to overlap. Keep the context with each operation
+   and session. Check cancellation before saving a new credential. A late status reply
+   must never change a newer login.
+4. List project variables and secret names that can replace your login, home or gateway
+   with `with_login_environment`. Use it on the descriptor for every method or on an
+   individual `AccountMethod` for a cloud profile. Bruk stops a conflicting launch.
+   Check repository configuration yourself before passing work to the agent. Report
+   the setting to change and omit its value.
+5. Before opening or resuming, check that the agent still reports the expected account
+   and workspace when available. Check `ctx.automatic()` and decline automatic work if
+   the login has become linked, shared or uncertain. Use `AgentError::AuthRequired`
+   with recovery instructions. Keep the original selection throughout the session.
+6. On removal, [forget only that account's credentials](signing-in.md#removing-the-agent).
+   A disabled module may receive cleanup later. Make it safe to repeat.
+
+Test with two fake accounts. Open both at once, replace one key, cancel a sign-in, rename
+an account, disconnect it and reopen a saved session on the other. Verify which home,
+credential and transcript each process used, including after a restart.
+
 ## Describing the agent
 
 `descriptor` says who the agent is and what it supports. Bruk hides what an agent can't do and

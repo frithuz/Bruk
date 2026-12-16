@@ -1,5 +1,10 @@
 # Agent sessions
 
+Keep the [account](README.md#account-lifecycle) from `ctx.account()` with the session,
+including when loading saved history. Resume an ID only inside that account's home.
+A missing login or transcript must never send the prompt through a different account.
+Subagents inherit the parent session's selection and automatic-start restrictions.
+
 `open_session` starts a session for a workflow step or a chat turn, or loads an earlier one when
 `resume_session_id` is set. The `SessionStartRequest` has everything the agent needs: the working
 directory and any extra readable folders, whether that directory is a worktree Bruk made, the

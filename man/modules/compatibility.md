@@ -29,6 +29,17 @@ trait signatures, so check your implementations when rebuilding. Use constructor
 `with_*` setters for `#[non_exhaustive]` structs and a wildcard arm when matching
 non-exhaustive enums.
 
+## Module API 0.9
+
+Declare [agent account methods](agent-providers/README.md#account-lifecycle) to receive
+a host-selected account on each operation. Standalone modules must request API 0.9 in
+the manifest and register the methods on each provider descriptor. Protocol 1.0 carries
+the [account and service context](protocol.md#agent-account-calls).
+
+Providers without a declaration keep their existing single account and manual sessions.
+Bruk cannot verify ownership for automatic starts until the provider declares its methods
+and identifies the active one. The original account keeps its existing data directory.
+
 ## Module API 0.8
 
 The optional [artifact exporter](artifact-exporters.md) adds a separate
