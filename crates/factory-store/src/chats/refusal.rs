@@ -618,7 +618,7 @@ mod tests {
 
         // A model it doesn't offer, until another is picked.
         update_app_state(|s| {
-            s.core.settle_kept_sign_out(&claude());
+            s.core.settle_kept_sign_out(claude());
             s.core.preferences.set_agent_module_models(
                 &claude(),
                 vec![ClaudeModelOption {

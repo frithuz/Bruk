@@ -72,6 +72,8 @@ impl Core {
         if locks.is_empty() {
             NoChatAgent::NoneAdded
         } else if off.len() == locks.len() {
+            let mut seen = std::collections::BTreeSet::new();
+            off.retain(|provider| seen.insert(provider.clone()));
             NoChatAgent::ModulesOff(off)
         } else {
             NoChatAgent::Unavailable(locks)
@@ -312,6 +314,11 @@ impl Chats {
             self.chat_new_account = None;
             self.chat_new_model = None;
             self.chat_new_effort = None;
+        }
+        // Choosing a provider explicitly also confirms its displayed
+        // account. Losing that login must not redirect a waiting draft.
+        if self.chat_new_account.is_none() {
+            self.chat_new_account = self.new_account_id(core, settings, &provider);
         }
         self.chat_new_provider = Some(provider);
     }

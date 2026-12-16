@@ -2054,6 +2054,37 @@ fn picked_model_state(temp: &TempDir) -> (AppState, ProjectId, ProjectId) {
 }
 
 #[test]
+fn a_manual_chat_provider_choice_never_moves_the_draft_to_another_login() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let (mut state, _, _) = picked_model_state(&temp);
+    let claude = AgentProviderId::from_static("claude");
+    let codex = AgentProviderId::from_static("codex");
+    state
+        .core
+        .preferences
+        .add_named_agent_account(&claude, "Work")
+        .unwrap();
+    update_app_state(|s| s.set(state));
+    crate::agent_pages::set_module_agents(&[claude.clone(), codex.clone()], &[]);
+    crate::set_chat_new_provider(codex.clone());
+    update_app_state(|s| {
+        s.core.preferences.remove_agent_account(&codex).unwrap();
+    });
+    assert_eq!(crate::chat_new_provider(), Some(codex));
+    assert_eq!(crate::chat_new_account().as_deref(), Some("codex"));
+    assert!(crate::chat_send_blocked().is_some());
+    crate::set_chat_new_provider(claude.clone());
+    assert_eq!(crate::chat_send_blocked(), None);
+    crate::agent_pages::set_module_agents(&[], &[(claude.clone(), "Claude")]);
+    assert_eq!(
+        crate::chat_no_agent(),
+        Some(crate::NoChatAgent::ModulesOff(vec![claude]))
+    );
+}
+
+#[test]
 fn a_chat_uses_only_its_permitted_accounts_models_and_effort() {
     use factory_module_api::{agent::LoginOwnership, settings::SelectChoice};
     let runtime = Runtime::default();
@@ -2091,7 +2122,10 @@ fn a_chat_uses_only_its_permitted_accounts_models_and_effort() {
         .insert(provider.clone(), work.clone());
     update_app_state(|s| s.set(state));
     crate::agent_pages::set_module_agents(std::slice::from_ref(&provider), &[]);
-    assert_eq!(crate::chat_provider_options(), [provider.clone()]);
+    assert_eq!(
+        crate::chat_provider_options(),
+        std::slice::from_ref(&provider)
+    );
     assert_eq!(crate::chat_new_account(), Some(work.clone()));
     assert_eq!(crate::chat_model_options()[0].0, "work-only");
     assert_eq!(crate::chat_effort_options()[0].0, "high");
