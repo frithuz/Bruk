@@ -418,6 +418,15 @@ fn verify(app: &mut Headless, db: &ProjectDatabase, run: &str, export: bool) -> 
         .get_workflow_run_by_id(run)
         .map_err(|_| "read run")?
         .ok_or("saved run")?;
+    let binding = record.view.accounts.as_ref().ok_or("missing accounts")?;
+    let provider = AgentProviderId::from_static("fixture");
+    let selected = binding.selected(&provider).ok_or("missing fixture login")?;
+    if selected.name != "Work"
+        || binding.dispatches.is_empty()
+        || binding.dispatches.iter().any(|d| &d.account != selected)
+    {
+        return Err("wrong account in saved history");
+    }
     let mut versions = db.artifact_versions(1, run).map_err(|_| "read versions")?;
     let attempts = db.artifact_attempts(1, run).map_err(|_| "read attempts")?;
     let expected: serde_json::Value =
@@ -431,7 +440,9 @@ fn verify(app: &mut Headless, db: &ProjectDatabase, run: &str, export: bool) -> 
     // transcript and ordinary run events must not outlive it as a second copy.
     let events = db.list_run_events(run).map_err(|_| "read event history")?;
     if events.is_empty()
-        || events.iter().any(|e| e.event_json.contains("PRIVATE-"))
+        || events
+            .iter()
+            .any(|e| e.event_json.contains("PRIVATE-") || e.event_json.contains(&selected.id))
         || json!(record.view).to_string().contains("PRIVATE-")
         || record.summary.contains("PRIVATE-")
     {

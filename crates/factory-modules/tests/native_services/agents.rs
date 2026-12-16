@@ -564,7 +564,10 @@ fn credentials(host: &ModuleHost, store: &MemoryStore, policy: ProviderLogins) {
     assert!(host.status(second).unwrap().auth.is_signed_in());
     host.forget_secrets(second).unwrap();
     assert!(host.status(second).unwrap().auth.is_signed_out());
-    assert!(host.sign_in(second, key(PICKED), &|_| {}, &CancelToken::new()).is_err());
+    assert!(
+        host.sign_in(second, key(PICKED), &|_| {}, &CancelToken::new())
+            .is_err()
+    );
     assert!(host.status(AGENT).unwrap().is_ready());
     let signed_out = host.sign_out(AGENT).unwrap();
     assert!(signed_out.is_signed_out());

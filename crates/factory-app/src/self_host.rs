@@ -143,7 +143,17 @@ fn prepare_fixture(
     if matches!(provider, Offline::Artifacts(_)) {
         settings.default_provider = AgentProviderId::from_static("fixture");
         let mut prefs = factory_config::AppPreferences::empty();
-        prefs.add_agent_account(&settings.default_provider);
+        let provider = &settings.default_provider;
+        let personal = prefs.add_agent_account(provider);
+        prefs
+            .rename_agent_account(&personal, "Personal")
+            .map_err(|_| "first fixture account")?;
+        let work = prefs
+            .add_named_agent_account(provider, "Work")
+            .map_err(|_| "second fixture account")?;
+        // Keep the original login as provider default. This project must
+        // reach its own named account even across a packaged app restart.
+        settings.account_defaults.insert(provider.clone(), work);
         db.save_preferences(&prefs)
             .map_err(|_| "fixture preferences")?;
     }
@@ -483,23 +493,42 @@ impl AgentProvider for Offline {
                         .with_additional_directories(true),
                 );
         }
-        AgentDescriptor::new(AgentProviderId::from_static("fixture"), "Fixture", "FX")
-            .with_capabilities(caps)
+        let descriptor =
+            AgentDescriptor::new(AgentProviderId::from_static("fixture"), "Fixture", "FX")
+                .with_capabilities(caps);
+        if matches!(self, Self::Artifacts(_)) {
+            descriptor.with_account_method(factory_module_api::agent::AccountMethod::new(
+                "offline",
+                factory_module_api::agent::LoginOwnership::Managed,
+                true,
+            ))
+        } else {
+            descriptor
+        }
     }
     fn status(&self, _: &ModuleContext) -> Result<AgentStatus, ModuleError> {
-        Ok(AgentStatus::new(
-            InstallStatus::installed("1.0.0"),
-            AuthStatus::signed_in(),
-        ))
+        let mut auth = AuthStatus::signed_in();
+        if matches!(self, Self::Artifacts(_))
+            && let AuthStatus::SignedIn { method_id, .. } = &mut auth
+        {
+            *method_id = Some("offline".into());
+        }
+        Ok(AgentStatus::new(InstallStatus::installed("1.0.0"), auth))
     }
     fn open_session(
         &self,
-        _: &ModuleContext,
+        ctx: &ModuleContext,
         start: SessionStartRequest,
         callbacks: Arc<dyn AgentSessionCallbacks>,
         _: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         if let Self::Artifacts(agents) = self {
+            if !ctx
+                .account()
+                .is_some_and(|account| account.id().starts_with("fixture:"))
+            {
+                return Err(AgentError::other("Wrong fixture account"));
+            }
             return Ok(agents.open(start, callbacks));
         }
         if matches!(self, Self::Telemetry) {
