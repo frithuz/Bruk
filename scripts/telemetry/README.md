@@ -1,5 +1,9 @@
 # Verifying OpenTelemetry
 
+For workflow Logs and cross-run comparisons, run the
+[receiver-side SQLite examples](../../examples/workflow-events/queries/README.md)
+on synthetic records or the Collector's OTLP JSON Lines.
+
 For the [user guide](../../man/costs/opentelemetry.md), start with
 Settings › Advanced. For a disposable desktop check, build on macOS
 with the Dev channel and the checkout's pinned dependencies installed.

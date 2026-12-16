@@ -2,9 +2,14 @@
   "schema_version": 1,
   "workflow_id": "delivery.two_slices",
   "steps": {
-    "plan/write": "planning.write",
-    "review/security/inspect": "review.security",
-    "green/check": "tests.check"
+    "draft/plan": "planning.write",
+    "reviewers/correctness/read/inspect": "review.correctness",
+    "reviewers/style/read/critique": "review.style",
+    "review/decide": "planning.decide",
+    "RED/baseline": "tests.baseline",
+    "GREEN/solve": "implementation.solve",
+    "compare/compare": "tests.compare",
+    "check/verify": "tests.check"
   },
   "events": {
     "delivery.plan_written": {
@@ -29,17 +34,22 @@
         "file": { "type": "artifact_version", "optional": true }
       }
     },
+    "delivery.plan_retry": {
+      "fields": {
+        "plan": { "type": "reference" }
+      }
+    },
     "delivery.review_completed": {
       "fields": {
         "review": { "type": "reference" },
-        "reviewer": { "type": "category", "values": ["security", "correctness"] },
+        "reviewer": { "type": "category", "values": ["security", "correctness", "style"] },
         "findings": { "type": "count" }
       }
     },
     "delivery.finding_reported": {
       "fields": {
         "review": { "type": "reference" },
-        "reviewer": { "type": "category", "values": ["security", "correctness"] },
+        "reviewer": { "type": "category", "values": ["security", "correctness", "style"] },
         "finding": { "type": "reference" },
         "work_unit": { "type": "reference" }
       }
@@ -69,6 +79,7 @@
       "fields": {
         "work_unit": { "type": "reference" },
         "phase": { "type": "category", "values": ["red", "green", "done"] },
+        "rework": { "type": "reference", "optional": true },
         "reason": { "type": "category", "values": ["start", "advance", "reopen", "retry"] }
       }
     },

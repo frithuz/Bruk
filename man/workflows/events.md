@@ -135,11 +135,16 @@ The host makes them opaque before delivery.
 | Occurrence under `delivery` | What the author means |
 | --- | --- |
 | `plan_written`, `plan_revised` | Write the first version with revision zero. Increment once per accepted revision to the same `plan`. A retried operation alone creates no revision. Group by the actual reported planning model when known. |
+| `plan_retry` | Record a request to retry a planning attempt against the same `plan`. |
 | `plan_approved` | Use the approved `version` reference, with `file` only if an authorized artifact exists. A later edit gets a new version. |
 | `review_completed`, `finding_reported`, `finding_disposition` | Record every review, even one with zero findings. Reuse a finding key for repeated reports. Track verdict separately from whether someone fixed or dismissed it. Missing validation stays unknown. |
 | `red_baseline`, `green_test_comparison` | Identify each eligible slice and baseline. During GREEN, check for edits to those tests. Count additions separately. Missing comparisons leave a gap. |
-| `slice_transition`, `criterion_rework` | Reuse `work_unit` within the slice. Separate reopening from retries and new work. Emit one link per criterion with the same `rework` reference. Count that rework once overall. |
+| `slice_transition`, `criterion_rework` | Reuse `work_unit` within the slice. Separate reopening from retries and new work. Give the reopening and each criterion link the same `rework` reference. Count that rework once overall. |
 | `plan_comparison` | Compare against the exact approved version. Record an explicit assessment or `unassessed`. A new digest or a return to RED alone establishes no deviation. |
+
+Try the [six worked queries](../../examples/workflow-events/queries/README.md)
+on synthetic records or a Collector capture. The examples also compare operation
+times across machines and show which answers remain available with Logs alone.
 
 ## Read a log record
 
