@@ -887,3 +887,187 @@ fn lose_one_session(answer_both: bool) {
     assert_eq!(view.steps[rows[1]].status, RunStepStatus::Stopped);
     assert!(view.steps[rows[1]].next_callout.is_none());
 }
+
+#[test]
+fn feature_interview_restores_the_follow_up_without_approving_work() {
+    use factory_storage::{JournalStore, ProjectDatabase};
+
+    let agent = BuiltinAgent::Codex;
+    let f = fixture(
+        agent,
+        agent.fake().starting_mcp_servers().on_prompt(|turn| {
+            let prompt = turn.prompt_text();
+            if prompt.contains("Interview the operator") {
+                questions(turn, json!([{"question":"Who needs this?"}]));
+            } else if prompt.contains("Groom a local ticket") {
+                assert!(prompt.contains("nonblocking suggestions"));
+                questions(turn, json!([{
+                    "question":"Duplicate names block the rule. I recommend keeping them to preserve old titles.",
+                    "options":["Keep duplicates", "Reject duplicates"]
+                }]));
+            } else if prompt.contains("Keep duplicates") {
+                turn.message(&json!({
+                    "title":"Rename records",
+                    "criteria":[{"id":"AC-1","scope":"Rename","outcome":"Allow duplicate titles."}],
+                    "decisions":[], "evidence":["README.md"], "open_questions":["Consider sorting later."],
+                    "answers":[{"question":"Duplicates?", "options":["Keep duplicates","Reject duplicates"],
+                                "recommendation":"Keep duplicates","answer":"Keep duplicates"}]
+                }).to_string());
+            } else if prompt.contains("Review grooming") {
+                turn.message(r#"{"findings":[]}"#);
+            } else if prompt.contains("Authors") {
+                questions(turn, json!([{"question":"What may I decide?"}]));
+            } else if prompt.contains("Wording") {
+                turn.message(
+                    &json!({
+                        "user":"Authors", "problem":"No rename", "outcome":"Rename in place",
+                        "success_signal":"Same ID", "scope":["Rename"], "non_goals":["Delete"],
+                        "delegated":["Wording"], "reserved":["Scope"], "decisions":["Keep ID"],
+                        "evidence":["README.md"]
+                    })
+                    .to_string(),
+                );
+            } else {
+                return FakeTurnEnd::failing(-32603, "Unexpected prompt");
+            }
+            FakeTurnEnd::end_turn().with_usage(usage())
+        }),
+    );
+    // Stop after explicit ticket approval, before planning needs project checks.
+    let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+    let mut chart = req
+        .catalog
+        .resolve_workflow("builtin/local-feature")
+        .unwrap()
+        .document()
+        .unwrap()
+        .authored()
+        .clone();
+    chart["states"]["ticket_approval"]["invoke"]["onDone"][1]["target"] = json!("finished");
+    chart["states"]["finished"] = json!({"type":"final"});
+    req.workflow = WorkflowDef::parse_yaml(
+        "local-feature",
+        &chart.to_string(),
+        DefinitionOrigin::BuiltIn,
+        "local-feature.yaml",
+    )
+    .unwrap();
+    req.inputs.insert("feature".into(), "Rename".into());
+    req.use_isolated_worktrees = true;
+    let dev =
+        factory_config::profile::Launch::isolated_dev(f._home.path(), Some("interview")).unwrap();
+    let profile = dev.profile().unwrap();
+    let db = ProjectDatabase::open_profile(profile).unwrap();
+    req.project_id = db.register_project("repo", &f.repo, "main", "").unwrap().id;
+    req.runtime_root = profile.home().run_dir(&req.run_id);
+    let launch = |req: &WorkflowRunRequest, db, journal| Launch {
+        frozen: req.catalog.charts.freeze_document(&req.workflow).unwrap(),
+        registry: req.catalog.charts.registry.clone(),
+        journal,
+        store: Arc::new(JournalStore::new(Arc::new(Mutex::new(db)), req.project_id)),
+        task: String::new(),
+        input_keys: vec![],
+    };
+    let (handle, rx) = spawn(req.clone(), launch(&req, db, None));
+    let mut prepared = false;
+    let key = loop {
+        match rx.recv_timeout(Duration::from_secs(15)).unwrap() {
+            RunnerEvent::ApprovalRequested { gate_id, .. } => {
+                assert!(!prepared);
+                prepared = true;
+                assert!(handle.resolve_gate(&gate_id, GateDecision::Approve { note: None }));
+            }
+            RunnerEvent::QuestionsRequested { id, questions, .. } => {
+                assert!(prepared);
+                if questions[0].question == "Who needs this?" {
+                    assert!(handle.answer_questions(&id, vec!["Authors".into()]));
+                } else {
+                    assert_eq!(questions[0].question, "What may I decide?");
+                    break id;
+                }
+            }
+            e @ RunnerEvent::RunFinished { .. } => panic!("{e:?}"),
+            _ => {}
+        }
+    };
+    handle.interrupt();
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(10)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    let db = ProjectDatabase::open_profile(profile).unwrap();
+    let journal = db
+        .workflow_journal(req.project_id, &req.run_id)
+        .unwrap()
+        .unwrap();
+    assert!(journal.waiting_for_answers());
+    req.resume = Some(resume_info(journal.checkpoint().host()));
+    let restart = launch(&req, db, Some(journal));
+    let (handle, rx) = spawn(req.clone(), restart);
+    let blocker = loop {
+        match rx.recv_timeout(Duration::from_secs(15)).unwrap() {
+            RunnerEvent::QuestionsRequested { id, .. } if id == key => {
+                assert!(!handle.resolve_gate(&id, GateDecision::Approve { note: None }));
+                assert!(handle.answer_questions(&id, vec!["Wording".into()]));
+                assert!(!handle.answer_questions(&id, vec!["Wording".into()]));
+            }
+            RunnerEvent::QuestionsRequested { id, questions, .. } => {
+                assert!(questions[0].question.contains("recommend"));
+                assert_eq!(
+                    questions[0].options,
+                    ["Keep duplicates", "Reject duplicates"]
+                );
+                break id;
+            }
+            RunnerEvent::ApprovalRequested { .. } => panic!("unexpected approval"),
+            event @ RunnerEvent::RunFinished { .. } => panic!("{event:?}"),
+            _ => {}
+        }
+    };
+    handle.interrupt();
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(10)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    let db = ProjectDatabase::open_profile(profile).unwrap();
+    let journal = db
+        .workflow_journal(req.project_id, &req.run_id)
+        .unwrap()
+        .unwrap();
+    assert!(journal.waiting_for_answers());
+    req.resume = Some(resume_info(journal.checkpoint().host()));
+    let restart = launch(&req, db, Some(journal));
+    let mut ticket = false;
+    let events = collect_events(spawn(req, restart), |handle, event| match event {
+        RunnerEvent::QuestionsRequested { id, .. } => {
+            assert_eq!(*id, blocker);
+            assert!(!handle.resolve_gate(id, GateDecision::Approve { note: None }));
+            assert!(handle.answer_questions(id, vec!["Keep duplicates".into()]));
+            assert!(!handle.answer_questions(id, vec!["Keep duplicates".into()]));
+        }
+        RunnerEvent::ApprovalRequested {
+            gate_id, prompt, ..
+        } => {
+            assert!(prompt.contains("local ticket"));
+            assert!(!ticket);
+            ticket = true;
+            assert!(handle.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+        _ => {}
+    });
+    assert_eq!(
+        run_status(&events),
+        (RunExecutionState::Succeeded, None),
+        "{events:?}"
+    );
+    assert!(ticket);
+    let turns = f.fake().received("session/prompt");
+    assert_eq!(turns.len(), 6);
+    assert_eq!(turns[3]["sessionId"], turns[4]["sessionId"]);
+    assert_ne!(turns[3]["sessionId"], turns[5]["sessionId"]);
+    assert!(
+        turns[..3]
+            .iter()
+            .all(|turn| turn["sessionId"] == turns[0]["sessionId"])
+    );
+}

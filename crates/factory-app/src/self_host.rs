@@ -4,6 +4,7 @@
 mod archive;
 mod artifacts;
 mod contributions;
+mod feature;
 mod lifecycle;
 mod telemetry;
 mod trace_links;
@@ -318,6 +319,13 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     };
     report("ready")?;
     let options = ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
+    if option == Some(OsStr::new("--feature")) {
+        if !options.is_empty() {
+            return Err("invalid feature options");
+        }
+        feature::exercise(root, &repo, db, project.id)?;
+        return report("complete");
+    }
     if archive {
         let probe = archive::Probe::configure(&mut desktop, &db, &options, recorder, root)?;
         drop(db);

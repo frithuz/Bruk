@@ -827,7 +827,7 @@ fn check_notes_catalogs(app: &mut App, period: Option<&str>) {
             app.press(&format!("role:treeitem[{name}]")).unwrap();
         }
         app.press(&workflows).unwrap();
-        let count = if period.is_some() { 3 } else { 2 };
+        let count = if period.is_some() { 4 } else { 3 };
         app.wait_for_within(&format!("{name} · {count} workflows · 0 running"), WAIT)
             .unwrap();
         assert!(app.shows("Built-in"));

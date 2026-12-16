@@ -1445,10 +1445,11 @@ fn registered_project_without_demo_mode_shows_clean_empty_project_views() {
 
     // Workflows overview inherits built-in catalog workflows with zero fake runs or demo items.
     app.press("id:sidebar-workflows-1").unwrap();
-    app.wait_for("my-service · 2 workflows · 0 running")
+    app.wait_for("my-service · 3 workflows · 0 running")
         .unwrap();
     assert!(app.screen().shows("Fix issue"));
     assert!(app.screen().shows("Review a pull request"));
+    assert!(app.screen().matches("id:wfo-row-local-feature").unwrap());
     assert!(app.screen().shows("Built-in"));
     assert!(!app.screen().shows("Docs refresh"));
     assert!(!app.screen().shows("Security audit"));

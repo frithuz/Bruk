@@ -601,7 +601,10 @@ fn the_workspace_lists_the_projects_catalog_and_marks_what_cant_start() {
         .iter()
         .map(|workflow| workflow.entry.id.as_str())
         .collect();
-    assert_eq!(ids, ["fix-issue", "review-pr", "ship", "tag"]);
+    assert_eq!(
+        ids,
+        ["fix-issue", "local-feature", "review-pr", "ship", "tag"]
+    );
     let find = |picker: &WorkspaceWorkflows, id: &str| {
         picker
             .workflows
@@ -657,7 +660,7 @@ fn the_workspace_lists_the_projects_catalog_and_marks_what_cant_start() {
         )
     );
 
-    // Another project lists its own catalog: api has only the built-in workflows, neither of
+    // Another project lists its own catalog: api has only the built-in workflows, none of
     // which can start, so the first is selected and the page says nothing can run.
     s.core.selected_project = api_id;
     let picker = listed(&s);
@@ -666,7 +669,7 @@ fn the_workspace_lists_the_projects_catalog_and_marks_what_cant_start() {
         .iter()
         .map(|workflow| workflow.entry.id.as_str())
         .collect();
-    assert_eq!(ids, ["fix-issue", "review-pr"]);
+    assert_eq!(ids, ["fix-issue", "local-feature", "review-pr"]);
     assert_eq!(picker.selected.as_deref(), Some("fix-issue"));
     assert_eq!(picker.unloaded_notice(), None);
     assert_eq!(
@@ -1069,7 +1072,7 @@ fn the_workspace_says_what_needs_fixing_in_the_project() {
     assert_eq!(
         found.held_back.as_deref(),
         Some(
-            "2 workflows are held back from new runs: Fix issue (Frozen), Review a pull request (Frozen). Select one below to see why and what gives it back."
+            "3 workflows are held back from new runs: Fix issue (Frozen), Local feature development (Frozen), Review a pull request (Frozen). Select one below to see why and what gives it back."
         )
     );
     assert_eq!(found.source_error, None);
@@ -4481,7 +4484,7 @@ fn build_for_mode_toggles_between_empty_and_demo_without_losing_real_projects() 
         .workflows
         .workflows_overview_for_name(&restored.core, "real-app")
         .workflows;
-    assert_eq!(real_workflows.len(), 2);
+    assert_eq!(real_workflows.len(), 3);
     assert!(
         real_workflows
             .iter()

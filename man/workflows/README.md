@@ -3,6 +3,7 @@
 A workflow is a statechart. Each state can request work, wait for an answer or choose the next
 state from the result. [Author a workflow](statecharts.md) in YAML or on the canvas.
 
+Use the built-in [Local feature development](local-feature.md) workflow from interview through final review.
 Follow a [two-slice example](artifact-cycle.md), [review the files behind a decision](reviewing-artifacts.md)
 or [export and verify selected versions offline](exporting-artifacts.md).
 To publish through a module, [choose what an archive can receive](publishing-artifacts.md).

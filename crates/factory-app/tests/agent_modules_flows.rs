@@ -5606,6 +5606,35 @@ fn link_project(app: &mut App, name: &str, repo_dir: &Path) {
         .unwrap();
 }
 
+#[test]
+fn a_local_feature_starts_from_a_brief_without_a_tracker_or_project_workflow() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("labels");
+    init_repo(&repo);
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    link_project(&mut app, "labels", &repo);
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-local-feature").unwrap();
+    app.press("id:wfo-row-local-feature").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-input-feature").unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text("id:wfo-run-input-test_command")
+            .unwrap(),
+        Some("cargo test --workspace")
+    );
+    app.type_text("id:wfo-run-input-feature", "Normalize label spacing")
+        .unwrap();
+    app.press("id:wfo-run-start").unwrap();
+    app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
+    app.wait_for("text:/Normalize label spacing/").unwrap();
+    assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
 /// Starts a run of the workflow `id` with Run… on the Workflows page, which opens the run view.
 fn start_run(app: &mut App, id: &str) {
     app.press("id:sidebar-workflows-1").unwrap();
@@ -7689,7 +7718,7 @@ fn a_modules_definitions_join_the_project_with_its_badge_until_it_is_turned_off(
 
     // The module's workflow is on the Workflows page beside Bruk's, with the module's badge.
     app.press("id:sidebar-workflows-1").unwrap();
-    app.wait_for_within("kit-repo · 3 workflows · 0 running", WAIT)
+    app.wait_for_within("kit-repo · 4 workflows · 0 running", WAIT)
         .unwrap();
     assert!(app.screen().shows("Security sweep"));
     assert!(app.screen().shows("Module · Review Kit"));
@@ -7733,7 +7762,7 @@ fn a_modules_definitions_join_the_project_with_its_badge_until_it_is_turned_off(
     app.wait_for_within("id:prefs-module-acme-review-kit-off", WAIT)
         .unwrap();
     app.press_key("mod+w").unwrap();
-    app.wait_for_within("kit-repo · 2 workflows · 0 running", WAIT)
+    app.wait_for_within("kit-repo · 3 workflows · 0 running", WAIT)
         .unwrap();
     assert!(!app.screen().shows("Security sweep"));
     assert!(!app.screen().shows("Module · Review Kit"));
@@ -7745,7 +7774,7 @@ fn a_modules_definitions_join_the_project_with_its_badge_until_it_is_turned_off(
     app.press("id:prefs-module-acme-review-kit-switch").unwrap();
     app.wait_for_within("Turned Review Kit on.", WAIT).unwrap();
     app.press_key("mod+w").unwrap();
-    app.wait_for_within("kit-repo · 3 workflows · 0 running", WAIT)
+    app.wait_for_within("kit-repo · 4 workflows · 0 running", WAIT)
         .unwrap();
     assert!(app.screen().shows("Security sweep"));
 }
@@ -7828,7 +7857,7 @@ states:
     open_chats_for(&mut app, "notify-repo", &repo_dir);
 
     app.press("id:sidebar-workflows-1").unwrap();
-    app.wait_for_within("notify-repo · 3 workflows · 0 running", WAIT)
+    app.wait_for_within("notify-repo · 4 workflows · 0 running", WAIT)
         .unwrap();
     app.press("id:wfo-row-notify").unwrap();
     app.wait_for("Tell the channel").unwrap();
@@ -8515,7 +8544,7 @@ fn validating_a_workflow_warns_about_subagents_that_run_otherwise_than_written()
     });
     link_project(&mut app, "lead-repo", &repo_dir);
     app.press("id:sidebar-workflows-1").unwrap();
-    app.wait_for_within("lead-repo · 3 workflows · 0 running", WAIT)
+    app.wait_for_within("lead-repo · 4 workflows · 0 running", WAIT)
         .unwrap();
     app.press("id:wfo-row-delegate").unwrap();
     app.press("id:wfo-inspector-edit").unwrap();

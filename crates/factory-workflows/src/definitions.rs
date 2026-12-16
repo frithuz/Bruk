@@ -2985,8 +2985,8 @@ mod tests {
         let catalog = BrukCatalog::builtin_only();
         assert_eq!(catalog.effective_agents().len(), 4);
         assert_eq!(catalog.effective_skills().len(), 2);
-        assert_eq!(catalog.effective_composites().len(), 2);
-        assert_eq!(catalog.effective_workflows().len(), 2);
+        assert_eq!(catalog.effective_composites().len(), 3);
+        assert_eq!(catalog.effective_workflows().len(), 3);
 
         let diagnostics = catalog.validate();
         assert!(
@@ -4749,6 +4749,12 @@ states:
         assert_eq!(fix.issue_input(), Some("issue"));
         assert!(fix.inputs["issue"].needs_value());
         assert_eq!(fix.issue_problem(), None);
+
+        let feature = catalog.resolve_workflow("builtin/local-feature").unwrap();
+        assert_eq!(feature.issue_input(), Some("issue"));
+        assert_eq!(feature.issue_problem(), None);
+        assert!(!feature.inputs["issue"].needs_value());
+        assert!(!feature.inputs["feature"].needs_value());
 
         let review = catalog.resolve_workflow("review-pr").unwrap();
         assert_eq!(review.issue_input(), None);

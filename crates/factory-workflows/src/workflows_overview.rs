@@ -249,6 +249,7 @@ pub struct WorkflowRecentRun {
 pub enum WorkflowTemplateKind {
     Blank,
     FixAnIssue,
+    LocalFeature,
     ReviewPullRequest,
 }
 
@@ -257,6 +258,7 @@ impl WorkflowTemplateKind {
         match self {
             Self::Blank => "Blank workflow",
             Self::FixAnIssue => "Fix an issue",
+            Self::LocalFeature => "Local feature development",
             Self::ReviewPullRequest => "Review a pull request",
         }
     }
@@ -265,6 +267,7 @@ impl WorkflowTemplateKind {
         match self {
             Self::Blank => "Start with one step",
             Self::FixAnIssue => "Plan, fix in a loop, review, PR",
+            Self::LocalFeature => "Plan, test and approve on a local branch",
             Self::ReviewPullRequest => "Approve before posting findings",
         }
     }
@@ -273,6 +276,7 @@ impl WorkflowTemplateKind {
         match self {
             Self::Blank => "wfo-template-blank",
             Self::FixAnIssue => "wfo-template-fix-issue",
+            Self::LocalFeature => "wfo-template-local-feature",
             Self::ReviewPullRequest => "wfo-template-review-pr",
         }
     }
@@ -1294,6 +1298,19 @@ impl ProjectWorkflowsOverview {
                     WorkflowInputSpec::text("test_command").with_default("cargo test --workspace"),
                 ],
             ),
+            WorkflowTemplateKind::LocalFeature => {
+                let catalog = BrukCatalog::builtin_only();
+                let definition = catalog
+                    .resolve_workflow("builtin/local-feature")
+                    .expect("local feature template ships with Bruk");
+                let preview = workflow_entry_from_def(definition, &catalog);
+                (
+                    template.title(),
+                    template.subtitle(),
+                    preview.step_groups,
+                    preview.inputs,
+                )
+            }
             WorkflowTemplateKind::ReviewPullRequest => (
                 "Review a pull request",
                 "Review the changes read-only and post the findings as a comment after approval.",

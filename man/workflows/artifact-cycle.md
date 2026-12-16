@@ -6,7 +6,7 @@ and [scripted answers](../../examples/artifacts/turns.json) run together in an o
 Bruk Dev exercise. Its temporary project has an isolated worktree and fake agents.
 Copying the workflow alone into your project would use your own agents.
 
-The example takes the review loop from `feature-dev-v3` and applies it to normalizing a
+The example takes the review loop from [Local feature development](local-feature.md) and applies it to normalizing a
 name. Its answers and test cases are fixed. A complete development workflow would need
 actual implementation, independent verification and a decision about shipping changes.
 

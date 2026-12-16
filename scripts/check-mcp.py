@@ -245,9 +245,9 @@ class Protocol(unittest.TestCase):
             self.assertEqual(entries, [e for e in examples if e["kind"] == kind])
         for key in ["revision", "reviews", "retry-check", "plan_review"]:
             self.assertIn("manual/workflows/statecharts/" + key, ids)
-        for key in ["fix-issue", "review-pr"]:
+        for key in ["fix-issue", "local-feature", "review-pr"]:
             self.assertIn("workflow/builtin/" + key, ids)
-        for key in ["fix-until-tests-pass", "review-and-open-pr"]:
+        for key in ["fix-until-tests-pass", "review-and-open-pr", "review-local-change"]:
             self.assertIn("composite/builtin/" + key, ids)
         self.assertTrue(all("yaml" not in e for e in examples))
         matches = self.client.call("list_examples", topic="retry-check")["examples"]
@@ -270,6 +270,10 @@ class Protocol(unittest.TestCase):
             md = self.client.call("read_docs", page_id=section["page_id"], section_id=section["section_id"])["markdown"]
             self.assertIn("```yaml\n" + example["yaml"] + "```", md)
             self.assertTrue(example["operations"])
+        feature = self.client.call("get_example", id="workflow/builtin/local-feature")
+        self.assertTrue(self.client.call("validate_workflow", yaml=feature["yaml"])["valid"])
+        review = self.client.call("get_example", id="composite/builtin/review-local-change")
+        self.assertIn("phase", review["inputs"])
         composite = self.client.call("get_example", id="composite/builtin/fix-until-tests-pass")
         self.assertIn("plan", composite["inputs"])
         self.client.rejects("get_example", id="../../.env")

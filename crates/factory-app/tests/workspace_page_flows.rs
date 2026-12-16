@@ -711,7 +711,7 @@ states:
             .unwrap()
     );
     assert!(app.screen().shows(
-        "2 workflows are held back from new runs: Fix issue (Frozen), Review a pull request (Frozen). Select one below to see why and what gives it back."
+        "3 workflows are held back from new runs: Fix issue (Frozen), Local feature development (Frozen), Review a pull request (Frozen). Select one below to see why and what gives it back."
     ));
     for banner in [
         "id:workspace-unloaded-banner",

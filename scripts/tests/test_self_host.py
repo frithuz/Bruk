@@ -49,10 +49,12 @@ send("complete")
         self.assertEqual(set(result), {"channel", "profile", "pid", "result"})
 
     @skipUnless(sys.platform == "darwin", "macOS application sandbox")
-    def test_artifacts_are_run_without_ip_networking(self):
-        self.fixture("""
+    def test_offline_examples_are_run_without_ip_networking(self):
+        for mode in ("artifacts", "feature"):
+            with self.subTest(mode=mode):
+                self.fixture(f"""
 import errno, socket
-assert sys.argv[3:] == ["--artifacts"]
+assert sys.argv[3:] == ["--{mode}"]
 with socket.socket() as sock:
     try:
         sock.bind(("127.0.0.1", 0))
@@ -64,7 +66,8 @@ send("ready")
 assert input() == sys.argv[2]
 send("complete")
 """)
-        self.assertEqual(launcher.launch(self.exe, self.home, 10, artifacts=True)["artifacts"], "passed")
+                result = launcher.launch(self.exe, self.home / mode, 10, **{mode: True})
+                self.assertEqual(result[mode], "passed")
 
     def test_archive_key_only_crosses_private_handshake_for_expected_services(self):
         options = "both 1 2 3 4 5 " + "a" * 32

@@ -1081,6 +1081,7 @@ fn templates_section() -> impl IntoElement {
                 .child(template_card(WorkflowTemplateKind::Blank))
                 .child(template_card(WorkflowTemplateKind::FixAnIssue))
                 .child(template_card(WorkflowTemplateKind::ReviewPullRequest))
+                .child(template_card(WorkflowTemplateKind::LocalFeature))
                 .child(when(|| !store::demo_mode(), import_template_card)),
         )
 }

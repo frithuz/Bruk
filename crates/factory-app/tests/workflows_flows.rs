@@ -3256,12 +3256,13 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     assert!(app.screen().shows("Never run"));
     assert!(app.screen().shows("Draft"));
 
-    // Verify run outcome legend and all 4 starter template cards.
+    // Verify the run outcome legend and starter template cards.
     assert!(app.screen().shows("Succeeded"));
     assert!(app.screen().shows("Failed or stopped"));
     assert!(app.screen().shows("Running or waiting"));
     assert!(app.screen().shows("No run yet"));
     assert!(app.screen().shows("Start from a template"));
+    assert!(app.screen().shows("Local feature development"));
     assert!(app.screen().shows("Blank workflow"));
     assert!(app.screen().shows("Start with one step"));
     assert!(app.screen().shows("Fix an issue"));
@@ -7547,7 +7548,7 @@ states:
 
     // Workflows overview shows Built-in workflows + definition pack workflow with layer badges.
     app.press("id:sidebar-workflows-1").unwrap();
-    app.wait_for("catalog-repo · 3 workflows · 0 running")
+    app.wait_for("catalog-repo · 4 workflows · 0 running")
         .unwrap();
     assert!(app.screen().shows("Fix issue"));
     assert!(app.screen().shows("Built-in"));
@@ -7581,7 +7582,7 @@ states:
     );
 
     app.press("id:wfe-header-back").unwrap();
-    app.wait_for("catalog-repo · 3 workflows · 0 running")
+    app.wait_for("catalog-repo · 4 workflows · 0 running")
         .unwrap();
     assert!(app.screen().shows("Project"));
 }
@@ -7841,7 +7842,7 @@ states:
 
     // The Workflows page lists what didn't load, each with why.
     app.press("id:sidebar-workflows-1").unwrap();
-    app.wait_for("broken-repo · 3 workflows · 0 running")
+    app.wait_for("broken-repo · 4 workflows · 0 running")
         .unwrap();
     app.wait_for("id:wfo-unloaded-banner").unwrap();
     assert!(app.screen().shows("Didn't load"));

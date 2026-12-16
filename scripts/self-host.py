@@ -195,7 +195,7 @@ def check_module_exit(profile):
 
 
 def launch(exe, home, timeout, modules=False, links=False, probe=None, artifacts=False,
-           workflow_events=None, archive=None):
+           workflow_events=None, archive=None, feature=False):
     token = secrets.token_hex(16)
     work = home / "tmp"
     work.mkdir(parents=True)
@@ -206,11 +206,11 @@ def launch(exe, home, timeout, modules=False, links=False, probe=None, artifacts
                GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     deadline = time.monotonic() + timeout
     args = [str(exe), "--self-host", token] + (["--trace-links"] if links else [])
-    if artifacts:
+    if artifacts or feature:
         # Keep local IPC for the desktop. Even the fake agents and commands
         # cannot open IPv4/IPv6 connections, including loopback.
         policy = "(version 1) (allow default) (deny network* (local ip) (remote ip))"
-        args = ["/usr/bin/sandbox-exec", "-p", policy, *args, "--artifacts"]
+        args = ["/usr/bin/sandbox-exec", "-p", policy, *args, "--feature" if feature else "--artifacts"]
     viewer = probe and probe.startswith("viewer ")
     if archive:
         args.append("--archive")
@@ -234,6 +234,8 @@ def launch(exe, home, timeout, modules=False, links=False, probe=None, artifacts
         result = {"channel": "dev", "profile": str(profile), "pid": child.pid, "result": "succeeded"}
         if artifacts:
             result["artifacts"] = "passed"
+        if feature:
+            result["feature"] = "passed"
         if links:
             result["trace_links"] = "passed"
         if modules:
@@ -256,11 +258,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", action="store_true", help="rebuild the Dev bundle first")
     parser.add_argument("--artifacts", action="store_true", help="run the offline two-slice artifact cycle")
+    parser.add_argument("--feature", action="store_true", help="exercise local feature development offline")
     parser.add_argument("--modules", action="store_true", help="exercise local module installation and contributions")
     parser.add_argument("--trace-links", action="store_true", help="verify run and chat trace actions without a network request")
     parser.add_argument("--telemetry", action="store_true", help="exercise isolated loopback OTLP and SDK exporters")
     parser.add_argument("--timeout", type=float, default=90, help="seconds from launch through exit")
     args = parser.parse_args()
+    if args.feature and (args.modules or args.trace_links or args.telemetry or args.artifacts):
+        parser.error("--feature requires its own offline profile")
     if args.artifacts and (args.modules or args.trace_links or args.telemetry):
         parser.error("--artifacts requires its own offline profile")
     if args.telemetry and (args.modules or args.trace_links):
@@ -280,7 +285,7 @@ def main():
             result = check_telemetry.exercise(root, exe, launch, args.timeout)
         else:
             result = launch(exe, root / "home", args.timeout, modules=args.modules, links=args.trace_links,
-                            artifacts=args.artifacts)
+                            artifacts=args.artifacts, feature=args.feature)
     print(json.dumps(result))
 
 

@@ -29,12 +29,20 @@ pub fn builtins() -> DefinitionBundle {
             include_str!("../builtins/charts/fix-issue.yaml"),
         )
         .with_workflow(
+            "local-feature",
+            include_str!("../builtins/charts/local-feature.yaml"),
+        )
+        .with_workflow(
             "review-pr",
             include_str!("../builtins/charts/review-pr.yaml"),
         )
         .with_composite(
             "fix-until-tests-pass",
             include_str!("../builtins/charts/fix-until-tests-pass.yaml"),
+        )
+        .with_composite(
+            "review-local-change",
+            include_str!("../builtins/charts/review-local-change.yaml"),
         )
         .with_composite(
             "review-and-open-pr",

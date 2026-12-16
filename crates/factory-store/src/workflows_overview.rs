@@ -712,6 +712,7 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                             let base_id = match template {
                                 WorkflowTemplateKind::Blank => "custom-workflow",
                                 WorkflowTemplateKind::FixAnIssue => "fix-issue",
+                                WorkflowTemplateKind::LocalFeature => "local-feature",
                                 WorkflowTemplateKind::ReviewPullRequest => "review-pr",
                             };
                             let source = if template == WorkflowTemplateKind::Blank {

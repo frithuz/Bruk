@@ -1,6 +1,6 @@
 # Local artifact cycle
 
-Run a deterministic subset of the planning, review and test loop in `feature-dev-v3`.
+Run a deterministic subset of the planning, review and test loop in [Local feature development](../../man/workflows/local-feature.md).
 The small [statechart](artifact-cycle.yaml) runs real shell commands and review gates.
 A scripted provider answers the seven agent turns from [turns.json](turns.json). No
 account, remote, collector, archive or audit receiver is involved.

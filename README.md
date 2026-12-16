@@ -28,6 +28,9 @@ and review decisions to the next state, run checks in parallel and share work th
 Start a run yourself or let intake pick up an issue or pull request. After an interruption,
 [review the saved work](man/workflows/held-runs.md#checking-interrupted-work) before continuing.
 
+[Develop a feature on a local branch](man/workflows/local-feature.md) from a brief through
+plan approval, testing and final review.
+
 </td>
 <td width="50%" valign="top">
 

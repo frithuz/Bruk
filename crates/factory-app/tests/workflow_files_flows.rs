@@ -606,6 +606,15 @@ fn overview_uses_the_saved_revision_and_keeps_the_pending_override() {
     let template = read(&dir.join("review-pr.yaml"));
     assert!(template.metadata().draft);
     assert_eq!(template.id(), "review-pr");
+
+    assert!(!dir.join("local-feature.yaml").exists());
+    app.press("id:wfo-template-local-feature").unwrap();
+    app.wait_for("id:wfo-inspector >> text:Local feature development")
+        .unwrap();
+    let feature = read(&dir.join("local-feature.yaml"));
+    assert!(feature.metadata().draft);
+    assert_eq!(feature.id(), "local-feature");
+    assert!(feature.authored()["states"]["implementation_review"].is_object());
     assert!(read(&dir.join("fix-issue.yaml")).metadata().draft);
 }
 
