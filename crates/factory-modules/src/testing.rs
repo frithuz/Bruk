@@ -171,6 +171,7 @@ impl BuiltinAgent {
                 ]))
                 .pushing_status_on_initialize(),
             Self::Codex => FakeAcpAgent::new()
+                .with_account_kind("account")
                 .with_auth_methods(json!([
                     { "id": "api-key", "name": "API key" },
                     { "id": "chat-gpt-device-code", "name": "Device code" },

@@ -202,6 +202,7 @@ struct Config {
     push_status_on_initialize: bool,
     deferred_auth_status: bool,
     legacy_status: Option<Value>,
+    account_kind: Option<String>,
     status_for_env: Option<StatusForEnv>,
     failing_mcp_server: Option<String>,
     notice_mcp_server: Option<String>,
@@ -334,6 +335,7 @@ impl FakeAcpAgent {
                     push_status_on_initialize: false,
                     deferred_auth_status: false,
                     legacy_status: None,
+                    account_kind: None,
                     status_for_env: None,
                     failing_mcp_server: None,
                     notice_mcp_server: None,
@@ -435,6 +437,12 @@ impl FakeAcpAgent {
         F: Fn(&BTreeMap<String, String>) -> Option<Value> + Send + Sync + 'static,
     {
         self.configure(|config| config.status_for_env = Some(Arc::new(status)))
+    }
+
+    /// Report a known login method on signed-in status responses.
+    #[must_use]
+    pub fn with_account_kind(self, kind: impl Into<String>) -> Self {
+        self.configure(|config| config.account_kind = Some(kind.into()))
     }
 
     /// Also pushes this legacy `_auth/status_update` after `initialize`.
@@ -1187,11 +1195,14 @@ impl Proc {
 
     /// What `auth/status` answers now.
     fn status(&self) -> Value {
-        let configured = self.config().status_for_env;
-        if let Some(status) = configured.and_then(|status| status(&self.env)) {
+        let config = self.config();
+        if let Some(status) = config.status_for_env.and_then(|status| status(&self.env)) {
             return status;
         }
         let state = if self.world().authenticated {
+            if let Some(kind) = config.account_kind {
+                return json!({"state":"authenticated","accounts":[{"label":"Test login","active":true,"_meta":{"kind":kind}}]});
+            }
             "authenticated"
         } else {
             "unauthenticated"
