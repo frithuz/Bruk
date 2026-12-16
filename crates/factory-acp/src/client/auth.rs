@@ -948,11 +948,15 @@ pub fn run_terminal_auth(
     while let Some(left) = drain_until.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
             Ok(LoginOutput::Line(line)) => report(line),
-            Ok(LoginOutput::Cancelled) => {}
-            Err(_) => break,
+            Ok(LoginOutput::Cancelled) | Err(_) => break,
         }
     }
     token.cancel();
+    // The cancel hook can stop the command between the loop's check and try_wait.
+    // Check the caller's token again before treating that exit as a login failure.
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
     if exit.success() {
         return Ok(());
     }

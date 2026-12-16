@@ -13,10 +13,10 @@ use factory_acp::{
     testing::{AuthBehavior, FakeAcpAgent, TerminalLogin},
 };
 use factory_module_api::{
-    CancelToken,
+    CancelToken, ModuleId,
     agent::{AgentError, AuthEvent, AuthMethodKind, AuthStatus, SandboxMode, SessionStartRequest},
-    services::{ProcessSpec, SessionEnvToken},
-    testing::{RecordingAuthEvents, RecordingSessionCallbacks},
+    services::{ProcessExit, ProcessOutput, ProcessSpec, SessionEnvToken},
+    testing::{RecordingAuthEvents, RecordingSessionCallbacks, TestHost},
 };
 use serde_json::{Map, json};
 
@@ -297,6 +297,28 @@ fn terminal_sign_in_runs_the_methods_command_with_the_agents_environment() {
         login.env.get("FAKE_HOME").map(String::as_str),
         Some("/data/fake")
     );
+}
+
+#[test]
+fn cancelling_as_the_terminal_login_exits_takes_precedence_over_its_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = TestHost::new(ModuleId::from_static("bruk.test-agent"), dir.path());
+    // The scripted process has already exited on the first poll. Cancel while the client
+    // delivers its last line, before it interprets the exit status.
+    host.process().stub_any_args(
+        "fake-agent",
+        ProcessOutput::new(ProcessExit::killed(9), "Waiting for login.\n", ""),
+    );
+    let cancel = CancelToken::new();
+    let result = run_terminal_auth(
+        &host.context(),
+        ProcessSpec::new("fake-agent"),
+        UrlOpening::HostOpens,
+        &|_| cancel.cancel(),
+        Some(WAIT),
+        &cancel,
+    );
+    assert_eq!(result, Err(AgentError::Cancelled));
 }
 
 #[test]
