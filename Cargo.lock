@@ -1397,7 +1397,7 @@ name = "factory-acp"
 version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "factory-module-api",
  "flate2",
@@ -1678,7 +1678,7 @@ dependencies = [
 name = "factory-module-langfuse"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "factory-module-api",
  "hmac 0.12.1",
@@ -1711,7 +1711,7 @@ dependencies = [
 name = "factory-module-sdk"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "factory-module-api",
  "factory-module-protocol",
  "serde",
@@ -1723,7 +1723,7 @@ dependencies = [
 name = "factory-modules"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "dirs",
  "factory-acp",
  "factory-config",
@@ -1832,7 +1832,7 @@ name = "factory-secrets"
 version = "0.0.0"
 dependencies = [
  "aho-corasick",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "core-foundation",
  "dbus-secret-service-keyring-store",
