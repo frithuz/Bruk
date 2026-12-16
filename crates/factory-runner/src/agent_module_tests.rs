@@ -167,7 +167,8 @@ type Script = dyn Fn(&Turn<'_>) -> Result<PromptOutcome, AgentError> + Send + Sy
 /// Whether a session opens: `Some` is why it doesn't.
 type OpenCheck = dyn Fn(&SessionStartRequest) -> Option<AgentError> + Send + Sync;
 
-struct FakeClaude {
+struct ScriptedAgent {
+    provider: &'static str,
     capabilities: AgentCapabilities,
     side_effects: WorkspaceSideEffects,
     script: Arc<Script>,
@@ -175,9 +176,14 @@ struct FakeClaude {
     open_check: Option<Arc<OpenCheck>>,
 }
 
-impl AgentProvider for FakeClaude {
+impl AgentProvider for ScriptedAgent {
     fn descriptor(&self) -> AgentDescriptor {
-        AgentDescriptor::new(AgentProviderId::from_static("claude"), "Claude", "Cl")
+        let (name, badge) = match self.provider {
+            "claude" => ("Claude", "Cl"),
+            "codex" => ("Codex", "Cx"),
+            _ => unreachable!(),
+        };
+        AgentDescriptor::new(AgentProviderId::from_static(self.provider), name, badge)
             .with_account_method(factory_module_api::agent::AccountMethod::new(
                 "key",
                 factory_module_api::agent::LoginOwnership::Managed,
@@ -276,18 +282,18 @@ impl AgentSession for FakeSession {
 }
 
 struct FakeModule {
-    agent: Arc<FakeClaude>,
+    agent: Arc<ScriptedAgent>,
 }
 
 impl Module for FakeModule {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::new(
-            ModuleId::from_static("bruk.fake-claude"),
-            "Fake Claude",
+            ModuleId::new(format!("bruk.fake-{}", self.agent.provider)).unwrap(),
+            format!("Fake {}", self.agent.descriptor().name),
             "1.0.0",
         )
         .with_capability(factory_module_api::Capability::Storage)
-        .with_agent_provider(AgentProviderId::from_static("claude"))
+        .with_agent_provider(AgentProviderId::from_static(self.agent.provider))
     }
 
     fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
@@ -339,7 +345,8 @@ fn fake_host_leaving(
 ) -> (Arc<ModuleHost>, Arc<Recorded>) {
     let rec = Arc::new(Recorded::default());
     let module = FakeModule {
-        agent: Arc::new(FakeClaude {
+        agent: Arc::new(ScriptedAgent {
+            provider: "claude",
             capabilities,
             side_effects,
             script,
@@ -3194,7 +3201,8 @@ fn pull_request_review_posts_only_when_the_workflow_allows_it() {
         let (tracker, issues) = recording_issue_module();
         let rec = Arc::new(Recorded::default());
         let module = FakeModule {
-            agent: Arc::new(FakeClaude {
+            agent: Arc::new(ScriptedAgent {
+                provider: "claude",
                 capabilities: caps(),
                 side_effects: WorkspaceSideEffects::default(),
                 script: Arc::new(|turn| {
@@ -6052,4 +6060,134 @@ fn concurrent_runs_keep_separate_logins_and_homes_on_each_dispatch() {
             assert_eq!(dir, home);
         }
     }
+}
+
+#[test]
+fn both_accounts_survive_parallel_work_inside_a_composite() {
+    use factory_workflows::run_accounts::{RunAccount, RunAccounts};
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let rec = Arc::new(Recorded::default());
+    let modules = ["claude", "codex"]
+        .into_iter()
+        .map(|provider| {
+            Arc::new(FakeModule {
+                agent: Arc::new(ScriptedAgent {
+                    provider,
+                    capabilities: caps(),
+                    side_effects: Default::default(),
+                    script: ends_well(),
+                    rec: rec.clone(),
+                    open_check: None,
+                }),
+            }) as Arc<dyn Module>
+        })
+        .collect();
+    let host = Arc::new(ModuleHost::start(
+        ModuleHostConfig::new(temp.path().join("modules")),
+        modules,
+    ));
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    let claude = AgentProviderId::from_static("claude");
+    let codex = AgentProviderId::from_static("codex");
+    let providers = [claude.clone(), codex.clone()];
+    let agents = AgentModules::new(ModuleHostSlot::running(host), providers.clone());
+    let pair = parallel(
+        "both",
+        "done",
+        "all",
+        vec![
+            (
+                "a",
+                vec![agent_step("plan", "done", Some("reviewer"), "Plan", &[])],
+            ),
+            (
+                "b",
+                vec![invoke(
+                    "review",
+                    "done",
+                    "Review",
+                    "bruk.agent",
+                    json!({"agent":"reviewer","prompt":"Review","provider":"codex"}),
+                )],
+            ),
+        ],
+    );
+    let composites = repo.join(".agents/bruk/composites");
+    fs::create_dir_all(&composites).unwrap();
+    fs::write(
+        composites.join("pair.yaml"),
+        machine("pair", vec![pair]).to_string(),
+    )
+    .unwrap();
+    let mut req = module_request(
+        &repo,
+        vec![
+            agent_step("setup", "check", None, "Prepare", &[]),
+            invoke("check", "done", "Check", "composite/pair", json!({})),
+        ],
+        temp.path().join("runtime"),
+        agents,
+    );
+    req.catalog = BrukCatalog::load_for_project(&repo);
+    req.use_isolated_worktrees = true;
+    let steps = factory_workflows::agent_steps(
+        &req.workflow,
+        factory_workflows::StepAgentDefaults {
+            catalog: &req.catalog,
+            default_provider: &claude,
+            model_override: None,
+        },
+    );
+    let work = "claude:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let personal = "codex:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    req.access = RunAccess::bound(RunAccounts {
+        automatic: true,
+        default_provider: claude.clone(),
+        model_override: None,
+        agent_defaults: Default::default(),
+        agents: steps.into_iter().map(|s| s.agent).collect(),
+        original: [
+            (
+                claude,
+                RunAccount {
+                    id: work.into(),
+                    name: "Work".into(),
+                },
+            ),
+            (
+                codex,
+                RunAccount {
+                    id: personal.into(),
+                    name: "Personal".into(),
+                },
+            ),
+        ]
+        .into(),
+        changes: vec![],
+        dispatches: vec![],
+    });
+    let access = req.access.clone();
+    let events = run_with(req, |_, _| {});
+    assert_eq!(
+        run_finished(&events).0,
+        RunExecutionState::Succeeded,
+        "{:?}",
+        run_finished(&events).1
+    );
+    let mut actual = lock(&rec.accounts)
+        .iter()
+        .map(|(id, _, _)| id.clone())
+        .collect::<Vec<_>>();
+    actual.sort();
+    assert_eq!(actual, [work, work, personal]);
+    let accounts = access.snapshot().unwrap();
+    assert_eq!(accounts.dispatches.len(), 3);
+    assert!(
+        accounts
+            .dispatches
+            .iter()
+            .all(|d| Some(&d.account) == accounts.selected(&d.provider))
+    );
 }

@@ -142,7 +142,8 @@ fn fixture(dir: &Path, yaml: &str, script: Arc<Script>) -> (ProjectDatabase, Exe
     init_repo(&repo);
     let rec = Arc::new(Recorded::default());
     let agent = FakeModule {
-        agent: Arc::new(FakeClaude {
+        agent: Arc::new(ScriptedAgent {
+            provider: "claude",
             capabilities: caps().with_prompt(
                 factory_module_api::agent::PromptCapabilities::new()
                     .with_additional_directories(true),

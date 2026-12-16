@@ -214,6 +214,7 @@ struct Provider {
     fake: FakeAcpAgent,
     /// Every session asked for, the step's and its children's.
     starts: Mutex<Vec<SessionStartRequest>>,
+    accounts: Mutex<Vec<String>>,
 }
 
 impl AgentProvider for Provider {
@@ -223,6 +224,11 @@ impl AgentProvider for Provider {
             self.agent.name(),
             "Fk",
         )
+        .with_account_method(factory_module_api::agent::AccountMethod::new(
+            "key",
+            factory_module_api::agent::LoginOwnership::Managed,
+            true,
+        ))
         .with_capabilities(self.agent.capabilities())
     }
 
@@ -240,6 +246,9 @@ impl AgentProvider for Provider {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        if let Some(account) = _ctx.account() {
+            lock(&self.accounts).push(account.id().into());
+        }
         lock(&self.starts).push(request.clone());
         let mut spec = ProcessSpec::new("fake-agent");
         // As the Codex module starts its adapter: the session's part of `CODEX_CONFIG`.
@@ -366,6 +375,7 @@ where
         agent,
         fake: fake.clone(),
         starts: Mutex::default(),
+        accounts: Mutex::default(),
     });
     let config = ModuleHostConfig::new(home.path().join("modules"))
         .with_mcp_relay(McpRelay::new(RELAY, Vec::<String>::new()));
@@ -729,7 +739,34 @@ fn a_step_hands_work_to_its_subagents_and_gets_their_reports() {
             turn.message(&format!("tools={} {answers}", tools.join(",")));
             FakeTurnEnd::end_turn().with_usage(step_usage())
         });
-        let events = run_with(f.request(Duration::from_secs(10)), |_, event| {
+        use factory_workflows::{
+            StepAgent,
+            run_accounts::{RunAccount, RunAccounts},
+        };
+        let mut req = f.request(Duration::from_secs(10));
+        let provider = req.default_provider.clone();
+        let account = format!("{}:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", provider.as_str());
+        req.access = RunAccess::bound(RunAccounts {
+            automatic: false,
+            default_provider: provider.clone(),
+            model_override: None,
+            agent_defaults: Default::default(),
+            agents: vec![StepAgent {
+                provider: provider.clone(),
+                model: None,
+            }],
+            original: [(
+                provider,
+                RunAccount {
+                    id: account.clone(),
+                    name: "Work".into(),
+                },
+            )]
+            .into(),
+            changes: vec![],
+            dispatches: vec![],
+        });
+        let events = run_with(req, |_, event| {
             if matches!(
                 event,
                 RunnerEvent::TranscriptAppended {
@@ -742,6 +779,11 @@ fn a_step_hands_work_to_its_subagents_and_gets_their_reports() {
         });
         let (status, error) = run_status(&events);
         assert_eq!(status, RunExecutionState::Succeeded, "{agent:?} {error:?}");
+        assert_eq!(
+            *lock(&f.provider.accounts),
+            vec![account; 3],
+            "lead and both children"
+        );
         let reply = reply(&events);
         assert!(
             reply.contains("tools=delegate_to_helper,delegate_to_scout,wait_for_subagents"),
