@@ -1,0 +1,88 @@
+{
+  "/states/draft/invoke/onDone/0": {
+    "emit": {
+      "delivery.plan_written": {"plan": "main", "version": 1, "revision": 0}
+    }
+  },
+  "/states/draft/invoke/onDone/1": {
+    "emit": {
+      "delivery.plan_revised": {"plan": "main", "version": 2, "revision": 1, "reason": "review"}
+    }
+  },
+  "/states/reviewers/states/correctness/states/read": {
+    "on_completion": {
+      "inspect": {
+        "delivery.review_completed": {"reviewer": "correctness", "review": "logic", "findings": 1},
+        "delivery.finding_reported": {"reviewer": "correctness", "review": "logic", "finding": "F1", "work_unit": 2}
+      }
+    }
+  },
+  "/states/reviewers/states/style/states/read": {
+    "on_completion": {
+      "critique": {
+        "delivery.review_completed": {"reviewer": "style", "review": "style", "findings": 2},
+        "delivery.finding_reported": {"reviewer": "style", "review": "style", "finding": "F2", "work_unit": 2}
+      }
+    }
+  },
+  "/states/reviewers/states/style/states/read/invoke/onDone": {
+    "emit": {
+      "delivery.finding_reported": {"reviewer": "style", "review": "style", "finding": "F3", "work_unit": 1}
+    }
+  },
+  "/states/review/invoke/onDone/0": {
+    "emit": {
+      "delivery.finding_disposition": {"finding": "F2", "verdict": "invalid", "disposition": "dismissed"}
+    }
+  },
+  "/states/review/invoke/onDone/1": {
+    "emit": {
+      "delivery.plan_approved": {"plan": "main", "version": 2},
+      "delivery.finding_disposition": {"finding": "F1", "verdict": "valid", "disposition": "fixed"}
+    }
+  },
+  "/states/RED/invoke/onDone/0": {
+    "emit": {
+      "delivery.red_baseline": {"work_unit": "{{ context.slice }}", "baseline": "{{ context.slice + context.reopened }}"}
+    }
+  },
+  "/states/GREEN/invoke/onDone": {
+    "emit": {
+      "delivery.slice_transition": {"work_unit": "{{ context.slice }}", "phase": "green", "reason": "advance"}
+    }
+  },
+  "/states/compare": {
+    "on_completion": {
+      "compare": {
+        "delivery.green_test_comparison": {"work_unit": "{{ context.slice }}", "baseline": "{{ context.slice + context.reopened }}", "comparison": "unchanged"}
+      }
+    }
+  },
+  "/states/compare/invoke/onDone/1": {
+    "emit": {
+      "delivery.plan_comparison": {"work_unit": 1, "plan": "main", "version": 2, "assessment": "matches"}
+    }
+  },
+  "/states/compare/invoke/onDone/2": {
+    "emit": {
+      "delivery.slice_transition": {"work_unit": 2, "phase": "red", "reason": "reopen", "rework": "r1"},
+      "delivery.criterion_rework": {"work_unit": 2, "rework": "r1", "criterion": "coverage", "reason": "omission"},
+      "delivery.plan_comparison": {"work_unit": 2, "plan": "main", "version": 2, "assessment": "deviates"}
+    }
+  },
+  "/states/compare/invoke/onDone/3": {
+    "emit": {
+      "delivery.plan_comparison": {"work_unit": 2, "plan": "main", "version": 2, "assessment": "matches"}
+    }
+  },
+  "/states/check/invoke/onDone/0": {
+    "emit": {
+      "delivery.slice_transition": {"work_unit": 2, "phase": "green", "reason": "retry"}
+    }
+  },
+  "/states/check/invoke/onDone/1": {
+    "emit": {
+      "delivery.slice_transition": {"work_unit": 2, "phase": "done", "reason": "advance"}
+    }
+  }
+}

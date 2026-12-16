@@ -6,6 +6,7 @@ mod contributions;
 mod lifecycle;
 mod telemetry;
 mod trace_links;
+mod workflow_events;
 
 use std::{
     ffi::OsStr,
@@ -113,7 +114,19 @@ fn prepare_fixture(
     repo: &Path,
     provider: &Offline,
 ) -> Result<(ProjectDatabase, factory_types::Project), &'static str> {
+    let chart;
     let (name, flow) = match provider {
+        Offline::Artifacts(a) if a.collector.is_some() => {
+            chart = workflow_events::chart(a.document)?;
+            (
+                if a.document {
+                    "documents"
+                } else {
+                    "artifact-cycle"
+                },
+                chart.as_str(),
+            )
+        }
         Offline::Artifacts(_) => ("artifact-cycle", artifacts::FLOW),
         Offline::Telemetry => ("self-host", telemetry::FLOW),
         Offline::Disabled => ("self-host", FLOW),
@@ -202,9 +215,15 @@ fn mount(
     let mut registry = Registry::new();
     let (send, started) = mpsc::channel();
     let (observer, mounted) = mpsc::channel();
+    let receiver = matches!(&offline, Offline::Artifacts(a) if a.collector.is_some());
     registry.setup(move || {
         OBSERVER.set(Some(observer.clone()));
         let mut modules: Vec<Arc<dyn Module>> = vec![Arc::new(offline.clone())];
+        if let Offline::Artifacts(agents) = &offline
+            && let Some(recorder) = &agents.collector
+        {
+            modules.push(Arc::new(recorder.clone()));
+        }
         if links {
             modules.push(trace_links::fixture());
         } else if viewer {
@@ -232,6 +251,9 @@ fn mount(
         .map(|m| m.id.as_str().to_owned())
         .collect();
     let mut expected = vec!["fixture.offline"];
+    if receiver {
+        expected.push("fixture.receiver");
+    }
     if links || viewer {
         expected.push(trace_links::ID);
     }
@@ -265,7 +287,12 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     restrict(root);
     let repo = profile.home().projects_dir().join("fixture");
     let artifacts = option == Some(OsStr::new("--artifacts"));
-    let provider = if artifacts {
+    let document = option == Some(OsStr::new("--document-events"));
+    let events = document || option == Some(OsStr::new("--workflow-events"));
+    let recorder = workflow_events::Recorder::default();
+    let provider = if events {
+        Offline::Artifacts(artifacts::Agents::for_collector(recorder.clone(), document))
+    } else if artifacts {
         Offline::Artifacts(artifacts::Agents::default())
     } else if otel {
         Offline::Telemetry
@@ -289,12 +316,23 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     };
     report("ready")?;
     let options = ack.recv_timeout(LIMIT).map_err(|_| "launch cancelled")?;
+    if events {
+        let probe = workflow_events::Probe::configure(&desktop, &options, recorder, document)?;
+        if document {
+            probe.document(desktop, &db)?;
+        } else {
+            drop(db);
+            artifacts::exercise(&launch, desktop, Some(&probe))?;
+        }
+        probe.save_recording(root)?;
+        return report("complete");
+    }
     if artifacts {
         if !options.is_empty() {
             return Err("invalid artifact options");
         }
         drop(db);
-        artifacts::exercise(&launch, desktop)?;
+        artifacts::exercise(&launch, desktop, None)?;
         return report("complete");
     }
 

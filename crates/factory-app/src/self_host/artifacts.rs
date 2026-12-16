@@ -19,12 +19,22 @@ type Check<T = ()> = Result<T, &'static str>;
 
 #[derive(Clone, Default)]
 pub(super) struct Agents {
+    pub(super) collector: Option<workflow_events::Recorder>,
+    pub(super) document: bool,
     reviewers: Arc<(Mutex<Vec<PathBuf>>, Condvar)>,
     #[cfg(test)]
     broken_plan: Option<&'static str>,
 }
 
 impl Agents {
+    pub(super) fn for_collector(recorder: workflow_events::Recorder, document: bool) -> Self {
+        Self {
+            collector: Some(recorder),
+            document,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn open(
         &self,
         start: SessionStartRequest,
@@ -73,6 +83,16 @@ impl AgentSession for Turn {
         &self.id
     }
     fn prompt(&self, request: PromptRequest, _: &CancelToken) -> Result<PromptOutcome, AgentError> {
+        if self.agents.document {
+            if !request.content.iter().any(|part| {
+                matches!(part, PromptContent::Text { text } if text.contains("CREDENTIAL_CANARY"))
+            }) {
+                return Err(AgentError::other("missing credential control"));
+            }
+            self.callbacks
+                .on_event(AgentEvent::message("ORDINARY_REPLY_CONTROL"));
+            return Ok(PromptOutcome::new(StopReason::EndTurn));
+        }
         let turns = turns();
         let (key, turn) = turns
             .as_object()
@@ -111,6 +131,15 @@ impl AgentSession for Turn {
             .with_input_tokens(10)
             .with_output_tokens(2);
         if let Some(model) = turn["model"].as_str() {
+            let model = if self.agents.collector.is_some() {
+                if key.ends_with("pass 1") {
+                    "claude-opus-4-6"
+                } else {
+                    "gpt-5.5"
+                }
+            } else {
+                model
+            };
             usage = usage.with_model(model);
         }
         if let Some(cost) = turn["cost_micros"].as_u64() {
@@ -142,7 +171,7 @@ fn start(app: &mut Headless, last: &'static str) -> Check {
     Ok(())
 }
 
-fn saved(desktop: &Desktop, expected: RunExecutionState) -> Check<String> {
+pub(super) fn saved(desktop: &Desktop, expected: RunExecutionState) -> Check<String> {
     let event = desktop
         .events
         .wait_for(LIMIT, |e| matches!(e, AppEvent::RunSaved { .. }))
@@ -161,11 +190,20 @@ fn saved(desktop: &Desktop, expected: RunExecutionState) -> Check<String> {
     }
 }
 
-pub(super) fn exercise(launch: &Launch, mut desktop: Desktop) -> Check {
+pub(super) fn exercise(
+    launch: &Launch,
+    mut desktop: Desktop,
+    probe: Option<&workflow_events::Probe>,
+) -> Check {
     let profile = launch.profile().ok_or("missing profile")?;
     let home = profile.home();
     let open = || ProjectDatabase::open_profile(profile).map_err(|_| "open");
-    let restart = || mount(launch, Offline::Artifacts(Agents::default()), false, false);
+    let restart = || {
+        let agents = probe
+            .map(|p| Agents::for_collector(p.recorder.clone(), false))
+            .unwrap_or_default();
+        mount(launch, Offline::Artifacts(agents), false, false)
+    };
     let app = &mut desktop.app;
     start(app, "id:wfo-inspector-run")?;
     press(app, "id:wfo-run-start")?;
@@ -173,6 +211,15 @@ pub(super) fn exercise(launch: &Launch, mut desktop: Desktop) -> Check {
     app.wait_for("text:/PRIVATE-draft/")
         .map_err(|_| "first draft")?;
     app.press_key("mod+i").map_err(|_| "open Inbox")?;
+    if probe.is_some() {
+        app.wait_for("id:inbox-note-input")
+            .map_err(|_| "review note")?;
+        app.paste(
+            "id:inbox-note-input",
+            &nsh_core::PasteEvent::new("NOTE_CANARY"),
+        )
+        .map_err(|_| "review note")?;
+    }
     press(app, "id:inbox-request-changes")?;
     press(app, "role:button[Compare plan · v2 with previous version]")?;
     for text in ["text:/PRIVATE-draft/", "text:/PRIVATE-approved/"] {
@@ -183,6 +230,9 @@ pub(super) fn exercise(launch: &Launch, mut desktop: Desktop) -> Check {
         .map_err(|_| "second review")?;
     app.press_key("mod+.").map_err(|_| "pause")?;
     let run = saved(&desktop, RunExecutionState::Paused)?;
+    if let Some(probe) = probe {
+        probe.paused(&mut desktop, &home.projects_dir().join("fixture"))?;
+    }
     drop(desktop);
     let folder = home.run_dir(&run);
     let worktree = folder.join("worktree");
@@ -260,6 +310,9 @@ pub(super) fn exercise(launch: &Launch, mut desktop: Desktop) -> Check {
     press(app, "id:wf-approve-gate-btn")?;
     if saved(&desktop, RunExecutionState::Succeeded)? != run {
         return Err("run changed");
+    }
+    if let Some(probe) = probe {
+        probe.finished(&mut desktop, &db, &run)?;
     }
     drop(desktop);
     if worktree.exists() {
@@ -474,7 +527,7 @@ mod tests {
     fn artifact_cycle_survives_restart_and_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let (launch, desktop) = setup(dir.path(), Agents::default());
-        exercise(&launch, desktop).unwrap();
+        exercise(&launch, desktop, None).unwrap();
     }
 
     #[test]

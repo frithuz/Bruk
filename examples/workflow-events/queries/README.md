@@ -29,6 +29,9 @@ span twice yields `duplicates = {"logs": 2, "spans": 1}`.
 
 ## Use a Collector capture
 
+The [packaged Dev check](../collector/README.md) runs the shared workflow,
+a file-free example and these queries against a disposable local Collector.
+
 1. Configure [workflow Logs](../../../man/workflows/events.md#choose-a-recipient-and-review-its-fields)
    for the Collector. For the six questions, include the development declaration
    and the execution fields `workflow_id, step_execution_id, reported_model`.

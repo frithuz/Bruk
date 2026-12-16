@@ -38,3 +38,24 @@ pub fn external(service: &str) {
         std::process::exit(1);
     }
 }
+
+/// Only the private Dev fixture can substitute hardware readings. OS and build
+/// probes still run against the actual packaged host.
+pub struct Machine {
+    pub cpu: &'static str,
+    pub cores: u16,
+    pub installed: i64,
+    pub available: i64,
+}
+
+static MACHINE: OnceLock<Machine> = OnceLock::new();
+
+#[cfg(bruk_dev)]
+pub fn simulate_machine(machine: Machine) {
+    assert!(FIXTURE.get().and_then(OnceLock::get).is_some());
+    assert!(MACHINE.set(machine).is_ok());
+}
+
+pub fn machine() -> Option<&'static Machine> {
+    MACHINE.get()
+}

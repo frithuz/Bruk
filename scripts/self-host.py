@@ -56,6 +56,8 @@ def source_digest():
         inputs.extend((ROOT / folder).rglob("*"))
     inputs.extend((ROOT / "scripts").glob("*.sh"))
     inputs.extend((ROOT / "scripts").glob("*.py"))
+    events = ROOT / "examples/workflow-events"
+    inputs.extend(events / name for name in ("development.json", "document.yaml", "collector/overlay.json"))
     return digest(inputs, ROOT)
 
 
@@ -137,7 +139,7 @@ def snapshot(dest, build):
     return channel.verify("dev", dest)
 
 
-def event(child, deadline, token, name, home, links=False):
+def event(child, deadline, token, name, home, links=False, receiver=False):
     data = bytearray()
     with selectors.DefaultSelector() as selector:
         selector.register(child.stdout, selectors.EVENT_READ)
@@ -153,6 +155,8 @@ def event(child, deadline, token, name, home, links=False):
             name, "dev", token, child.pid):
         raise ValueError(f"wrong {name} event identity")
     expected = ["fixture.offline"] + (["bruk.langfuse"] if links else [])
+    if receiver:
+        expected.append("fixture.receiver")
     profile = Path(message["profile"])
     sessions = home / "Library/Application Support" / channel.CHANNELS["dev"]["name"] / "Sessions"
     if (profile.parent != sessions or profile.resolve() != profile
@@ -187,7 +191,7 @@ def check_module_exit(profile):
         time.sleep(0.05)
 
 
-def launch(exe, home, timeout, modules=False, links=False, probe=None, artifacts=False):
+def launch(exe, home, timeout, modules=False, links=False, probe=None, artifacts=False, workflow_events=None):
     token = secrets.token_hex(16)
     work = home / "tmp"
     work.mkdir(parents=True)
@@ -204,16 +208,19 @@ def launch(exe, home, timeout, modules=False, links=False, probe=None, artifacts
         policy = "(version 1) (allow default) (deny network* (local ip) (remote ip))"
         args = ["/usr/bin/sandbox-exec", "-p", policy, *args, "--artifacts"]
     viewer = probe and probe.startswith("viewer ")
-    if probe:
+    if workflow_events:
+        args.append("--document-events" if workflow_events.startswith("document ") else "--workflow-events")
+    elif probe:
         args.append("--telemetry-viewer" if viewer else "--telemetry")
     with owned_process(args, cwd=home, env=env,
                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                        stderr=subprocess.DEVNULL) as child:
-        profile = event(child, deadline, token, "ready", home, links or viewer)
-        ack = token + (" " + probe if probe else " modules" if modules else "")
+        profile = event(child, deadline, token, "ready", home, links or viewer, bool(workflow_events))
+        options = workflow_events or probe or ("modules" if modules else "")
+        ack = token + (" " + options if options else "")
         child.stdin.write((ack + "\n").encode())
         child.stdin.flush()
-        if event(child, deadline, token, "complete", home, links or viewer) != profile:
+        if event(child, deadline, token, "complete", home, links or viewer, bool(workflow_events)) != profile:
             raise ValueError("profile changed during run")
         if child.wait(timeout=max(0, deadline - time.monotonic())):
             raise ValueError("Dev shutdown failed")

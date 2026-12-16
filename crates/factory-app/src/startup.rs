@@ -94,7 +94,9 @@ fn resolve() -> Result<Launch, String> {
     if let [mode, token, options @ ..] = args.as_slice()
         && mode == "--self-host"
         && (options.is_empty()
-            || matches!(options, [flag] if flag == "--artifacts" || flag == "--trace-links" || flag == "--telemetry" || flag == "--telemetry-viewer"))
+            || matches!(options, [flag] if matches!(flag.to_str(),
+                Some("--workflow-events" | "--document-events" | "--artifacts" |
+                     "--trace-links" | "--telemetry" | "--telemetry-viewer"))))
     {
         crate::self_host::run(token, options.first().map(|flag| flag.as_os_str()));
     }

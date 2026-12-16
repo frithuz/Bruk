@@ -173,6 +173,12 @@ mod mac {
         if model || cores {
             gpu(data, model, cores);
         }
+        if let Some(machine) = factory_types::self_host::machine() {
+            data.cpu_model = captures("system.cpu_model").then(|| machine.cpu.into());
+            data.logical_cores = captures("system.logical_cores").then_some(machine.cores);
+            data.physical_cores = captures("system.physical_cores").then_some(machine.cores);
+            return;
+        }
         data.cpu_model = read("system.cpu_model", c"machdep.cpu.brand_string");
         let count = |key| {
             int(key)
@@ -270,6 +276,13 @@ mod mac {
     }
 
     pub(super) fn sample(data: &mut Conditions, captures: &impl Fn(&str) -> bool) {
+        if let Some(machine) = factory_types::self_host::machine() {
+            data.installed_bytes =
+                captures("conditions.installed_bytes").then_some(machine.installed);
+            data.available_bytes =
+                captures("conditions.available_bytes").then_some(machine.available);
+            return;
+        }
         let process = NSProcessInfo::processInfo();
         if captures("conditions.installed_bytes") {
             data.installed_bytes = i64::try_from(process.physicalMemory())
