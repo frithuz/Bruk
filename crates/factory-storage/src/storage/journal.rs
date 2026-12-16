@@ -228,9 +228,13 @@ impl ProjectDatabase {
             // before Resume. Save its projection in the same revision as the
             // checkpoint, retaining the existing hold and any gate answers.
             if revision > 1 && let Some(run) = initial && hold.is_some() {
-                if run.id != id || run.project_id != project || run.view.accounts != journal.checkpoint().host().accounts
-                    || self.conn.execute("UPDATE workflow_runs SET view_json=?1,account_summary=?4 WHERE id=?2 AND project_id=?3",
-                        params![serde_json::to_string(&run.view)?,id,project as i64,run.view.accounts.as_ref().and_then(|a|a.summary())])? != 1 {
+                let summary = run.view.accounts.as_ref().and_then(|a| a.summary());
+                let updated = self.conn.execute(
+                    "UPDATE workflow_runs SET view_json=?1, account_summary=?2
+                     WHERE id=?3 AND project_id=?4",
+                    params![serde_json::to_string(&run.view)?, summary, id, project as i64],
+                )?;
+                if updated != 1 {
                     return Err(StorageError::Journal("The held run has changed.".into()));
                 }
             }
@@ -255,6 +259,9 @@ impl ProjectDatabase {
         journal: &Journal,
     ) -> Result<(), StorageError> {
         journal.verify().map_err(StorageError::Journal)?;
+        if run.id != journal.run_id() || run.view.accounts != journal.checkpoint().host().accounts {
+            return Err(StorageError::Journal("The held run has changed.".into()));
+        }
         if !journal.phase().is_held() || !journal.issued().is_empty() || journal.revision() <= 1 {
             return Err(StorageError::Journal("The run is no longer held.".into()));
         }
