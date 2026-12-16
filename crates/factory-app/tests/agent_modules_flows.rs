@@ -148,6 +148,8 @@ struct FakeState {
     waits: Vec<String>,
     /// Signed in with an API key, which the module keeps with `ctx.secrets()`, as Claude's does.
     key_login: bool,
+    /// Keys to seed once per account in the host's in-memory store.
+    seed_keys: std::collections::BTreeMap<String, &'static str>,
     /// Why signing out fails, as when the agent doesn't start.
     sign_out_problem: Option<String>,
 }
@@ -157,6 +159,7 @@ struct FakeState {
 struct OpenedSession {
     id: String,
     account: String,
+    ctx: ModuleContext,
     working_dir: PathBuf,
     additional_dirs: Vec<PathBuf>,
     /// The earlier session it reopens.
@@ -629,6 +632,15 @@ impl AgentProvider for FakeAgent {
     }
 
     fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        if let Some(account) = ctx.account()
+            && let Some(key) = self.0.state().seed_keys.remove(account.id())
+        {
+            ctx.secrets().set(
+                KEPT_KEY,
+                "Test key",
+                &factory_module_api::secret::SecretString::new(key),
+            )?;
+        }
         let (models, cloud) = {
             let state = self.0.state();
             (state.models.clone(), state.cloud_sign_in)
@@ -838,6 +850,7 @@ impl AgentProvider for FakeAgent {
         state.sessions.push(OpenedSession {
             id: id.clone(),
             account: ctx.account().unwrap().id().to_owned(),
+            ctx: ctx.clone(),
             working_dir: request.working_dir.clone(),
             additional_dirs: request.additional_dirs.clone(),
             resumed: request.resume_session_id.clone(),
@@ -5399,6 +5412,107 @@ fn a_chat_freezes_while_its_agents_module_is_off_and_goes_on_once_its_back_on() 
     );
     send_and_wait(&mut app, &codex, "Fresh start", 1);
     assert_eq!(claude.prompt_texts().len(), 2);
+}
+
+#[test]
+fn simultaneous_chats_keep_their_homes_and_logins_when_one_account_is_removed() {
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        if turn.text.contains("Hold Personal") {
+            turn.hold();
+        }
+        turn.reply("Answer");
+        done()
+    });
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("concurrent-chats");
+    std::fs::create_dir_all(&repo).unwrap();
+    let claude = AgentProviderId::from_static("claude");
+    let mut prefs = factory_core::AppPreferences::empty();
+    let personal = prefs.add_named_agent_account(&claude, "Personal").unwrap();
+    let work = prefs.add_named_agent_account(&claude, "Work").unwrap();
+    fake.state().seed_keys = [
+        (personal.clone(), "fake-personal-key"),
+        (work.clone(), "fake-work-key"),
+    ]
+    .into();
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    db.save_preferences(&prefs).unwrap();
+    let mut app = start_with_db(db_path.clone());
+    wait_until(&mut app, "both logins checked", || {
+        db.load_preferences()
+            .unwrap()
+            .unwrap()
+            .agent_accounts()
+            .iter()
+            .all(|a| a.automatic_eligible())
+    });
+    open_chats_for(&mut app, "concurrent-chats", &repo);
+    app.type_text("id:chat-composer-input", "Hold Personal")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    wait_until(&mut app, "Personal waiting in the adapter", || {
+        fake.state().turn_held
+    });
+    let first = only_chat_id(&db_path);
+    app.type_text("id:chat-composer-input", "Queued for Personal")
+        .unwrap();
+    app.submit("id:chat-composer-input").unwrap();
+
+    app.press("id:chat-new-btn").unwrap();
+    press_for(&mut app, "id:chat-new-account", "role:option[Work]");
+    app.press("role:option[Work]").unwrap();
+    send_and_wait(&mut app, &fake, "Only Work", 2);
+    assert!(
+        fake.state().turn_held,
+        "the Work turn must overlap Personal"
+    );
+    let sessions = fake.state().sessions.clone();
+    assert_eq!(sessions[0].account, personal);
+    assert_eq!(sessions[1].account, work);
+    assert_ne!(sessions[0].id, sessions[1].id);
+    let home = |session: &OpenedSession| session.ctx.account_data_dir().unwrap();
+    let key = |session: &OpenedSession| {
+        session
+            .ctx
+            .secrets()
+            .get(KEPT_KEY)
+            .unwrap()
+            .map(|k| k.expose().to_owned())
+    };
+    assert_ne!(home(&sessions[0]), home(&sessions[1]));
+    assert_eq!(key(&sessions[0]).as_deref(), Some("fake-personal-key"));
+    assert_eq!(key(&sessions[1]).as_deref(), Some("fake-work-key"));
+
+    app.press_key("mod+,").unwrap();
+    app.wait_for("role:tab[Personal]").unwrap();
+    app.press("role:tab[Personal]").unwrap();
+    app.open_alert("id:prefs-claude-remove");
+    app.choose_alert("Remove");
+    wait_until(&mut app, "only Personal's key gone", || {
+        key(&sessions[0]).is_none()
+    });
+    app.press_window_close("preferences").unwrap();
+    fake.state().release_turn = true;
+    wait_until(&mut app, "Personal released", || !fake.state().turn_held);
+    app.wait_for(&format!("id:chat-row-{first}-locked"))
+        .unwrap();
+    send_and_wait(&mut app, &fake, "Work follow-up", 3);
+    let resumed = fake.state().sessions.last().unwrap().clone();
+    assert_eq!(resumed.account, work);
+    assert_eq!(resumed.resumed.as_ref(), Some(&sessions[1].id));
+    assert_eq!(home(&resumed), home(&sessions[1]));
+    assert_eq!(key(&resumed).as_deref(), Some("fake-work-key"));
+    app.press(&format!("id:chat-row-{first}")).unwrap();
+    app.wait_for("id:chat-locked-banner").unwrap();
+    assert!(!app.screen().matches("id:chat-send-btn").unwrap());
+    assert!(
+        fake.prompt_texts()
+            .iter()
+            .all(|p| !p.contains("Queued for Personal"))
+    );
 }
 
 #[test]
