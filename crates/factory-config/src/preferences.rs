@@ -310,6 +310,10 @@ pub struct AgentModuleSettings {
     /// turned off or hadn't loaded yet.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_forgets: BTreeSet<String>,
+    /// Removed accounts can leave private logins behind until Reset Bruk.
+    /// Retain just their opaque IDs, never the labels or login details.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired_accounts: BTreeSet<String>,
 }
 
 impl AgentModuleSettings {
@@ -837,6 +841,20 @@ impl AppPreferences {
         if self.schema_version < 5 {
             self.agent_modules.move_notice_pending = true;
         }
+        // Older versions could remove and re-add an agent with its module off.
+        // Keep deferred cleanup on the old namespace, away from the new login.
+        for id in &self.agent_modules.pending_forgets {
+            self.agent_modules.retired_accounts.insert(id.clone());
+            if let Some(account) = self.agents.iter_mut().find(|a| &a.id == id) {
+                self.agent_modules.last_checks.remove(id);
+                self.agent_modules.kept_sign_outs.remove(id);
+                *account = AgentAccount {
+                    display_name: account.display_name.clone(),
+                    used_by_projects: account.used_by_projects.clone(),
+                    ..AgentAccount::new(account.provider.clone())
+                };
+            }
+        }
         // Do this after clearing the historical sample accounts so they leave no defaults.
         self.agent_defaults = self
             .agents
@@ -924,7 +942,14 @@ impl AppPreferences {
     /// Reset settings without recycling a retired namespace or forgetting a deferred cleanup.
     pub fn reset_for_new_accounts(&self) -> Self {
         let mut reset = Self::empty();
-        reset.agent_defaults.clone_from(&self.agent_defaults);
+        reset
+            .agent_modules
+            .retired_accounts
+            .clone_from(&self.agent_modules.retired_accounts);
+        reset
+            .agent_modules
+            .retired_accounts
+            .extend(self.agents.iter().map(|a| a.id.clone()));
         reset
             .agent_modules
             .pending_forgets
@@ -1023,7 +1048,12 @@ impl AppPreferences {
         if let Some(account) = self.agents.iter().find(|a| a.provider == *provider) {
             return account.id.clone();
         }
-        if self.agent_defaults.contains_key(provider) {
+        if self.agent_defaults.contains_key(provider)
+            || self
+                .agent_modules
+                .retired_accounts
+                .contains(provider.as_str())
+        {
             self.insert_account(AgentAccount::new(provider.clone()))
         } else {
             self.insert_account(AgentAccount::original(provider.clone()))
@@ -1043,6 +1073,7 @@ impl AppPreferences {
     ) -> Result<Option<String>, PreferencesError> {
         let index = self.account_index(id)?;
         self.agents.remove(index);
+        self.agent_modules.retired_accounts.insert(id.to_owned());
         self.agent_modules.last_checks.remove(id);
         self.agent_modules.kept_sign_outs.remove(id);
         Ok(self.agents.first().map(|a| a.id.clone()))
@@ -1110,6 +1141,28 @@ mod tests {
         assert_eq!(prefs.agent_account_for(&codex).unwrap().id, other);
         prefs.remove_agent_account(&codex).unwrap();
         assert_ne!(prefs.add_agent_account(&codex), other);
+    }
+
+    #[test]
+    fn a_deferred_removal_on_upgrade_stays_separate_from_a_readded_account() {
+        let provider = AgentProviderId::from_static("claude");
+        let mut prefs = AppPreferences::sample();
+        prefs.schema_version = 5;
+        prefs.agent_modules.pending_forgets.insert("claude".into());
+        assert!(prefs.migrate_legacy_sample_defaults());
+        let added = prefs.agent_account_for(&provider).unwrap();
+        assert_ne!(added.id, "claude");
+        assert!(added.available_models.is_empty());
+        assert!(prefs.agent_modules.pending_forgets.contains("claude"));
+        assert!(prefs.agent_modules.last_check("claude").is_none());
+        let mut reset = prefs.reset_for_new_accounts();
+        assert!(reset.agent_modules.retired_accounts.contains(&added.id));
+        assert!(reset.agent_modules.retired_accounts.contains("claude"));
+        reset.agent_modules.pending_forgets.clear();
+        let new = reset.add_agent_account(&provider);
+        assert_ne!(new, "claude");
+        assert_ne!(new, added.id);
+        assert_eq!(reset.agent_account_for(&provider).unwrap().id, new);
     }
 
     #[test]

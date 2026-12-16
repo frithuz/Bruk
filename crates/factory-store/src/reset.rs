@@ -11,8 +11,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use factory_config::{BrukHome, LeftBehind, PreferencesTab, display_with_tilde};
-use factory_module_api::agent::{AuthStatus, InstallStatus};
+use factory_config::{AppPreferences, BrukHome, LeftBehind, PreferencesTab, display_with_tilde};
+use factory_module_api::agent::{
+    AccountRef, AgentDescriptor, AuthStatus, InstallStatus, LoginOwnership,
+};
 use factory_modules::{AgentInfo, HostState, ModuleHost, ModuleHostSlot};
 use factory_secrets::{SecretError, SecretStore, StoreStatus, keychain_account_key};
 use factory_storage::{ProjectDatabase, StorageError, TwoStoreSecrets};
@@ -467,7 +469,20 @@ impl Deletion {
     /// same folder set up again would find them signed in.
     fn sign_agents_out(&self) -> Result<(), ResetFailure> {
         let left = match self.host.state() {
-            HostState::Ready(host) => sign_out_of_agents(&host, &self.home),
+            HostState::Ready(host) => {
+                let prefs = self
+                    .db
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .load_preferences()
+                    .map_err(|err| {
+                        ResetFailure::new(format!(
+                            "Bruk couldn't read the accounts to sign out: {err}"
+                        ))
+                    })?
+                    .unwrap_or_default();
+                sign_out_of_agents(&host, &self.home, &prefs)
+            }
             // Without modules' folders, no agent was ever installed.
             _ if !self.home.modules_dir().exists() => Vec::new(),
             HostState::Failed(reason) => vec![format!("Bruk's modules didn't start: {reason}")],
@@ -556,7 +571,7 @@ fn files_left(left: Vec<LeftBehind>) -> ResetFailure {
 
 /// Signs out agents whose login only Bruk has, including those of disabled built-ins.
 /// Returns those it couldn't, each with why.
-fn sign_out_of_agents(host: &ModuleHost, home: &BrukHome) -> Vec<String> {
+fn sign_out_of_agents(host: &ModuleHost, home: &BrukHome, prefs: &AppPreferences) -> Vec<String> {
     let mut left = Vec::new();
     for module in host.module_infos() {
         let id = module.manifest.id.as_str();
@@ -577,11 +592,21 @@ fn sign_out_of_agents(host: &ModuleHost, home: &BrukHome) -> Vec<String> {
             left.push(format!("{}: {err}", module.manifest.name));
             continue;
         }
-        for agent in host.agents() {
-            if agent.module_id == module.manifest.id
-                && let Err(reason) = sign_out_of(host, &agent)
-            {
-                left.push(format!("{}: {reason}", agent.descriptor.name));
+        for agent in host
+            .agents()
+            .into_iter()
+            .filter(|a| a.module_id == module.manifest.id)
+        {
+            for account in reset_accounts(prefs, &agent.descriptor) {
+                if let Err(reason) = sign_out_of(host, &agent, &account) {
+                    let name = &agent.descriptor.name;
+                    let label = prefs
+                        .agent_account(&account)
+                        .map(|a| &a.display_name)
+                        .filter(|label| label != &name)
+                        .map_or_else(|| name.clone(), |label| format!("{name} · {label}"));
+                    left.push(format!("{label}: {reason}"));
+                }
             }
         }
         if !module.enabled
@@ -593,13 +618,41 @@ fn sign_out_of_agents(host: &ModuleHost, home: &BrukHome) -> Vec<String> {
     left
 }
 
+/// The original home may still have a login from before accounts were
+/// introduced. Removing a named account or resetting Settings deliberately
+/// leaves the provider's own login in its home until a full reset.
+fn reset_accounts(
+    prefs: &AppPreferences,
+    agent: &AgentDescriptor,
+) -> std::collections::BTreeSet<String> {
+    let mut accounts: std::collections::BTreeSet<_> = prefs
+        .agent_accounts()
+        .into_iter()
+        .filter(|a| a.provider == agent.id)
+        .map(|a| a.id.clone())
+        .collect();
+    if agent.supports_accounts() {
+        accounts.extend(
+            prefs
+                .agent_modules
+                .retired_accounts
+                .iter()
+                .filter(|id| AccountRef::new(&agent.id, id).is_ok())
+                .cloned(),
+        );
+    }
+    if agent.supports_accounts() || accounts.is_empty() {
+        accounts.insert(agent.id.as_str().to_owned());
+    }
+    accounts
+}
+
 /// Signs `agent` out, unless it has no login or other apps use it too.
-fn sign_out_of(host: &ModuleHost, agent: &AgentInfo) -> Result<(), String> {
+fn sign_out_of(host: &ModuleHost, agent: &AgentInfo, id: &str) -> Result<(), String> {
     let capabilities = &agent.descriptor.capabilities;
     if capabilities.machine_wide_login || !capabilities.supports_sign_out {
         return Ok(());
     }
-    let id = agent.descriptor.id.as_str();
     let failed = |stage: &str, err: factory_modules::HostError| {
         let reason = match &err {
             factory_modules::HostError::Agent(err) => err.kind(),
@@ -618,14 +671,10 @@ fn sign_out_of(host: &ModuleHost, agent: &AgentInfo) -> Result<(), String> {
     let only_bruks = match (&status.install, &status.auth) {
         // Not there to sign out, or to have signed in.
         (InstallStatus::NotInstalled { .. }, _) => false,
-        (
-            _,
-            AuthStatus::SignedIn {
-                shared_machine_wide,
-                linked_login,
-                ..
-            },
-        ) => !shared_machine_wide && !linked_login,
+        (_, AuthStatus::SignedIn { .. }) => !matches!(
+            agent.descriptor.login_ownership(&status.auth),
+            LoginOwnership::Shared | LoginOwnership::Linked
+        ),
         (_, AuthStatus::SignedOut { reason: None, .. }) => false,
         // A login that doesn't work, or that it can't tell about, can still be there.
         _ => true,
@@ -664,6 +713,32 @@ mod tests {
     }
 
     #[test]
+    fn reset_visits_active_and_retired_homes_only_for_their_provider() {
+        use factory_module_api::{AgentProviderId, agent::AccountMethod};
+        let claude = AgentProviderId::from_static("claude");
+        let codex = AgentProviderId::from_static("codex");
+        let mut prefs = AppPreferences::empty();
+        let work = prefs.add_named_agent_account(&claude, "Work").unwrap();
+        let personal = prefs.add_named_agent_account(&claude, "Personal").unwrap();
+        let other = prefs.add_named_agent_account(&codex, "Work").unwrap();
+        prefs.remove_agent_account_by_id(&personal).unwrap();
+        prefs.remove_agent_account_by_id(&other).unwrap();
+        let descriptor = AgentDescriptor::new(claude, "Claude", "Cl");
+        assert_eq!(reset_accounts(&prefs, &descriptor), [work.clone()].into());
+        let descriptor = descriptor.with_account_method(AccountMethod::new(
+            "key",
+            LoginOwnership::Managed,
+            true,
+        ));
+        let homes = ["claude".into(), work, personal].into();
+        assert_eq!(reset_accounts(&prefs, &descriptor), homes);
+        assert_eq!(
+            reset_accounts(&prefs.reset_for_new_accounts(), &descriptor),
+            homes
+        );
+    }
+
+    #[test]
     fn signing_out_never_enables_external_packages_left_on_disk() {
         let temp = TempDir::new().unwrap();
         let home = BrukHome::at(temp.path().join("Bruk"));
@@ -683,7 +758,7 @@ mod tests {
             .unwrap();
         host.rescan_native(|| {});
         assert!(host.is_native(id.as_str()));
-        assert!(sign_out_of_agents(&host, &home).is_empty());
+        assert!(sign_out_of_agents(&host, &home, &AppPreferences::empty()).is_empty());
         assert!(!host.review_package(id).unwrap().state.unwrap().enabled);
         host.shutdown();
     }
