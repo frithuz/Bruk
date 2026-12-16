@@ -35,7 +35,7 @@ pub struct RunAccounts {
     pub default_provider: AgentProviderId,
     pub model_override: Option<String>,
     /// Bind agent references too. They can be edited between a hold and a restart.
-    pub agent_providers: BTreeMap<String, AgentProviderId>,
+    pub agent_defaults: BTreeMap<String, StepAgent>,
     /// Includes conditional steps in frozen composites, even after the originals change.
     pub agents: Vec<StepAgent>,
     pub original: BTreeMap<AgentProviderId, RunAccount>,
@@ -126,7 +126,7 @@ mod tests {
             automatic: true,
             default_provider: provider.clone(),
             model_override: None,
-            agent_providers: BTreeMap::new(),
+            agent_defaults: BTreeMap::new(),
             agents: vec![StepAgent {
                 provider: provider.clone(),
                 model: None,
@@ -135,10 +135,18 @@ mod tests {
             changes: vec![],
             dispatches: vec![],
         };
+        accounts
+            .agent_defaults
+            .insert("reviewer".into(), accounts.agents[0].clone());
         accounts.dispatched(3, "first", &provider).unwrap();
         accounts.reassign(provider.clone(), work.clone()).unwrap();
         let mut restored: RunAccounts =
             serde_json::from_str(&serde_json::to_string(&accounts).unwrap()).unwrap();
+        let mut catalog = crate::BrukCatalog::builtin_only();
+        catalog.bind_run_agents(&restored);
+        let reviewer = catalog.resolve_agent("reviewer").unwrap();
+        assert_eq!(reviewer.provider, Some(provider.clone()));
+        assert_eq!(reviewer.model, None);
         restored.dispatched(3, "second", &provider).unwrap();
         assert_eq!(restored.original[&provider], personal);
         assert_eq!(restored.changes[0].after_dispatches, 1);

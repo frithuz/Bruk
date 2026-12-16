@@ -601,12 +601,19 @@ pub fn assert_saved_view_rebuilds_from_history(
         .into_iter()
         .map(|(_, _, event)| event)
         .collect();
-    let rebuilt = factory_core::runner::run_view_from_history(
+    let mut rebuilt = factory_core::runner::run_view_from_history(
         &run.project_name,
         &run.workflow_name,
         run.run_number,
         &history,
     );
+    // Account labels stay out of the public event stream. Recover them from
+    // the independent local checkpoint, as restart recovery does.
+    let db = factory_core::ProjectDatabase::open(db_path).unwrap();
+    rebuilt.accounts = db
+        .workflow_journal(run.project_id, &run.id)
+        .unwrap()
+        .and_then(|journal| journal.checkpoint().host().accounts.clone());
     assert_eq!(
         rebuilt,
         saved,

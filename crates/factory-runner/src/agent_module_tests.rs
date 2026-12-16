@@ -6001,7 +6001,7 @@ fn concurrent_runs_keep_separate_logins_and_homes_on_each_dispatch() {
         req.access = RunAccess::bound(RunAccounts {
             default_provider: provider.clone(),
             model_override: None,
-            agent_providers: BTreeMap::new(),
+            agent_defaults: BTreeMap::new(),
             automatic,
             agents: vec![StepAgent {
                 provider: provider.clone(),

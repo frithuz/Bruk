@@ -418,13 +418,12 @@ pub(crate) fn dispatch_agent(
     request: &WorkflowRunRequest,
     work: &Work,
 ) -> Result<factory_workflows::StepAgent, String> {
-    let mut step = factory_workflows::run_hold::preflight_agent(
+    let step = factory_workflows::run_hold::preflight_agent(
         &work.invoke_id,
         &work.invoke_id,
         work.input.clone(),
     )
     .ok_or("Cannot resolve agent step")?;
-    request.access.bind_step(&mut step);
     crate::agent_defaults(request)
         .agent_of(&step)
         .ok_or_else(|| "Cannot resolve the agent definition".into())

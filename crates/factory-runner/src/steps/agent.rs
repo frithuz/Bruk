@@ -1675,7 +1675,6 @@ fn run_agent_step(
     let started = Instant::now();
 
     let mut effective_step = step.clone();
-    env.request.access.bind_step(&mut effective_step);
     let previous = input.machine.and_then(|(_, op)| op.conversation.as_ref());
     let steering = if env.control.suspended.is_none() && previous.is_none() {
         env.control.drain_steering()

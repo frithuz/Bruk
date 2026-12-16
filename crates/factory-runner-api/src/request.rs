@@ -97,16 +97,6 @@ impl RunAccess {
         Some(accounts)
     }
 
-    /// A bound desktop request never falls back to the host's legacy namespace.
-    pub fn bind_step(&self, step: &mut factory_workflows::AgentTaskStepDef) {
-        if step.provider.is_none()
-            && let Some(accounts) = self.accounts()
-            && let Some(reference) = &step.agent
-        {
-            step.provider = accounts.agent_providers.get(reference.trim()).cloned();
-        }
-    }
-
     /// Says which agents and models can't run a step now: any not in `holds` can.
     pub fn set(&self, holds: BTreeMap<StepAgent, AgentHold>) {
         *self

@@ -394,6 +394,7 @@ impl Core {
     /// can't. Reads the agents added, what the module host says of their modules, each agent's
     /// last check and the models it listed, so it follows each of them changing. An agent a
     /// session or turn has just found signed out counts as signed out at once.
+    #[cfg(test)]
     pub(crate) fn chat_lock(
         &self,
         provider: &AgentProviderId,
@@ -403,7 +404,7 @@ impl Core {
     }
 
     /// Why a run already going can't run a step with `provider` and `model` now, if it can't:
-    /// as a chat reads it ([`Core::chat_lock`]), except that an agent a session or turn has just
+    /// as a chat reads it, except that an agent a session or turn has just
     /// found signed out counts as signed out only once its check confirms it (BRUK-125). Until
     /// then a step that reaches the agent finds out for itself, so a finding the check overturns
     /// holds no run but the one whose step found it.

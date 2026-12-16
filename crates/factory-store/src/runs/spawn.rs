@@ -759,25 +759,27 @@ fn launch_accounts(
     automatic: bool,
     original: BTreeMap<AgentProviderId, RunAccount>,
 ) -> RunAccounts {
-    let mut agent_providers = BTreeMap::new();
-    let defaults = StepAgentDefaults {
-        catalog: &request.catalog,
-        default_provider: &request.default_provider,
-        model_override: request.model_override.as_deref(),
-    };
+    let mut agent_defaults = BTreeMap::new();
     factory_workflows::visit_agent_steps(&request.workflow, &request.catalog, &mut |step| {
-        if step.provider.is_none()
-            && let Some(name) = step.agent.as_deref()
-            && let Some(agent) = defaults.agent_of(step)
+        if let Some(name) = step.agent.as_deref().map(str::trim)
+            && let Ok(agent) = request.catalog.resolve_agent(name)
         {
-            agent_providers.insert(name.trim().to_owned(), agent.provider);
+            agent_defaults.insert(
+                name.to_owned(),
+                StepAgent {
+                    provider: agent
+                        .provider
+                        .unwrap_or_else(|| request.default_provider.clone()),
+                    model: agent.model,
+                },
+            );
         }
     });
     RunAccounts {
         default_provider: request.default_provider.clone(),
         model_override: request.model_override.clone(),
         agents: workflow_agents(request),
-        agent_providers,
+        agent_defaults,
         automatic,
         original,
         changes: Vec::new(),
@@ -793,6 +795,7 @@ fn bind_accounts(
 ) {
     request.default_provider = accounts.default_provider.clone();
     request.model_override = accounts.model_override.clone();
+    request.catalog.bind_run_agents(&accounts);
     request.access = RunAccess::bound(accounts);
     request
         .access
@@ -810,10 +813,42 @@ fn restore_accounts(
             let accounts = host.accounts.clone().unwrap_or_else(|| {
                 // Only the original, unmoved namespace can identify a pre-upgrade login.
                 // An old work item of unknown origin must also satisfy unattended policy.
+                // A live default or a reloaded named definition is not evidence of
+                // the old route. A provider recorded by an existing conversation
+                // can restore a single inherited route unambiguously.
+                let mut inherited = false;
+                let mut explicit = std::collections::BTreeSet::new();
+                factory_workflows::visit_agent_steps(
+                    &request.workflow,
+                    &request.catalog,
+                    &mut |step| {
+                        if let Some(provider) = &step.provider {
+                            explicit.insert(provider.clone());
+                        } else {
+                            inherited = true;
+                        }
+                    },
+                );
+                let evidence: std::collections::BTreeSet<_> = host
+                    .conversations
+                    .values()
+                    .map(|c| c.identity.provider.clone())
+                    .chain(
+                        host.suspended
+                            .values()
+                            .filter_map(|turn| AgentProviderId::new(&turn.provider).ok()),
+                    )
+                    .collect();
+                if inherited && explicit.is_empty() && evidence.len() == 1 {
+                    request.default_provider = evidence.first().unwrap().clone();
+                }
                 let mut accounts =
                     launch_accounts(request, host.work_key.is_some(), BTreeMap::new());
                 for agent in &accounts.agents {
                     let provider = &agent.provider;
+                    if inherited && !evidence.contains(provider) && !explicit.contains(provider) {
+                        continue;
+                    }
                     if let Some(account) = core
                         .preferences
                         .agent_account(provider.as_str())

@@ -1533,6 +1533,8 @@ pub struct BrukCatalog {
 
     /// All definitions indexed by canonical `<namespace>/<id>`.
     agents_by_canonical: BTreeMap<String, AgentDef>,
+    // Only populated on a run's private catalog, never the editor or a chat.
+    run_agents: BTreeMap<String, crate::run_hold::StepAgent>,
     skills_by_canonical: BTreeMap<String, SkillDef>,
     composites_by_canonical: BTreeMap<String, CompositeDef>,
     workflows_by_canonical: BTreeMap<String, WorkflowDef>,
@@ -2210,7 +2212,18 @@ impl BrukCatalog {
         let leaf = self
             .raw_agent(reference)
             .ok_or_else(|| CatalogError::AgentNotFound(reference.to_owned()))?;
-        self.resolve_agent_draft(leaf)
+        let mut resolved = self.resolve_agent_draft(leaf)?;
+        if let Some(binding) = self.run_agents.get(reference.trim()) {
+            resolved.provider = Some(binding.provider.clone());
+            resolved.model = binding.model.clone();
+        }
+        Ok(resolved)
+    }
+
+    /// Freeze the routing defaults, including the absence of a named model.
+    /// The step's own provider and model still take precedence.
+    pub fn bind_run_agents(&mut self, accounts: &crate::run_accounts::RunAccounts) {
+        self.run_agents.clone_from(&accounts.agent_defaults);
     }
 
     /// Resolve an unsaved leaf against the same bases as a saved agent.

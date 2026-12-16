@@ -89,13 +89,14 @@ pub(crate) fn resume_recovered(
             .collect::<Result<Vec<_>, _>>()?;
         (saved, events)
     };
-    let view = factory_runner_api::run_view_from_history(
+    let mut view = factory_runner_api::run_view_from_history(
         project_name,
         &saved.workflow_name,
         number,
         &events,
     );
     let host = journal.checkpoint().host();
+    view.accounts.clone_from(&host.accounts);
     let from_queue = queues().with_untracked(|queues| {
         saved
             .work_key

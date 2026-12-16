@@ -112,13 +112,17 @@ impl HeldRun {
     /// The first step it would definitely reach that can't run now, with why, as Bruk's settings
     /// say.
     fn locked_step(&self, core: &Core) -> Option<(AgentStepRef, ChatLock)> {
-        let Some(accounts) = &self.saved.view.accounts else {
-            return core.first_locked_step(&self.record.ahead);
-        };
         project_settings().with(|state| {
             let settings = state.project_settings.get(&self.saved.project_name);
             self.record.ahead.iter().find_map(|step| {
-                core.bound_lock(accounts, settings, &step.agent, true)
+                let id = self.account_id(&step.agent.provider).unwrap_or_default();
+                let automatic = self
+                    .saved
+                    .view
+                    .accounts
+                    .as_ref()
+                    .map_or_else(|| self.saved.work_key.is_some(), |a| a.automatic);
+                core.bound_lock(&id, automatic, settings, &step.agent, true)
                     .map(|lock| (step.clone(), lock))
             })
         })
@@ -773,33 +777,17 @@ fn find_run<'r>(
 }
 
 impl Core {
-    /// The first of `ahead` whose agent or model can't run a step now, with why.
-    pub(crate) fn first_locked_step(
-        &self,
-        ahead: &[AgentStepRef],
-    ) -> Option<(AgentStepRef, ChatLock)> {
-        ahead.iter().find_map(|step| {
-            self.chat_lock(&step.agent.provider, step.agent.model.as_deref())
-                .map(|lock| (step.clone(), lock))
-        })
-    }
-
     fn bound_lock(
         &self,
-        accounts: &RunAccounts,
+        id: &str,
+        automatic: bool,
         settings: Option<&factory_config::ProjectSettings>,
         agent: &StepAgent,
         with_findings: bool,
     ) -> Option<ChatLock> {
         let provider = &agent.provider;
-        let id = accounts.selected(provider).map_or("", |a| a.id.as_str());
-        if let Some(reason) = policy_problem(
-            &self.preferences,
-            settings,
-            provider,
-            id,
-            accounts.automatic,
-        ) {
+
+        if let Some(reason) = policy_problem(&self.preferences, settings, provider, id, automatic) {
             return Some(ChatLock::Frozen(FrozenChat::UnavailableAccount {
                 provider: provider.clone(),
                 reason,
@@ -817,7 +805,10 @@ impl Core {
             .agents
             .iter()
             .filter_map(|agent| {
-                let lock = self.bound_lock(accounts, settings, agent, false)?;
+                let id = accounts
+                    .selected(&agent.provider)
+                    .map_or("", |a| a.id.as_str());
+                let lock = self.bound_lock(id, accounts.automatic, settings, agent, false)?;
                 let cause = match accounts.selected(&agent.provider) {
                     Some(account) if account.name != agent.provider.label() => format!(
                         "{} · {} — {}",
