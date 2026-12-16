@@ -123,11 +123,12 @@ impl HostState {
             && let Some(target) = work.input["revise"].as_str()
         {
             let scope = execution.conversation_scope(id)?;
-            let (path, identity) = self
+            let (row, path, identity) = self
                 .revision_source(execution, &scope, target)
                 .ok_or("The review has no completed conversation in this scope")?;
             let note = value["note"].as_str().unwrap_or_default();
             Some((
+                row,
                 path,
                 Conversation {
                     identity,
@@ -149,7 +150,7 @@ impl HostState {
             matches!(conversation.state, State::Complete)
                 || execution.pending().iter().any(|w| w.id == self.rows[row])
         });
-        if let Some((path, conversation)) = revision {
+        if let Some((source_row, path, conversation)) = revision {
             let work = execution
                 .pending()
                 .iter()
@@ -160,8 +161,27 @@ impl HostState {
             {
                 return Err("Request Changes cannot cross conversation scopes".into());
             }
-            let row = self.row(&work.id);
-            self.conversations.insert(row, conversation);
+            let provider = &conversation.identity.provider;
+            // Review can return to a step completed before reassignment.
+            // Start the authored step afresh, without its former conversation.
+            let changed = self.accounts.as_ref().is_some_and(|accounts| {
+                accounts
+                    .changes
+                    .iter()
+                    .rev()
+                    .find(|c| &c.provider == provider)
+                    .is_some_and(|change| {
+                        !accounts
+                            .dispatches
+                            .iter()
+                            .skip(change.after_dispatches)
+                            .any(|d| &d.provider == provider && d.row == source_row)
+                    })
+            });
+            if !changed {
+                let row = self.row(&work.id);
+                self.conversations.insert(row, conversation);
+            }
         }
         Ok(emitted)
     }
@@ -171,7 +191,7 @@ impl HostState {
         execution: &Execution,
         scope: &Scope,
         target: &str,
-    ) -> Option<(factory_workflows::NodePath, Identity)> {
+    ) -> Option<(usize, factory_workflows::NodePath, Identity)> {
         let (&row, saved) = self.conversations.iter().rev().find(|(row, saved)| {
             saved.scope == *scope && self.rows[row].path.id() == Some(target)
         })?;
@@ -185,6 +205,6 @@ impl HostState {
         (latest.work.id == *id
             && matches!(latest.result, VisitResult::Completed(_))
             && matches!(saved.state, State::Complete))
-        .then(|| (id.path.clone(), saved.identity.clone()))
+        .then(|| (row, id.path.clone(), saved.identity.clone()))
     }
 }

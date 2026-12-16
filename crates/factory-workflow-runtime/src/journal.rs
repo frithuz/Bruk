@@ -371,6 +371,67 @@ impl Journal {
         Ok(format!("{:x}", Sha256::digest(data)))
     }
 
+    /// Prepare a compare-and-swap of a held run. Do not resume, settle an
+    /// uncertain operation, or deliver a private answer to another account.
+    pub fn changing_account(
+        &self,
+        registry: &factory_workflows::registry::Registry,
+        provider: &factory_types::AgentProviderId,
+        replacement: factory_workflows::run_accounts::RunAccount,
+    ) -> Result<Self, String> {
+        self.verify()?;
+        if !(self.phase.is_held() || self.waiting_for_answers()) || !self.issued.is_empty() {
+            return Err("Resolve outstanding operations before changing accounts.".into());
+        }
+        factory_module_api::agent::AccountRef::new(provider, &replacement.id)
+            .map_err(|_| "The replacement belongs to a different provider.")?;
+        let mut session = self.checkpoint.restore(registry)?;
+        let mut host = self.checkpoint.host().clone();
+        let accounts = host
+            .accounts
+            .as_mut()
+            .ok_or("The original account is unknown. Restart fresh to choose accounts.")?;
+        accounts.reassign(provider.clone(), replacement)?;
+
+        // A suspended session or an operator reply is private to its attempt.
+        // Reissue just those pending calls so even an old callback with the
+        // same round number cannot answer a question on the fresh session.
+        let mut restart = std::collections::BTreeSet::new();
+        host.conversations.retain(|row, turn| {
+            if &turn.identity.provider != provider {
+                return true;
+            }
+            if matches!(turn.state, crate::conversation::State::Complete) {
+                return true;
+            }
+            restart.insert(*row);
+            false
+        });
+        host.suspended.retain(|row, turn| {
+            if turn.provider != provider.as_str() {
+                return true;
+            }
+            restart.insert(*row);
+            false
+        });
+        for row in restart {
+            let old = &host.rows[&row];
+            if host.buffered.iter().any(|(id, _)| id == old) {
+                return Err(
+                    "Finish processing the pending result before changing accounts.".into(),
+                );
+            }
+            let fresh = session.execution.reissue(old)?;
+            host.rows.insert(row, fresh);
+        }
+        let phase = if self.waiting_for_answers() {
+            Phase::Paused
+        } else {
+            self.phase
+        };
+        self.update(&session, &host, phase)?.seal()
+    }
+
     /// Produce the next revision for storage alongside the held run record.
     /// Taking an answer does not release the hold or re-enter the machine.
     pub fn answering(&self, key: &str, answer: &GateAnswer) -> Result<Self, String> {

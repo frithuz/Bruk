@@ -827,3 +827,143 @@ states:
         factory_workflows::machine::Status::Done
     );
 }
+
+#[test]
+fn reassignment_after_restart_reissues_only_the_affected_conversation() {
+    use crate::conversation::{Conversation, Identity, State};
+    use factory_workflows::{
+        StepAgent,
+        run_accounts::{RunAccount, RunAccounts},
+    };
+    let defs = DefinitionBundle::new().with_workflow(
+        "recover",
+        r#"
+id: recover
+initial: lanes
+states:
+  lanes:
+    type: parallel
+    states:
+      one:
+        initial: ask
+        states:
+          ask:
+            invoke:
+              id: question
+              src: bruk.agent
+              input: {provider: claude, prompt: Question, conversation: true}
+              onDone: {target: end}
+          end: {type: final}
+      two:
+        initial: approve
+        states:
+          approve:
+            invoke: {id: review, src: bruk.gate, input: {prompt: Review}, onDone: {target: end}}
+          end: {type: final}
+    onDone: {target: done}
+  done: {type: final}
+"#,
+    );
+    let catalog = Catalog::load(None, &defs, &[], Registry::default());
+    let session = Session::start(
+        catalog.freeze("recover").unwrap(),
+        &catalog.registry,
+        "held",
+        json!({}),
+        0,
+    )
+    .unwrap();
+    let work = session
+        .execution
+        .pending()
+        .iter()
+        .find(|w| w.src == "bruk.agent")
+        .unwrap();
+    let gate = session
+        .execution
+        .pending()
+        .iter()
+        .find(|w| w.src == "bruk.gate")
+        .unwrap();
+    let mut host = HostState::default();
+    let row = host.row(&work.id);
+    let other = host.row(&gate.id);
+    let provider = factory_types::default_provider();
+    let personal = RunAccount {
+        id: "claude".into(),
+        name: "Personal".into(),
+    };
+    let replacement = RunAccount {
+        id: "claude:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        name: "Work".into(),
+    };
+    let mut accounts = RunAccounts {
+        default_provider: provider.clone(),
+        automatic: false,
+        agent_defaults: Default::default(),
+        model_override: None,
+        agents: vec![StepAgent {
+            provider: provider.clone(),
+            model: None,
+        }],
+        original: [(provider.clone(), personal.clone())].into(),
+        changes: Vec::new(),
+        dispatches: Vec::new(),
+    };
+    accounts
+        .dispatched(row, &work.id.attempt, &provider)
+        .unwrap();
+    host.accounts = Some(accounts);
+    host.conversations.insert(
+        row,
+        Conversation {
+            identity: Identity {
+                provider: provider.clone(),
+                module: "fake".into(),
+                session: "private-old".into(),
+                access: "policy".into(),
+                left_out: Vec::new(),
+            },
+            scope: session.execution.conversation_scope(&work.id).unwrap(),
+            round: 1,
+            state: State::Waiting(vec![factory_types::AgentQuestion {
+                question: "Private question".into(),
+                options: Vec::new(),
+            }]),
+            usage: Default::default(),
+            elapsed_ms: 0,
+        },
+    );
+    let key = host.questions().next().unwrap().1;
+    let store = Storage::default();
+    Journal::start(&session, &host, &store, &[]).unwrap();
+    let saved = store.reload();
+    let normal = saved.checkpoint().host();
+    assert_eq!(normal.conversations[&row].identity.session, "private-old");
+    let changed = saved
+        .changing_account(&catalog.registry, &provider, replacement.clone())
+        .unwrap();
+    store.commit(&changed, &[]).unwrap();
+    assert!(store.commit(&changed, &[]).is_err());
+    let reopened = store.reload();
+    let host = reopened.checkpoint().host();
+    assert_eq!(reopened.phase(), Phase::Paused);
+    assert!(host.conversations.is_empty());
+    assert!(
+        reopened
+            .answer_questions(&key, &["late".into()], &store)
+            .is_err()
+    );
+    assert_ne!(host.rows[&row], work.id);
+    assert_eq!(host.rows[&other], gate.id);
+    let selection = host.accounts.as_ref().unwrap();
+    assert_eq!(selection.selected(&provider), Some(&replacement));
+    assert_eq!(selection.dispatches[0].account, personal);
+    let restored = reopened.checkpoint().restore(&catalog.registry).unwrap();
+    assert_eq!(restored.execution.pending().len(), 2);
+    assert!(
+        !serde_json::to_string(&reopened)
+            .unwrap()
+            .contains("private-old")
+    );
+}

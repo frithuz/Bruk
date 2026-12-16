@@ -577,7 +577,41 @@ fn held_run_banner(
                 ),
         );
     }
+    for (index, offer) in store::accounts::account_change_offers(&banner.run_id)
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(reason) = &offer.blocked {
+            actions = actions.child(
+                text(format!("{} {reason}", offer.label))
+                    .text_size(px(12.5))
+                    .text_color(palette::pill_warning_text()),
+            );
+            continue;
+        }
+        actions = actions.child(held_banner_button(
+            &format!("wf-held-change-account-{index}"),
+            offer.label.clone(),
+            move || {
+                let offer = offer.clone();
+                factory_ui_common::confirmation::confirm_destructive(
+                    "Change account for the remaining work?",
+                    offer.description.clone(),
+                    "Change Account",
+                    move || {
+                        if let Err(error) = store::accounts::confirm_account_change(&offer) {
+                            factory_ui_common::confirmation::blocked(
+                                "Couldn't change account",
+                                error,
+                            );
+                        }
+                    },
+                );
+            },
+        ));
+    }
     if let Some(action) = banner.action.clone() {
+        let run_id = banner.run_id.clone();
         let (test_id, label) = match &action {
             store::ChatLockAction::AddAgent(_) => ("wf-held-add-agent", action.label()),
             store::ChatLockAction::OpenModules => ("wf-held-open-modules", action.label()),
@@ -587,8 +621,12 @@ fn held_run_banner(
         actions = actions.child(held_banner_button(test_id, label, move || match &action {
             store::ChatLockAction::AddAgent(provider) => store::add_agent_in_providers(provider),
             store::ChatLockAction::OpenModules => store::open_modules_preferences(),
-            store::ChatLockAction::OpenAgentPage(provider, _) => store::open_agent_page(provider),
-            store::ChatLockAction::TryAgain(provider) => store::try_agent_again(provider),
+            store::ChatLockAction::OpenAgentPage(provider, _) => {
+                store::accounts::held_account_action(&run_id, provider, false)
+            }
+            store::ChatLockAction::TryAgain(provider) => {
+                store::accounts::held_account_action(&run_id, provider, true)
+            }
         }));
     }
     if banner.offers_restart_fresh {

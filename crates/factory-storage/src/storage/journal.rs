@@ -224,6 +224,16 @@ impl ProjectDatabase {
                 }
                 self.save_workflow_run(run)?;
             }
+            // An explicit account change is already effective if the app quits
+            // before Resume. Save its projection in the same revision as the
+            // checkpoint, retaining the existing hold and any gate answers.
+            if revision > 1 && let Some(run) = initial && hold.is_some() {
+                if run.id != id || run.project_id != project || run.view.accounts != journal.checkpoint().host().accounts
+                    || self.conn.execute("UPDATE workflow_runs SET view_json=?1 WHERE id=?2 AND project_id=?3",
+                        params![serde_json::to_string(&run.view)?,id,project as i64])? != 1 {
+                    return Err(StorageError::Journal("The held run has changed.".into()));
+                }
+            }
             if let Some(hold) = hold {
                 self.save_workflow_run_hold(id,Some(hold))?;
             }
@@ -235,6 +245,27 @@ impl ProjectDatabase {
                 self.audit_failed(id);
             }
         })
+    }
+
+    /// Persist a confirmed reassignment while leaving the run held.
+    pub fn save_held_account_change(
+        &self,
+        run: &PersistedWorkflowRun,
+        hold: &HeldRunRecord,
+        journal: &Journal,
+    ) -> Result<(), StorageError> {
+        journal.verify().map_err(StorageError::Journal)?;
+        if !journal.phase().is_held() || !journal.issued().is_empty() || journal.revision() <= 1 {
+            return Err(StorageError::Journal("The run is no longer held.".into()));
+        }
+        self.write_journal(
+            (run.project_id, &Trigger::default()),
+            Some(run),
+            Some(hold),
+            journal,
+            &serde_json::to_string(journal)?,
+            &[],
+        )
     }
 
     /// Commit the accepted occurrence and the held run together. Do not

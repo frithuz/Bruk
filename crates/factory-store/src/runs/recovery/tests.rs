@@ -186,3 +186,118 @@ fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
     assert_eq!(saved.status, RunExecutionState::Stopped);
     assert!(saved.finished_at.is_some());
 }
+
+#[test]
+fn confirmed_change_survives_an_exit_before_resume_and_rejects_stale_writers() {
+    use factory_workflows::{
+        StepAgent,
+        run_accounts::{RunAccount, RunAccounts},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("runs.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db.register_project("app", temp.path(), "main", "").unwrap();
+    let provider = factory_types::default_provider();
+    let original = RunAccount {
+        id: "claude".into(),
+        name: "Personal".into(),
+    };
+    let work = RunAccount {
+        id: "claude:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        name: "Work".into(),
+    };
+    let mut accounts = RunAccounts {
+        default_provider: provider.clone(),
+        automatic: true,
+        agent_defaults: Default::default(),
+        model_override: None,
+        agents: vec![StepAgent {
+            provider: provider.clone(),
+            model: None,
+        }],
+        original: [(provider.clone(), original.clone())].into(),
+        changes: vec![],
+        dispatches: vec![],
+    };
+    accounts.dispatched(0, "previous", &provider).unwrap();
+    let host = HostState {
+        accounts: Some(accounts),
+        working_dir: temp.path().into(),
+        task: "Check".into(),
+        ..Default::default()
+    };
+    let mut view = WorkflowRunViewData::empty("app", "Check");
+    view.accounts = host.accounts.clone();
+    view.execution_state = RunExecutionState::Paused;
+    let mut run = PersistedWorkflowRun {
+        id: "held".into(),
+        project_id: project.id,
+        project_name: "app".into(),
+        workflow_id: "check".into(),
+        workflow_name: "Check".into(),
+        run_number: 1,
+        status: RunExecutionState::Paused,
+        provider: "Claude".into(),
+        work_key: None,
+        branch_name: "main".into(),
+        total_tokens: 0,
+        total_cost_micros: 0,
+        duration_ms: 0,
+        summary: String::new(),
+        view,
+        started_at: 1,
+        finished_at: None,
+    };
+    let store = JournalStore::new(Arc::new(Mutex::new(db)), project.id).with_initial(run.clone());
+    let definitions = DefinitionBundle::new().with_workflow("check", "id: check\ninitial: review\nstates: {review: {invoke: {id: approve, src: bruk.gate, input: {prompt: Review}}}}");
+    let catalog = Catalog::load(None, &definitions, &[], Registry::default());
+    let session = Session::start(
+        catalog.freeze("check").unwrap(),
+        &catalog.registry,
+        run.id.clone(),
+        json!({}),
+        0,
+    )
+    .unwrap();
+    let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    journal
+        .commit(&session, &host, Phase::Paused, &store, &[])
+        .unwrap();
+    drop(store);
+    let read = || ProjectDatabase::open(&path).unwrap();
+    let db = read();
+    let held = paused_record(&db, &run).unwrap();
+    let load = |db: &ProjectDatabase| db.workflow_journal(project.id, &run.id).unwrap().unwrap();
+    let changed = load(&db)
+        .changing_account(&catalog.registry, &provider, work.clone())
+        .unwrap();
+    // A cancelled confirmation has no observable effect.
+    assert_eq!(load(&db).revision(), journal.revision());
+    run.view.accounts = changed.checkpoint().host().accounts.clone();
+    db.save_held_account_change(&run, &held.record, &changed)
+        .unwrap();
+    assert!(
+        db.save_held_account_change(&run, &held.record, &changed)
+            .is_err()
+    );
+    drop(db);
+    let db = read();
+    let reopened = load(&db);
+    let saved = db.get_workflow_run_by_id(&run.id).unwrap().unwrap();
+    assert_eq!(saved.view.accounts, reopened.checkpoint().host().accounts);
+    let accounts = saved.view.accounts.as_ref().unwrap();
+    assert_eq!(accounts.dispatches[0].account, original);
+    assert_eq!(accounts.selected(&provider), Some(&work));
+    assert_eq!(reopened.checkpoint().host().working_dir, temp.path());
+    assert_eq!(reopened.phase(), Phase::Paused);
+    assert_eq!(
+        reopened
+            .checkpoint()
+            .restore(&catalog.registry)
+            .unwrap()
+            .execution
+            .pending(),
+        session.execution.pending()
+    );
+    assert!(db.list_run_events(&run.id).unwrap().is_empty());
+}

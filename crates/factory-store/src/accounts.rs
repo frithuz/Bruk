@@ -1,5 +1,9 @@
 //! One account per provider for the entire run. An explicit reference survives removal:
 //! only the absence of a preference permits inheritance.
+mod reassign;
+pub use reassign::{
+    AccountChangeOffer, account_change_offers, confirm_account_change, held_account_action,
+};
 use std::collections::BTreeMap;
 
 use factory_config::{AppPreferences, ProjectSettings};
@@ -281,7 +285,7 @@ pub fn account_usage(id: &str) -> Vec<String> {
     });
     chats().with(|chats| {
         for chat in chats.chat_sessions.values() {
-            if chat.account_id.as_deref().unwrap_or(chat.provider.as_str()) == id {
+            if chat.pinned_account() == id {
                 usage.push(format!("{} · Chat {}", chat.project_name, chat.title));
             }
         }
