@@ -30,6 +30,7 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use crate::controls::{button, combobox, input, number_input};
+use factory_module_api::secret::SecretString;
 use factory_module_api::settings::{
     Field, FieldKind, FieldProblem, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
     SettingsItem, SettingsMap, SettingsSchema, SettingsSection,
@@ -95,6 +96,7 @@ enum ControlPlace {
 
 type OnChange = Rc<dyn Fn(&str, SettingChange)>;
 type OnAction = Rc<dyn Fn(&str)>;
+type OnPrivateAction = Rc<dyn Fn(&str, SecretString)>;
 type OnManageSecrets = Rc<dyn Fn()>;
 
 /// A settings page drawn from a schema.
@@ -109,6 +111,7 @@ pub struct SettingsForm {
     state: SettingsFormState,
     on_change: OnChange,
     on_action: OnAction,
+    on_private_action: Option<OnPrivateAction>,
     secret_choices: Vec<SelectChoice>,
     on_manage_secrets: Option<OnManageSecrets>,
     stacked: bool,
@@ -133,6 +136,7 @@ impl SettingsForm {
             state,
             on_change: Rc::new(|_, _| {}),
             on_action: Rc::new(|_| {}),
+            on_private_action: None,
             secret_choices: Vec::new(),
             on_manage_secrets: None,
             stacked: false,
@@ -194,6 +198,13 @@ impl SettingsForm {
     /// Called with an action button's id once it is pressed (and confirmed, when destructive).
     pub fn on_action(mut self, f: impl Fn(&str) + 'static) -> Self {
         self.on_action = Rc::new(f);
+        self
+    }
+
+    /// Only module settings panes accept a private action. Its draft
+    /// belongs to the mounted button and is never an ordinary field.
+    pub fn on_private_action(mut self, run: impl Fn(&str, SecretString) + 'static) -> Self {
+        self.on_private_action = Some(Rc::new(run));
         self
     }
 
@@ -299,22 +310,74 @@ impl SettingsForm {
         } else {
             action.label.clone()
         };
-        let on_action = self.on_action.clone();
+        let mut row = view().px(px(16.0)).py(px(10.0)).gap(px(8.0));
+        let private = if let Some(prompt) = &action.private_input {
+            let Some(run) = self.on_private_action.clone() else {
+                return view().into_element();
+            };
+            // A new account, connection, action or pane draws a fresh row.
+            // Bind the input directly so each keystroke updates only this control.
+            let draft = signal(SecretString::default());
+            if !self.disabled && !any_busy {
+                row = row
+                    .child(
+                        text(prompt.clone())
+                            .text_size(px(12.5))
+                            .text_color(palette::text_primary()),
+                    )
+                    .child(
+                        input(prompt.clone())
+                            .masked(true)
+                            .test_id(&self.id(&format!("action-{id}-input")))
+                            .value(move || draft.get().into_inner())
+                            .on_change(move |value: &str| draft.set(SecretString::new(value)))
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .border_1()
+                            .border_color(palette::field_border())
+                            .bg(palette::card_inset_bg())
+                            .rounded(px(7.0)),
+                    )
+                    .child(
+                        secondary_button("Cancel".into(), move || {
+                            draft.set(SecretString::default())
+                        })
+                        .test_id(&self.id(&format!("action-{id}-cancel"))),
+                    );
+            }
+            Some((run, draft))
+        } else {
+            None
+        };
+        let ordinary = self.on_action.clone();
         let destructive = action.destructive;
         let press_id = id.clone();
         let confirm_label = action.label.clone();
         let press = move || {
+            // Take the value before showing any confirmation. Cancelling the
+            // prompt drops the submission, leaving the masked field blank.
+            let id = press_id.clone();
+            let run: Box<dyn FnOnce()> = if let Some((submit, draft)) = &private {
+                let value = draft.get_untracked();
+                draft.set(SecretString::default());
+                if value.is_empty() {
+                    return;
+                }
+                let submit = submit.clone();
+                Box::new(move || submit(&id, value))
+            } else {
+                let submit = ordinary.clone();
+                Box::new(move || submit(&id))
+            };
             if destructive {
-                let id = press_id.clone();
-                let run = on_action.clone();
                 crate::confirmation::confirm_destructive(
                     format!("{confirm_label}?"),
                     "This can't be undone.",
                     confirm_label.clone(),
-                    move || run(&id),
+                    run,
                 );
             } else {
-                on_action(&press_id);
+                run();
             }
         };
         let mut left = view().flex_1().min_w(px(0.0)).gap(px(2.0));
@@ -325,25 +388,21 @@ impl SettingsForm {
                     .text_color(palette::text_muted()),
             );
         }
-        view()
-            .px(px(16.0))
-            .py(px(10.0))
-            .gap(px(8.0))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(left)
-                    .child(
-                        action_button(label, destructive, press)
-                            .test_id(&self.id(&format!("action-{id}")))
-                            .accessibility_label(action.label.clone())
-                            .disabled(self.disabled || any_busy),
-                    ),
-            )
-            .into_element()
+        row.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(left)
+                .child(
+                    action_button(label, destructive, press)
+                        .test_id(&self.id(&format!("action-{id}")))
+                        .accessibility_label(action.label.clone())
+                        .disabled(self.disabled || any_busy),
+                ),
+        )
+        .into_element()
     }
 
     fn problem_for(&self, field: &Field) -> Option<String> {

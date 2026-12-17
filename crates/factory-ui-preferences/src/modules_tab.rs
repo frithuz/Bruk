@@ -1087,14 +1087,16 @@ fn settings_pane(
         return view().into_element();
     };
     let change = module_id.to_owned();
-    let action = module_id.to_owned();
+    let submit = pane.submission(module_id);
+    let private = submit.clone();
     SettingsForm::new(id(module_id, "setting"), schema, pane.values.clone(), form)
         .problems(pane.problems.clone())
         .action_running(pane.action_running.clone())
-        .disabled(busy)
+        .disabled(busy || pane.loading || pane.action_running.is_some())
+        .on_private_action(move |id, input| private(id, Some(input)))
         .secret_choices(store::pickable_secrets())
         .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
         .on_change(move |field, value| store::set_module_setting(&change, field, value))
-        .on_action(move |action_id| store::run_module_setting_action(&action, action_id))
+        .on_action(move |id| submit(id, None))
         .render()
 }

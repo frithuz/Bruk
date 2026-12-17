@@ -4370,8 +4370,25 @@ impl ModuleSettingsHandler for WebhookSettings {
                     "Saved data center",
                     format!("data center {datacenter}"),
                 ))
+                .with_item(
+                    SettingAction::new("login", "Connect webhook")
+                        .with_private_input("Private token"),
+                )
                 .with_item(SettingAction::new("reload", "Show Saved")),
         ))
+    }
+
+    fn invoke_private_action(
+        &self,
+        _ctx: &ModuleContext,
+        action_id: &str,
+        values: &SettingsMap,
+        input: factory_module_api::secret::SecretString,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        if action_id != "login" || values["region"] != "us" || input.expose() != "synthetic-320" {
+            return Err(ModuleError::other(format!("Bad token {}", input.expose())));
+        }
+        Ok(SettingActionOutcome::RefreshSchema)
     }
 
     fn invoke_setting_action(
@@ -4450,6 +4467,55 @@ fn the_settings_sidebar_scrolls_independently_to_contributed_pages() {
     app.assert_focus_after("down", "id:prefs-tab-advanced");
     app.assert_focus_after("down", "id:prefs-tab-general");
     Layout::of(app.screen()).assert_inside("id:prefs-tab-general", sidebar);
+}
+
+#[test]
+fn private_inputs_clear_on_cancel_account_switch_dismissal_and_failure() {
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(Fake::ready())),
+        Arc::new(WebhookModule),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("factory.db");
+    let mut app = open_module_page(db.clone());
+    let login = "id:prefs-module-acme-webhook-setting-action-login";
+    let field = "id:prefs-module-acme-webhook-setting-action-login-input";
+    let webhook = "id:prefs-module-row-acme-webhook";
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within(webhook, WAIT).unwrap();
+    app.press(webhook).unwrap();
+    app.wait_for_within(field, WAIT).unwrap();
+    app.type_text(field, "synthetic-cancel").unwrap();
+    assert!(!app.screen().shows("synthetic-cancel"));
+    app.press(&format!("{login}-cancel")).unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
+    app.type_text(field, "synthetic-other").unwrap();
+    app.press("id:prefs-module-acme-webhook-setting-region")
+        .unwrap();
+    app.press("id:prefs-module-acme-webhook-setting-region-option-us")
+        .unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
+    app.type_text(field, "synthetic-dismiss").unwrap();
+    app.press("id:prefs-module-row-test-claude").unwrap();
+    app.press(webhook).unwrap();
+    app.wait_for_within(field, WAIT).unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
+    app.type_text(field, "synthetic-rejected").unwrap();
+    app.press(login).unwrap();
+    app.wait_for_within("id:prefs-module-acme-webhook-error", WAIT)
+        .unwrap();
+    assert!(!app.screen().shows("synthetic-rejected"));
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
+    app.type_text(field, "synthetic-320").unwrap();
+    app.press(login).unwrap();
+    app.wait_for_within("Connect webhook: done.", WAIT).unwrap();
+    app.wait_for_within(field, WAIT).unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
+    for path in [db.clone(), db.with_extension("db-wal")] {
+        if let Ok(bytes) = std::fs::read(path) {
+            assert!(!bytes.windows(10).any(|b| b == b"synthetic-"));
+        }
+    }
 }
 
 #[test]

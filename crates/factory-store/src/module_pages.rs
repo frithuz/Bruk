@@ -16,6 +16,7 @@ use std::{
     sync::Arc,
 };
 
+use factory_module_api::secret::SecretString;
 use factory_module_api::settings::{
     FieldProblem, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema,
 };
@@ -385,7 +386,7 @@ pub fn select_module(module: &str) {
 
 /// A new process with the same module id can publish a different settings schema. Stale
 /// completions must not restore the old pane or revive it after a removal or profile reset.
-fn pane_is_current(host: &Arc<ModuleHost>, id: &str) -> impl Fn() -> bool + use<> {
+fn pane_is_current(host: &Arc<ModuleHost>, id: &str) -> impl Fn() -> bool + Clone + use<> {
     let owner = Arc::downgrade(host);
     let id = id.to_owned();
     let revision = |id: &str| {
@@ -650,8 +651,34 @@ pub fn set_module_setting(module: &str, field_id: &str, change: crate::SettingCh
     );
 }
 
+impl ModulePane {
+    /// Pin this button to the profile, process and saved account it was drawn for.
+    pub fn submission(&self, module: &str) -> impl Fn(&str, Option<SecretString>) + Clone + use<> {
+        let current = host().ok().map(|h| pane_is_current(&h, module));
+        let pane = self.clone();
+        let id = module.to_owned();
+        move |action, input| {
+            let page = page_untracked();
+            if current.as_ref().is_some_and(|valid| valid())
+                && page
+                    .selected_module()
+                    .is_some_and(|m| m.manifest.id.as_str() == id)
+                && page.pane(&id) == pane
+                && !pane.loading
+                && !pane.switching
+            {
+                run_action(&id, action, input);
+            }
+        }
+    }
+}
+
 /// Runs one of `module`'s settings pane buttons, with the values on the pane.
 pub fn run_module_setting_action(module: &str, action_id: &str) {
+    run_action(module, action_id, None);
+}
+
+fn run_action(module: &str, action_id: &str, input: Option<SecretString>) {
     let Ok(host) = host() else {
         return;
     };
@@ -664,17 +691,23 @@ pub fn run_module_setting_action(module: &str, action_id: &str) {
     };
     let values = schema.resolve(&pane.values);
     let action_id = action_id.to_owned();
-    let label = schema
-        .items()
-        .find_map(|item| match item {
-            factory_module_api::settings::SettingsItem::Action(action)
-                if action.id == action_id =>
-            {
-                Some(action.label.clone())
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| action_id.clone());
+    let Some(label) = schema.items().find_map(|item| match item {
+        factory_module_api::settings::SettingsItem::Action(action)
+            if action.id == action_id
+                && action.private_input.is_some() == input.is_some()
+                && SettingsSchema::is_visible(item, &values) =>
+        {
+            Some(action.label.clone())
+        }
+        _ => None,
+    }) else {
+        return;
+    };
+    let revision = host.native_revision(module);
+    let sensitive = input.is_some()
+        || host
+            .module_info(module)
+            .is_some_and(|m| m.manifest.contributions.secret_provider.is_some());
     update_pane(module, |pane| {
         pane.action_running = Some(action_id.clone());
         pane.error = None;
@@ -688,10 +721,28 @@ pub fn run_module_setting_action(module: &str, action_id: &str) {
         "Settings › Modules: running a module's setting action",
         move || {
             saves.wait_for(&id);
-            host.invoke_module_setting_action(&id, &action_id, &values)
+            match input {
+                Some(input) => {
+                    host.invoke_private_action(&id, revision, &action_id, &values, input)
+                }
+                None if host.native_revision(&id) != revision => {
+                    Err(factory_module_api::ModuleError::Cancelled.into())
+                }
+                None => host.invoke_module_setting_action(&id, &action_id, &values),
+            }
         },
         move |outcome| {
             if !current() {
+                return;
+            }
+            let page = page_untracked();
+            if sensitive
+                && (page.pane(&module).values != pane.values
+                    || page
+                        .selected_module()
+                        .is_none_or(|m| m.manifest.id.as_str() != module))
+            {
+                update_pane(&module, |pane| pane.action_running = None);
                 return;
             }
             let outcome = host_answer(outcome);
@@ -726,7 +777,7 @@ pub fn pickable_secrets() -> Vec<SelectChoice> {
 
 /// What a secret picker offers of `records` on `today`: the app's "Agent and steps" secrets
 /// under *App secrets*, then the credentials under their kind's heading (*GitHub tokens*, *API
-/// keys*, *Other credentials*), each group by name. Beside each name, what it is, its preview and
+/// keys*, *Other credentials*), each group by name. Beside each name, what it is, its store and
 /// whether it expires soon or has expired.
 pub(crate) fn secret_picker_choices(
     records: &[SecretRecord],
@@ -750,7 +801,7 @@ pub(crate) fn secret_picker_choices(
                 description.push(notice);
             }
             description.push(what.to_owned());
-            description.push(record.display_preview());
+            description.push(record.display_label());
             SelectChoice::new(record.id.clone(), record.name.clone())
                 .with_description(description.join(" \u{b7} "))
                 .with_group(group)
@@ -874,7 +925,7 @@ mod tests {
 
     /// Pickers list the app's "Agent and steps" secrets, then every credential under its kind's
     /// heading, each group by name, and say beside a name when it expires soon or has expired.
-    /// Project secrets, secrets Bruk no longer delivers and manager auth tokens aren't offered
+    /// Project secrets and secrets Bruk no longer delivers aren't offered
     /// (BRUK-203).
     #[test]
     fn pickers_group_credentials_by_kind_after_the_app_secrets() {
@@ -902,8 +953,7 @@ mod tests {
                 0,
             )
         };
-        let mut plan_key = credential("It's a Plan", CredentialKind::ApiKey);
-        plan_key.preview = Some("…k3y9".to_owned());
+        let plan_key = credential("It's a Plan", CredentialKind::ApiKey);
         let records = vec![
             credential("Webhook signing", CredentialKind::Other),
             plan_key.with_expiry(NaiveDate::from_ymd_opt(2026, 12, 12)),
@@ -918,15 +968,6 @@ mod tests {
                 SecretKind::Env {
                     scope: EnvScope::Project(1),
                     exposure: Exposure::AgentAndSteps,
-                },
-                0,
-            ),
-            SecretRecord::new_keychain(
-                "Bitwarden",
-                SecretKind::Internal {
-                    purpose: InternalPurpose::ManagerAuth {
-                        manager: "bws".to_owned(),
-                    },
                 },
                 0,
             ),
@@ -946,19 +987,19 @@ mod tests {
         assert_eq!(
             shown,
             vec![
-                ("App secrets", "SHARED_TOKEN", "App secret · ••••••••"),
-                ("GitHub tokens", "Bot GitHub", "GitHub token · ••••••••"),
+                ("App secrets", "SHARED_TOKEN", "App secret · Keychain"),
+                ("GitHub tokens", "Bot GitHub", "GitHub token · Keychain"),
                 (
                     "GitHub tokens",
                     "Work GitHub",
-                    "Expired · GitHub token · ••••••••"
+                    "Expired · GitHub token · Keychain"
                 ),
                 (
                     "API keys",
                     "It's a Plan",
-                    "Expires in 4 days · API key · …k3y9"
+                    "Expires in 4 days · API key · Keychain"
                 ),
-                ("Other credentials", "Webhook signing", "Other · ••••••••"),
+                ("Other credentials", "Webhook signing", "Other · Keychain"),
             ]
         );
         // Each choice keeps the secret's id, the reference the field saves.
