@@ -1,5 +1,9 @@
 {
   "mcpServers": {
+    "bruk-help": {
+      "command": "/Applications/Bruk.app/Contents/MacOS/Bruk",
+      "args": ["mcp"]
+    },
     "planner": {
       "type": "http",
       "url": "https://plan.frithuz.dev/api/mcp"
