@@ -68,6 +68,11 @@ pub fn prefer_secret_store(key: StoreKey) {
 pub fn open_secret_provider(module: &str) {
     batch(|| {
         open_preferences_tab(PreferencesTab::Modules);
+        // A disabled package has no live settings entry. Focus its installation page
+        // so the person can review and enable that provider.
+        if !secrets().with_untracked(|s| s.inventory.iter().any(|(id, _)| id == module)) {
+            crate::module_pages::select_module(module);
+        }
         set_preferences_page(PreferencesTab::Modules, Some(module.to_owned()));
     });
 }
@@ -153,7 +158,14 @@ pub fn refresh_secret_destinations() {
                         super::edit::clear_project_tokens(s, &id);
                     }
                 }
-                sync_setup(s.inbox, s.core, &s.secrets.secrets, &s.secrets.destinations);
+                super::edit::clear_resolved_message(s);
+                sync_setup(
+                    s.inbox,
+                    s.core,
+                    &s.secrets.secrets,
+                    &s.secrets.destinations,
+                    true,
+                );
             });
         },
     );
@@ -166,6 +178,19 @@ pub fn affected_secrets(record: &SecretRecord) -> Vec<SecretRecord> {
             .filter(|r| r.id != record.id && record.binding.same_item(&r.binding))
             .cloned()
             .collect()
+    })
+}
+
+/// When a provider adds delete support, older bindings may still lack an item ID.
+/// Their fields could belong to the proposed deletion target.
+pub fn unidentified_bindings(record: &SecretRecord) -> bool {
+    secrets().with(|s| {
+        s.secrets.iter().any(|other| {
+            other.id != record.id
+                && other.binding.module == record.binding.module
+                && other.binding.store == record.binding.store
+                && other.binding.item_id.is_none()
+        })
     })
 }
 
@@ -266,6 +291,7 @@ pub(crate) fn sync_setup(
     core: &Core,
     records: &[SecretRecord],
     destinations: &[Destination],
+    rechecked: bool,
 ) {
     let notices = records
         .iter()
@@ -289,7 +315,8 @@ pub(crate) fn sync_setup(
         .collect::<Vec<_>>();
     let cleared = inbox.inbox.clear_secret_problems(|p| {
         (p.reason.starts_with("Secret store · ") && !notices.contains(p))
-            || (matches!(p.fix, SecretFix::OpenProviderSettings(_))
+            || (rechecked
+                && matches!(p.fix, SecretFix::OpenProviderSettings(_))
                 && p.secret_id.as_ref().is_some_and(|id| {
                     records
                         .iter()

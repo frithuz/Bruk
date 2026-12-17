@@ -16,7 +16,7 @@ use factory_types::{IssueSourceAuthMode, current_unix_seconds};
 use nsh_core::prelude::*;
 
 use crate::chats::{CHAT_PRUNING, Chats, chats};
-use crate::github_auth::resolve_github_auth_off_thread;
+use crate::github_auth::GitHubSignIn;
 use crate::jobs::run_in_background;
 use crate::project_settings::project_settings;
 use crate::secrets::secrets;
@@ -189,9 +189,7 @@ pub fn prune_merged_worktrees() {
                                 project.root_path.clone(),
                                 candidates,
                                 default_branch,
-                                auth_mode,
-                                pat_id,
-                                resolver,
+                                GitHubSignIn::capture(auth_mode, pat_id, resolver),
                                 ssh_auth_sock,
                                 path_env,
                             ));
@@ -207,9 +205,7 @@ pub fn prune_merged_worktrees() {
         project_root,
         candidates,
         default_branch,
-        auth_mode,
-        pat_id,
-        resolver,
+        sign_in,
         ssh_auth_sock,
         path_env,
     )) = job
@@ -229,7 +225,7 @@ pub fn prune_merged_worktrees() {
                 );
             }
             // Without `gh` (or its auth), only merges git can see locally count.
-            let github = resolve_github_auth_off_thread(auth_mode, pat_id.as_ref(), &resolver)
+            let github = sign_in.resolve()
                 .inspect_err(|_| log::warn!(target: "bruk::chat", "chat.worktree.pr_lookup_disabled project={pid} reason=auth"))
                 .ok()
                 .and_then(|github_auth| {
@@ -249,7 +245,7 @@ pub fn prune_merged_worktrees() {
                         &project_root,
                         &default_branch,
                         &candidate,
-                        github.as_ref(),
+                        github.as_ref().filter(|_| sign_in.is_current()),
                         ssh_auth_sock.as_deref(),
                     );
                     (candidate, outcome)

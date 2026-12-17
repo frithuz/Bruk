@@ -1547,13 +1547,20 @@ fn packaged_vault_rechecks_a_lost_reply_without_replaying_and_confirms_remote_de
     fs::write(data.join("pending"), "").unwrap();
     app.press("id:prefs-secrets-app-save").unwrap();
     // The peer commits the create, exits without replying, then reconnects automatically.
-    app.wait_for_within(
-        "Create in Work is pending. Check again later.",
+    let pending = "Create in Work is pending. Check again later.";
+    app.wait_until(
+        "the provider reports a pending write",
         Duration::from_secs(25),
+        |screen| {
+            count("status") >= 1
+                && screen.shows(pending)
+                && screen.shows("Review the outstanding secret operation in Inbox › Setup.")
+        },
     )
     .unwrap();
     let row = db.list_secrets().unwrap().pop().unwrap();
     assert!(row.pending.is_some());
+    assert!(!app.screen().matches("id:prefs-secrets-app-save").unwrap());
     assert_eq!(count("create"), 1);
     assert!(count("status") >= 1);
     assert!(
@@ -1561,12 +1568,21 @@ fn packaged_vault_rechecks_a_lost_reply_without_replaying_and_confirms_remote_de
             .matches("id:prefs-secret-update-RELEASE_KEY")
             .unwrap()
     );
+    app.press_window_close("preferences").unwrap();
+    app.press("id:sidebar-inbox-btn").unwrap();
+    let item = format!("label:Select RELEASE_KEY: Secret store · {pending}");
+    app.wait_for_within(&item, WAIT).unwrap();
+    app.press(&item).unwrap();
+    app.press("id:inbox-secret-fix").unwrap();
+    app.wait_for_within(pending, WAIT).unwrap();
+    assert_eq!(count("create"), 1);
     fs::remove_file(data.join("pending")).unwrap();
     app.press(&format!("id:secret-recheck-{}", row.id)).unwrap();
     app.wait_for_within("id:prefs-secret-update-RELEASE_KEY", WAIT)
         .unwrap();
     let row = db.get_secret(&row.id).unwrap().unwrap();
     assert!(row.pending.is_none());
+    assert!(!app.shows("Review the outstanding secret operation in Inbox › Setup."));
     assert_eq!(row.binding.origin, SecretOrigin::Managed);
     assert_eq!(count("create"), 1);
     app.press("id:prefs-secret-update-RELEASE_KEY").unwrap();
@@ -1585,6 +1601,8 @@ fn packaged_vault_rechecks_a_lost_reply_without_replaying_and_confirms_remote_de
     assert!(db.list_secrets().unwrap().is_empty());
     assert_eq!(count("delete"), 1);
     assert_eq!(count("create"), 1);
+    app.press_window_close("preferences").unwrap();
+    app.wait_for_gone(&item, WAIT).unwrap();
     assert_eq!(
         count("token") + count("browser") + count("find") + count("read"),
         0

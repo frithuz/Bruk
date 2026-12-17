@@ -308,7 +308,7 @@ pub use secret_picks::SettingChange;
 pub use secrets::destinations::{
     StoreKey, affected_secrets, find_secret, open_secret_provider, prefer_secret_store,
     preferred_secret_store, secret_destinations, secret_discovery, secret_projects,
-    secret_providers, secret_repair, secret_scope,
+    secret_providers, secret_repair, secret_scope, unidentified_bindings,
 };
 pub use secrets::edit::{
     SecretInput, abandon_secret_operation, create_app_secret, create_credential,

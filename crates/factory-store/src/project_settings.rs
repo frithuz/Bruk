@@ -599,14 +599,11 @@ pub fn select_project_github_pat(secret_id: &str) {
                     log::info!(target: "bruk::secrets", "github.token_selected project={:?} secret_id={secret_id}", settings.project_name);
                     settings.github_auth_mode = IssueSourceAuthMode::PersonalToken;
                     settings.github_pat_id = Some(secret_id.to_owned());
-                    settings
-                        .sources
-                        .mark_unverified(factory_types::GITHUB_ISSUE_SOURCE);
                     settings_state.project_settings_error = None;
                     settings_state.project_settings_feedback =
                         Some("Selected GitHub personal access token.".to_owned());
                     settings_state.persist_active_project_settings(core);
-                    secrets.refresh_secrets_state(core);
+                    secrets.secret_resolver.bump_generation();
                 })
             })
         })
@@ -616,7 +613,6 @@ pub fn select_project_github_pat(secret_id: &str) {
 pub fn use_project_github_cli() {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {
-            let demo = core.demo_mode;
             let settings = settings_state.ensure_project_settings_mut(core);
             log_access_change(
                 &settings.project_name,
@@ -625,11 +621,7 @@ pub fn use_project_github_cli() {
                 IssueSourceAuthMode::GitHubCli,
             );
             settings.use_github_cli();
-            if !demo {
-                settings
-                    .sources
-                    .mark_unverified(factory_types::GITHUB_ISSUE_SOURCE);
-            }
+            secrets().with_untracked(|s| s.secret_resolver.bump_generation());
             settings_state.project_settings_error = None;
             settings_state.project_settings_feedback =
                 Some("Using GitHub CLI (gh) sign-in.".to_owned());

@@ -162,8 +162,7 @@ fn sidebar_tab_item(tab: ProjectSettingsTab) -> impl IntoElement {
 fn settings_content_pane() -> impl IntoElement {
     // These tabs own masked drafts. Remount them on an actual project change, even if
     // both projects have the same tab selected and the settings window stays open.
-    let project = signal(untracked(store::selected_project_id));
-    effect(move || project.set(store::selected_project_id()));
+    let project = computed(store::selected_project_id);
     view()
         .flex_1()
         .min_w(px(0.0))

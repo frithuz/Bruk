@@ -206,7 +206,7 @@ impl SecretDraft {
             let discovery = store::secret_discovery();
             if last.replace(discovery) != discovery {
                 // A sign-out, process change or profile switch retires the draft's authority.
-                draft.clear();
+                draft.clear_fields();
             }
         });
         cleanup(move || {
@@ -242,6 +242,10 @@ impl SecretDraft {
         if let Some(session) = untracked(|| self.session.try_get()) {
             self.session.try_set(session.wrapping_add(1));
         }
+        self.clear_fields();
+    }
+
+    fn clear_fields(self) {
         self.value.try_set(String::new());
         self.query.try_set(String::new());
         self.exact.try_set(true);
@@ -748,6 +752,11 @@ pub(super) fn remote_delete(record: &SecretRecord, affected: &[SecretRecord]) ->
         })
     {
         return view();
+    }
+    if store::unidentified_bindings(record) {
+        return detail(
+            "Another binding in this store has no item ID. Remove this secret from Bruk to leave the vault intact.",
+        );
     }
     let reviewed = record.clone();
     let label = if pending.is_some() {

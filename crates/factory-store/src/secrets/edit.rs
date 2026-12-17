@@ -61,15 +61,32 @@ fn error(message: impl Into<String>) {
     });
 }
 
+/// Setup owns the durable, per-operation details. Don't leave an obsolete provider error
+/// on the editor after a successful status check.
+pub(super) const REVIEW_WRITE: &str = "Review the outstanding secret operation in Inbox › Setup.";
+
+pub(super) fn clear_resolved_message(s: &mut AppStateMut<'_>) {
+    if s.secrets.secrets.iter().any(|r| r.pending.is_some()) {
+        return;
+    }
+    if s.secrets.secrets_error.as_deref() == Some(REVIEW_WRITE) {
+        s.secrets.secrets_error = None;
+    }
+    if s.settings.project_settings_error.as_deref() == Some(REVIEW_WRITE) {
+        s.settings.project_settings_error = None;
+    }
+}
+
 /// Duplicate clicks share the same key. A completed operation belongs to its original
 /// profile, even if another profile is open by the time the worker answers.
 fn submit<T: Send + 'static>(
     key: String,
+    id: String,
     work: impl FnOnce(&Mutex<ProjectDatabase>, &SecretResolver) -> Result<T, StorageError>
     + Send
     + 'static,
     finish: impl FnOnce(&mut AppStateMut<'_>, T) -> String + 'static,
-    on_saved: impl FnOnce() + 'static,
+    close_form: impl FnOnce() + 'static,
 ) {
     let Some(db) = core().with_untracked(|c| (!c.demo_mode).then(|| c.db.clone()).flatten()) else {
         error("Open a Bruk folder outside Demo Mode to change secrets.");
@@ -93,7 +110,7 @@ fn submit<T: Send + 'static>(
             if !secrets().with_untracked(|s| Arc::ptr_eq(&resolver, &s.secret_resolver)) {
                 return;
             }
-            let mut ok = false;
+            let mut close = false;
             update_app_state(|s| {
                 s.secrets.secret_saves.remove(&key);
                 // Include uncertain outcomes. A missing reply must still leave an inspectable row.
@@ -105,19 +122,35 @@ fn submit<T: Send + 'static>(
                         s.secrets.secrets_feedback = Some(message.clone());
                         s.settings.project_settings_error = None;
                         s.settings.project_settings_feedback = Some(message);
-                        ok = true;
+                        close = true;
                     }
-                    Err(err) => {
+                    Err(mut err) => {
+                        if s.secrets
+                            .secrets
+                            .iter()
+                            .any(|r| r.id == id && r.pending.is_some())
+                        {
+                            // The row now owns recovery. Retire the old input so another Save
+                            // cannot accidentally become a second attempt.
+                            close = true;
+                            err = REVIEW_WRITE.into();
+                        }
                         s.secrets.secrets_feedback = None;
                         s.secrets.secrets_error = Some(err.clone());
                         s.settings.project_settings_feedback = None;
                         s.settings.project_settings_error = Some(err);
                     }
                 }
-                sync_setup(s.inbox, s.core, &s.secrets.secrets, &s.secrets.destinations);
+                sync_setup(
+                    s.inbox,
+                    s.core,
+                    &s.secrets.secrets,
+                    &s.secrets.destinations,
+                    false,
+                );
             });
-            if ok {
-                on_saved()
+            if close {
+                close_form()
             }
         },
     );
@@ -293,6 +326,7 @@ fn save(
     };
     submit(
         key,
+        record.id.clone(),
         move |db, resolver| match input.0 {
             Input::Create(destination, value) => {
                 db.create_managed(resolver, record, &destination, &value, project.as_deref())
@@ -333,9 +367,6 @@ fn save(
             {
                 settings.github_auth_mode = IssueSourceAuthMode::PersonalToken;
                 settings.github_pat_id = Some(saved.id.clone());
-                settings
-                    .sources
-                    .mark_unverified(factory_types::GITHUB_ISSUE_SOURCE);
                 s.settings
                     .persist_project_settings_by_name(s.core, &project);
             }
@@ -392,6 +423,7 @@ fn remove(record: SecretRecord, remote: bool) {
     let name = record.name.clone();
     submit(
         format!("remove:{id}"),
+        id.clone(),
         move |db, resolver| {
             if remote {
                 db.delete_remote(resolver, &record)?
@@ -441,6 +473,7 @@ pub fn abandon_secret_operation(record: SecretRecord) {
         .is_some_and(|p| p.kind == MutationKind::Create);
     submit(
         format!("remove:{id}"),
+        id.clone(),
         move |db, resolver| db.abandon_operation(resolver, &record),
         move |s, ()| {
             if create {
@@ -472,6 +505,7 @@ fn edit_metadata(id: &str, edit: impl FnOnce(&mut SecretRecord) -> Option<String
         .and_then(|pid| core().with_untracked(|c| c.factory.project(pid).map(|p| p.name.clone())));
     submit(
         format!("update:{id}"),
+        id.to_owned(),
         move |db, _| db.update_secret_metadata(store.as_ref(), record, project.as_deref()),
         move |_, _| message,
         || {},

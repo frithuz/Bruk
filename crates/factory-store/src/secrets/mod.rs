@@ -154,7 +154,7 @@ impl Secrets {
 fn save_secret_resolver_updates(
     db: &ProjectDatabase,
     last_used: &BTreeMap<SecretId, i64>,
-    needs_value: &[SecretId],
+    needs_value: &[(SecretId, u64)],
 ) {
     if let Err(err) = db.flush_secret_last_used(last_used) {
         log::warn!(
@@ -163,10 +163,10 @@ fn save_secret_resolver_updates(
             last_used.len()
         );
     }
-    if let Err(err) = db.mark_secrets_needs_value(needs_value) {
+    if let Err(err) = db.mark_missing_keychain_items(needs_value) {
         log::warn!(
             target: "bruk::storage",
-            "db.mark_secrets_needs_value_failed count={} err={err}",
+            "db.mark_missing_keychain_items_failed count={} err={err}",
             needs_value.len()
         );
     }
@@ -321,7 +321,10 @@ pub fn projects_using_github_token(secret_id: &str) -> Vec<String> {
     project_settings().with(|s| {
         s.project_settings
             .values()
-            .filter(|ps| ps.github_pat_id.as_deref() == Some(secret_id))
+            .filter(|ps| {
+                ps.github_auth_mode == factory_types::IssueSourceAuthMode::PersonalToken
+                    && ps.github_pat_id.as_deref() == Some(secret_id)
+            })
             .map(|ps| ps.project_name.clone())
             .collect()
     })
