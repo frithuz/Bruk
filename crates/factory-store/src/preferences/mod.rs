@@ -66,7 +66,6 @@ impl Core {
             real.appearance = self.preferences.appearance.clone();
             real.machines = self.preferences.machines.clone();
             real.advanced = self.preferences.advanced.clone();
-            real.secrets = self.preferences.secrets.clone();
             real.demo_mode = false;
             let mut persisted = real.clone();
             persisted.demo_mode = true;

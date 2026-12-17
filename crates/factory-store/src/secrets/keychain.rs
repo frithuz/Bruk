@@ -1,14 +1,13 @@
-//! Keychain work on worker threads: saving values, deleting the items of deleted secrets.
+//! Retry only profile-local Keychain cleanup on worker threads.
 
 use std::sync::{Arc, Mutex};
 
-use factory_secrets::{NaiveDate, SecretId, SecretRecord, SecretStore};
-use factory_storage::{ProjectDatabase, StorageError, TwoStoreSecrets};
-use secrecy::SecretString;
+use factory_secrets::SecretStore;
+use factory_storage::{ProjectDatabase, TwoStoreSecrets};
 
-use crate::jobs::{flatten_worker_result, run_in_background};
+use crate::jobs::run_in_background;
 use crate::secrets::secrets;
-use crate::state::{AppStateMut, core, update_app_state};
+use crate::state::core;
 
 /// Retries outstanding secret deletion tombstones on a background thread so Keychain I/O
 /// never blocks application boot.
@@ -64,61 +63,4 @@ pub(crate) fn sweep_tombstones(db: &Mutex<ProjectDatabase>, store: &dyn SecretSt
             log::warn!(target: "bruk::secrets", "secrets.sweep_tombstones_failed err={err}");
             0
         })
-}
-
-/// Runs a Keychain save on a worker thread with [`run_in_background`], so a slow Keychain or one
-/// waiting on the user at a prompt never stalls the UI. `save` names it: while it runs, a save of
-/// the same name isn't started, so pressing Save again while the first waits on the Keychain
-/// doesn't
-/// save twice. `finish` applies the result on the UI thread, with the error, or a panic in the
-/// save, as text, and says whether it saved; then `on_saved` runs, possibly after the view that
-/// asked is gone.
-pub(crate) fn run_keychain_save<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
-    save: String,
-    work: impl FnOnce() -> Result<T, E> + Send + 'static,
-    finish: impl FnOnce(&mut AppStateMut<'_>, Result<T, String>) -> bool + 'static,
-    on_saved: impl FnOnce() + 'static,
-) {
-    let mut started = false;
-    secrets().update(|s| started = s.keychain_saves.insert(save.clone()));
-    if !started {
-        return;
-    }
-    run_in_background("saving a secret to the Keychain", work, move |answer| {
-        let mut saved = false;
-        update_app_state(|s| {
-            s.secrets.keychain_saves.remove(&save);
-            saved = finish(s, flatten_worker_result(answer));
-        });
-        if saved {
-            on_saved();
-        }
-    });
-}
-
-/// A Keychain secret to save a value in: an existing one, which takes `expires_on` as its expiry
-/// date, or a new one.
-pub(crate) enum KeychainTarget {
-    Replace {
-        id: SecretId,
-        expires_on: Option<NaiveDate>,
-    },
-    Create(SecretRecord),
-}
-
-impl KeychainTarget {
-    pub(crate) fn save(
-        self,
-        db: &Mutex<ProjectDatabase>,
-        store: &dyn SecretStore,
-        value: &SecretString,
-        project_name: Option<&str>,
-    ) -> Result<SecretRecord, StorageError> {
-        match self {
-            Self::Replace { id, expires_on } => {
-                db.replace_keychain_secret(store, &id, value, expires_on, project_name)
-            }
-            Self::Create(record) => db.create_keychain_secret(store, record, value, project_name),
-        }
-    }
 }

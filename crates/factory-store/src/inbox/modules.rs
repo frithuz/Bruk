@@ -254,6 +254,7 @@ pub(crate) fn module_notification_title(module_name: &str, title: &str) -> Strin
 enum Delivered {
     Show(ModuleId, Notification),
     SetupItemsChanged,
+    ProvidersChanged,
 }
 
 /// Where the module host sends modules' notifications: a channel the window reads on its UI
@@ -264,6 +265,10 @@ impl NotificationSink for NotificationsToWindow {
     fn show(&self, module_id: &ModuleId, notification: &Notification) {
         self.0
             .send(Delivered::Show(module_id.clone(), notification.clone()));
+    }
+
+    fn secret_providers_changed(&self) {
+        self.0.send(Delivered::ProvidersChanged);
     }
 
     fn setup_items_changed(&self) {
@@ -280,14 +285,19 @@ pub(crate) fn start_module_notifications() -> Arc<dyn NotificationSink> {
         spawn(async move {
             while let Some((batch, _landing)) = rx.next_batch().await {
                 let mut changed = false;
+                let mut providers_changed = false;
                 let mut shown = Vec::new();
                 for delivered in batch {
                     match delivered {
                         Delivered::Show(module_id, notification) => {
                             shown.push((module_id, notification));
                         }
+                        Delivered::ProvidersChanged => providers_changed = true,
                         Delivered::SetupItemsChanged => changed = true,
                     }
+                }
+                if providers_changed {
+                    crate::secrets::refresh_secret_destinations();
                 }
                 if changed {
                     refresh_module_notices();

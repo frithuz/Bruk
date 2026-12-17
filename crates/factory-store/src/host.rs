@@ -149,8 +149,9 @@ pub(crate) fn start_module_host() {
                 .with_handled_secrets(resolver.handled_secrets());
             // The secrets people pick for modules on Settings › Modules are read through this
             // folder's resolver.
-            config =
-                config.with_picked_secrets(Arc::new(crate::module_pages::PickedFromBruk(resolver)));
+            config = config.with_picked_secrets(Arc::new(crate::module_pages::PickedFromBruk(
+                resolver.clone(),
+            )));
             if let Some(path) = tool_path {
                 config = config.with_tool_path(path);
             }
@@ -164,7 +165,10 @@ pub(crate) fn start_module_host() {
                     log::warn!(target: "bruk::modules", "host.no_mcp_relay error={err}");
                 }
             }
-            let host = Arc::new(factory_modules::ModuleHost::start(config, modules));
+            let host = Arc::new(factory_modules::ModuleHost::start_with_keychain(
+                config, modules,
+            ));
+            resolver.set_registry(host.secret_providers());
             host.set_browser_opener(Some(browser_opener));
             // Modules' views, and what modules with `workspace_read` read of the window.
             host.set_view_refresh_sink(Some(view_refreshes));
@@ -204,6 +208,7 @@ pub(crate) fn start_module_host() {
                 {
                     // Publish settings entries and themes without opening any settings panes.
                     crate::module_pages::refresh_native_modules(&host);
+                    crate::secrets::refresh_secret_destinations();
                     crate::agent_pages::modules_started();
                     // A different profile may have replaced the one this wait began for.
                     // Publish the built-ins before discovery or any external handshake.

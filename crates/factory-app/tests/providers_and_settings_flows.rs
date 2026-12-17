@@ -900,13 +900,17 @@ fn replacing_and_deleting_an_app_secret_finish_once_the_keychain_is_done() {
     app.wait_for("Updated 'ROTATING_TOKEN'.").unwrap();
     app.wait_for_gone("id:prefs-secret-update-input", WAIT)
         .unwrap();
-    // The new value's last four show at once; the secret keeps its id.
-    assert!(app.screen().shows("…3333"));
+    // Neither the row nor the stored metadata keeps a value fragment.
+    assert!(!app.screen().shows("3333"));
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     let records = db.list_secrets().unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].id, id);
-    assert_eq!(records[0].preview.as_deref(), Some("…3333"));
+    assert!(
+        !serde_json::to_string(&records[0])
+            .unwrap()
+            .contains("…3333")
+    );
 
     // With the value left empty, Update… changes only the expiry date.
     let today = factory_core::secrets::local_today();
@@ -930,7 +934,7 @@ fn replacing_and_deleting_an_app_secret_finish_once_the_keychain_is_done() {
     .unwrap();
     let record = db.get_secret(&id).unwrap().unwrap();
     assert_eq!(record.expires_on, Some(later));
-    assert_eq!(record.preview.as_deref(), Some("…3333"));
+    assert!(!serde_json::to_string(&record).unwrap().contains("…3333"));
 
     app.press("id:prefs-secret-delete-ROTATING_TOKEN").unwrap();
     app.wait_for("Deleted secret 'ROTATING_TOKEN'.").unwrap();
@@ -941,8 +945,7 @@ fn replacing_and_deleting_an_app_secret_finish_once_the_keychain_is_done() {
 
 /// Credentials of every kind, from Settings › Secrets: each kind is the row's badge, an expiry
 /// date shows how soon it comes, a project's GitHub sign-in offers only GitHub tokens, and
-/// updating a token's value in place shows its new last four on the project's Sign-in row too
-/// (BRUK-203).
+/// updating a token in place preserves the project’s selection (BRUK-203).
 #[test]
 fn credentials_of_any_kind_show_when_they_expire_and_take_new_values_in_place() {
     use factory_core::secrets::{CredentialKind, format_expiry_date};
@@ -1052,7 +1055,7 @@ fn credentials_of_any_kind_show_when_they_expire_and_take_new_values_in_place() 
     assert!(!app.screen().matches("role:option[Plan key]").unwrap());
     app.press("role:option[Work GitHub · Expires in 5 days]")
         .unwrap();
-    app.wait_for("Personal access token \u{b7} Work GitHub (…1111)")
+    app.wait_for("Personal access token \u{b7} Work GitHub (Keychain)")
         .unwrap();
 
     // Update the token in Settings › Secrets: a new value and a new expiry date, the id kept.
@@ -1086,19 +1089,19 @@ fn credentials_of_any_kind_show_when_they_expire_and_take_new_values_in_place() 
     app.wait_for("Updated 'Work GitHub'.").unwrap();
     app.wait_for_gone("id:prefs-credential-update-input", WAIT)
         .unwrap();
-    assert!(app.screen().shows("…2222"));
+    assert!(!app.screen().shows("2222"));
     assert!(
         app.screen()
             .shows(&format!("Expires {}", format_expiry_date(next_year)))
     );
     let token = db.get_secret(&token_id).unwrap().unwrap();
     assert_eq!(token.name, "Work GitHub");
-    assert_eq!(token.preview.as_deref(), Some("…2222"));
+    assert!(!serde_json::to_string(&token).unwrap().contains("…2222"));
     assert_eq!(token.expires_on, Some(next_year));
 
-    // The project signs in with the same token, and its Sign-in row shows the new last four.
+    // The project keeps the same token and picks up its new expiry.
     app.press_window_close("preferences").unwrap();
-    app.wait_for("Personal access token \u{b7} Work GitHub (…2222)")
+    app.wait_for("Personal access token \u{b7} Work GitHub (Keychain)")
         .unwrap();
     assert!(!app.screen().shows("Expires in 5 days"));
 }

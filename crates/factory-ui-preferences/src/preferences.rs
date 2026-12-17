@@ -3488,7 +3488,7 @@ fn what_a_reset_does(places: &store::ResetPlaces) -> (Vec<String>, Vec<String>) 
             "Worktrees of runs and chats, with their branches and uncommitted changes: {runs} and {chats}"
         ),
         format!("What repositories hold, .agents/bruk/ included, and any other files in {root}"),
-        "Values in your secret managers".to_owned(),
+        "Values in external vaults".to_owned(),
         "Copies you saved, files already delivered elsewhere and observations retained by OpenTelemetry backends".to_owned(),
         "Logins other apps use too: Antigravity, Claude Code, your own Codex login, gh, AWS, Google Cloud and SSH".to_owned(),
     ];

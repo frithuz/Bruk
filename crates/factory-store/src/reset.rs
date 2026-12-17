@@ -190,7 +190,7 @@ fn not_yet() -> Option<String> {
     let (moved, saving) = secrets().with_untracked(|secrets| {
         (
             secrets.db_path_change_pending.is_some(),
-            !secrets.keychain_saves.is_empty(),
+            !secrets.secret_saves.is_empty(),
         )
     });
     if moved {
@@ -201,9 +201,7 @@ fn not_yet() -> Option<String> {
         );
     }
     if saving {
-        return Some(
-            "Bruk is still saving a secret to the Keychain. Reset Bruk once it has.".to_owned(),
-        );
+        return Some("Bruk is still saving a secret. Reset Bruk once it has.".to_owned());
     }
     crate::updater::update_under_way().then(|| {
         "Bruk is still downloading or installing an update. Reset Bruk once it has.".to_owned()

@@ -1,663 +1,513 @@
-//! Creating, replacing, sharing and deleting secrets.
+//! A save captures the reviewed destination, selection or binding before leaving the UI thread.
+//! Never choose a fallback in response to an error or a changed default.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use factory_secrets::{
-    CredentialKind, EnvScope, Exposure, InternalPurpose, NaiveDate, SecretKind, SecretRecord,
-    Sharing, parse_expiry_date,
+    CredentialKind, Destination, EnvScope, Exposure, InternalPurpose, MutationKind, SecretKind,
+    SecretRecord, SecretResolver, Selection, Sharing, parse_expiry_date,
 };
-use factory_storage::TwoStoreSecrets;
-use factory_types::current_unix_seconds;
+use factory_storage::{ProjectDatabase, StorageError, TwoStoreSecrets};
+use factory_types::{IssueSourceAuthMode, current_unix_seconds};
 use nsh_core::prelude::*;
 use secrecy::SecretString;
 
 use crate::inbox::setup::close_notifications;
 use crate::jobs::{flatten_worker_result, run_in_background};
 use crate::project_settings::project_settings;
-use crate::secrets::keychain::run_keychain_save;
-use crate::secrets::secrets;
+use crate::secrets::{destinations::sync_setup, secrets};
 use crate::state::{AppStateMut, core, update_app_state};
 
-/// Saves an app secret ("Agent and steps") in the Keychain on a worker thread, with the expiry
-/// date typed in `expiry` (`YYYY-MM-DD`, or empty for none), then runs `on_saved` once it's
-/// saved.
-pub fn create_app_keychain_secret(
+/// Only a Store new or explicit replacement can carry plaintext.
+pub struct SecretInput(Input);
+
+enum Input {
+    Create(Destination, SecretString),
+    Link(Selection),
+    Replace(SecretString, Vec<SecretRecord>),
+    Expiry,
+}
+
+impl SecretInput {
+    pub fn create(destination: Destination, value: String) -> Self {
+        Self(Input::Create(destination, SecretString::from(value)))
+    }
+
+    pub fn link(selection: Selection) -> Self {
+        Self(Input::Link(selection))
+    }
+
+    /// `affected` is the set the user saw before confirming the replacement.
+    pub fn replace(value: String, affected: Vec<SecretRecord>) -> Self {
+        Self(Input::Replace(SecretString::from(value), affected))
+    }
+
+    pub fn expiry() -> Self {
+        Self(Input::Expiry)
+    }
+}
+
+fn error(message: impl Into<String>) {
+    let message = message.into();
+    batch(|| {
+        secrets().update(|s| {
+            s.secrets_feedback = None;
+            s.secrets_error = Some(message.clone());
+        });
+        project_settings().update(|s| {
+            s.project_settings_feedback = None;
+            s.project_settings_error = Some(message);
+        });
+    });
+}
+
+/// Duplicate clicks share the same key. A completed operation belongs to its original
+/// profile, even if another profile is open by the time the worker answers.
+fn submit<T: Send + 'static>(
+    key: String,
+    work: impl FnOnce(&Mutex<ProjectDatabase>, &SecretResolver) -> Result<T, StorageError>
+    + Send
+    + 'static,
+    finish: impl FnOnce(&mut AppStateMut<'_>, T) -> String + 'static,
+    on_saved: impl FnOnce() + 'static,
+) {
+    let Some(db) = core().with_untracked(|c| (!c.demo_mode).then(|| c.db.clone()).flatten()) else {
+        error("Open a Bruk folder outside Demo Mode to change secrets.");
+        return;
+    };
+    if secrets().with_untracked(|s| s.db_path_change_pending.is_some()) {
+        error("Confirm the database move or copy in Settings › Secrets first.");
+        return;
+    }
+    let resolver = secrets().with_untracked(|s| s.secret_resolver.clone());
+    let mut started = false;
+    secrets().update(|s| started = s.secret_saves.insert(key.clone()));
+    if !started {
+        return;
+    }
+    let worker = resolver.clone();
+    run_in_background(
+        "saving a secret",
+        move || work(&db, &worker),
+        move |answer| {
+            if !secrets().with_untracked(|s| Arc::ptr_eq(&resolver, &s.secret_resolver)) {
+                return;
+            }
+            let mut ok = false;
+            update_app_state(|s| {
+                s.secrets.secret_saves.remove(&key);
+                // Include uncertain outcomes. A missing reply must still leave an inspectable row.
+                s.secrets.refresh_secrets_state(s.core);
+                match flatten_worker_result(answer) {
+                    Ok(result) => {
+                        let message = finish(s, result);
+                        s.secrets.secrets_error = None;
+                        s.secrets.secrets_feedback = Some(message.clone());
+                        s.settings.project_settings_error = None;
+                        s.settings.project_settings_feedback = Some(message);
+                        ok = true;
+                    }
+                    Err(err) => {
+                        s.secrets.secrets_feedback = None;
+                        s.secrets.secrets_error = Some(err.clone());
+                        s.settings.project_settings_feedback = None;
+                        s.settings.project_settings_error = Some(err);
+                    }
+                }
+                sync_setup(s.inbox, s.core, &s.secrets.secrets, &s.secrets.destinations);
+            });
+            if ok {
+                on_saved()
+            }
+        },
+    );
+}
+
+pub fn create_app_secret(
     name: &str,
-    raw_value: &str,
+    input: SecretInput,
     sharing: Sharing,
     expiry: &str,
     on_saved: impl FnOnce() + 'static,
 ) {
-    let trimmed = name.trim().to_owned();
-    let Some(expires_on) = app_expiry(expiry) else {
-        return;
-    };
-    let mut job = None;
-    core().with_untracked(|core| {
-        secrets().update(|secrets| {
-            if core.demo_mode {
-                secrets.secrets_error =
-                    Some("Disable Demo Mode to add real Keychain secrets.".to_owned());
-                return;
-            }
-            let Some(db) = core.db.clone() else {
-                secrets.secrets_error = Some("Database unavailable.".to_owned());
-                return;
-            };
-            let record = SecretRecord::new_keychain(
-                trimmed.as_str(),
-                SecretKind::Env {
-                    scope: EnvScope::App {
-                        shared_with: sharing,
-                    },
-                    exposure: Exposure::AgentAndSteps,
-                },
-                current_unix_seconds(),
-            )
-            .with_expiry(expires_on);
-            job = Some((db, Arc::clone(&secrets.secret_store), record));
-        })
-    });
-    let Some((db, store, record)) = job else {
-        return;
-    };
-    let secret = SecretString::from(raw_value.to_owned());
-    run_keychain_save(
-        format!("app-secret:{}", trimmed.to_ascii_lowercase()),
-        move || db.create_keychain_secret(store.as_ref(), record, &secret, None),
-        move |s, res| match res {
-            Ok(saved) => {
-                let cleared = s.inbox.inbox.clear_secret_problems(|p| {
-                    p.secret_name
-                        .as_deref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(&saved.name))
-                });
-                close_notifications(cleared);
-                s.inbox.sync_inbox_selection_and_drafts();
-                s.secrets.secrets_error = None;
-                s.secrets.secrets_feedback =
-                    Some(format!("Saved app secret '{}' in Keychain.", saved.name));
-                log::info!(
-                    target: "bruk::secrets",
-                    "secrets.created id={} name={:?} scope=app source=keychain",
-                    saved.id,
-                    saved.name
-                );
-                s.secrets.refresh_secrets_state(s.core);
-                true
-            }
-            Err(err) => {
-                log::warn!(
-                    target: "bruk::secrets",
-                    "secrets.create_failed name={trimmed:?} scope=app source=keychain err={err}"
-                );
-                s.secrets.secrets_feedback = None;
-                s.secrets.secrets_error = Some(err);
-                false
-            }
+    let record = SecretRecord::new_keychain(
+        name.trim(),
+        SecretKind::Env {
+            scope: EnvScope::App {
+                shared_with: sharing,
+            },
+            exposure: Exposure::AgentAndSteps,
         },
-        on_saved,
+        current_unix_seconds(),
     );
+    save(record, true, input, expiry, None, on_saved);
 }
 
-/// Saves a secret ("Agent and steps") of the selected project in the Keychain on a worker
-/// thread, with the expiry date typed in `expiry`, then runs `on_saved` once it's saved.
-pub fn create_project_keychain_secret(
+pub fn create_project_secret(
     name: &str,
-    raw_value: &str,
+    input: SecretInput,
     expiry: &str,
     on_saved: impl FnOnce() + 'static,
 ) {
-    let trimmed = name.trim().to_owned();
-    let Some(expires_on) = project_expiry(expiry) else {
+    let Some(pid) = core().with_untracked(|c| c.project_id_by_name(&c.selected_project_name()))
+    else {
+        error("No persisted project selected.");
         return;
     };
-    let mut job = None;
-    core().with_untracked(|core| {
-        project_settings().update(|settings| {
-            secrets().with_untracked(|secrets| {
-                if core.demo_mode {
-                    settings.project_settings_error =
-                        Some("Disable Demo Mode to add real Keychain secrets.".to_owned());
-                    return;
-                }
-                let pname = core.selected_project_name();
-                let Some(pid) = core.project_id_by_name(&pname) else {
-                    settings.project_settings_error =
-                        Some("No persisted project selected.".to_owned());
-                    return;
-                };
-                let Some(db) = core.db.clone() else {
-                    settings.project_settings_error = Some("Database unavailable.".to_owned());
-                    return;
-                };
-                let record = SecretRecord::new_keychain(
-                    trimmed.as_str(),
-                    SecretKind::Env {
-                        scope: EnvScope::Project(pid),
-                        exposure: Exposure::AgentAndSteps,
-                    },
-                    current_unix_seconds(),
-                )
-                .with_expiry(expires_on);
-                job = Some((db, Arc::clone(&secrets.secret_store), record, pid, pname));
-            })
-        })
-    });
-    let Some((db, store, record, pid, pname)) = job else {
-        return;
-    };
-    let secret = SecretString::from(raw_value.to_owned());
-    let label_project = pname.clone();
-    run_keychain_save(
-        format!("project-secret:{pid}:{}", trimmed.to_ascii_lowercase()),
-        move || db.create_keychain_secret(store.as_ref(), record, &secret, Some(&label_project)),
-        move |s, res| match res {
-            Ok(saved) => {
-                let cleared = s.inbox.inbox.clear_secret_problems(|p| {
-                    p.secret_name
-                        .as_deref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(&saved.name))
-                });
-                close_notifications(cleared);
-                s.inbox.sync_inbox_selection_and_drafts();
-                s.settings.project_settings_error = None;
-                s.settings.project_settings_feedback =
-                    Some(format!("Saved secret '{}' in Keychain.", saved.name));
-                log::info!(
-                    target: "bruk::secrets",
-                    "secrets.created id={} name={:?} scope=project project={pname:?} source=keychain",
-                    saved.id,
-                    saved.name
-                );
-                s.secrets.refresh_secrets_state(s.core);
-                true
-            }
-            Err(err) => {
-                log::warn!(
-                    target: "bruk::secrets",
-                    "secrets.create_failed name={trimmed:?} scope=project project={pname:?} source=keychain err={err}"
-                );
-                s.settings.project_settings_feedback = None;
-                s.settings.project_settings_error = Some(err);
-                false
-            }
+    let record = SecretRecord::new_keychain(
+        name.trim(),
+        SecretKind::Env {
+            scope: EnvScope::Project(pid),
+            exposure: Exposure::AgentAndSteps,
         },
-        on_saved,
+        current_unix_seconds(),
     );
+    save(record, true, input, expiry, None, on_saved);
 }
 
-/// Saves a credential of `kind` in the Keychain on a worker thread, with the expiry date typed
-/// in `expiry`, then runs `on_saved` once it's saved. Credentials stay sealed: Bruk and modules
-/// reach them by id, and no agent or shell step gets them.
+fn credential(name: &str, kind: CredentialKind) -> SecretRecord {
+    SecretRecord::new_keychain(
+        name.trim(),
+        SecretKind::Internal {
+            purpose: InternalPurpose::Credential { credential: kind },
+        },
+        current_unix_seconds(),
+    )
+}
+
 pub fn create_credential(
     name: &str,
     kind: CredentialKind,
-    raw_value: &str,
+    input: SecretInput,
     expiry: &str,
     on_saved: impl FnOnce() + 'static,
 ) {
-    let trimmed = name.trim().to_owned();
-    let Some(expires_on) = app_expiry(expiry) else {
-        return;
-    };
-    let mut job = None;
-    core().with_untracked(|core| {
-        secrets().update(|secrets| {
-            if core.demo_mode {
-                secrets.secrets_error =
-                    Some("Disable Demo Mode to save real credentials.".to_owned());
-                return;
-            }
-            let Some(db) = core.db.clone() else {
-                secrets.secrets_error = Some("Database unavailable.".to_owned());
-                return;
-            };
-            let record = SecretRecord::new_keychain(
-                trimmed.as_str(),
-                SecretKind::Internal {
-                    purpose: InternalPurpose::Credential { credential: kind },
-                },
-                current_unix_seconds(),
-            )
-            .with_expiry(expires_on);
-            job = Some((db, Arc::clone(&secrets.secret_store), record));
-        })
-    });
-    let Some((db, store, record)) = job else {
-        return;
-    };
-    let secret = SecretString::from(raw_value.trim().to_owned());
-    run_keychain_save(
-        format!("credential:{}", trimmed.to_ascii_lowercase()),
-        move || db.create_keychain_secret(store.as_ref(), record, &secret, None),
-        move |s, res| match res {
-            Ok(saved) => {
-                log::info!(
-                    target: "bruk::secrets",
-                    "secrets.created id={} name={:?} credential={} source=keychain",
-                    saved.id,
-                    saved.name,
-                    kind.id()
-                );
-                s.secrets.secrets_error = None;
-                let what = match kind {
-                    CredentialKind::Other => "credential",
-                    kind => kind.label(),
-                };
-                s.secrets.secrets_feedback =
-                    Some(format!("Saved {what} '{}' in Keychain.", saved.name));
-                s.secrets.refresh_secrets_state(s.core);
-                true
-            }
-            Err(err) => {
-                log::warn!(target: "bruk::secrets", "secrets.create_failed name={trimmed:?} credential={} source=keychain", kind.id());
-                s.secrets.secrets_feedback = None;
-                s.secrets.secrets_error = Some(err);
-                false
-            }
-        },
-        on_saved,
-    );
+    save(credential(name, kind), true, input, expiry, None, on_saved);
 }
 
-/// Update a secret in place, or just its expiry date if the value is empty.
-pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnOnce() + 'static) {
-    let expires_on = match parse_expiry_date(expiry) {
-        Ok(expires_on) => expires_on,
-        Err(err) => {
-            update_failed(id, err);
-            return;
-        }
-    };
-    let id = id.to_owned();
-    let mut job = None;
-    core().with_untracked(|core| {
-        secrets().with_untracked(|secrets| {
-            if core.demo_mode {
-                job = Some(Err("Disable Demo Mode to change real secrets.".to_owned()));
-                return;
-            }
-            let Some(db) = core.db.clone() else {
-                job = Some(Err("Database unavailable.".to_owned()));
-                return;
-            };
-            let Some(record) = secrets.secrets.iter().find(|r| r.id == id).cloned() else {
-                job = Some(Err(format!("secret '{id}' not found")));
-                return;
-            };
-            let proj_name = record
-                .project_id()
-                .and_then(|pid| core.factory.project(pid))
-                .map(|p| p.name.clone());
-            job = Some(Ok((
-                db,
-                Arc::clone(&secrets.secret_store),
-                record,
-                proj_name,
-            )));
-        })
-    });
-    let (db, store, record, proj_name) = match job {
-        Some(Ok(job)) => job,
-        Some(Err(err)) => {
-            update_failed(&id, err);
-            return;
-        }
-        None => return,
-    };
+pub fn update_secret(
+    record: SecretRecord,
+    input: SecretInput,
+    expiry: &str,
+    on_saved: impl FnOnce() + 'static,
+) {
+    save(record, false, input, expiry, None, on_saved);
+}
 
-    let new_value = new_value.to_owned();
-    if new_value.trim().is_empty() {
-        if expires_on == record.expires_on {
-            update_failed(&id, "Enter the new value.".to_owned());
-            return;
-        }
-        let res = db
-            .lock()
-            .map_err(|_| "Could not lock database.".to_owned())
-            .and_then(|db| {
-                db.set_secret_expiry(&record.id, expires_on)
-                    .map_err(|err| err.to_string())
-            });
-        if finish_update(&id, res, false) {
-            on_saved();
-        }
+/// Inline GitHub sign-in uses the very same editor as Add Credential. The issue source and
+/// its settings are independent. A different sign-in selected during a write wins.
+pub fn set_project_github_token(
+    existing: Option<SecretRecord>,
+    input: SecretInput,
+    expiry: &str,
+    on_saved: impl FnOnce() + 'static,
+) {
+    let previous = core().with_untracked(|c| {
+        project_settings().with_untracked(|s| s.active_project_settings_clone(c))
+    });
+    let project = previous.project_name.clone();
+    if core().with_untracked(|c| c.demo_mode) {
+        project_settings().update(|s| {
+            core().with_untracked(|c| {
+                s.ensure_project_settings_mut(c).github_auth_mode =
+                    IssueSourceAuthMode::PersonalToken;
+            })
+        });
+        on_saved();
         return;
     }
-    let secret = SecretString::from(new_value);
-    let save = format!("update-secret:{id}");
-    run_keychain_save(
-        save,
-        move || {
-            db.replace_keychain_secret(
-                store.as_ref(),
-                &id,
-                &secret,
-                expires_on,
-                proj_name.as_deref(),
-            )
-        },
-        move |s, res| apply_update(s, &record.id, res, true),
+    let creating = existing.is_none();
+    let record = match existing {
+        Some(r)
+            if r.is_github_token()
+                && previous.github_auth_mode == IssueSourceAuthMode::PersonalToken
+                && previous.github_pat_id.as_ref() == Some(&r.id) =>
+        {
+            r
+        }
+        Some(_) => {
+            error("The selected GitHub token changed. Open the editor again.");
+            return;
+        }
+        None => {
+            let base = format!("{project} GitHub token");
+            let mut name = base.clone();
+            let mut n = 2;
+            let taken = super::credentials();
+            while taken.iter().any(|r| r.name.eq_ignore_ascii_case(&name)) {
+                name = format!("{base} ({n})");
+                n += 1;
+            }
+            credential(&name, CredentialKind::GitHubToken)
+        }
+    };
+    save(
+        record,
+        creating,
+        input,
+        expiry,
+        Some((project, previous.github_auth_mode, previous.github_pat_id)),
         on_saved,
     );
 }
 
-/// Applies a secret's update on the UI thread, as [`apply_update`] does.
-fn finish_update(id: &str, res: Result<SecretRecord, String>, new_value: bool) -> bool {
-    let mut ok = false;
-    update_app_state(|s| ok = apply_update(s, id, res, new_value));
-    ok
-}
+type ProjectSignIn = (String, IssueSourceAuthMode, Option<String>);
 
-/// Says a secret's update is saved, or why not, on both the Secrets page and Project Settings. A
-/// new value or reference (`new_value`) clears the Inbox setup problems about the secret and
-/// refreshes the preview of the projects signed in with it.
-fn apply_update(
-    s: &mut AppStateMut<'_>,
-    id: &str,
-    res: Result<SecretRecord, String>,
-    new_value: bool,
-) -> bool {
-    match res {
-        Ok(saved) => {
-            log::info!(
-                target: "bruk::secrets",
-                "secrets.updated id={} name={:?} value={new_value} expires_on={:?}",
-                saved.id,
-                saved.name,
-                saved.expires_on
-            );
-            if new_value {
-                let cleared = s
-                    .inbox
-                    .inbox
-                    .clear_secret_problems(|p| p.secret_id.as_deref() == Some(&saved.id));
+fn save(
+    mut record: SecretRecord,
+    creating: bool,
+    input: SecretInput,
+    expiry: &str,
+    github: Option<ProjectSignIn>,
+    on_saved: impl FnOnce() + 'static,
+) {
+    let expires = match parse_expiry_date(expiry) {
+        Ok(e) => e,
+        Err(e) => {
+            error(e);
+            return;
+        }
+    };
+    let expiry_only = matches!(input.0, Input::Expiry);
+    if expiry_only && expires == record.expires_on {
+        error("Enter the new value.");
+        return;
+    }
+    record.expires_on = expires;
+    let project = record
+        .project_id()
+        .and_then(|pid| core().with_untracked(|c| c.factory.project(pid).map(|p| p.name.clone())));
+    if creating != matches!(input.0, Input::Create(_, _)) && !matches!(input.0, Input::Link(_)) {
+        error("Check the selected item and store before saving.");
+        return;
+    }
+    let key = if creating {
+        format!(
+            "create:{:?}:{}:{}",
+            record.project_id(),
+            record.credential_kind().is_some(),
+            record.name.to_ascii_lowercase()
+        )
+    } else {
+        format!("update:{}", record.id)
+    };
+    submit(
+        key,
+        move |db, resolver| match input.0 {
+            Input::Create(destination, value) => {
+                db.create_managed(resolver, record, &destination, &value, project.as_deref())
+            }
+            Input::Link(selection) if creating => db.link_secret(resolver, record, &selection),
+            Input::Link(selection) => db.relink_secret(resolver, &record, &selection),
+            Input::Replace(value, affected) => {
+                db.replace_managed(resolver, &record, &value, &affected)
+            }
+            Input::Expiry => db.sqlite_step(|db| {
+                if !db.get_secret(&record.id)?.is_some_and(|row| {
+                    row.revision == record.revision && row.binding == record.binding
+                }) {
+                    return Err(StorageError::Secret(
+                        "The secret changed. Open the editor again.".into(),
+                    ));
+                }
+                db.set_secret_expiry(&record.id, expires)
+            }),
+        },
+        move |s, saved| {
+            if !expiry_only {
+                let cleared = s.inbox.inbox.clear_secret_problems(|p| {
+                    p.secret_id.as_ref() == Some(&saved.id)
+                        || (p.secret_id.is_none()
+                            && p.secret_name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&saved.name))
+                            && (saved.project_id().is_none() || p.project_id == saved.project_id()))
+                });
                 close_notifications(cleared);
                 s.inbox.sync_inbox_selection_and_drafts();
-                refresh_github_token_previews(s, &saved);
             }
-            let feedback = if new_value {
-                format!("Updated '{}'.", saved.name)
-            } else {
-                format!("Updated the expiry date of '{}'.", saved.name)
+            if let Some((project, auth, token)) = github
+                && let Some(settings) = s.settings.project_settings.get_mut(&project)
+                && settings.github_auth_mode == auth
+                && settings.github_pat_id == token
+            {
+                settings.github_auth_mode = IssueSourceAuthMode::PersonalToken;
+                settings.github_pat_id = Some(saved.id.clone());
+                settings
+                    .sources
+                    .mark_unverified(factory_types::GITHUB_ISSUE_SOURCE);
+                s.settings
+                    .persist_project_settings_by_name(s.core, &project);
+            }
+            let what = match saved.credential_kind() {
+                Some(CredentialKind::Other) => "credential",
+                Some(kind) => kind.label(),
+                None if saved.project_id().is_some() => "secret",
+                None => "app secret",
             };
-            s.secrets.secrets_error = None;
-            s.secrets.secrets_feedback = Some(feedback.clone());
-            s.settings.project_settings_error = None;
-            s.settings.project_settings_feedback = Some(feedback);
-            s.secrets.refresh_secrets_state(s.core);
-            true
-        }
-        Err(err) => {
-            log::warn!(target: "bruk::secrets", "secrets.update_failed secret_id={id} value_changed={new_value}");
-            s.secrets.secrets_feedback = None;
-            s.secrets.secrets_error = Some(err.clone());
-            s.settings.project_settings_feedback = None;
-            s.settings.project_settings_error = Some(err);
-            false
-        }
+            if expiry_only {
+                format!("Updated the expiry date of '{}'.", saved.name)
+            } else if !creating {
+                format!("Updated '{}'.", saved.name)
+            } else if saved.binding.origin == factory_secrets::SecretOrigin::Linked {
+                format!(
+                    "Linked {what} '{}' to {}.",
+                    saved.name,
+                    saved.display_label()
+                )
+            } else {
+                format!(
+                    "Saved {what} '{}' in {}.",
+                    saved.name, saved.binding.store_label
+                )
+            }
+        },
+        on_saved,
+    );
+}
+
+pub fn delete_secret_by_id(id: &str) {
+    if let Some(record) =
+        secrets().with_untracked(|s| s.secrets.iter().find(|r| r.id == id).cloned())
+    {
+        remove(record, false);
     }
 }
 
-/// Says why a secret couldn't be updated, on both the Secrets page and Project Settings.
-fn update_failed(id: &str, err: String) {
-    finish_update(id, Err(err), false);
+/// Called only by the explicit, separate confirmation for this exact binding.
+pub fn delete_remote_secret(confirmed: SecretRecord) {
+    remove(confirmed, true);
 }
 
-/// Keeps the last four characters each project signed in with `saved` copies in step with its
-/// new value.
-pub(crate) fn refresh_github_token_previews(s: &mut AppStateMut<'_>, saved: &SecretRecord) {
-    if !saved.is_github_token() {
-        return;
-    }
-    let last4 = saved
-        .preview
-        .as_deref()
-        .map(|p| p.trim_start_matches('…').to_owned());
-    let projects: Vec<String> = s
+fn remove(record: SecretRecord, remote: bool) {
+    let id = record.id.clone();
+    let host = crate::host::module_host();
+    let what = if remote || record.binding.is_keychain() {
+        "Deleted"
+    } else if record.binding.origin == factory_secrets::SecretOrigin::Linked {
+        "Unlinked"
+    } else {
+        "Removed"
+    };
+    let name = record.name.clone();
+    submit(
+        format!("remove:{id}"),
+        move |db, resolver| {
+            if remote {
+                db.delete_remote(resolver, &record)?
+            } else {
+                db.remove_local(resolver, &record)?
+            }
+            if let Some(host) = host
+                && host.forget_secret(&record.id).is_err()
+            {
+                log::warn!(target:"bruk::secrets", "secrets.picker_cleanup_failed");
+            }
+            Ok(())
+        },
+        move |s, ()| {
+            clear_project_tokens(s, &id);
+            format!("{what} secret '{name}'.")
+        },
+        || {},
+    );
+}
+
+pub(crate) fn clear_project_tokens(s: &mut AppStateMut<'_>, id: &str) {
+    let affected = s
         .settings
         .project_settings
-        .iter()
-        .filter(|(_, ps)| ps.github_pat_id.as_deref() == Some(saved.id.as_str()))
-        .map(|(name, _)| name.clone())
-        .collect();
-    for name in projects {
-        if let Some(ps) = s.settings.project_settings.get_mut(&name) {
-            ps.github_token_last4 = last4.clone();
-        }
-        s.settings.persist_project_settings_by_name(s.core, &name);
+        .iter_mut()
+        .filter_map(|(project, ps)| {
+            if ps.github_pat_id.as_deref() == Some(id) {
+                ps.github_pat_id = None;
+                Some(project.clone())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    for project in affected {
+        s.settings
+            .persist_project_settings_by_name(s.core, &project);
     }
 }
 
-/// Reads an expiry date typed for an app secret or credential, saying on the Secrets page why it
-/// isn't one; `None` then.
-fn app_expiry(expiry: &str) -> Option<Option<NaiveDate>> {
-    parse_expiry_date(expiry)
-        .map_err(|err| {
-            secrets().update(|s| {
-                s.secrets_feedback = None;
-                s.secrets_error = Some(err);
-            })
-        })
-        .ok()
+pub fn abandon_secret_operation(record: SecretRecord) {
+    let id = record.id.clone();
+    let create = record
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.kind == MutationKind::Create);
+    submit(
+        format!("remove:{id}"),
+        move |db, resolver| db.abandon_operation(resolver, &record),
+        move |s, ()| {
+            if create {
+                clear_project_tokens(s, &id);
+            }
+            "Discarded the operation locally. The vault was not changed.".to_owned()
+        },
+        || {},
+    );
 }
 
-/// Reads an expiry date typed for a project secret, saying in Project Settings why it isn't one;
-/// `None` then.
-fn project_expiry(expiry: &str) -> Option<Option<NaiveDate>> {
-    parse_expiry_date(expiry)
-        .map_err(|err| {
-            project_settings().update(|s| {
-                s.project_settings_feedback = None;
-                s.project_settings_error = Some(err);
-            })
-        })
-        .ok()
+/// Update local metadata on the same worker path as a value save. Only Keychain needs a
+/// corresponding label update. No external value or reference is sent for a metadata edit.
+fn edit_metadata(id: &str, edit: impl FnOnce(&mut SecretRecord) -> Option<String>) {
+    let Some((mut record, store)) = secrets().with_untracked(|s| {
+        s.secrets
+            .iter()
+            .find(|r| r.id == id)
+            .cloned()
+            .map(|r| (r, Arc::clone(&s.secret_store)))
+    }) else {
+        return;
+    };
+    let Some(message) = edit(&mut record) else {
+        return;
+    };
+    let project = record
+        .project_id()
+        .and_then(|pid| core().with_untracked(|c| c.factory.project(pid).map(|p| p.name.clone())));
+    submit(
+        format!("update:{id}"),
+        move |db, _| db.update_secret_metadata(store.as_ref(), record, project.as_deref()),
+        move |_, _| message,
+        || {},
+    );
 }
 
-/// Switches a secret saved as "MCP servers only" (no longer delivered) to "Agent and steps", so
-/// the agent and workflow shell steps get it, and MCP servers' `${VAR}`s with it. Its Keychain
-/// item is relabelled on a worker thread.
+/// Switch from "MCP servers only" (no longer delivered) to "Agent and steps".
 pub fn switch_secret_to_agent_and_steps(id: &str) {
-    let mut job = None;
-    core().with_untracked(|core| {
-        secrets().with_untracked(|secrets| {
-            if core.demo_mode {
-                return;
-            }
-            let Some(mut record) = secrets.secrets.iter().find(|r| r.id == id).cloned() else {
-                return;
-            };
-            match record.kind {
-                SecretKind::Env {
-                    exposure: ref mut exp,
-                    ..
-                } if *exp != Exposure::AgentAndSteps => *exp = Exposure::AgentAndSteps,
-                _ => return,
-            }
-            let proj_name = record
-                .project_id()
-                .and_then(|pid| core.factory.project(pid))
-                .map(|p| p.name.clone());
-            job = core
-                .db
-                .clone()
-                .map(|db| (db, Arc::clone(&secrets.secret_store), record, proj_name));
-        })
+    edit_metadata(id, |record| {
+        let SecretKind::Env { exposure, .. } = &mut record.kind else {
+            return None;
+        };
+        if *exposure == Exposure::AgentAndSteps {
+            return None;
+        }
+        *exposure = Exposure::AgentAndSteps;
+        Some(format!(
+            "'{}' is now {}: the agent and workflow shell steps get it.",
+            record.name,
+            exposure.label()
+        ))
     });
-    let Some((db, store, record, proj_name)) = job else {
-        return;
-    };
-    run_in_background(
-        "switching a secret to agent and steps",
-        move || db.update_secret_metadata(store.as_ref(), record, proj_name.as_deref()),
-        |res| {
-            batch(|| {
-                core().with_untracked(|core| {
-                    project_settings().update(|settings| {
-                        secrets().update(|secrets| match flatten_worker_result(res) {
-                            Ok(saved) => {
-                                log::info!(
-                                    target: "bruk::secrets",
-                                    "secrets.switched_to_agent_and_steps id={} name={:?}",
-                                    saved.id,
-                                    saved.name
-                                );
-                                secrets.secrets_error = None;
-                                secrets.secrets_feedback = Some(format!(
-                                    "'{}' is now {}: the agent and workflow shell steps get it.",
-                                    saved.name,
-                                    Exposure::AgentAndSteps.label()
-                                ));
-                                settings.project_settings_error = None;
-                                settings.project_settings_feedback =
-                                    secrets.secrets_feedback.clone();
-                                secrets.refresh_secrets_state(core);
-                            }
-                            Err(err) => {
-                                secrets.secrets_error = Some(err.clone());
-                                settings.project_settings_error = Some(err);
-                            }
-                        })
-                    })
-                })
-            })
-        },
-    );
 }
 
-/// Changes which projects an app secret is shared with; its Keychain item is relabelled on a
-/// worker thread.
 pub fn update_app_secret_sharing(id: &str, sharing: Sharing) {
-    let mut job = None;
-    core().with_untracked(|core| {
-        secrets().with_untracked(|secrets| {
-            if core.demo_mode {
-                return;
-            }
-            let Some(mut record) = secrets.secrets.iter().find(|r| r.id == id).cloned() else {
-                return;
-            };
-            if let SecretKind::Env {
-                scope:
-                    EnvScope::App {
-                        shared_with: ref mut sh,
-                    },
-                ..
-            } = record.kind
-            {
-                *sh = sharing;
-            } else {
-                return;
-            }
-            job = core
-                .db
-                .clone()
-                .map(|db| (db, Arc::clone(&secrets.secret_store), record));
-        })
+    edit_metadata(id, |record| {
+        let SecretKind::Env {
+            scope: EnvScope::App { shared_with },
+            ..
+        } = &mut record.kind
+        else {
+            return None;
+        };
+        *shared_with = sharing;
+        Some(format!("Updated sharing for '{}'.", record.name))
     });
-    let Some((db, store, record)) = job else {
-        return;
-    };
-    run_in_background(
-        "saving a secret's sharing",
-        move || db.update_secret_metadata(store.as_ref(), record, None),
-        |res| {
-            core().with_untracked(|core| {
-                secrets().update(|secrets| match flatten_worker_result(res) {
-                    Ok(saved) => {
-                        if let SecretKind::Env { scope: EnvScope::App { shared_with }, .. } = &saved.kind {
-                            log::info!(target: "bruk::secrets", "secrets.sharing_changed secret_id={} sharing={shared_with:?}", saved.id);
-                        }
-                        secrets.secrets_error = None;
-                        secrets.secrets_feedback =
-                            Some(format!("Updated sharing for '{}'.", saved.name));
-                        secrets.refresh_secrets_state(core);
-                    }
-                    Err(err) => {
-                        secrets.secrets_error = Some(err);
-                    }
-                })
-            })
-        },
-    );
-}
-
-/// Deletes a secret, and its Keychain item on a worker thread.
-pub fn delete_secret_by_id(id: &str) {
-    let id = id.to_owned();
-    let job = core().with_untracked(|core| {
-        secrets().with_untracked(|secrets| {
-            if core.demo_mode {
-                return None;
-            }
-            let name = secrets
-                .secrets
-                .iter()
-                .find(|r| r.id == id)
-                .map(|r| r.name.clone())
-                .unwrap_or_else(|| id.clone());
-            core.db
-                .clone()
-                .map(|db| (db, Arc::clone(&secrets.secret_store), name))
-        })
-    });
-    let Some((db, store, name)) = job else {
-        return;
-    };
-    let deleting = id.clone();
-    run_in_background(
-        "deleting a secret",
-        move || db.delete_secret(store.as_ref(), &deleting),
-        move |res| {
-            batch(|| {
-                core().with_untracked(|core| {
-                    project_settings().update(|settings| {
-                        secrets().update(|secrets| match flatten_worker_result(res) {
-                            Ok(_) => {
-                                // Unlink from any project GitHub PAT reference.
-                                let affected_projects: Vec<String> = settings
-                                    .project_settings
-                                    .iter()
-                                    .filter(|(_, ps)| {
-                                        ps.github_pat_id.as_deref() == Some(id.as_str())
-                                    })
-                                    .map(|(k, _)| k.clone())
-                                    .collect();
-                                for pname in affected_projects {
-                                    if let Some(ps) = settings.project_settings.get_mut(&pname) {
-                                        ps.github_pat_id = None;
-                                        ps.github_token_last4 = None;
-                                    }
-                                    settings.persist_project_settings_by_name(core, &pname);
-                                }
-                                secrets.secrets_error = None;
-                                secrets.secrets_feedback =
-                                    Some(format!("Deleted secret '{name}'."));
-                                settings.project_settings_error = None;
-                                settings.project_settings_feedback =
-                                    Some(format!("Deleted secret '{name}'."));
-                                log::info!(
-                                    target: "bruk::secrets",
-                                    "secrets.deleted id={id} name={name:?}"
-                                );
-                                secrets.refresh_secrets_state(core);
-                            }
-                            Err(err) => {
-                                log::error!(
-                                    target: "bruk::secrets",
-                                    "secrets.delete_failed id={id} name={name:?} err={err}"
-                                );
-                                secrets.secrets_error = Some(err.clone());
-                                settings.project_settings_error = Some(err);
-                            }
-                        })
-                    })
-                })
-            })
-        },
-    );
 }
 
 pub fn toggle_project_exclude_app_secret(secret_id: &str) {

@@ -1,7 +1,9 @@
 //! Secrets: what the Secrets pages list for the app and the active project, and the fixes the Inbox
 //! offers for secret problems.
 
+pub(crate) mod destinations;
 pub(crate) mod edit;
+pub use destinations::refresh_secret_destinations;
 pub(crate) mod keychain;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,8 +32,11 @@ pub(crate) struct Secrets {
     pub(crate) db_path_change_pending: Option<(std::path::PathBuf, std::path::PathBuf)>,
     pub(crate) secrets_feedback: Option<String>,
     pub(crate) secrets_error: Option<String>,
-    /// Keychain saves running on worker threads, by what they save (`run_keychain_save`).
-    pub(crate) keychain_saves: BTreeSet<String>,
+    pub(crate) inventory: Vec<(String, String)>,
+    pub(crate) destinations: Vec<factory_secrets::Destination>,
+    pub(crate) discovery: uuid::Uuid,
+    /// Suppress duplicate saves across views while a worker owns the operation.
+    pub(crate) secret_saves: BTreeSet<String>,
     pub(crate) secrets_prefill_name: Option<String>,
     pub(crate) secrets_prefill_scope: Option<EnvScope>,
 }
@@ -52,7 +57,10 @@ impl Default for Secrets {
             db_path_change_pending: None,
             secrets_feedback: None,
             secrets_error: None,
-            keychain_saves: BTreeSet::new(),
+            inventory: Vec::new(),
+            destinations: Vec::new(),
+            discovery: uuid::Uuid::new_v4(),
+            secret_saves: BTreeSet::new(),
             secrets_prefill_name: None,
             secrets_prefill_scope: None,
         }
@@ -271,14 +279,13 @@ pub fn github_token_credentials() -> Vec<SecretRecord> {
     secrets().with(|s| {
         s.secrets
             .iter()
-            .filter(|r| r.is_github_token())
+            .filter(|r| r.is_github_token() && r.pending.is_none())
             .cloned()
             .collect()
     })
 }
 
-/// The selected project's GitHub sign-in as its Sign-in row says it: a GitHub token's name and
-/// preview as the token is now, not as it was when the project picked it, with the token itself.
+/// Show the live binding label and credential name without reading the token.
 pub fn active_project_github_sign_in() -> (String, Option<SecretRecord>) {
     project_settings().with(|settings_state| {
         core().with(|core| {
@@ -287,13 +294,20 @@ pub fn active_project_github_sign_in() -> (String, Option<SecretRecord>) {
                 let token = settings
                     .github_pat_id
                     .as_deref()
-                    .and_then(|id| secrets.secrets.iter().find(|r| r.id == id))
+                    .and_then(|id| {
+                        secrets
+                            .secrets
+                            .iter()
+                            .find(|r| r.id == id && r.is_github_token())
+                    })
                     .cloned();
                 let summary = match &token {
-                    Some(token) => settings.sign_in_summary_with_pat(
-                        Some(&token.name),
-                        Some(&token.display_preview()),
-                    ),
+                    Some(token) => settings.sign_in_summary_with_pat(Some(&format!(
+                        "{} ({})",
+                        token.name,
+                        token.display_label()
+                    ))),
+                    None if core.demo_mode => settings.sign_in_summary_with_pat(Some("Demo Mode")),
                     None => settings.sign_in_summary(),
                 };
                 (summary, token)
@@ -574,8 +588,8 @@ pub fn apply_secret_fix(project_name: Option<&str>, fix: &SecretFix) {
                 open_preferences_tab(PreferencesTab::Secrets);
             }
         }
-        SecretFix::OpenProviderSettings(_) => {
-            open_preferences_tab(PreferencesTab::Modules);
+        SecretFix::OpenProviderSettings(module) => {
+            destinations::open_secret_provider(module);
         }
         SecretFix::OpenSecretsSettings => {
             open_preferences_tab(PreferencesTab::Secrets);

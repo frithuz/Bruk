@@ -2979,8 +2979,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     app.type_text("id:ps-token-input", "ghp_placeholder_secret_9a2c")
         .unwrap();
     app.press("id:ps-token-save").unwrap();
-    app.wait_for("Personal access token (ghp_••••••••••••9a2c)")
-        .unwrap();
+    app.wait_for("Personal access token · Demo Mode").unwrap();
     app.press("id:ps-use-gh-cli-btn").unwrap();
     app.wait_for("Your GitHub CLI (gh) sign-in").unwrap();
     assert!(
@@ -3001,7 +3000,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
 
     app.press("id:ps-tab-environment").unwrap();
     app.wait_for("STAGING_API_TOKEN").unwrap();
-    assert!(app.screen().shows("••••••••••••9b4e"));
+    assert!(app.screen().shows("••••••••"));
     app.press("id:ps-env-add-btn").unwrap();
     app.wait_for("id:ps-env-key-input").unwrap();
     app.type_text("id:ps-env-key-input", "API_TIMEOUT_MS")
@@ -9991,7 +9990,6 @@ fn saved_tokens_and_a_long_sign_in_stay_inside_the_pull_requests_card() {
                         0,
                     );
                     token.expires_on = Some(in_five_days);
-                    token.preview = Some("\u{2026}a1b2".to_owned());
                     db.insert_secret_row(&token).unwrap();
                     token.id
                 })
@@ -9999,7 +9997,7 @@ fn saved_tokens_and_a_long_sign_in_stay_inside_the_pull_requests_card() {
             settings.github_auth_mode = factory_types::IssueSourceAuthMode::PersonalToken;
             settings.github_pat_id = Some(ids[0].clone());
         });
-    let signed_in_with = |name: &str| format!("Personal access token \u{b7} {name} (\u{2026}a1b2)");
+    let signed_in_with = |name: &str| format!("Personal access token \u{b7} {name} (Keychain)");
     app.wait_for(&signed_in_with(SAVED_TOKENS[0])).unwrap();
     let layout = Layout::of(app.screen());
 

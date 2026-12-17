@@ -227,10 +227,10 @@ pub use project_settings::{
     resume_project_intake, save_project_completion_states, save_project_intakes,
     select_project_github_pat, set_project_account_default, set_project_branch_prefix,
     set_project_default_branch, set_project_default_provider, set_project_github_repo,
-    set_project_github_token, set_project_issue_source, set_project_max_concurrent_runs_str,
-    set_project_model_override, set_project_network_requests, set_project_permission_timeout,
-    set_project_preferred_runner, set_project_sandbox_escapes, set_project_sandbox_mode,
-    set_project_settings_tab, step_project_issue_check_minutes, step_project_max_concurrent_runs,
+    set_project_issue_source, set_project_max_concurrent_runs_str, set_project_model_override,
+    set_project_network_requests, set_project_permission_timeout, set_project_preferred_runner,
+    set_project_sandbox_escapes, set_project_sandbox_mode, set_project_settings_tab,
+    step_project_issue_check_minutes, step_project_max_concurrent_runs,
     step_project_max_concurrent_subagents, step_project_max_parallel_steps,
     step_project_step_timeout, toggle_project_account_approval, toggle_project_account_restriction,
     toggle_project_add_working_label, toggle_project_archived,
@@ -305,11 +305,18 @@ pub use runs::view::{
     workflow_run_tab, workflow_run_waiting_review_steps,
 };
 pub use secret_picks::SettingChange;
-pub use secrets::edit::{
-    create_app_keychain_secret, create_credential, create_project_keychain_secret,
-    delete_secret_by_id, switch_secret_to_agent_and_steps, toggle_project_exclude_app_secret,
-    update_app_secret_sharing, update_secret,
+pub use secrets::destinations::{
+    StoreKey, affected_secrets, find_secret, open_secret_provider, prefer_secret_store,
+    preferred_secret_store, secret_destinations, secret_discovery, secret_projects,
+    secret_providers, secret_repair, secret_scope,
 };
+pub use secrets::edit::{
+    SecretInput, abandon_secret_operation, create_app_secret, create_credential,
+    create_project_secret, delete_remote_secret, delete_secret_by_id, set_project_github_token,
+    switch_secret_to_agent_and_steps, toggle_project_exclude_app_secret, update_app_secret_sharing,
+    update_secret,
+};
+pub use secrets::refresh_secret_destinations;
 pub use secrets::{
     InheritedAppSecretView, NeededMcpVarStatus, NeededMcpVarView, active_project_env_secrets,
     active_project_github_sign_in, active_project_inherited_app_secrets,

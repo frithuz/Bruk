@@ -124,9 +124,14 @@ states:
         let db = ProjectDatabase::open(&db_path).unwrap();
         let project = db.register_project(name, &repo, "main", "").unwrap();
         let secrets = Arc::new(MemoryStore::new());
+        let resolver = factory_core::secrets::SecretResolver::new(
+            secrets.clone(),
+            db.build_secrets_metadata_snapshot(&factory_core::AppPreferences::empty())
+                .unwrap(),
+        );
         let key = db
-            .create_keychain_secret(
-                secrets.as_ref(),
+            .create_managed(
+                &resolver,
                 SecretRecord::new_keychain(
                     "PLAN_KEY",
                     SecretKind::Env {
@@ -137,6 +142,7 @@ states:
                     },
                     100,
                 ),
+                &resolver.destinations()[0],
                 &PROJECT_KEY.to_owned().into(),
                 None,
             )

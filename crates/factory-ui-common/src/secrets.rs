@@ -1,6 +1,9 @@
 //! Secrets management UI: Settings › Secrets tab (App Env secrets, credentials of every kind,
 //! stores) and the shared `secret_problem_banner`.
 
+mod editor;
+pub use editor::{SecretDraft, origin, recipients, remove_label, repair};
+
 use crate::controls::{button, input};
 use factory_config::display_with_tilde;
 use factory_secrets::{
@@ -103,7 +106,7 @@ pub fn secret_problem_banner(problem: SecretProblem, project_name: Option<String
 pub fn preferences_secrets_tab() -> impl IntoElement {
     let add_app_open = signal(false);
     let draft_name = signal(String::new());
-    let draft_value = signal(String::new());
+    let draft = SecretDraft::new();
     let draft_all_projects = signal(true);
     let draft_expiry = signal(String::new());
 
@@ -113,7 +116,7 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
     let draft_credential = CredentialDrafts {
         name: signal(String::new()),
         kind: signal(CredentialKind::GitHubToken),
-        value: signal(String::new()),
+        source: SecretDraft::new(),
         expiry: signal(String::new()),
     };
 
@@ -144,7 +147,7 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
                         &app_secrets,
                         add_app_open,
                         draft_name,
-                        draft_value,
+                        draft,
                         draft_all_projects,
                         draft_expiry,
                         updates,
@@ -203,14 +206,14 @@ fn store_status_card(
                             .min_w(px(0.0))
                             .gap(px(2.0))
                             .child(
-                                text("OS-native credential store")
+                                text("Keychain · Read, create, replace and delete")
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette::text_primary()),
                             )
                             .child(
                                 text(
-                                    "Secret values are stored in your OS Keychain (never in bruk.db or repository files) and redacted from transcripts, diffs, and logs.",
+                                    "Keychain is private to this profile. Install other secret stores in Modules. Bruk saves local references and keeps values out of the database and repository.",
                                 )
                                 .text_size(px(11.5))
                                 .text_color(palette::text_muted()),
@@ -287,15 +290,14 @@ fn store_status_card(
         );
     }
 
-    card
+    editor::storage_choices(card)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn app_env_secrets_card(
     secrets: &[SecretRecord],
     add_open: Signal<bool>,
     draft_name: Signal<String>,
-    draft_value: Signal<String>,
+    draft: SecretDraft,
     draft_all_projects: Signal<bool>,
     draft_expiry: Signal<String>,
     updates: SecretUpdateDrafts,
@@ -306,7 +308,7 @@ fn app_env_secrets_card(
         secondary_button("prefs-secrets-add-app-btn", "Add Secret", move || {
             store::clear_secrets_messages();
             draft_name.set(String::new());
-            draft_value.set(String::new());
+            draft.open(None);
             draft_all_projects.set(true);
             draft_expiry.set(String::new());
             add_open.update(|open| *open = !*open);
@@ -331,42 +333,27 @@ fn app_env_secrets_card(
     }
 
     if add_open.get() {
-        let ws_warning = move || has_surrounding_whitespace(&draft_value.get());
+        let ws_warning = move || has_surrounding_whitespace(&draft.value.get());
         let save = move || {
             let name = draft_name.get_untracked();
-            let val = draft_value.get_untracked();
+            let Some(val) = draft.submission(None, Vec::new()) else {
+                return;
+            };
             let expiry = draft_expiry.get_untracked();
             let sharing = if draft_all_projects.get_untracked() {
                 Sharing::AllProjects
             } else {
                 Sharing::NoProjects
             };
-            // Once the Keychain is done, the form may be gone.
+            // Once the save finishes, the form may be gone.
             let saved = move || {
                 draft_name.try_set(String::new());
-                draft_value.try_set(String::new());
+                draft.clear();
                 draft_expiry.try_set(String::new());
                 add_open.try_set(false);
             };
-            store::create_app_keychain_secret(&name, &val, sharing, &expiry, saved);
+            store::create_app_secret(&name, val, sharing, &expiry, draft.on_saved(saved));
         };
-
-        let value_input = input("Secret value")
-            .test_id("prefs-secrets-app-value-input")
-            .value(move || draft_value.get())
-            .on_change(move |v: &str| draft_value.set(v.to_owned()))
-            .placeholder("Secret value (masked)")
-            .masked(true)
-            .app_class("font-mono")
-            .flex_1()
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_inset_bg())
-            .text_size(px(12.5))
-            .text_color(palette::text_primary());
 
         let mut form = view()
             .test_id("prefs-secrets-app-form")
@@ -403,23 +390,13 @@ fn app_env_secrets_card(
                                     .text_color(palette::text_primary()),
                             ),
                     )
-                    .child(
-                        view()
-                            .flex_1()
-                            .gap(px(4.0))
-                            .child(
-                                text("Value")
-                                    .text_size(px(11.5))
-                                    .text_color(palette::text_muted()),
-                            )
-                            .child(value_input),
-                    )
                     .child(labelled_expiry_picker(
                         "prefs-secrets-app-expiry",
                         draft_expiry,
                     )),
             );
 
+        form = form.child(draft.editor("prefs-secrets-app-value-input", None));
         form = form.child(when(ws_warning, move || {
             view()
                 .flex_row()
@@ -437,7 +414,7 @@ fn app_env_secrets_card(
                 .child(secondary_button(
                     "prefs-secrets-trim-ws",
                     "Trim whitespace",
-                    move || draft_value.update(|v| *v = v.trim().to_owned()),
+                    move || draft.value.update(|v| *v = v.trim().to_owned()),
                 ))
         }));
 
@@ -488,7 +465,7 @@ fn app_env_secrets_card(
                         "Cancel",
                         move || {
                             draft_name.set(String::new());
-                            draft_value.set(String::new());
+                            draft.open(None);
                             draft_expiry.set(String::new());
                             add_open.set(false);
                         },
@@ -520,7 +497,7 @@ fn app_secret_row(rec: &SecretRecord, updates: SecretUpdateDrafts) -> View {
         _ => (Sharing::AllProjects, Exposure::default()),
     };
     let broad_warning = matches!(sharing, Sharing::AllProjects) && exposure.is_delivered();
-    let value_label = rec.display_label();
+    let value_label = format!("{} · {}", origin(rec), rec.binding.item_label);
     let mut heading = view()
         .test_id(&format!("prefs-secret-heading-{}", rec.name))
         .flex_row()
@@ -640,7 +617,7 @@ fn app_secret_row(rec: &SecretRecord, updates: SecretUpdateDrafts) -> View {
             .rounded(px(5.0))
             .hover(|s| s.bg(palette::subtle_surface_bg()))
             .child(
-                text("Delete")
+                text(remove_label(rec, "Delete"))
                     .text_size(px(11.5))
                     .text_color(palette::destructive_text()),
             ),
@@ -657,6 +634,7 @@ fn app_secret_row(rec: &SecretRecord, updates: SecretUpdateDrafts) -> View {
             .child(actions),
     );
 
+    row = row.child(repair(rec));
     if is_updating {
         row = row.child(update_secret_form(
             "prefs-secret-update",
@@ -693,7 +671,7 @@ pub fn not_delivered_note() -> View {
 struct CredentialDrafts {
     name: Signal<String>,
     kind: Signal<CredentialKind>,
-    value: Signal<String>,
+    source: SecretDraft,
     expiry: Signal<String>,
 }
 
@@ -702,7 +680,7 @@ impl CredentialDrafts {
     fn clear(self) {
         self.name.try_set(String::new());
         self.kind.try_set(CredentialKind::GitHubToken);
-        self.value.try_set(String::new());
+        self.source.clear();
         self.expiry.try_set(String::new());
     }
 }
@@ -724,6 +702,7 @@ fn credentials_card(
             move || {
                 store::clear_secrets_messages();
                 drafts.clear();
+                drafts.source.open(None);
                 add_open.update(|open| *open = !*open);
             },
         ),
@@ -754,7 +733,7 @@ fn credentials_card(
     card
 }
 
-/// One credential: its name, kind, preview and expiry date, who signs in with it (a GitHub
+/// One credential: its name, kind, store and expiry date, who signs in with it (a GitHub
 /// token), and **Update…** and Delete.
 fn credential_row(credential: &SecretRecord, updates: SecretUpdateDrafts) -> View {
     let id = credential.id.clone();
@@ -781,16 +760,20 @@ fn credential_row(credential: &SecretRecord, updates: SecretUpdateDrafts) -> Vie
         )
         .child(source_badge(kind.label()))
         .child(
-            text(credential.display_label())
-                .test_id(&format!("prefs-credential-value-{}", credential.name))
-                .shrink_and_truncate_middle()
-                .app_class("font-mono")
-                .text_size(px(11.5))
-                .text_color(if credential.state == SecretState::NeedsValue {
-                    palette::destructive_text()
-                } else {
-                    palette::text_muted()
-                }),
+            text(format!(
+                "{} · {}",
+                origin(credential),
+                credential.display_label()
+            ))
+            .test_id(&format!("prefs-credential-value-{}", credential.name))
+            .shrink_and_truncate_middle()
+            .app_class("font-mono")
+            .text_size(px(11.5))
+            .text_color(if credential.state == SecretState::NeedsValue {
+                palette::destructive_text()
+            } else {
+                palette::text_muted()
+            }),
         );
     if let Some(note) = expiry_note(credential) {
         heading =
@@ -839,13 +822,14 @@ fn credential_row(credential: &SecretRecord, updates: SecretUpdateDrafts) -> Vie
                             .rounded(px(5.0))
                             .hover(|s| s.bg(palette::subtle_surface_bg()))
                             .child(
-                                text("Delete")
+                                text(remove_label(credential, "Delete"))
                                     .text_size(px(11.5))
                                     .text_color(palette::destructive_text()),
                             ),
                     ),
             ),
     );
+    row = row.child(repair(credential));
     if updates.is_open_for(&id) {
         row = row.child(update_secret_form(
             "prefs-credential-update",
@@ -874,7 +858,12 @@ fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View
             &format!("prefs-secrets-credential-kind-{}", choice.id()),
             choice.label(),
             move || drafts.kind.get() == choice,
-            move || drafts.kind.set(choice),
+            move || {
+                if drafts.kind.get_untracked() != choice {
+                    drafts.source.clear();
+                    drafts.kind.set(choice);
+                }
+            },
         ));
     }
     let field = |label: &'static str, field: View| {
@@ -919,34 +908,15 @@ fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View
                             .text_color(palette::text_primary()),
                     ),
                 ))
-                .child(field(
-                    "Value",
-                    view().child(
-                        input("Credential value")
-                            .test_id("prefs-secrets-credential-value-input")
-                            .masked(true)
-                            .value(move || drafts.value.get())
-                            .on_change(move |v: &str| drafts.value.set(v.to_owned()))
-                            .placeholder(move || match drafts.kind.get() {
-                                CredentialKind::GitHubToken => "ghp_...",
-                                CredentialKind::ApiKey => "API key (masked)",
-                                CredentialKind::Other => "Value (masked)",
-                            })
-                            .app_class("font-mono")
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(palette::border_color())
-                            .bg(palette::card_bg())
-                            .text_size(px(12.5))
-                            .text_color(palette::text_primary()),
-                    ),
-                ))
                 .child(labelled_expiry_picker(
                     "prefs-secrets-credential-expiry",
                     drafts.expiry,
                 )),
+        )
+        .child(
+            drafts
+                .source
+                .editor("prefs-secrets-credential-value-input", None),
         )
         .child(
             view()
@@ -965,15 +935,18 @@ fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View
                     "prefs-secrets-credential-save",
                     "Save Credential",
                     move || {
+                        let Some(input) = drafts.source.submission(None, Vec::new()) else {
+                            return;
+                        };
                         store::create_credential(
                             &drafts.name.get_untracked(),
                             drafts.kind.get_untracked(),
-                            &drafts.value.get_untracked(),
+                            input,
                             &drafts.expiry.get_untracked(),
-                            move || {
+                            drafts.source.on_saved(move || {
                                 drafts.clear();
                                 add_open.try_set(false);
-                            },
+                            }),
                         );
                     },
                 )),
@@ -985,7 +958,7 @@ fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View
 #[derive(Clone, Copy)]
 pub struct SecretUpdateDrafts {
     editing: Signal<Option<String>>,
-    value: Signal<String>,
+    source: SecretDraft,
     expiry: Signal<String>,
 }
 
@@ -994,7 +967,7 @@ impl SecretUpdateDrafts {
     pub fn new() -> Self {
         Self {
             editing: signal(None),
-            value: signal(String::new()),
+            source: SecretDraft::new(),
             expiry: signal(String::new()),
         }
     }
@@ -1002,7 +975,7 @@ impl SecretUpdateDrafts {
     /// Opens the form for `record`: the value empty, since Bruk never shows it, and the expiry
     /// date as it is.
     pub fn open(self, record: &SecretRecord) {
-        self.value.set(String::new());
+        self.source.open(Some(record));
         self.expiry.set(expiry_date_input(record.expires_on));
         self.editing.set(Some(record.id.clone()));
     }
@@ -1014,7 +987,7 @@ impl SecretUpdateDrafts {
 
     /// Closes the form, forgetting what was typed; once a save is done, the form may be gone.
     fn close(self) {
-        self.value.try_set(String::new());
+        self.source.clear();
         self.expiry.try_set(String::new());
         self.editing.try_set(None);
     }
@@ -1033,8 +1006,26 @@ pub fn update_secret_button(
     record: &SecretRecord,
     drafts: SecretUpdateDrafts,
 ) -> View {
+    use factory_secrets::{MutationKind, PendingOutcome};
     let record = record.clone();
-    view().child(small_action_button(test_id, "Update\u{2026}", move || {
+    let label = match record.pending.as_ref() {
+        Some(p) if p.outcome == PendingOutcome::Pending => return view(),
+        Some(p) if p.outcome == PendingOutcome::Failed && p.kind != MutationKind::Delete => {
+            "Retry…"
+        }
+        Some(p) if p.outcome == PendingOutcome::Unknown => {
+            if !store::secret_destinations().iter().any(|d| {
+                d.store
+                    .supports(factory_module_api::secret_provider::Operation::Find)
+            }) {
+                return view();
+            }
+            "Link Manually…"
+        }
+        _ if editor::link_only(&record) => "Change Link…",
+        _ => "Update…",
+    };
+    view().child(small_action_button(test_id, label, move || {
         drafts.open(&record)
     }))
 }
@@ -1046,37 +1037,33 @@ pub fn update_secret_form(
     drafts: SecretUpdateDrafts,
     note: Option<&str>,
 ) -> View {
-    let id = record.id.clone();
-    let hint =
-        "Bruk never shows the current value. Leave the value empty to change only the expiry date.";
-    let value_input = input("New value")
-        .masked(true)
-        .test_id(&format!("{prefix}-input"))
-        .flex_1()
-        .value(move || drafts.value.get())
-        .on_change(move |v: &str| drafts.value.set(v.to_owned()))
-        .placeholder("New value")
-        .app_class("font-mono")
-        .px(px(10.0))
-        .py(px(5.5))
-        .rounded(px(6.5))
-        .border_1()
-        .border_color(palette::field_border())
-        .bg(palette::card_inset_bg())
-        .text_size(px(12.0))
-        .text_color(palette::text_primary());
-    let hint = match note {
-        Some(note) => format!("{hint} {note}"),
-        None => hint.to_owned(),
-    };
+    let mut hint = "Leave the value or lookup empty to change only the expiry date.".to_owned();
+    if let Some(note) = note {
+        hint.push(' ');
+        hint.push_str(note);
+    }
+    let affected = store::affected_secrets(record);
+    let reviewed = record.clone();
     view()
-        .gap(px(5.0))
+        .gap(px(6.))
+        .child(recipients(record, &affected))
+        .child(
+            drafts
+                .source
+                .editor(&format!("{prefix}-input"), Some(record)),
+        )
+        .child(
+            text(hint)
+                .text_size(px(11.))
+                .text_color(palette::text_muted()),
+        )
+        .child(editor::remote_delete(record, &affected))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .child(value_input)
+                .flex_wrap()
+                .gap(px(8.))
                 .child(expiry_picker(&format!("{prefix}-expiry"), drafts.expiry))
                 .child(form_button(
                     &format!("{prefix}-cancel"),
@@ -1089,19 +1076,19 @@ pub fn update_secret_form(
                     "Save",
                     true,
                     move || {
+                        let Some(input) =
+                            drafts.source.submission(Some(&reviewed), affected.clone())
+                        else {
+                            return;
+                        };
                         store::update_secret(
-                            &id,
-                            &drafts.value.get_untracked(),
+                            reviewed.clone(),
+                            input,
                             &drafts.expiry.get_untracked(),
-                            move || drafts.close(),
+                            drafts.source.on_saved(move || drafts.close()),
                         );
                     },
                 )),
-        )
-        .child(
-            text(hint)
-                .text_size(px(10.5))
-                .text_color(palette::text_muted()),
         )
 }
 
@@ -1401,6 +1388,9 @@ fn card_divider() -> impl IntoElement {
 
 fn source_badge(label: &str) -> View {
     view()
+        .max_w(px(180.))
+        .min_w(px(0.))
+        .flex_shrink(1.)
         .px(px(6.0))
         .py(px(1.5))
         .rounded(px(4.5))
@@ -1409,6 +1399,7 @@ fn source_badge(label: &str) -> View {
         .bg(palette::tag_pill_bg())
         .child(
             text(label.to_owned())
+                .shrink_and_truncate()
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_secondary()),
@@ -1472,6 +1463,7 @@ fn small_action_button(
 ) -> impl IntoElement {
     button()
         .test_id(test_id)
+        .accessibility_label(label.to_owned())
         .on_press(on_press)
         .px(px(8.0))
         .py(px(3.5))

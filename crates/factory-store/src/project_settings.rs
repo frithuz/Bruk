@@ -2,27 +2,19 @@
 //! sandbox of the active project.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use factory_config::{
     MAX_STEP_TIMEOUT_MINUTES, MIN_STEP_TIMEOUT_MINUTES, ProjectSettings, ProjectSettingsTab,
     SandboxRequestAnswer,
 };
 use factory_github::ProjectWorkQueue;
-use factory_secrets::{
-    CredentialKind, InternalPurpose, SecretKind, SecretRecord, parse_expiry_date,
-};
 use factory_types::{
     AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, ProjectSourceId,
-    current_unix_seconds,
 };
 use nsh_core::prelude::*;
-use secrecy::{ExposeSecret, SecretString};
 
 use crate::McpServerError;
 use crate::main_window::main_window;
-use crate::secrets::edit::refresh_github_token_previews;
-use crate::secrets::keychain::{KeychainTarget, run_keychain_save};
 use crate::secrets::secrets;
 use crate::shell::{ActiveView, shell};
 use crate::state::{Core, core};
@@ -592,170 +584,21 @@ fn edit_project_routing(
     saved
 }
 
-/// Saves a GitHub token for the selected project, with the expiry date typed in `expiry`
-/// (`YYYY-MM-DD`, or empty for none). The project's own token is updated in place, keeping its
-/// id, so every project signed in with it gets the new value; without one, a GitHub token
-/// credential is added for it. Outside Demo Mode it goes in the Keychain on a worker thread, and
-/// the project uses it once it's saved; `on_saved` runs then.
-pub fn set_project_github_token(raw_token: &str, expiry: &str, on_saved: impl FnOnce() + 'static) {
-    let expires_on = match parse_expiry_date(expiry) {
-        Ok(expires_on) => expires_on,
-        Err(err) => {
-            log::warn!(target: "bruk::secrets", "github.token_save_failed project={:?} reason=invalid_expiry", core().with_untracked(Core::selected_project_name));
-            project_settings().update(|s| {
-                s.project_settings_feedback = None;
-                s.project_settings_error = Some(err);
-            });
-            return;
-        }
-    };
-    let mut job = None;
-    let mut saved_now = false;
-    batch(|| {
-        core().with_untracked(|core| {
-            project_settings().update(|settings| {
-                secrets().update(|secrets| {
-                    let project_name = core.selected_project_name();
-                    // The project's settings change only once the token is saved.
-                    let mut checked = settings.ensure_project_settings_mut(core).clone();
-                    if let Err(err) = checked.set_github_token(raw_token) {
-                        log::warn!(target: "bruk::secrets", "github.token_save_failed project={project_name:?} reason=invalid_token");
-                        settings.project_settings_error = Some(err.to_string());
-                        return;
-                    }
-                    if core.demo_mode {
-                        log::info!(target: "bruk::secrets", "github.token_saved project={project_name:?} demo=true");
-                        *settings.ensure_project_settings_mut(core) = checked;
-                        settings.project_settings_error = None;
-                        settings.project_settings_feedback = Some(
-                            "Saved personal access token in Keychain for this project.".to_owned(),
-                        );
-                        settings.persist_active_project_settings(core);
-                        secrets.refresh_secrets_state(core);
-                        saved_now = true;
-                        return;
-                    }
-                    let Some(db) = core.db.clone() else {
-                        log::warn!(target: "bruk::secrets", "github.token_save_failed project={project_name:?} reason=db_unavailable");
-                        settings.project_settings_error = Some(
-                            "Could not save GitHub token in Keychain: database unavailable."
-                                .to_owned(),
-                        );
-                        return;
-                    };
-                    let target = match checked.github_pat_id.clone() {
-                        Some(pat_id) => KeychainTarget::Replace {
-                            id: pat_id,
-                            expires_on,
-                        },
-                        None => {
-                            let base_name = if project_name.trim().is_empty() {
-                                "GitHub token".to_owned()
-                            } else {
-                                format!("{project_name} GitHub token")
-                            };
-                            let existing_names: BTreeSet<String> = secrets
-                                .secrets
-                                .iter()
-                                .filter(|r| r.is_github_token())
-                                .map(|r| r.name.to_ascii_lowercase())
-                                .collect();
-                            let mut name = base_name.clone();
-                            let mut n = 2usize;
-                            while existing_names.contains(&name.to_ascii_lowercase()) {
-                                name = format!("{base_name} ({n})");
-                                n += 1;
-                            }
-                            KeychainTarget::Create(
-                                SecretRecord::new_keychain(
-                                    name,
-                                    SecretKind::Internal {
-                                        purpose: InternalPurpose::Credential {
-                                            credential: CredentialKind::GitHubToken,
-                                        },
-                                    },
-                                    current_unix_seconds(),
-                                )
-                                .with_expiry(expires_on),
-                            )
-                        }
-                    };
-                    job = Some((db, Arc::clone(&secrets.secret_store), target, project_name));
-                })
-            })
-        })
-    });
-    if saved_now {
-        on_saved();
-        return;
-    }
-    let Some((db, store, target, project_name)) = job else {
-        return;
-    };
-    let secret = SecretString::from(raw_token.trim().to_owned());
-    let token = SecretString::from(raw_token.to_owned());
-    run_keychain_save(
-        format!("project-github-token:{project_name}"),
-        move || target.save(&db, store.as_ref(), &secret, None),
-        move |s, res| match res {
-            Ok(rec) => {
-                log::info!(target: "bruk::secrets", "github.token_saved project={project_name:?} secret_id={}", rec.id);
-                s.secrets.refresh_secrets_state(s.core);
-                refresh_github_token_previews(s, &rec);
-                // A project removed meanwhile keeps nothing; the token stays saved for others.
-                let Some(settings) = s.settings.project_settings.get_mut(&project_name) else {
-                    return false;
-                };
-                let from = settings.github_auth_mode;
-                if settings.set_github_token(token.expose_secret()).is_err() {
-                    return false;
-                }
-                log_access_change(
-                    &project_name,
-                    "github_auth_mode",
-                    from,
-                    settings.github_auth_mode,
-                );
-                settings.github_pat_id = Some(rec.id);
-                settings
-                    .sources
-                    .mark_unverified(factory_types::GITHUB_ISSUE_SOURCE);
-                s.settings.project_settings_error = None;
-                s.settings.project_settings_feedback =
-                    Some("Saved personal access token in Keychain for this project.".to_owned());
-                s.settings
-                    .persist_project_settings_by_name(s.core, &project_name);
-                true
-            }
-            Err(err) => {
-                log::warn!(target: "bruk::secrets", "github.token_save_failed project={project_name:?} reason=keychain_save");
-                s.settings.project_settings_error =
-                    Some(format!("Could not save GitHub token in Keychain: {err}"));
-                false
-            }
-        },
-        on_saved,
-    );
-}
-
 /// Selects a reusable named App-level GitHub PAT for the active project.
 pub fn select_project_github_pat(secret_id: &str) {
     batch(|| {
         core().with_untracked(|core| {
             project_settings().update(|settings_state| {
                 secrets().update(|secrets| {
-                    let last4 = secrets
-                        .secrets
-                        .iter()
-                        .find(|r| r.id == secret_id)
-                        .and_then(|r| r.preview.as_deref())
-                        .map(|p| p.trim_start_matches('…').to_owned());
+                    if !secrets.secrets.iter().any(|r| r.id == secret_id && r.is_github_token() && r.pending.is_none()) {
+                        settings_state.project_settings_error = Some("Choose an available GitHub token.".into());
+                        return;
+                    }
                     let settings = settings_state.ensure_project_settings_mut(core);
                     log_access_change(&settings.project_name, "github_auth_mode", settings.github_auth_mode, IssueSourceAuthMode::PersonalToken);
                     log::info!(target: "bruk::secrets", "github.token_selected project={:?} secret_id={secret_id}", settings.project_name);
                     settings.github_auth_mode = IssueSourceAuthMode::PersonalToken;
                     settings.github_pat_id = Some(secret_id.to_owned());
-                    settings.github_token_last4 = last4;
                     settings
                         .sources
                         .mark_unverified(factory_types::GITHUB_ISSUE_SOURCE);
@@ -1062,7 +905,7 @@ pub fn toggle_project_auto_reload_workflows() {
 }
 
 /// Adds a plain environment variable to the selected project; secrets go through
-/// [`create_project_keychain_secret`](crate::create_project_keychain_secret).
+/// [`create_project_secret`](crate::create_project_secret).
 pub fn add_project_env_var(key: &str, value: &str) -> bool {
     let mut added = false;
     core().with_untracked(|core| {

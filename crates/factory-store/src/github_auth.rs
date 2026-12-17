@@ -19,10 +19,23 @@ pub(crate) fn resolve_github_auth_off_thread(
                         .to_owned(),
                 );
             };
+            let generation = resolver.generation();
+            if !resolver
+                .snapshot()
+                .find_by_id(secret_id)
+                .is_some_and(|r| r.is_github_token())
+            {
+                return Err("Select a GitHub token in Project Settings.".to_owned());
+            }
             let cancel = CancellationToken::new();
             let secret = resolver
                 .resolve_internal(secret_id, &cancel)
                 .map_err(|failure| failure.to_problem(None).reason)?;
+            if resolver.generation() != generation {
+                return Err(
+                    "The GitHub token changed. Check Project Settings and try again.".to_owned(),
+                );
+            }
             let raw = secret.expose_secret().to_owned();
             if raw.trim().is_empty() {
                 return Err(

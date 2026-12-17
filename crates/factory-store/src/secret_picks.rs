@@ -83,7 +83,7 @@ impl SettingChange {
 }
 
 pub(crate) fn pickable(record: &factory_secrets::SecretRecord) -> bool {
-    record.is_pickable() && record.project_id().is_none()
+    record.is_pickable() && record.project_id().is_none() && record.pending.is_none()
 }
 
 /// Only constructed after checking the actual picker field and Bruk's metadata.

@@ -120,8 +120,13 @@ impl UsedBruk {
         let db = ProjectDatabase::open(home.database_path()).unwrap();
         db.register_project("api", &linked, "main", "").unwrap();
         db.register_project("web", &cloned, "main", "").unwrap();
-        db.create_keychain_secret(
-            keychain.as_ref(),
+        let resolver = factory_core::secrets::SecretResolver::new(
+            keychain.clone(),
+            db.build_secrets_metadata_snapshot(&factory_core::AppPreferences::empty())
+                .unwrap(),
+        );
+        db.create_managed(
+            &resolver,
             SecretRecord::new_keychain(
                 "API_TOKEN",
                 SecretKind::Env {
@@ -132,6 +137,7 @@ impl UsedBruk {
                 },
                 100,
             ),
+            &resolver.destinations()[0],
             &"token-value".to_owned().into(),
             None,
         )
@@ -322,7 +328,7 @@ fn a_reset_asks_first_then_leaves_a_new_install_and_everyones_work() {
             shown(&bruk.root.join("runs")),
             shown(&bruk.root.join("chats"))
         ),
-        "Values in your secret managers".to_owned(),
+        "Values in external vaults".to_owned(),
         "If you add a project again, the worktrees its runs left are cleaned up as usual, after the days set in Log retention.".to_owned(),
     ] {
         assert!(

@@ -13,7 +13,7 @@ use factory_ui_common::controls::{
 };
 use factory_ui_common::{
     held_back::state_pill,
-    secrets::{SecretUpdateDrafts, update_secret_button, update_secret_form},
+    secrets::{SecretDraft, SecretUpdateDrafts, update_secret_button, update_secret_form},
     settings_form::{SettingsForm, SettingsFormState},
 };
 use nsh_core::prelude::*;
@@ -160,6 +160,10 @@ fn sidebar_tab_item(tab: ProjectSettingsTab) -> impl IntoElement {
 }
 
 fn settings_content_pane() -> impl IntoElement {
+    // These tabs own masked drafts. Remount them on an actual project change, even if
+    // both projects have the same tab selected and the settings window stays open.
+    let project = signal(untracked(store::selected_project_id));
+    effect(move || project.set(store::selected_project_id()));
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -167,7 +171,12 @@ fn settings_content_pane() -> impl IntoElement {
         .bg(palette::canvas_bg())
         .child(when(
             || store::project_settings_tab() == ProjectSettingsTab::General,
-            general_tab,
+            move || {
+                dynamic(move || {
+                    let _ = project.get();
+                    general_tab()
+                })
+            },
         ))
         .child(when(
             || store::project_settings_tab() == ProjectSettingsTab::IssuesAndIntake,
@@ -183,7 +192,12 @@ fn settings_content_pane() -> impl IntoElement {
         ))
         .child(when(
             || store::project_settings_tab() == ProjectSettingsTab::Environment,
-            environment_tab,
+            move || {
+                dynamic(move || {
+                    let _ = project.get();
+                    environment_tab()
+                })
+            },
         ))
         .child(when(
             || store::project_settings_tab() == ProjectSettingsTab::McpServers,
@@ -529,7 +543,7 @@ fn source_status_card(
 
 fn pull_requests_section(
     token_editor_open: Signal<bool>,
-    draft_token: Signal<String>,
+    draft_token: SecretDraft,
     draft_token_expiry: Signal<String>,
 ) -> impl IntoElement {
     view()
@@ -556,7 +570,7 @@ fn pull_requests_section(
 
 fn pull_request_rows(
     token_editor_open: Signal<bool>,
-    draft_token: Signal<String>,
+    draft_token: SecretDraft,
     draft_token_expiry: Signal<String>,
 ) -> impl IntoElement {
     view()
@@ -594,8 +608,6 @@ fn pull_request_rows(
                 .gap(px(10.0))
                 .child(dynamic(move || {
                     let settings = store::active_project_settings();
-                    // The token as it is now: a token updated in Settings › Secrets shows its
-                    // new last four characters here too.
                     let (sign_in_summary, token) = store::active_project_github_sign_in();
                     let auth_mode = settings.github_auth_mode;
                     let show_token_editor = token_editor_open.get();
@@ -645,8 +657,8 @@ fn pull_request_rows(
                                 "Use a Token Instead...",
                                 move || {
                                     store::clear_project_settings_messages();
-                                    draft_token.set(String::new());
-                                    draft_token_expiry.set(token_expiry.clone());
+                                    draft_token.open(None);
+                                    draft_token_expiry.set(String::new());
                                     token_editor_open.set(!show_token_editor);
                                 },
                             )
@@ -662,7 +674,7 @@ fn pull_request_rows(
                                     "Update\u{2026}",
                                     move || {
                                         store::clear_project_settings_messages();
-                                        draft_token.set(String::new());
+                                        draft_token.open(token.as_ref());
                                         draft_token_expiry.set(token_expiry.clone());
                                         token_editor_open.set(!show_token_editor);
                                     },
@@ -671,6 +683,7 @@ fn pull_request_rows(
                                     "ps-use-gh-cli-btn",
                                     "Use GitHub CLI",
                                     move || {
+                                        draft_token.clear();
                                         token_editor_open.set(false);
                                         store::use_project_github_cli();
                                     },
@@ -678,92 +691,95 @@ fn pull_request_rows(
                                 .into_element(),
                         })
                 }))
-                .child(when(
-                    move || token_editor_open.get(),
-                    move || {
-                        let save_token = move || {
-                            let raw = draft_token.get_untracked();
-                            let expiry = draft_token_expiry.get_untracked();
-                            // Once the Keychain is done, the editor may be gone.
-                            store::set_project_github_token(&raw, &expiry, move || {
-                                draft_token.try_set(String::new());
+                .child(dynamic(move || {
+                    if !token_editor_open.get() {
+                        return view();
+                    }
+                    let settings = store::active_project_settings();
+                    let token = store::active_project_github_sign_in().1.filter(|_| {
+                        settings.github_auth_mode == IssueSourceAuthMode::PersonalToken
+                    });
+                    let affected = token
+                        .as_ref()
+                        .map(store::affected_secrets)
+                        .unwrap_or_default();
+                    let reviewed = token.clone();
+                    let others = affected.clone();
+                    let save_token = move || {
+                        let Some(input) = draft_token.submission(reviewed.as_ref(), others.clone())
+                        else {
+                            return;
+                        };
+                        store::set_project_github_token(
+                            reviewed.clone(),
+                            input,
+                            &draft_token_expiry.get_untracked(),
+                            draft_token.on_saved(move || {
+                                draft_token.clear();
                                 draft_token_expiry.try_set(String::new());
                                 token_editor_open.try_set(false);
-                            });
-                        };
-                        let existing_pats = store::github_token_credentials();
-                        let today = factory_secrets::local_today();
-                        let current_pat_id = store::active_project_settings().github_pat_id;
-                        let mut editor = view().pl(px(152.0)).gap(px(8.0));
-                        if !existing_pats.is_empty() {
-                            // Names and expiry warnings are the only public metadata.
-                            // Never put a preview, token or Keychain value in a choice.
-                            let items = existing_pats
-                                .into_iter()
-                                .map(|pat| {
-                                    let label = match pat.expiry_state(today).notice() {
-                                        Some(notice) => format!("{} · {notice}", pat.name),
-                                        None => pat.name,
-                                    };
-                                    nsh_base::SelectItem::new(pat.id, label)
-                                })
-                                .collect();
-                            let selected = current_pat_id.map(SharedString::from);
-                            let picker = factory_ui_common::controls::choice_select(
-                                "Saved GitHub token",
-                                "Choose a saved token…",
-                                items,
-                                move || selected.clone(),
-                            )
-                            .test_id("ps-saved-tokens")
-                            .on_change(
-                                move |value: &Option<SharedString>| {
-                                    if let Some(id) = value {
-                                        store::select_project_github_pat(id);
-                                        draft_token.try_set(String::new());
-                                        token_editor_open.try_set(false);
-                                    }
-                                },
-                            );
-                            editor = editor.child(picker);
-                        }
-                        editor.child(
+                            }),
+                        );
+                    };
+                    let existing_pats = store::github_token_credentials();
+                    let today = factory_secrets::local_today();
+                    let current_pat_id = store::active_project_settings().github_pat_id;
+                    let mut editor = view().pl(px(152.0)).gap(px(8.0));
+                    if !existing_pats.is_empty() {
+                        // Names and expiry warnings are the only public metadata.
+                        // Never put a preview, token or Keychain value in a choice.
+                        let items = existing_pats
+                            .into_iter()
+                            .map(|pat| {
+                                let label = match pat.expiry_state(today).notice() {
+                                    Some(notice) => format!("{} · {notice}", pat.name),
+                                    None => pat.name,
+                                };
+                                nsh_base::SelectItem::new(pat.id, label)
+                            })
+                            .collect();
+                        let selected = current_pat_id.map(SharedString::from);
+                        let picker = factory_ui_common::controls::choice_select(
+                            "Saved GitHub token",
+                            "Choose a saved token…",
+                            items,
+                            move || selected.clone(),
+                        )
+                        .test_id("ps-saved-tokens")
+                        .on_change(move |value: &Option<SharedString>| {
+                            if let Some(id) = value {
+                                store::select_project_github_pat(id);
+                                draft_token.clear();
+                                token_editor_open.try_set(false);
+                            }
+                        });
+                        editor = editor.child(picker);
+                    }
+                    if let Some(record) = &token {
+                        editor = editor
+                            .child(factory_ui_common::secrets::recipients(record, &affected))
+                            .child(factory_ui_common::secrets::repair(record));
+                    }
+                    editor
+                        .child(draft_token.editor("ps-token-input", token.as_ref()))
+                        .child(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    input("GitHub token")
-                                        .test_id("ps-token-input")
-                                        .masked(true)
-                                        .flex_1()
-                                        .value(move || draft_token.get())
-                                        .on_change(move |v: &str| draft_token.set(v.to_owned()))
-                                        .placeholder("ghp_...")
-                                        .app_class("font-mono")
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(7.0))
-                                        .border_1()
-                                        .border_color(palette::field_border())
-                                        .bg(palette::card_inset_bg())
-                                        .text_size(px(12.5))
-                                        .text_color(palette::text_primary()),
-                                )
+                                .gap(px(8.))
                                 .child(factory_ui_common::secrets::expiry_picker(
                                     "ps-token-expiry",
                                     draft_token_expiry,
                                 ))
                                 .child(secondary_button("ps-token-cancel", "Cancel", move || {
-                                    draft_token.set(String::new());
+                                    draft_token.clear();
                                     draft_token_expiry.set(String::new());
                                     store::clear_project_settings_messages();
                                     token_editor_open.set(false);
                                 }))
                                 .child(primary_button("ps-token-save", "Save Token", save_token)),
                         )
-                    },
-                )),
+                })),
         )
 }
 
@@ -1226,7 +1242,7 @@ fn update_issue_fieldset(source: &factory_config::ProjectSource) -> impl IntoEle
 
 fn general_tab() -> impl IntoElement {
     let token_editor_open = signal(false);
-    let draft_token = signal(String::new());
+    let draft_token = SecretDraft::new();
     let draft_token_expiry = signal(String::new());
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view()
@@ -1564,6 +1580,7 @@ fn environment_tab() -> impl IntoElement {
     let add_var_open = signal(false);
     let draft_key = signal(String::new());
     let draft_value = signal(String::new());
+    let source = SecretDraft::new();
     let draft_secret = signal(false);
     let draft_expiry = signal(String::new());
     let updates = SecretUpdateDrafts::new();
@@ -1694,7 +1711,7 @@ fn environment_tab() -> impl IntoElement {
                         let sec_id_del = sec_id.clone();
                         let is_updating = updates.is_open_for(&sec_id);
                         let exposure = sec.env_exposure().unwrap_or_default();
-                        let value_text = sec.display_label();
+                        let value_text = format!("{} · {}", factory_ui_common::secrets::origin(sec), sec.binding.item_label);
                         // A name too long for its column beside its source's badge is cut in its
                         // middle, and the badge stays whole.
                         let mut sec_row = view().px(px(16.0)).py(px(10.0)).gap(px(8.0)).child(
@@ -1724,7 +1741,7 @@ fn environment_tab() -> impl IntoElement {
                                         .child(
                                             view()
                                                 .test_id(&format!("ps-secret-badge-{}", sec.name))
-                                                .flex_shrink_0()
+                                                .max_w(px(110.)).flex_shrink_0()
                                                 .px(px(5.5))
                                                 .py(px(1.5))
                                                 .rounded(px(4.0))
@@ -1732,7 +1749,7 @@ fn environment_tab() -> impl IntoElement {
                                                 .border_1()
                                                 .border_color(palette::border_color())
                                                 .child(
-                                                    text(sec.binding.store_label.clone())
+                                                    text(sec.binding.store_label.clone()).shrink_and_truncate()
                                                         .text_size(px(10.0))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(palette::text_secondary()),
@@ -1822,7 +1839,7 @@ fn environment_tab() -> impl IntoElement {
                                                 .rounded(px(5.0))
                                                 .hover(|s| s.bg(palette::subtle_surface_bg()))
                                                 .child(
-                                                    text("Remove")
+                                                    text(factory_ui_common::secrets::remove_label(sec,"Remove"))
                                                         .text_size(px(11.5))
                                                         .text_color(palette::destructive_text()),
                                                 ),
@@ -1830,6 +1847,7 @@ fn environment_tab() -> impl IntoElement {
                                 ),
                         );
 
+                        sec_row = sec_row.child(factory_ui_common::secrets::repair(sec));
                         if !exposure.is_delivered() {
                             sec_row = sec_row.child(factory_ui_common::secrets::not_delivered_note());
                         }
@@ -1858,6 +1876,7 @@ fn environment_tab() -> impl IntoElement {
                                 store::clear_project_settings_messages();
                                 draft_key.set(String::new());
                                 draft_value.set(String::new());
+                                source.open(None);
                                 draft_secret.set(false);
                                 draft_expiry.set(String::new());
                                 add_var_open.set(!show_add);
@@ -1868,23 +1887,26 @@ fn environment_tab() -> impl IntoElement {
                 if show_add {
                     let is_secret = draft_secret.get();
                     let ws_warning = move ||
-                        is_secret && factory_secrets::has_surrounding_whitespace(&draft_value.get());
+                        is_secret && factory_secrets::has_surrounding_whitespace(&source.value.get());
 
                     let save_var = move || {
                         let key = draft_key.get_untracked();
                         let secret = draft_secret.get_untracked();
                         let value = draft_value.get_untracked();
                         let expiry = draft_expiry.get_untracked();
-                        // Once the Keychain is done, the form may be gone.
+                        // Once the save finishes, the form may be gone.
                         let saved = move || {
                             draft_key.try_set(String::new());
                             draft_value.try_set(String::new());
+                            source.clear();
                             draft_secret.try_set(false);
                             draft_expiry.try_set(String::new());
                             add_var_open.try_set(false);
                         };
                         if secret {
-                            store::create_project_keychain_secret(&key, &value, &expiry, saved);
+                            if let Some(input) = source.submission(None, Vec::new()) {
+                                store::create_project_secret(&key, input, &expiry, source.on_saved(saved));
+                            }
                         } else if store::add_project_env_var(&key, &value) {
                             saved();
                         }
@@ -1897,7 +1919,6 @@ fn environment_tab() -> impl IntoElement {
                             .value(move || value.get())
                             .on_change(move |v: &str| value.set(v.to_owned()))
                             .placeholder("value")
-                            .masked(is_secret)
                             .app_class("font-mono")
                             .px(px(10.0))
                             .py(px(6.0))
@@ -1947,17 +1968,15 @@ fn environment_tab() -> impl IntoElement {
                                                 .text_color(palette::text_primary()),
                                         ),
                                 )
-                                .child(
+                                .child(if !is_secret {
                                     view()
                                         .flex_1()
-                                        .gap(px(4.0))
-                                        .child(
-                                            text("Value")
-                                            .text_size(px(11.5))
-                                            .text_color(palette::text_muted()),
-                                        )
-                                        .child(val_input),
-                                )
+                                        .gap(px(4.))
+                                        .child(text("Value").text_size(px(11.5)).text_color(palette::text_muted()))
+                                        .child(val_input)
+                                } else {
+                                    view()
+                                })
                                 .child(if is_secret {
                                     view()
                                         .gap(px(4.0))
@@ -1990,7 +2009,7 @@ fn environment_tab() -> impl IntoElement {
                                     .text_color(palette::pill_warning_text()),
                             )
                             .child(secondary_button("ps-env-trim-ws", "Trim whitespace", move || {
-                                draft_value.update(|v| *v = v.trim().to_owned());
+                                source.value.update(|v| *v = v.trim().to_owned());
                             })),
                     ));
 
@@ -2008,7 +2027,7 @@ fn environment_tab() -> impl IntoElement {
                                     .text_size(px(11.5))
                                     .text_color(palette::text_muted()),
                             );
-                        add_form = add_form.child(opts_row);
+                        add_form = add_form.child(source.editor("ps-env-value-input", None)).child(opts_row);
                     }
 
                     add_form = add_form.child(
@@ -2018,9 +2037,16 @@ fn environment_tab() -> impl IntoElement {
                             .justify_between()
                             .child(checkbox_line(
                                 "ps-env-secret-checkbox",
-                                "Store as secret in Keychain",
+                                "Store as secret",
                                 is_secret,
-                                move || { if is_secret { draft_value.set(String::new()); } draft_secret.set(!is_secret); },
+                                move || {
+                                    source.open(None);
+                                    if !is_secret {
+                                        source.value.set(draft_value.get_untracked());
+                                    }
+                                    draft_value.set(String::new());
+                                    draft_secret.set(!is_secret);
+                                },
                             ))
                             .child(
                                 view()
@@ -2029,6 +2055,7 @@ fn environment_tab() -> impl IntoElement {
                                     .child(secondary_button("ps-env-cancel", "Cancel", move || {
                                         draft_key.set(String::new());
                                         draft_value.set(String::new());
+                                        source.open(None);
                                         draft_expiry.set(String::new());
                                         store::clear_project_settings_messages();
                                         add_var_open.set(false);
@@ -2098,7 +2125,9 @@ fn environment_tab() -> impl IntoElement {
                                                 )
                                                 .child(
                                                     text(rec.binding.store_label.clone())
+                                                        .shrink_and_truncate()
                                                         .flex_shrink_0()
+                                                        .max_w(px(120.))
                                                         .text_size(px(10.5))
                                                         .text_color(palette::text_muted()),
                                                 )
@@ -2107,6 +2136,11 @@ fn environment_tab() -> impl IntoElement {
                                                         .map(|note| note.flex_shrink_0())
                                                         .unwrap_or_else(view),
                                                 ),
+                                        )
+                                        .child(
+                                            text(factory_ui_common::secrets::origin(&rec))
+                                                .text_size(px(11.0))
+                                                .text_color(palette::text_muted()),
                                         )
                                         .child(
                                             text(status_label)
@@ -2127,6 +2161,7 @@ fn environment_tab() -> impl IntoElement {
                                             move || {
                                                 draft_key.set(rec_name.clone());
                                                 draft_value.set(String::new());
+                                                source.open(None);
                                                 draft_secret.set(true);
                                                 add_var_open.set(true);
                                             },
@@ -2278,6 +2313,7 @@ fn environment_tab() -> impl IntoElement {
                             row = row.child(secondary_button("ps-mcp-needed-add", "Add", move || {
                                 draft_key.set(var_name.clone());
                                 draft_value.set(String::new());
+                                source.open(None);
                                 draft_secret.set(true);
                                 add_var_open.set(true);
                             }));
