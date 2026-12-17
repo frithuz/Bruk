@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":31,"method":"settings.settings_schema","params":{}}
+{"jsonrpc":"2.0","id":31,"result":{"sections":[{"id":"account","title":"Work account","items":[{"item":"action","id":"token","label":"Sign in","private_input":"Service token"},{"item":"action","id":"browser","label":"Open browser"}]}]}}
+{"jsonrpc":"2.0","id":32,"method":"settings.invoke_private_action","params":{"action_id":"token","values":{},"input":"dev"}}
+{"jsonrpc":"2.0","id":32,"result":"refresh_schema"}

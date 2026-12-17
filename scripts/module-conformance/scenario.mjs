@@ -46,8 +46,15 @@ function checkStep(step, label) {
           if (op === "read" && (ids.size !== request.length || request.some(r => !ids.delete(r.id)))) {
             throw new Failure(`${label}: expect exactly one result per request ID`);
           }
-        } else if (op === "find") schema("secretPage", value, label);
-        else if (op === "create") schema("secretCandidate", value, label);
+        } else if (op === "find") {
+          schema("secretPage", value, label);
+          const { candidates, next_cursor } = value;
+          if ((request.exact && (request.cursor != null || candidates.length > 1 || next_cursor != null)) ||
+              (next_cursor != null && next_cursor === request.cursor) ||
+              new Set(candidates.map(c => c.reference)).size !== candidates.length) {
+            throw new Failure(`${label}: check exact lookup, repeated fields and pagination`);
+          }
+        } else if (op === "create") schema("secretCandidate", value, label);
         else if (op === "status") {
           schema("secretOutcome", value, label);
           if (request.kind === "create" ? value === "succeeded" : value.created) {
@@ -119,6 +126,23 @@ function checkStep(step, label) {
         schema("permissionResult", cb.result, at);
       }
     }
+  }
+}
+
+function checkProviderReply(step, provider, label) {
+  const value = step.result?.result?.Ok;
+  if (value == null) return;
+  if (step.method === "secret.stores" && value.some(store =>
+    store.operations.some(operation => !provider.operations.includes(operation)) ||
+    (store.search && !store.operations.includes("find")))) {
+    throw new Failure(`${label}: store operations must fit the provider declaration`);
+  }
+  if (!provider.stable_item_ids) return;
+  const candidates = step.method === "secret.find" ? value.candidates
+    : step.method === "secret.create" ? [value]
+    : value.created ? [value.created] : [];
+  if (candidates.some(candidate => !candidate.item_id)) {
+    throw new Failure(`${label}: provide stable parent item IDs across fields and aliases`);
   }
 }
 
@@ -202,6 +226,7 @@ export function scenario(json) {
       if (!registered(step, registration)) {
         throw new Failure(`${label}: choose a handler registered at module.init`);
       }
+      if (step.method.startsWith("secret.")) checkProviderReply(step, registration.secret_provider, label);
       await exchange(peer, 100 + i, step, label);
     }
   };

@@ -27,6 +27,14 @@ for (const name of ["hello", "init"]) {
   check(name, result, reply.result);
   check(name, result, { ...reply.result, manifest: {}, settings_pane: "yes" }, false);
 }
+const privateDeclaration = ajv.getSchema(`${schema.$id}#/$defs/privateAction`);
+const privateFrames = read("examples/private-action.ndjson").split("\n").map(JSON.parse);
+for (const frame of privateFrames) check("private action frame", rpc, frame);
+const tokenAction = privateFrames[1].result.sections[0].items[0];
+check("private action declaration", privateDeclaration, tokenAction);
+for (const change of [{ private_input: " " }, { private_input: "x".repeat(257) }, { default: "dev" }]) {
+  check("invalid private action", privateDeclaration, { ...tokenAction, ...change }, false);
+}
 const privateAction = {
   jsonrpc: "2.0", id: 2, method: "settings.invoke_private_action",
   params: { values: { account: "work" }, action_id: "login", input: "dev" },

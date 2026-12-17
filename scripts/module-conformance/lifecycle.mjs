@@ -165,11 +165,20 @@ async function greet(peer, pkg, hello) {
   }
 }
 
-async function settings(peer, service) {
+async function settings(peer, service, api) {
   const pane = await call(peer, requestExample("settings.settings_schema"), service);
   if (!Array.isArray(pane?.sections) || pane.sections.some((section) =>
     typeof section?.id !== "string" || !Array.isArray(section.items))) {
     throw new Failure("settings.settings_schema: return sections with IDs and item lists");
+  }
+  for (const section of pane.sections) {
+    for (const item of section.items) {
+      if (item?.private_input === undefined) continue;
+      schema("privateAction", item, "settings.settings_schema");
+      if (api.minor < 11 || Buffer.byteLength(item.private_input) > 256) {
+        throw new Failure("settings.settings_schema: private input needs API 0.11 and a label of up to 256 bytes");
+      }
+    }
   }
   const problems = await call(peer, {
     jsonrpc: "2.0", id: 4, method: "settings.validate_settings", params: { values: {} },
@@ -196,7 +205,7 @@ export async function checkLifecycle(target, packageJson, exercise) {
 
   await withPeer(target, async (peer) => {
     const { result, service } = await initialize(peer, hello, init);
-    if (declared.settings_pane) await settings(peer, service);
+    if (declared.settings_pane) await settings(peer, service, pkg.manifest.api_version);
     await exercise(peer, result, init.params.features);
     const shutdown = requestExample("module.shutdown");
     shutdown.id = Number.MAX_SAFE_INTEGER; // Scenario requests start at 100.

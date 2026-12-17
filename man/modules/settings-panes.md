@@ -82,7 +82,9 @@ Bruk sends the value once, only when the user submits that action for the
 current module and account. It clears the draft on cancellation, submission,
 dismissal and changes of account or connection. Use
 `ModuleSettingsHandler::invoke_private_action` for the token. The argument
-after the resolved settings map is a separate `SecretString`. On the wire,
+after the resolved settings map is a separate `SecretString`. In the
+[wire example](../../protocol/1.0/examples/private-action.ndjson), the action
+declares only a `private_input` label of up to 256 bytes. The call to
 `settings.invoke_private_action` receives `action_id`, `values` and `input`.
 The input must be nonempty and at most 65,536 bytes. The return type is
 `SettingActionOutcome`, as for an ordinary button.

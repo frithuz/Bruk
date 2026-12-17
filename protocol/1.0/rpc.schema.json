@@ -408,6 +408,18 @@
         }}
       }
     },
+    "privateAction": {
+      "type": "object", "required": ["item", "id", "label", "private_input"], "additionalProperties": false,
+      "properties": {
+        "item": {"const": "action"}, "id": {"type": "string", "minLength": 1},
+        "label": {"type": "string"}, "description": {"type": ["string", "null"]},
+        "private_input": {
+          "type": "string", "minLength": 1, "maxLength": 256,
+          "pattern": "^(?=.*\\S)[^\u0000-\u001f\u007f-\u009f]*$"
+        },
+        "destructive": {"type": "boolean"}, "visible_when": {"type": ["object", "null"]}
+      }
+    },
     "secretId": {"type": "string", "pattern": "^[a-zA-Z0-9_.:-]{1,256}$"},
     "secretText": {"type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^[^\u0000-\u001f\u007f-\u009f]*$"},
     "secretValue": {"type": "string", "minLength": 1, "maxLength": 65536, "pattern": "^[^\u0000]*$"},
