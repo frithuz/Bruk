@@ -14,9 +14,19 @@ use crate::{Offer, Peer, RpcError};
 pub const FEATURE: &str = "secret.provider.v1";
 const MAX_TIMEOUT_MS: u64 = 120_000;
 
+// Serde also accepts singleton objects for unit variants and silently folds
+// duplicate operations into a set. The protocol permits unique strings only.
+fn operations(value: &Value) -> bool {
+    value.as_array().is_some_and(|ops| {
+        let mut seen = std::collections::BTreeSet::new();
+        ops.iter()
+            .all(|op| op.as_str().is_some_and(|s| seen.insert(s)))
+    })
+}
+
 pub(crate) fn descriptor(raw: &Value) -> Result<ProviderDescriptor, RpcError> {
     let decl: ProviderDescriptor = object(raw)?;
-    if raw["operations"].as_array().map(Vec::len) != Some(decl.operations.len()) {
+    if !operations(&raw["operations"]) {
         return Err(RpcError::invalid());
     }
     decl.validate().map_err(|_| RpcError::invalid())?;
@@ -135,6 +145,8 @@ impl Handler {
         };
         let call: Request = object(&params)?;
         if !(1..=MAX_TIMEOUT_MS).contains(&call.timeout_ms)
+            || !params["interaction"].is_string()
+            || (op == Operation::Status && !params["request"]["kind"].is_string())
             || (op == Operation::Stores
                 && (params.get("store").is_some() || params.get("request").is_some()))
         {
@@ -243,6 +255,22 @@ impl Handler {
     }
 }
 
+// Discovery allows both unordered operation sets and omitted access errors.
+// Check these shapes on the wire before accepting deserialized Store records.
+fn discovery_shape(raw: &Value) -> bool {
+    if raw.get("store").is_some() || raw.get("operation").is_some() {
+        return false;
+    }
+    let result = &raw["result"];
+    result["Err"].is_string()
+        || result["Ok"].as_array().is_some_and(|stores| {
+            stores.len() <= MAX_BATCH
+                && stores.iter().all(|s| {
+                    operations(&s["operations"]) && (s["error"].is_null() || s["error"].is_string())
+                })
+        })
+}
+
 /// Host side. Construct a fresh handler after each successful negotiation.
 /// The live registry checks grants and per-store operations before dispatch.
 pub struct RemoteProvider {
@@ -320,15 +348,7 @@ impl RemoteProvider {
         if reply.store.as_deref() != store
             || reply.operation != operation
             || if op == Operation::Stores {
-                raw["result"]["Ok"].as_array().is_some_and(|stores| {
-                    stores.iter().any(|s| {
-                        !s.is_object()
-                            || s["operations"].as_array().is_none_or(|ops| {
-                                let mut seen = std::collections::BTreeSet::new();
-                                ops.iter().any(|op| !seen.insert(op.as_str()))
-                            })
-                    })
-                })
+                !discovery_shape(&raw)
             } else {
                 raw != json!(reply)
             }

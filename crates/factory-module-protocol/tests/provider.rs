@@ -41,6 +41,9 @@ fn both_peers_and_the_live_registration_must_agree() {
     assert!(
         serde_json::from_value::<Registration>(raw["manifest"]["contributions"].clone()).is_err()
     );
+    raw["manifest"]["contributions"]["secret_provider"]["operations"] =
+        json!(["stores", {"read": null}]);
+    assert!(serde_json::from_value::<Hello>(raw).is_err());
     let old = hello.clone();
     hello.manifest.contributions.secret_provider = Some(ProviderDescriptor::new(
         [Operation::Stores, Operation::Read],
@@ -65,6 +68,32 @@ fn remote(reply: Result<Value, RpcError>) -> (RemoteProvider, Peer) {
 
 fn context() -> ProviderContext {
     ProviderContext::new(CancelToken::new(), Instant::now() + Duration::from_secs(2))
+}
+
+#[test]
+fn discovery_accepts_unordered_operations_but_rejects_invalid_wire_shapes() {
+    let store = json!({"id":"work","label":"Work","operations":["find","read"],"search":true});
+    let valid = json!({"result":{"Ok":[store]}});
+    let (provider, _peer) = remote(Ok(valid.clone()));
+    assert_eq!(provider.stores(&context()).unwrap().len(), 1);
+    for (field, value) in [
+        ("operations", json!(["find", "read", "read"])),
+        ("operations", json!(["find", {"read":null}])),
+        ("error", json!({"locked":null})),
+    ] {
+        let mut raw = valid.clone();
+        raw["result"]["Ok"][0][field] = value;
+        let (provider, _peer) = remote(Ok(raw));
+        assert_eq!(provider.stores(&context()), Err(ProviderError::Invalid));
+    }
+    for raw in [
+        json!({"store":null,"result":{"Ok":[store]}}),
+        json!({"operation":null,"result":{"Ok":[]}}),
+        json!({"result":{"Err":{"locked":null}}}),
+    ] {
+        let (provider, _peer) = remote(Ok(raw));
+        assert_eq!(provider.stores(&context()), Err(ProviderError::Invalid));
+    }
 }
 
 #[test]

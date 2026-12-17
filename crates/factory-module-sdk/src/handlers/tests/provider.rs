@@ -94,20 +94,24 @@ fn read_only_writable_and_status_without_find_are_independent() {
                 Err(ProviderError::Unsupported)
             }
         );
-        let mut params = json!({"interaction":"non_interactive","timeout_ms":100,"store":"shared","request":req});
-        params["request"]["value"] = json!("dev");
-        assert_eq!(
-            peer.call("secret.status", params, &ctx.cancel, WAIT),
-            Err(RpcError::invalid())
-        );
-        assert_eq!(
-            peer.call(
-                "secret.stores",
-                json!({"interaction":"interactive","timeout_ms":100}),
-                &ctx.cancel,
-                WAIT
-            ),
-            Err(RpcError::invalid())
-        );
+        for (field, value) in [("value", json!("dev")), ("kind", json!({"create":null}))] {
+            let mut params = json!({"interaction":"non_interactive","timeout_ms":100,"store":"shared","request":req});
+            params["request"][field] = value;
+            assert_eq!(
+                peer.call("secret.status", params, &ctx.cancel, WAIT),
+                Err(RpcError::invalid())
+            );
+        }
+        for interaction in [json!("interactive"), json!({"non_interactive":null})] {
+            assert_eq!(
+                peer.call(
+                    "secret.stores",
+                    json!({"interaction":interaction,"timeout_ms":100}),
+                    &ctx.cancel,
+                    WAIT
+                ),
+                Err(RpcError::invalid())
+            );
+        }
     }
 }
