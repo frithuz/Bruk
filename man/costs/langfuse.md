@@ -16,7 +16,7 @@ or send traces to multiple services with separate access choices.
    A [credential](../projects/secrets.md#credentials) stays out of the
    environment of agents and shell steps. Bruk stores it in Keychain.
    A fresh Bruk Dev session uses memory and forgets it on quit.
-3. Open **Settings › Modules**, select **Langfuse** and turn it on.
+3. Open **Settings › Telemetry › Langfuse** and turn the module on.
    For Langfuse Cloud, choose the project's **Data region**. For a private
    installation, choose **Self-hosted** and enter the **Base URL**,
    including any base path. For example, use `https://example.org/team`
@@ -29,7 +29,8 @@ or send traces to multiple services with separate access choices.
    could list that project. The test sends no trace. A self-hosted server
    must also accept the v4 ingestion format at
    `/api/public/otel/v1/traces` under the base path.
-6. Open **Settings › Advanced › OpenTelemetry › Configure…**. Verify the
+6. Select **Telemetry** in the sidebar. Under **OpenTelemetry**, choose
+   **Configure…** or **Refresh** if you already opened the editor. Verify the
    Langfuse project and endpoint. Choose **Approve traces**, then select
    the sources you want to allow both here and under capture. Start with
    metadata only. Turn on **Allow external delivery** and choose **Apply**.
@@ -50,7 +51,7 @@ OpenTelemetry delivery. Enabling traces alone leaves all files local.
 2. In **Settings › Secrets › Credentials**, add an **API key**. Save the
    access key ID and secret access key together as
    `ACCESS_KEY_ID:SECRET_ACCESS_KEY`. Use a different credential for traces.
-3. Enable **Settings › Modules › Langfuse**. Under **S3 artifact publishing**,
+3. Enable **Settings › Telemetry › Langfuse**. Under **S3 artifact publishing**,
    enter the endpoint without the bucket, for example
    `https://s3.us-east-1.amazonaws.com`. Use HTTPS. HTTP is limited to
    numeric loopback. Set **Bucket**, **Signing region** and **Key prefix**,
@@ -135,7 +136,7 @@ Each project has one such integration.
 
 After [connecting the trace project](#connect-a-project) with **Workflows**
 allowed and [setting up S3](#publish-artifacts-to-s3), open **Settings ›
-Modules › Langfuse › Artifact access**. Choose the Bruk project, file kinds
+Telemetry › Langfuse › Artifact access**. Choose the Bruk project, file kinds
 and **Include original file contents**. Check both the bucket destination
 and the trace project and endpoint. Choose **Link confirmed files in
 workflow traces** and **Approve access**. This choice is separate from
@@ -215,7 +216,7 @@ pair once. A repeated upload can appear twice in query results.
 ## Disconnect or change projects
 
 Clear **Approve traces** and choose **Apply** to revoke access. Turn off
-the built-in module under **Settings › Modules** to remove its actions.
+the module under **Settings › Telemetry › Langfuse** to remove its actions.
 The other approved destinations can keep receiving data. Requests that
 already reached Langfuse and previously stored traces stay there under
 that project's retention rules. Manage or delete them in Langfuse.

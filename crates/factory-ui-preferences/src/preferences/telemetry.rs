@@ -1,7 +1,10 @@
 use super::*;
 use factory_module_api::secret::SecretString;
+use factory_module_api::settings::{Notice, NoticeTone};
 use factory_store::telemetry::{self, Action};
-use factory_ui_common::settings_form::{SettingsForm, SettingsFormState, secondary_button};
+use factory_ui_common::settings_form::{
+    SettingsForm, SettingsFormState, notice_banner, secondary_button,
+};
 
 fn authorization(signal: &'static str, key: Signal<String>) -> impl IntoElement {
     setting_row(
@@ -32,7 +35,56 @@ fn authorization(signal: &'static str, key: Signal<String>) -> impl IntoElement 
     )
 }
 
-pub(super) fn card() -> impl IntoElement {
+pub(super) fn page() -> impl IntoElement {
+    let privacy = Notice::new(
+        "telemetry-privacy",
+        NoticeTone::Info,
+        "Bruk does not collect any app telemetry.",
+        "These settings and modules let you or your organization collect OpenTelemetry data for your own use. Delivery is off by default.",
+    );
+    scroll().flex_1().child(
+        view()
+            .p(px(22.0))
+            .gap(px(16.0))
+            .child(notice_banner(&privacy, "prefs-telemetry-privacy"))
+            .child(dynamic(exporters))
+            .child(opentelemetry()),
+    )
+}
+
+/// Connection setup belongs to the module. Signal approvals stay in Bruk's editor.
+fn exporters() -> Option<View> {
+    let page = store::modules_page();
+    let mut card = grouped_card("Exporters");
+    let mut any = false;
+    for module in &page.modules {
+        let Some(entry) = SettingsEntry::for_module(&page, module) else {
+            continue;
+        };
+        if entry.section != PreferencesTab::Telemetry {
+            continue;
+        }
+        any = true;
+        let status = if module.enabled { "On" } else { "Off" };
+        let label = if module.enabled {
+            "Settings…"
+        } else {
+            "Set Up…"
+        };
+        let action = format!("Open {} settings", entry.name);
+        let test_id = format!("prefs-exporter-{}", entry.id.replace('.', "-"));
+        card = card.child(card_divider()).child(setting_row(
+            entry.name.clone(),
+            format!("{status} · {}", entry.id),
+            secondary_button(label.into(), move || entry.open())
+                .accessibility_label(action)
+                .test_id(&test_id),
+        ));
+    }
+    any.then_some(card)
+}
+
+fn opentelemetry() -> impl IntoElement {
     let form = SettingsFormState::new();
     let traces = signal(String::new());
     let metrics = signal(String::new());
@@ -53,12 +105,27 @@ pub(super) fn card() -> impl IntoElement {
     };
     dynamic(move || {
         let editor = telemetry::editor();
-        let mut block=view().gap(px(12.)).child(grouped_card("OpenTelemetry").child(card_divider())
-            .child(setting_row("External delivery","Stop all applies to traces, metrics and workflow events and keeps your choices. Audit logs use separate signed settings. See Audit evidence in Project Settings.",
-                view().flex_row().gap(px(8.))
-                .child(secondary_button(if editor.page.is_some(){"Refresh".into()}else{"Configure…".into()},open)
-                    .test_id("prefs-otel-open").disabled(editor.busy))
-                .child(secondary_button("Stop all".into(),stop).test_id("prefs-otel-stop")))));
+        let label = if editor.page.is_some() {
+            "Refresh"
+        } else {
+            "Configure…"
+        };
+        let controls = view()
+            .flex_row()
+            .gap(px(8.0))
+            .child(
+                secondary_button(label.into(), open)
+                    .test_id("prefs-otel-open")
+                    .disabled(editor.busy),
+            )
+            .child(secondary_button("Stop all".into(), stop).test_id("prefs-otel-stop"));
+        let mut block = view().gap(px(12.0)).child(
+            grouped_card("OpenTelemetry").child(card_divider()).child(setting_row(
+                "External delivery",
+                "Choose what to capture and approve each destination. Stop all pauses traces, metrics and workflow events without clearing your choices. Manage audit logs in Project Settings.",
+                controls,
+            )),
+        );
         if let Some(page) = editor.page {
             block = block
                 .child(

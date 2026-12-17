@@ -27,6 +27,8 @@ pub(crate) struct PreferencesWindow {
     pub(crate) preferences_open: bool,
     pub(crate) preferences_focused: bool,
     pub(crate) preferences_tab: PreferencesTab,
+    /// A module's settings opened directly under its section in the sidebar.
+    pub(crate) preferences_module: Option<String>,
     pub(crate) selected_provider_id: String,
     pub(crate) selected_prefs_machine_id: Option<u64>,
     pub(crate) preferences_feedback: Option<String>,
@@ -209,6 +211,7 @@ pub fn open_preferences_tab(tab: PreferencesTab) {
     let tab = available_preferences_tab(tab);
     preferences_window().update(|s| {
         s.preferences_tab = tab;
+        s.preferences_module = None;
         s.preferences_open = true;
         s.preferences_focused = true;
         s.preferences_error = None;
@@ -232,11 +235,20 @@ pub fn preferences_tab() -> PreferencesTab {
     preferences_window().with(|s| s.preferences_tab)
 }
 
+pub fn preferences_module() -> Option<String> {
+    preferences_window().with(|s| s.preferences_module.clone())
+}
+
 pub fn set_preferences_tab(tab: PreferencesTab) {
+    set_preferences_page(tab, None);
+}
+
+pub fn set_preferences_page(tab: PreferencesTab, module: Option<String>) {
     let tab = available_preferences_tab(tab);
     crate::reset::cancel_reset();
     preferences_window().update(|s| {
         s.preferences_tab = tab;
+        s.preferences_module = module;
         s.preferences_error = None;
         s.preferences_feedback = None;
     });

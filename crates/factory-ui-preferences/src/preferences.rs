@@ -1,4 +1,4 @@
-//! Native macOS Preferences window (`⌘,`) with tabbed settings and provider account management.
+//! Native macOS Preferences window (`⌘,`) with a settings sidebar and provider account management.
 
 use factory_config::{AgentAccount, AppPreferences, DefaultLandingView, PreferencesTab};
 use factory_machines::{
@@ -25,6 +25,12 @@ use factory_store::{self as store, GeneralFlag};
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 use crate::agent_module_page::{AgentModulePageUi, agent_module_page, readiness};
+use crate::modules_tab::{self, SettingsEntry};
+
+mod telemetry;
+
+const SIDEBAR_WIDTH: f32 = 180.0;
+const DEFAULT_WIDTH: f32 = 860.0 + SIDEBAR_WIDTH;
 
 /// Active inline editor or disclosure panel inside the Machines detail pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,13 +63,14 @@ pub fn preferences_window() -> impl IntoElement {
     attrs.maximizable = Some(false);
     attrs.taskbar = Some(false);
 
+    let nav = Navigation::new();
     window()
         .id("preferences")
         .kind(WindowKind::Normal)
         .parent(store::MAIN_WINDOW_ID)
-        .default_size(Size::new(px(860.0), px(740.0)))
+        .default_size(Size::new(px(DEFAULT_WIDTH), px(740.0)))
         .default_position(WindowPosition::ParentCenter)
-        .title(move || store::window_title(store::preferences_tab().label()))
+        .title(move || store::window_title(&nav.title()))
         .attributes(move || {
             // Escape belongs to the reset dialog while it is open.
             let mut attrs = attrs.clone();
@@ -77,14 +84,50 @@ pub fn preferences_window() -> impl IntoElement {
                 store::close_preferences();
             }
         })
-        .content(preferences_surface)
+        .content(move || preferences_surface(nav))
 }
 
-fn preferences_surface() -> impl IntoElement {
+#[derive(Clone, Copy)]
+struct Navigation {
+    entries: Memo<Vec<SettingsEntry>>,
+    active: Memo<Option<SettingsEntry>>,
+}
+
+impl Navigation {
+    fn new() -> Self {
+        let entries = computed(modules_tab::settings_entries);
+        // If a package disappears or needs a fresh review, show its parent section.
+        let active = computed(move || {
+            let id = store::preferences_module()?;
+            let section = store::preferences_tab();
+            entries.with(|entries| {
+                entries
+                    .iter()
+                    .find(|e| e.section == section && e.id == id)
+                    .cloned()
+            })
+        });
+        Self { entries, active }
+    }
+
+    fn title(self) -> String {
+        let section = store::preferences_tab().label();
+        match self.active.get() {
+            Some(entry) => format!("{section} › {}", entry.name),
+            None => section.to_owned(),
+        }
+    }
+
+    fn selected(self, tab: PreferencesTab) -> bool {
+        store::preferences_tab() == tab && self.active.with(Option::is_none)
+    }
+}
+
+fn preferences_surface(nav: Navigation) -> impl IntoElement {
     store::set_preferences_focused(true);
     current_window().on_focus_change(store::set_preferences_focused);
 
-    let surface = signal(Size::new(px(860.0), px(740.0)));
+    let surface = signal(Size::new(px(DEFAULT_WIDTH), px(740.0)));
     view()
         .test_id("prefs-surface")
         .on_layout(move |bounds: &Bounds<Points>| surface.set(bounds.size))
@@ -92,88 +135,123 @@ fn preferences_surface() -> impl IntoElement {
         .min_h(px(0.0))
         .bg(palette::canvas_bg())
         .text_color(palette::text_primary())
-        .child(preferences_header())
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(when(
-                    || store::preferences_tab() == PreferencesTab::General,
-                    general_tab,
-                ))
-                .child(when(
-                    || store::preferences_tab() == PreferencesTab::Appearance,
-                    appearance_tab,
-                ))
-                .child(when(
-                    || store::preferences_tab() == PreferencesTab::Providers,
-                    providers_tab,
-                ))
-                .child(when(
-                    || store::preferences_tab() == PreferencesTab::Machines,
-                    machines_tab,
-                ))
-                .child(when(
-                    || store::preferences_tab() == PreferencesTab::Modules,
-                    crate::modules_tab::modules_tab,
-                ))
-                .child(when(
-                    || store::preferences_tab() == PreferencesTab::Secrets,
-                    factory_ui_common::secrets::preferences_secrets_tab,
-                ))
-                .child(when(
-                    || store::preferences_tab() == PreferencesTab::Advanced,
-                    move || advanced_tab(surface),
-                )),
-        )
-}
-
-// --- Header & Toolbar Tabs --------------------------------------------------------------
-
-fn preferences_header() -> impl IntoElement {
-    let mut tab_strip = nsh_base::tabs()
-        .accessibility_label("Preferences")
-        .orientation(nsh_core::geometry::Axis::Horizontal)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(4.0))
-        .pb(px(10.0));
-
-    for tab in PreferencesTab::available() {
-        tab_strip = tab_strip.child(toolbar_tab_button(tab));
-    }
-
-    view()
-        .flex_shrink_0()
-        .bg(palette::header_bg())
-        .border_b_1()
-        .border_color(palette::border_color())
         .child(
             nsh_base::title_bar()
                 .test_id("preferences-title-bar")
                 .h(px(38.0))
+                .flex_shrink_0()
                 .justify_center()
+                .bg(palette::header_bg())
+                .border_b_1()
+                .border_color(palette::border_color())
                 .child(
-                    text(move || store::preferences_tab().label().to_owned())
+                    text(move || nav.title())
+                        .shrink_and_truncate()
+                        .max_w(relative(0.7))
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
                 ),
         )
-        .child(tab_strip)
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex_row()
+                .child(preferences_sidebar(nav))
+                .child(
+                    view()
+                        .test_id("prefs-content")
+                        .role(AccessibilityRole::TabPanel)
+                        .label(move || nav.title())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .child(when(
+                            move || nav.selected(PreferencesTab::General),
+                            general_tab,
+                        ))
+                        .child(when(
+                            move || nav.selected(PreferencesTab::Appearance),
+                            appearance_tab,
+                        ))
+                        .child(when(
+                            move || nav.selected(PreferencesTab::Providers),
+                            providers_tab,
+                        ))
+                        .child(when(
+                            move || nav.selected(PreferencesTab::Machines),
+                            machines_tab,
+                        ))
+                        .child(when(
+                            move || nav.selected(PreferencesTab::Modules),
+                            modules_tab::modules_tab,
+                        ))
+                        .child(when(
+                            move || nav.selected(PreferencesTab::Secrets),
+                            factory_ui_common::secrets::preferences_secrets_tab,
+                        ))
+                        .child(when(
+                            move || nav.selected(PreferencesTab::Telemetry),
+                            telemetry::page,
+                        ))
+                        .child(when(
+                            move || nav.selected(PreferencesTab::Advanced),
+                            move || advanced_tab(surface),
+                        ))
+                        .child(dynamic(move || {
+                            nav.active.get().map(modules_tab::settings_page)
+                        })),
+                ),
+        )
 }
 
-fn toolbar_tab_button(tab: PreferencesTab) -> impl IntoElement {
-    let is_active = move || store::preferences_tab() == tab;
+// --- Preferences sidebar ----------------------------------------------------------------
+
+fn preferences_sidebar(nav: Navigation) -> impl IntoElement {
+    let mut tabs = detail_tabs("Preferences")
+        .px(px(10.0))
+        .py(px(12.0))
+        .gap(px(2.0));
+
+    for tab in PreferencesTab::available() {
+        tabs = tabs.child(section_button(nav, tab));
+        if matches!(tab, PreferencesTab::Modules | PreferencesTab::Telemetry) {
+            tabs = tabs.child(each(
+                move || {
+                    nav.entries.with(|entries| {
+                        entries
+                            .iter()
+                            .filter(|e| e.section == tab)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                },
+                |entry: &SettingsEntry| entry.id.clone(),
+                move |entry, _| module_button(nav, entry),
+            ));
+        }
+    }
+
+    scroll()
+        .test_id("prefs-sidebar")
+        .w(px(SIDEBAR_WIDTH))
+        .flex_shrink_0()
+        .bg(palette::sidebar_bg())
+        .border_r_1()
+        .border_color(palette::border_color())
+        .child(tabs)
+}
+
+fn section_button(nav: Navigation, tab: PreferencesTab) -> impl IntoElement {
+    let selected = move || nav.selected(tab);
     let tint = move || {
-        if is_active() {
-            palette::accent_text()
+        if selected() {
+            palette::nav_active_fg()
         } else {
-            palette::text_secondary()
+            palette::accent_text()
         }
     };
-
     let test_id = match tab {
         PreferencesTab::General => "prefs-tab-general",
         PreferencesTab::Appearance => "prefs-tab-appearance",
@@ -181,41 +259,57 @@ fn toolbar_tab_button(tab: PreferencesTab) -> impl IntoElement {
         PreferencesTab::Machines => "prefs-tab-machines",
         PreferencesTab::Modules => "prefs-tab-modules",
         PreferencesTab::Secrets => "prefs-tab-secrets",
+        PreferencesTab::Telemetry => "prefs-tab-telemetry",
         PreferencesTab::Advanced => "prefs-tab-advanced",
     };
 
-    nsh_base::tab()
-        .focus_visible(focus_ring)
+    rail_tab(move || tab.label().to_owned(), selected)
         .test_id(test_id)
-        .accessibility_label(tab.label())
-        .selected(is_active)
         .on_press(move || store::set_preferences_tab(tab))
-        .min_w(px(74.0))
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(8.0))
+        .flex_row()
         .items_center()
-        .justify_center()
-        .gap(px(4.0))
-        .bg(move || {
-            if is_active() {
-                palette::prefs_tab_active_bg()
-            } else {
-                palette::transparent()
-            }
-        })
-        .hover(|s| s.bg(palette::sidebar_hover_bg()))
-        .active(|s| s.opacity(0.8))
+        .gap(px(8.0))
         .child(tab_icon(tab, tint))
         .child(
             text(tab.label())
-                .text_size(px(12.5))
+                .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
-                    if is_active() {
-                        palette::accent_text()
+                    if selected() {
+                        palette::nav_active_fg()
                     } else {
-                        palette::text_muted()
+                        palette::text_primary()
+                    }
+                }),
+        )
+}
+
+fn module_button(nav: Navigation, entry: ReadSignal<SettingsEntry>) -> impl IntoElement {
+    let selected = move || {
+        nav.active.with(|active| {
+            active
+                .as_ref()
+                .is_some_and(|a| entry.with(|e| e.id == a.id))
+        })
+    };
+    let name = move || entry.with(|e| e.name.clone());
+    let id = entry.get_untracked().id.replace('.', "-");
+    rail_tab(name, selected)
+        .test_id(&format!("prefs-tab-module-{id}"))
+        .accessibility_description(move || Some(entry.with(|e| e.id.clone()).into()))
+        .on_press(move || entry.get_untracked().open())
+        .pl(px(36.0))
+        .flex_row()
+        .items_center()
+        .child(
+            text(name)
+                .shrink_and_truncate()
+                .text_size(px(12.5))
+                .text_color(move || {
+                    if selected() {
+                        palette::nav_active_fg()
+                    } else {
+                        palette::text_secondary()
                     }
                 }),
         )
@@ -229,6 +323,7 @@ fn tab_icon(tab: PreferencesTab, color: impl IntoReactive<AdaptiveColor> + 'stat
         PreferencesTab::Machines => icons::machines_toolbar(color).into_element(),
         PreferencesTab::Modules => icons::modules(color).into_element(),
         PreferencesTab::Secrets => icons::secrets(color).into_element(),
+        PreferencesTab::Telemetry => icons::telemetry(color).into_element(),
         PreferencesTab::Advanced => icons::advanced(color).into_element(),
     }
 }
@@ -266,6 +361,7 @@ fn providers_left_rail(add_account: ElementRef) -> impl IntoElement {
     view()
         .test_id("prefs-providers-rail")
         .w(px(236.0))
+        .max_w(relative(0.30))
         .flex_shrink_0()
         .gap(px(10.0))
         .child(dynamic(move || {
@@ -1683,6 +1779,7 @@ fn machines_left_rail(
     });
     view()
         .w(px(222.0))
+        .max_w(relative(0.30))
         .flex_shrink_0()
         .rounded(px(10.0))
         .border_1()
@@ -3081,7 +3178,6 @@ fn slugify(value: &str) -> String {
 // --- Advanced Tab -----------------------------------------------------------------------
 
 mod artifacts;
-mod telemetry;
 
 fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
     let ssh_sock_draft = signal(store::preferences().advanced.ssh_auth_sock);
@@ -3164,7 +3260,6 @@ fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
                     ))
             )
             .child(artifacts::card())
-            .child(telemetry::card())
             // The message, such as what Reset deleted, wraps in the room Reset leaves it,
             // and Reset stays whole beside it.
             .child(
@@ -3657,11 +3752,15 @@ fn card_divider() -> impl IntoElement {
 }
 
 fn row_label(label: &str) -> impl IntoElement {
-    view().w(px(148.0)).flex_shrink_0().child(
-        text(label.to_owned())
-            .text_size(px(13.0))
-            .text_color(palette::text_muted()),
-    )
+    view()
+        .w(px(148.0))
+        .max_w(relative(0.42))
+        .flex_shrink_0()
+        .child(
+            text(label.to_owned())
+                .text_size(px(13.0))
+                .text_color(palette::text_muted()),
+        )
 }
 
 fn static_row(label: &str, value: String, monospace: bool) -> impl IntoElement {

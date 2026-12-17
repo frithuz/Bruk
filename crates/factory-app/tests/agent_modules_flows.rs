@@ -4403,6 +4403,56 @@ fn with_modules(modules: Vec<Arc<dyn Module>>) -> ModulesInPlace {
 }
 
 #[test]
+fn the_settings_sidebar_scrolls_independently_to_contributed_pages() {
+    use nsh_core::prelude::{Size, px};
+
+    struct Entry(u8);
+    impl Module for Entry {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::new(
+                ModuleId::new(format!("acme.hook{}", self.0)).unwrap(),
+                format!("Webhook destination number {}", self.0),
+                "1",
+            )
+            .with_capability(Capability::Settings)
+            .with_settings_pane()
+        }
+        fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
+            Some(Arc::new(WebhookSettings))
+        }
+    }
+    let _modules = with_modules(
+        (0..20)
+            .map(|n| Arc::new(Entry(n)) as Arc<dyn Module>)
+            .collect(),
+    );
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("settings.db"));
+    let sidebar = "id:prefs-sidebar";
+    let last = "id:prefs-tab-module-acme-hook19";
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within(last, WAIT).unwrap();
+    resize_window_holding(&mut app, sidebar, Size::new(px(760.), px(620.)));
+    let layout = Layout::of(app.screen());
+    let content = layout.edges("id:prefs-content");
+    assert!(layout.edges(last).bottom > layout.edges(sidebar).bottom);
+    app.scroll(sidebar, px(600.)).unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_inside(last, sidebar);
+    assert_eq!(layout.edges("id:prefs-content"), content);
+    assert!(app.screen().selected("id:prefs-tab-general").unwrap());
+    app.press(last).unwrap();
+    app.wait_for_within("id:prefs-module-acme-hook19-setting-section-hook", WAIT)
+        .unwrap();
+    assert!(app.screen().selected(last).unwrap());
+    app.tab_to(last);
+    app.assert_focus_after("down", "id:prefs-tab-telemetry");
+    app.assert_focus_after("down", "id:prefs-tab-advanced");
+    app.assert_focus_after("down", "id:prefs-tab-general");
+    Layout::of(app.screen()).assert_inside("id:prefs-tab-general", sidebar);
+}
+
+#[test]
 fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings_panes() {
     let fake = Fake::ready();
     let _modules = with_modules(vec![

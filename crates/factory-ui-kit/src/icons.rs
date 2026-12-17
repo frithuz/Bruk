@@ -140,6 +140,15 @@ pub fn secrets(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     .text_color(color)
 }
 
+/// Signal trace for Telemetry in Preferences.
+pub fn telemetry(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+    icon_svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10h3.6l2.6-7 3.6 14 2.6-7H18"/></svg>"#,
+        20.0,
+    )
+    .text_color(color)
+}
+
 /// Horizontal sliders icon for the Preferences Advanced tab.
 pub fn advanced(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     icon_svg(

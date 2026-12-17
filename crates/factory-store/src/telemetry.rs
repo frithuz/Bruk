@@ -1,4 +1,4 @@
-//! The Advanced pane stages edits until Apply. A worker resolves destinations
+//! The Telemetry pane stages edits until Apply. A worker resolves destinations
 //! and Keychain items for the current folder only.
 use crate::{
     SettingChange,

@@ -202,7 +202,8 @@ pub(crate) fn start_module_host() {
                 if let Ok(host) = started
                     && is_current_host(&host)
                 {
-                    crate::preferences::appearance::refresh_themes(&host.module_infos());
+                    // Publish settings entries and themes without opening any settings panes.
+                    crate::module_pages::refresh_native_modules(&host);
                     crate::agent_pages::modules_started();
                     // A different profile may have replaced the one this wait began for.
                     // Publish the built-ins before discovery or any external handshake.

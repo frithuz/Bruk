@@ -269,6 +269,7 @@ fn reviewing_a_local_package_and_declining_it_never_starts_the_executable() {
 
 #[test]
 fn failed_update_preserves_the_live_pane_and_broader_access_preserves_the_off_choice() {
+    let shortcut = "id:prefs-tab-module-acme-notes";
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let source = home.join("download");
@@ -277,8 +278,10 @@ fn failed_update_preserves_the_live_pane_and_broader_access_preserves_the_off_ch
     app.on_pick_paths(vec![source.clone()]).unwrap();
     app.press(INSTALL).unwrap();
     app.wait_for_within(APPROVE, WAIT).unwrap();
+    assert!(!app.screen().matches(shortcut).unwrap());
     app.press(APPROVE).unwrap();
     app.wait_for_within(NOTE, WAIT).unwrap();
+    app.wait_for(shortcut).unwrap();
     let launches = home.join("modules/launches");
     assert_eq!(fs::read_to_string(&launches).unwrap(), "start\n");
 
@@ -312,6 +315,7 @@ fn failed_update_preserves_the_live_pane_and_broader_access_preserves_the_off_ch
     app.press(REPLACE).unwrap();
     app.wait_for_within(APPROVE, WAIT).unwrap();
     assert!(app.shows("2.0.0"));
+    assert!(!app.screen().matches(shortcut).unwrap());
     assert!(app.shows("Approve All & Keep Off"));
     assert!(app.shows("notes.example.org, sync.example.org"));
     assert!(
@@ -333,6 +337,8 @@ fn failed_update_preserves_the_live_pane_and_broader_access_preserves_the_off_ch
     assert!(!app.screen().matches(NOTE).unwrap());
     assert_eq!(fs::read_to_string(&launches).unwrap(), "start\n");
 
+    app.press(shortcut).unwrap();
+    assert!(!app.screen().matches(UNINSTALL).unwrap());
     app.press(SWITCH).unwrap();
     app.wait_for_within(NOTE, WAIT).unwrap();
     assert_eq!(
@@ -340,10 +346,12 @@ fn failed_update_preserves_the_live_pane_and_broader_access_preserves_the_off_ch
         Some("Keep this note")
     );
     assert_eq!(fs::read_to_string(&launches).unwrap(), "start\nstart\n");
+    app.press("id:prefs-tab-modules").unwrap();
     app.press(UNINSTALL).unwrap();
     app.press("id:prefs-module-acme-notes-confirm-uninstall")
         .unwrap();
     app.wait_for_gone(ROW, WAIT).unwrap();
+    assert!(!app.screen().matches(shortcut).unwrap());
     assert_eq!(state(home), None);
 }
 

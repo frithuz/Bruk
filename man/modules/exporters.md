@@ -28,9 +28,10 @@ The last command starts the test receiver on port 4319. Keep it running.
    Modules**, choose **Install Module…** and select the printed ZIP. Review
    and approve **Local telemetry relay**. As with any local executable,
    install only code you trust.
-2. Confirm the port in the module's settings. If necessary, change it and
-   restart the receiver with the matching `--port` argument.
-3. In **Settings › Advanced › OpenTelemetry**, choose **Configure…**, allow
+2. In **Settings › Telemetry › Local telemetry relay**, confirm the port.
+   If necessary, change it and restart the receiver with the matching
+   `--port` argument.
+3. In **Settings › Telemetry › OpenTelemetry**, choose **Configure…**, allow
    external delivery and approve traces and metrics under the relay. Keep
    both direct send switches off. Choose **Apply**.
 4. Run a test workflow and send a chat. Each printed trace row contains
@@ -67,7 +68,7 @@ Return a stable, public project identity and full endpoint from
 out of both values. Bruk checks the declared network access, shows the
 destination for review and requires separate signal and capture grants.
 A new endpoint or project needs a new approval. Review changes to grants
-in Advanced settings. Enabling a module alone grants no telemetry.
+in **Settings › Telemetry**. Enabling a module alone grants no telemetry.
 
 ## Accept workflow Logs
 

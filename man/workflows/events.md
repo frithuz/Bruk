@@ -251,7 +251,7 @@ and [file publishing](publishing-artifacts.md) separate.
 
 ### Choose a recipient and review its fields
 
-1. In **Settings › Advanced › OpenTelemetry**, choose **Configure…**.
+1. In **Settings › Telemetry › OpenTelemetry**, choose **Configure…**.
    Under **Workflow event capture**, turn on **Allow workflow events**.
    Use **Save** beside each edited text box to update the preview.
 2. Paste the [document declaration](../../examples/workflow-events/document.json)

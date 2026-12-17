@@ -285,7 +285,11 @@ impl ModuleHost {
                     InfoRow::new(
                         format!("{prefix}.missing"),
                         "Off",
-                        "Set up this destination in Settings › Modules.",
+                        if entry.manifest.contributions.settings_pane {
+                            "Select this module under Telemetry to set up the destination, then refresh OpenTelemetry."
+                        } else {
+                            "Set up this destination in Settings › Modules."
+                        },
                     )
                     .into(),
                 );

@@ -20,7 +20,7 @@ use factory_ui_kit::{icons, long_text::TextInRow, palette};
 /// The widest the Secret Storage card's status pill gets. A longer status, such as the OS error
 /// that says why the Keychain can't be reached, wraps inside it, and the description beside it
 /// keeps the rest of the row.
-const STORE_STATUS_MAX_WIDTH: f32 = 300.0;
+const STORE_STATUS_MAX_SHARE: f32 = 0.46;
 
 /// A banner for a secret problem (missing secret, locked Keychain, manager auth error, etc.).
 /// Red when it stopped a step or turn, amber otherwise.
@@ -248,7 +248,7 @@ fn store_status_card(
                             .test_id("prefs-secrets-store-status-pill")
                             .flex_shrink(1.0)
                             .min_w(px(0.0))
-                            .max_w(px(STORE_STATUS_MAX_WIDTH))
+                            .max_w(relative(STORE_STATUS_MAX_SHARE))
                             .px(px(8.5))
                             .py(px(3.0))
                             // As round as a one-line pill's ends, and no rounder once it wraps.

@@ -18,7 +18,7 @@ both signals, a settings callback, JSON mapping, flush and shutdown.
 
 Install the resulting ZIP in **Settings › Modules** and approve the local
 network and settings permissions. Keep port 4319 or set the same port in
-the module and the receiver's `--port` option. In **Advanced › OpenTelemetry**
+the module and the receiver's `--port` option. In **Telemetry › OpenTelemetry**
 allow external delivery, approve traces and metrics for Local telemetry
 relay, then apply. Leave both direct OTLP switches off. Run a synthetic
 workflow and a chat and inspect the rows printed by the receiver.

@@ -9,7 +9,7 @@ works with delivery off.
 
 ## Connect a collector
 
-1. Open **Settings › Advanced › OpenTelemetry** and choose **Configure…**.
+1. Open **Settings › Telemetry › OpenTelemetry** and choose **Configure…**.
    Under capture, choose workflows, chats and tool activity. Start with
    metadata only. Keep native spans and transcript access off for a first test.
 2. Under **OTLP/HTTP traces**, enter the full trace endpoint, for example
@@ -35,9 +35,11 @@ For Logs alone, [choose the workflow fields and recipient](../workflows/events.m
 at `http://127.0.0.1:4318/v1/logs` or your HTTPS address. Both trace
 and metric switches can stay off. The collector needs a Logs pipeline.
 
-To use only a module, leave the direct delivery switches off. Set up the module in
-[Settings › Modules](../modules/managing.md), then approve its destination
-and signals in OpenTelemetry. The [local relay](../modules/exporters.md)
+To use only a module, leave the direct delivery switches off. Choose the exporter
+under **Settings › Telemetry** to set up its connection. For a local module,
+[install and approve it](../modules/managing.md) first. Return to **Telemetry**
+and choose **Configure…** or **Refresh** under **OpenTelemetry** to review its
+destination and approve signals. The [local relay](../modules/exporters.md)
 is a working example. [Langfuse](langfuse.md) accepts traces and offers viewer links.
 A module and a direct collector can also run together
 at different endpoints. Each has a separate queue and access choices.

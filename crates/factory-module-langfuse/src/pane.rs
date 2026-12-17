@@ -66,7 +66,7 @@ impl ModuleSettingsHandler for Pane {
         let access = Notice::new(
             "scope",
             NoticeTone::Info,
-            "Approve this destination in Settings › Advanced › OpenTelemetry",
+            "Approve this destination in Settings › Telemetry › OpenTelemetry",
             "Limit workflows, chat, tool activity, native spans and optional content there. \
              Shared capture settings remain the upper limit. This permission covers traces only. \
              Antigravity native spans are unavailable. Transcript access requires separate permission. \

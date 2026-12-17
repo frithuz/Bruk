@@ -16,7 +16,7 @@ use factory_secrets::SecretsSettings;
 
 use crate::bruk_home::BrukHome;
 
-/// Top-level toolbar tabs inside the macOS Preferences window.
+/// Built-in sections of the Preferences sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreferencesTab {
@@ -29,6 +29,7 @@ pub enum PreferencesTab {
     /// Was `extensions` before Extensions were renamed to Modules.
     #[serde(alias = "extensions")]
     Modules,
+    Telemetry,
     Advanced,
 }
 
@@ -40,6 +41,7 @@ impl PreferencesTab {
         Self::Secrets,
         Self::Machines,
         Self::Modules,
+        Self::Telemetry,
         Self::Advanced,
     ];
 
@@ -51,7 +53,7 @@ impl PreferencesTab {
         }
     }
 
-    /// The tabs to show, in toolbar order.
+    /// The sections to show, in sidebar order.
     pub fn available() -> impl Iterator<Item = PreferencesTab> {
         Self::ALL.iter().copied().filter(|tab| tab.is_available())
     }
@@ -64,6 +66,7 @@ impl PreferencesTab {
             Self::Secrets => "Secrets",
             Self::Machines => "Machines",
             Self::Modules => "Modules",
+            Self::Telemetry => "Telemetry",
             Self::Advanced => "Advanced",
         }
     }

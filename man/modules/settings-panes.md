@@ -1,10 +1,12 @@
 # Settings panes
 
-A module can have a settings pane (`settings.pane`): a page under it in Settings › Modules, for
-settings that belong to the module rather than to one of its agents, such as an endpoint, a default
-model, or which of Bruk's secrets to call an API with. A module that only adds a pane needs no
-agent at all. The OpenRouter module's pane, with the OpenRouter key picked from Bruk's secrets, a
-default model and *Test Connection*, is one. The pane shows only while the module is on.
+A settings pane (`settings.pane`) gives a module a page for its own settings. For example,
+OpenRouter lets people choose a key from Bruk's secrets, set a default model and test the
+connection. A module can contribute a pane without adding an agent.
+
+Bruk adds the module's name to the Settings sidebar under **Modules**, or under
+**Telemetry** if the manifest also declares an [exporter](exporters.md). Local packages
+appear after approval. Bruk reads the pane only when the module is on.
 
 List the pane in the manifest with `with_settings_pane()`, and return a `ModuleSettingsHandler`
 from `Module::settings_handler`. The handler is the contract of an agent's settings page:

@@ -95,8 +95,14 @@ choosing **Continue**. See [Checking interrupted work](../workflows/held-runs.md
 
 ## Settings
 
-A module's settings pane shows under it in Settings › Modules while the module is on. Bruk saves
-each change once it fits its field and the module has checked it. Problems appear under the field.
+In the Settings sidebar, select a module's name under **Modules** to open its settings.
+[Telemetry exporters](exporters.md) with settings appear under **Telemetry** instead.
+Scroll the sidebar or use the Up and Down arrow keys to move through the list.
+
+Built-in and approved local modules with settings stay listed while off. Turn one on to
+edit its settings. Bruk saves each change once it fits its field and the module has checked
+it. Problems appear under the field. You can also open the same settings from the full
+module list in **Settings › Modules**.
 
 **Picking a credential** gives that module access to the selected secret in this Bruk profile.
 A choice on the module or provider page applies across projects. On an issue connection or

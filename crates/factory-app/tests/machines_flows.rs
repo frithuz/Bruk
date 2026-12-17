@@ -504,7 +504,11 @@ fn preferences_machines_tab_renders_reference_mockup_and_interactive_flows() {
         app.screen()
             .shows("/home/bruk/.local/bin/codex · isolated config · signed in inside Bruk")
     );
-    assert!(!app.screen().shows("OpenRouter"));
+    assert!(
+        !app.screen()
+            .matches("id:prefs-machine-detail >> text:OpenRouter")
+            .unwrap()
+    );
 
     // Work card and bottom Remove Machine action
     assert!(app.screen().shows("Work"));
@@ -910,10 +914,10 @@ const LONG_JUMP_HOST: &str = "deploy@bastion-01.prod.us-east-1.compute.example.c
 /// A Keychain label too long for its row beside Change..., such as an email address.
 const LONG_KEY_LABEL: &str = "platform-build-runner@engineering.example.io";
 
-/// Lays the Settings window out at its default width, 860 points, and at its minimum, 760, and
+/// Lays the Settings window out at its default, intermediate and minimum widths and
 /// has `check` look at it at each width.
 fn at_settings_widths(app: &mut App, check: impl Fn(&Layout<'_>, f32)) {
-    for width in [860.0, 760.0] {
+    for width in [1040.0, 860.0, 760.0] {
         resize_settings(app, width);
         let layout = Layout::of(app.screen());
         assert_eq!(layout.edges("id:prefs-surface").width(), width);

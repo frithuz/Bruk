@@ -174,7 +174,7 @@ impl Probe {
             return Err("unexpected default route");
         }
         app.press_key("mod+,").map_err(|_| "settings")?;
-        for target in ["id:prefs-tab-advanced", "id:prefs-otel-open"] {
+        for target in ["id:prefs-tab-telemetry", "id:prefs-otel-open"] {
             app.wait_for_within(target, LIMIT)
                 .and_then(|()| app.press(target))
                 .map_err(|_| target)?;

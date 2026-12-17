@@ -28,6 +28,67 @@ fn id(module: &str, part: &str) -> String {
     format!("prefs-module-{}-{part}", slug(module))
 }
 
+/// Sidebar entries come from installed manifests. Only Modules can review new
+/// or expanded access. An approved but disabled module can be turned back on here.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct SettingsEntry {
+    pub id: String,
+    pub name: String,
+    pub section: PreferencesTab,
+    revision: Option<u64>,
+}
+
+impl SettingsEntry {
+    pub fn for_module(page: &ModulesPage, module: &ModuleInfo) -> Option<Self> {
+        let package = packages::find(page, module);
+        if page.unavailable.is_some()
+            || !module.has_settings_pane()
+            || package.is_some_and(|p| packages::switch_state(p).is_none())
+        {
+            return None;
+        }
+        Some(Self {
+            id: module.manifest.id.to_string(),
+            name: module.manifest.name.clone(),
+            section: if module.manifest.contributions.exporter.is_some() {
+                PreferencesTab::Telemetry
+            } else {
+                PreferencesTab::Modules
+            },
+            revision: package.map(|p| p.revision),
+        })
+    }
+
+    pub fn open(&self) {
+        store::set_preferences_page(self.section, Some(self.id.clone()));
+    }
+}
+
+pub(super) fn settings_entries() -> Vec<SettingsEntry> {
+    let page = store::modules_page();
+    page.modules
+        .iter()
+        .filter_map(|module| SettingsEntry::for_module(&page, module))
+        .collect()
+}
+
+/// The same controls as Modules, without the installation and manifest cards.
+/// A new entry or package revision gets its own form drafts and scroll position.
+pub(super) fn settings_page(entry: SettingsEntry) -> impl IntoElement {
+    store::select_module(&entry.id);
+    let form = SettingsFormState::new();
+    scroll()
+        .flex_1()
+        .child(view().p(px(22.0)).child(dynamic(move || {
+            let page = store::modules_page();
+            let module = page
+                .modules
+                .iter()
+                .find(|m| m.manifest.id.as_str() == entry.id)?;
+            Some(module_detail(&page, module, form, false))
+        })))
+}
+
 /// The Modules tab.
 pub fn modules_tab() -> impl IntoElement {
     let builtin_form = SettingsFormState::new();
@@ -56,13 +117,17 @@ pub fn modules_tab() -> impl IntoElement {
                 .gap(px(18.0))
                 .px(px(22.0))
                 .child(
-                    scroll().w(px(236.0)).flex_shrink_0().child(
-                        view()
-                            .py(px(18.0))
-                            .gap(px(10.0))
-                            .child(modules_rail())
-                            .child(dynamic(packages::invalid_packages)),
-                    ),
+                    scroll()
+                        .w(px(236.0))
+                        .max_w(relative(0.30))
+                        .flex_shrink_0()
+                        .child(
+                            view()
+                                .py(px(18.0))
+                                .gap(px(10.0))
+                                .child(modules_rail())
+                                .child(dynamic(packages::invalid_packages)),
+                        ),
                 )
                 .child(
                     view()
@@ -355,6 +420,31 @@ fn detail(page: &ModulesPage, form: SettingsFormState) -> AnyElement {
         }
         return view().into_element();
     };
+    let mut column = module_detail(page, module, form, true);
+    // Failed modules are listed too, so their reasons can be read.
+    for (n, (failed_id, error)) in page.failures.iter().enumerate() {
+        column = column.child(
+            card("Didn\u{2019}t load")
+                .test_id(&format!("prefs-module-failed-{n}-details"))
+                .child(card_divider())
+                .child(value_row(
+                    "Module",
+                    failed_id.clone().unwrap_or_else(|| "Unknown".to_owned()),
+                    true,
+                ))
+                .child(card_divider())
+                .child(value_row("Why", error.clone(), false)),
+        );
+    }
+    column.into_element()
+}
+
+fn module_detail(
+    page: &ModulesPage,
+    module: &ModuleInfo,
+    form: SettingsFormState,
+    manage: bool,
+) -> View {
     let package = packages::find(page, module);
     // The text and the approval callback must come from the same snapshot.
     let manifest = package.map_or(&module.manifest, |p| p.package.manifest());
@@ -368,18 +458,21 @@ fn detail(page: &ModulesPage, form: SettingsFormState) -> AnyElement {
     if let Some(package) = package {
         column = column.child(packages::status_message(package, busy));
     }
-    column = column
-        .child(about_card(manifest, package))
-        .child(contributes_card(manifest, running.then_some(module)))
-        .child(capabilities_card(
-            module_id,
-            "capabilities",
-            "Requested access",
-            &manifest.capabilities,
-        ));
-    if let Some(package) = package {
-        column = column.child(packages::management(package, busy));
-    } else if !module.enabled {
+    if manage {
+        column = column
+            .child(about_card(manifest, package))
+            .child(contributes_card(manifest, running.then_some(module)))
+            .child(capabilities_card(
+                module_id,
+                "capabilities",
+                "Requested access",
+                &manifest.capabilities,
+            ));
+        if let Some(package) = package {
+            column = column.child(packages::management(package, busy));
+        }
+    }
+    if package.is_none() && !module.enabled {
         column = column.child(
             text(format!(
                 "{} is off. Turn it on to use its contributions again. Bruk keeps its settings.",
@@ -413,22 +506,7 @@ fn detail(page: &ModulesPage, form: SettingsFormState) -> AnyElement {
                 .text_color(palette::text_muted()),
         );
     }
-    // Failed modules are listed too, so their reasons can be read.
-    for (n, (failed_id, error)) in page.failures.iter().enumerate() {
-        column = column.child(
-            card("Didn\u{2019}t load")
-                .test_id(&format!("prefs-module-failed-{n}-details"))
-                .child(card_divider())
-                .child(value_row(
-                    "Module",
-                    failed_id.clone().unwrap_or_else(|| "Unknown".to_owned()),
-                    true,
-                ))
-                .child(card_divider())
-                .child(value_row("Why", error.clone(), false)),
-        );
-    }
-    column.into_element()
+    column
 }
 
 fn header(

@@ -348,7 +348,7 @@ pub fn resize_window_holding(app: &mut App, selector: &str, size: Size<Points>) 
 }
 
 /// Lays the Settings window out `width` points wide, at its usual height, as when the user resizes
-/// it ([`resize_window_holding`]): it opens 860 points wide and goes down to 760.
+/// it ([`resize_window_holding`]): it opens 1040 points wide and goes down to 760.
 pub fn resize_settings(app: &mut App, width: f32) {
     resize_window_holding(app, "id:prefs-surface", Size::new(px(width), px(740.0)));
 }

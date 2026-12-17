@@ -592,7 +592,11 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
 
         // Providers lists the agents only, each with what its last check found, Claude selected.
         assert!(app.screen().shows("jonathan@garbee.me · Pro"));
-        assert!(!app.screen().shows("OpenRouter"));
+        assert!(
+            !app.screen()
+                .matches("id:prefs-content >> text:OpenRouter")
+                .unwrap()
+        );
         assert!(!app.screen().shows("Acme team"));
 
         // The Add Account menu offers the agents only; Demo Mode has all of them added.
@@ -631,7 +635,12 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
         open_provider_settings(&mut real_app);
         real_app.wait_for("No agents yet").unwrap();
         assert!(!real_app.screen().shows("Acme team"));
-        assert!(!real_app.screen().shows("OpenRouter"));
+        assert!(
+            !real_app
+                .screen()
+                .matches("id:prefs-content >> text:OpenRouter")
+                .unwrap()
+        );
 
         real_app.press("id:prefs-tab-appearance").unwrap();
         real_app.wait_for("Log & code font size").unwrap();
@@ -1400,14 +1409,23 @@ fn fresh_launch_without_demo_mode_shows_proper_empty_states_across_views() {
     assert!(!app.screen().shows("Answered today · 6"));
     assert!(!app.screen().shows("@vitest/coverage-v8"));
 
-    // Preferences lists no agents, Claude included, and no fake modules.
+    // Providers lists no agents. OpenRouter has its own module settings in the sidebar.
     open_provider_settings(&mut app);
     app.wait_for("No agents yet").unwrap();
     assert!(
         app.screen()
             .shows("Add an agent to run workflow steps and chats.")
     );
-    assert!(!app.screen().shows("OpenRouter"));
+    assert!(
+        app.screen()
+            .matches("id:prefs-sidebar >> text:OpenRouter")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches("id:prefs-content >> text:OpenRouter")
+            .unwrap()
+    );
     for agent in ["Claude", "Codex", "Antigravity"] {
         assert!(
             !app.screen()

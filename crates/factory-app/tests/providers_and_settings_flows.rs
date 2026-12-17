@@ -401,7 +401,7 @@ fn font_choices_stay_on_one_row_at_default_and_minimum_settings_widths() {
     let mut app = start_with_db(temp.path().join("settings.db"));
     app.press_key("mod+,").unwrap();
     app.press("id:prefs-tab-appearance").unwrap();
-    for width in [860.0, 760.0] {
+    for width in [1040.0, 860.0, 760.0] {
         resize_settings(&mut app, width);
         let layout = Layout::of(app.screen());
         for font in ["ui", "mono"] {
@@ -1260,10 +1260,10 @@ fn open_settings_secrets(app: &mut App, shows: &str) {
     app.wait_for(shows).unwrap();
 }
 
-/// Lays the Settings window out at its default width, 860 points, and at its minimum, 760, and
+/// Lays the Settings window out at its default, intermediate and minimum widths and
 /// has `check` look at it at each width.
 fn at_secrets_widths(app: &mut App, check: impl Fn(&Layout<'_>, f32)) {
-    for width in [860.0, 760.0] {
+    for width in [1040.0, 860.0, 760.0] {
         resize_settings(app, width);
         let layout = Layout::of(app.screen());
         assert_eq!(layout.edges("id:prefs-surface").width(), width);
@@ -1561,6 +1561,62 @@ fn a_long_keychain_error_wraps_inside_the_secret_storage_card() {
 }
 
 #[test]
+fn telemetry_and_langfuse_open_from_the_sidebar_before_visiting_modules() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("settings.db"));
+    let telemetry = "id:prefs-tab-telemetry";
+    let langfuse = "id:prefs-tab-module-bruk-langfuse";
+    let switch = "id:prefs-module-bruk-langfuse-switch";
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within(langfuse, WAIT).unwrap();
+    let layout = Layout::of(app.screen());
+    let sidebar = "id:prefs-sidebar";
+    assert!(layout.edges(sidebar).right <= layout.edges("id:prefs-content").left);
+    layout.assert_inside(telemetry, sidebar);
+    layout.assert_inside(langfuse, sidebar);
+    assert!(layout.edges(telemetry).bottom <= layout.edges(langfuse).top);
+    assert!(layout.edges(langfuse).bottom <= layout.edges("id:prefs-tab-advanced").top);
+
+    app.press(telemetry).unwrap();
+    app.wait_for("id:prefs-otel-open").unwrap();
+    assert!(app.shows("Bruk does not collect any app telemetry."));
+    let layout = Layout::of(app.screen());
+    let note = "id:prefs-telemetry-privacy";
+    layout.assert_inside(note, "id:prefs-content");
+    assert!(layout.edges(note).bottom <= layout.edges("id:prefs-exporter-bruk-langfuse").top);
+    assert!(layout.edges(note).bottom <= layout.edges("id:prefs-otel-open").top);
+    app.tab_to(telemetry);
+    app.assert_focus_after("down", langfuse);
+    assert!(app.screen().selected(langfuse).unwrap());
+    assert!(!app.screen().selected(telemetry).unwrap());
+    app.wait_for("Telemetry › Langfuse").unwrap();
+    app.wait_for("id:prefs-module-bruk-langfuse-off").unwrap();
+    app.press(switch).unwrap();
+    app.wait_for_within("id:prefs-module-bruk-langfuse-setting-project", WAIT)
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:prefs-module-bruk-langfuse-about")
+            .unwrap()
+    );
+    assert!(app.shows("Artifact access"));
+
+    app.press(telemetry).unwrap();
+    app.press("id:prefs-exporter-bruk-langfuse").unwrap();
+    app.wait_for("id:prefs-module-bruk-langfuse-setting-project")
+        .unwrap();
+    assert!(app.screen().selected(langfuse).unwrap());
+    app.press(telemetry).unwrap();
+    app.press("id:prefs-otel-open").unwrap();
+    app.wait_for_within("id:prefs-otel-apply", WAIT).unwrap();
+    app.wait_for("id:prefs-otel-section-module.bruk.langfuse")
+        .unwrap();
+    app.press("id:prefs-tab-advanced").unwrap();
+    app.wait_for("id:prefs-reset-defaults").unwrap();
+    assert!(!app.screen().matches("id:prefs-otel-open").unwrap());
+}
+
+#[test]
 fn settings_tabs_radios_and_add_account_keep_keyboard_focus() {
     let temp = TempDir::new().unwrap();
     let db = temp.path().join("settings.db");
@@ -1569,7 +1625,7 @@ fn settings_tabs_radios_and_add_account_keep_keyboard_focus() {
     app.wait_for("role:tablist[Preferences]").unwrap();
     assert!(app.screen().selected("id:prefs-tab-general").unwrap());
     app.tab_to("id:prefs-tab-general");
-    app.press_key("right").unwrap();
+    app.press_key("down").unwrap();
     assert!(app.screen().selected("id:prefs-tab-appearance").unwrap());
 
     app.press_key("tab").unwrap();
@@ -1578,7 +1634,7 @@ fn settings_tabs_radios_and_add_account_keep_keyboard_focus() {
     app.press_key("right").unwrap();
     assert!(app.screen().selected("role:radio[Dark]").unwrap());
     app.press_key("shift+tab").unwrap();
-    app.press_key("right").unwrap();
+    app.press_key("down").unwrap();
     app.wait_for("No agents yet").unwrap();
 
     let trigger = "role:button[Add Account]";
