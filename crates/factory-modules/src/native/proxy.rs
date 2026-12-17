@@ -64,6 +64,12 @@ fn checked_registration(
     selected: &Offer,
 ) -> Result<Registration, String> {
     if result
+        .get("secret_provider")
+        .is_some_and(|decl| !decl.is_object())
+    {
+        return Err("Invalid secret provider in module.init.".into());
+    }
+    if result
         .get("artifact_exporter")
         .is_some_and(|decl| !decl.is_object())
     {
@@ -114,6 +120,18 @@ impl Module for RemoteModuleProxy {
 
     fn step_handlers(&self) -> Vec<Arc<dyn WorkflowStepHandler>> {
         self.step_handlers.clone()
+    }
+
+    fn secret_provider(
+        &self,
+    ) -> Option<Arc<dyn factory_module_api::secret_provider::SecretProvider>> {
+        let descriptor = self.registration.secret_provider.clone()?;
+        Some(Arc::new(
+            factory_module_protocol::provider::RemoteProvider::new(
+                self.native.peer().clone(),
+                descriptor,
+            ),
+        ))
     }
 
     fn artifact_exporter(&self) -> Option<Arc<dyn factory_module_api::artifact::Exporter>> {

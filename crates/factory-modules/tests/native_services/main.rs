@@ -8,6 +8,7 @@ mod logs;
 mod process;
 mod sessions;
 mod steps;
+mod vault;
 mod views;
 mod window;
 
@@ -55,6 +56,15 @@ fn main() {
     }
     let executable = PathBuf::from(env::args_os().next().unwrap());
     match executable.file_stem().unwrap().to_str().unwrap() {
+        "vault-peer" => {
+            eprintln!("wire-only {PICKED}");
+            return factory_module_sdk::run_with_features(
+                vault::Probe::default(),
+                vault::FEATURES,
+                vault::FEATURES,
+            )
+            .unwrap();
+        }
         "services-peer" => {
             eprintln!("wire-only {PICKED}");
             return factory_module_sdk::run(Services).unwrap();
@@ -103,6 +113,7 @@ fn main() {
     // concurrent fork in the same process can inherit the writer (ETXTBSY).
     let tests: &[(&str, fn())] = &[
         ("native_service_parity", service_parity),
+        ("native_secret_provider_parity", vault::parity),
         ("native_artifact_parity", artifacts::parity),
         ("native_workflow_logs", logs::parity),
         ("native_agent_parity::isolated", || {
@@ -188,12 +199,14 @@ fn write_peer(dir: &Path, peer: &str, manifest: &ModuleManifest) {
         "entrypoint": peer,
         "protocol": factory_module_protocol::PROTOCOL,
         "features": match peer {
+            "vault-peer" => vault::FEATURES,
             "artifacts-peer" => artifacts::FEATURES,
             "logs-peer" => logs::FEATURES,
             "issues-peer" | "steps-peer" => VERIFICATION,
             _ => &[],
         },
         "required_features": match peer {
+            "vault-peer" => vault::FEATURES,
             "artifacts-peer" => artifacts::FEATURES,
             "logs-peer" => logs::FEATURES,
             _ => &[],
