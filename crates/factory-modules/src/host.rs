@@ -2,6 +2,9 @@
 //! calls into them that aren't sessions (status, settings pages and panes, installing, signing
 //! in).
 
+mod private_action;
+mod secret_providers;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -497,6 +500,9 @@ pub(crate) struct ModuleEntry {
 
 /// What a module that is on contributes besides its agents.
 pub(crate) struct Running {
+    // The registry only borrows this handler. Keeping it here avoids a
+    // cycle through the module context's picked-secrets resolver.
+    _provider: Option<Arc<dyn factory_module_api::secret_provider::SecretProvider>>,
     pub(crate) artifacts: Option<crate::artifacts::Registration>,
     pub(crate) exporter: Option<Arc<dyn factory_module_api::exporter::Exporter>>,
     settings: Option<Arc<dyn ModuleSettingsHandler>>,
@@ -814,6 +820,7 @@ struct Pane {
 /// ([`ModuleHost::module_settings_schema`]).
 /// Every call into a module may block; make them from worker threads, never the UI thread.
 pub struct ModuleHost {
+    secret_providers: Arc<secret_providers::Registry>,
     pub(crate) artifact_grants: Arc<crate::artifacts::Grants>,
     pub telemetry: crate::telemetry::Telemetry,
     pub(crate) native: crate::native::Processes,
@@ -851,7 +858,17 @@ pub struct ModuleHost {
 impl ModuleHost {
     /// Starts a host with Bruk's built-in modules.
     pub fn start_builtin(config: ModuleHostConfig) -> Self {
-        Self::start(config, crate::builtin_modules())
+        Self::start_with_keychain(config, crate::builtin_modules())
+    }
+
+    /// Start the app with the profile's scoped platform store. Tests can
+    /// supply their own other modules without replacing this destination.
+    pub fn start_with_keychain(config: ModuleHostConfig, modules: Vec<Arc<dyn Module>>) -> Self {
+        let keychain: Arc<dyn Module> = Arc::new(factory_secrets::KeychainModule::new(
+            config.secret_store.clone(),
+            config.secret_namespace.clone(),
+        ));
+        Self::start_modules(config, modules, Some(keychain))
     }
 
     /// Starts a host and loads `modules` in order. A module that fails to load is left out and
@@ -868,6 +885,14 @@ impl ModuleHost {
     /// lists commands, and a view provider exactly when it lists views. A module people turned
     /// off is checked as far as its manifest and kept, but not initialised until it is turned on.
     pub fn start(config: ModuleHostConfig, modules: Vec<Arc<dyn Module>>) -> Self {
+        Self::start_modules(config, modules, None)
+    }
+
+    fn start_modules(
+        config: ModuleHostConfig,
+        modules: Vec<Arc<dyn Module>>,
+        keychain: Option<Arc<dyn Module>>,
+    ) -> Self {
         // What a host that has ended left of read-only sessions' throwaway copies goes first, so
         // that modules starting find the folders gone (BRUK-150). A running host's are left
         // alone, another Bruk's or this one's.
@@ -913,6 +938,7 @@ impl ModuleHost {
             bruk_mcp,
         });
         let mut host = Self {
+            secret_providers: Arc::default(),
             artifact_grants: Arc::new(crate::artifacts::Grants::new(shared.settings.as_ref())),
             telemetry,
             native: Default::default(),
@@ -934,8 +960,12 @@ impl ModuleHost {
             shut_down: AtomicBool::new(false),
             quit: CancelToken::new(),
         };
-        for module in modules {
-            if let Err(failure) = host.load(module, &disabled) {
+        for (module, platform) in modules
+            .into_iter()
+            .map(|m| (m, false))
+            .chain(keychain.map(|m| (m, true)))
+        {
+            if let Err(failure) = host.load(module, &disabled, platform) {
                 log::warn!(
                     target: "bruk::modules",
                     "module.failed id={} error={}",
@@ -956,6 +986,7 @@ impl ModuleHost {
         &mut self,
         module: Arc<dyn Module>,
         disabled: &BTreeSet<ModuleId>,
+        platform: bool,
     ) -> Result<(), ModuleFailure> {
         let manifest =
             guard("describing itself", || module.manifest()).map_err(|error| ModuleFailure {
@@ -967,6 +998,11 @@ impl ModuleHost {
             module_id: Some(id.clone()),
             error,
         };
+        if id.as_str() == factory_secrets::KEYCHAIN_MODULE && !platform {
+            return Err(fail(ModuleError::InvalidManifest {
+                message: "This module ID is reserved for Keychain.".into(),
+            }));
+        }
         manifest.validate().map_err(|err| fail(err.into()))?;
         self.shared
             .host_info
@@ -1028,6 +1064,7 @@ impl ModuleHost {
                 Self::collect_command_handler(entry)?,
                 Self::collect_view_provider(entry)?,
                 crate::artifacts::Registration::collect(entry)?,
+                secret_providers::collect(entry)?,
                 {
                     let exporter = guard("listing its exporter", || entry.module.exporter())?;
                     if exporter.is_some() != manifest.contributions.exporter.is_some() {
@@ -1050,6 +1087,7 @@ impl ModuleHost {
             commands,
             views,
             artifacts,
+            provider,
             exporter,
         ) = match contributions {
             Ok(contributions) => contributions,
@@ -1099,6 +1137,7 @@ impl ModuleHost {
             step_map.insert(step_type.uses().to_owned(), step_type);
         }
         *lock(&entry.running) = Some(Running {
+            _provider: provider.clone(),
             artifacts,
             exporter,
             settings,
@@ -1109,6 +1148,12 @@ impl ModuleHost {
         // Keep all three contribution maps locked until the registry also
         // exposes the entry. Publishing performs no module calls.
         publish();
+        drop((map, source_map, step_map));
+        if let Some(provider) = provider {
+            self.secret_providers
+                .register(entry, &provider, self.shared.redactors.clone());
+            self.shared.notifications.secret_providers_changed();
+        }
         Ok(())
     }
 
@@ -1644,6 +1689,9 @@ impl ModuleHost {
         };
         // Both the trace route and an artifact reader can run cancellation
         // hooks. Release the registration locks first.
+        if self.secret_providers.withdraw(id.as_str()) {
+            self.shared.notifications.secret_providers_changed();
+        }
         self.telemetry.remove(id.as_str());
         drop(retired);
         if let Err(err) =
@@ -1683,6 +1731,7 @@ impl ModuleHost {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.stop_secret_providers();
         self.stop_artifact_delivery();
         self.telemetry.shutdown();
         self.quit.cancel();
@@ -1729,6 +1778,9 @@ impl ModuleHost {
 
     fn pane(&self, module: &str) -> Result<Pane, HostError> {
         let entry = self.entry(module)?;
+        // A settings action can carry a private credential. Recheck
+        // approval before handing the request to this connection.
+        entry.ctx.gate.active().map_err(ModuleError::denied)?;
         let running = lock(&entry.running);
         let Some(running) = running.as_ref() else {
             return Err(HostError::ModuleOff {
@@ -1874,6 +1926,9 @@ impl ModuleHost {
             && self.telemetry.retire_exporter(module);
         self.invalidate_artifact_access(module);
         let result = self.save_settings_fields(id, SettingsScope::Global, &schema, stored, own);
+        if result.is_ok() {
+            self.secret_accounts_changed(module);
+        }
         // Editing the archive must not silently turn off ordinary tracing.
         // Restoration requires the same explicitly approved trace recipient.
         if restore {
@@ -1910,6 +1965,44 @@ impl ModuleHost {
         values: &SettingsMap,
     ) -> Result<SettingActionOutcome, HostError> {
         let pane = self.pane(module)?;
+        if self
+            .entry(module)?
+            .manifest
+            .contributions
+            .secret_provider
+            .is_some()
+        {
+            let schema = self.module_settings_schema(module)?;
+            let selected = || {
+                self.module_settings(module)
+                    .is_ok_and(|saved| schema.resolve(&saved) == *values)
+                    && self
+                        .pane(module)
+                        .is_ok_and(|p| Arc::ptr_eq(&pane.handler, &p.handler))
+            };
+            let offered = schema.items().any(|item| {
+                matches!(item, factory_module_api::settings::SettingsItem::Action(action)
+                    if action.id == action_id && action.private_input.is_none()
+                    && SettingsSchema::is_visible(item, values))
+            });
+            if !offered || !selected() {
+                return Err(ModuleError::Cancelled.into());
+            }
+            let result = self.call("running a settings action", || {
+                pane.handler
+                    .invoke_setting_action(&pane.ctx, action_id, values)
+            });
+            self.secret_accounts_changed(module);
+            if !selected() {
+                return Err(ModuleError::Cancelled.into());
+            }
+            return result.map_err(|_| {
+                ModuleError::other(
+                    "Could not complete the secret store action. Check the account and try again.",
+                )
+                .into()
+            });
+        }
         self.call("running a settings action", || {
             pane.handler
                 .invoke_setting_action(&pane.ctx, action_id, values)

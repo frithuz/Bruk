@@ -109,6 +109,11 @@ pub trait SettingsBackend: Send + Sync {
         Ok(false)
     }
 
+    /// Which modules have a current selection of this secret in any scope.
+    fn secret_recipients(&self, _reference: &str) -> Result<Vec<String>, StorageError> {
+        Ok(Vec::new())
+    }
+
     /// Drop selections of a deleted secret, including in hosts without a database cascade.
     fn forget_deleted_secret(&self, _reference: &str) -> Result<(), StorageError> {
         Err(StorageError::Denied {
@@ -503,6 +508,14 @@ impl SettingsBackend for SqliteSettings {
         })
     }
 
+    fn secret_recipients(&self, reference: &str) -> Result<Vec<String>, StorageError> {
+        self.with_conn(|conn| {
+            conn.prepare("SELECT DISTINCT module_id FROM module_secret_picks WHERE secret_id = ?1 ORDER BY module_id")
+            .and_then(|mut stmt| stmt.query_map([reference], |row| row.get(0))?.collect())
+            .map_err(db_error)
+        })
+    }
+
     fn forget_deleted_secret(&self, reference: &str) -> Result<(), StorageError> {
         self.with_conn(|conn| {
             conn.execute(
@@ -738,6 +751,16 @@ impl SettingsBackend for MemorySettings {
             }))
     }
 
+    fn secret_recipients(&self, reference: &str) -> Result<Vec<String>, StorageError> {
+        Ok(lock(&self.picks)
+            .iter()
+            .filter(|(_, secret)| *secret == reference)
+            .map(|((module, _, _), _)| module.to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect())
+    }
+
     fn forget_deleted_secret(&self, reference: &str) -> Result<(), StorageError> {
         lock(&self.picks).retain(|_, secret| secret != reference);
         Ok(())
@@ -911,6 +934,10 @@ mod tests {
             pick(Project(7), "second", Some("two"));
             pick(Project(7), "api-key", None);
             assert!(allowed(Project(7), "two"));
+            assert_eq!(store.secret_recipients("two").unwrap(), [id.to_string()]);
+            store.forget_deleted_secret("two").unwrap();
+            assert!(store.secret_recipients("two").unwrap().is_empty());
+            assert!(!allowed(Project(7), "two"));
             pick(Project(7), "second", None);
             assert!(!allowed(Project(7), "two"));
             assert!(allowed(Global, "app"));

@@ -26,6 +26,9 @@ pub trait NotificationSink: Send + Sync {
 
     /// The Inbox › Setup items changed.
     fn setup_items_changed(&self) {}
+
+    /// Re-discover stores on a worker after a registration or account change.
+    fn secret_providers_changed(&self) {}
 }
 
 /// A problem a module asked people to fix, shown in Inbox › Setup until the module clears it.
@@ -60,6 +63,12 @@ impl NotificationCenter {
             .sink
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
+    }
+
+    pub(crate) fn secret_providers_changed(&self) {
+        if let Some(sink) = self.sink() {
+            sink.secret_providers_changed();
+        }
     }
 
     fn sink(&self) -> Option<Arc<dyn NotificationSink>> {

@@ -188,7 +188,7 @@ impl SecretsService for HostSecretsService {
             log::warn!(target: "bruk::secrets", "picked_secret.missing module={}", self.module_id);
             return Ok(None);
         };
-        // A Keychain prompt or secret manager may have blocked while the user replaced the pick.
+        // A secret provider may have blocked while the user replaced the pick.
         self.check_pick(reference)?;
         self.redactors.module_values.add("picked", &value);
         Ok(Some(SecretString::new(value.expose_secret())))
@@ -357,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pick_cleared_while_the_manager_was_reading_returns_no_secret() {
+    fn a_pick_cleared_while_the_provider_was_reading_returns_no_secret() {
         use SettingsScope::Global;
         struct ClearOnResolve(Arc<MemorySettings>, ModuleId);
         impl PickedSecrets for ClearOnResolve {

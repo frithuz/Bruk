@@ -149,6 +149,7 @@ impl ModuleHostSlot {
         if let HostState::Ready(host) = std::mem::replace(&mut state.host, HostState::Starting) {
             state.replacing = Some(host.clone());
             drop(state);
+            host.stop_secret_providers();
             host.stop_artifact_delivery();
             host.telemetry.stop_delivery();
         }

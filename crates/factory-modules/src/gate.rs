@@ -288,6 +288,14 @@ impl<T: SecretsService> SecretsService for Gated<T> {
     }
 
     fn get_picked(&self, reference: &str) -> Result<Option<SecretString>, ModuleError> {
+        // A provider may keep its own sign-in under the Secrets grant.
+        // A pick could route straight back into this provider, including
+        // through a context it retained before the current invocation.
+        if self.gate.manifest.contributions.secret_provider.is_some() {
+            return Err(ModuleError::denied(
+                "A secret provider cannot read picker selections.",
+            ));
+        }
         let check = || {
             self.gate
                 .check(CapabilityRequest::Secrets)
@@ -355,7 +363,10 @@ impl<T: UiRefreshService> UiRefreshService for Gated<T> {
 
 impl<T: LogService> LogService for Gated<T> {
     fn log(&self, level: LogLevel, target: &str, message: &str) {
-        if self.gate.active().is_ok() {
+        // A provider may log a query or a short value before Bruk has
+        // seen it. Never forward provider-controlled diagnostic strings.
+        if self.gate.active().is_ok() && self.gate.manifest.contributions.secret_provider.is_none()
+        {
             self.inner.log(level, target, message);
         }
     }

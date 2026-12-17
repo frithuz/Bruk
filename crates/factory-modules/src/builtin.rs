@@ -24,6 +24,8 @@ pub fn builtin_modules() -> Vec<Arc<dyn Module>> {
 
 /// Known IDs for inspecting saved enablement without constructing modules.
 pub const BUILTIN_MODULE_IDS: &[&str] = &[
+    // Supplied at host startup, once the profile namespace is known.
+    factory_secrets::KEYCHAIN_MODULE,
     factory_module_claude::MODULE_ID,
     factory_module_codex::MODULE_ID,
     factory_module_antigravity::MODULE_ID,
@@ -37,9 +39,12 @@ pub const BUILTIN_MODULE_IDS: &[&str] = &[
 #[test]
 fn shipped_ids_match_manifests() {
     assert_eq!(
-        builtin_modules()
-            .iter()
-            .map(|m| m.manifest().id.to_string())
+        std::iter::once(factory_secrets::KEYCHAIN_MODULE.to_owned())
+            .chain(
+                builtin_modules()
+                    .iter()
+                    .map(|m| m.manifest().id.to_string())
+            )
             .collect::<Vec<_>>(),
         BUILTIN_MODULE_IDS
     );

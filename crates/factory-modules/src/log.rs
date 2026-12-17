@@ -81,8 +81,16 @@ impl ActiveRedactors {
                     }
                 }
                 serde_json::Value::Object(map) => {
+                    // A private action's schema carries a prompt label. The
+                    // submission itself never travels through this renderer.
+                    let action = map.get("item").and_then(|v| v.as_str()) == Some("action");
                     for (key, item) in map.iter_mut() {
-                        if key != "kind" && key != "type" && key != "state" {
+                        if !item.is_null()
+                            && factory_secrets::is_secret_field(key)
+                            && !(action && key == "private_input")
+                        {
+                            *item = serde_json::Value::String("[secret:internal]".into());
+                        } else if key != "kind" && key != "type" && key != "state" {
                             walk(redactors, item);
                         }
                     }
@@ -299,4 +307,15 @@ mod tests {
             "bruk::module::bruk.codex"
         );
     }
+}
+
+#[test]
+fn structured_credentials_are_masked_before_the_first_read() {
+    let redactors = ActiveRedactors::new();
+    let event = serde_json::json!({"github_token":"embedded-t","slots":[{"password":"d"},{"secret_value":42}],"input_tokens":1});
+    let safe = redactors.try_redact_value(&event).unwrap();
+    assert_eq!(safe["github_token"], "[secret:internal]");
+    assert_eq!(safe["slots"][0]["password"], "[secret:internal]");
+    assert_eq!(safe["slots"][1]["secret_value"], "[secret:internal]");
+    assert_eq!(safe["input_tokens"], 1);
 }
