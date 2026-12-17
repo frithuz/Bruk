@@ -161,6 +161,13 @@ impl Vault {
         id: &str,
         change: impl FnOnce(&mut Value) -> Reply<MutationStatus>,
     ) -> Reply<MutationStatus> {
+        // Include refused and repeated calls so a replay cannot evade an assertion.
+        let op = match kind {
+            MutationKind::Create => "create",
+            MutationKind::Replace => "replace",
+            MutationKind::Delete => "delete",
+        };
+        self.count(op, store, id)?;
         if store != "work" {
             return Err(ProviderError::Denied);
         }
@@ -170,12 +177,6 @@ impl Vault {
         if !state["operations"][id].is_null() {
             return Err(ProviderError::UnknownOutcome);
         }
-        let op = match kind {
-            MutationKind::Create => "create",
-            MutationKind::Replace => "replace",
-            MutationKind::Delete => "delete",
-        };
-        self.count(op, store, id)?;
         let outcome = if self.flag("failed") {
             MutationStatus::Failed
         } else {
@@ -239,7 +240,6 @@ impl SecretProvider for Vault {
         requests: &[ReadRequest],
     ) -> Reply<Vec<ReadResult>> {
         self.check(ctx, store)?;
-        self.count("read", store, "-")?;
         let mut rows: Vec<_> = requests
             .iter()
             .rev()
@@ -248,6 +248,8 @@ impl SecretProvider for Vault {
                 result: self.value(store, &r.reference),
             })
             .collect();
+        // Observing this line guarantees that the paused read has captured its values.
+        self.count("read", store, "-")?;
         while self.flag("pause-read") {
             ctx.cancel.wait_timeout(Duration::from_millis(10));
             ctx.check()?;
@@ -369,11 +371,11 @@ impl SecretProvider for Vault {
         store: &str,
         req: &StatusRequest,
     ) -> Reply<MutationStatus> {
+        self.count("status", store, &req.operation_id)?;
         self.check(ctx, store)?;
         if self.flag("no-status") || store != "work" {
             return Err(ProviderError::Unsupported);
         }
-        self.count("status", store, &req.operation_id)?;
         let state = self.state()?;
         let op = &state["operations"][&req.operation_id];
         if op["kind"] != json!(req.kind) || self.flag("unknown") {

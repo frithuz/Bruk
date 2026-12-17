@@ -18,7 +18,8 @@ reads, mutation receipts, rejected writes, private submission and simulated
 browser sign-in. The checker answers host service calls with synthetic results.
 The example uses the module's private credential store to stand in for a vault
 when installed. Its data folder holds labels, IDs and receipts. The action log
-records only operation names, destinations and operation IDs.
+records only operation names, destinations and operation IDs. Every mutation
+and status request counts, including denied and duplicate requests.
 
 ## Try it in Bruk
 
