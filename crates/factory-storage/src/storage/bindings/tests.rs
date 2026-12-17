@@ -234,7 +234,7 @@ fn credential() -> SecretRecord {
     )
 }
 fn value() -> SecretString {
-    SecretString::from("synthetic-private-9284")
+    SecretString::from("synthetic-private-9!X4")
 }
 
 #[test]
@@ -361,7 +361,7 @@ fn pending_operations_are_checked_by_identity_once_across_reopen() {
     assert_eq!(v.writes.load(SeqCst), 3);
     assert_eq!(v.checks.load(SeqCst), 5);
     let bytes = std::fs::read(path).unwrap();
-    assert!(!bytes.windows(4).any(|s| s == b"9284"));
+    assert!(!bytes.windows(4).any(|s| s == b"9!X4"));
 }
 
 #[test]
