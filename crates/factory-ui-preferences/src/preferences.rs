@@ -201,7 +201,7 @@ fn toolbar_tab_button(tab: PreferencesTab) -> impl IntoElement {
             if is_active() {
                 palette::prefs_tab_active_bg()
             } else {
-                AdaptiveColor::TRANSPARENT
+                palette::transparent()
             }
         })
         .hover(|s| s.bg(palette::sidebar_hover_bg()))
@@ -576,7 +576,7 @@ pub(super) fn rail_tab(
             if selected() {
                 palette::nav_active_bg()
             } else {
-                AdaptiveColor::TRANSPARENT
+                palette::transparent()
             }
         })
         .hover(move |s| {
@@ -623,7 +623,7 @@ fn provider_list_row(row: ReadSignal<AgentRow>) -> impl IntoElement {
                         .justify_center()
                         .bg(move || {
                             if selected() {
-                                palette::provider_badge_selected_bg()
+                                palette::nav_active_badge_bg()
                             } else {
                                 palette::provider_badge_bg()
                             }
@@ -653,7 +653,7 @@ fn provider_list_row(row: ReadSignal<AgentRow>) -> impl IntoElement {
                                 .text_size(px(11.5))
                                 .text_color(move || {
                                     if selected() {
-                                        AdaptiveColor::new(rgba(0xFFFFFFD9), rgba(0xFFFFFFD9))
+                                        palette::nav_active_muted_fg()
                                     } else {
                                         palette::text_muted()
                                     }
@@ -1342,6 +1342,38 @@ fn software_updates_card(auto_check_updates: bool) -> impl IntoElement {
 
 // --- Appearance Tab ---------------------------------------------------------------------
 
+fn theme_picker() -> impl IntoElement {
+    dynamic(|| {
+        let mut choices = vec![nsh_base::SelectItem::new("macos", "macOS")];
+        for entry in store::module_themes() {
+            choices.push(nsh_base::SelectItem::new(
+                entry.reference,
+                format!("{} · {}", entry.theme.title, entry.module_name),
+            ));
+        }
+        factory_ui_common::controls::choice_select(
+            "Color theme",
+            "macOS (saved theme unavailable)",
+            choices,
+            || {
+                Some(
+                    store::appearance_settings()
+                        .theme
+                        .unwrap_or_else(|| "macos".into())
+                        .into(),
+                )
+            },
+        )
+        .test_id("prefs-color-theme")
+        .max_w(relative(0.52))
+        .on_change(|value: &Option<SharedString>| {
+            if let Some(id) = value {
+                store::set_theme((id.as_str() != "macos").then(|| id.to_string()));
+            }
+        })
+    })
+}
+
 fn appearance_tab() -> impl IntoElement {
     let initial = store::preferences().appearance;
     let ui_font_draft = signal(
@@ -1482,8 +1514,14 @@ fn appearance_tab() -> impl IntoElement {
                             .child(card_divider())
                             .child(setting_row(
                                 "Appearance",
-                                "Match macOS Light/Dark mode or lock to a single theme.",
+                                "Follow macOS or always use the light or dark palette.",
                                 mode_picker,
+                            ))
+                            .child(card_divider())
+                            .child(setting_row(
+                                "Color theme",
+                                "Use macOS colors and your accent, or choose a theme from an enabled module.",
+                                theme_picker(),
                             )),
                     )
                     .child(typography_card)
@@ -1728,7 +1766,7 @@ fn machine_prefs_list_row(
                 .text_size(px(11.5))
                 .text_color(move || {
                     if selected() {
-                        AdaptiveColor::new(rgba(0xFFFFFFD9), rgba(0xFFFFFFD9))
+                        palette::nav_active_muted_fg()
                     } else {
                         palette::text_muted()
                     }
@@ -3461,7 +3499,7 @@ fn reset_bruk_buttons(cancel: ElementRef, close: impl Fn() + 'static) -> impl In
                     })
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::nav_active_fg()),
+                    .text_color(palette::destructive_fg()),
                 ),
         )
 }

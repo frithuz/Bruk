@@ -138,6 +138,7 @@ nsh-engine = { version = "0.10.0", default-features = false }
 nsh-testing = { version = "0.10.0", default-features = false }
 nsh-updater = "0.10.0"
 ureq = { version = "3.5", features = ["platform-verifier"] }
+block2 = "0.6"
 objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFNumber", "CFString"] }
 objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "libc", "ps"] }

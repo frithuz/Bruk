@@ -77,6 +77,15 @@ fn checked_manifest<'de, D: serde::Deserializer<'de>>(
     if !raw.is_object() || raw.get("contributions").is_some_and(|c| !c.is_object()) {
         return Err(D::Error::custom("invalid module manifest"));
     }
+    if let Some(themes) = raw
+        .pointer("/contributions/themes")
+        .and_then(|v| v.as_array())
+        && themes.iter().any(|theme| {
+            !theme.is_object() || !theme["light"].is_object() || !theme["dark"].is_object()
+        })
+    {
+        return Err(D::Error::custom("invalid color theme declaration"));
+    }
     if let Some(groups) = raw.pointer("/contributions/definitions")
         && !registration::definition_groups(groups)
     {

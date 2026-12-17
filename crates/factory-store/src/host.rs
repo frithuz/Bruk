@@ -202,6 +202,7 @@ pub(crate) fn start_module_host() {
                 if let Ok(host) = started
                     && is_current_host(&host)
                 {
+                    crate::preferences::appearance::refresh_themes(&host.module_infos());
                     crate::agent_pages::modules_started();
                     // A different profile may have replaced the one this wait began for.
                     // Publish the built-ins before discovery or any external handshake.

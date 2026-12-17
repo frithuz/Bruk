@@ -82,6 +82,9 @@ impl FontPreference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppearanceSettings {
     pub mode: AppearanceMode,
+    /// A qualified module/theme id. No selection uses macOS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     pub compact_sidebar: bool,
     pub monospace_font_size: u8,
     #[serde(default)]
@@ -94,6 +97,7 @@ impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
             mode: AppearanceMode::System,
+            theme: None,
             compact_sidebar: false,
             monospace_font_size: 12,
             ui_font: FontPreference::Default,

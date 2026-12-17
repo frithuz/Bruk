@@ -3,7 +3,9 @@
 use factory_ui_kit::palette::*;
 use nsh_core::prelude::AdaptiveColor;
 
-fn check(foreground: AdaptiveColor, background: AdaptiveColor, minimum: f32) {
+fn check(theme: &Theme, ink: Color, fill: Color, minimum: f32) {
+    let foreground = theme.color(ink);
+    let background = theme.color(fill);
     for (mode, fg, bg) in [
         ("light", foreground.light, background.light),
         ("dark", foreground.dark, background.dark),
@@ -19,7 +21,44 @@ fn check(foreground: AdaptiveColor, background: AdaptiveColor, minimum: f32) {
 }
 
 #[test]
-fn small_text_and_keyboard_focus_remain_visible() {
+fn system_and_module_themes_support_bright_dark_and_neutral_accents() {
+    use factory_module_api::themes::{Rgb, ThemeColors, ThemeContribution};
+    let paper = ThemeContribution::new(
+        factory_module_api::ThemeId::from_static("paper"),
+        "Paper",
+        ThemeColors::new(
+            Rgb(247, 243, 236),
+            Rgb(255, 252, 246),
+            Rgb(238, 232, 222),
+            Rgb(48, 43, 36),
+        ),
+        ThemeColors::new(
+            Rgb(33, 30, 26),
+            Rgb(45, 41, 36),
+            Rgb(38, 34, 30),
+            Rgb(247, 243, 236),
+        ),
+    );
+    for provider in [None, Some(&paper)] {
+        for accent in [
+            None,
+            Some(AdaptiveColor::rgb(0x007aff, 0x0a84ff)),
+            Some(AdaptiveColor::rgb(0xffcc00, 0xffd60a)),
+            Some(AdaptiveColor::rgb(0x62ba46, 0x62ba46)),
+            Some(AdaptiveColor::rgb(0x777777, 0x757575)),
+            Some(AdaptiveColor::rgb(0xffffff, 0x000000)),
+        ] {
+            let theme = Theme::new(provider, accent);
+            if let Some(accent) = accent {
+                assert_eq!(theme.color(nav_active_bg()), accent);
+            }
+            small_text_and_keyboard_focus_remain_visible(&theme);
+            selections_and_status_messages_have_readable_labels(&theme);
+        }
+    }
+}
+
+fn small_text_and_keyboard_focus_remain_visible(theme: &Theme) {
     for surface in [
         canvas_bg(),
         header_bg(),
@@ -42,23 +81,25 @@ fn small_text_and_keyboard_focus_remain_visible() {
             accent_text(),
             link_blue(),
         ] {
-            check(ink, surface, 4.5);
+            check(theme, ink, surface, 4.5);
         }
-        check(text_subdued(), surface, 6.3);
-        check(focus_ring(), surface, 3.0);
+        check(theme, text_subdued(), surface, 6.3);
+        check(theme, focus_ring(), surface, 3.0);
     }
     for surface in [card_bg(), card_inset_bg(), control_bg(), canvas_bg()] {
-        check(field_border(), surface, 3.0);
-        check(switch_off_bg(), surface, 3.0);
+        check(theme, field_border(), surface, 3.0);
+        check(theme, switch_off_bg(), surface, 3.0);
     }
 }
 
-#[test]
-fn selections_and_status_messages_have_readable_labels() {
-    for color in [nav_active_bg(), badge_orange_bg()] {
-        check(nav_active_fg(), color, 4.5);
-    }
-    check(inbox_selected_muted_fg(), nav_active_bg(), 4.5);
+fn selections_and_status_messages_have_readable_labels(theme: &Theme) {
+    check(theme, nav_active_fg(), nav_active_bg(), 4.5);
+    check(theme, nav_active_fg(), nav_active_badge_bg(), 4.5);
+    check(theme, badge_orange_fg(), badge_orange_bg(), 4.5);
+    check(theme, destructive_fg(), destructive_text(), 4.5);
+    check(theme, run_dot_success_fg(), run_dot_success_bg(), 4.5);
+    check(theme, run_dot_running_fg(), run_dot_running_bg(), 4.5);
+    check(theme, nav_active_muted_fg(), nav_active_bg(), 4.5);
     for (ink, fill) in [
         (warning_text(), status_warning_bg()),
         (destructive_text(), status_error_bg()),
@@ -70,7 +111,7 @@ fn selections_and_status_messages_have_readable_labels() {
         (diff_add_text(), diff_add_bg()),
         (diff_del_text(), diff_del_bg()),
     ] {
-        check(ink, fill, 4.5);
-        check(ink, card_bg(), 4.5);
+        check(theme, ink, fill, 4.5);
+        check(theme, ink, card_bg(), 4.5);
     }
 }

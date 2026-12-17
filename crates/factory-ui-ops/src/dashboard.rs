@@ -180,7 +180,7 @@ fn dashboard_empty_state() -> impl IntoElement {
                     setup_action(
                         "Register a Project",
                         "Clone a repository, create one or link an existing clone.",
-                        icons::folder(palette::nav_active_fg()),
+                        icons::folder(palette::accent_text()),
                         true,
                     )
                     .test_id("dashboard-empty-register-project")
@@ -250,16 +250,6 @@ fn setup_action(
     icon: impl IntoElement,
     primary: bool,
 ) -> nsh_base::ButtonElement {
-    let foreground = if primary {
-        palette::nav_active_fg()
-    } else {
-        palette::text_primary()
-    };
-    let background = if primary {
-        palette::nav_active_bg()
-    } else {
-        palette::card_bg()
-    };
     button()
         .accessibility_label(title)
         .accessibility_hint(detail)
@@ -271,11 +261,15 @@ fn setup_action(
         .rounded(px(12.0))
         .border_1()
         .border_color(if primary {
-            background
+            palette::card_selected_border()
         } else {
             palette::border_color()
         })
-        .bg(background)
+        .bg(if primary {
+            palette::card_selected_bg()
+        } else {
+            palette::card_bg()
+        })
         .hover(|s| s.border_color(palette::card_selected_border()))
         .active(|s| s.opacity(0.85))
         .child(
@@ -294,15 +288,19 @@ fn setup_action(
                     text(title)
                         .text_size(px(15.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(foreground),
+                        .text_color(palette::text_primary()),
                 )
-                .child(text(detail).text_size(px(13.0)).text_color(if primary {
-                    foreground
-                } else {
-                    palette::text_muted()
-                })),
+                .child(
+                    text(detail)
+                        .text_size(px(13.0))
+                        .text_color(palette::text_muted()),
+                ),
         )
-        .child(icons::chevron_right(foreground))
+        .child(icons::chevron_right(if primary {
+            palette::accent_text()
+        } else {
+            palette::text_secondary()
+        }))
 }
 
 fn card() -> View {
@@ -758,7 +756,7 @@ fn tokens_table_view(snap: &DashboardSnapshot) -> impl IntoElement {
     )
 }
 
-fn comparison_bar(value: u64, max: u64, color: AdaptiveColor) -> View {
+fn comparison_bar(value: u64, max: u64, color: palette::Color) -> View {
     view().accessibility_elements_hidden(true).child(
         plot()
             .h_full()

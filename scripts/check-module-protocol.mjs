@@ -118,6 +118,15 @@ for (const [file, validate, valid] of [
 }
 
 const validatePackage = ajv.compile(json("package.schema.json"));
+const studio = json("../../examples/native-module/themes/module.json");
+check("color themes", validatePackage, studio);
+const [theme] = studio.manifest.contributions.themes;
+check("unsupported theme API", manifest, { ...studio.manifest, api_version: { major: 0, minor: 9 } }, false);
+for (const change of [{ title: " " }, { dark: {} }, { light: { ...theme.light, accent: "#xx33AA" } }]) {
+  check("invalid theme", manifest, {
+    ...studio.manifest, contributions: { themes: [{ ...theme, ...change }] },
+  }, false);
+}
 const notes = json("examples/acme.notes/module.json");
 check("package", validatePackage, notes);
 for (const entrypoint of ["", "/bin/notes", "../notes", "bin/../notes", "bin//notes", "bin\\notes", "bin/."]) {

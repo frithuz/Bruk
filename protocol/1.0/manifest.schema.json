@@ -40,8 +40,40 @@
     "then": {"properties": {"api_version": {"type": "object", "properties": {
       "major": {"const": 0}, "minor": {"type": "integer", "minimum": 8}
     }}}}
+  }, {
+    "if": {
+      "required": ["contributions"],
+      "properties": {"contributions": {"type": "object", "required": ["themes"],
+        "properties": {"themes": {"type": "array", "minItems": 1}}
+      }}
+    },
+    "then": {"properties": {"api_version": {"type": "object", "properties": {
+      "major": {"const": 0}, "minor": {"type": "integer", "minimum": 10}
+    }}}}
   }],
   "$defs": {
+    "rgb": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+    "themeColors": {
+      "type": "object", "additionalProperties": false,
+      "required": ["background", "surface", "sidebar", "foreground"],
+      "properties": {
+        "background": {"$ref": "#/$defs/rgb"},
+        "surface": {"$ref": "#/$defs/rgb"},
+        "sidebar": {"$ref": "#/$defs/rgb"},
+        "foreground": {"$ref": "#/$defs/rgb"},
+        "accent": {"anyOf": [{"$ref": "#/$defs/rgb"}, {"type": "null"}]}
+      }
+    },
+    "theme": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "title", "light", "dark"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/text", "type": "string", "maxLength": 80, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"},
+        "light": {"$ref": "#/$defs/themeColors"},
+        "dark": {"$ref": "#/$defs/themeColors"}
+      }
+    },
     "artifactCapability": {"type": "object", "properties": {"kind": {"const": "artifact_export"}}},
     "artifactExporter": {
       "type": "object", "additionalProperties": false, "required": ["version", "contents"],
@@ -125,6 +157,7 @@
       "type": "object",
       "properties": {
         "agent_providers": {"$ref": "#/$defs/ids"},
+        "themes": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/theme"}},
         "artifact_exporter": {"$ref": "#/$defs/artifactExporter"},
         "exporter": {"$ref": "#/$defs/exporter"},
         "settings_pane": {"type": "boolean"},

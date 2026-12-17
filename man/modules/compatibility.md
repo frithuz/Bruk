@@ -29,6 +29,11 @@ trait signatures, so check your implementations when rebuilding. Use constructor
 `with_*` setters for `#[non_exhaustive]` structs and a wildcard arm when matching
 non-exhaustive enums.
 
+## Module API 0.10
+
+Modules can offer [color themes](themes.md) in their manifest. Protocol 1.0 carries
+the declaration. Modules without themes can keep their existing API version.
+
 ## Module API 0.9
 
 Declare [agent account methods](agent-providers/README.md#account-lifecycle) to receive

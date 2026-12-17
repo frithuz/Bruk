@@ -1034,7 +1034,7 @@ fn run_outcome_square(outcome: RunOutcomeDot) -> impl IntoElement {
     match outcome {
         RunOutcomeDot::Succeeded => base
             .bg(palette::run_dot_success_bg())
-            .child(icons::run_dot_check(palette::nav_active_fg())),
+            .child(icons::run_dot_check(palette::run_dot_success_fg())),
         RunOutcomeDot::FailedOrStopped => base
             .bg(palette::card_bg())
             .border_1()
@@ -1042,7 +1042,7 @@ fn run_outcome_square(outcome: RunOutcomeDot) -> impl IntoElement {
             .child(icons::run_dot_cross(palette::run_dot_failed_border())),
         RunOutcomeDot::RunningOrWaiting => base
             .bg(palette::run_dot_running_bg())
-            .child(icons::run_dot_ellipsis(palette::nav_active_fg())),
+            .child(icons::run_dot_ellipsis(palette::run_dot_running_fg())),
         RunOutcomeDot::NoneYet => base
             .bg(palette::card_bg())
             .border_1()

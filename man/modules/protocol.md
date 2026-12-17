@@ -95,6 +95,7 @@ stay with their owners. Return the method's JSON success value directly.
 | [Workflow step](step-types.md) | `step_types` | `step.settings_schema`, `step.execute`, optional `step.verify` |
 | Status bar item | `statusbar_items` | Text with an optional command or view popover |
 | Command | `commands` | `command.run_command` |
+| [Color theme](themes.md) | `themes` | Light and dark palettes in the manifest. No handler or registration data. |
 | [Settings pane](settings-panes.md) | `settings_pane` | `settings.settings_schema`, `settings.validate_settings`, `settings.invoke_setting_action` |
 | Menu item | `menu_items` | Target command in View, Project, Workflow or Run |
 | [Agent definitions](definitions.md) | `definitions.agents` | Named sources in the init result |

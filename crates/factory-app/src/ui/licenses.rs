@@ -328,7 +328,7 @@ fn row(test_id: String, title: String, subtitle: String, entry: Entry) -> impl I
             if is_selected() {
                 palette::nav_active_bg()
             } else {
-                AdaptiveColor::TRANSPARENT
+                palette::transparent()
             }
         })
         .hover(move |s| {
@@ -353,7 +353,7 @@ fn row(test_id: String, title: String, subtitle: String, entry: Entry) -> impl I
         )
         .child(text(subtitle).text_size(px(11.5)).text_color(move || {
             if is_selected() {
-                AdaptiveColor::new(rgba(0xFFFFFFD9), rgba(0xFFFFFFD9))
+                palette::nav_active_muted_fg()
             } else {
                 palette::text_muted()
             }

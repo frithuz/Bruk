@@ -1,0 +1,28 @@
+{
+  "entrypoint": "bin/themes",
+  "protocol": {"major": 1, "minor": 0},
+  "features": [],
+  "required_features": [],
+  "manifest": {
+    "id": "acme.themes",
+    "name": "Studio",
+    "version": "1.2.0",
+    "api_version": {"major": 0, "minor": 10},
+    "contributions": {
+      "themes": [
+        {
+          "id": "paper",
+          "title": "Paper",
+          "light": {"background": "#F7F3EC", "surface": "#FFFCF6", "sidebar": "#EEE8DE", "foreground": "#302B24"},
+          "dark": {"background": "#211E1A", "surface": "#2D2924", "sidebar": "#26221E", "foreground": "#F7F3EC"}
+        },
+        {
+          "id": "indigo",
+          "title": "Indigo",
+          "light": {"background": "#F5F6FF", "surface": "#FFFFFF", "sidebar": "#ECEEFA", "foreground": "#202040", "accent": "#5147CB"},
+          "dark": {"background": "#171827", "surface": "#24263A", "sidebar": "#1D1F31", "foreground": "#F4F3FF", "accent": "#ACA5FF"}
+        }
+      ]
+    }
+  }
+}

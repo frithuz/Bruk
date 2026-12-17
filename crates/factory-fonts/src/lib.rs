@@ -158,11 +158,6 @@ pub fn with_embedded_fonts(mut root: Root) -> Root {
     root
 }
 
-/// Applies the active font tokens for `appearance` to the running Native Shell surface.
-pub fn apply_font_tokens(appearance: &AppearanceSettings) {
-    set_tokens(tokens_for_appearance(appearance));
-}
-
 /// Normalizes a family name picked in the macOS Fonts panel into a [`FontPreference`].
 pub fn normalize_picked_font(target: FontPickerTarget, family: &str) -> FontPreference {
     let trimmed = family.trim();

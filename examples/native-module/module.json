@@ -7,7 +7,7 @@
     "id": "acme.notes",
     "name": "Notes",
     "version": "1.2.0",
-    "api_version": {"major": 0, "minor": 9},
+    "api_version": {"major": 0, "minor": 10},
     "contributions": {"settings_pane": true},
     "capabilities": [{"kind": "settings"}]
   }

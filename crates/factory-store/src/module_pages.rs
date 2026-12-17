@@ -117,6 +117,7 @@ fn page_signal() -> Signal<Pages> {
 /// Forgets Settings › Modules as it was read, for a reset.
 pub(crate) fn forget_everything() {
     crate::telemetry::clear();
+    crate::preferences::appearance::refresh_themes(&[]);
     page_signal().update(|pages| {
         if let Some(cancel) = pages.install.take() {
             cancel.cancel();
@@ -263,6 +264,7 @@ fn refresh_list(host: &ModuleHost, opening: bool) {
         return;
     }
     let modules = host.module_infos();
+    crate::preferences::appearance::refresh_themes(&modules);
     let changed = |id: &str| changes.iter().any(|p| p.package.id().as_str() == id);
     let failures = host
         .failures()

@@ -29,7 +29,7 @@ def build(name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_parent", type=Path)
-    parser.add_argument("--example", choices=["greeting", "relay", "archive"], default="greeting")
+    parser.add_argument("--example", choices=["greeting", "relay", "archive", "themes"], default="greeting")
     args = parser.parse_args()
     name = args.example
     source_dir = ROOT / name

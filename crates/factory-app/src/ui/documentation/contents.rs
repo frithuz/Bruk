@@ -164,7 +164,7 @@ pub(super) fn contents() -> impl IntoElement {
                                     if active.get() {
                                         palette::nav_active_bg()
                                     } else {
-                                        AdaptiveColor::TRANSPARENT
+                                        palette::transparent()
                                     }
                                 })
                                 .hover(move |s| {

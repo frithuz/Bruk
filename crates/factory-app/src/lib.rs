@@ -193,6 +193,21 @@ fn AppWithDb(props: AppWithDbProps) -> impl IntoElement {
 /// outlives the windows, so what has to last until Bruk has quit is registered here rather than in
 /// the main window's content.
 fn app_surface() -> impl IntoElement {
+    // Native Shell tracks the AppKit accent in both appearances. Keep the saved
+    // selection while its module is starting, disabled or unavailable.
+    let appearance = computed(store::appearance_settings);
+    let provider = computed(move || {
+        let selected = appearance.get().theme?;
+        store::module_themes()
+            .into_iter()
+            .find(|entry| entry.reference == selected)
+            .map(|entry| entry.theme)
+    });
+    effect(move || {
+        let theme = ui::palette::Theme::new(provider.get().as_ref(), accent_color());
+        theme.apply(tokens_for_appearance(&appearance.get()));
+    });
+
     {
         let _span = boot_log::span("boot.ui.install_menu");
         menu::install_application_menu();

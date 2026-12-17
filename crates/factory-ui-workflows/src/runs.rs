@@ -566,14 +566,14 @@ fn page_item(state: &PaginationItemState) -> AnyElement {
         .border_color(if current {
             palette::nav_active_bg()
         } else if ellipsis {
-            AdaptiveColor::TRANSPARENT
+            palette::transparent()
         } else {
             palette::border_color()
         })
         .bg(if current {
             palette::nav_active_bg()
         } else if ellipsis {
-            AdaptiveColor::TRANSPARENT
+            palette::transparent()
         } else {
             palette::control_bg()
         })

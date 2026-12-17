@@ -176,6 +176,11 @@ id_type! {
 }
 
 id_type! {
+    /// Identifies a theme within a module. Bruk stores it as `<module id>/<theme id>`.
+    ThemeId
+}
+
+id_type! {
     /// Identifies a command (`command`) within its module, such as `sync-status`. Bruk names it
     /// `<module id>/<command id>` ([`command_ref`](crate::commands::command_ref)), so two
     /// modules may use the same id.

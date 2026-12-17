@@ -406,7 +406,7 @@ fn destructive_button(label: String, on_press: impl Fn() + 'static) -> nsh_base:
 }
 
 /// The text color of a tone, for values, figures and rows.
-fn tone_text(tone: Tone) -> AdaptiveColor {
+fn tone_text(tone: Tone) -> palette::Color {
     match tone {
         Tone::Success => palette::success_text(),
         Tone::Warning => palette::warning_text(),
@@ -506,7 +506,7 @@ fn metrics_row(metrics: &Metrics) -> AnyElement {
 /// hashes, ids) have no place to break and whose ends matter. Cell labels preserve the complete text and its header.
 fn table_view(table: &Table) -> AnyElement {
     let cell =
-        |content: String, align: ColumnAlign, monospace: bool, color: AdaptiveColor, bold| {
+        |content: String, align: ColumnAlign, monospace: bool, color: palette::Color, bold| {
             let mut shown = text(content).text_size(px(12.0)).text_color(color);
             shown = if monospace {
                 shown.shrink_and_truncate_middle().app_class("font-mono")

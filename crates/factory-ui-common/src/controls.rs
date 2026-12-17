@@ -79,7 +79,7 @@ pub fn form_sheet(
 /// independent of moving the selection, including when using arrow keys.
 pub fn data_table(label: impl Into<SharedString>) -> nsh_base::DataTableElement {
     use nsh_base::{DataTableStyles, text_view::PartStyle};
-    let background = |color: AdaptiveColor| PartStyle(StyleRefinement::default().bg(color).into());
+    let background = |color: palette::Color| PartStyle(StyleRefinement::default().bg(color).into());
     let mut styles = DataTableStyles::default();
     styles.header = Some(background(palette::table_header_bg()));
     styles.row_hover = Some(background(palette::subtle_surface_bg()));
@@ -99,8 +99,8 @@ pub fn data_table(label: impl Into<SharedString>) -> nsh_base::DataTableElement 
 pub fn activity_progress(
     label: String,
     fraction: Option<f64>,
-    track: AdaptiveColor,
-    fill: AdaptiveColor,
+    track: palette::Color,
+    fill: palette::Color,
 ) -> nsh_base::ProgressElement {
     nsh_base::progress()
         .accessibility_label(label)
@@ -266,7 +266,11 @@ pub fn switch(label: String, on: bool, on_toggle: impl Fn() + 'static) -> nsh_ba
         .thumb_style(move |s| {
             s.size(px(20.0))
                 .rounded_full()
-                .bg(palette::nav_active_fg())
+                .bg(if on {
+                    palette::nav_active_fg()
+                } else {
+                    palette::switch_off_fg()
+                })
                 .ml(if on { px(16.0) } else { px(0.0) })
         })
         .active(|s| s.opacity(0.85))

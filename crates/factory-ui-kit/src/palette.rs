@@ -1,405 +1,379 @@
-//! Adaptive colors for Bruk's light and dark appearances.
+//! Named color roles. A role binds to its surface's theme when a control uses it,
+//! so existing controls follow theme changes without remounting the view.
 
+mod system;
+
+use factory_module_api::themes::{Rgb, ThemeColors, ThemeContribution};
 use factory_types::ProjectColor;
-use nsh_core::prelude::{AdaptiveColor, rgb, rgba};
+use nsh_core::{element::Tokens, prelude::*};
 
-pub fn canvas_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF6F8F7), rgb(0x101615))
-}
+use system::System;
 
-pub fn header_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFCFDFC), rgb(0x171F1D))
-}
+/// A deferred color, including when passed through a helper or captured by a style.
+#[derive(Clone, Copy)]
+pub struct Color(fn(&Palette) -> Hsla);
 
-pub fn sidebar_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xEAF0ED), rgb(0x141D1B))
-}
-
-pub fn sidebar_hover_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xDCE7E2), rgb(0x25332F))
-}
-
-pub fn card_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFFFFFF), rgb(0x1A2321))
-}
-
-pub fn card_inset_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF8FAF9), rgb(0x1F2A27))
-}
-
-pub fn subtle_surface_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xEEF3F1), rgb(0x23302C))
-}
-
-pub fn segmented_track_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xE4EBE8), rgb(0x283430))
-}
-
-pub fn control_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFFFFFF), rgb(0x202B28))
-}
-
-/// Use for fields whose outline is needed to locate the control.
-pub fn field_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x75867F), rgb(0x81958E))
-}
-
-/// Active icons and text on neutral surfaces, including selected settings tabs.
-pub fn accent_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x105D47), rgb(0x85DEC0))
-}
-
-pub fn border_color() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xD3DEDA), rgb(0x354440))
-}
-
-pub fn divider_color() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xE3EAE7), rgb(0x2E3B37))
-}
-
-pub fn gridline_color() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xDFE7E4), rgb(0x34423E))
-}
-
-pub fn text_primary() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x14251F), rgb(0xF3F8F6))
-}
-
-pub fn text_secondary() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x30473F), rgb(0xD4E1DC))
-}
-
-pub fn text_muted() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x50645C), rgb(0xADBFBA))
-}
-
-/// Secondary text that must stay readable at small sizes: at least 6.3:1 on every surface
-/// the chat context panel uses (panel, card, table header, badge, hover), in both modes.
-pub fn text_subdued() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x364E45), rgb(0xC0D0CB))
-}
-
-pub fn nav_active_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x125E4B), rgb(0x116C57))
-}
-
-pub fn nav_active_fg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFFFFFF), rgb(0xFFFFFF))
-}
-
-pub fn badge_orange_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xB74718), rgb(0xBD4618))
-}
-
-pub fn warning_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x9D421A), rgb(0xFFAE7D))
-}
-
-pub fn warning_icon() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xB87314), rgb(0xE5A03B))
-}
-
-pub fn success_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x086745), rgb(0x67DEA9))
-}
-
-pub fn provider_bar_fill() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x6A7F77), rgb(0x839A91))
-}
-
-pub fn rank_badge_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xEAF0ED), rgb(0x2B3834))
-}
-
-pub fn prefs_tab_active_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xDDEAE4), rgb(0x253C34))
-}
-
-pub fn provider_badge_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xECEEF2), rgb(0x282D37))
-}
-
-pub fn provider_badge_selected_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgba(0xFFFFFF2E), rgba(0xFFFFFF2E))
-}
-
-pub fn destructive_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xB52322), rgb(0xFF918B))
-}
-
-pub fn switch_off_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x727E79), rgb(0x76837E))
-}
-
-pub fn intake_banner_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xECF3FC), rgb(0x162235))
-}
-
-pub fn intake_banner_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xDCE8F8), rgb(0x233856))
-}
-
-pub fn lane_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xEAF0ED), rgb(0x141D1B))
-}
-
-pub fn card_selected_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xE4F3ED), rgb(0x16372E))
-}
-
-pub fn card_selected_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x1D725B), rgb(0x64C6AC))
-}
-
-pub fn link_blue() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x0D54AD), rgb(0x83BEFF))
-}
-
-pub fn tag_pill_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF4F5F7), rgb(0x252A34))
-}
-
-pub fn review_amber() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x805500), rgb(0xF0BF5A))
-}
-
-pub fn queue_badge_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xE5E7EB), rgb(0x2A2F3A))
-}
-
-pub fn status_running_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xE7F1FD), rgb(0x182A45))
-}
-
-pub fn status_success_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xE6F6EF), rgb(0x132E24))
-}
-
-pub fn status_warning_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFEF3E2), rgb(0x312412))
-}
-
-pub fn status_error_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFDECEC), rgb(0x35191A))
-}
-
-pub fn attempt_banner_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFDF3E7), rgb(0x2E2215))
-}
-
-pub fn attempt_banner_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF4DEC0), rgb(0x4A351E))
-}
-
-pub fn attempt_banner_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x9A5B13), rgb(0xF0B05C))
-}
-
-pub fn callout_amber_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFEF7EB), rgb(0x2B2316))
-}
-
-pub fn callout_amber_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF3E0BE), rgb(0x46381F))
-}
-
-pub fn diff_add_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xECFDF3), rgb(0x122A1F))
-}
-
-pub fn diff_add_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x117A4B), rgb(0x4ADE80))
-}
-
-pub fn diff_del_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFEF2F2), rgb(0x331819))
-}
-
-pub fn diff_del_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xC82829), rgb(0xF87171))
-}
-
-pub fn provider_dot_green() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x16A34A), rgb(0x34D399))
-}
-
-pub fn run_dot_success_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x189A57), rgb(0x22B56B))
-}
-
-pub fn run_dot_running_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x1266D6), rgb(0x2574E8))
-}
-
-pub fn run_dot_failed_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xC83A32), rgb(0xF87171))
-}
-
-pub fn run_dot_empty_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xD4D7DD), rgb(0x3A404D))
-}
-
-pub fn workflow_now_amber() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xA94B09), rgb(0xF7A157))
-}
-
-pub fn editor_unsaved_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFEF3E2), rgb(0x302313))
-}
-
-pub fn editor_unsaved_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xE8C088), rgb(0x7A5321))
-}
-
-pub fn editor_unsaved_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x924809), rgb(0xFFB966))
-}
-
-pub fn editor_loop_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xEEF5FE), rgb(0x132238))
-}
-
-pub fn editor_loop_divider() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xD3E3FA), rgb(0x213A5E))
-}
-
-pub fn editor_loop_pill_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xDCEBFC), rgb(0x193458))
-}
-
-pub fn editor_fallback_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFEF7EB), rgb(0x231D15))
-}
-
-pub fn editor_fallback_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xDFB775), rgb(0x8C6429))
-}
-
-pub fn editor_connector_color() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xCBD2DC), rgb(0x3B4250))
-}
-
-pub fn editor_palette_badge_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xECEDF1), rgb(0x272C35))
-}
-
-pub fn machine_badge_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xEFF1F5), rgb(0x272C35))
-}
-
-pub fn machine_badge_selected_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF6FAFF), rgb(0x213452))
-}
-
-pub fn banner_info_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x7AB2EE), rgb(0x2E5C93))
-}
-
-pub fn pill_warning_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFEF8EE), rgb(0x312412))
-}
-
-pub fn pill_warning_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xB88948), rgb(0x8C6429))
-}
-
-pub fn pill_warning_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x8F5B12), rgb(0xF0B05C))
-}
-
-pub fn pill_error_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFDF2F2), rgb(0x35191A))
-}
-
-pub fn pill_error_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xC95B55), rgb(0x9E3D39))
-}
-
-pub fn pill_error_text() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xB82E26), rgb(0xF87171))
-}
-
-pub fn table_header_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xF4F7F6), rgb(0x1F2A27))
-}
-
-pub fn popover_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFFFFFF), rgb(0x1F2A27))
-}
-
-pub fn popover_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xCCD9D3), rgb(0x42554E))
-}
-
-pub fn menubar_overdue_dot() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xA6520B), rgb(0xE8843C))
-}
-
-pub fn menubar_fresh_dot() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x1668D6), rgb(0x4C9AFF))
-}
-
-pub fn inbox_selected_muted_fg() -> AdaptiveColor {
-    AdaptiveColor::new(rgba(0xFFFFFFD9), rgba(0xFFFFFFD9))
-}
-
-pub fn inbox_selected_pill_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgba(0xFFFFFF1A), rgba(0xFFFFFF1A))
-}
-
-pub fn inbox_selected_pill_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgba(0xFFFFFF5C), rgba(0xFFFFFF5C))
-}
-
-pub fn inbox_rule_box_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xFAFAFC), rgb(0x171A21))
-}
-
-pub fn inbox_rule_box_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xD4D8DF), rgb(0x343A47))
-}
-
-pub fn inbox_keycap_bg() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xEFEFF2), rgb(0x262B35))
-}
-
-pub fn inbox_keycap_border() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0xDCDFE5), rgb(0x383E4C))
-}
-
-pub fn project_color(color: ProjectColor) -> AdaptiveColor {
-    match color {
-        ProjectColor::Blue => AdaptiveColor::new(rgb(0x2071E8), rgb(0x3B82F6)),
-        ProjectColor::Orange => AdaptiveColor::new(rgb(0xE35B2B), rgb(0xF07040)),
-        ProjectColor::Green => AdaptiveColor::new(rgb(0x12A373), rgb(0x22B986)),
-        ProjectColor::Purple => AdaptiveColor::new(rgb(0x7C5CFC), rgb(0x9378FF)),
-        ProjectColor::Teal => AdaptiveColor::new(rgb(0x0D9488), rgb(0x2DD4BF)),
-        ProjectColor::Rose => AdaptiveColor::new(rgb(0xE11D48), rgb(0xFB7185)),
+impl From<Color> for AdaptiveColor {
+    fn from(role: Color) -> Self {
+        global::<Theme>().with(|theme| theme.color(role))
     }
 }
 
-/// The color of a context-window slice's icon (see [`crate::icons::ContextSlice`]).
-pub fn context_slice_color(slice: crate::icons::ContextSlice) -> AdaptiveColor {
+impl IntoReactive<AdaptiveColor> for Color {
+    fn into_reactive(self) -> Reactive<AdaptiveColor> {
+        (move || AdaptiveColor::from(self)).into_reactive()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Theme {
+    light: Palette,
+    dark: Palette,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
+impl Theme {
+    /// A module can override the system accent independently in each appearance.
+    pub fn new(provider: Option<&ThemeContribution>, accent: Option<AdaptiveColor>) -> Self {
+        Self {
+            light: Palette::new(false, provider.map(|t| &t.light), accent.map(|c| c.light)),
+            dark: Palette::new(true, provider.map(|t| &t.dark), accent.map(|c| c.dark)),
+        }
+    }
+
+    pub fn color(&self, Color(resolve): Color) -> AdaptiveColor {
+        AdaptiveColor::new(resolve(&self.light), resolve(&self.dark))
+    }
+
+    /// Keep NSH's class-based styles (menus, popovers and native controls) in sync
+    /// with the colors used directly by Bruk's views, preserving the chosen fonts.
+    pub fn apply(self, mut tokens: Tokens) {
+        for (name, role) in [
+            ("background", canvas_bg()),
+            ("foreground", text_primary()),
+            ("card", card_bg()),
+            ("card-foreground", text_primary()),
+            ("popover", popover_bg()),
+            ("popover-foreground", text_primary()),
+            ("primary", nav_active_bg()),
+            ("primary-foreground", nav_active_fg()),
+            ("secondary", subtle_surface_bg()),
+            ("secondary-foreground", text_secondary()),
+            ("muted", subtle_surface_bg()),
+            ("muted-foreground", text_muted()),
+            ("accent", card_selected_bg()),
+            ("accent-foreground", accent_text()),
+            ("destructive", destructive_text()),
+            ("border", border_color()),
+            ("input", field_border()),
+            ("ring", focus_ring()),
+            ("sidebar", sidebar_bg()),
+            ("sidebar-foreground", text_primary()),
+            ("sidebar-primary", nav_active_bg()),
+            ("sidebar-primary-foreground", nav_active_fg()),
+            ("sidebar-accent", card_selected_bg()),
+            ("sidebar-accent-foreground", accent_text()),
+            ("sidebar-border", border_color()),
+            ("sidebar-ring", focus_ring()),
+        ] {
+            tokens.set_color(name, self.color(role));
+        }
+        let active = global::<Theme>();
+        if active.with_untracked(|current| current != &self) {
+            active.set(self);
+        }
+        nsh_core::element::set_tokens(tokens);
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Palette {
+    canvas: Hsla,
+    surface: Hsla,
+    sidebar: Hsla,
+    inset: Hsla,
+    subtle: Hsla,
+    hover: Hsla,
+    track: Hsla,
+    border: Hsla,
+    divider: Hsla,
+    field: Hsla,
+    primary: Hsla,
+    secondary: Hsla,
+    muted: Hsla,
+    subdued: Hsla,
+    accent: Hsla,
+    accent_text: Hsla,
+    accent_muted: Hsla,
+    accent_badge: Hsla,
+    focus: Hsla,
+    selected: Hsla,
+    link: Hsla,
+    warning: Hsla,
+    success: Hsla,
+    error: Hsla,
+    blue: Hsla,
+    orange: Hsla,
+    green: Hsla,
+    red: Hsla,
+    purple: Hsla,
+    teal: Hsla,
+    pink: Hsla,
+    yellow: Hsla,
+    cyan: Hsla,
+}
+
+fn color(Rgb(r, g, b): Rgb) -> Hsla {
+    rgb(u32::from_be_bytes([0, r, g, b])).into()
+}
+
+/// Keep the original hue as far as possible, moving toward the more legible
+/// endpoint only when necessary. A bright accent can work as a fill but fail as text.
+fn legible(ink: Hsla, background: Hsla, minimum: f32) -> Hsla {
+    if ink.contrast_ratio(background) >= minimum {
+        return ink;
+    }
+    let end = background.readable_text();
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..9 {
+        let mid = (low + high) / 2.0;
+        if ink.blend(end.opacity(mid)).contrast_ratio(background) >= minimum {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    ink.blend(end.opacity(high))
+}
+
+impl Palette {
+    fn new(dark: bool, provider: Option<&ThemeColors>, accent: Option<Hsla>) -> Self {
+        let sys = System::read(dark);
+        let (canvas, surface, sidebar, label) = if let Some(p) = provider {
+            (
+                color(p.background),
+                color(p.surface),
+                color(p.sidebar),
+                color(p.foreground),
+            )
+        } else {
+            let surface = if dark {
+                sys.control.blend(sys.fill.opacity(0.35))
+            } else {
+                sys.control
+            };
+            (sys.window, surface, sys.sidebar, sys.label)
+        };
+        let accent = provider
+            .and_then(|p| p.accent)
+            .map(color)
+            .or(accent)
+            .unwrap_or(sys.accent);
+        let inset = surface.blend(sys.fill.opacity(0.35));
+        let subtle = surface.blend(sys.fill.opacity(0.65));
+        let hover = sidebar.blend(sys.fill);
+        let track = surface.blend(sys.fill);
+        let selected = surface.blend(accent.opacity(0.14));
+        let on_accent = accent.readable_text();
+        // Find the least contrasting background for small labels, including
+        // hover, selection and status fills. Do this once per theme change.
+        let ink = canvas.readable_text();
+        let worst = [
+            canvas,
+            surface,
+            sidebar,
+            hover,
+            track,
+            selected,
+            surface.blend(sys.orange.opacity(0.12)),
+            surface.blend(sys.blue.opacity(0.12)),
+            surface.blend(sys.red.opacity(0.12)),
+            surface.blend(sys.green.opacity(0.12)),
+        ]
+        .into_iter()
+        .min_by(|a, b| ink.contrast_ratio(*a).total_cmp(&ink.contrast_ratio(*b)))
+        .unwrap();
+        let text = |c| legible(c, worst, 4.55);
+        let muted = if provider.is_some() {
+            label.opacity(0.55)
+        } else {
+            sys.secondary
+        };
+        Self {
+            canvas,
+            surface,
+            sidebar,
+            inset,
+            subtle,
+            hover,
+            track,
+            border: surface.blend(sys.separator),
+            divider: surface.blend(sys.separator.opacity(0.7)),
+            field: legible(surface.blend(label.opacity(0.45)), worst, 3.05),
+            primary: legible(surface.blend(label), worst, 7.0),
+            secondary: legible(surface.blend(label.opacity(0.85)), worst, 6.4),
+            muted: text(surface.blend(muted)),
+            subdued: legible(surface.blend(label.opacity(0.72)), worst, 6.4),
+            accent,
+            selected,
+            accent_text: text(accent),
+            accent_muted: legible(accent.blend(on_accent.opacity(0.85)), accent, 4.55),
+            accent_badge: legible(accent.blend(on_accent.opacity(0.12)), on_accent, 4.55),
+            focus: legible(accent, worst, 3.05),
+            link: text(sys.blue),
+            warning: text(sys.orange),
+            success: text(sys.green),
+            error: text(sys.red),
+            blue: sys.blue,
+            orange: sys.orange,
+            green: sys.green,
+            red: sys.red,
+            purple: sys.purple,
+            teal: sys.teal,
+            pink: sys.pink,
+            cyan: sys.cyan,
+            yellow: sys.yellow,
+        }
+    }
+}
+
+// Keep the public roles semantic even where they share a color.
+macro_rules! roles {
+    ($p:ident; $($name:ident => $value:expr),* $(,)?) => {
+        $(pub fn $name() -> Color { Color(|$p| $value) })*
+    };
+}
+
+roles! { p;
+    canvas_bg => p.canvas,
+    header_bg => p.canvas,
+    sidebar_bg => p.sidebar,
+    sidebar_hover_bg => p.hover,
+    card_bg => p.surface,
+    card_inset_bg => p.inset,
+    subtle_surface_bg => p.subtle,
+    segmented_track_bg => p.track,
+    control_bg => p.surface,
+    field_border => p.field,
+    accent_text => p.accent_text,
+    border_color => p.border,
+    divider_color => p.divider,
+    gridline_color => p.border,
+    text_primary => p.primary,
+    text_secondary => p.secondary,
+    text_muted => p.muted,
+    text_subdued => p.subdued,
+    nav_active_bg => p.accent,
+    nav_active_fg => p.accent.readable_text(),
+    nav_active_muted_fg => p.accent_muted,
+    nav_active_badge_bg => p.accent_badge,
+    badge_orange_bg => p.orange,
+    badge_orange_fg => p.orange.readable_text(),
+    warning_text => p.warning,
+    warning_icon => p.warning,
+    success_text => p.success,
+    provider_bar_fill => p.field,
+    rank_badge_bg => p.subtle,
+    prefs_tab_active_bg => p.selected,
+    provider_badge_bg => p.subtle,
+    destructive_text => p.error,
+    destructive_fg => p.error.readable_text(),
+    switch_off_bg => p.field,
+    switch_off_fg => p.field.readable_text(),
+    intake_banner_bg => p.surface.blend(p.blue.opacity(0.09)),
+    intake_banner_border => p.surface.blend(p.blue.opacity(0.28)),
+    lane_bg => p.sidebar,
+    card_selected_bg => p.selected,
+    card_selected_border => p.focus,
+    link_blue => p.link,
+    tag_pill_bg => p.subtle,
+    review_amber => p.warning,
+    queue_badge_bg => p.track,
+    status_running_bg => p.surface.blend(p.blue.opacity(0.12)),
+    status_success_bg => p.surface.blend(p.green.opacity(0.12)),
+    status_warning_bg => p.surface.blend(p.orange.opacity(0.12)),
+    status_error_bg => p.surface.blend(p.red.opacity(0.12)),
+    attempt_banner_bg => p.surface.blend(p.orange.opacity(0.10)),
+    attempt_banner_border => p.surface.blend(p.orange.opacity(0.32)),
+    attempt_banner_text => p.warning,
+    callout_amber_bg => p.surface.blend(p.orange.opacity(0.08)),
+    callout_amber_border => p.surface.blend(p.orange.opacity(0.32)),
+    diff_add_bg => p.surface.blend(p.green.opacity(0.10)),
+    diff_add_text => p.success,
+    diff_del_bg => p.surface.blend(p.red.opacity(0.10)),
+    diff_del_text => p.error,
+    provider_dot_green => p.green,
+    run_dot_success_bg => p.green,
+    run_dot_success_fg => p.green.readable_text(),
+    run_dot_running_bg => p.blue,
+    run_dot_running_fg => p.blue.readable_text(),
+    run_dot_failed_border => p.red,
+    run_dot_empty_border => p.border,
+    workflow_now_amber => p.warning,
+    editor_unsaved_bg => p.surface.blend(p.orange.opacity(0.12)),
+    editor_unsaved_border => p.surface.blend(p.orange.opacity(0.40)),
+    editor_unsaved_text => p.warning,
+    editor_loop_bg => p.surface.blend(p.blue.opacity(0.08)),
+    editor_loop_divider => p.surface.blend(p.blue.opacity(0.22)),
+    editor_loop_pill_bg => p.surface.blend(p.blue.opacity(0.12)),
+    editor_fallback_bg => p.surface.blend(p.orange.opacity(0.08)),
+    editor_fallback_border => p.surface.blend(p.orange.opacity(0.42)),
+    editor_connector_color => p.border,
+    editor_palette_badge_bg => p.subtle,
+    machine_badge_bg => p.subtle,
+    machine_badge_selected_bg => p.selected,
+    banner_info_border => p.surface.blend(p.blue.opacity(0.45)),
+    pill_warning_bg => p.surface.blend(p.orange.opacity(0.12)),
+    pill_warning_border => p.surface.blend(p.orange.opacity(0.55)),
+    pill_warning_text => p.warning,
+    pill_error_bg => p.surface.blend(p.red.opacity(0.12)),
+    pill_error_border => p.surface.blend(p.red.opacity(0.55)),
+    pill_error_text => p.error,
+    table_header_bg => p.inset,
+    popover_bg => p.surface,
+    popover_border => p.border,
+    menubar_overdue_dot => p.orange,
+    menubar_fresh_dot => p.blue,
+    inbox_selected_pill_border => p.accent.readable_text().opacity(0.36),
+    inbox_rule_box_bg => p.inset,
+    inbox_rule_box_border => p.border,
+    inbox_keycap_bg => p.subtle,
+    inbox_keycap_border => p.border,
+    focus_ring => p.focus,
+}
+
+pub fn transparent() -> Color {
+    Color(|_| Hsla::transparent_black())
+}
+
+pub fn project_color(color: ProjectColor) -> Color {
+    Color(match color {
+        ProjectColor::Blue => |p| p.blue,
+        ProjectColor::Orange => |p| p.orange,
+        ProjectColor::Green => |p| p.green,
+        ProjectColor::Purple => |p| p.purple,
+        ProjectColor::Teal => |p| p.teal,
+        ProjectColor::Rose => |p| p.pink,
+    })
+}
+
+pub fn context_slice_color(slice: crate::icons::ContextSlice) -> Color {
     use crate::icons::ContextSlice;
     match slice {
-        ContextSlice::Prompt => project_color(ProjectColor::Purple),
+        ContextSlice::Prompt | ContextSlice::CacheRead => project_color(ProjectColor::Purple),
         ContextSlice::Tools => project_color(ProjectColor::Teal),
-        ContextSlice::McpTools => project_color(ProjectColor::Orange),
+        ContextSlice::McpTools | ContextSlice::CacheWrite => project_color(ProjectColor::Orange),
         ContextSlice::Agents => project_color(ProjectColor::Rose),
-        ContextSlice::Memory => project_color(ProjectColor::Green),
-        ContextSlice::Skills => AdaptiveColor::new(rgb(0xB7791F), rgb(0xF2B84B)),
-        ContextSlice::Messages => project_color(ProjectColor::Blue),
-        ContextSlice::Reply => AdaptiveColor::new(rgb(0x0891B2), rgb(0x22D3EE)),
-        ContextSlice::Other => AdaptiveColor::new(rgb(0x64748B), rgb(0x94A3B8)),
+        ContextSlice::Memory | ContextSlice::Output => project_color(ProjectColor::Green),
+        ContextSlice::Skills => Color(|p| p.yellow),
+        ContextSlice::Messages | ContextSlice::Input => project_color(ProjectColor::Blue),
+        ContextSlice::Reply => Color(|p| p.cyan),
+        ContextSlice::Other => text_muted(),
         ContextSlice::Reserve | ContextSlice::Free => text_subdued(),
-        ContextSlice::Input => project_color(ProjectColor::Blue),
-        ContextSlice::Output => project_color(ProjectColor::Green),
-        ContextSlice::CacheRead => project_color(ProjectColor::Purple),
-        ContextSlice::CacheWrite => project_color(ProjectColor::Orange),
     }
-}
-
-/// A distinct accent for focus, separate from the current selection.
-pub fn focus_ring() -> AdaptiveColor {
-    AdaptiveColor::new(rgb(0x1657BD), rgb(0x8CCBFF))
 }

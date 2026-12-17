@@ -110,6 +110,10 @@ Opening a workflow from a repository gives its modules no new credential access.
 
 ## What modules add
 
+- **Color themes** appear in **Settings › Appearance › Color theme**. The default,
+  **macOS**, uses system colors and your accent. Choose **System**, **Light** or **Dark**
+  separately for any theme. If you turn off or remove the module, Bruk uses macOS
+  until the theme returns or you choose another.
 - **Definitions.** A module's agents, composites, workflows and skills join every project's catalog
   under the module's id (`acme.review-kit/security-reviewer`) while it is on. The repository's own
   definitions and its definition packs always win over them (`Project > definition packs > installed

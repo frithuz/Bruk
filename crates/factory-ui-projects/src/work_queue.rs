@@ -1882,7 +1882,7 @@ impl MarkdownPlugin for LineBreaks {
 fn metadata_row(
     label: &'static str,
     value: String,
-    value_color: AdaptiveColor,
+    value_color: palette::Color,
 ) -> impl IntoElement {
     label_value_row(label, text(value)).value_color(value_color)
 }

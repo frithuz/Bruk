@@ -1976,8 +1976,11 @@ dependencies = [
 name = "factory-ui-kit"
 version = "0.0.0"
 dependencies = [
+ "block2",
+ "factory-module-api",
  "factory-types",
  "nsh-core",
+ "objc2-app-kit",
 ]
 
 [[package]]

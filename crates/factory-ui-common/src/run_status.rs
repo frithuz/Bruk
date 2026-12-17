@@ -1,9 +1,8 @@
 use factory_ui_kit::palette;
 use factory_workflows::RunExecutionState;
-use nsh_core::prelude::AdaptiveColor;
 
 /// The color a run's status says itself in, wherever runs are listed.
-pub fn run_status_color(state: RunExecutionState) -> AdaptiveColor {
+pub fn run_status_color(state: RunExecutionState) -> palette::Color {
     match state {
         RunExecutionState::Running
         | RunExecutionState::Paused

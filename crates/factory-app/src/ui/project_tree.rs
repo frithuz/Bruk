@@ -252,7 +252,7 @@ fn destination_row(
             if active.get() {
                 palette::nav_active_bg()
             } else {
-                AdaptiveColor::TRANSPARENT
+                palette::transparent()
             }
         })
         .child(
@@ -279,7 +279,7 @@ fn destination_row(
         .child(row)
 }
 
-fn ink(active: Memo<bool>, normal: AdaptiveColor) -> AdaptiveColor {
+fn ink(active: Memo<bool>, normal: palette::Color) -> palette::Color {
     if active.get() {
         palette::nav_active_fg()
     } else {
@@ -455,7 +455,7 @@ fn workflow(link: View, id: ProjectId, entry: &TreeEntry, data: Memo<Projects>) 
                     .bg(if is_active {
                         palette::nav_active_bg()
                     } else {
-                        AdaptiveColor::TRANSPARENT
+                        palette::transparent()
                     })
                     .child(
                         view()

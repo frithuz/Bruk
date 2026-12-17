@@ -21,6 +21,11 @@ function declaration({ protocol, features = [], required_features = [], manifest
   })) {
     contributions[kind] = (contributions[kind] ?? []).map((item) => ({ ...defaults, ...item }));
   }
+  const colors = (palette) => Object.fromEntries(Object.entries(palette)
+    .filter(([, value]) => value != null).map(([key, value]) => [key, value.toUpperCase()]));
+  contributions.themes = (contributions.themes ?? []).map((theme) => ({
+    ...theme, light: colors(theme.light), dark: colors(theme.dark),
+  }));
   contributions.definitions = {
     agents: [], composites: [], workflows: [], skills: [], ...contributions.definitions,
   };

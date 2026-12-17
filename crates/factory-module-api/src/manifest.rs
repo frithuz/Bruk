@@ -271,6 +271,13 @@ impl ModuleManifest {
         self
     }
 
+    /// Offers a color theme in Settings › Appearance.
+    #[must_use]
+    pub fn with_theme(mut self, theme: crate::themes::ThemeContribution) -> Self {
+        self.contributions.themes.push(theme);
+        self
+    }
+
     /// Lists a command the module contributes (`command`), which the
     /// [`CommandHandler`](crate::commands::CommandHandler) that
     /// [`Module::command_handler`](crate::Module::command_handler) returns runs.
@@ -431,6 +438,26 @@ impl ModuleManifest {
                 }
             }
         }
+        let mut seen = BTreeSet::new();
+        for theme in &self.contributions.themes {
+            let reason = if self.api_version < ApiVersion::new(0, 10) {
+                "requires module API 0.10 or later"
+            } else if !seen.insert(&theme.id) {
+                "is listed more than once"
+            } else if theme.title.trim().is_empty()
+                || theme.title.contains(char::is_control)
+                || theme.title.chars().count() > 80
+            {
+                "needs a single-line title of 1 to 80 characters"
+            } else {
+                continue;
+            };
+            return Err(ManifestError::InvalidTheme {
+                module: self.id.clone(),
+                theme: theme.id.clone(),
+                reason: reason.to_owned(),
+            });
+        }
         crate::commands::validate(&self.id, &self.contributions)?;
         crate::views::validate(&self.id, &self.contributions)?;
         Capability::validate_all(&self.id, &self.capabilities)
@@ -494,6 +521,9 @@ pub struct ContributionManifest {
     /// from [`Module::step_handlers`](crate::Module::step_handlers) (`step.type`). Since API 0.2.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub step_types: Vec<StepTypeId>,
+    /// Color themes (`theme`) for Settings › Appearance. Since API 0.10.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<crate::themes::ThemeContribution>,
     /// The module's commands (`command`), which the command palette lists and the
     /// [`CommandHandler`](crate::commands::CommandHandler) that
     /// [`Module::command_handler`](crate::Module::command_handler) returns runs. See
@@ -550,6 +580,7 @@ impl ContributionManifest {
             && self.definitions.is_empty()
             && self.issue_sources.is_empty()
             && self.step_types.is_empty()
+            && self.themes.is_empty()
             && !self.has_chrome()
             && self.views.is_empty()
             && !self.has_view_places()
@@ -589,6 +620,7 @@ setters!(ContributionManifest {
     with_definitions(definitions): exact DefinitionsManifest;
     with_issue_source(issue_sources): push IssueSourceId;
     with_step_type(step_types): push StepTypeId;
+    with_theme(themes): push crate::themes::ThemeContribution;
     with_command(commands): push CommandContribution;
     with_menu_item(menu_items): push MenuItemContribution;
     with_toolbar_item(toolbar_items): push ToolbarItemContribution;
@@ -604,6 +636,12 @@ setters!(ContributionManifest {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ManifestError {
+    #[error("module `{module}` theme `{theme}` {reason}")]
+    InvalidTheme {
+        module: ModuleId,
+        theme: crate::ThemeId,
+        reason: String,
+    },
     #[error("module `{module}` has an invalid artifact exporter declaration")]
     InvalidArtifactExporter { module: ModuleId },
     #[error("module `{module}` has an invalid telemetry exporter declaration")]
@@ -701,7 +739,7 @@ mod tests {
         assert_eq!(json["id"], "bruk.codex");
         assert_eq!(
             json["api_version"],
-            serde_json::json!({ "major": 0, "minor": 9 })
+            serde_json::json!({ "major": 0, "minor": 10 })
         );
         assert_eq!(
             json["capabilities"][0],

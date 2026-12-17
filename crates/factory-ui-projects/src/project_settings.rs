@@ -134,7 +134,7 @@ fn sidebar_tab_item(tab: ProjectSettingsTab) -> impl IntoElement {
             if is_active() {
                 palette::nav_active_bg()
             } else {
-                AdaptiveColor::TRANSPARENT
+                palette::transparent()
             }
         })
         .hover(move |s| {

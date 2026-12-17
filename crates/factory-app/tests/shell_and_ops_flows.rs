@@ -2405,3 +2405,100 @@ fn inbox_shortcuts_keep_the_next_request_reachable_after_answering() {
     assert!(app.screen().selected(moved).unwrap());
     app.assert_focus_after("shift+tab", "id:inbox-answered-toggle");
 }
+
+#[test]
+fn color_themes_follow_the_accent_and_the_enabled_module_across_restarts() {
+    use factory_module_api::{Module, ModuleManifest};
+    use nsh_core::{platform::ColorScheme, prelude::AdaptiveColor};
+
+    struct Studio;
+    impl Module for Studio {
+        fn manifest(&self) -> ModuleManifest {
+            let package: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../examples/native-module/themes/module.json"
+            ))
+            .unwrap();
+            serde_json::from_value(package["manifest"].clone()).unwrap()
+        }
+    }
+    let background = |app: &App, selector| {
+        app.screen()
+            .view_style(selector)
+            .unwrap()
+            .unwrap()
+            .background_color
+            .unwrap()
+    };
+    let _modules = use_modules(vec![std::sync::Arc::new(Studio)]);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("settings.db");
+    let mut app = start_with_db(path.clone());
+    let selection = "id:sidebar-dashboard-btn";
+    let select = "id:prefs-color-theme";
+    let sidebar = "id:sidebar";
+    let original = background(&app, sidebar);
+    app.set_environment("yellow accent", |e| {
+        e.accent_color = Some(AdaptiveColor::rgb(0xffcc00, 0xffd60a));
+    })
+    .unwrap();
+    assert_eq!(background(&app, selection), 0xffcc00ff);
+    assert_ne!(
+        background(&app, "id:dashboard-empty-register-project"),
+        0xffcc00ff
+    );
+    assert_eq!(background(&app, sidebar), original);
+    app.wait_until_idle().unwrap();
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-appearance").unwrap();
+    app.press(select).unwrap();
+    app.wait_for("role:option[Paper · Studio]").unwrap();
+    app.press("role:option[Paper · Studio]").unwrap();
+    assert_eq!(background(&app, "id:prefs-surface"), 0xf7f3ecff);
+    app.press_window_close("preferences").unwrap();
+    assert_eq!(background(&app, selection), 0xffcc00ff);
+    app.set_environment("blue accent", |e| {
+        e.accent_color = Some(AdaptiveColor::rgb(0x007aff, 0x0a84ff));
+    })
+    .unwrap();
+    assert_eq!(background(&app, selection), 0x007affff);
+    assert_eq!(background(&app, sidebar), 0xeee8deff);
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-appearance").unwrap();
+    app.press(select).unwrap();
+    app.wait_for("role:option[Indigo · Studio]").unwrap();
+    app.press("role:option[Indigo · Studio]").unwrap();
+    assert_eq!(background(&app, "id:prefs-surface"), 0xf5f6ffff);
+    app.press_window_close("preferences").unwrap();
+    assert_eq!(background(&app, sidebar), 0xeceefaff);
+    assert_eq!(background(&app, selection), 0x5147cbff);
+    app.set_environment("dark mode", |e| e.color_scheme = ColorScheme::Dark)
+        .unwrap();
+    assert_eq!(background(&app, sidebar), 0x1d1f31ff);
+    assert_eq!(background(&app, selection), 0xaca5ffff);
+    drop(app);
+
+    let mut app = start_with_db(path);
+    app.wait_until_idle().unwrap();
+    assert_eq!(background(&app, sidebar), 0xeceefaff);
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for("id:prefs-module-row-acme-themes").unwrap();
+    app.press("id:prefs-module-row-acme-themes").unwrap();
+    app.press("id:prefs-module-acme-themes-switch").unwrap();
+    app.wait_for("id:prefs-module-acme-themes-off").unwrap();
+    app.press("id:prefs-tab-appearance").unwrap();
+    app.wait_for("macOS (saved theme unavailable)").unwrap();
+    app.press_window_close("preferences").unwrap();
+    assert_eq!(background(&app, sidebar), original);
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for("id:prefs-module-acme-themes-switch").unwrap();
+    app.press("id:prefs-module-acme-themes-switch").unwrap();
+    app.wait_for("Turned Studio on.").unwrap();
+    app.press("id:prefs-tab-appearance").unwrap();
+    app.wait_for("Indigo · Studio").unwrap();
+    app.press(select).unwrap();
+    app.press("role:option[macOS]").unwrap();
+    app.press_window_close("preferences").unwrap();
+    assert_eq!(background(&app, sidebar), original);
+}

@@ -1208,8 +1208,9 @@ states:
     app.press("id:sidebar-project-1").unwrap();
     app.wait_for("id:workspace-runs-all").unwrap();
     let status_color = |app: &App, selector: &str| app.screen().span_style(selector).unwrap().color;
+    let theme = palette::Theme::default();
     let held = status_color(&app, "id:workspace-run-row-1-status >> text:Frozen");
-    assert_eq!(held, palette::pill_warning_text().light.into());
+    assert_eq!(held, theme.color(palette::pill_warning_text()).light.into());
     assert_eq!(
         status_color(&app, "id:workspace-inspector-status >> text:Frozen"),
         held
@@ -1240,7 +1241,7 @@ states:
         .unwrap();
     assert_eq!(
         status_color(&app, "id:runs-row-2-status >> text:Running"),
-        palette::link_blue().light.into()
+        theme.color(palette::link_blue()).light.into()
     );
     assert!(
         app.screen()
@@ -1255,7 +1256,7 @@ states:
     .unwrap();
     assert_eq!(
         status_color(&app, "id:runs-row-2-status >> text:Done"),
-        palette::success_text().light.into()
+        theme.color(palette::success_text()).light.into()
     );
     app.wait_for_gone(
         "id:sidebar-run-history-1-running",

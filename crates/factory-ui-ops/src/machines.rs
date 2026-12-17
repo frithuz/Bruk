@@ -1056,7 +1056,7 @@ fn info_metric_card(
     primary_mono: bool,
     secondary: &str,
     secondary_mono: bool,
-    secondary_color: AdaptiveColor,
+    secondary_color: palette::Color,
 ) -> impl IntoElement {
     let test_id = format!("machine-info-{}", slugify(label));
     let primary_el = metric_value(primary, primary_mono)
@@ -1978,7 +1978,7 @@ fn status_icon(status: MachineConnectionStatus) -> AnyElement {
     }
 }
 
-fn status_text_color(status: MachineConnectionStatus) -> AdaptiveColor {
+fn status_text_color(status: MachineConnectionStatus) -> palette::Color {
     match status {
         MachineConnectionStatus::Connected => palette::success_text(),
         MachineConnectionStatus::Disconnected => palette::workflow_now_amber(),
@@ -1988,7 +1988,7 @@ fn status_text_color(status: MachineConnectionStatus) -> AdaptiveColor {
     }
 }
 
-fn status_pill_colors(status: MachineConnectionStatus) -> (AdaptiveColor, AdaptiveColor) {
+fn status_pill_colors(status: MachineConnectionStatus) -> (palette::Color, palette::Color) {
     match status {
         MachineConnectionStatus::Connected => {
             (palette::status_success_bg(), palette::success_text())

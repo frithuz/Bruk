@@ -260,7 +260,7 @@ fn badge(name: &str, selected: bool, size: f32) -> impl IntoElement {
         .items_center()
         .justify_center()
         .bg(if selected {
-            palette::provider_badge_selected_bg()
+            palette::nav_active_badge_bg()
         } else {
             palette::provider_badge_bg()
         })
@@ -304,7 +304,7 @@ fn module_label(row: ModuleRow) -> impl IntoElement {
         palette::text_secondary()
     };
     let subtitle_color = if selected {
-        AdaptiveColor::new(rgba(0xFFFFFFD9), rgba(0xFFFFFFD9))
+        palette::nav_active_muted_fg()
     } else {
         palette::text_muted()
     };
@@ -705,6 +705,18 @@ fn contributes_card(manifest: &ModuleManifest, running: Option<&ModuleInfo>) -> 
             "A settings pane, here".to_owned(),
             false,
         ));
+    }
+    if !manifest.contributions.themes.is_empty() {
+        any = true;
+        let names: Vec<_> = manifest
+            .contributions
+            .themes
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        card = card
+            .child(card_divider())
+            .child(value_row("Color themes", names.join(", "), false));
     }
     if let Some(definitions) = definitions_summary(&manifest.contributions.definitions) {
         any = true;

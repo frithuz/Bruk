@@ -862,7 +862,7 @@ fn sidebar_item(
         )
 }
 
-fn sidebar_tint(destination: ActiveView) -> AdaptiveColor {
+fn sidebar_tint(destination: ActiveView) -> palette::Color {
     if store::active_view() == destination {
         palette::nav_active_fg()
     } else {
@@ -921,7 +921,7 @@ fn sidebar_inbox_item() -> impl IntoElement {
                             if selected() {
                                 palette::nav_active_bg()
                             } else {
-                                palette::nav_active_fg()
+                                palette::badge_orange_fg()
                             }
                         }),
                 )

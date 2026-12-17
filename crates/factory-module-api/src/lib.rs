@@ -1,7 +1,8 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.9 supports these contributions:
+//! A module adds behaviour to Bruk through contribution points. Version 0.10 supports these contributions:
 //!
+//! - [`themes::ThemeContribution`] (`theme`), a color theme for Settings › Appearance.
 //! - [`artifact::Exporter`], which delivers approved workflow file versions and manifests
 //!   to the module's destination.
 //! - [`exporter::Exporter`], which receives independently approved traces, metrics and workflow Logs.
@@ -89,6 +90,7 @@ pub mod settings;
 pub mod steps;
 pub mod telemetry;
 pub mod testing;
+pub mod themes;
 pub mod verification;
 mod version;
 pub mod views;
@@ -98,7 +100,7 @@ pub use context::{HostInfo, HostServices, ModuleContext, ProviderLogins};
 pub use error::ModuleError;
 pub use id::{
     AgentProviderId, CommandId, IdError, IssueSourceId, MAX_ID_LEN, ModuleId, StatusBarItemId,
-    StepTypeId, ToolbarItemId, ViewId,
+    StepTypeId, ThemeId, ToolbarItemId, ViewId,
 };
 pub use manifest::{
     Capability, CapabilityRequest, ContributionManifest, ManifestError, ModuleManifest,

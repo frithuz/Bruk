@@ -950,7 +950,7 @@ fn chart_visits(run: DiagramRun, chart: &factory_workflows::chart::diagram::Diag
 }
 
 /// The colour of a step's status, in its card.
-fn step_status_color(status: RunStepStatus) -> AdaptiveColor {
+fn step_status_color(status: RunStepStatus) -> palette::Color {
     match status {
         RunStepStatus::Done => palette::success_text(),
         RunStepStatus::Running => palette::link_blue(),
@@ -1322,7 +1322,7 @@ fn tab_button(
                     if is_active.get() {
                         palette::text_primary()
                     } else {
-                        AdaptiveColor::TRANSPARENT
+                        palette::transparent()
                     }
                 })),
         )
@@ -2031,7 +2031,7 @@ fn tool_target_text(verb: &str, target: &str) -> Text {
 }
 
 /// The colour that says how a subagent's run stands.
-fn subagent_status_color(status: SubagentStatus) -> AdaptiveColor {
+fn subagent_status_color(status: SubagentStatus) -> palette::Color {
     match status {
         SubagentStatus::Queued | SubagentStatus::Stopped => palette::text_secondary(),
         SubagentStatus::Running => palette::link_blue(),

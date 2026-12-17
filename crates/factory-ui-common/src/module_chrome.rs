@@ -39,7 +39,7 @@ pub fn chrome_test_id(prefix: &str, module: &str, id: &str) -> String {
 }
 
 /// A module's icon: one of Bruk's own by name, its SVG drawn in `color`, or its monogram.
-pub fn module_icon(icon: &IconRef, size: f32, color: AdaptiveColor) -> AnyElement {
+pub fn module_icon(icon: &IconRef, size: f32, color: palette::Color) -> AnyElement {
     match icon {
         IconRef::Named { name } => named_icon(name, size, color),
         IconRef::SvgTemplate { svg } => nsh_core::element::svg(ImageSrc::svg_markup(svg))
@@ -53,7 +53,7 @@ pub fn module_icon(icon: &IconRef, size: f32, color: AdaptiveColor) -> AnyElemen
     }
 }
 
-fn monogram(letters: &str, size: f32, color: AdaptiveColor) -> AnyElement {
+fn monogram(letters: &str, size: f32, color: palette::Color) -> AnyElement {
     view()
         .w(px(size + 2.0))
         .h(px(size + 2.0))
@@ -73,7 +73,7 @@ fn monogram(letters: &str, size: f32, color: AdaptiveColor) -> AnyElement {
 
 /// One of Bruk's icons a module may name (`IconRef::Named`); a name Bruk doesn't have shows as
 /// its first letter.
-fn named_icon(name: &str, size: f32, color: AdaptiveColor) -> AnyElement {
+fn named_icon(name: &str, size: f32, color: palette::Color) -> AnyElement {
     match name {
         "sync" | "refresh" => icons::sync_arrows(color).into_element(),
         "play" | "run" => icons::play_filled(color).into_element(),

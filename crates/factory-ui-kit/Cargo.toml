@@ -9,5 +9,10 @@ test = false
 doctest = false
 
 [dependencies]
+factory-module-api.workspace = true
 factory-types.workspace = true
 nsh-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSAppearance", "NSColor", "NSColorSpace", "block2"] }

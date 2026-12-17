@@ -193,8 +193,9 @@ pub use module_views::{
     toggle_module_sidebar_section, use_module_view_control,
 };
 pub use preferences::appearance::{
-    close_font_picker, open_mono_font_picker, open_ui_font_picker, set_appearance_mode,
-    set_mono_font, set_monospace_font_size, set_ui_font, toggle_compact_sidebar,
+    ModuleTheme, appearance_settings, close_font_picker, module_themes, open_mono_font_picker,
+    open_ui_font_picker, set_appearance_mode, set_mono_font, set_monospace_font_size, set_theme,
+    set_ui_font, toggle_compact_sidebar,
 };
 pub use preferences::machines::{
     add_prefs_machine, available_machine_project_names, check_prefs_machine_core,

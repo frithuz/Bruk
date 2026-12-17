@@ -480,14 +480,14 @@ fn chat_list_row(
                     if is_active_bg() {
                         palette::card_selected_border()
                     } else {
-                        AdaptiveColor::TRANSPARENT
+                        palette::transparent()
                     }
                 })
                 .bg(move || {
                     if is_active() {
                         palette::card_selected_bg()
                     } else {
-                        AdaptiveColor::TRANSPARENT
+                        palette::transparent()
                     }
                 })
                 .child(
@@ -2141,7 +2141,7 @@ fn context_utilization(context: Option<(u64, u64)>) -> nsh_base::ProgressElement
 }
 
 /// Blue while there is room, amber past 70%, red past 90%.
-fn fullness_color(fraction: f32) -> AdaptiveColor {
+fn fullness_color(fraction: f32) -> palette::Color {
     if fraction >= 0.9 {
         palette::destructive_text()
     } else if fraction >= 0.7 {
@@ -2403,7 +2403,7 @@ fn context_slice_of(category: &factory_chat::ChatContextCategory) -> icons::Cont
 /// One row of a [`usage_table`].
 struct UsageRow {
     id: String,
-    icon: Option<(icons::ContextSlice, AdaptiveColor)>,
+    icon: Option<(icons::ContextSlice, palette::Color)>,
     name: String,
     tokens: String,
     share: String,
@@ -2838,7 +2838,7 @@ fn chat_entry_view(row: ReadSignal<ChatEntryRow>) -> AnyElement {
 }
 
 /// The colour that says how a subagent's run stands.
-fn subagent_status_color(status: SubagentStatus) -> AdaptiveColor {
+fn subagent_status_color(status: SubagentStatus) -> palette::Color {
     match status {
         SubagentStatus::Queued | SubagentStatus::Stopped => palette::text_secondary(),
         SubagentStatus::Running => palette::link_blue(),

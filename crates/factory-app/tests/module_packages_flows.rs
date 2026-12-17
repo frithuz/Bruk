@@ -86,21 +86,58 @@ fn release(root: &Path) -> Launch {
     Launch::isolated_release(environment).unwrap()
 }
 
+fn package_example(out: &Path, example: &str) {
+    assert!(
+        Command::new("python3")
+            .args(["-I", "../../examples/native-module/package.py"])
+            .arg(out)
+            .args(["--example", example])
+            .env("CARGO_NET_OFFLINE", "true")
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn packaged_themes_require_approval_and_fall_back_to_macos_on_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("packages");
+    package_example(&out, "themes");
+    let mut app = modules(temp.path());
+    app.on_pick_paths(vec![out.join("acme.themes.zip")])
+        .unwrap();
+    app.press(INSTALL).unwrap();
+    let approve = "id:prefs-module-acme-themes-approve";
+    app.wait_for_within(approve, WAIT).unwrap();
+    assert!(app.shows("Paper, Indigo"));
+    app.press("id:prefs-tab-appearance").unwrap();
+    app.press("id:prefs-color-theme").unwrap();
+    assert!(!app.screen().matches("role:option[Paper · Studio]").unwrap());
+    app.press_key("escape").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.press(approve).unwrap();
+    app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
+    app.press("id:prefs-tab-appearance").unwrap();
+    app.press("id:prefs-color-theme").unwrap();
+    app.press("role:option[Paper · Studio]").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-module-acme-themes-uninstall").unwrap();
+    app.press("id:prefs-module-acme-themes-confirm-uninstall")
+        .unwrap();
+    app.wait_for_gone("id:prefs-module-row-acme-themes", WAIT)
+        .unwrap();
+    app.press("id:prefs-tab-appearance").unwrap();
+    app.wait_for("macOS (saved theme unavailable)").unwrap();
+}
+
 // Follow the author guide with the actual standalone Rust executable, its
 // resource and ZIP. Each profile gets its own database and installation.
 #[test]
 fn packaged_greeting_uses_the_name_saved_in_each_profile() {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("packages");
-    assert!(
-        Command::new("python3")
-            .args(["-I", "../../examples/native-module/package.py"])
-            .arg(&out)
-            .env("CARGO_NET_OFFLINE", "true")
-            .status()
-            .unwrap()
-            .success()
-    );
+    package_example(&out, "greeting");
     let base = temp.path().join("Bruk Dev");
     let named = || Launch::isolated_dev(&base, Some("Review")).unwrap();
     let fresh = || Launch::isolated_dev(&base, None).unwrap();

@@ -486,7 +486,7 @@ fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement 
         palette::text_primary()
     };
     let meta_color = if selected {
-        palette::inbox_selected_muted_fg()
+        palette::nav_active_muted_fg()
     } else {
         palette::text_muted()
     };
@@ -548,7 +548,7 @@ fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement 
                         palette::divider_color()
                     })
                     .bg(if selected {
-                        palette::inbox_selected_pill_bg()
+                        palette::nav_active_badge_bg()
                     } else {
                         palette::subtle_surface_bg()
                     })
@@ -575,7 +575,7 @@ fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement 
         .bg(if selected {
             palette::nav_active_bg()
         } else {
-            AdaptiveColor::TRANSPARENT
+            palette::transparent()
         })
         .hover(move |s| {
             if selected {
@@ -599,7 +599,7 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
         palette::text_secondary()
     };
     let meta_color = if selected {
-        palette::inbox_selected_muted_fg()
+        palette::nav_active_muted_fg()
     } else {
         palette::text_muted()
     };
@@ -612,7 +612,7 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
         .bg(if selected {
             palette::nav_active_bg()
         } else {
-            AdaptiveColor::TRANSPARENT
+            palette::transparent()
         })
         .hover(move |s| {
             if selected {
