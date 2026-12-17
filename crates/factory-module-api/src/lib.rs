@@ -1,7 +1,8 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.10 supports these contributions:
+//! A module adds behaviour to Bruk through contribution points. Version 0.11 supports these contributions:
 //!
+//! - [`secret_provider::SecretProvider`], a store for user-selected secrets and credentials.
 //! - [`themes::ThemeContribution`] (`theme`), a color theme for Settings › Appearance.
 //! - [`artifact::Exporter`], which delivers approved workflow file versions and manifests
 //!   to the module's destination.
@@ -85,6 +86,7 @@ mod manifest;
 mod module;
 mod progress;
 pub mod secret;
+pub mod secret_provider;
 pub mod services;
 pub mod settings;
 pub mod steps;

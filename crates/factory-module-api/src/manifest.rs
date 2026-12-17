@@ -344,6 +344,15 @@ impl ModuleManifest {
     }
 
     #[must_use]
+    pub fn with_secret_provider(
+        mut self,
+        contribution: crate::secret_provider::ProviderDescriptor,
+    ) -> Self {
+        self.contributions.secret_provider = Some(contribution);
+        self
+    }
+
+    #[must_use]
     pub fn with_artifact_exporter(mut self, contribution: crate::artifact::Contribution) -> Self {
         self.contributions.artifact_exporter = Some(contribution);
         self
@@ -363,6 +372,13 @@ impl ModuleManifest {
     /// Checks what can be checked without loading the module. The host also checks
     /// [`ModuleManifest::api_version`] against its own with [`ApiVersion::check_supports`].
     pub fn validate(&self) -> Result<(), ManifestError> {
+        if let Some(decl) = &self.contributions.secret_provider
+            && (decl.validate().is_err() || self.api_version < ApiVersion::new(0, 11))
+        {
+            return Err(ManifestError::InvalidSecretProvider {
+                module: self.id.clone(),
+            });
+        }
         let artifacts = self.contributions.artifact_exporter;
         if artifacts.is_some() != self.grants(CapabilityRequest::ArtifactExport)
             || artifacts.is_some_and(|decl| {
@@ -495,6 +511,8 @@ fn is_host_name(host: &str) -> bool {
 #[non_exhaustive]
 pub struct ContributionManifest {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_provider: Option<crate::secret_provider::ProviderDescriptor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact_exporter: Option<crate::artifact::Contribution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exporter: Option<crate::exporter::Contribution>,
@@ -573,7 +591,8 @@ impl ContributionManifest {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.exporter.is_none()
+        self.secret_provider.is_none()
+            && self.exporter.is_none()
             && self.artifact_exporter.is_none()
             && self.agent_providers.is_empty()
             && !self.settings_pane
@@ -636,6 +655,8 @@ setters!(ContributionManifest {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ManifestError {
+    #[error("module `{module}` has an invalid secret provider declaration")]
+    InvalidSecretProvider { module: ModuleId },
     #[error("module `{module}` theme `{theme}` {reason}")]
     InvalidTheme {
         module: ModuleId,
@@ -739,7 +760,7 @@ mod tests {
         assert_eq!(json["id"], "bruk.codex");
         assert_eq!(
             json["api_version"],
-            serde_json::json!({ "major": 0, "minor": 10 })
+            serde_json::json!({ "major": 0, "minor": 11 })
         );
         assert_eq!(
             json["capabilities"][0],
