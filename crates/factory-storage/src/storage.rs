@@ -51,6 +51,8 @@ pub use audit::AuditStatus;
 pub use delivery::AuditPreferences;
 pub mod inspection;
 mod journal;
+mod project_records;
+pub use project_records::ProjectRemovalImpact;
 pub(crate) mod requests;
 pub use journal::JournalStore;
 pub use requests::RequestHistory;
@@ -1076,9 +1078,31 @@ impl ProjectDatabase {
     /// 2. Strips `id` from every App secret's `Sharing::Projects(...)` in `detail_json`,
     /// 3. Deletes the `projects` row (cascading `secrets`).
     pub fn delete_project(&self, id: ProjectId) -> Result<bool, StorageError> {
+        self.delete_project_checked(id, None)
+    }
+
+    /// Compare the records at the decision with those about to be removed, under
+    /// the same write lock as the cascade. A new delivery or run needs a new decision.
+    pub fn delete_reviewed_project(
+        &self,
+        shown: &ProjectRemovalImpact,
+    ) -> Result<bool, StorageError> {
+        self.delete_project_checked(shown.id, Some(shown))
+    }
+
+    fn delete_project_checked(
+        &self,
+        id: ProjectId,
+        shown: Option<&ProjectRemovalImpact>,
+    ) -> Result<bool, StorageError> {
         let instance_id = self.ensure_db_instance_id()?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let outcome = (|| -> Result<bool, StorageError> {
+            if let Some(shown) = shown
+                && self.project_removal_impact(id)? != *shown
+            {
+                return Ok(false);
+            }
             // 1. Insert tombstones for every Project-scoped Keychain secret belonging to `id`.
             let project_secrets = {
                 let mut stmt = self.conn.prepare(
@@ -5463,6 +5487,70 @@ mod tests {
             started_at: 1_700_000_000,
             finished_at: Some(1_700_000_001),
         }
+    }
+
+    #[test]
+    fn project_history_includes_older_runs_without_copying_private_payloads() {
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let project = db.register_project("app", "/work/app", "main", "").unwrap();
+        let other = db
+            .register_project("other", "/work/other", "main", "")
+            .unwrap();
+        let mut run = run_record("private-run-id", &project);
+        run.summary = "private-run-summary".into();
+        db.save_workflow_run(&run).unwrap();
+        db.save_workflow_run(&run_record("unrelated", &other))
+            .unwrap();
+        db.append_run_events(
+            &run.id,
+            project.id,
+            123,
+            &[
+                r#"{"kind":"step_started","step_index":1,"title":"private-step"}"#.into(),
+                r#"{"kind":"transcript_appended","text":"private-transcript"}"#.into(),
+                r#"{"kind":"run_finished","summary":"private-result"}"#.into(),
+            ],
+        )
+        .unwrap();
+        let mut chat = ChatSession::new(
+            "private-chat-id",
+            project.id,
+            "app",
+            AgentProviderId::from_static("claude"),
+            None,
+            None,
+            factory_types::ProjectSandboxMode::ReadOnly,
+            10,
+        );
+        chat.push_user_message("private-message", 11);
+        db.save_chat_session(&chat).unwrap();
+        db.record_chat_usage(
+            &chat,
+            ChatUsageDelta {
+                tokens: 7,
+                ..Default::default()
+            },
+            12,
+        )
+        .unwrap();
+        let data = String::from_utf8(db.project_history(project.id).unwrap()).unwrap();
+        assert!(!data.contains("private-"));
+        let history: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(history["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(history["runs"][0]["workflow_id"], run.workflow_id);
+        assert_eq!(history["run_events"].as_array().unwrap().len(), 2);
+        assert_eq!(history["run_events"][0]["kind"], "step_started");
+        assert_eq!(history["run_events"][0]["step_index"], 1);
+        assert_eq!(
+            history["run_events"][1]["run_ref"],
+            history["runs"][0]["run_ref"]
+        );
+        assert_eq!(history["chat_usage"][0]["tokens"], 7);
+        assert_eq!(
+            history["chat_usage"][0]["chat_ref"],
+            history["chats"][0]["chat_ref"]
+        );
+        assert!(history["audit"].as_array().unwrap().is_empty());
     }
 
     /// A run's events are kept in the order they were added, numbered on across additions and

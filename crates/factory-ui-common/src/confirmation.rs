@@ -17,7 +17,11 @@ pub fn confirm_destructive(
         .description(description)
         .cancel("cancel", "Cancel")
         .destructive("confirm", action);
-    show(alert, on_confirm);
+    show(alert, move |action| {
+        if action == "confirm" {
+            on_confirm();
+        }
+    });
 }
 
 /// Report why an action cannot proceed without offering that action.
@@ -27,11 +31,12 @@ pub fn blocked(title: impl Into<SharedString>, description: impl Into<SharedStri
             .title(title)
             .description(description)
             .cancel("close", "Close"),
-        || {},
+        |_| {},
     );
 }
 
-fn show(alert: AlertDialogOptions, on_confirm: impl FnOnce() + 'static) {
+/// Dispatch a named action only. Escape, dismissal and dialog errors do nothing.
+pub fn show(alert: AlertDialogOptions, on_action: impl FnOnce(&str) + 'static) {
     let answer = alert.close_on_escape(true).show();
     // The triggering view can disappear while we wait (e.g. a module
     // unloaded). Cancel its native prompt with its owner.
@@ -39,11 +44,10 @@ fn show(alert: AlertDialogOptions, on_confirm: impl FnOnce() + 'static) {
         cleanup(move || closer.close());
     }
     spawn(async move {
-        if answer
-            .await
-            .is_ok_and(|r| r.action.as_deref() == Some("confirm"))
+        if let Ok(result) = answer.await
+            && let Some(action) = result.action.as_deref()
         {
-            on_confirm();
+            on_action(action);
         }
     });
 }

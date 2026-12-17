@@ -138,8 +138,14 @@ impl ProjectDatabase {
         if pending == 0 && gaps == 0 {
             return Ok(None);
         }
+        let deliveries = if pending == 1 {
+            "delivery"
+        } else {
+            "deliveries"
+        };
+        let runs = if gaps == 1 { "run" } else { "runs" };
         Ok(Some(format!(
-            "Audit evidence has {pending} unresolved deliveries and {gaps} runs with recording problems. Removing local records also deletes the queue. Export evidence first."
+            "Audit evidence has {pending} unresolved {deliveries} and {gaps} {runs} with recording problems. Removing local records also deletes the queue. Export evidence first."
         )))
     }
 }

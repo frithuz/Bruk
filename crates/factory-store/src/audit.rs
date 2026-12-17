@@ -235,6 +235,12 @@ mod tests {
         assert!(deletion_warning(Some(project.id)).is_some());
         assert!(deletion_warning(Some(project.id + 1)).is_none());
         assert!(deletion_warning(None).is_some());
+        let removal = crate::ProjectRemoval::review(project.id)
+            .unwrap()
+            .description();
+        assert!(removal.contains("1 unresolved delivery"));
+        assert!(removal.contains("1 run with recording problems"));
+        assert!(!removal.contains("secret-value"));
         let db = database().unwrap();
         let status = read_status(&db.lock().unwrap(), "sample").unwrap();
         assert!(status.problem);

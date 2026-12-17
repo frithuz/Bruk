@@ -2,6 +2,7 @@
 
 pub(crate) mod clone;
 pub(crate) mod create;
+pub(crate) mod removal;
 
 use std::path::Path;
 
@@ -14,7 +15,6 @@ use factory_workflows::{
 };
 use nsh_core::prelude::*;
 
-use crate::chats::chat_registry;
 use crate::dashboard::refresh_dashboard_if_out_of_date;
 use crate::project_settings::apply_project_settings_to_queue;
 use crate::secrets::keychain::sweep_secret_tombstones_in_background;
@@ -36,6 +36,7 @@ pub(crate) struct ProjectForms {
     pub(crate) create_readme: bool,
     pub(crate) create_in_progress: bool,
     pub(crate) registration_error: Option<String>,
+    pub(crate) exporting: std::collections::BTreeSet<ProjectId>,
 }
 
 /// The signal that holds [`ProjectForms`]: what reads it draws again when it changes, and only then.
@@ -449,12 +450,11 @@ pub fn open_or_register_project_path(path: &Path) -> bool {
     }
 }
 
-/// Deletes a tracked project from SQLite and removes it from the reactive state; its secrets'
-/// Keychain items are deleted on a worker thread.
-pub fn remove_project(id: ProjectId) {
-    let mut sweep = false;
+/// Apply a committed removal to this profile. A project linked later under
+/// the same name must not inherit an Inbox item or recover an old run.
+fn project_removed(id: ProjectId, name: &str) {
+    let mut notifications = Vec::new();
     update_app_state(|s| {
-        let project_name = s.core.factory.project(id).map(|p| p.name.clone());
         let managed_clone = s
             .core
             .home
@@ -462,64 +462,43 @@ pub fn remove_project(id: ProjectId) {
             .zip(s.core.factory.project(id))
             .filter(|(home, project)| home.is_managed_project(&project.root_path))
             .map(|(_, project)| display_with_tilde(&project.root_path));
-        // Its chats' rows go with it: none written after it may bring one back.
-        crate::chats::saves::flush();
-        if !s.core.using_sample_projects
-            && let Some(db_arc) = s.core.db.as_ref()
-        {
-            let Ok(db) = db_arc.lock() else {
-                log::error!(target: "bruk::storage", "db.delete_project_skipped project_id={id} err=lock_poisoned");
-                let message =
-                    "Failed to remove project because the database lock is poisoned.".to_owned();
-                s.forms.registration_error = Some(message.clone());
-                s.shell.status_message = Some(message);
-                return;
-            };
-            if let Err(err) = db.delete_project(id) {
-                log::error!(
-                    target: "bruk::projects",
-                    "project.remove_failed project_id={id} err={err}"
-                );
-                let message = format!("Failed to remove project: {err}");
-                s.forms.registration_error = Some(message.clone());
-                s.shell.status_message = Some(message);
-                return;
-            }
-            sweep = true;
-        }
         s.secrets.refresh_secrets_state(s.core);
-
         s.core.factory.remove_project(id);
+        s.shell.expanded_projects.remove(&id);
         s.settings.unreadable_settings.remove(&id);
-        // Per-project state is kept by name; a project added later under this name starts fresh.
-        if let Some(name) = project_name.as_deref() {
-            s.forget_project_state(name);
-            s.dashboard.refresh_dashboard_dataset(s.core, s.chats);
+        s.forget_project_state(name);
+        if s.runs_overview.project_id == Some(id) {
+            *s.runs_overview = Default::default();
         }
-        let removed_chats: Vec<String> = s
-            .chats
-            .chat_sessions
-            .values()
-            .filter(|chat| chat.project_id == id)
-            .map(|chat| chat.id.clone())
-            .collect();
-        if let Ok(reg) = chat_registry().lock() {
-            for chat_id in &removed_chats {
-                if let Some(control) = reg.active.get(chat_id) {
-                    if let Some(work) = reg.work.get(chat_id) {
-                        work.stopping();
-                    }
-                    log::info!(target: "bruk::chat", "chat.stopped chat_id={chat_id} project_id={id} reason=project_removed");
-                    control.stop();
-                }
+        s.held.runs.retain(|_, run| run.saved.project_id != id);
+        s.held.failed.retain(|_, run| run.saved.project_id != id);
+        s.held
+            .interrupted
+            .retain(|_, run| run.saved.project_id != id);
+        s.inbox.inbox.pending.retain(|item| {
+            if item.project_name == name {
+                notifications.push(item.id.clone());
+                false
+            } else {
+                true
             }
-        } else {
-            log::error!(target: "bruk::chat", "chat.stop_skipped project_id={id} err=lock_poisoned");
+        });
+        s.inbox
+            .inbox
+            .answered_today
+            .retain(|item| item.project_name != name);
+        if s.inbox
+            .inbox_selected_id
+            .as_deref()
+            .is_some_and(|selected| {
+                s.inbox.inbox.pending_by_id(selected).is_none()
+                    && s.inbox.inbox.answered_by_id(selected).is_none()
+            })
+        {
+            s.inbox.sync_inbox_selection_and_drafts();
         }
-        s.chats
-            .chat_sessions
-            .retain(|_, chat| chat.project_id != id);
-        s.chats.chat_selected.remove(&id);
+        s.chats.forget_project_chats(id);
+        s.dashboard.refresh_dashboard_dataset(s.core, s.chats);
         if s.core.selected_project == Some(id) {
             s.core.selected_project = s.core.factory.projects().first().map(|p| p.id);
             s.workspace.run_open = false;
@@ -527,17 +506,13 @@ pub fn remove_project(id: ProjectId) {
                 .follow_selected_project(s.core, s.run_views, s.held);
         }
         s.forms.registration_error = None;
-        if let Some(name) = project_name {
-            s.shell.status_message = Some(match managed_clone {
-                Some(clone_path) => {
-                    format!("Removed project '{name}'. Its clone is still at {clone_path}.")
-                }
-                None => format!("Removed project '{name}'"),
-            });
-        }
+        s.shell.status_message = Some(match managed_clone {
+            Some(clone_path) => {
+                format!("Removed project '{name}'. Its clone is still at {clone_path}.")
+            }
+            None => format!("Removed project '{name}'"),
+        });
     });
-    // The Keychain items of the project's secrets go on a worker thread.
-    if sweep {
-        sweep_secret_tombstones_in_background();
-    }
+    crate::inbox::setup::close_notifications(notifications);
+    sweep_secret_tombstones_in_background();
 }

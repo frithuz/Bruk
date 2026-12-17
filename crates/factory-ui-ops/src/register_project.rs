@@ -658,29 +658,9 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                 )
                 .child(
                     button()
-                        .on_press(move || {
-                            let archive =
-                                store::artifacts::access::status::deletion_warning(Some(id));
-                            let audit = store::audit::deletion_warning(Some(id));
-                            if archive.is_some() || audit.is_some() {
-                                factory_ui_common::confirmation::confirm_destructive(
-                                    if audit.is_some() {
-                                        "Remove project and local evidence?"
-                                    } else {
-                                        "Remove project and pending deliveries?"
-                                    },
-                                    archive
-                                        .into_iter()
-                                        .chain(audit)
-                                        .collect::<Vec<_>>()
-                                        .join("\n\n"),
-                                    "Remove",
-                                    move || store::remove_project(id),
-                                );
-                            } else {
-                                store::remove_project(id);
-                            }
-                        })
+                        .disabled(move || store::exporting_project(id))
+                        .disabled_style(|s| s.opacity(0.4))
+                        .on_press(move || review_removal(id))
                         .px(px(10.0))
                         .py(px(5.0))
                         .rounded(px(7.0))
@@ -695,4 +675,25 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                         ),
                 ),
         )
+}
+
+fn review_removal(id: ProjectId) {
+    use factory_ui_common::confirmation;
+    let review = match store::ProjectRemoval::review(id) {
+        Ok(review) => review,
+        Err(message) => return confirmation::blocked("Cannot remove project", message),
+    };
+    let mut alert = nsh_base::alert_dialog()
+        .title(review.title())
+        .description(review.description())
+        .cancel("cancel", "Cancel")
+        .action("export", "Export Records…");
+    if review.can_remove() {
+        alert = alert.destructive("remove", "Remove Project");
+    }
+    confirmation::show(alert, move |action| match action {
+        "export" => review.export(),
+        "remove" => review.confirm(),
+        _ => {}
+    });
 }

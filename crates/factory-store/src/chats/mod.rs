@@ -391,13 +391,7 @@ impl Chats {
         if self.chat_selected.get(&chat.project_id).map(String::as_str) == Some(id) {
             self.chat_selected.remove(&chat.project_id);
         }
-        self.chat_git_status.remove(id);
-        self.chat_git_loading.remove(id);
-        self.chat_git_refresh_pending.remove(id);
-        self.chat_git_busy.remove(id);
-        self.chat_git_errors.remove(id);
-        self.chat_git_feedback.remove(id);
-        self.chat_secrets_caches.remove(id);
+        self.forget_chat_state(id);
         shell.status_message = Some(match worktree {
             Some(worktree) => format!(
                 "Deleted chat '{}' and its worktree. Branch {} is kept.",
@@ -407,6 +401,28 @@ impl Chats {
         });
         dashboard.refresh_dashboard_dataset(core, self);
         Some(files)
+    }
+
+    pub(crate) fn forget_project_chats(&mut self, project: ProjectId) {
+        self.chat_selected.remove(&project);
+        let removed: Vec<_> = self
+            .chat_sessions
+            .extract_if(.., |_, chat| chat.project_id == project)
+            .map(|(id, _)| id)
+            .collect();
+        for id in removed {
+            self.forget_chat_state(&id);
+        }
+    }
+
+    fn forget_chat_state(&mut self, id: &str) {
+        self.chat_git_status.remove(id);
+        self.chat_git_loading.remove(id);
+        self.chat_git_refresh_pending.remove(id);
+        self.chat_git_busy.remove(id);
+        self.chat_git_errors.remove(id);
+        self.chat_git_feedback.remove(id);
+        self.chat_secrets_caches.remove(id);
     }
 
     /// Archives the chat `id` ([`archive_chat`]). Refused while it replies or prune checks its

@@ -32,16 +32,6 @@ Projects come in two kinds:
   URL, scp-style address, local path, or GitHub `owner/repo` shorthand).
 - **External** — a clone you already have stays where it is; Bruk only records its path.
 
-**Remove** leaves the repository files in place. For a clone Bruk made, the status
-line says where it still is. Removing the project deletes its run history,
-[local artifacts](../workflows/README.md#keeping-local-artifacts), chats,
-local secret references, project Keychain items, local [audit evidence](../workflows/audit-evidence.md) and delivery
-queue. Bruk asks before removal if it detects unresolved deliveries or recording
-problems. Export any records you need before choosing **Remove**.
-Bruk also warns about queued or active [archive deliveries](../workflows/publishing-artifacts.md#check-one-version).
-Removing the project stops those deliveries. Copies already delivered stay at
-the destination.
-
 Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
 
 - [Audit evidence](../workflows/audit-delivery.md#set-up-your-own-project)
@@ -55,6 +45,34 @@ Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
   `.agents/bruk/`, and every key their files take.
 - [Resetting Bruk](resetting.md): starting over as on a new install, what that deletes, and what
   stays.
+
+## Remove a project
+
+On **Register Project**, choose **Remove** beside a tracked project. Check the
+name and path in the confirmation. The repository and its files stay there,
+even if Bruk cloned it. **Cancel** or Escape keeps the project and its records.
+
+Bruk shows how many saved runs, chats, artifact versions, project credentials
+and audit records will go. Finish or stop active runs and chats first. Removing
+a project also discards the information needed to resume paused, held or
+interrupted runs. Check any warnings about recording problems and pending
+[archive](../workflows/publishing-artifacts.md#check-one-version) or
+[audit deliveries](../workflows/audit-delivery.md). Removing the project
+discards the queues. Copies already delivered stay at their destinations.
+
+Choose **Export Records…** to save a new JSON file with run summaries and
+timelines, chat summaries and usage, an inventory of artifact versions and
+available [signed audit evidence](../workflows/audit-evidence.md).
+Each entry in `audit` is a [single-run evidence package](../workflows/audit-format.md).
+Keep the file private. Evidence can identify people and repositories. The export
+omits credentials, secret values, transcripts and file contents. To keep the
+files themselves, [export them separately](../workflows/exporting-artifacts.md).
+
+Exporting, canceling the save or encountering an error leaves the project in
+place. To proceed, choose **Remove** again and confirm with **Remove Project**.
+This permanently deletes the listed Bruk records, local artifact files, project
+settings, work queue, local secret references and project Keychain items.
+Other projects and items in external secret stores stay in place.
 
 ## A project's Workspace
 

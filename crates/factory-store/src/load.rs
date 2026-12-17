@@ -703,6 +703,7 @@ impl AppState {
                 create_readme: true,
                 create_in_progress: false,
                 registration_error,
+                exporting: Default::default(),
             },
             workspace: Workspace::default(),
             runs_overview: RunsOverview::default(),

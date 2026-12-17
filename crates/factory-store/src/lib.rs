@@ -249,11 +249,11 @@ pub use projects::create::{
     set_create_branch_input, set_create_location_input, set_create_name_input,
     toggle_create_readme,
 };
+pub use projects::removal::{ProjectRemoval, exporting_project};
 pub use projects::{
     clear_registration_error, is_project_expanded, open_or_register_project_path, project_by_id,
-    project_ids, recent_projects, register_project, registration_error, remove_project,
-    select_project, selected_project, selected_project_id, toggle_project_expanded,
-    tracked_project_ids,
+    project_ids, recent_projects, register_project, registration_error, select_project,
+    selected_project, selected_project_id, toggle_project_expanded, tracked_project_ids,
 };
 pub use quit::{OpenBruk, close_idle_session, shut_down_for_quit};
 pub use reset::{

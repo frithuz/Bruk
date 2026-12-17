@@ -372,6 +372,10 @@ pub(super) fn warning(db: &Database, project: Option<u64>) -> Option<String> {
         .lock()
         .ok()
         .and_then(|db| db.pending_archive_count(project).ok());
+    archive_warning(count)
+}
+
+pub(crate) fn archive_warning(count: Option<u32>) -> Option<String> {
     let pending = match count {
         Some(0) => return None,
         Some(1) => "You will lose 1 pending archive delivery.".to_owned(),

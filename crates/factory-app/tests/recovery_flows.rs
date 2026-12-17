@@ -770,6 +770,32 @@ fn a_timer_checkpoint_can_continue_without_replaying_the_predecessor() {
 }
 
 #[test]
+fn project_removal_warns_before_discarding_an_interrupted_run() {
+    let temp = TempDir::new().unwrap();
+    run_child(temp.path(), "gate");
+    let path = temp.path().join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let mut app = open_interrupted(&path);
+    let pending = db.unfinished_workflow_runs().unwrap();
+    assert_eq!(pending.len(), 1);
+    app.press("role:button[Register Project]").unwrap();
+    let remove = "id:register-tracked-project-1-actions >> role:button[Remove]";
+    let message = app.open_alert(remove).message.unwrap();
+    assert!(message.contains("Unfinished runs: 1"));
+    assert!(message.contains("interrupted runs"));
+    app.choose_alert("Cancel");
+    app.wait_until_idle().unwrap();
+    assert_eq!(db.unfinished_workflow_runs().unwrap(), pending);
+    app.open_alert(remove);
+    app.choose_alert("Remove Project");
+    app.wait_for_gone("id:register-tracked-project-1", RUN_WAIT)
+        .unwrap();
+    assert!(db.unfinished_workflow_runs().unwrap().is_empty());
+    app.press("id:sidebar-inbox-btn").unwrap();
+    assert!(!app.screen().matches("id:inbox-held-open-run").unwrap());
+}
+
+#[test]
 fn audit_export_previews_the_interrupted_run_and_does_not_advance_it() {
     let temp = TempDir::new().unwrap();
     run_child(temp.path(), "gate");

@@ -1,6 +1,8 @@
 //! Pause, resume and restart through the same controls shipped in Bruk.
 
 mod common;
+#[path = "pause_flows/project_removal.rs"]
+mod project_removal;
 
 use tempfile::TempDir;
 

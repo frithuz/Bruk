@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 mod artifacts;
 mod export;
+pub(super) use export::Package;
 mod project;
 mod signing;
 pub(crate) use signing::Key;
