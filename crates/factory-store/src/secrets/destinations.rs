@@ -246,6 +246,14 @@ pub fn secret_projects(record: &SecretRecord) -> Vec<String> {
 }
 
 pub fn secret_repair(record: &SecretRecord, destinations: &[Destination]) -> Option<String> {
+    // The initial discovery may still be in flight.
+    if record.binding.is_keychain()
+        && destinations.is_empty()
+        && record.pending.is_none()
+        && super::keychain_provider_enabled()
+    {
+        return None;
+    }
     status(record, destinations).or_else(|| {
         crate::inbox::inbox().with(|i| {
             i.inbox.pending.iter().find_map(|r| match &r.body {
@@ -277,10 +285,9 @@ fn status(record: &SecretRecord, destinations: &[Destination]) -> Option<String>
         .find(|d| d.module == record.binding.module && d.store.id == record.binding.store)
     {
         Some(d) => d.store.error.map(|e| e.to_string()),
-        None if !record.binding.is_keychain() => Some(
+        None => Some(
             "Store unavailable. Enable or reconnect the provider in Settings › Modules.".to_owned(),
         ),
-        None => None,
     }
 }
 
@@ -303,7 +310,10 @@ pub(crate) fn sync_setup(
                 secret_name: Some(r.name.clone()),
                 provider_id: Some(r.binding.module.clone()),
                 reason: format!("Secret store · {reason}"),
-                fix: if r.pending.is_some() || r.binding.is_keychain() {
+                fix: if r.pending.is_some()
+                    || r.binding.is_keychain()
+                        && destinations.iter().any(|d| d.module == r.binding.module)
+                {
                     SecretFix::EditSecret(r.id.clone())
                 } else {
                     SecretFix::OpenProviderSettings(r.binding.module.clone())

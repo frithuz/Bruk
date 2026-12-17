@@ -104,7 +104,8 @@ pub(super) fn storage_choices(mut card: View) -> View {
     let resolved = all
         .iter()
         .any(|d| key(d) == preferred && available(d, Operation::Create));
-    let unresolved = !resolved && preferred.0 != KEYCHAIN_MODULE;
+    let unresolved =
+        !resolved && (preferred.0 != KEYCHAIN_MODULE || !store::keychain_provider_enabled());
     if unresolved {
         let module = preferred.0.clone();
         choices = choices
@@ -468,7 +469,7 @@ impl SecretDraft {
                 "Selected store unavailable ({}/{}). Refresh stores or choose another store.",
                 module, selected.1
             )));
-            if module != KEYCHAIN_MODULE {
+            if module != KEYCHAIN_MODULE || !store::keychain_provider_enabled() {
                 form = form.child(small_action_button(
                     &format!("{value_id}-repair"),
                     "Module Settings",
@@ -662,7 +663,7 @@ pub fn repair(record: &SecretRecord) -> View {
     };
     panel = panel.child(detail(message));
     let mut actions = view().flex_row().flex_wrap().gap(px(6.));
-    if !record.binding.is_keychain() {
+    if !record.binding.is_keychain() || !store::keychain_provider_enabled() {
         let module = record.binding.module.clone();
         actions = actions.child(small_action_button(
             &format!("secret-reconnect-{}", record.id),

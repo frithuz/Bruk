@@ -321,9 +321,9 @@ pub use secrets::{
     InheritedAppSecretView, NeededMcpVarStatus, NeededMcpVarView, active_project_env_secrets,
     active_project_github_sign_in, active_project_inherited_app_secrets,
     active_project_needed_mcp_vars, app_env_secrets, apply_secret_fix, clear_secrets_messages,
-    credentials, db_path_change_pending, github_token_credentials, projects_using_github_token,
-    secrets_error, secrets_feedback, secrets_store_status, take_secrets_prefill,
-    var_resolves_to_inherited_app_secret,
+    credentials, db_path_change_pending, github_token_credentials, keychain_provider_enabled,
+    projects_using_github_token, secrets_error, secrets_feedback, secrets_store_status,
+    take_secrets_prefill, var_resolves_to_inherited_app_secret,
 };
 pub use shell::{
     ActiveView, active_view, close_menubar_popover, menubar_anchor_bounds, menubar_popover_open,

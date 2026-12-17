@@ -207,7 +207,20 @@ pub enum NeededMcpVarStatus {
     Missing,
 }
 
+/// The OS can still be available for module-private credentials while the user has
+/// turned off its public provider. Checking registration never calls the provider.
+pub fn keychain_provider_enabled() -> bool {
+    secrets().with(|s| {
+        s.secret_resolver
+            .provider(factory_secrets::KEYCHAIN_MODULE)
+            .is_ok()
+    })
+}
+
 pub fn secrets_store_status() -> StoreStatus {
+    if !keychain_provider_enabled() {
+        return StoreStatus::Unavailable("Enable Keychain in Settings › Modules.".into());
+    }
     secrets().with(|s| s.secrets_store_status.clone())
 }
 
