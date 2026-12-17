@@ -1335,7 +1335,7 @@ mod tests {
     use factory_config::SandboxNetworkPolicy;
     use factory_module_api::issues::{IssueProject, WorkKind, WorkTarget};
     use factory_secrets::{
-        EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, SecretResolver, SecretSource,
+        EnvScope, Exposure, MemoryStore, SecretBinding, SecretKind, SecretRecord, SecretResolver,
         SecretState, SecretStore, SecretsMetadataSnapshot,
     };
     use factory_types::{AgentProviderId, DiffFileChange, GateChoice, ProjectSandboxMode};
@@ -2374,10 +2374,11 @@ mod tests {
                     scope: EnvScope::Project(1),
                     exposure: Exposure::AgentAndSteps,
                 },
-                source: SecretSource::Keychain,
+                binding: SecretBinding::keychain("api-key"),
+                revision: 0,
+                pending: None,
                 state: SecretState::Ready,
                 description: String::new(),
-                preview: None,
                 created_at: 0,
                 updated_at: 0,
                 last_used_at: None,

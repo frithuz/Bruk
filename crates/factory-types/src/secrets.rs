@@ -9,9 +9,6 @@ use crate::model::ProjectId;
 /// Immutable UUID v4 identifying a secret record. Used in Keychain account keys.
 pub type SecretId = String;
 
-/// Immutable identifier for a configured external secret manager (a command manager).
-pub type ManagerId = String;
-
 /// The project's MCP file, relative to the repository root. Antigravity reads it on its own.
 pub const AGENTS_MCP_CONFIG_PATH: &str = ".agents/mcp_config.json";
 /// The fallback project MCP file, used when [`AGENTS_MCP_CONFIG_PATH`] doesn't exist.
@@ -106,8 +103,6 @@ pub enum InternalPurpose {
     /// project can sign in with, or one a module's secret picker can offer. Saved as
     /// `git_hub_pat` before credentials had kinds; schema version 9 made those GitHub tokens.
     Credential { credential: CredentialKind },
-    /// Auth token for a Command Manager (MUST be Keychain-backed).
-    ManagerAuth { manager: ManagerId },
     /// Secret that backed a Claude or Codex CLI spawn-settings env var. Nothing reads these any
     /// more (the spawn settings went with the CLI drivers); kept so records saved before still
     /// load.
@@ -157,26 +152,6 @@ impl CredentialKind {
     }
 }
 
-/// Where a secret's value lives.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "source", rename_all = "snake_case")]
-pub enum SecretSource {
-    Keychain,
-    Manager {
-        manager: ManagerId,
-        reference: String,
-    },
-}
-
-impl SecretSource {
-    pub fn badge_label(&self) -> String {
-        match self {
-            Self::Keychain => "Keychain".to_owned(),
-            Self::Manager { manager, .. } => manager.clone(),
-        }
-    }
-}
-
 /// Availability state of a secret's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,7 +160,7 @@ pub enum SecretState {
     NeedsValue,
 }
 
-/// A failure to resolve an existing secret record or its backing store/manager.
+/// Safe to persist in an operational hold. Provider messages never enter the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum SecretFailure {
@@ -193,30 +168,14 @@ pub enum SecretFailure {
         secret_id: SecretId,
         name: String,
     },
-    ReferenceNotFound {
+    Provider {
         secret_id: SecretId,
         name: String,
-        manager: ManagerId,
-        detail: String,
-    },
-    ManagerLocked {
-        manager: ManagerId,
-        detail: String,
-    },
-    ManagerAuthFailed {
-        manager: ManagerId,
-        detail: String,
-    },
-    ManagerNotInstalled {
-        manager: ManagerId,
-        binary: String,
+        module: String,
+        error: factory_module_api::secret_provider::ProviderError,
     },
     StoreUnavailable {
         detail: String,
-    },
-    TimedOut {
-        manager: ManagerId,
-        timeout_secs: u64,
     },
     Cancelled,
 }
@@ -225,85 +184,48 @@ impl SecretFailure {
     pub fn short_message(&self) -> String {
         match self {
             Self::NeedsValue { name, .. } => format!("{name} has no value"),
-            Self::ReferenceNotFound { name, detail, .. } => {
-                if detail.is_empty() {
-                    format!("{name} was not found in the secret manager")
-                } else {
-                    format!("{name}: {detail}")
-                }
-            }
-            Self::ManagerLocked { manager, detail } => {
-                if detail.is_empty() {
-                    format!("{manager} is locked")
-                } else {
-                    format!("{manager} is locked: {detail}")
-                }
-            }
-            Self::ManagerAuthFailed { manager, detail } => {
-                if detail.is_empty() {
-                    format!("{manager} authentication failed")
-                } else {
-                    format!("{manager} authentication failed: {detail}")
-                }
-            }
-            Self::ManagerNotInstalled { binary, .. } => format!("{binary} wasn't found"),
-            Self::StoreUnavailable { detail } => {
-                if detail.is_empty() {
-                    "Keychain unavailable".to_owned()
-                } else {
-                    format!("Keychain unavailable: {detail}")
-                }
-            }
-            Self::TimedOut {
-                manager,
-                timeout_secs,
-            } => format!("{manager} timed out after {timeout_secs}s"),
-            Self::Cancelled => "Secret resolution was cancelled".to_owned(),
+            Self::Provider { name, error, .. } => format!("{name}: {error}"),
+            Self::StoreUnavailable { detail } => detail.clone(),
+            Self::Cancelled => "Secret resolution was cancelled".into(),
         }
     }
-
     pub fn fix(&self) -> SecretFix {
+        use factory_module_api::secret_provider::ProviderError;
         match self {
-            Self::NeedsValue { secret_id, .. } | Self::ReferenceNotFound { secret_id, .. } => {
-                SecretFix::EditSecret(secret_id.clone())
+            Self::NeedsValue { secret_id, .. }
+            | Self::Provider {
+                secret_id,
+                error: ProviderError::Missing | ProviderError::UnknownOutcome,
+                ..
+            } => SecretFix::EditSecret(secret_id.clone()),
+            Self::Provider { module, .. } if module != "bruk.keychain" => {
+                SecretFix::OpenProviderSettings(module.clone())
             }
-            Self::ManagerLocked { manager, .. } | Self::TimedOut { manager, .. } => {
-                SecretFix::UnlockManager(manager.clone())
-            }
-            Self::ManagerNotInstalled { manager, .. } | Self::ManagerAuthFailed { manager, .. } => {
-                SecretFix::OpenManagerSettings(manager.clone())
-            }
-            Self::StoreUnavailable { .. } => SecretFix::OpenSecretsSettings,
+            Self::StoreUnavailable { .. } | Self::Provider { .. } => SecretFix::OpenSecretsSettings,
             Self::Cancelled => SecretFix::None,
         }
     }
-
-    /// Converts this failure into a blocking [`SecretProblem`].
     pub fn to_problem(&self, project_id: Option<ProjectId>) -> SecretProblem {
-        let secret_name = match self {
-            Self::NeedsValue { name, .. } | Self::ReferenceNotFound { name, .. } => {
-                Some(name.clone())
+        let (secret_id, secret_name, provider_id) = match self {
+            Self::NeedsValue { secret_id, name } => {
+                (Some(secret_id.clone()), Some(name.clone()), None)
             }
-            _ => None,
-        };
-        let secret_id = match self {
-            Self::NeedsValue { secret_id, .. } | Self::ReferenceNotFound { secret_id, .. } => {
-                Some(secret_id.clone())
-            }
-            _ => None,
-        };
-        let manager_id = match self {
-            Self::ReferenceNotFound { manager, .. }
-            | Self::ManagerLocked { manager, .. }
-            | Self::ManagerAuthFailed { manager, .. }
-            | Self::ManagerNotInstalled { manager, .. }
-            | Self::TimedOut { manager, .. } => Some(manager.clone()),
-            _ => None,
+            Self::Provider {
+                secret_id,
+                name,
+                module,
+                ..
+            } => (
+                Some(secret_id.clone()),
+                Some(name.clone()),
+                Some(module.clone()),
+            ),
+            _ => (None, None, None),
         };
         SecretProblem {
-            secret_name,
             secret_id,
-            manager_id,
+            secret_name,
+            provider_id,
             project_id,
             reason: self.short_message(),
             fix: self.fix(),
@@ -320,7 +242,7 @@ pub struct SecretProblem {
     #[serde(default)]
     pub secret_id: Option<SecretId>,
     #[serde(default)]
-    pub manager_id: Option<ManagerId>,
+    pub provider_id: Option<String>,
     #[serde(default)]
     pub project_id: Option<ProjectId>,
     pub reason: String,
@@ -349,7 +271,7 @@ impl SecretProblem {
             "secret:{}:{}:{}:{}",
             self.secret_id.as_deref().unwrap_or(""),
             self.secret_name.as_deref().unwrap_or(""),
-            self.manager_id.as_deref().unwrap_or(""),
+            self.provider_id.as_deref().unwrap_or(""),
             self.reason,
         )
     }
@@ -366,8 +288,7 @@ pub enum SecretFix {
         project_id: Option<ProjectId>,
     },
     EditSecret(SecretId),
-    UnlockManager(ManagerId),
-    OpenManagerSettings(ManagerId),
+    OpenProviderSettings(String),
     OpenSecretsSettings,
     ResumeQueuedWork {
         project_id: ProjectId,
@@ -380,8 +301,7 @@ impl SecretFix {
         match self {
             Self::AddSecret { .. } => Some("Add Secret…"),
             Self::EditSecret(_) => Some("Edit Secret…"),
-            Self::UnlockManager(_) => Some("Unlock & Retry"),
-            Self::OpenManagerSettings(_) => Some("Open Manager Settings"),
+            Self::OpenProviderSettings(_) => Some("Open Module Settings"),
             Self::OpenSecretsSettings => Some("Open Secrets Settings"),
             Self::ResumeQueuedWork { .. } => Some("Resume Queued Work"),
             Self::None => None,

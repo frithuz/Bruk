@@ -193,7 +193,7 @@ impl SecretRedactor {
                     {
                         continue;
                     }
-                    if super::looks_like_secret_key(key) && !val.is_null() {
+                    if super::is_secret_field(key) && !val.is_null() {
                         *val = Value::String("[secret:internal]".into());
                     } else {
                         self.redact_json_value(val);

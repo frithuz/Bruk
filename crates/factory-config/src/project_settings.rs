@@ -141,9 +141,6 @@ pub struct ProjectSettings {
     pub intakes: ProjectIntakes,
     pub github_repo: String,
     pub github_auth_mode: IssueSourceAuthMode,
-    /// Legacy preview field kept for backward-compat deserialization; replaced by `github_pat_id`.
-    #[serde(default)]
-    pub github_token_last4: Option<String>,
     /// The app's GitHub token credential (`Internal { purpose: Credential { credential: GitHubToken } }`)
     /// this project signs in with.
     #[serde(default)]
@@ -312,7 +309,6 @@ impl ProjectSettings {
             sources: ProjectSources::github(),
             github_repo: String::new(),
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
-            github_token_last4: None,
             github_pat_id: None,
             intakes: ProjectIntakes::default(),
             max_concurrent_runs: 2,
@@ -392,7 +388,6 @@ impl ProjectSettings {
             },
             github_repo: "acme/api-gateway".to_owned(),
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
-            github_token_last4: None,
             github_pat_id: None,
             intakes: factory_github::work_queue::sample_intakes(),
             max_concurrent_runs: 2,
@@ -551,25 +546,16 @@ impl ProjectSettings {
 
     /// GitHub sign-in for merge checks, for the `Sign-in` row under General › Pull requests.
     pub fn sign_in_summary(&self) -> String {
-        self.sign_in_summary_with_pat(None, None)
+        self.sign_in_summary_with_pat(None)
     }
 
     /// GitHub sign-in for merge checks, naming the selected GitHub PAT when available.
-    pub fn sign_in_summary_with_pat(
-        &self,
-        pat_name: Option<&str>,
-        pat_preview: Option<&str>,
-    ) -> String {
+    pub fn sign_in_summary_with_pat(&self, pat_name: Option<&str>) -> String {
         match self.github_auth_mode {
             IssueSourceAuthMode::GitHubCli => "Your GitHub CLI (gh) sign-in".to_owned(),
             IssueSourceAuthMode::PersonalToken => {
                 if let Some(name) = pat_name {
-                    match pat_preview {
-                        Some(preview) => format!("Personal access token · {name} ({preview})"),
-                        None => format!("Personal access token · {name}"),
-                    }
-                } else if let Some(tail) = self.github_token_last4.as_deref() {
-                    format!("Personal access token (ghp_••••••••••••{tail})")
+                    format!("Personal access token · {name}")
                 } else if self.github_pat_id.is_some() {
                     "Personal access token (configured)".to_owned()
                 } else {
@@ -588,23 +574,6 @@ impl ProjectSettings {
 
     pub fn set_issue_source(&mut self, source: IssueSourceKind) {
         self.sources.select(source.module_source());
-    }
-
-    /// Switches GitHub sign-in to a masked personal access token.
-    pub fn set_github_token(&mut self, raw_token: &str) -> Result<(), ProjectSettingsError> {
-        let trimmed = raw_token.trim();
-        if trimmed.is_empty() {
-            return Err(ProjectSettingsError::EmptyToken);
-        }
-        let chars: Vec<char> = trimmed.chars().collect();
-        let tail: String = if chars.len() >= 4 {
-            chars[chars.len() - 4..].iter().collect()
-        } else {
-            trimmed.to_owned()
-        };
-        self.github_auth_mode = IssueSourceAuthMode::PersonalToken;
-        self.github_token_last4 = Some(tail);
-        Ok(())
     }
 
     /// Switches GitHub sign-in back to the local GitHub CLI session.
@@ -1038,14 +1007,15 @@ mod tests {
         let mut settings =
             ProjectSettings::for_project("api-gateway", "/workspace/api-gateway", "main");
 
-        assert_eq!(
-            settings.set_github_token("   "),
-            Err(ProjectSettingsError::EmptyToken)
-        );
-        settings.set_github_token("ghp_demo_secret_77ab").unwrap();
+        settings.github_auth_mode = IssueSourceAuthMode::PersonalToken;
+        settings.github_pat_id = Some("opaque".into());
         assert_eq!(
             settings.sign_in_summary(),
-            "Personal access token (ghp_••••••••••••77ab)"
+            "Personal access token (configured)"
+        );
+        assert_eq!(
+            settings.sign_in_summary_with_pat(Some("Work · Vault")),
+            "Personal access token · Work · Vault"
         );
         settings.use_github_cli();
         assert_eq!(settings.sign_in_summary(), "Your GitHub CLI (gh) sign-in");
@@ -1073,11 +1043,6 @@ mod tests {
     fn token_and_secret_masks_count_characters_not_bytes() {
         let mut settings =
             ProjectSettings::for_project("api-gateway", "/workspace/api-gateway", "main");
-
-        settings.set_github_token("ghp_🔑🔑🔑🔑x").unwrap();
-        assert_eq!(settings.github_token_last4.as_deref(), Some("🔑🔑🔑x"));
-        settings.set_github_token("🔑🔑").unwrap();
-        assert_eq!(settings.github_token_last4.as_deref(), Some("🔑🔑"));
 
         settings.add_env_var("SHORT_SECRET", "🔑🔑", true).unwrap();
         assert_eq!(

@@ -35,9 +35,4 @@ keyring-core.workspace = true
 windows-native-keyring-store.workspace = true
 
 [dev-dependencies]
-# `ChildCommand::arm_timeout_on`, so a manager's subprocess is ready before its timeout counts.
-factory-types = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
-
-[target.'cfg(unix)'.dev-dependencies]
-libc.workspace = true

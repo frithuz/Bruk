@@ -1,11 +1,11 @@
-//! Async / off-UI-thread secret resolution, 4-level precedence, single-flight manager
-//! coalescing, execution caches (`RunSecretsCache`, `ChatSecretsCache`), and workflow AST preflight.
+//! Authorized reads from the active profile. Every caller resolves against a
+//! metadata snapshot and releases all database locks before entering a provider.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -15,14 +15,11 @@ use secrecy::SecretString;
 use factory_types::{ProjectId, current_unix_seconds};
 
 use super::{
-    EnvScope, Exposure, ManagerId, SecretFailure, SecretId, SecretKind, SecretRecord, SecretSource,
-    SecretState, SecretsSettings,
-    handled::HandledSecrets,
-    keychain_account_key,
-    managers::{CancellationToken, ManagerRegistry},
-    redactor::SecretRedactor,
-    store::{SecretError, SecretStore},
+    CancellationToken, EnvScope, Exposure, HandledSecrets, KEYCHAIN_MODULE, KeychainModule,
+    SecretFailure, SecretId, SecretKind, SecretRecord, SecretRedactor, SecretState, SecretStore,
+    SecretsSettings, providers::*,
 };
+use factory_module_api::secret_provider::*;
 
 /// Idle TTL for per-chat secret caching (§4: 10 minutes).
 pub const CHAT_SECRETS_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -110,7 +107,7 @@ impl ResolvedSecrets {
 }
 
 /// Immutable snapshot of secret metadata and project scoping rules so background threads never
-/// hold the SQLite database lock during Keychain/manager calls.
+/// hold the SQLite database lock during provider calls.
 #[derive(Debug, Clone, Default)]
 pub struct SecretsMetadataSnapshot {
     pub db_instance_id: String,
@@ -320,95 +317,57 @@ impl SecretsCache for ChatSecretsCache {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Single-flight manager coalescing
-// ---------------------------------------------------------------------------------------------
+type ReadValue = Result<SecretString, ProviderError>;
 
-/// The values a finished batch resolved, by reference, and when it finished. Failures are never
-/// kept: a locked manager, a timeout or the leader's own cancellation says nothing about the next
-/// caller's attempt.
-type CoalescedBatchValues = (Instant, BTreeMap<String, SecretString>);
-
-struct SingleFlightEntry {
-    in_flight: Mutex<Flight>,
-    /// Signalled when the leader lets go, and when a waiting caller's token is cancelled.
-    cv: Condvar,
-    /// Short-lived values shared among callers that arrived while a batch was running.
-    recent: Mutex<Option<CoalescedBatchValues>>,
-    /// Signalled whenever a caller starts waiting, for tests that need one to be waiting.
-    #[cfg(test)]
-    waiting: Condvar,
-}
-
-/// Whether a manager call is under way, under [`SingleFlightEntry::in_flight`]'s lock.
 #[derive(Default)]
 struct Flight {
-    /// A caller is invoking the manager.
-    leading: bool,
-    /// How many callers are waiting for it to finish.
-    #[cfg(test)]
-    waiters: usize,
+    result: Mutex<Option<ReadValue>>,
+    cancelled: AtomicBool,
+    cv: Condvar,
 }
 
-impl SingleFlightEntry {
-    fn new() -> Self {
-        Self {
-            in_flight: Mutex::new(Flight::default()),
-            cv: Condvar::new(),
-            recent: Mutex::new(None),
-            #[cfg(test)]
-            waiting: Condvar::new(),
-        }
-    }
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FlightKey {
+    module: String,
+    store: String,
+    generation: u64,
+    epoch: u64,
+}
 
-    fn lock_flight(&self) -> MutexGuard<'_, Flight> {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
+pub fn provider_context(cancel: &CancellationToken) -> ProviderContext {
+    ProviderContext::new(cancel.clone(), Instant::now() + Duration::from_secs(30))
+}
 
-    /// Wakes the callers waiting for the batch to look at their tokens again. The lock is taken
-    /// first, so a caller that has just looked and is about to wait doesn't miss it.
-    fn wake(&self) {
-        drop(self.lock_flight());
-        self.cv.notify_all();
+fn missing(rec: &SecretRecord) -> SecretFailure {
+    SecretFailure::NeedsValue {
+        secret_id: rec.id.clone(),
+        name: rec.name.clone(),
     }
 }
 
-/// Held by the caller that is invoking a manager. Dropping it, when the batch returns or while a
-/// panic unwinds, releases leadership and wakes the waiting callers, so none of them waits on a
-/// batch that will never finish.
-struct SingleFlightLeader<'a> {
-    entry: &'a SingleFlightEntry,
-}
-
-impl Drop for SingleFlightLeader<'_> {
-    fn drop(&mut self) {
-        self.entry.lock_flight().leading = false;
-        self.entry.cv.notify_all();
+fn problem(rec: &SecretRecord, error: ProviderError) -> SecretFailure {
+    if error == ProviderError::Cancelled {
+        return SecretFailure::Cancelled;
+    }
+    SecretFailure::Provider {
+        secret_id: rec.id.clone(),
+        name: rec.name.clone(),
+        module: rec.binding.module.clone(),
+        error,
     }
 }
-
-const SINGLE_FLIGHT_COALESCE_WINDOW: Duration = Duration::from_secs(2);
-
-// ---------------------------------------------------------------------------------------------
-// SecretResolver
-// ---------------------------------------------------------------------------------------------
 
 /// Off-UI-thread secret resolver shared across workflow runs, chat turns, and GitHub sync jobs.
 pub struct SecretResolver {
     store: Arc<dyn SecretStore>,
     snapshot: RwLock<Arc<SecretsMetadataSnapshot>>,
-    custom_managers: RwLock<BTreeMap<ManagerId, Arc<dyn super::managers::SecretManager>>>,
+    registry: RwLock<Option<Arc<dyn ProviderRegistry>>>,
     generation: AtomicU64,
-    single_flight: Mutex<BTreeMap<ManagerId, Arc<SingleFlightEntry>>>,
+    single_flight: Mutex<BTreeMap<(FlightKey, String), Arc<Flight>>>,
     pending_last_used: Mutex<BTreeMap<SecretId, i64>>,
     pending_needs_value: Mutex<BTreeSet<SecretId>>,
     /// Every value read, kept until Bruk quits.
     handled: Arc<HandledSecrets>,
-    /// The monotonic clock the coalescing window is read from: `Instant::now` unless a test
-    /// stands in for it.
-    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl std::fmt::Debug for SecretResolver {
@@ -424,21 +383,13 @@ impl SecretResolver {
         Self {
             store,
             snapshot: RwLock::new(Arc::new(snapshot)),
-            custom_managers: RwLock::new(BTreeMap::new()),
+            registry: RwLock::new(None),
             generation: AtomicU64::new(1),
             single_flight: Mutex::new(BTreeMap::new()),
             pending_last_used: Mutex::new(BTreeMap::new()),
             pending_needs_value: Mutex::new(BTreeSet::new()),
             handled: HandledSecrets::new(),
-            clock: Arc::new(Instant::now),
         }
-    }
-
-    /// Reads the coalescing window from `clock` rather than `Instant::now`.
-    #[cfg(test)]
-    fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
-        self.clock = Arc::new(clock);
-        self
     }
 
     /// Keeps every value this resolver reads in `handled`, which other resolvers may share: the
@@ -451,8 +402,7 @@ impl SecretResolver {
     }
 
     /// The values of the secrets this resolver has read, for whatever reason: a run's or chat's
-    /// secrets, a GitHub token, a secret picked for a module, and what secret managers read of
-    /// their own credentials. Each stays, even after its secret changes or goes, until Bruk quits.
+    /// secrets, a GitHub token, a secret picked for a module, and other credentials. Each stays, even after its secret changes or goes, until Bruk quits.
     /// Nothing is read just for this.
     pub fn handled_secrets(&self) -> Arc<HandledSecrets> {
         Arc::clone(&self.handled)
@@ -489,14 +439,133 @@ impl SecretResolver {
         )
     }
 
-    /// Registers a custom/mock [`SecretManager`] (primarily for tests).
-    pub fn register_custom_manager(&self, manager: Arc<dyn super::managers::SecretManager>) {
-        self.custom_managers
-            .write()
-            .expect("custom managers lock poisoned")
-            .insert(manager.id().clone(), manager);
+    pub fn set_registry(&self, registry: Arc<dyn ProviderRegistry>) {
+        *self.registry.write().unwrap() = Some(registry);
+        self.bump_generation();
     }
 
+    fn registry(&self) -> Option<Arc<dyn ProviderRegistry>> {
+        self.registry.read().unwrap().clone()
+    }
+
+    pub fn provider_generation(&self) -> u64 {
+        self.registry().map_or(0, |r| r.generation())
+    }
+
+    pub fn provider(&self, module: &str) -> Result<Arc<dyn SecretProvider>, ProviderError> {
+        if let Some(reg) = self.registry() {
+            return reg.provider(module).ok_or(ProviderError::Unavailable);
+        }
+        // Before startup, and for isolated headless clients, use the same
+        // built-in implementation. Never redirect a missing registration.
+        if module == KEYCHAIN_MODULE {
+            Ok(Arc::new(KeychainModule::new(
+                self.store(),
+                self.snapshot().db_instance_id.clone(),
+            )))
+        } else {
+            Err(ProviderError::Unavailable)
+        }
+    }
+
+    pub fn inventory(&self) -> Vec<(String, String)> {
+        self.registry().map_or_else(
+            || vec![(KEYCHAIN_MODULE.to_owned(), "Keychain".into())],
+            |r| r.providers(),
+        )
+    }
+
+    pub fn destinations(&self) -> Vec<Destination> {
+        let providers = self.inventory();
+        let mut out = Vec::new();
+        for (module, module_label) in providers {
+            if let Ok(stores) = self
+                .provider(&module)
+                .and_then(|p| p.stores(&provider_context(&CancellationToken::new())))
+            {
+                out.extend(stores.into_iter().map(|store| Destination {
+                    module: module.clone(),
+                    module_label: module_label.clone(),
+                    store,
+                }));
+            }
+        }
+        out
+    }
+
+    pub fn authorized_provider(
+        &self,
+        module: &str,
+        store: &str,
+        op: Operation,
+        ctx: &ProviderContext,
+    ) -> Result<(Arc<dyn SecretProvider>, Store), ProviderError> {
+        ctx.check()?;
+        let p = self.provider(module)?;
+        let live = p
+            .stores(ctx)?
+            .into_iter()
+            .find(|s| s.id == store)
+            .ok_or(ProviderError::Unavailable)?;
+        if let Some(e) = live.error {
+            return Err(e);
+        }
+        if !live.supports(op) {
+            return Err(ProviderError::Unsupported);
+        }
+        ctx.check()?;
+        Ok((p, live))
+    }
+
+    pub fn find(
+        &self,
+        dest: &Destination,
+        request: FindRequest,
+        cancel: &CancellationToken,
+    ) -> Result<SelectionPage, String> {
+        let search = || -> Result<SelectionPage, ProviderError> {
+            let profile = self.snapshot().db_instance_id.clone();
+            let generation = (self.generation(), self.provider_generation());
+            let ctx = provider_context(cancel);
+            request.validate()?;
+            let (provider, live) =
+                self.authorized_provider(&dest.module, &dest.store.id, Operation::Find, &ctx)?;
+            if !request.exact && !live.search {
+                return Err(ProviderError::Unsupported);
+            }
+            let page = provider.find(&ctx, &live.id, &request)?;
+            ctx.check()?;
+            page.validate(&request, live.supports(Operation::Delete))?;
+            if generation != (self.generation(), self.provider_generation()) {
+                return Err(ProviderError::Cancelled);
+            }
+            Ok(SelectionPage {
+                candidates: page
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| Selection {
+                        destination: dest.clone(),
+                        candidate,
+                        profile: profile.clone(),
+                        generation,
+                        cancel: SelectionGuard(cancel.clone()),
+                    })
+                    .collect(),
+                next: page.next_cursor,
+            })
+        };
+        search().map_err(|e| e.to_string())
+    }
+
+    pub fn validate_selection(&self, selection: &Selection) -> Result<(), ProviderError> {
+        if selection.cancel.0.is_cancelled()
+            || selection.profile != self.snapshot().db_instance_id
+            || selection.generation != (self.generation(), self.provider_generation())
+        {
+            return Err(ProviderError::Cancelled);
+        }
+        Ok(())
+    }
     /// Drains queued `last_used_at` timestamp updates for batched persistence to SQLite.
     pub fn drain_last_used_updates(&self) -> BTreeMap<SecretId, i64> {
         let mut guard = self
@@ -541,36 +610,15 @@ impl SecretResolver {
         }
     }
 
-    fn build_manager_registry(&self, snap: &SecretsMetadataSnapshot) -> ManagerRegistry {
-        // What the managers read of their own credentials is kept too.
-        let mut reg = ManagerRegistry::from_settings(
-            &snap.settings,
-            self.handled.watching(Arc::clone(&self.store)),
-            &snap.db_instance_id,
-        );
-        for mgr in self
-            .custom_managers
-            .read()
-            .expect("custom managers lock poisoned")
-            .values()
-        {
-            reg.insert(Arc::clone(mgr));
-        }
-        reg
-    }
-
-    /// Resolves the environment the agent and workflow shell steps get for `project`: its plain
-    /// variables and every "Agent and steps" secret it can see, in one Keychain pass and one
-    /// single-flight call per manager. MUST be called on a background worker thread, never the
-    /// UI thread.
+    /// Call on a worker. Only local Keychain values can outlive a step or turn.
     pub fn resolve_for_execution(
         &self,
         project: ProjectId,
         cache: &mut dyn SecretsCache,
         cancel: &CancellationToken,
     ) -> ResolvedSecrets {
-        let snap = self.snapshot();
         let current_gen = self.generation();
+        let snap = self.snapshot();
         let mut out = ResolvedSecrets::default();
 
         // Always strip the tool tokens no child should get from child environments.
@@ -711,292 +759,211 @@ impl SecretResolver {
             }
         }
 
-        // Resolve matched SecretRecords in one Keychain pass + one single-flight batch per manager.
-        self.resolve_record_batch(
-            &snap,
-            current_gen,
-            &records_to_resolve,
-            cache,
-            cancel,
-            &mut out,
-        );
-
-        for (name, rec, _) in &records_to_resolve {
-            if let Some(err) = out.failures.get(name) {
-                log_lookup_failure(rec, err);
+        let records: Vec<_> = records_to_resolve.iter().map(|(_, rec, _)| *rec).collect();
+        let results = self.read_authorized(&snap, current_gen, &records, cache, cancel);
+        for (name, rec, is_app_scoped) in records_to_resolve {
+            match &results[&rec.id] {
+                Ok(value) => {
+                    out.values.insert(
+                        name,
+                        ResolvedValue {
+                            value: value.clone(),
+                            origin: ValueOrigin::Secret {
+                                secret_id: rec.id.clone(),
+                                is_app_scoped,
+                            },
+                        },
+                    );
+                }
+                Err(e) => {
+                    if matches!(e, SecretFailure::NeedsValue { .. })
+                        && rec.state == SecretState::Ready
+                    {
+                        out.needs_value_downgrades.push(rec.id.clone())
+                    }
+                    out.failures.insert(name, e.clone());
+                }
             }
         }
-
-        // Any name that resolved successfully should not also be in strip_from_child_env.
         for resolved_name in out.values.keys() {
             out.strip_from_child_env.remove(resolved_name);
         }
-
         out
     }
 
-    fn resolve_record_batch(
+    /// Only the references selected by the caller's authorization pass get here.
+    fn read_authorized(
         &self,
         snap: &SecretsMetadataSnapshot,
-        current_gen: u64,
-        records: &[(String, &SecretRecord, bool)],
+        generation: u64,
+        records: &[&SecretRecord],
         cache: &mut dyn SecretsCache,
         cancel: &CancellationToken,
-        out: &mut ResolvedSecrets,
-    ) {
-        type ManagerBatchItem<'a> = (String, &'a SecretRecord, bool, String);
-        let mut manager_batches: BTreeMap<ManagerId, Vec<ManagerBatchItem<'_>>> = BTreeMap::new();
-
-        for (canonical_name, rec, is_app) in records {
-            if cancel.is_cancelled() {
-                out.failures
-                    .insert(canonical_name.clone(), SecretFailure::Cancelled);
-                continue;
-            }
-
-            // Check execution cache first.
-            if let Some(cached) = cache.get(&rec.id, current_gen) {
-                self.record_read(rec, &cached);
-                out.values.insert(
-                    canonical_name.clone(),
-                    ResolvedValue {
-                        value: cached,
-                        origin: ValueOrigin::Secret {
-                            secret_id: rec.id.clone(),
-                            is_app_scoped: *is_app,
-                        },
-                    },
-                );
-                continue;
-            }
-
-            if rec.state == SecretState::NeedsValue {
-                out.failures.insert(
-                    canonical_name.clone(),
-                    SecretFailure::NeedsValue {
-                        secret_id: rec.id.clone(),
-                        name: rec.name.clone(),
-                    },
-                );
-                continue;
-            }
-
-            match &rec.source {
-                SecretSource::Keychain => {
-                    let account_key = keychain_account_key(&snap.db_instance_id, &rec.id);
-                    match self.store.get(&account_key) {
-                        Ok(Some(val)) => {
-                            cache.insert(rec.id.clone(), val.clone(), current_gen);
-                            self.record_read(rec, &val);
-                            out.values.insert(
-                                canonical_name.clone(),
-                                ResolvedValue {
-                                    value: val,
-                                    origin: ValueOrigin::Secret {
-                                        secret_id: rec.id.clone(),
-                                        is_app_scoped: *is_app,
-                                    },
-                                },
-                            );
-                        }
-                        Ok(None) => {
-                            // SQLite says Ready but Keychain item is missing -> downgrade to NeedsValue.
-                            out.needs_value_downgrades.push(rec.id.clone());
-                            self.record_needs_value_downgrade(&rec.id);
-                            out.failures.insert(
-                                canonical_name.clone(),
-                                SecretFailure::NeedsValue {
-                                    secret_id: rec.id.clone(),
-                                    name: rec.name.clone(),
-                                },
-                            );
-                        }
-                        Err(SecretError::Locked) => {
-                            out.failures.insert(
-                                canonical_name.clone(),
-                                SecretFailure::StoreUnavailable {
-                                    detail: "OS Keychain is locked".to_owned(),
-                                },
-                            );
-                        }
-                        Err(err) => {
-                            out.failures.insert(
-                                canonical_name.clone(),
-                                SecretFailure::StoreUnavailable {
-                                    detail: err.to_string(),
-                                },
-                            );
-                        }
-                    }
-                }
-                SecretSource::Manager { manager, reference } => {
-                    manager_batches.entry(manager.clone()).or_default().push((
-                        canonical_name.clone(),
-                        *rec,
-                        *is_app,
-                        reference.clone(),
-                    ));
-                }
-            }
-        }
-
-        if manager_batches.is_empty() {
-            return;
-        }
-
-        let registry = self.build_manager_registry(snap);
-        for (manager_id, items) in manager_batches {
-            let Some(manager) = registry.get(&manager_id) else {
-                let err = SecretFailure::ManagerNotInstalled {
-                    manager: manager_id.clone(),
-                    binary: snap.settings.manager_display_name(&manager_id),
-                };
-                for (name, _, _, _) in items {
-                    out.failures.insert(name, err.clone());
-                }
-                continue;
-            };
-
-            let refs: Vec<String> = items.iter().map(|(_, _, _, r)| r.clone()).collect();
-            let batch_res =
-                self.resolve_manager_single_flight(&manager_id, &manager, &refs, cancel);
-
-            for (canonical_name, rec, is_app, reference) in items {
-                match batch_res.get(&reference) {
-                    Some(Ok(val)) => {
-                        cache.insert(rec.id.clone(), val.clone(), current_gen);
-                        self.record_read(rec, val);
-                        out.values.insert(
-                            canonical_name,
-                            ResolvedValue {
-                                value: val.clone(),
-                                origin: ValueOrigin::Secret {
-                                    secret_id: rec.id.clone(),
-                                    is_app_scoped: is_app,
-                                },
-                            },
-                        );
-                    }
-                    Some(Err(err)) => {
-                        let enriched = enrich_failure_with_record(err.clone(), rec);
-                        out.failures.insert(canonical_name, enriched);
-                    }
-                    None => {
-                        out.failures.insert(
-                            canonical_name,
-                            SecretFailure::ReferenceNotFound {
-                                secret_id: rec.id.clone(),
-                                name: rec.name.clone(),
-                                manager: manager_id.clone(),
-                                detail: "manager did not return a value for reference".to_owned(),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Single-flight coalescing per manager so parallel runs starting concurrently do not trigger
-    /// duplicate Touch ID prompts or colliding CLI calls.
-    ///
-    /// A caller reuses the values a batch resolved within [`SINGLE_FLIGHT_COALESCE_WINDOW`] only
-    /// when there's one for every reference it needs; otherwise it calls the manager itself with
-    /// its own cancellation token, so another caller's failure or cancellation never becomes its
-    /// result.
-    fn resolve_manager_single_flight(
-        &self,
-        manager_id: &str,
-        manager: &Arc<dyn super::managers::SecretManager>,
-        refs: &[String],
-        cancel: &CancellationToken,
     ) -> BTreeMap<String, Result<SecretString, SecretFailure>> {
-        let entry = {
-            let mut map = self
-                .single_flight
-                .lock()
-                .expect("single_flight lock poisoned");
-            Arc::clone(
-                map.entry(manager_id.to_owned())
-                    .or_insert_with(|| Arc::new(SingleFlightEntry::new())),
-            )
-        };
-
-        // Wait if another thread is currently invoking this manager. Only this caller's own
-        // cancellation ends the wait early, and it wakes the wait at once. The hook is registered
-        // before the lock is taken, since on a token that is already cancelled it runs straight
-        // away and takes the lock itself.
-        let wake = {
-            let entry = Arc::clone(&entry);
-            cancel.on_cancel(move || entry.wake())
-        };
-        let mut flight = entry.lock_flight();
-        while flight.leading {
+        let epoch = self.provider_generation();
+        let mut out = BTreeMap::new();
+        let mut groups = BTreeMap::<(&str, &str), Vec<&SecretRecord>>::new();
+        for &rec in records {
+            let b = &rec.binding;
+            if rec
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.outcome != PendingOutcome::Failed)
+            {
+                out.insert(
+                    rec.id.clone(),
+                    Err(problem(rec, ProviderError::UnknownOutcome)),
+                );
+            } else if rec.state == SecretState::NeedsValue {
+                out.insert(rec.id.clone(), Err(missing(rec)));
+            } else if b.is_keychain()
+                && let Some(value) = cache.get(&rec.id, generation)
+            {
+                out.insert(rec.id.clone(), Ok(value));
+            } else {
+                groups.entry((&b.module, &b.store)).or_default().push(rec)
+            }
+        }
+        for ((module, store), group) in groups {
+            let refs: BTreeSet<_> = group.iter().map(|r| r.binding.reference.as_str()).collect();
+            let mut values = BTreeMap::new();
+            for chunk in refs.into_iter().collect::<Vec<_>>().chunks(MAX_BATCH) {
+                let key = FlightKey {
+                    module: module.into(),
+                    store: store.into(),
+                    generation,
+                    epoch,
+                };
+                values.extend(self.read_batch(key, chunk, cancel));
+            }
+            for rec in group {
+                let result = values[&rec.binding.reference].clone();
+                if let Ok(v) = &result {
+                    self.record_read(rec, v);
+                }
+                let result = match result {
+                    Ok(v) => Ok(v),
+                    Err(ProviderError::Missing) if rec.binding.is_keychain() => {
+                        if self.generation() == generation {
+                            self.record_needs_value_downgrade(&rec.id)
+                        }
+                        Err(missing(rec))
+                    }
+                    Err(e) => Err(problem(rec, e)),
+                };
+                out.insert(rec.id.clone(), result);
+            }
+        }
+        for &rec in records {
             if cancel.is_cancelled() {
-                return refs
-                    .iter()
-                    .map(|r| (r.clone(), Err(SecretFailure::Cancelled)))
-                    .collect();
-            }
-            #[cfg(test)]
+                out.insert(rec.id.clone(), Err(SecretFailure::Cancelled));
+            } else if generation != self.generation()
+                || epoch != self.provider_generation()
+                || self.snapshot().db_instance_id != snap.db_instance_id
             {
-                flight.waiters += 1;
-                entry.waiting.notify_all();
-            }
-            flight = entry
-                .cv
-                .wait(flight)
-                .unwrap_or_else(PoisonError::into_inner);
-            #[cfg(test)]
+                out.insert(
+                    rec.id.clone(),
+                    Err(problem(rec, ProviderError::Unavailable)),
+                );
+            } else if rec.binding.is_keychain()
+                && let Some(Ok(value)) = out.get(&rec.id)
             {
-                flight.waiters -= 1;
+                cache.insert(rec.id.clone(), value.clone(), generation);
             }
         }
-        // Cancelling runs the hook after letting go of the token's lock, so unregistering it, which
-        // takes that lock, can't deadlock with a cancel while this lock is held.
-        drop(wake);
-
-        // Reuse what the just-completed leader resolved when it has a value for every ref we need.
-        {
-            let recent = entry.recent.lock().expect("recent lock poisoned");
-            if let Some((at, values)) = recent.as_ref()
-                && (self.clock)().saturating_duration_since(*at) <= SINGLE_FLIGHT_COALESCE_WINDOW
-                && refs.iter().all(|r| values.contains_key(r))
-            {
-                return refs
-                    .iter()
-                    .map(|r| (r.clone(), Ok(values[r].clone())))
-                    .collect();
-            }
-        }
-
-        // Become the leader for this manager until `leader` is dropped, even by a panic.
-        flight.leading = true;
-        drop(flight);
-        let leader = SingleFlightLeader { entry: &entry };
-
-        let ref_slices: Vec<&str> = refs.iter().map(String::as_str).collect();
-        let resolved = manager.resolve(&ref_slices, cancel);
-
-        // Publish the values, never the failures, briefly for any follower waiting on the same
-        // refs (e.g. concurrent runs).
-        {
-            let values = resolved
-                .iter()
-                .filter_map(|(r, res)| res.as_ref().ok().map(|val| (r.clone(), val.clone())))
-                .collect();
-            let mut recent = entry.recent.lock().expect("recent lock poisoned");
-            *recent = Some(((self.clock)(), values));
-        }
-
-        // Release leadership and wake waiting threads.
-        drop(leader);
-
-        resolved
+        out
     }
 
-    /// Resolves a sealed `Internal` credential by [`SecretId`] (for `gh`, manager auth, or
-    /// Claude/Codex spawn-settings secret env vars).
+    fn read_batch(
+        &self,
+        key: FlightKey,
+        refs: &[&str],
+        cancel: &CancellationToken,
+    ) -> BTreeMap<String, ReadValue> {
+        let mut mine = Vec::new();
+        let mut all = Vec::new();
+        let mut pending = self.single_flight.lock().unwrap();
+        for &reference in refs {
+            let k = (key.clone(), reference.to_owned());
+            let entry = pending.entry(k.clone()).or_insert_with(|| {
+                let flight = Arc::<Flight>::default();
+                mine.push((k, flight.clone()));
+                flight
+            });
+            all.push((reference, entry.clone()));
+        }
+        drop(pending);
+        let ctx = provider_context(cancel);
+        if !mine.is_empty() {
+            let requests: Vec<_> = mine
+                .iter()
+                .map(|((_, reference), _)| ReadRequest {
+                    id: crate::new_secret_id(),
+                    reference: reference.clone(),
+                })
+                .collect();
+            let perform = || -> Result<_, ProviderError> {
+                let (p, _) =
+                    self.authorized_provider(&key.module, &key.store, Operation::Read, &ctx)?;
+                let results = p.read(&ctx, &key.store, &requests)?;
+                validate_results(&requests, &results)?;
+                Ok(results
+                    .into_iter()
+                    .map(|r| (r.id, r.result.map(|v| SecretString::from(v.into_inner()))))
+                    .collect::<BTreeMap<_, _>>())
+            };
+            // Never strand waiters when an in-process module panics.
+            let results = std::panic::catch_unwind(std::panic::AssertUnwindSafe(perform))
+                .unwrap_or(Err(ProviderError::Unavailable));
+            let mut pending = self.single_flight.lock().unwrap();
+            for ((k, flight), request) in mine.into_iter().zip(requests) {
+                let value = match &results {
+                    Ok(values) => values[&request.id].clone(),
+                    Err(e) => Err(*e),
+                };
+                pending.remove(&k);
+                flight
+                    .cancelled
+                    .store(cancel.is_cancelled(), Ordering::Release);
+                *flight.result.lock().unwrap() = Some(value);
+                flight.cv.notify_all();
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (reference, flight) in all {
+            let waiter = flight.clone();
+            let _hook = cancel.on_cancel(move || {
+                drop(waiter.result.lock().unwrap());
+                waiter.cv.notify_all();
+            });
+            let mut result = flight.result.lock().unwrap();
+            while result.is_none() && ctx.check().is_ok() {
+                result = flight
+                    .cv
+                    .wait_timeout(
+                        result,
+                        ctx.deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .unwrap()
+                    .0;
+            }
+            let value = result.clone().unwrap_or(Err(ProviderError::Timeout));
+            drop(result);
+            if matches!(value, Err(ProviderError::Cancelled))
+                && ctx.check().is_ok()
+                && !cancel.is_cancelled()
+            {
+                // A cancelled leader cannot cancel other callers. Do not retry
+                // provider cancellations or failures on the leader's own behalf.
+                if flight.cancelled.load(Ordering::Acquire) {
+                    out.extend(self.read_batch(key.clone(), &[reference], cancel));
+                    continue;
+                }
+            }
+            out.insert(reference.to_owned(), value);
+        }
+        out
+    }
     pub fn resolve_internal(
         &self,
         id: &SecretId,
@@ -1005,9 +972,9 @@ impl SecretResolver {
         if cancel.is_cancelled() {
             return Err(SecretFailure::Cancelled);
         }
+        let current_gen = self.generation();
         let snap = self.snapshot();
         let Some(rec) = snap.find_by_id(id) else {
-            log::warn!(target: "bruk::secrets", "secrets.resolve_failed secret_id={id} name=- source=unknown manager=- kind=missing");
             return Err(SecretFailure::NeedsValue {
                 secret_id: id.clone(),
                 name: id.clone(),
@@ -1018,8 +985,9 @@ impl SecretResolver {
                 detail: format!("secret '{}' is not an internal credential", rec.name),
             });
         }
-        self.resolve_record(&snap, rec, cancel)
-            .inspect_err(|err| log_lookup_failure(rec, err))
+        self.read_authorized(&snap, current_gen, &[rec], &mut NoopSecretsCache, cancel)
+            .remove(id)
+            .unwrap()
     }
 
     /// Resolves a secret someone picked for a module's settings (a secret picker field in
@@ -1034,6 +1002,7 @@ impl SecretResolver {
         if cancel.is_cancelled() {
             return Err(SecretFailure::Cancelled);
         }
+        let current_gen = self.generation();
         let snap = self.snapshot();
         let Some(rec) = snap.find_by_id(id) else {
             return Ok(None);
@@ -1043,127 +1012,18 @@ impl SecretResolver {
                 detail: format!("secret '{}' can't be picked for a module", rec.name),
             });
         }
-        self.resolve_record(&snap, rec, cancel)
-            .inspect_err(|err| log_lookup_failure(rec, err))
+        self.read_authorized(&snap, current_gen, &[rec], &mut NoopSecretsCache, cancel)
+            .remove(id)
+            .unwrap()
             .map(Some)
-    }
-
-    /// Reads one record's value from the Keychain or its secret manager.
-    fn resolve_record(
-        &self,
-        snap: &SecretsMetadataSnapshot,
-        rec: &SecretRecord,
-        cancel: &CancellationToken,
-    ) -> Result<SecretString, SecretFailure> {
-        if rec.state == SecretState::NeedsValue {
-            return Err(SecretFailure::NeedsValue {
-                secret_id: rec.id.clone(),
-                name: rec.name.clone(),
-            });
-        }
-
-        match &rec.source {
-            SecretSource::Keychain => {
-                let account_key = keychain_account_key(&snap.db_instance_id, &rec.id);
-                match self.store.get(&account_key) {
-                    Ok(Some(val)) => {
-                        self.record_read(rec, &val);
-                        Ok(val)
-                    }
-                    Ok(None) => {
-                        self.record_needs_value_downgrade(&rec.id);
-                        Err(SecretFailure::NeedsValue {
-                            secret_id: rec.id.clone(),
-                            name: rec.name.clone(),
-                        })
-                    }
-                    Err(SecretError::Locked) => Err(SecretFailure::StoreUnavailable {
-                        detail: "OS Keychain is locked".to_owned(),
-                    }),
-                    Err(err) => Err(SecretFailure::StoreUnavailable {
-                        detail: err.to_string(),
-                    }),
-                }
-            }
-            SecretSource::Manager { manager, reference } => {
-                let registry = self.build_manager_registry(snap);
-                let Some(mgr) = registry.get(manager) else {
-                    return Err(SecretFailure::ManagerNotInstalled {
-                        manager: manager.clone(),
-                        binary: snap.settings.manager_display_name(manager),
-                    });
-                };
-                let batch = self.resolve_manager_single_flight(
-                    manager,
-                    &mgr,
-                    std::slice::from_ref(reference),
-                    cancel,
-                );
-                match batch.get(reference) {
-                    Some(Ok(val)) => {
-                        self.record_read(rec, val);
-                        Ok(val.clone())
-                    }
-                    Some(Err(err)) => Err(enrich_failure_with_record(err.clone(), rec)),
-                    None => Err(SecretFailure::ReferenceNotFound {
-                        secret_id: rec.id.clone(),
-                        name: rec.name.clone(),
-                        manager: manager.clone(),
-                        detail: "manager did not return a value".to_owned(),
-                    }),
-                }
-            }
-        }
-    }
-}
-
-/// A manager's error may quote its entire output or the secret reference.
-fn log_lookup_failure(rec: &SecretRecord, err: &SecretFailure) {
-    let (source, manager) = match &rec.source {
-        SecretSource::Keychain => ("keychain", "-"),
-        SecretSource::Manager { manager, .. } => ("manager", manager.as_str()),
-    };
-    let kind = match err {
-        SecretFailure::NeedsValue { .. } => "needs_value",
-        SecretFailure::ManagerNotInstalled { .. } => "not_installed",
-        SecretFailure::ManagerLocked { .. } => "locked",
-        SecretFailure::ManagerAuthFailed { .. } => "auth_failed",
-        SecretFailure::ReferenceNotFound { .. } => "reference_not_found",
-        SecretFailure::StoreUnavailable { detail } if detail == "OS Keychain is locked" => "locked",
-        SecretFailure::StoreUnavailable { .. } => "unavailable",
-        SecretFailure::TimedOut { .. } => "timed_out",
-        SecretFailure::Cancelled => "cancelled",
-    };
-    log::warn!(target: "bruk::secrets", "secrets.resolve_failed secret_id={} name={:?} source={source} manager={manager} kind={kind}", rec.id, rec.name);
-}
-
-fn enrich_failure_with_record(err: SecretFailure, rec: &SecretRecord) -> SecretFailure {
-    match err {
-        SecretFailure::ReferenceNotFound {
-            manager, detail, ..
-        } => SecretFailure::ReferenceNotFound {
-            secret_id: rec.id.clone(),
-            name: rec.name.clone(),
-            manager,
-            detail,
-        },
-        other => other,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
-
-    use secrecy::ExposeSecret;
-
     use super::*;
-    use crate::{
-        CredentialKind, InternalPurpose, Sharing,
-        managers::{ManagerStatus, SecretManager},
-        store::MemoryStore,
-    };
-
+    use crate::{CredentialKind, InternalPurpose, MemoryStore, SecretBinding, Sharing};
+    use secrecy::ExposeSecret;
     fn make_env_record(
         id: &str,
         name: &str,
@@ -1175,10 +1035,11 @@ mod tests {
             id: id.to_owned(),
             name: name.to_owned(),
             kind: SecretKind::Env { scope, exposure },
-            source: SecretSource::Keychain,
+            binding: SecretBinding::keychain(id),
             state,
             description: String::new(),
-            preview: None,
+            revision: 0,
+            pending: None,
             created_at: 0,
             updated_at: 0,
             last_used_at: None,
@@ -1263,10 +1124,11 @@ mod tests {
                             credential: CredentialKind::GitHubToken,
                         },
                     },
-                    source: SecretSource::Keychain,
+                    binding: SecretBinding::keychain("int-pat"),
                     state: SecretState::Ready,
                     description: String::new(),
-                    preview: None,
+                    revision: 0,
+                    pending: None,
                     created_at: 0,
                     updated_at: 0,
                     last_used_at: None,
@@ -1412,363 +1274,6 @@ mod tests {
         );
     }
 
-    type ManagerScript =
-        dyn Fn(usize, &CancellationToken) -> Result<SecretString, SecretFailure> + Send + Sync;
-
-    /// A manager whose every reference gets what `script` returns for the call's index (0 for the
-    /// first call).
-    struct ScriptedManager {
-        id: ManagerId,
-        calls: Arc<AtomicUsize>,
-        script: Box<ManagerScript>,
-    }
-
-    impl SecretManager for ScriptedManager {
-        fn id(&self) -> &ManagerId {
-            &self.id
-        }
-        fn status(&self, _: &CancellationToken) -> ManagerStatus {
-            ManagerStatus::Ready
-        }
-        fn resolve(
-            &self,
-            refs: &[&str],
-            cancel: &CancellationToken,
-        ) -> BTreeMap<String, Result<SecretString, SecretFailure>> {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            let result = (self.script)(call, cancel);
-            refs.iter()
-                .map(|r| ((*r).to_owned(), result.clone()))
-                .collect()
-        }
-        fn validate_reference(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    /// The most anything that should be prompt may take, generous for a loaded CI machine.
-    const PROMPTLY: Duration = Duration::from_secs(5);
-
-    /// A clock that stands still until a test moves it.
-    #[derive(Clone)]
-    struct FakeClock(Arc<Mutex<Instant>>);
-
-    impl FakeClock {
-        fn new() -> Self {
-            Self(Arc::new(Mutex::new(Instant::now())))
-        }
-
-        fn now(&self) -> Instant {
-            *self.0.lock().unwrap()
-        }
-
-        fn advance(&self, by: Duration) {
-            *self.0.lock().unwrap() += by;
-        }
-    }
-
-    /// A gate a manager call waits at until the test opens it.
-    #[derive(Default)]
-    struct Gate {
-        open: Mutex<bool>,
-        opened: Condvar,
-    }
-
-    impl Gate {
-        fn open(&self) {
-            *self.open.lock().unwrap() = true;
-            self.opened.notify_all();
-        }
-
-        /// Waits for the gate to open, and fails if it doesn't within `PROMPTLY`.
-        fn pass(&self) {
-            let open = self.open.lock().unwrap();
-            let (open, waited) = self
-                .opened
-                .wait_timeout_while(open, PROMPTLY, |open| !*open)
-                .unwrap();
-            drop(open);
-            assert!(!waited.timed_out(), "the gate was never opened");
-        }
-    }
-
-    /// A resolver for project 1 with one `LINEAR_TOKEN` secret read from a scripted "vault"
-    /// manager, that manager's call counter, and the clock the resolver reads, which stands
-    /// still unless moved.
-    fn scripted_manager_resolver(
-        script: impl Fn(usize, &CancellationToken) -> Result<SecretString, SecretFailure>
-        + Send
-        + Sync
-        + 'static,
-    ) -> (Arc<SecretResolver>, Arc<AtomicUsize>, FakeClock) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mgr = Arc::new(ScriptedManager {
-            id: "vault".to_owned(),
-            calls: Arc::clone(&calls),
-            script: Box::new(script),
-        });
-        let snap = SecretsMetadataSnapshot {
-            db_instance_id: "db1".to_owned(),
-            records: vec![SecretRecord {
-                id: "vault-1".to_owned(),
-                name: "LINEAR_TOKEN".to_owned(),
-                kind: SecretKind::Env {
-                    scope: EnvScope::Project(1),
-                    exposure: Exposure::AgentAndSteps,
-                },
-                source: SecretSource::Manager {
-                    manager: "vault".to_owned(),
-                    reference: "secret/eng/linear".to_owned(),
-                },
-                state: SecretState::Ready,
-                description: String::new(),
-                preview: None,
-                created_at: 0,
-                updated_at: 0,
-                last_used_at: None,
-                expires_on: None,
-            }],
-            ..Default::default()
-        };
-        let clock = FakeClock::new();
-        let resolver = {
-            let clock = clock.clone();
-            Arc::new(
-                SecretResolver::new(Arc::new(MemoryStore::new()), snap)
-                    .with_clock(move || clock.now()),
-            )
-        };
-        resolver.register_custom_manager(mgr);
-        (resolver, calls, clock)
-    }
-
-    fn secret_value(value: &str) -> Result<SecretString, SecretFailure> {
-        Ok(SecretString::from(value.to_owned()))
-    }
-
-    fn resolved_token(out: &ResolvedSecrets) -> &str {
-        out.values
-            .get("LINEAR_TOKEN")
-            .unwrap_or_else(|| panic!("LINEAR_TOKEN didn't resolve: {:?}", out.failures))
-            .value
-            .expose_secret()
-    }
-
-    /// Resolves project 1's secrets on a thread of its own, with `cancel`.
-    fn resolve_in_background(
-        resolver: &Arc<SecretResolver>,
-        cancel: &CancellationToken,
-    ) -> std::thread::JoinHandle<ResolvedSecrets> {
-        let resolver = Arc::clone(resolver);
-        let cancel = cancel.clone();
-        std::thread::spawn(move || {
-            resolver.resolve_for_execution(1, &mut NoopSecretsCache, &cancel)
-        })
-    }
-
-    /// Waits until `n` callers wait for the "vault" manager call under way.
-    fn wait_for_waiters(resolver: &SecretResolver, n: usize) {
-        let entry = Arc::clone(&resolver.single_flight.lock().unwrap()["vault"]);
-        let flight = entry.lock_flight();
-        let (flight, waited) = entry
-            .waiting
-            .wait_timeout_while(flight, PROMPTLY, |flight| flight.waiters < n)
-            .unwrap();
-        drop(flight);
-        assert!(!waited.timed_out(), "{n} callers never waited");
-    }
-
-    #[test]
-    fn single_flight_coalesces_concurrent_manager_calls() {
-        let entered = Arc::new(Gate::default());
-        let release = Arc::new(Gate::default());
-        let (resolver, calls, _clock) = scripted_manager_resolver({
-            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
-            move |_, _| {
-                entered.open();
-                release.pass();
-                secret_value("coalesced_secret_val")
-            }
-        });
-
-        let leader = resolve_in_background(&resolver, &CancellationToken::new());
-        entered.pass();
-        let follower = resolve_in_background(&resolver, &CancellationToken::new());
-        // The follower waits for the leader's call rather than making one of its own.
-        wait_for_waiters(&resolver, 1);
-        release.open();
-
-        assert_eq!(
-            resolved_token(&leader.join().unwrap()),
-            "coalesced_secret_val"
-        );
-        assert_eq!(
-            resolved_token(&follower.join().unwrap()),
-            "coalesced_secret_val"
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "concurrent runs should coalesce into 1 manager call"
-        );
-    }
-
-    #[test]
-    fn single_flight_never_reuses_a_failure() {
-        let (resolver, calls, _clock) = scripted_manager_resolver(|call, _| {
-            if call == 0 {
-                Err(SecretFailure::ManagerLocked {
-                    manager: "vault".to_owned(),
-                    detail: "locked".to_owned(),
-                })
-            } else {
-                secret_value("unlocked_secret_val")
-            }
-        });
-        let resolve =
-            || resolver.resolve_for_execution(1, &mut NoopSecretsCache, &CancellationToken::new());
-
-        let locked = resolve();
-        assert!(matches!(
-            locked.failures.get("LINEAR_TOKEN"),
-            Some(SecretFailure::ManagerLocked { .. })
-        ));
-
-        // Within the coalescing window (the clock stands still) the lock isn't reused: the
-        // manager is asked again, and the value it then returns is shared.
-        assert_eq!(resolved_token(&resolve()), "unlocked_secret_val");
-        assert_eq!(resolved_token(&resolve()), "unlocked_secret_val");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn single_flight_reuses_values_only_within_the_coalescing_window() {
-        let (resolver, calls, clock) =
-            scripted_manager_resolver(|call, _| secret_value(&format!("call_{call}_secret_val")));
-        let resolve =
-            || resolver.resolve_for_execution(1, &mut NoopSecretsCache, &CancellationToken::new());
-
-        assert_eq!(resolved_token(&resolve()), "call_0_secret_val");
-        clock.advance(SINGLE_FLIGHT_COALESCE_WINDOW);
-        assert_eq!(resolved_token(&resolve()), "call_0_secret_val");
-        clock.advance(Duration::from_millis(1));
-        assert_eq!(resolved_token(&resolve()), "call_1_secret_val");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn single_flight_follower_outlives_a_cancelled_leader() {
-        let entered = Arc::new(Gate::default());
-        let (resolver, calls, _clock) = scripted_manager_resolver({
-            let entered = Arc::clone(&entered);
-            move |call, cancel| {
-                if call > 0 {
-                    return secret_value("follower_secret_val");
-                }
-                let (cancelled, cancels) = std::sync::mpsc::channel();
-                let _hook = cancel.on_cancel(move || {
-                    let _ = cancelled.send(());
-                });
-                entered.open();
-                cancels
-                    .recv_timeout(PROMPTLY)
-                    .expect("the leader was never cancelled");
-                Err(SecretFailure::Cancelled)
-            }
-        });
-
-        let leader_cancel = CancellationToken::new();
-        let leader = resolve_in_background(&resolver, &leader_cancel);
-        entered.pass();
-        let follower = resolve_in_background(&resolver, &CancellationToken::new());
-        wait_for_waiters(&resolver, 1);
-        leader_cancel.cancel();
-
-        let leader_out = leader.join().unwrap();
-        assert_eq!(
-            leader_out.failures.get("LINEAR_TOKEN"),
-            Some(&SecretFailure::Cancelled)
-        );
-        let follower_out = follower.join().unwrap();
-        assert_eq!(resolved_token(&follower_out), "follower_secret_val");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn cancelling_a_waiting_follower_wakes_it_at_once() {
-        let entered = Arc::new(Gate::default());
-        let release = Arc::new(Gate::default());
-        let (resolver, calls, _clock) = scripted_manager_resolver({
-            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
-            move |_, _| {
-                entered.open();
-                release.pass();
-                secret_value("leader_secret_val")
-            }
-        });
-
-        let leader = resolve_in_background(&resolver, &CancellationToken::new());
-        entered.pass();
-        let follower_cancel = CancellationToken::new();
-        let follower = resolve_in_background(&resolver, &follower_cancel);
-        wait_for_waiters(&resolver, 1);
-        // Nothing but the cancel's wake can end the follower's wait while the leader is held.
-        follower_cancel.cancel();
-
-        let follower_out = follower.join().unwrap();
-        assert_eq!(
-            follower_out.failures.get("LINEAR_TOKEN"),
-            Some(&SecretFailure::Cancelled)
-        );
-        release.open();
-        assert_eq!(resolved_token(&leader.join().unwrap()), "leader_secret_val");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn single_flight_releases_waiters_when_the_leader_panics() {
-        let entered = Arc::new(Gate::default());
-        let release = Arc::new(Gate::default());
-        let (resolver, calls, _clock) = scripted_manager_resolver({
-            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
-            move |call, _| {
-                if call == 0 {
-                    entered.open();
-                    release.pass();
-                    panic!("manager panicked");
-                }
-                secret_value("after_panic_secret_val")
-            }
-        });
-
-        let leader = resolve_in_background(&resolver, &CancellationToken::new());
-        entered.pass();
-        let follower_cancel = CancellationToken::new();
-        let (done, finished) = std::sync::mpsc::channel();
-        let follower = {
-            let resolver = Arc::clone(&resolver);
-            let cancel = follower_cancel.clone();
-            std::thread::spawn(move || {
-                let out = resolver.resolve_for_execution(1, &mut NoopSecretsCache, &cancel);
-                let _ = done.send(());
-                out
-            })
-        };
-        wait_for_waiters(&resolver, 1);
-        release.open();
-
-        // A follower left waiting on a leader that never finished would only return once
-        // cancelled, without a value.
-        if finished.recv_timeout(PROMPTLY).is_err() {
-            follower_cancel.cancel();
-        }
-
-        assert!(leader.join().is_err(), "the leader should have panicked");
-        let follower_out = follower.join().unwrap();
-        assert_eq!(resolved_token(&follower_out), "after_panic_secret_val");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
     #[test]
     fn a_chat_cache_with_no_ttl_forgets_a_value_at_once() {
         let mut cache = ChatSecretsCache::with_ttl(Duration::ZERO);
@@ -1814,7 +1319,6 @@ mod tests {
         for (account, value) in [
             ("db1:app-key", "sk-or-0123456789"),
             ("db1:pat", "ghp_0123456789abcdef"),
-            ("db1:op-auth", "ops_0123456789abcdef"),
         ] {
             store
                 .set(account, "label", &SecretString::from(value.to_owned()))
@@ -1866,12 +1370,6 @@ mod tests {
                         credential: CredentialKind::GitHubToken,
                     },
                 ),
-                internal(
-                    "vault-auth",
-                    InternalPurpose::ManagerAuth {
-                        manager: "vault".to_owned(),
-                    },
-                ),
             ],
             ..Default::default()
         };
@@ -1893,10 +1391,6 @@ mod tests {
         );
         assert_eq!(read("deleted").unwrap(), None);
         assert!(matches!(
-            read("vault-auth"),
-            Err(SecretFailure::StoreUnavailable { .. })
-        ));
-        assert!(matches!(
             read("not-delivered"),
             Err(SecretFailure::StoreUnavailable { .. })
         ));
@@ -1908,325 +1402,5 @@ mod tests {
 
         cancel.cancel();
         assert!(matches!(read("app-key"), Err(SecretFailure::Cancelled)));
-    }
-
-    /// A store that notes each account read from it.
-    struct CountingStore {
-        store: MemoryStore,
-        reads: Mutex<Vec<String>>,
-    }
-
-    impl SecretStore for CountingStore {
-        fn status(&self) -> crate::StoreStatus {
-            self.store.status()
-        }
-        fn get(&self, account_key: &str) -> Result<Option<SecretString>, SecretError> {
-            self.reads.lock().unwrap().push(account_key.to_owned());
-            self.store.get(account_key)
-        }
-        fn set(&self, key: &str, label: &str, value: &SecretString) -> Result<(), SecretError> {
-            self.store.set(key, label, value)
-        }
-        fn update_label(&self, key: &str, label: &str) -> Result<(), SecretError> {
-            self.store.update_label(key, label)
-        }
-        fn delete(&self, key: &str) -> Result<(), SecretError> {
-            self.store.delete(key)
-        }
-        fn account_keys(&self, prefix: &str) -> Result<Vec<String>, SecretError> {
-            self.store.account_keys(prefix)
-        }
-        fn is_memory(&self) -> bool {
-            true
-        }
-    }
-
-    /// A "vault" manager that notes each reference it's asked for and answers
-    /// `value-of-<reference>`.
-    #[derive(Default)]
-    struct NotingManager {
-        id: ManagerId,
-        asked: Mutex<Vec<String>>,
-    }
-
-    impl SecretManager for NotingManager {
-        fn id(&self) -> &ManagerId {
-            &self.id
-        }
-        fn status(&self, _: &CancellationToken) -> ManagerStatus {
-            ManagerStatus::Ready
-        }
-        fn resolve(
-            &self,
-            refs: &[&str],
-            _: &CancellationToken,
-        ) -> BTreeMap<String, Result<SecretString, SecretFailure>> {
-            refs.iter()
-                .map(|r| {
-                    self.asked.lock().unwrap().push((*r).to_owned());
-                    (
-                        (*r).to_owned(),
-                        Ok(SecretString::from(format!("value-of-{r}"))),
-                    )
-                })
-                .collect()
-        }
-        fn validate_reference(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    /// Every value a resolver reads is kept in its handled secrets, under the secret's name or
-    /// `internal`, until Bruk quits, even after the secret changes or goes, and other resolvers
-    /// given the same keep adding to it. Nothing is read for it: a secret no one asked for is
-    /// neither read from the Keychain or a secret manager nor kept (BRUK-145).
-    #[test]
-    fn every_value_read_is_kept_until_bruk_quits_and_nothing_is_read_for_it() {
-        let store = Arc::new(CountingStore {
-            store: MemoryStore::new(),
-            reads: Mutex::default(),
-        });
-        for (account, value) in [
-            ("db1:proj-key", "proj_key_0123456789"),
-            ("db1:pat", "ghp_pat_0123456789abcd"),
-            ("db1:picked", "sk-or-picked-0123456789"),
-            ("db1:unread", "app_unread_0123456789"),
-        ] {
-            store
-                .set(account, "label", &SecretString::from(value.to_owned()))
-                .unwrap();
-        }
-        let unshared = || EnvScope::App {
-            shared_with: Sharing::NoProjects,
-        };
-        let from_vault = |id: &str, name: &str, project: ProjectId, reference: &str| SecretRecord {
-            source: SecretSource::Manager {
-                manager: "vault".to_owned(),
-                reference: reference.to_owned(),
-            },
-            ..make_env_record(
-                id,
-                name,
-                EnvScope::Project(project),
-                Exposure::AgentAndSteps,
-                SecretState::Ready,
-            )
-        };
-        let snap = SecretsMetadataSnapshot {
-            db_instance_id: "db1".to_owned(),
-            records: vec![
-                make_env_record(
-                    "proj-key",
-                    "PROJ_KEY",
-                    EnvScope::Project(1),
-                    Exposure::AgentAndSteps,
-                    SecretState::Ready,
-                ),
-                from_vault("vault-linear", "LINEAR_TOKEN", 1, "secret/eng/linear"),
-                from_vault("vault-other", "OTHER_TOKEN", 2, "secret/eng/other"),
-                SecretRecord {
-                    kind: SecretKind::Internal {
-                        purpose: InternalPurpose::Credential {
-                            credential: CredentialKind::GitHubToken,
-                        },
-                    },
-                    ..make_env_record(
-                        "pat",
-                        "Work PAT",
-                        EnvScope::Project(1),
-                        Exposure::AgentAndSteps,
-                        SecretState::Ready,
-                    )
-                },
-                make_env_record(
-                    "picked",
-                    "PICKED_KEY",
-                    unshared(),
-                    Exposure::AgentAndSteps,
-                    SecretState::Ready,
-                ),
-                make_env_record(
-                    "unread",
-                    "UNREAD_KEY",
-                    unshared(),
-                    Exposure::AgentAndSteps,
-                    SecretState::Ready,
-                ),
-            ],
-            ..Default::default()
-        };
-        let handled = HandledSecrets::new();
-        let resolver =
-            SecretResolver::new(Arc::clone(&store) as Arc<dyn SecretStore>, snap.clone())
-                .with_handled_secrets(Arc::clone(&handled));
-        let manager = Arc::new(NotingManager {
-            id: "vault".to_owned(),
-            ..Default::default()
-        });
-        resolver.register_custom_manager(manager.clone());
-        assert!(Arc::ptr_eq(&resolver.handled_secrets(), &handled));
-        assert!(handled.redactor().is_empty());
-        assert!(store.reads.lock().unwrap().is_empty());
-
-        let cancel = CancellationToken::new();
-        let run = resolver.resolve_for_execution(1, &mut RunSecretsCache::new(), &cancel);
-        assert!(run.failures.is_empty(), "{:?}", run.failures);
-        resolver
-            .resolve_internal(&"pat".to_owned(), &cancel)
-            .unwrap();
-        resolver
-            .resolve_picked(&"picked".to_owned(), &cancel)
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(
-            handled.redact(
-                "proj_key_0123456789 value-of-secret/eng/linear ghp_pat_0123456789abcd \
-                 sk-or-picked-0123456789"
-            ),
-            "[secret:PROJ_KEY] [secret:LINEAR_TOKEN] [secret:internal] [secret:PICKED_KEY]"
-        );
-        // What nobody asked for was neither read nor kept.
-        assert_eq!(
-            *store.reads.lock().unwrap(),
-            ["db1:proj-key", "db1:pat", "db1:picked"]
-        );
-        assert_eq!(*manager.asked.lock().unwrap(), ["secret/eng/linear"]);
-        for unread in ["app_unread_0123456789", "value-of-secret/eng/other"] {
-            assert_eq!(handled.redact(unread), unread);
-        }
-
-        // A value read again from a run's cache is still kept.
-        let fresh = HandledSecrets::new();
-        let cached = SecretResolver::new(Arc::clone(&store) as Arc<dyn SecretStore>, snap.clone())
-            .with_handled_secrets(Arc::clone(&fresh));
-        let mut cache = RunSecretsCache::new();
-        cache.insert(
-            "proj-key".to_owned(),
-            SecretString::from("proj_key_cached_0123".to_owned()),
-            cached.generation(),
-        );
-        cached.register_custom_manager(manager.clone());
-        cached.resolve_for_execution(1, &mut cache, &cancel);
-        assert_eq!(
-            handled.redact("proj_key_cached_0123"),
-            "proj_key_cached_0123"
-        );
-        assert_eq!(fresh.redact("proj_key_cached_0123"), "[secret:PROJ_KEY]");
-
-        // A secret changed or deleted keeps its old value until Bruk quits; the new one is kept
-        // once read.
-        store
-            .set(
-                "db1:proj-key",
-                "label",
-                &SecretString::from("proj_key_rotated_0123".to_owned()),
-            )
-            .unwrap();
-        let mut changed = snap;
-        changed.records.retain(|rec| rec.id != "pat");
-        resolver.update_snapshot(changed);
-        resolver.resolve_for_execution(1, &mut RunSecretsCache::new(), &cancel);
-        assert_eq!(
-            handled.redact("proj_key_0123456789 proj_key_rotated_0123 ghp_pat_0123456789abcd"),
-            "[secret:PROJ_KEY] [secret:PROJ_KEY] [secret:internal]"
-        );
-
-        // Another Bruk folder's resolver given the same keeps adding to it.
-        let other = Arc::new(MemoryStore::new());
-        other
-            .set(
-                "db2:key",
-                "label",
-                &SecretString::from("other_folder_0123456".to_owned()),
-            )
-            .unwrap();
-        let next = SecretResolver::new(
-            other,
-            SecretsMetadataSnapshot {
-                db_instance_id: "db2".to_owned(),
-                records: vec![make_env_record(
-                    "key",
-                    "OTHER_KEY",
-                    EnvScope::Project(1),
-                    Exposure::AgentAndSteps,
-                    SecretState::Ready,
-                )],
-                ..Default::default()
-            },
-        )
-        .with_handled_secrets(Arc::clone(&handled));
-        next.resolve_for_execution(1, &mut RunSecretsCache::new(), &cancel);
-        assert_eq!(
-            handled.redact("other_folder_0123456 proj_key_0123456789"),
-            "[secret:OTHER_KEY] [secret:PROJ_KEY]"
-        );
-    }
-
-    /// What a secret manager reads of its own credentials while resolving (a command manager's
-    /// variables) is kept too.
-    #[cfg(unix)]
-    #[test]
-    fn what_a_secret_manager_reads_of_its_own_credentials_is_kept_too() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::TempDir::new().unwrap();
-        let script = temp.path().join("vault");
-        std::fs::write(&script, "#!/bin/sh\nprintf 'vault_value_0123456789'\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let store = Arc::new(MemoryStore::new());
-        store
-            .set(
-                "db1:vault-auth",
-                "label",
-                &SecretString::from("hvs_vault_auth_0123456789".to_owned()),
-            )
-            .unwrap();
-        let snap = SecretsMetadataSnapshot {
-            db_instance_id: "db1".to_owned(),
-            records: vec![SecretRecord {
-                source: SecretSource::Manager {
-                    manager: "vault".to_owned(),
-                    reference: "secret/api".to_owned(),
-                },
-                ..make_env_record(
-                    "api",
-                    "API_TOKEN",
-                    EnvScope::Project(1),
-                    Exposure::AgentAndSteps,
-                    SecretState::Ready,
-                )
-            }],
-            settings: SecretsSettings {
-                command_managers: vec![crate::CommandManagerConfig {
-                    id: "vault".to_owned(),
-                    name: "Vault".to_owned(),
-                    program: script.display().to_string(),
-                    args: vec!["{ref}".to_owned()],
-                    timeout_secs: 30,
-                    auth_env: BTreeMap::from([("VAULT_TOKEN".to_owned(), "vault-auth".to_owned())]),
-                    not_found_pattern: None,
-                    enabled: true,
-                }],
-            },
-            ..Default::default()
-        };
-        let resolver = SecretResolver::new(store, snap);
-
-        let run = resolver.resolve_for_execution(
-            1,
-            &mut RunSecretsCache::new(),
-            &CancellationToken::new(),
-        );
-        assert_eq!(
-            run.values["API_TOKEN"].value.expose_secret(),
-            "vault_value_0123456789"
-        );
-        assert_eq!(
-            resolver
-                .handled_secrets()
-                .redact("vault_value_0123456789 hvs_vault_auth_0123456789"),
-            "[secret:API_TOKEN] [secret:internal]"
-        );
     }
 }

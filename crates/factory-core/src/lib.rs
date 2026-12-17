@@ -10,16 +10,12 @@ pub use factory_github::{github, work_queue};
 pub use factory_machines as machines;
 pub use factory_module_api::issues;
 pub use factory_runner as runner;
-pub use factory_storage::{dashboard, secrets_migration, storage};
+pub use factory_storage::{dashboard, storage};
 pub use factory_types::{ProjectSourceId, WorkKey, WorkKind, model};
 pub use factory_workflows::{definitions, engine, step_context, workflow_run, workflows_overview};
 pub mod secrets {
     pub use factory_runner::{WorkflowSecretRequirements, collect_workflow_secret_requirements};
     pub use factory_secrets::*;
-    pub use factory_storage::secrets_migration as migration;
-    pub use factory_storage::secrets_migration::{
-        MigrationReport, PathChangeResolution, migrate_plaintext_secrets,
-    };
 }
 
 pub use bruk_home::{
@@ -98,15 +94,13 @@ pub use runner::{
     spawn_workflow_run,
 };
 pub use secrets::{
-    BRUK_KEYCHAIN_SERVICE, BUILT_IN_COMMAND_MANAGER_PRESETS, CancellationToken, ChatSecretsCache,
-    CommandManagerConfig, CommandManagerPreset, CommandSecretManager, EnvScope, Exposure,
-    InternalPurpose, ManagerId, ManagerRegistry, ManagerStatus, MemoryStore, MigrationReport,
-    RunSecretsCache, SecretError, SecretFailure, SecretFix, SecretId, SecretKind, SecretManager,
-    SecretProblem, SecretRecord, SecretRedactor, SecretResolver, SecretSource, SecretState,
-    SecretStore, SecretsMetadataSnapshot, SecretsSettings, Sharing, StoreStatus, StreamingRedactor,
-    WorkflowSecretRequirements, collect_workflow_secret_requirements, compute_preview,
-    contains_env_reference, default_secret_store, has_surrounding_whitespace,
-    is_ambient_credential_var_name, looks_like_secret_key, migrate_plaintext_secrets,
+    BRUK_KEYCHAIN_SERVICE, CancellationToken, ChatSecretsCache, EnvScope, Exposure,
+    InternalPurpose, MemoryStore, RunSecretsCache, SecretBinding, SecretError, SecretFailure,
+    SecretFix, SecretId, SecretKind, SecretOrigin, SecretProblem, SecretRecord, SecretRedactor,
+    SecretResolver, SecretState, SecretStore, SecretsMetadataSnapshot, SecretsSettings, Sharing,
+    StoreStatus, StreamingRedactor, WorkflowSecretRequirements,
+    collect_workflow_secret_requirements, contains_env_reference, default_secret_store,
+    has_surrounding_whitespace, is_ambient_credential_var_name, looks_like_secret_key,
     sanitize_env_segment, validate_env_name, validate_secret_value,
 };
 pub use step_context::{

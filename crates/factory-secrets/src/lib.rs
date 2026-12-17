@@ -1,16 +1,17 @@
-//! Local secret storage, scoping, resolution, external secret managers, redaction, and migration.
-//!
-//! Names (e.g. `${LINEAR_TOKEN}`) are the repository contract; bindings to OS keychains or
-//! external managers live strictly in local user state and never enter git.
+//! Profile-local bindings and authorized access to secrets through module providers.
+mod keychain;
+mod providers;
+pub use factory_module_api::CancelToken as CancellationToken;
+pub use factory_module_api::secret_provider::MutationKind;
+pub use keychain::{KEYCHAIN_MODULE, KEYCHAIN_STORE, KeychainModule};
+pub use providers::*;
 
 pub mod expiry;
 pub mod handled;
-pub mod managers;
+
 pub mod redactor;
 pub mod resolver;
 pub mod store;
-
-use std::collections::{BTreeMap, BTreeSet};
 
 use factory_types::ProjectId;
 use serde::{Deserialize, Serialize};
@@ -22,14 +23,10 @@ pub use expiry::{
     parse_expiry_date,
 };
 pub use handled::HandledSecrets;
-pub use managers::{
-    BUILT_IN_COMMAND_MANAGER_PRESETS, CancellationToken, CommandManagerPreset,
-    CommandSecretManager, ManagerRegistry, ManagerStatus, SecretManager,
-};
 pub use redactor::{Redactable, SecretRedactor, StreamingRedactor};
 pub use resolver::{
     ChatSecretsCache, ResolvedSecrets, ResolvedValue, RunSecretsCache, SecretResolver,
-    SecretsCache, SecretsMetadataSnapshot, ValueOrigin,
+    SecretsCache, SecretsMetadataSnapshot, ValueOrigin, provider_context,
 };
 #[cfg(target_os = "macos")]
 pub use store::MacOsKeychainStore;
@@ -39,17 +36,12 @@ pub use store::{
 };
 
 pub use factory_types::{
-    CredentialKind, EnvScope, Exposure, InternalPurpose, ManagerId, SecretFailure, SecretFix,
-    SecretId, SecretKind, SecretProblem, SecretSource, SecretState, Sharing,
+    CredentialKind, EnvScope, Exposure, InternalPurpose, SecretFailure, SecretFix, SecretId,
+    SecretKind, SecretProblem, SecretState, Sharing,
 };
 
 /// Generates a new random UUID v4 [`SecretId`].
 pub fn new_secret_id() -> SecretId {
-    Uuid::new_v4().to_string()
-}
-
-/// Generates a new random UUID v4 [`ManagerId`].
-pub fn new_manager_id() -> ManagerId {
     Uuid::new_v4().to_string()
 }
 
@@ -81,7 +73,6 @@ pub fn keychain_item_label(record: &SecretRecord, project_name: Option<&str>) ->
             InternalPurpose::Credential { credential } => {
                 format!("Bruk: {} — {}", credential.label(), record.name)
             }
-            InternalPurpose::ManagerAuth { .. } => format!("Bruk: Manager Auth — {}", record.name),
             InternalPurpose::ProviderSpawnEnv => format!("Bruk: Provider Env — {}", record.name),
         },
     }
@@ -94,13 +85,12 @@ pub struct SecretRecord {
     /// Validated env name for `Env` secrets; human display label for `Internal` secrets.
     pub name: String,
     pub kind: SecretKind,
-    pub source: SecretSource,
+    pub binding: SecretBinding,
+    pub revision: u64,
+    pub pending: Option<PendingSecret>,
     pub state: SecretState,
     #[serde(default)]
     pub description: String,
-    /// `"…<last4>"` ONLY for Keychain values with char len >= 12; `None` otherwise.
-    #[serde(default)]
-    pub preview: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -118,40 +108,17 @@ pub struct SecretRecord {
 impl SecretRecord {
     /// Constructs a new Keychain-backed `SecretRecord` with a fresh UUID.
     pub fn new_keychain(name: impl Into<String>, kind: SecretKind, now: i64) -> Self {
+        let id = new_secret_id();
         Self {
-            id: new_secret_id(),
+            binding: SecretBinding::keychain(&id),
+            id,
             name: name.into(),
             kind,
-            source: SecretSource::Keychain,
+            revision: 0,
+            pending: None,
             state: SecretState::Ready,
             description: String::new(),
-            preview: None,
-            created_at: now,
-            updated_at: now,
-            last_used_at: None,
-            expires_on: None,
-        }
-    }
 
-    /// Constructs a new external-manager-backed `SecretRecord` with a fresh UUID.
-    pub fn new_manager_ref(
-        name: impl Into<String>,
-        kind: SecretKind,
-        manager: impl Into<ManagerId>,
-        reference: impl Into<String>,
-        now: i64,
-    ) -> Self {
-        Self {
-            id: new_secret_id(),
-            name: name.into(),
-            kind,
-            source: SecretSource::Manager {
-                manager: manager.into(),
-                reference: reference.into(),
-            },
-            state: SecretState::Ready,
-            description: String::new(),
-            preview: None,
             created_at: now,
             updated_at: now,
             last_used_at: None,
@@ -170,18 +137,13 @@ impl SecretRecord {
         ExpiryState::of(self.expires_on, today)
     }
 
-    /// Returns the masked display preview (`"…a1b2"` when available, else `"••••••••"`).
-    pub fn display_preview(&self) -> String {
-        match &self.source {
-            SecretSource::Keychain => match self.state {
-                SecretState::NeedsValue => "Needs value".to_owned(),
-                SecretState::Ready => self
-                    .preview
-                    .clone()
-                    .unwrap_or_else(|| "••••••••".to_owned()),
-            },
-            SecretSource::Manager { reference, .. } => reference.clone(),
+    /// Labels are metadata. Never read an item or display its locator to render a row.
+    pub fn display_label(&self) -> String {
+        let b = &self.binding;
+        if b.is_keychain() {
+            return b.store_label.clone();
         }
+        format!("{} · {}", b.store_label, b.item_label)
     }
 
     /// Returns the `ProjectId` if this is a Project-scoped Env secret, else `None`.
@@ -240,8 +202,7 @@ impl SecretRecord {
     }
 
     /// Whether people can pick this secret for a module's settings (a secret picker field): an
-    /// "Agent and steps" Env secret, or a credential of any kind. Secret manager credentials and
-    /// other sealed secrets never reach a module, nor do secrets Bruk no longer delivers.
+    /// "Agent and steps" Env secret, or a credential of any kind. Other sealed secrets never reach a module, nor do secrets Bruk no longer delivers.
     pub fn is_pickable(&self) -> bool {
         match &self.kind {
             SecretKind::Env { exposure, .. } => exposure.is_delivered(),
@@ -251,137 +212,48 @@ impl SecretRecord {
 
     /// Validates all model invariants for this record.
     pub fn validate(&self) -> Result<(), String> {
-        if self.id.trim().is_empty() {
-            return Err("secret id cannot be empty".to_owned());
+        if !valid_id(&self.id)
+            || self.name.trim().is_empty()
+            || self.name.len() > 256
+            || self.name.contains(char::is_control)
+        {
+            return Err("Invalid secret name or ID.".into());
         }
-        match &self.kind {
-            SecretKind::Env { .. } => validate_env_name(&self.name)?,
-            SecretKind::Internal { purpose } => {
-                if self.name.trim().is_empty() {
-                    return Err("secret name cannot be empty".to_owned());
-                }
-                // No circular manager credentials: ManagerAuth MUST be Keychain-backed.
-                if matches!(purpose, InternalPurpose::ManagerAuth { .. })
-                    && !matches!(self.source, SecretSource::Keychain)
-                {
-                    return Err(
-                        "manager authentication secrets must be stored in the OS Keychain"
-                            .to_owned(),
-                    );
-                }
+        if let SecretKind::Env { scope, .. } = &self.kind {
+            validate_env_name(&self.name)?;
+            if matches!(scope, EnvScope::Project(0))
+                || matches!(scope,EnvScope::App{shared_with:Sharing::Projects(ids)} if ids.contains(&0))
+            {
+                return Err("Invalid project scope.".into());
             }
         }
-        if let SecretSource::Manager { manager, reference } = &self.source {
-            if manager.trim().is_empty() {
-                return Err("secret manager id cannot be empty".to_owned());
-            }
-            if reference.trim().is_empty() {
-                return Err("secret manager reference cannot be empty".to_owned());
-            }
+        self.binding.validate(&self.id)?;
+        if let Some(p) = &self.pending
+            && (!valid_id(&p.operation_id)
+                || !valid_id(&p.item_key)
+                || p.revision != self.revision
+                || !valid_id(&p.profile))
+        {
+            return Err("Invalid pending secret operation.".into());
         }
         Ok(())
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Secret manager configuration (persisted in AppPreferences only — never in repository files)
-// ---------------------------------------------------------------------------------------------
-
-/// Configuration for a user-defined generic CLI secret manager (`bws`, `vault`, `doppler`, `pass`, etc.).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandManagerConfig {
-    pub id: ManagerId,
-    pub name: String,
-    /// Executable path or name on `PATH` (invoked directly via `Command::new`, never via shell).
-    pub program: String,
-    /// Arguments template containing `{ref}` placeholder.
-    pub args: Vec<String>,
-    /// Execution timeout in seconds (default 30).
-    #[serde(default = "default_command_manager_timeout")]
-    pub timeout_secs: u64,
-    /// Optional Keychain-backed `Internal { purpose: ManagerAuth }` env vars (e.g. `BWS_ACCESS_TOKEN`).
-    #[serde(default)]
-    pub auth_env: BTreeMap<String, SecretId>,
-    /// Optional substring in stderr that maps non-zero exit to `ReferenceNotFound`.
-    #[serde(default)]
-    pub not_found_pattern: Option<String>,
-    #[serde(default = "default_true_bool")]
-    pub enabled: bool,
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
 
-fn default_command_manager_timeout() -> u64 {
-    30
-}
-
-fn default_true_bool() -> bool {
-    true
-}
-
-impl CommandManagerConfig {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.id.trim().is_empty() {
-            return Err("manager id cannot be empty".to_owned());
-        }
-        if self.name.trim().is_empty() {
-            return Err("manager name cannot be empty".to_owned());
-        }
-        if self.program.trim().is_empty() {
-            return Err("program path cannot be empty".to_owned());
-        }
-        if !self.args.iter().any(|arg| arg.contains("{ref}")) {
-            return Err("arguments must include a '{ref}' placeholder".to_owned());
-        }
-        if self.timeout_secs == 0 || self.timeout_secs > 300 {
-            return Err("timeout must be between 1 and 300 seconds".to_owned());
-        }
-        for env_name in self.auth_env.keys() {
-            validate_env_name(env_name)?;
-        }
-        Ok(())
-    }
-
-    /// True if `{ref}` appears after a standalone `--` argument, allowing refs starting with `-`.
-    pub fn ref_is_after_double_dash(&self) -> bool {
-        let mut saw_double_dash = false;
-        for arg in &self.args {
-            if arg == "--" {
-                saw_double_dash = true;
-            } else if arg.contains("{ref}") {
-                return saw_double_dash;
-            }
-        }
-        false
-    }
-}
-
-/// Application-wide secrets and secret-manager settings stored in `AppPreferences`.
+/// The default only seeds a new editor. A saved record always carries its own destination.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SecretsSettings {
     #[serde(default)]
-    pub command_managers: Vec<CommandManagerConfig>,
+    pub preferred_store: Option<(String, String)>,
 }
-
-impl SecretsSettings {
-    pub fn manager_display_name(&self, manager_id: &str) -> String {
-        self.command_managers
-            .iter()
-            .find(|m| m.id == manager_id)
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| manager_id.to_owned())
-    }
-
-    /// The secrets these settings refer to: every command manager's auth variables.
-    pub fn referenced_secret_ids(&self) -> BTreeSet<SecretId> {
-        self.command_managers
-            .iter()
-            .flat_map(|manager| manager.auth_env.values().cloned())
-            .collect()
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Validation & preview helpers
-// ---------------------------------------------------------------------------------------------
 
 /// Validates an environment variable name against `^[A-Za-z_][A-Za-z0-9_]*$`.
 pub fn validate_env_name(name: &str) -> Result<(), String> {
@@ -414,14 +286,35 @@ pub fn validate_secret_value(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns `Some("…<last4>")` ONLY when `value.chars().count() >= 12`; otherwise `None`.
-pub fn compute_preview(value: &str) -> Option<String> {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() < 12 {
-        return None;
-    }
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    Some(format!("…{tail}"))
+/// Structured payloads need a narrower rule than environment-variable
+/// suggestions. Fields such as input_tokens, author and secret_id are metadata.
+pub fn is_secret_field(key: &str) -> bool {
+    let name = key.trim().replace('-', "_").to_ascii_lowercase();
+    [
+        "authorization",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "credential",
+        "bearer",
+        "pat",
+        "secret_value",
+        "private_input",
+        "clientsecret",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+    ]
+    .iter()
+    .any(|suffix| {
+        name.strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
+    })
 }
 
 /// Heuristic indicating whether an env var or HTTP header key likely carries a credential.
@@ -536,97 +429,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_refer_to_command_manager_auth_secrets() {
-        assert!(
-            SecretsSettings::default()
-                .referenced_secret_ids()
-                .is_empty()
-        );
-
-        let mut settings = SecretsSettings::default();
-        let manager = |id: &str, auth: &[(&str, &str)]| CommandManagerConfig {
-            id: id.to_owned(),
-            name: id.to_owned(),
-            program: id.to_owned(),
-            args: vec!["{ref}".to_owned()],
-            timeout_secs: 30,
-            auth_env: auth
-                .iter()
-                .map(|(name, secret)| ((*name).to_owned(), (*secret).to_owned()))
-                .collect(),
-            not_found_pattern: None,
-            enabled: true,
-        };
-        settings.command_managers = vec![
-            manager("bws", &[("BWS_ACCESS_TOKEN", "bws-token")]),
-            manager(
-                "vault",
-                &[("VAULT_TOKEN", "vault-token"), ("VAULT_NS", "vault-ns")],
-            ),
-            manager("pass", &[]),
-        ];
-        assert_eq!(
-            settings.referenced_secret_ids(),
-            ["bws-token", "vault-ns", "vault-token"]
-                .map(str::to_owned)
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-        );
-    }
-
-    #[test]
-    fn short_secret_preview_returns_none_below_12_chars() {
-        assert_eq!(compute_preview("12345678901"), None);
-        assert_eq!(compute_preview("123456789012"), Some("…9012".to_owned()));
-        assert_eq!(
-            compute_preview("ghp_1234567890abcd"),
-            Some("…abcd".to_owned())
-        );
-    }
-
-    /// Previews count characters, not bytes: eleven 4-byte characters are still too short,
-    /// and a longer value of multibyte characters keeps its last four whole (BRUK-33).
-    #[test]
-    fn secret_preview_counts_characters_not_bytes() {
-        assert_eq!(compute_preview(&"🔑".repeat(11)), None);
-        assert_eq!(
-            compute_preview(&"🔑".repeat(12)),
-            Some("…🔑🔑🔑🔑".to_owned())
-        );
-        assert_eq!(
-            compute_preview("ключ-доступа-7ф9ж"),
-            Some("…7ф9ж".to_owned())
-        );
-    }
-
-    #[test]
-    fn manager_auth_rejects_manager_source_to_prevent_cycles() {
-        let record = SecretRecord {
-            id: new_secret_id(),
-            name: "Bitwarden".to_owned(),
-            kind: SecretKind::Internal {
-                purpose: InternalPurpose::ManagerAuth {
-                    manager: "bws".to_owned(),
-                },
-            },
-            source: SecretSource::Manager {
-                manager: "bws".to_owned(),
-                reference: "bws-access-token".to_owned(),
-            },
-            state: SecretState::Ready,
-            description: String::new(),
-            preview: None,
-            created_at: 0,
-            updated_at: 0,
-            last_used_at: None,
-            expires_on: None,
-        };
-        assert!(record.validate().is_err());
-    }
-
-    /// A credential's kind names its Keychain item and lets modules' secret pickers offer it;
-    /// manager auth tokens stay out of pickers (BRUK-203).
-    #[test]
     fn credentials_of_every_kind_are_labelled_by_kind_and_pickable() {
         for (kind, label) in [
             (CredentialKind::GitHubToken, "Bruk: GitHub token — Work"),
@@ -649,17 +451,6 @@ mod tests {
             assert!(record.is_pickable() && record.is_internal());
             assert_eq!(record.env_exposure(), None);
         }
-        let manager_token = SecretRecord::new_keychain(
-            "Bitwarden",
-            SecretKind::Internal {
-                purpose: InternalPurpose::ManagerAuth {
-                    manager: "bws".to_owned(),
-                },
-            },
-            0,
-        );
-        assert!(!manager_token.is_pickable());
-        assert_eq!(manager_token.credential_kind(), None);
     }
 
     /// Credentials are saved with their kind, and records with an expiry date keep it as a
@@ -739,8 +530,7 @@ mod tests {
                 project_id: Some(7),
             },
             SecretFix::EditSecret("sec-1".to_owned()),
-            SecretFix::UnlockManager("vault".to_owned()),
-            SecretFix::OpenManagerSettings("bws".to_owned()),
+            SecretFix::OpenProviderSettings("bws".to_owned()),
             SecretFix::OpenSecretsSettings,
             SecretFix::ResumeQueuedWork { project_id: 3 },
             SecretFix::None,

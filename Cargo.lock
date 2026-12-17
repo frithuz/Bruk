@@ -1843,7 +1843,6 @@ dependencies = [
  "factory-module-api",
  "factory-types",
  "keyring-core",
- "libc",
  "log",
  "secrecy",
  "security-framework",

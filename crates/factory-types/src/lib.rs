@@ -44,9 +44,9 @@ pub use provider::{
     model_family_from_id, remember_agent_names,
 };
 pub use secrets::{
-    AGENTS_MCP_CONFIG_PATH, CredentialKind, EnvScope, Exposure, InternalPurpose, ManagerId, McpFix,
-    McpOrigin, McpProblem, ProjectMcpFile, ROOT_MCP_JSON_PATH, SecretFailure, SecretFix, SecretId,
-    SecretKind, SecretProblem, SecretSource, SecretState, Sharing, env_references,
+    AGENTS_MCP_CONFIG_PATH, CredentialKind, EnvScope, Exposure, InternalPurpose, McpFix, McpOrigin,
+    McpProblem, ProjectMcpFile, ROOT_MCP_JSON_PATH, SecretFailure, SecretFix, SecretId, SecretKind,
+    SecretProblem, SecretState, Sharing, env_references,
 };
 pub use subagents::{SubagentEnd, SubagentRef, SubagentRun, SubagentStatus, SubagentWait};
 pub use util::{
