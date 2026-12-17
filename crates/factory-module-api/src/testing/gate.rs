@@ -20,11 +20,20 @@ pub(super) struct Gate {
     module_id: ModuleId,
     /// `None` grants everything.
     grants: Option<Vec<Capability>>,
+    secret_provider: bool,
 }
 
 impl Gate {
-    pub(super) fn new(module_id: ModuleId, grants: Option<Vec<Capability>>) -> Self {
-        Self { module_id, grants }
+    pub(super) fn new(
+        module_id: ModuleId,
+        grants: Option<Vec<Capability>>,
+        secret_provider: bool,
+    ) -> Self {
+        Self {
+            module_id,
+            grants,
+            secret_provider,
+        }
     }
 
     fn check(&self, request: CapabilityRequest<'_>) -> Result<(), String> {
@@ -238,6 +247,11 @@ impl<T: SecretsService> SecretsService for Gated<T> {
         self.gate
             .check(CapabilityRequest::Secrets)
             .map_err(ModuleError::denied)?;
+        if self.gate.secret_provider {
+            return Err(ModuleError::denied(
+                "Secret providers cannot read picked secrets.",
+            ));
+        }
         self.inner.get_picked(reference)
     }
 }

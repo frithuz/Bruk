@@ -117,6 +117,43 @@ mod tests {
     }
 
     #[test]
+    fn providers_need_a_handler_and_cannot_read_picked_secrets() {
+        use crate::{
+            Module, ModuleManifest,
+            secret_provider::{Operation, ProviderDescriptor},
+        };
+        struct MissingHandler;
+        impl Module for MissingHandler {
+            fn manifest(&self) -> ModuleManifest {
+                ModuleManifest::new(ModuleId::from_static("acme.vault"), "Vault", "1")
+                    .with_capability(Capability::Secrets)
+                    .with_secret_provider(ProviderDescriptor::new(
+                        [Operation::Stores, Operation::Read],
+                        false,
+                    ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = TestHost::for_module(&MissingHandler, dir.path());
+        MissingHandler.manifest().validate().unwrap();
+        assert!(matches!(
+            host.load(&MissingHandler),
+            Err(ModuleError::InvalidManifest { .. })
+        ));
+        host.secrets().insert_picked("ref-1", "consumer");
+        let ctx = host.context();
+        assert!(matches!(
+            ctx.secrets().get_picked("ref-1"),
+            Err(ModuleError::Denied { .. })
+        ));
+        ctx.secrets()
+            .set("login", "Login", &SecretString::new("provider"))
+            .unwrap();
+        assert_eq!(host.secrets().value("login").as_deref(), Some("provider"));
+    }
+
+    #[test]
     fn picked_secrets_are_read_by_reference_with_the_capability() {
         let dir = tempfile::tempdir().unwrap();
         let id = ModuleId::from_static("acme.pane");

@@ -10,8 +10,8 @@ pub const MAX_SECRET_NAME_LEN: usize = 64;
 /// ([`SecretsService::get_picked`]).
 ///
 /// Each secret has a name of the module's choosing (`"anthropic-api-key"`), which only it sees:
-/// lowercase letters, digits, `.`, `-` and `_` ([`check_secret_name`]). The host removes every
-/// value the module keeps or reads from what it logs and reports, as it does a session's secrets.
+/// lowercase letters, digits, `.`, `-` and `_` ([`check_secret_name`]). Keep values out of logs and
+/// reports. In free text Bruk masks values shorter than eight characters only when standalone.
 /// The Keychain can be slow, or ask people first, so call these from the worker threads Bruk calls
 /// the module on.
 pub trait SecretsService: Send + Sync {
@@ -28,7 +28,8 @@ pub trait SecretsService: Send + Sync {
     /// The secret people picked in one of the module's
     /// [`FieldKind::SecretPicker`](crate::settings::FieldKind::SecretPicker) fields, by the
     /// reference the field holds: one of the secrets Bruk keeps (Settings › Secrets), read
-    /// from the Keychain or its secret manager. Returns `None` when an authorized lookup
+    /// from its bound store. Secret providers cannot call this method, even with
+    /// the `secrets` capability. Returns `None` when an authorized lookup
     /// finds no value. Deleting the credential also revokes its selection. Since API 0.2.
     ///
     /// Bruk checks the user's selection for this module in the active profile.

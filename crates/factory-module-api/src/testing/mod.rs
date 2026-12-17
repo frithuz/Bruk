@@ -254,6 +254,7 @@ pub struct TestHost {
     module_id: ModuleId,
     host_info: HostInfo,
     grants: Option<Vec<Capability>>,
+    secret_provider: bool,
     process: Arc<FakeProcessService>,
     storage: Arc<TempStorageService>,
     http: Arc<FakeHttpService>,
@@ -280,6 +281,7 @@ impl TestHost {
             module_id,
             host_info: HostInfo::new("0.0.0-test"),
             grants: None,
+            secret_provider: false,
             process,
             storage,
             http,
@@ -297,7 +299,8 @@ impl TestHost {
     /// draw again views it doesn't list.
     pub fn for_module(module: &dyn Module, temp_root: impl AsRef<Path>) -> Self {
         let manifest = module.manifest();
-        let host = Self::new(manifest.id, temp_root).with_capabilities(manifest.capabilities);
+        let mut host = Self::new(manifest.id, temp_root).with_capabilities(manifest.capabilities);
+        host.secret_provider = manifest.contributions.secret_provider.is_some();
         host.ui_refresh
             .only(manifest.contributions.views.into_iter().map(|view| view.id));
         host
@@ -319,7 +322,15 @@ impl TestHost {
     /// A context for calling into the module, with every service checking the granted
     /// capabilities.
     pub fn context(&self) -> ModuleContext {
-        let gate = Arc::new(Gate::new(self.module_id.clone(), self.grants.clone()));
+        self.context_for(self.secret_provider)
+    }
+
+    fn context_for(&self, secret_provider: bool) -> ModuleContext {
+        let gate = Arc::new(Gate::new(
+            self.module_id.clone(),
+            self.grants.clone(),
+            secret_provider,
+        ));
         let services = HostServices::unavailable()
             .with_process(Arc::new(Gated::new(self.process.clone(), gate.clone())))
             .with_storage(Arc::new(Gated::new(self.storage.clone(), gate.clone())))
@@ -345,7 +356,7 @@ impl TestHost {
     /// issue sources it returns are exactly the ones its manifest lists, that the step types it
     /// returns are too, each with a valid descriptor and a form that fits it, that it returns a
     /// command handler exactly when its manifest lists commands, and a view provider exactly when
-    /// it lists views.
+    /// it lists views. A secret provider must match its declaration.
     pub fn load(&self, module: &dyn Module) -> Result<Vec<Arc<dyn AgentProvider>>, ModuleError> {
         let manifest = module.manifest();
         manifest.validate()?;
@@ -361,7 +372,16 @@ impl TestHost {
             });
         }
 
-        module.init(&self.context())?;
+        let provider = manifest.contributions.secret_provider.is_some();
+        module.init(&self.context_for(provider))?;
+        if provider != module.secret_provider().is_some() {
+            return Err(ModuleError::InvalidManifest {
+                message: format!(
+                    "module `{}` must return a secret provider exactly when declared",
+                    manifest.id
+                ),
+            });
+        }
 
         let providers = module.agent_providers();
         let mut declared: BTreeSet<_> = manifest.contributions.agent_providers.iter().collect();
