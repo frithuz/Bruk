@@ -67,6 +67,34 @@ pane and agents shares one settings map between them, so keep their field ids ap
 finishes, the pane says so ("Test Connection: done.") or shows its error; one that returns
 `RefreshSchema` or `RefreshStatus` has Bruk ask for the pane again.
 
+## Private sign-in actions
+
+Use API 0.11 for a masked input attached to a module pane button. A module
+can offer this action, its own browser or desktop flow, or both.
+
+```rust
+SettingsSection::new("account", "Work account")
+    .with_item(SettingAction::new("token", "Sign in").with_private_input("Service token"))
+    .with_item(SettingAction::new("browser", "Open browser"))
+```
+
+Bruk sends the value once, only when the user submits that action for the
+current module and account. It clears the draft on cancellation, submission,
+dismissal and changes of account or connection. Use
+`ModuleSettingsHandler::invoke_private_action` for the token. The argument
+after the resolved settings map is a separate `SecretString`. On the wire,
+`settings.invoke_private_action` receives `action_id`, `values` and `input`.
+The input must be nonempty and at most 65,536 bytes. The return type is
+`SettingActionOutcome`, as for an ordinary button.
+
+Keep the input out of defaults, field validation, ordinary settings, labels,
+diagnostics and telemetry. With the `secrets` grant you may keep a credential
+in the module's [private OS store](host-services.md), under a name scoped to
+the account. Use the ordinary `invoke_setting_action` handler for the browser
+button. Start sign-in only on a user action. A [secret provider](secret-providers.md)
+must return `SignInRequired` or `Locked` from background work and cannot use
+the consumer picker.
+
 ## Picking one of Bruk's secrets
 
 A `FieldKind::SecretPicker` field lets people pick one of the secrets Bruk keeps (Settings ›
@@ -102,7 +130,7 @@ and profile. A project selection works only in calls for that project. Use the c
 to the current call. Saving a reference in module settings or a workflow cannot authorize a
 read. A secret picker can't have a default.
 
-Bruk reads the value from the Keychain or the secret manager and redacts it from module
+Bruk reads the value from the bound store and redacts it from module
 logs and reports. Read it when needed so rotating the credential takes effect. An authorized
 lookup can return `None` if the value is missing. Deleting a credential revokes the selection.
 If Bruk denies access, direct the user to review the field and pick again.

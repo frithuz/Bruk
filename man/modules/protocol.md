@@ -87,6 +87,7 @@ stay with their owners. Return the method's JSON success value directly.
 
 | Contribution | Manifest field | Methods or registration data |
 | --- | --- | --- |
+| [Secret provider](secret-providers.md) | `secret_provider` | `secret.stores`, `secret.read`, optional `secret.find`, `secret.create`, `secret.replace`, `secret.delete`, `secret.status` |
 | [Agent provider](agent-providers/README.md) | `agent_providers` | `agent.status`, `agent.install_or_update`, `agent.sign_in`, `agent.open_session` and the other `agent.*` methods in the schema |
 | [Sidebar section](views.md) | `sidebar_sections` | References a declared view, drawn with `view.render_view` |
 | [Toolbar item](commands.md) | `toolbar_items` | Button or menu targeting declared commands |
@@ -96,7 +97,7 @@ stay with their owners. Return the method's JSON success value directly.
 | Status bar item | `statusbar_items` | Text with an optional command or view popover |
 | Command | `commands` | `command.run_command` |
 | [Color theme](themes.md) | `themes` | Light and dark palettes in the manifest. No handler or registration data. |
-| [Settings pane](settings-panes.md) | `settings_pane` | `settings.settings_schema`, `settings.validate_settings`, `settings.invoke_setting_action` |
+| [Settings pane](settings-panes.md) | `settings_pane` | `settings.settings_schema`, `settings.validate_settings`, `settings.invoke_setting_action` and [`settings.invoke_private_action`](settings-panes.md#private-sign-in-actions) |
 | Menu item | `menu_items` | Target command in View, Project, Workflow or Run |
 | [Agent definitions](definitions.md) | `definitions.agents` | Named sources in the init result |
 | Composites, workflows and skills | `definitions.composites`, `.workflows`, `.skills` | Named sources in the init result |
@@ -124,6 +125,12 @@ the original 32-byte `operation_id` as a JSON array of bytes. Only read existing
 that exact operation. Return `null` when there is none, or the receipt's own ID and outcome as
 `#/$defs/evidence`. An empty search cannot prove `NeverExecuted`. Only the operator can
 authorize retrying uncertain work.
+
+For [secret providers](secret-providers.md), negotiate `secret.provider.v1`
+and return the same version, operation list and item identity guarantee in
+the registration. The [wire examples](../../protocol/1.0/examples/secret-provider.ndjson)
+pair each method with a response. Validate every reply against the original
+request. A transport error after a mutation leaves its outcome unconfirmed.
 
 For [artifact exporters](artifact-exporters.md), negotiate `artifact.export.v1`
 and echo `artifact_exporter` in `module.init`. Implement `artifact.destination`,

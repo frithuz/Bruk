@@ -29,6 +29,11 @@ Bruk decides [agent tool requests](agent-providers/sessions.md#sandbox-modes) se
 | `artifact_export` | `Capability::ArtifactExport` | Receive separately authorized [artifact deliveries](artifact-exporters.md). |
 | `workspace_read` | `Capability::WorkspaceRead` | Read [what the window shows](views.md#reading-what-the-window-shows), including the selected project, open run, steps, output and changes. |
 
+Declare [secret store operations](secret-providers.md) under
+`contributions.secret_provider`. Bruk reviews them individually. A secret
+provider may request `secrets` to store its own sign-in credentials. It
+cannot read credentials through the consumer picker.
+
 Request only what you use. For example, `{"kind":"network","hosts":["api.example.com"]}`
 allows one host. **An empty or omitted `hosts` list allows any host.** Bruk rejects unknown
 capabilities and unexpected fields in a capability request. Commands and UI placements

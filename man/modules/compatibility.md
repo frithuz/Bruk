@@ -29,6 +29,12 @@ trait signatures, so check your implementations when rebuilding. Use constructor
 `with_*` setters for `#[non_exhaustive]` structs and a wildcard arm when matching
 non-exhaustive enums.
 
+## Module API 0.11
+
+[Secret providers](secret-providers.md) require `secret.provider.v1` in both
+feature lists. Module panes can also request a [private sign-in action](settings-panes.md#private-sign-in-actions)
+independently of a provider contribution.
+
 ## Module API 0.10
 
 Modules can offer [color themes](themes.md) in their manifest. Protocol 1.0 carries

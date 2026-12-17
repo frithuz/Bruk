@@ -13,22 +13,18 @@ and start programs independently. Bruk's checks apply only to work it handles. R
   control's action reaches the module only when the view people saw showed that control, enabled,
   with a value that fits it.
 
-- **Redaction.** Bruk removes secret values from every event, tool input and output, diff, warning,
-  error and log line a module sends, and from a workflow step's log, summary and outputs (with the
-  run's secrets live while the step runs), keeping separate streaming redactors for messages and
-  thoughts. From what a module logs, posts, returns as an error, says in a command message, draws
-  in a view or returns from a step, it also removes the credentials no module should get (the
-  `GH_TOKEN` and `OP_*` values in Bruk's environment, which built-in modules could read, since they
-  run in Bruk's process) and every app secret Bruk has read since it started: those from Settings ›
-  Secrets, its credentials, the pull-request token and a project's secrets, each from the moment
-  Bruk reads it, for whatever reason, until it quits, even once the secret changes or goes, since a
-  module may already have it. Nothing is read for this: no Keychain read or secret manager lookup
-  happens because of it. A stream is flushed only at its own boundary (`MessageBoundary`,
-  `ThoughtBoundary`) and when the turn ends; usage, tool calls, plans and other metadata never flush it, so a secret split
-  across chunks never shows. Bruk stores the redacted reply, not the chunks joined together. Text
-  sent outside a turn, like a reopened session's replayed history, is closed off once the session
-  has opened and before each turn, so it shows right away and is never stored as part of a turn's
-  reply.
+- **Redaction.** Bruk masks structured secret fields at any length. In
+  free-form output, logs and transcripts, known values of eight or more
+  characters are masked wherever they occur. Shorter values must stand alone.
+  Unicode letters and numbers and the underscore count as word characters.
+  For example, `dev` is masked in `token=dev` but can remain visible in
+  `development`. Never include sensitive data in diagnostics.
+  Bruk keeps earlier values protected after a secret rotates or is removed.
+  It also protects sensitive environment variables such as `GH_TOKEN` and
+  `OP_*`. It registers values as they are handled without an extra vault read.
+  Message and thought streams wait for the next character or their own
+  boundary before deciding whether a split short value stands alone.
+  Metadata cannot flush those streams. Bruk saves the redacted reply.
 - **Agent permission policy.** When an agent asks to use a tool, Bruk checks the session's
   `SandboxMode`, its tool lists and the project's network policy. It can only answer
   "allow once" or "reject once".

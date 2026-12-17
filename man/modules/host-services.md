@@ -57,7 +57,11 @@ let child = ctx.process().spawn_piped(agent, cancel)?;
 `Capability::AgentEnvironment`. Only use it when a value has to be read by the module itself
 rather than reach a child process.
 
-**Secrets.** A secret the module has to keep itself, such as an API key the agent can only read
+**Secrets.** The module's private store is independent of the default
+destination in Settings › Secrets. [Secret providers](secret-providers.md)
+cannot use `get_picked`, including through a retained context.
+
+A secret the module has to keep itself, such as an API key the agent can only read
 from its environment, goes through `ctx.secrets()`. Bruk and named Bruk Dev profiles use separate
 Keychain services. Each database has its own namespace within its service. Fresh Bruk Dev
 sessions and isolated tests keep these secrets in memory. Each module chooses a name

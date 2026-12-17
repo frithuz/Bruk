@@ -1,6 +1,6 @@
 # Modules
 
-Bruk includes Claude, Codex, Antigravity, GitHub, It's a Plan, OpenRouter and the optional Langfuse exporter as built-in
+Bruk includes Keychain, Claude, Codex, Antigravity, GitHub, It's a Plan, OpenRouter and the optional Langfuse exporter as built-in
 modules. You can install more from a local folder or ZIP in **Settings › Modules**.
 
 [Managing modules](managing.md) explains how to install a module, review its access, turn
@@ -22,12 +22,13 @@ package the executable with its resources, then try it in an isolated profile.
 
 ## Contribution guides
 
-Built-in and standalone modules support the same contribution points in module API 0.10.
+Built-in and standalone modules support the same contribution points in module API 0.11.
 Pick the ones your module needs.
 
 | To add | Read |
 | --- | --- |
 | An agent Bruk can install and run | [Agent providers](agent-providers/README.md), [status and installing](agent-providers/installing.md), [signing in](agent-providers/signing-in.md), [agent settings](agent-providers/settings.md) and [sessions](agent-providers/sessions.md) |
+| A store for managing secrets or linking existing vault fields | [Secret providers](secret-providers.md) and [private sign-in actions](settings-panes.md#private-sign-in-actions) |
 | A destination for approved file versions and manifests | [Artifact exporters](artifact-exporters.md) |
 | A destination for approved traces or metrics | [OpenTelemetry exporters](exporters.md) |
 | A theme in Settings › Appearance | [Color themes](themes.md) |

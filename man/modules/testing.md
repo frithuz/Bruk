@@ -27,6 +27,10 @@ A failure names the contract or method to check. For example, try
 to see what happens when a program prints a banner on stdout. Keep diagnostics on stderr.
 The checker discards stderr and omits reply contents from its reports.
 
+For a [secret provider](secret-providers.md), run the [standalone vault example](../../examples/native-module/vault/README.md).
+Its [scenario](../../examples/native-module/vault/scenario.json) demonstrates a
+read-only store, a writable store and a receipt check by operation ID.
+
 ### Exercise your contributions
 
 Copy the [Probe scenario](../../protocol/1.0/examples/acme.probe/scenario.json) and replace the

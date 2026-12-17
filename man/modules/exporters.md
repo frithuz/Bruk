@@ -60,7 +60,7 @@ Declare `contributions.exporter` with `version` set to 1, at least one of
 Return an identical registration at initialization. In Rust, implement
 `Module::exporter` and return your `Exporter` handler. Request only the
 network hosts your service uses. Request settings access for configuration.
-Use [host services](host-services.md) and Keychain-backed secret fields for
+Use [host services](host-services.md) and [secret pickers](settings-panes.md#picking-one-of-bruks-secrets) for
 a service that requires credentials.
 
 Return a stable, public project identity and full endpoint from
