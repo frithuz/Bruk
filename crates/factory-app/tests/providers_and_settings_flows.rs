@@ -1103,155 +1103,13 @@ fn credentials_of_any_kind_show_when_they_expire_and_take_new_values_in_place() 
     assert!(!app.screen().shows("Expires in 5 days"));
 }
 
-/// A secret read from a secret manager takes a new reference in place: Update… opens with the
-/// field empty, and the secret keeps its id and name (BRUK-203).
-#[test]
-fn a_manager_secret_takes_a_new_reference_in_place() {
-    use factory_core::{
-        AppPreferences, CommandManagerConfig, EnvScope, Exposure, SecretKind, SecretRecord,
-        SecretSource, Sharing,
-    };
-
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("bruk.db");
-    let deploy_key = {
-        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
-        let mut prefs = AppPreferences::empty();
-        prefs.secrets.command_managers.push(CommandManagerConfig {
-            id: "bws".to_owned(),
-            name: "Bitwarden".to_owned(),
-            program: "bws".to_owned(),
-            args: vec!["secret".to_owned(), "get".to_owned(), "{ref}".to_owned()],
-            timeout_secs: 30,
-            auth_env: Default::default(),
-            not_found_pattern: None,
-            enabled: true,
-        });
-        db.save_preferences(&prefs).unwrap();
-        let deploy_key = SecretRecord::new_manager_ref(
-            "DEPLOY_KEY",
-            SecretKind::Env {
-                scope: EnvScope::App {
-                    shared_with: Sharing::AllProjects,
-                },
-                exposure: Exposure::AgentAndSteps,
-            },
-            "bws",
-            "old-reference-0001",
-            100,
-        );
-        db.insert_secret_row(&deploy_key).unwrap();
-        deploy_key.id
-    };
-
-    let mut app = start_with_db(db_path.clone());
-    app.press_key("mod+,").unwrap();
-    app.wait_for("id:prefs-tab-secrets").unwrap();
-    app.press("id:prefs-tab-secrets").unwrap();
-    app.wait_for("old-reference-0001").unwrap();
-    app.press("id:prefs-secrets-add-app-btn").unwrap();
-    let draft = "id:prefs-secrets-app-value-input";
-    app.type_text(draft, "private draft").unwrap();
-    app.press("id:prefs-secrets-src-bws").unwrap();
-    assert_eq!(app.screen().input_text(draft).unwrap(), Some(""));
-    app.type_text(draft, "reference").unwrap();
-    app.press("id:prefs-secrets-src-keychain").unwrap();
-    assert!(!app.screen().shows("private draft"));
-    app.press("id:prefs-secrets-src-bws").unwrap();
-    assert_eq!(app.screen().input_text(draft).unwrap(), Some("reference"));
-    app.press("id:prefs-secrets-app-cancel").unwrap();
-    app.press("id:prefs-secret-update-DEPLOY_KEY").unwrap();
-    app.wait_for("id:prefs-secret-update-input").unwrap();
-    assert_eq!(
-        app.screen()
-            .input_text("id:prefs-secret-update-input")
-            .unwrap(),
-        Some("")
-    );
-    app.press("id:prefs-secret-update-save").unwrap();
-    app.wait_for("Enter the new reference.").unwrap();
-    app.type_text("id:prefs-secret-update-input", "new-reference-0002")
-        .unwrap();
-    app.press("id:prefs-secret-update-save").unwrap();
-    app.wait_for("Updated 'DEPLOY_KEY'.").unwrap();
-    app.wait_for("new-reference-0002").unwrap();
-    assert!(!app.screen().shows("old-reference-0001"));
-
-    let record = factory_core::ProjectDatabase::open(&db_path)
-        .unwrap()
-        .get_secret(&deploy_key)
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.name, "DEPLOY_KEY");
-    assert_eq!(
-        record.source,
-        SecretSource::Manager {
-            manager: "bws".to_owned(),
-            reference: "new-reference-0002".to_owned(),
-        }
-    );
-}
-
-// ---- Long text in Settings › Secrets (BRUK-247) --------------------------------------------------
-
-/// An app secret's name that, with its manager's badge, its reference and its expiry date, is far
-/// too long for the room its buttons leave it.
 const LONG_APP_SECRET_NAME: &str = "GITHUB_PERSONAL_ACCESS_TOKEN";
-/// A reference into AWS Secrets Manager, with no place to break, too long for a line of its own
-/// beside the buttons at the Settings window's minimum width.
-const AWS_REFERENCE: &str =
-    "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/linear-AbCdEf";
 /// An app secret saved as "MCP servers only", whose Switch to Agent and Steps leaves its heading
 /// even less room.
 const UNDELIVERED_SECRET_NAME: &str = "LINEAR_TRIAGE_AGENT_API_KEY";
-/// A Bitwarden Secrets Manager reference: a UUID.
-const BWS_REFERENCE: &str = "4d9a7f1e-2b3c-4e5f-8a9b-0c1d2e3f4a5b";
 /// A credential's name too long for a line of its own beside Update… and Delete.
 const LONG_CREDENTIAL_NAME: &str = "Acme platform engineering release signing token for the production and staging deploy \
      pipelines";
-/// The secret managers the Add Secret form offers as sources, more than fit on one line beside
-/// "Source:", with the arguments of the first too long for a line of the Secret Managers card.
-const LONG_SECRET_MANAGERS: [(&str, &str, &str, &[&str]); 5] = [
-    (
-        "aws",
-        "AWS Secrets Manager",
-        "aws",
-        &[
-            "secretsmanager",
-            "get-secret-value",
-            "--secret-id",
-            "{ref}",
-            "--query",
-            "SecretString",
-            "--output",
-            "text",
-            "--region",
-            "us-east-1",
-            "--profile",
-            "platform-engineering-prod",
-        ],
-    ),
-    (
-        "bws",
-        "Bitwarden Secrets Manager",
-        "bws",
-        &["secret", "get", "{ref}"],
-    ),
-    (
-        "pass",
-        "pass (Unix password store)",
-        "pass",
-        &["show", "{ref}"],
-    ),
-    (
-        "vault",
-        "HashiCorp Vault",
-        "vault",
-        &["kv", "get", "-field=value", "{ref}"],
-    ),
-    ("op", "1Password CLI", "op", &["read", "{ref}"]),
-];
-
 /// Opens Settings › Secrets in `app`, once `shows` is on it.
 fn open_settings_secrets(app: &mut App, shows: &str) {
     app.press_key("mod+,").unwrap();
@@ -1271,20 +1129,11 @@ fn at_secrets_widths(app: &mut App, check: impl Fn(&Layout<'_>, f32)) {
     }
 }
 
-/// Settings › Secrets keeps long names, references and commands clear of their rows' buttons at
-/// the window's default and minimum widths. An app secret with a long name, an AWS reference, an
-/// expiry date and the default sharing keeps its buttons whole inside its card: its heading goes
-/// on to more lines, its reference cut in its middle at 760 points, and its second line wraps,
-/// the broad exposure warning under who gets it. A secret saved as "MCP servers only" keeps its
-/// heading clear of Switch to Agent and Steps too, a credential's long name is cut with an
-/// ellipsis beside Update… and Delete, and a secret manager's long command wraps beside Remove,
-/// which stays whole. The Add Secret form's sources go on to more lines beside "Source:". Short
-/// values keep to one line, uncut (BRUK-247).
+/// Long names and labels must leave the buttons usable at the minimum width.
 #[test]
-fn long_secret_names_references_and_commands_stay_clear_of_their_buttons() {
+fn long_secret_names_and_labels_stay_clear_of_their_buttons() {
     use factory_core::{
-        AppPreferences, CommandManagerConfig, EnvScope, Exposure, InternalPurpose, SecretKind,
-        SecretRecord, Sharing,
+        EnvScope, Exposure, InternalPurpose, SecretKind, SecretRecord, Sharing,
         secrets::{CredentialKind, format_expiry_date},
     };
     use nsh_core::EllipsizeMode;
@@ -1294,46 +1143,28 @@ fn long_secret_names_references_and_commands_stay_clear_of_their_buttons() {
     let in_five_days = factory_core::secrets::local_today() + chrono::Days::new(5);
     {
         let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
-        let mut prefs = AppPreferences::empty();
-        for (id, name, program, args) in LONG_SECRET_MANAGERS {
-            prefs.secrets.command_managers.push(CommandManagerConfig {
-                id: id.to_owned(),
-                name: name.to_owned(),
-                program: program.to_owned(),
-                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                timeout_secs: 30,
-                auth_env: Default::default(),
-                not_found_pattern: None,
-                enabled: true,
-            });
-        }
-        db.save_preferences(&prefs).unwrap();
         let app_secret = |exposure| SecretKind::Env {
             scope: EnvScope::App {
                 shared_with: Sharing::AllProjects,
             },
             exposure,
         };
-        let mut long = SecretRecord::new_manager_ref(
+        let mut long = SecretRecord::new_keychain(
             LONG_APP_SECRET_NAME,
             app_secret(Exposure::AgentAndSteps),
-            "aws",
-            AWS_REFERENCE,
             100,
         );
+        long.binding.item_label =
+            "Production deployment token for billing and product services".to_owned();
         long.expires_on = Some(in_five_days);
         db.insert_secret_row(&long).unwrap();
-        let undelivered = SecretRecord::new_manager_ref(
+        let undelivered = SecretRecord::new_keychain(
             UNDELIVERED_SECRET_NAME,
             app_secret(Exposure::RemovedMcpOnly),
-            "bws",
-            BWS_REFERENCE,
             101,
         );
         db.insert_secret_row(&undelivered).unwrap();
-        let mut short =
-            SecretRecord::new_keychain("API_KEY", app_secret(Exposure::AgentAndSteps), 102);
-        short.preview = Some("\u{2026}3333".to_owned());
+        let short = SecretRecord::new_keychain("API_KEY", app_secret(Exposure::AgentAndSteps), 102);
         db.insert_secret_row(&short).unwrap();
         let mut credential = SecretRecord::new_keychain(
             LONG_CREDENTIAL_NAME,
@@ -1344,7 +1175,6 @@ fn long_secret_names_references_and_commands_stay_clear_of_their_buttons() {
             },
             103,
         );
-        credential.preview = Some("\u{2026}a1b2".to_owned());
         credential.expires_on = Some(in_five_days);
         db.insert_secret_row(&credential).unwrap();
     }
@@ -1387,7 +1217,7 @@ fn long_secret_names_references_and_commands_stay_clear_of_their_buttons() {
             layout.assert_inside(&button, &actions);
             layout.assert_one_line(&format!("{button} >> text:{label}"));
         }
-        let badge = format!("{heading} >> text:aws");
+        let badge = format!("{heading} >> text:Keychain");
         let expiry_text = format!("{expiry} >> text:{expires}");
         layout.assert_one_line(&name);
         layout.assert_one_line(&badge);
@@ -1469,52 +1299,10 @@ fn long_secret_names_references_and_commands_stay_clear_of_their_buttons() {
                 "{part} runs under the buttons at {width} points"
             );
         }
-
-        // The long command wraps beside Remove, which stays whole inside the card.
-        let card = "id:prefs-secrets-managers-card";
-        layout.assert_within_sides(card, surface);
-        let (row, command, remove) = (
-            "id:prefs-secrets-mgr-row-aws",
-            "id:prefs-secrets-mgr-command-aws",
-            "id:prefs-secrets-mgr-remove-aws",
-        );
-        layout.assert_within_sides(row, card);
-        layout.assert_inside(remove, row);
-        layout.assert_one_line(&format!("{remove} >> text:Remove"));
-        layout.assert_one_line("id:prefs-secrets-mgr-name-aws");
-        layout.assert_wraps(command);
-        layout.assert_inside(command, row);
-        assert!(layout.edges(command).right <= layout.edges(remove).left);
     });
-
-    // The Add Secret form's sources go on to more lines beside "Source:", each whole inside it.
     app.press("id:prefs-secrets-add-app-btn").unwrap();
-    app.wait_for("id:prefs-secrets-src-picker").unwrap();
-    at_secrets_widths(&mut app, |layout, _| {
-        let (form, row, picker) = (
-            "id:prefs-secrets-app-form",
-            "id:prefs-secrets-src-row",
-            "id:prefs-secrets-src-picker",
-        );
-        layout.assert_within_sides(form, "id:prefs-secrets-app-card");
-        layout.assert_inside(row, form);
-        layout.assert_inside(picker, row);
-        layout.assert_one_line(&format!("{row} >> text:Source:"));
-        let source = |id: &str| format!("id:prefs-secrets-src-{id}");
-        for (id, label) in [("keychain", "Keychain")].into_iter().chain(
-            LONG_SECRET_MANAGERS
-                .iter()
-                .map(|(id, name, _, _)| (*id, *name)),
-        ) {
-            layout.assert_inside(&source(id), picker);
-            layout.assert_one_line(&format!("{} >> text:{}", source(id), label));
-        }
-        let (first, last) = (
-            layout.edges(&source("keychain")),
-            layout.edges(&source("op")),
-        );
-        assert!(last.top >= first.bottom, "{last:?} is beside {first:?}");
-    });
+    app.wait_for("id:prefs-secrets-app-form").unwrap();
+    assert!(!app.screen().shows("id:prefs-secrets-src-picker"));
 }
 
 /// An OS error saying why the Keychain can't be reached, as Linux's D-Bus gives, too long for one

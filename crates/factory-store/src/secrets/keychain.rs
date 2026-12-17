@@ -58,20 +58,12 @@ fn tombstone_sweep_job() -> Option<KeychainJob> {
 
 /// Deletes the Keychain items of deleted secrets, locking the database only between Keychain
 /// calls, so a slow Keychain or one waiting on the user at a prompt never keeps the app from it.
-///
-/// Then relabels the Keychain items whose names changed while the Keychain couldn't be reached
-/// (the GitHub tokens saved as "GitHub PAT" before credentials had kinds), the same way.
 pub(crate) fn sweep_tombstones(db: &Mutex<ProjectDatabase>, store: &dyn SecretStore) -> usize {
-    let swept = db
-        .sweep_secret_tombstones(store, false)
+    db.sweep_secret_tombstones(store, false)
         .unwrap_or_else(|err| {
             log::warn!(target: "bruk::secrets", "secrets.sweep_tombstones_failed err={err}");
             0
-        });
-    if let Err(err) = db.relabel_pending_keychain_items(store, false) {
-        log::warn!(target: "bruk::secrets", "secrets.relabel_keychain_items_failed err={err}");
-    }
-    swept
+        })
 }
 
 /// Runs a Keychain save on a worker thread with [`run_in_background`], so a slow Keychain or one
@@ -129,44 +121,4 @@ impl KeychainTarget {
             Self::Create(record) => db.create_keychain_secret(store, record, value, project_name),
         }
     }
-}
-
-/// Deletes secrets nothing refers to any more, with their Keychain items, on a worker thread.
-/// Demo Mode keeps off the real ones.
-pub(crate) fn delete_secrets_in_background(ids: Vec<SecretId>) {
-    if ids.is_empty() {
-        return;
-    }
-    let job = core().with_untracked(|core| {
-        secrets().with_untracked(|secrets| {
-            if core.demo_mode {
-                return None;
-            }
-            core.db
-                .as_ref()
-                .map(|db| (Arc::clone(db), Arc::clone(&secrets.secret_store)))
-        })
-    });
-    let Some((db, store)) = job else {
-        return;
-    };
-    run_in_background(
-        "deleting secrets from the Keychain",
-        move || {
-            for id in ids {
-                match db.delete_secret(store.as_ref(), &id) {
-                    Ok(_) => log::info!(target: "bruk::secrets", "secrets.deleted id={id}"),
-                    Err(err) => log::warn!(
-                        target: "bruk::secrets",
-                        "secrets.delete_failed secret_id={id} err={err}"
-                    ),
-                }
-            }
-        },
-        |_| {
-            core().with_untracked(|core| {
-                secrets().update(|secrets| secrets.refresh_secrets_state(core))
-            })
-        },
-    );
 }

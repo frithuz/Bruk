@@ -1062,8 +1062,7 @@ pub fn toggle_project_auto_reload_workflows() {
 }
 
 /// Adds a plain environment variable to the selected project; secrets go through
-/// [`create_project_keychain_secret`](crate::create_project_keychain_secret) or
-/// [`create_project_manager_secret`](crate::create_project_manager_secret).
+/// [`create_project_keychain_secret`](crate::create_project_keychain_secret).
 pub fn add_project_env_var(key: &str, value: &str) -> bool {
     let mut added = false;
     core().with_untracked(|core| {

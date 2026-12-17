@@ -10058,21 +10058,11 @@ const LONG_PROJECT_SECRET: &str = "CLOUDFLARE_API_TOKEN_PRODUCTION";
 /// An app secret's name too long for its row beside its source and expiry date.
 const LONG_APP_SECRET: &str = "SENTRY_AUTH_TOKEN_FOR_RELEASES";
 
-/// Three secret managers, which with Keychain are more sources than fit on one line of the Add
-/// Variable form beside its hint.
-const SECRET_MANAGERS: [&str; 3] = [
-    "1Password CLI",
-    "Bitwarden Secrets Manager",
-    "HashiCorp Vault",
-];
-
 /// Environment › Environment & Secrets cuts a long variable key and a long project secret name in
 /// their middle inside the Variable column in a window 1100 points wide, the secret's badge whole
 /// beside it, and every row's Remove and Update… stay inside the card. An inherited app secret's
 /// long name is cut in its middle beside its source and expiry date, and Override, Exclude and
-/// Update… stay whole beside it. A short key keeps to one line, uncut. With three secret managers,
-/// the Add Variable form's hint wraps and its sources go on to more lines inside the form
-/// (BRUK-244).
+/// Update… stay whole beside it. A short key keeps to one line, uncut. (BRUK-244).
 #[test]
 fn long_env_var_keys_and_secret_names_are_cut_inside_their_columns() {
     use factory_core::{
@@ -10115,23 +10105,6 @@ fn long_env_var_keys_and_secret_names_are_cut_inside_their_columns() {
             );
             app_secret.expires_on = Some(in_five_days);
             db.insert_secret_row(&app_secret).unwrap();
-            let mut prefs = factory_core::AppPreferences::empty();
-            for (i, name) in SECRET_MANAGERS.iter().enumerate() {
-                prefs
-                    .secrets
-                    .command_managers
-                    .push(factory_core::CommandManagerConfig {
-                        id: format!("manager-{i}"),
-                        name: (*name).to_owned(),
-                        program: "true".to_owned(),
-                        args: Vec::new(),
-                        timeout_secs: 30,
-                        auth_env: Default::default(),
-                        not_found_pattern: None,
-                        enabled: true,
-                    });
-            }
-            db.save_preferences(&prefs).unwrap();
         },
     );
     app.wait_for(&format!("id:ps-inherited-row-{LONG_APP_SECRET}"))
@@ -10202,34 +10175,13 @@ fn long_env_var_keys_and_secret_names_are_cut_inside_their_columns() {
         layout.assert_one_line(&format!("{actions} >> text:{label}"));
     }
 
-    // Stored as a secret, the Add Variable form's hint wraps beside the sources, which go on to
-    // more lines, each whole inside the form.
     app.press("id:ps-env-add-btn").unwrap();
     app.wait_for("id:ps-env-secret-checkbox").unwrap();
     app.press("id:ps-env-secret-checkbox").unwrap();
-    app.wait_for("id:ps-env-secret-sources").unwrap();
+    app.wait_for("id:ps-env-secret-hint").unwrap();
     let layout = Layout::of(app.screen());
-    let (form, options, hint, sources) = (
-        "id:ps-env-add-form",
-        "id:ps-env-secret-options",
-        "id:ps-env-secret-hint",
-        "id:ps-env-secret-sources",
-    );
-    layout.assert_inside(options, form);
-    layout.assert_wraps(hint);
-    layout.assert_inside(hint, options);
-    layout.assert_inside(sources, options);
-    assert!(layout.edges(hint).right <= layout.edges(sources).left);
-    let source = |name: &str| format!("{sources} >> text:{name}");
-    for name in ["Keychain"].into_iter().chain(SECRET_MANAGERS) {
-        layout.assert_one_line(&source(name));
-        layout.assert_inside(&source(name), sources);
-    }
-    let (first, last) = (
-        layout.edges(&source("Keychain")),
-        layout.edges(&source(SECRET_MANAGERS[2])),
-    );
-    assert!(last.top >= first.bottom, "{last:?} is beside {first:?}");
+    layout.assert_inside("id:ps-env-secret-hint", "id:ps-env-add-form");
+    assert!(!app.screen().shows("id:ps-env-secret-sources"));
 }
 
 /// A workflow name too long for the intake summary beside its switch and Remove.

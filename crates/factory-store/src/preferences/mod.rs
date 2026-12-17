@@ -9,7 +9,6 @@ use factory_config::{
     AppPreferences, DefaultLandingView, PreferencesTab, ProjectSettings, display_with_tilde,
 };
 use factory_module_api::agent::AccountRef;
-use factory_secrets::SecretId;
 use factory_types::{AgentProviderId, AppearanceSettings, ProviderLabel, expand_tilde};
 use nsh_core::prelude::*;
 
@@ -17,7 +16,6 @@ use crate::agent_pages::refresh_agent_module_status;
 use crate::events::{AppEvent, publish};
 use crate::host::{check_agents_async, module_host_slot};
 use crate::preferences::appearance::apply_appearance_settings;
-use crate::secrets::keychain::delete_secrets_in_background;
 use crate::secrets::{Secrets, secrets};
 use crate::state::{Core, core};
 
@@ -653,15 +651,12 @@ pub fn step_max_parallel_steps(delta: i32) {
     });
 }
 
-/// Restores default preferences. Outside Demo Mode, the secrets only preferences referred to
-/// (command managers' auth variables) are deleted with their
-/// Keychain items on a worker thread, and so are the secrets each agent's module keeps for it
+/// Restores default preferences. Outside Demo Mode, delete the secrets each agent keeps
 /// (Claude's API key), since no agent is on the list any more: the message says what goes, as the
 /// modules put it. A module that is turned off, or hasn't loaded yet, deletes what it keeps once
 /// it loads, before its agents show (BRUK-157), and the message says so.
 pub fn reset_preferences_to_defaults() {
     crate::telemetry::perform(crate::telemetry::Action::Reset);
-    let mut unreferenced: Vec<SecretId> = Vec::new();
     let agents = crate::agent_pages::agents_to_forget();
     let later = crate::agent_pages::agents_to_forget_later();
     let accounts = core().with_untracked(|s| {
@@ -695,25 +690,20 @@ pub fn reset_preferences_to_defaults() {
                         core.preferences = sample;
                         core.saved_real_preferences = Some(AppPreferences::empty());
                     } else {
-                        let referenced = core.preferences.secrets.referenced_secret_ids();
                         // Forgets still waiting for their modules to load wait on.
                         core.preferences = core.preferences.reset_for_new_accounts();
                         core.unchecked_sign_outs.clear();
-                        let still_referenced = core.preferences.secrets.referenced_secret_ids();
-                        unreferenced = referenced.difference(&still_referenced).cloned().collect();
                     }
                     prefs_window.selected_provider_id =
                         default_selected_provider_id(&core.preferences);
                     prefs_window.preferences_error = None;
-                    log::info!(target: "bruk::preferences", "preferences.reset_to_defaults secrets_deleted={} agents={agent_count} demo={}", unreferenced.len(), core.demo_mode);
+                    log::info!(target: "bruk::preferences", "preferences.reset_to_defaults agents={agent_count} demo={}", core.demo_mode);
                     prefs_window.preferences_feedback = Some(feedback.clone());
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
         })
     });
-    // Only once the preferences no longer refer to them.
-    delete_secrets_in_background(unreferenced);
     crate::agent_pages::forget_agent_secrets(accounts);
     apply_appearance_settings(&AppearanceSettings::default());
     check_agents_async();

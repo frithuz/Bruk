@@ -1564,10 +1564,7 @@ fn environment_tab() -> impl IntoElement {
     let add_var_open = signal(false);
     let draft_key = signal(String::new());
     let draft_value = signal(String::new());
-    // Switching sources must never expose a Keychain value as a manager reference.
-    let draft_reference = signal(String::new());
     let draft_secret = signal(false);
-    let draft_manager = signal("keychain".to_owned());
     let draft_expiry = signal(String::new());
     let updates = SecretUpdateDrafts::new();
 
@@ -1589,7 +1586,6 @@ fn environment_tab() -> impl IntoElement {
                 let project_secrets = store::active_project_env_secrets();
                 let inherited = store::active_project_inherited_app_secrets();
                 let needed_mcp = store::active_project_needed_mcp_vars();
-                let managers = store::available_secret_managers();
                 let show_add = add_var_open.get();
 
                 let mut vars_card = view()
@@ -1698,21 +1694,7 @@ fn environment_tab() -> impl IntoElement {
                         let sec_id_del = sec_id.clone();
                         let is_updating = updates.is_open_for(&sec_id);
                         let exposure = sec.env_exposure().unwrap_or_default();
-                        let value_text = match &sec.source {
-                            factory_types::SecretSource::Keychain => {
-                                if sec.state == factory_types::SecretState::NeedsValue {
-                                    "Needs value".to_owned()
-                                } else {
-                                    sec.preview
-                                        .clone()
-                                        .unwrap_or_else(|| "••••••••".to_owned())
-                                }
-                            }
-                            factory_types::SecretSource::Manager { reference, .. } => {
-                                reference.clone()
-                            }
-                        };
-
+                        let value_text = sec.display_label();
                         // A name too long for its column beside its source's badge is cut in its
                         // middle, and the badge stays whole.
                         let mut sec_row = view().px(px(16.0)).py(px(10.0)).gap(px(8.0)).child(
@@ -1750,7 +1732,7 @@ fn environment_tab() -> impl IntoElement {
                                                 .border_1()
                                                 .border_color(palette::border_color())
                                                 .child(
-                                                    text(sec.source.badge_label())
+                                                    text(sec.binding.store_label.clone())
                                                         .text_size(px(10.0))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(palette::text_secondary()),
@@ -1867,7 +1849,7 @@ fn environment_tab() -> impl IntoElement {
                     .gap(px(18.0))
                     .child(section_heading(
                         "Environment & Secrets",
-                        "Plain variables and project secrets for the agent and workflow shell steps, which can read them. MCP servers' ${VAR}s are filled from them too. Secret values stay in your OS Keychain or secret manager.",
+                        "Plain variables and project secrets for the agent and workflow shell steps, which can read them. MCP servers' ${VAR}s are filled from them too. Secret values stay in your selected store.",
                     ))
                     .child(vars_card)
                     .child(
@@ -1876,9 +1858,7 @@ fn environment_tab() -> impl IntoElement {
                                 store::clear_project_settings_messages();
                                 draft_key.set(String::new());
                                 draft_value.set(String::new());
-                                draft_reference.set(String::new());
                                 draft_secret.set(false);
-                                draft_manager.set("keychain".to_owned());
                                 draft_expiry.set(String::new());
                                 add_var_open.set(!show_add);
                             }),
@@ -1887,56 +1867,37 @@ fn environment_tab() -> impl IntoElement {
 
                 if show_add {
                     let is_secret = draft_secret.get();
-                    let is_keychain = move || draft_manager.get() == "keychain";
                     let ws_warning = move ||
-                        is_secret && is_keychain() && factory_secrets::has_surrounding_whitespace(&draft_value.get());
+                        is_secret && factory_secrets::has_surrounding_whitespace(&draft_value.get());
 
                     let save_var = move || {
                         let key = draft_key.get_untracked();
                         let secret = draft_secret.get_untracked();
-                        let mgr = draft_manager.get_untracked();
-                        let value = if secret && mgr != "keychain" {
-                            draft_reference.get_untracked()
-                        } else {
-                            draft_value.get_untracked()
-                        };
+                        let value = draft_value.get_untracked();
                         let expiry = draft_expiry.get_untracked();
                         // Once the Keychain is done, the form may be gone.
                         let saved = move || {
                             draft_key.try_set(String::new());
                             draft_value.try_set(String::new());
-                            draft_reference.try_set(String::new());
                             draft_secret.try_set(false);
                             draft_expiry.try_set(String::new());
                             add_var_open.try_set(false);
                         };
-                        if secret && mgr == "keychain" {
+                        if secret {
                             store::create_project_keychain_secret(&key, &value, &expiry, saved);
-                        } else {
-                            let added = if secret {
-                                store::create_project_manager_secret(&key, &mgr, &value, &expiry)
-                            } else {
-                                store::add_project_env_var(&key, &value)
-                            };
-                            if added {
-                                saved();
-                            }
+                        } else if store::add_project_env_var(&key, &value) {
+                            saved();
                         }
                     };
 
                     let val_input = dynamic(move || {
-                        let is_keychain = is_keychain();
-                        let (value, label, hint) = if is_secret && !is_keychain {
-                            (draft_reference, "Secret reference", "Secret reference")
-                        } else {
-                            (draft_value, "Environment variable value", "value")
-                        };
-                        input(label)
+                        let value = draft_value;
+                        input("Environment variable value")
                             .test_id("ps-env-value-input")
                             .value(move || value.get())
                             .on_change(move |v: &str| value.set(v.to_owned()))
-                            .placeholder(hint)
-                            .masked(is_secret && is_keychain)
+                            .placeholder("value")
+                            .masked(is_secret)
                             .app_class("font-mono")
                             .px(px(10.0))
                             .py(px(6.0))
@@ -1991,11 +1952,7 @@ fn environment_tab() -> impl IntoElement {
                                         .flex_1()
                                         .gap(px(4.0))
                                         .child(
-                                            text(move || if is_secret && !is_keychain() {
-                                                "Reference"
-                                            } else {
-                                                "Value"
-                                            })
+                                            text("Value")
                                             .text_size(px(11.5))
                                             .text_color(palette::text_muted()),
                                         )
@@ -2038,9 +1995,7 @@ fn environment_tab() -> impl IntoElement {
                     ));
 
                     if is_secret {
-                        // The hint and the sources share the form's width: the hint wraps, and the
-                        // sources go on to more lines when they don't fit.
-                        let mut opts_row = view()
+                        let opts_row = view()
                             .test_id("ps-env-secret-options")
                             .flex_row()
                             .items_center()
@@ -2053,32 +2008,6 @@ fn environment_tab() -> impl IntoElement {
                                     .text_size(px(11.5))
                                     .text_color(palette::text_muted()),
                             );
-                        if !managers.is_empty() {
-                            let mut src_row = nsh_base::radio_group()
-                                .accessibility_label("Secret source")
-                                .axis(nsh_core::geometry::Axis::Horizontal)
-                                .test_id("ps-env-secret-sources")
-                                .flex_shrink(1.0)
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .flex_wrap()
-                                .justify_end()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(radio_option("Keychain", is_keychain, move || {
-                                    draft_manager.set("keychain".to_owned());
-                                }));
-                            for (mid, mlabel) in &managers {
-                                let mid_val = mid.clone();
-                                let source = mid.clone();
-                                src_row = src_row.child(radio_option(
-                                    mlabel.clone(),
-                                    move || draft_manager.get() == source,
-                                    move || draft_manager.set(mid_val.clone()),
-                                ));
-                            }
-                            opts_row = opts_row.child(src_row);
-                        }
                         add_form = add_form.child(opts_row);
                     }
 
@@ -2091,7 +2020,7 @@ fn environment_tab() -> impl IntoElement {
                                 "ps-env-secret-checkbox",
                                 "Store as secret in Keychain",
                                 is_secret,
-                                move || draft_secret.update(|s| *s = !*s),
+                                move || { if is_secret { draft_value.set(String::new()); } draft_secret.set(!is_secret); },
                             ))
                             .child(
                                 view()
@@ -2100,7 +2029,6 @@ fn environment_tab() -> impl IntoElement {
                                     .child(secondary_button("ps-env-cancel", "Cancel", move || {
                                         draft_key.set(String::new());
                                         draft_value.set(String::new());
-                                        draft_reference.set(String::new());
                                         draft_expiry.set(String::new());
                                         store::clear_project_settings_messages();
                                         add_var_open.set(false);
@@ -2169,7 +2097,7 @@ fn environment_tab() -> impl IntoElement {
                                                         }),
                                                 )
                                                 .child(
-                                                    text(rec.source.badge_label())
+                                                    text(rec.binding.store_label.clone())
                                                         .flex_shrink_0()
                                                         .text_size(px(10.5))
                                                         .text_color(palette::text_muted()),
@@ -2199,7 +2127,6 @@ fn environment_tab() -> impl IntoElement {
                                             move || {
                                                 draft_key.set(rec_name.clone());
                                                 draft_value.set(String::new());
-                                                draft_reference.set(String::new());
                                                 draft_secret.set(true);
                                                 add_var_open.set(true);
                                             },
@@ -2351,7 +2278,6 @@ fn environment_tab() -> impl IntoElement {
                             row = row.child(secondary_button("ps-mcp-needed-add", "Add", move || {
                                 draft_key.set(var_name.clone());
                                 draft_value.set(String::new());
-                                draft_reference.set(String::new());
                                 draft_secret.set(true);
                                 add_var_open.set(true);
                             }));

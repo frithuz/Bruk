@@ -17,10 +17,9 @@ use factory_secrets::{
 };
 use factory_storage::{
     DashboardDataset, DashboardGranularity, PersistedWorkflowRun, ProjectDatabase, StorageError,
-    WorkflowRunSummary, mcp_only_secrets_notice_body, migrate_plaintext_secrets,
-    take_mcp_only_secrets_for_notice,
+    WorkflowRunSummary,
 };
-use factory_types::{Project, ProjectId, default_provider};
+use factory_types::{Project, default_provider};
 use factory_workflows::{
     BrukCatalog, FactoryState, ProjectWorkflowsOverview, RecentRunStatus, RunDetailTab,
     RunOutcomeDot, WorkflowRecentRun, WorkflowRunViewData, WorkflowsFilter, WorkflowsSort,
@@ -253,7 +252,7 @@ impl AppState {
         db: Option<Arc<Mutex<ProjectDatabase>>>,
         db_path_display: String,
         persisted_projects: Vec<Project>,
-        mut persisted_prefs: AppPreferences,
+        persisted_prefs: AppPreferences,
         demo_mode: bool,
         status_message: Option<String>,
         registration_error: Option<String>,
@@ -297,7 +296,7 @@ impl AppState {
                             project_id: None,
                             secret_id: None,
                             secret_name: None,
-                            manager_id: Some("keychain".to_owned()),
+                            provider_id: Some("bruk.keychain".to_owned()),
                             reason: format!(
                                 "Database moved or cloned ({} → {}). Open Settings › Secrets to confirm whether this database was moved or cloned before Keychain cleanup runs.",
                                 display_with_tilde(&old_path),
@@ -308,98 +307,10 @@ impl AppState {
                         },
                     ));
                 }
-                Ok(None) => {
-                    let migration_result = {
-                        let _s =
-                            factory_logging::boot_log::span("boot.store.migrate_plaintext_secrets");
-                        migrate_plaintext_secrets(&guard, secret_store.as_ref(), false, false)
-                    };
-                    match migration_result {
-                        Ok(report) => {
-                            if report.has_user_notice() {
-                                startup_secret_problems.push((
-                                    "App".to_owned(),
-                                    SecretProblem {
-                                        project_id: None,
-                                        secret_id: None,
-                                        secret_name: None,
-                                        manager_id: Some("keychain".to_owned()),
-                                        reason: report.rotation_notice_body(),
-                                        fix: SecretFix::OpenSecretsSettings,
-                                        blocking: false,
-                                    },
-                                ));
-                            }
-                            let reloaded = {
-                                let _s = factory_logging::boot_log::span(
-                                    "boot.store.reload_preferences",
-                                );
-                                guard.load_preferences()
-                            };
-                            if let Ok(Some(reloaded)) = reloaded {
-                                persisted_prefs = reloaded;
-                            }
-                        }
-                        Err(err) => {
-                            log::error!(target: "bruk::secrets", "secrets.migration.failed err={}", err.diagnostic());
-                            let msg = format!("Plaintext secrets migration paused: {err}");
-                            secrets_error = Some(msg.clone());
-                            startup_secret_problems.push((
-                                "App".to_owned(),
-                                SecretProblem {
-                                    project_id: None,
-                                    secret_id: None,
-                                    secret_name: None,
-                                    manager_id: Some("keychain".to_owned()),
-                                    reason: msg,
-                                    fix: SecretFix::OpenSecretsSettings,
-                                    blocking: true,
-                                },
-                            ));
-                        }
-                    }
-                    // Secret tombstone sweeping is deferred to `sweep_secret_tombstones_async`
-                    // so Keychain I/O does not block GUI boot.
-                }
+                Ok(None) => {}
                 Err(err) => {
                     log::error!(target: "bruk::storage", "db.path_check_failed err={}", err.diagnostic());
                     secrets_error = Some(format!("Database path check failed: {err}"));
-                }
-            }
-
-            // Secrets saved as "MCP servers only" are no longer delivered: say so, once.
-            match take_mcp_only_secrets_for_notice(&guard) {
-                Ok(secrets) if !secrets.is_empty() => {
-                    log::info!(
-                        target: "bruk::secrets",
-                        "secrets.mcp_only_notice count={}",
-                        secrets.len()
-                    );
-                    let project_name = |id: ProjectId| {
-                        persisted_projects
-                            .iter()
-                            .find(|p| p.id == id)
-                            .map(|p| p.name.clone())
-                    };
-                    startup_secret_problems.push((
-                        "App".to_owned(),
-                        SecretProblem {
-                            project_id: None,
-                            secret_id: None,
-                            secret_name: None,
-                            manager_id: None,
-                            reason: mcp_only_secrets_notice_body(&secrets, project_name),
-                            fix: SecretFix::OpenSecretsSettings,
-                            blocking: false,
-                        },
-                    ));
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    log::warn!(
-                        target: "bruk::secrets",
-                        "secrets.mcp_only_notice_failed err={}", err.diagnostic()
-                    );
                 }
             }
 

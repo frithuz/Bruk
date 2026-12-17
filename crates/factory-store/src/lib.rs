@@ -306,13 +306,9 @@ pub use runs::view::{
 };
 pub use secret_picks::SettingChange;
 pub use secrets::edit::{
-    create_app_keychain_secret, create_app_manager_secret, create_credential,
-    create_project_keychain_secret, create_project_manager_secret, delete_secret_by_id,
-    switch_secret_to_agent_and_steps, toggle_project_exclude_app_secret, update_app_secret_sharing,
-    update_secret,
-};
-pub use secrets::managers::{
-    available_secret_managers, remove_command_manager, upsert_command_manager,
+    create_app_keychain_secret, create_credential, create_project_keychain_secret,
+    delete_secret_by_id, switch_secret_to_agent_and_steps, toggle_project_exclude_app_secret,
+    update_app_secret_sharing, update_secret,
 };
 pub use secrets::{
     InheritedAppSecretView, NeededMcpVarStatus, NeededMcpVarView, active_project_env_secrets,

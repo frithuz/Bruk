@@ -229,16 +229,7 @@ mod tests {
             },
             0,
         );
-        let sealed = SecretRecord::new_keychain(
-            "Manager",
-            SecretKind::Internal {
-                purpose: InternalPurpose::ManagerAuth {
-                    manager: "bws".into(),
-                },
-            },
-            0,
-        );
-        secrets().update(|s| s.secrets.extend([project.clone(), sealed.clone()]));
+        secrets().update(|s| s.secrets.push(project.clone()));
         let mut values = SettingsMap::new();
         let apply = |field: &str, change: SettingChange, values: &mut SettingsMap| {
             change.apply(&schema(), field, values)
@@ -249,7 +240,6 @@ mod tests {
             ("conditional", SettingChange::Pick(Some(id.clone()))),
             ("key", SettingChange::Pick(Some("missing".into()))),
             ("key", SettingChange::Pick(Some(project.id))),
-            ("key", SettingChange::Pick(Some(sealed.id))),
         ] {
             assert!(apply(field, change, &mut values).is_err());
             assert!(values.is_empty());

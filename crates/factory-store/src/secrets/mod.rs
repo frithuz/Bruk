@@ -3,7 +3,6 @@
 
 pub(crate) mod edit;
 pub(crate) mod keychain;
-pub(crate) mod managers;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -442,7 +441,7 @@ pub fn active_project_needed_mcp_vars() -> Vec<NeededMcpVarView> {
                                 }
                             } else {
                                 NeededMcpVarStatus::ProjectSecret {
-                                    source_label: rec.source.badge_label().to_owned(),
+                                    source_label: rec.binding.store_label.clone(),
                                     needs_value: rec.state == SecretState::NeedsValue,
                                 }
                             }
@@ -465,7 +464,7 @@ pub fn active_project_needed_mcp_vars() -> Vec<NeededMcpVarView> {
                                 }
                             } else {
                                 NeededMcpVarStatus::AppSecret {
-                                    source_label: rec.source.badge_label().to_owned(),
+                                    source_label: rec.binding.store_label.clone(),
                                     needs_value: rec.state == SecretState::NeedsValue,
                                 }
                             }
@@ -575,8 +574,8 @@ pub fn apply_secret_fix(project_name: Option<&str>, fix: &SecretFix) {
                 open_preferences_tab(PreferencesTab::Secrets);
             }
         }
-        SecretFix::UnlockManager(_) | SecretFix::OpenManagerSettings(_) => {
-            open_preferences_tab(PreferencesTab::Secrets);
+        SecretFix::OpenProviderSettings(_) => {
+            open_preferences_tab(PreferencesTab::Modules);
         }
         SecretFix::OpenSecretsSettings => {
             open_preferences_tab(PreferencesTab::Secrets);

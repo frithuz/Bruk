@@ -1682,7 +1682,7 @@ fn start_machine(
                                     project_id: Some(project_id),
                                     secret_id: prob.secret_id.clone(),
                                     secret_name: prob.secret_name.clone(),
-                                    manager_id: prob.manager_id.clone(),
+                                    provider_id: prob.provider_id.clone(),
                                     reason: format!(
                                         "Queued work for {proj_name} is held in Needs Setup ({reason}). Fix the secret, then resume queued work."
                                     ),

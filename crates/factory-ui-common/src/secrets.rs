@@ -1,14 +1,13 @@
 //! Secrets management UI: Settings › Secrets tab (App Env secrets, credentials of every kind,
-//! command secret managers) and the shared `secret_problem_banner`.
+//! stores) and the shared `secret_problem_banner`.
 
 use crate::controls::{button, input};
 use factory_config::display_with_tilde;
 use factory_secrets::{
-    CommandManagerConfig, CredentialKind, ExpiryState, SecretRecord, StoreStatus,
-    expiry_date_input, format_expiry_date, has_surrounding_whitespace, local_today,
-    parse_expiry_date,
+    CredentialKind, ExpiryState, SecretRecord, StoreStatus, expiry_date_input, format_expiry_date,
+    has_surrounding_whitespace, local_today, parse_expiry_date,
 };
-use factory_types::{Exposure, SecretProblem, SecretSource, SecretState, Sharing};
+use factory_types::{Exposure, SecretProblem, SecretState, Sharing};
 use nsh_base::{
     CalendarEntry, CalendarItemKind, DatePickerValue, DateTime, PickedDate, date_picker,
 };
@@ -22,7 +21,7 @@ use factory_ui_kit::{icons, long_text::TextInRow, palette};
 /// keeps the rest of the row.
 const STORE_STATUS_MAX_SHARE: f32 = 0.46;
 
-/// A banner for a secret problem (missing secret, locked Keychain, manager auth error, etc.).
+/// A banner for a secret problem (missing secret, locked Keychain, provider sign-in error, etc.).
 /// Red when it stopped a step or turn, amber otherwise.
 pub fn secret_problem_banner(problem: SecretProblem, project_name: Option<String>) -> View {
     let blocking = problem.blocking;
@@ -105,8 +104,6 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
     let add_app_open = signal(false);
     let draft_name = signal(String::new());
     let draft_value = signal(String::new());
-    let draft_reference = signal(String::new());
-    let draft_manager = signal("keychain".to_owned());
     let draft_all_projects = signal(true);
     let draft_expiry = signal(String::new());
 
@@ -119,13 +116,6 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
         value: signal(String::new()),
         expiry: signal(String::new()),
     };
-
-    let add_mgr_open = signal(false);
-    let draft_mgr_id = signal(String::new());
-    let draft_mgr_name = signal(String::new());
-    let draft_mgr_program = signal(String::new());
-    let draft_mgr_args = signal(String::new());
-    let draft_mgr_timeout = signal("15".to_owned());
 
     // Apply any Inbox prefill once when opening the tab.
     let (prefill_name, _prefill_scope) = store::take_secrets_prefill();
@@ -143,8 +133,6 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
                 let status = store::secrets_store_status();
                 let app_secrets = store::app_env_secrets();
                 let credentials = store::credentials();
-                let prefs = store::preferences();
-                let managers = store::available_secret_managers();
                 let path_change = store::db_path_change_pending();
 
                 let mut root = view()
@@ -154,12 +142,9 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
                 root = root
                     .child(app_env_secrets_card(
                         &app_secrets,
-                        &managers,
                         add_app_open,
                         draft_name,
                         draft_value,
-                        draft_reference,
-                        draft_manager,
                         draft_all_projects,
                         draft_expiry,
                         updates,
@@ -169,15 +154,6 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
                         add_credential_open,
                         draft_credential,
                         updates,
-                    ))
-                    .child(secret_managers_card(
-                        &prefs.secrets,
-                        add_mgr_open,
-                        draft_mgr_id,
-                        draft_mgr_name,
-                        draft_mgr_program,
-                        draft_mgr_args,
-                        draft_mgr_timeout,
                     ))
                     .child(messages_strip());
 
@@ -317,12 +293,9 @@ fn store_status_card(
 #[allow(clippy::too_many_arguments)]
 fn app_env_secrets_card(
     secrets: &[SecretRecord],
-    managers: &[(String, String)],
     add_open: Signal<bool>,
     draft_name: Signal<String>,
     draft_value: Signal<String>,
-    draft_reference: Signal<String>,
-    draft_manager: Signal<String>,
     draft_all_projects: Signal<bool>,
     draft_expiry: Signal<String>,
     updates: SecretUpdateDrafts,
@@ -334,8 +307,6 @@ fn app_env_secrets_card(
             store::clear_secrets_messages();
             draft_name.set(String::new());
             draft_value.set(String::new());
-            draft_reference.set(String::new());
-            draft_manager.set("keychain".to_owned());
             draft_all_projects.set(true);
             draft_expiry.set(String::new());
             add_open.update(|open| *open = !*open);
@@ -360,18 +331,10 @@ fn app_env_secrets_card(
     }
 
     if add_open.get() {
-        let is_keychain = move || draft_manager.get() == "keychain";
-        let ws_warning = move || is_keychain() && has_surrounding_whitespace(&draft_value.get());
-
+        let ws_warning = move || has_surrounding_whitespace(&draft_value.get());
         let save = move || {
             let name = draft_name.get_untracked();
-            let mgr = draft_manager.get_untracked();
-            let val = if mgr == "keychain" {
-                draft_value
-            } else {
-                draft_reference
-            }
-            .get_untracked();
+            let val = draft_value.get_untracked();
             let expiry = draft_expiry.get_untracked();
             let sharing = if draft_all_projects.get_untracked() {
                 Sharing::AllProjects
@@ -382,71 +345,18 @@ fn app_env_secrets_card(
             let saved = move || {
                 draft_name.try_set(String::new());
                 draft_value.try_set(String::new());
-                draft_reference.try_set(String::new());
                 draft_expiry.try_set(String::new());
                 add_open.try_set(false);
             };
-            if mgr == "keychain" {
-                store::create_app_keychain_secret(&name, &val, sharing, &expiry, saved);
-            } else if store::create_app_manager_secret(&name, &mgr, &val, sharing, &expiry) {
-                saved();
-            }
+            store::create_app_keychain_secret(&name, &val, sharing, &expiry, saved);
         };
 
-        // The sources go on to more lines when they don't fit beside "Source:", and a source's
-        // name too long for a line of its own is cut with an ellipsis.
-        let mut source_picker = nsh_base::radio_group()
-            .accessibility_label("Secret source")
-            .test_id("prefs-secrets-src-picker")
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                pill_toggle(
-                    "prefs-secrets-src-keychain",
-                    "Keychain",
-                    is_keychain,
-                    move || draft_manager.set("keychain".to_owned()),
-                )
-                .flex_shrink(1.0)
-                .min_w(px(0.0)),
-            );
-        for (mgr_id, mgr_label) in managers {
-            let mid = mgr_id.clone();
-            let label = mgr_label.clone();
-            let id = mid.clone();
-            let active = move || draft_manager.get() == id;
-            let tid = format!("prefs-secrets-src-{mid}");
-            source_picker = source_picker.child(
-                pill_toggle(&tid, &label, active, move || {
-                    draft_manager.set(mid.clone());
-                })
-                .flex_shrink(1.0)
-                .min_w(px(0.0)),
-            );
-        }
-
-        // Never unmask a Keychain draft when an arrow changes the source.
-        let value_input = dynamic(move || {
-            let secure = is_keychain();
-            let draft = if secure { draft_value } else { draft_reference };
-            input(if secure {
-                "Secret value"
-            } else {
-                "Secret reference"
-            })
+        let value_input = input("Secret value")
             .test_id("prefs-secrets-app-value-input")
-            .value(move || draft.get())
-            .on_change(move |v: &str| draft.set(v.to_owned()))
-            .placeholder(if secure {
-                "Secret value (masked)"
-            } else {
-                "Secret reference"
-            })
-            .masked(secure)
+            .value(move || draft_value.get())
+            .on_change(move |v: &str| draft_value.set(v.to_owned()))
+            .placeholder("Secret value (masked)")
+            .masked(true)
             .app_class("font-mono")
             .flex_1()
             .px(px(10.0))
@@ -456,28 +366,13 @@ fn app_env_secrets_card(
             .border_color(palette::border_color())
             .bg(palette::card_inset_bg())
             .text_size(px(12.5))
-            .text_color(palette::text_primary())
-        });
+            .text_color(palette::text_primary());
 
         let mut form = view()
             .test_id("prefs-secrets-app-form")
             .p(px(14.0))
             .gap(px(10.0))
             .bg(palette::card_inset_bg())
-            .child(
-                view()
-                    .test_id("prefs-secrets-src-row")
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        text("Source:")
-                            .flex_shrink_0()
-                            .text_size(px(11.5))
-                            .text_color(palette::text_muted()),
-                    )
-                    .child(source_picker),
-            )
             .child(
                 view()
                     .flex_row()
@@ -513,7 +408,7 @@ fn app_env_secrets_card(
                             .flex_1()
                             .gap(px(4.0))
                             .child(
-                                text(move || if is_keychain() { "Value" } else { "Reference" })
+                                text("Value")
                                     .text_size(px(11.5))
                                     .text_color(palette::text_muted()),
                             )
@@ -594,7 +489,6 @@ fn app_env_secrets_card(
                         move || {
                             draft_name.set(String::new());
                             draft_value.set(String::new());
-                            draft_reference.set(String::new());
                             draft_expiry.set(String::new());
                             add_open.set(false);
                         },
@@ -626,20 +520,7 @@ fn app_secret_row(rec: &SecretRecord, updates: SecretUpdateDrafts) -> View {
         _ => (Sharing::AllProjects, Exposure::default()),
     };
     let broad_warning = matches!(sharing, Sharing::AllProjects) && exposure.is_delivered();
-    let value_label = match &rec.source {
-        SecretSource::Keychain => {
-            if rec.state == SecretState::NeedsValue {
-                "Needs value".to_owned()
-            } else {
-                rec.preview.clone().unwrap_or_else(|| "••••••••".to_owned())
-            }
-        }
-        SecretSource::Manager { reference, .. } => reference.clone(),
-    };
-
-    // The heading goes on to more lines where it doesn't fit beside the buttons, and a name or a
-    // reference too long for a line of its own is cut in its middle, so its start and its end
-    // both show. The source's badge and the expiry date stay whole.
+    let value_label = rec.display_label();
     let mut heading = view()
         .test_id(&format!("prefs-secret-heading-{}", rec.name))
         .flex_row()
@@ -656,7 +537,7 @@ fn app_secret_row(rec: &SecretRecord, updates: SecretUpdateDrafts) -> View {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         )
-        .child(source_badge(&rec.source.badge_label()))
+        .child(source_badge(&rec.binding.store_label))
         .child(
             text(value_label)
                 .test_id(&format!("prefs-secret-value-{}", rec.name))
@@ -900,7 +781,7 @@ fn credential_row(credential: &SecretRecord, updates: SecretUpdateDrafts) -> Vie
         )
         .child(source_badge(kind.label()))
         .child(
-            text(credential.display_preview())
+            text(credential.display_label())
                 .test_id(&format!("prefs-credential-value-{}", credential.name))
                 .shrink_and_truncate_middle()
                 .app_class("font-mono")
@@ -1099,268 +980,6 @@ fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View
         )
 }
 
-fn secret_managers_card(
-    settings: &factory_secrets::SecretsSettings,
-    add_mgr_open: Signal<bool>,
-    draft_mgr_id: Signal<String>,
-    draft_mgr_name: Signal<String>,
-    draft_mgr_program: Signal<String>,
-    draft_mgr_args: Signal<String>,
-    draft_mgr_timeout: Signal<String>,
-) -> View {
-    let mut card = grouped_card_with_action(
-        "Secret Managers",
-        "Resolve secret references on demand from command-line secret managers.",
-        secondary_button(
-            "prefs-secrets-add-mgr-btn",
-            "Add Command Manager",
-            move || {
-                store::clear_secrets_messages();
-                draft_mgr_id.set(String::new());
-                draft_mgr_name.set(String::new());
-                draft_mgr_program.set(String::new());
-                draft_mgr_args.set(String::new());
-                draft_mgr_timeout.set("15".to_owned());
-                add_mgr_open.update(|open| *open = !*open);
-            },
-        ),
-    )
-    .test_id("prefs-secrets-managers-card");
-
-    if settings.command_managers.is_empty() {
-        card = card.child(card_divider()).child(
-            view().px(px(16.0)).py(px(10.0)).child(
-                text("No command managers configured yet.")
-                    .text_size(px(12.0))
-                    .text_color(palette::text_muted()),
-            ),
-        );
-    }
-
-    // Configured Command Managers. A long name or command wraps in the room Remove leaves it, and
-    // Remove stays whole.
-    for mgr in &settings.command_managers {
-        let mid = mgr.id.clone();
-        card = card.child(card_divider()).child(
-            view()
-                .test_id(&format!("prefs-secrets-mgr-row-{}", mgr.id))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .px(px(16.0))
-                .py(px(10.0))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap(px(2.0))
-                        .child(
-                            text(format!("{} ({})", mgr.name, mgr.id))
-                                .test_id(&format!("prefs-secrets-mgr-name-{}", mgr.id))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text(format!("{} {}", mgr.program, mgr.args.join(" ")))
-                                .test_id(&format!("prefs-secrets-mgr-command-{}", mgr.id))
-                                .app_class("font-mono")
-                                .text_size(px(11.0))
-                                .text_color(palette::text_muted()),
-                        ),
-                )
-                .child(
-                    button()
-                        .test_id(&format!("prefs-secrets-mgr-remove-{}", mgr.id))
-                        .on_press(move || store::remove_command_manager(&mid))
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(
-                            text("Remove")
-                                .text_size(px(11.5))
-                                .text_color(palette::destructive_text()),
-                        ),
-                ),
-        );
-    }
-
-    if add_mgr_open.get() {
-        let apply_preset = move |preset: factory_secrets::CommandManagerPreset| {
-            let cfg = preset.to_config(preset.id.to_owned());
-            draft_mgr_id.set(cfg.id);
-            draft_mgr_name.set(cfg.name);
-            draft_mgr_program.set(cfg.program);
-            draft_mgr_args.set(cfg.args.join("\n"));
-            draft_mgr_timeout.set(cfg.timeout_secs.to_string());
-        };
-        let mut presets_row = view().flex_row().items_center().gap(px(6.0)).child(
-            text("Presets:")
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
-        );
-        for preset in factory_secrets::BUILT_IN_COMMAND_MANAGER_PRESETS {
-            let p = *preset;
-            let tid = format!("prefs-mgr-preset-{}", p.id);
-            presets_row = presets_row.child(small_action_button(&tid, p.id, move || {
-                apply_preset(p);
-            }));
-        }
-        card = card.child(card_divider()).child(
-            view()
-                .p(px(14.0))
-                .gap(px(8.0))
-                .bg(palette::card_inset_bg())
-                .child(presets_row)
-                .child(
-                    view()
-                        .flex_row()
-                        .gap(px(8.0))
-                        .child(
-                            input("Secret manager ID")
-                                .test_id("prefs-secrets-mgr-id")
-                                .flex_1()
-                                .value(move || draft_mgr_id.get())
-                                .on_change(move |v: &str| draft_mgr_id.set(v.to_owned()))
-                                .placeholder("ID (e.g. bws)")
-                                .app_class("font-mono")
-                                .px(px(9.0))
-                                .py(px(5.5))
-                                .rounded(px(6.5))
-                                .border_1()
-                                .border_color(palette::field_border())
-                                .bg(palette::card_bg())
-                                .text_size(px(12.0))
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            input("Secret manager display name")
-                                .test_id("prefs-secrets-mgr-name")
-                                .flex_1()
-                                .value(move || draft_mgr_name.get())
-                                .on_change(move |v: &str| draft_mgr_name.set(v.to_owned()))
-                                .placeholder("Display name")
-                                .px(px(9.0))
-                                .py(px(5.5))
-                                .rounded(px(6.5))
-                                .border_1()
-                                .border_color(palette::field_border())
-                                .bg(palette::card_bg())
-                                .text_size(px(12.0))
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .gap(px(8.0))
-                        .child(
-                            input("Secret manager program")
-                                .test_id("prefs-secrets-mgr-program")
-                                .flex_1()
-                                .value(move || draft_mgr_program.get())
-                                .on_change(move |v: &str| draft_mgr_program.set(v.to_owned()))
-                                .placeholder("Program (e.g. bws or /opt/homebrew/bin/vault)")
-                                .app_class("font-mono")
-                                .px(px(9.0))
-                                .py(px(5.5))
-                                .rounded(px(6.5))
-                                .border_1()
-                                .border_color(palette::field_border())
-                                .bg(palette::card_bg())
-                                .text_size(px(12.0))
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            input("Secret manager timeout")
-                                .test_id("prefs-secrets-mgr-timeout")
-                                .w(px(84.0))
-                                .value(move || draft_mgr_timeout.get())
-                                .on_change(move |v: &str| draft_mgr_timeout.set(v.to_owned()))
-                                .placeholder("15s")
-                                .app_class("font-mono")
-                                .px(px(9.0))
-                                .py(px(5.5))
-                                .rounded(px(6.5))
-                                .border_1()
-                                .border_color(palette::field_border())
-                                .bg(palette::card_bg())
-                                .text_size(px(12.0))
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .child(
-                    input("Secret manager arguments")
-                        .test_id("prefs-secrets-mgr-args")
-                        .multiline(true)
-                        .h(px(64.0))
-                        .value(move || draft_mgr_args.get())
-                        .on_change(move |v: &str| draft_mgr_args.set(v.to_owned()))
-                        .placeholder("One argument per line (use {ref} for the secret reference)")
-                        .app_class("font-mono")
-                        .px(px(9.0))
-                        .py(px(5.5))
-                        .rounded(px(6.5))
-                        .border_1()
-                        .border_color(palette::field_border())
-                        .bg(palette::card_bg())
-                        .text_size(px(12.0))
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(secondary_button(
-                            "prefs-secrets-mgr-cancel",
-                            "Cancel",
-                            move || {
-                                add_mgr_open.set(false);
-                            },
-                        ))
-                        .child(primary_button(
-                            "prefs-secrets-mgr-save",
-                            "Save Manager",
-                            move || {
-                                let args: Vec<String> = draft_mgr_args
-                                    .get_untracked()
-                                    .lines()
-                                    .map(str::trim)
-                                    .filter(|l| !l.is_empty())
-                                    .map(str::to_owned)
-                                    .collect();
-                                let timeout = draft_mgr_timeout
-                                    .get_untracked()
-                                    .trim()
-                                    .parse::<u64>()
-                                    .unwrap_or(15)
-                                    .clamp(1, 120);
-                                let cfg = CommandManagerConfig {
-                                    id: draft_mgr_id.get_untracked().trim().to_owned(),
-                                    name: draft_mgr_name.get_untracked().trim().to_owned(),
-                                    enabled: true,
-                                    program: draft_mgr_program.get_untracked().trim().to_owned(),
-                                    args,
-                                    auth_env: Default::default(),
-                                    timeout_secs: timeout,
-                                    not_found_pattern: None,
-                                };
-                                if store::upsert_command_manager(cfg) {
-                                    add_mgr_open.set(false);
-                                }
-                            },
-                        )),
-                ),
-        );
-    }
-
-    card
-}
-
 /// What a secret's update form edits: the secret it's open for, and the value and expiry date
 /// typed in it. One per page, so one form is open at a time.
 #[derive(Clone, Copy)]
@@ -1420,11 +1039,7 @@ pub fn update_secret_button(
     }))
 }
 
-/// A secret's update form, its test ids starting with `prefix`: a new value, masked, for a
-/// Keychain secret, or a new reference for one read from a secret manager, never filled in with
-/// the current one, and its expiry date as it is. Saving keeps the secret's id and name, so
-/// whatever picked it gets the new value; with the value left empty, only the expiry date
-/// changes. `note` says more, under the fields.
+/// A blank replacement field and the current expiry.
 pub fn update_secret_form(
     prefix: &str,
     record: &SecretRecord,
@@ -1432,22 +1047,15 @@ pub fn update_secret_form(
     note: Option<&str>,
 ) -> View {
     let id = record.id.clone();
-    let (placeholder, hint) = match &record.source {
-        SecretSource::Keychain => (
-            "New value".to_owned(),
-            "Bruk never shows the current value. Leave the value empty to change only the expiry date.",
-        ),
-        SecretSource::Manager { .. } => (
-            "New reference".to_owned(),
-            "Leave the reference empty to change only the expiry date.",
-        ),
-    };
-    let mut value_input = input(placeholder.clone())
+    let hint =
+        "Bruk never shows the current value. Leave the value empty to change only the expiry date.";
+    let value_input = input("New value")
+        .masked(true)
         .test_id(&format!("{prefix}-input"))
         .flex_1()
         .value(move || drafts.value.get())
         .on_change(move |v: &str| drafts.value.set(v.to_owned()))
-        .placeholder(placeholder)
+        .placeholder("New value")
         .app_class("font-mono")
         .px(px(10.0))
         .py(px(5.5))
@@ -1457,9 +1065,6 @@ pub fn update_secret_form(
         .bg(palette::card_inset_bg())
         .text_size(px(12.0))
         .text_color(palette::text_primary());
-    if matches!(record.source, SecretSource::Keychain) {
-        value_input = value_input.masked(true);
-    }
     let hint = match note {
         Some(note) => format!("{hint} {note}"),
         None => hint.to_owned(),

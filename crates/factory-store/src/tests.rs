@@ -4445,59 +4445,6 @@ fn an_unreadable_run_list_keeps_expired_run_folders() {
     assert!(held.is_dir());
 }
 
-#[cfg(unix)]
-#[test]
-fn a_failed_manager_lookup_logs_the_outcome_without_its_reference_or_output() {
-    use factory_secrets::{
-        CancellationToken, CommandManagerConfig, EnvScope, Exposure, SecretKind, SecretRecord,
-        SecretResolver, SecretsMetadataSnapshot, Sharing,
-    };
-    let secret = SecretRecord::new_manager_ref(
-        "EXAMPLE_TOKEN",
-        SecretKind::Env {
-            scope: EnvScope::App {
-                shared_with: Sharing::AllProjects,
-            },
-            exposure: Exposure::AgentAndSteps,
-        },
-        "vault",
-        "private_reference",
-        0,
-    );
-    let mut snapshot = SecretsMetadataSnapshot::default();
-    let id = secret.id.clone();
-    snapshot.records.push(secret);
-    snapshot
-        .settings
-        .command_managers
-        .push(CommandManagerConfig {
-            id: "vault".to_owned(),
-            name: "Vault".to_owned(),
-            program: "/bin/sh".to_owned(),
-            args: vec![
-                "-c".to_owned(),
-                "echo private_output >&2; exit 7".to_owned(),
-                "{ref}".to_owned(),
-            ],
-            timeout_secs: 10,
-            auth_env: BTreeMap::new(),
-            not_found_pattern: None,
-            enabled: true,
-        });
-    let resolver = SecretResolver::new(Arc::new(MemoryStore::new()), snapshot);
-    let (result, log) = with_system_log(|| resolver.resolve_picked(&id, &CancellationToken::new()));
-    assert!(
-        result
-            .unwrap_err()
-            .short_message()
-            .contains("private_output")
-    );
-    assert!(log.contains("secrets.manager.run manager=vault program=sh exit=7"));
-    assert!(log.contains("secrets.resolve_failed"));
-    assert!(log.contains("source=manager manager=vault kind=auth_failed"));
-    assert!(!log.contains("private_"));
-}
-
 fn agents_moved_notes(state: &AppState) -> Option<Vec<String>> {
     state
         .inbox

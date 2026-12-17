@@ -4,14 +4,13 @@ use std::sync::Arc;
 
 use factory_secrets::{
     CredentialKind, EnvScope, Exposure, InternalPurpose, NaiveDate, SecretKind, SecretRecord,
-    SecretSource, Sharing, parse_expiry_date,
+    Sharing, parse_expiry_date,
 };
 use factory_storage::TwoStoreSecrets;
 use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
 use secrecy::SecretString;
 
-use crate::inbox::inbox;
 use crate::inbox::setup::close_notifications;
 use crate::jobs::{flatten_worker_result, run_in_background};
 use crate::project_settings::project_settings;
@@ -101,80 +100,6 @@ pub fn create_app_keychain_secret(
     );
 }
 
-/// Saves an app secret ("Agent and steps") that reads its value from a secret manager, with the
-/// expiry date typed in `expiry`.
-pub fn create_app_manager_secret(
-    name: &str,
-    manager_id: &str,
-    reference: &str,
-    sharing: Sharing,
-    expiry: &str,
-) -> bool {
-    let Some(expires_on) = app_expiry(expiry) else {
-        return false;
-    };
-    let mut ok = false;
-    batch(|| {
-        core().with_untracked(|core| {
-            inbox().update(|inbox| {
-                secrets().update(|secrets| {
-                    if core.demo_mode {
-                        secrets.secrets_error =
-                            Some("Disable Demo Mode to add secret references.".to_owned());
-                        return;
-                    }
-                    let record = SecretRecord::new_manager_ref(
-                        name.trim(),
-                        SecretKind::Env {
-                            scope: EnvScope::App {
-                                shared_with: sharing,
-                            },
-                            exposure: Exposure::AgentAndSteps,
-                        },
-                        manager_id.trim(),
-                        reference.trim(),
-                        current_unix_seconds(),
-                    )
-                    .with_expiry(expires_on);
-                    let Some(db_arc) = core.db.as_ref() else {
-                        secrets.secrets_error = Some("Database unavailable.".to_owned());
-                        return;
-                    };
-                    let res = db_arc
-                        .lock()
-                        .ok()
-                        .map(|db| db.create_manager_secret(record));
-                    match res {
-                        Some(Ok(saved)) => {
-                            log::info!(target: "bruk::secrets", "secrets.created id={} name={:?} scope=app source=manager manager={manager_id}", saved.id, saved.name);
-                            let cleared = inbox.inbox.clear_secret_problems(|p| {
-                                p.secret_name
-                                    .as_deref()
-                                    .is_some_and(|n| n.eq_ignore_ascii_case(&saved.name))
-                            });
-                            close_notifications(cleared);
-                            inbox.sync_inbox_selection_and_drafts();
-                            secrets.secrets_error = None;
-                            secrets.secrets_feedback =
-                                Some(format!("Saved manager secret '{}'.", saved.name));
-                            secrets.refresh_secrets_state(core);
-                            ok = true;
-                        }
-                        Some(Err(err)) => {
-                            secrets.secrets_feedback = None;
-                            secrets.secrets_error = Some(err.to_string());
-                        }
-                        None => {
-                            secrets.secrets_error = Some("Could not lock database.".to_owned());
-                        }
-                    }
-                })
-            })
-        })
-    });
-    ok
-}
-
 /// Saves a secret ("Agent and steps") of the selected project in the Keychain on a worker
 /// thread, with the expiry date typed in `expiry`, then runs `on_saved` once it's saved.
 pub fn create_project_keychain_secret(
@@ -262,87 +187,6 @@ pub fn create_project_keychain_secret(
     );
 }
 
-/// Saves a secret ("Agent and steps") of the selected project that reads its value from a
-/// secret manager, with the expiry date typed in `expiry`.
-pub fn create_project_manager_secret(
-    name: &str,
-    manager_id: &str,
-    reference: &str,
-    expiry: &str,
-) -> bool {
-    let Some(expires_on) = project_expiry(expiry) else {
-        return false;
-    };
-    let mut ok = false;
-    batch(|| {
-        core().with_untracked(|core| {
-            inbox().update(|inbox| {
-                project_settings().update(|settings| {
-                    secrets().update(|secrets| {
-                        if core.demo_mode {
-                            settings.project_settings_error =
-                                Some("Disable Demo Mode to add secret references.".to_owned());
-                            return;
-                        }
-                        let pname = core.selected_project_name();
-                        let Some(pid) = core.project_id_by_name(&pname) else {
-                            settings.project_settings_error =
-                                Some("No persisted project selected.".to_owned());
-                            return;
-                        };
-                        let record = SecretRecord::new_manager_ref(
-                            name.trim(),
-                            SecretKind::Env {
-                                scope: EnvScope::Project(pid),
-                                exposure: Exposure::AgentAndSteps,
-                            },
-                            manager_id.trim(),
-                            reference.trim(),
-                            current_unix_seconds(),
-                        )
-                        .with_expiry(expires_on);
-                        let Some(db_arc) = core.db.as_ref() else {
-                            settings.project_settings_error =
-                                Some("Database unavailable.".to_owned());
-                            return;
-                        };
-                        let res = db_arc
-                            .lock()
-                            .ok()
-                            .map(|db| db.create_manager_secret(record));
-                        match res {
-                            Some(Ok(saved)) => {
-                                log::info!(target: "bruk::secrets", "secrets.created id={} name={:?} scope=project project_id={pid} source=manager manager={manager_id}", saved.id, saved.name);
-                                let cleared = inbox.inbox.clear_secret_problems(|p| {
-                                    p.secret_name
-                                        .as_deref()
-                                        .is_some_and(|n| n.eq_ignore_ascii_case(&saved.name))
-                                });
-                                close_notifications(cleared);
-                                inbox.sync_inbox_selection_and_drafts();
-                                settings.project_settings_error = None;
-                                settings.project_settings_feedback =
-                                    Some(format!("Saved manager secret '{}'.", saved.name));
-                                secrets.refresh_secrets_state(core);
-                                ok = true;
-                            }
-                            Some(Err(err)) => {
-                                settings.project_settings_feedback = None;
-                                settings.project_settings_error = Some(err.to_string());
-                            }
-                            None => {
-                                settings.project_settings_error =
-                                    Some("Could not lock database.".to_owned());
-                            }
-                        }
-                    })
-                })
-            })
-        })
-    });
-    ok
-}
-
 /// Saves a credential of `kind` in the Keychain on a worker thread, with the expiry date typed
 /// in `expiry`, then runs `on_saved` once it's saved. Credentials stay sealed: Bruk and modules
 /// reach them by id, and no agent or shell step gets them.
@@ -417,15 +261,7 @@ pub fn create_credential(
     );
 }
 
-/// Updates a secret where it's listed, keeping its id and name, so every project and module
-/// setting that picked it, and every `${NAME}` lookup, gets the new value from its next use. A
-/// Keychain secret takes `new_value` as its value, on a worker thread; one read from a secret
-/// manager takes it as its reference. Either takes the expiry date typed in `expiry`. With
-/// `new_value` empty, only the expiry date changes. Runs `on_saved` once it's saved.
-///
-/// The resolver's snapshot is replaced, which bumps the secrets generation, so runs and chats
-/// that start afterwards read the new value and an open chat drops its cached copy. Inbox setup
-/// problems about the secret clear, and the projects signed in with it show its new preview.
+/// Update a secret in place, or just its expiry date if the value is empty.
 pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnOnce() + 'static) {
     let expires_on = match parse_expiry_date(expiry) {
         Ok(expires_on) => expires_on,
@@ -474,13 +310,7 @@ pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnO
     let new_value = new_value.to_owned();
     if new_value.trim().is_empty() {
         if expires_on == record.expires_on {
-            update_failed(
-                &id,
-                match record.source {
-                    SecretSource::Keychain => "Enter the new value.".to_owned(),
-                    SecretSource::Manager { .. } => "Enter the new reference.".to_owned(),
-                },
-            );
+            update_failed(&id, "Enter the new value.".to_owned());
             return;
         }
         let res = db
@@ -495,38 +325,22 @@ pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnO
         }
         return;
     }
-    match record.source {
-        SecretSource::Keychain => {
-            let secret = SecretString::from(new_value);
-            let save = format!("update-secret:{id}");
-            run_keychain_save(
-                save,
-                move || {
-                    db.replace_keychain_secret(
-                        store.as_ref(),
-                        &id,
-                        &secret,
-                        expires_on,
-                        proj_name.as_deref(),
-                    )
-                },
-                move |s, res| apply_update(s, &record.id, res, true),
-                on_saved,
-            );
-        }
-        SecretSource::Manager { .. } => {
-            let res = db
-                .lock()
-                .map_err(|_| "Could not lock database.".to_owned())
-                .and_then(|db| {
-                    db.update_manager_reference(&record.id, &new_value, expires_on)
-                        .map_err(|err| err.to_string())
-                });
-            if finish_update(&id, res, true) {
-                on_saved();
-            }
-        }
-    }
+    let secret = SecretString::from(new_value);
+    let save = format!("update-secret:{id}");
+    run_keychain_save(
+        save,
+        move || {
+            db.replace_keychain_secret(
+                store.as_ref(),
+                &id,
+                &secret,
+                expires_on,
+                proj_name.as_deref(),
+            )
+        },
+        move |s, res| apply_update(s, &record.id, res, true),
+        on_saved,
+    );
 }
 
 /// Applies a secret's update on the UI thread, as [`apply_update`] does.
