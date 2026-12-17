@@ -40,7 +40,7 @@ pub enum WorkQueueStage {
     ReadyForAgents,
     InProgress,
     NeedsYou,
-    /// Unattended run paused before step 1 because a required secret or manager needs setup/unlock.
+    /// Unattended run paused before step 1 because a required secret or store needs setup.
     NeedsSetup,
     /// A run ended while the work remains open.
     WorkedOn,
@@ -2086,7 +2086,7 @@ impl ProjectWorkQueue {
     }
 
     /// Puts a queued issue into the `NeedsSetup` hold state when preflight fails (e.g. a locked
-    /// secret manager or missing value), preventing retry storms on subsequent GitHub syncs while
+    /// secret store or missing value), preventing retry storms on subsequent GitHub syncs while
     /// retaining its queue entry and GitHub labels.
     pub fn hold_item_for_setup(&mut self, key: &WorkKey, reason: &str) -> bool {
         let Some(item) = self.work_item_mut(key) else {

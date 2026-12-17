@@ -232,7 +232,7 @@ pub struct AgentsMovedDetail {
     pub notes: Vec<String>,
 }
 
-/// A secret or secret-manager problem surfaced in Inbox *Setup* and banners.
+/// A problem with a secret or store surfaced in Inbox *Setup* and banners.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretProblemDetail {
     pub problem: factory_types::SecretProblem,

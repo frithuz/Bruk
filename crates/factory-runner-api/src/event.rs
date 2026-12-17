@@ -169,7 +169,7 @@ pub enum RunnerEvent {
         step_title: String,
         problem: McpProblem,
     },
-    /// A secret or secret manager failed during preflight or step execution. `step_index` and
+    /// Secret resolution failed during preflight or step execution. `step_index` and
     /// `node_path` are `None` for a problem found before any step, with the workflow's name for
     /// `step_title`.
     SecretProblem {

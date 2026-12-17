@@ -436,9 +436,9 @@ impl RunControlHandle {
         }
     }
 
-    /// Requests cancellation and unblocks gates. Running shell commands and in-flight secret manager
-    /// subprocesses are stopped with everything they started, and an agent module session that
-    /// is starting is stopped (the running step cancels its turn). Every lane stops.
+    /// Requests cancellation and unblocks gates in every lane. Stops shell commands and
+    /// their children, cancels outstanding secret reads and interrupts agent session startup.
+    /// The running step cancels its turn.
     pub fn stop(&self) {
         self.request_stop(RunStop::Operator);
     }

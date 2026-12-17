@@ -172,7 +172,7 @@ pub enum ChatEntry {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         start_failure: bool,
     },
-    /// A secret or secret manager failure surfaced as a banner with a direct fix action.
+    /// A secret or store failure surfaced as a banner with a direct fix action.
     SecretProblem { problem: SecretProblem },
     /// A subagent the agent started (BRUK-113), where its start call was: what it did, nested,
     /// and how it ended, from Bruk's own record of it.
@@ -1414,7 +1414,7 @@ pub enum ChatEvent {
     },
     /// An MCP server didn't reach the agent for this turn (found before the agent started).
     McpProblem(McpProblem),
-    /// A secret or secret manager failed to resolve for this turn.
+    /// A secret could not be resolved for this turn.
     SecretProblem(SecretProblem),
     /// The agent couldn't start an MCP server it was given: the problem for the transcript and
     /// the Inbox (its reason redacted), and the server's last error in the project's MCP view.
@@ -1810,7 +1810,7 @@ impl ChatTurnControl {
         self.drain_messages()
     }
 
-    /// Stops the turn: the agent's session and any in-flight secret manager calls.
+    /// Stops the agent's session and cancels outstanding secret reads for the turn.
     pub fn stop(&self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.cancel.cancel();

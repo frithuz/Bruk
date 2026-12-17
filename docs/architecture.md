@@ -19,13 +19,31 @@ Bruk is a Rust workspace of crates under `crates/`, built into one macOS app wit
   under one name for the app's headless UI tests.
 - **Modules**: `factory-module-api` is the API a module implements, `factory-modules` is the host
   that loads modules and gives them host services, and `factory-acp` is the shared Agent Client
-  Protocol client the agent modules use. The built-in modules are `factory-module-claude`,
+  Protocol client the agent modules use. Built-in modules include `factory-module-claude`,
   `-codex`, `-antigravity`, `-github`, `-itsaplan` and `-openrouter`.
+  `factory-secrets` supplies the built-in Keychain module.
 - **Support**: build flags (`factory-flags`), system logging (`factory-logging`), self-update
   (`factory-updater`), fonts (`factory-fonts`) and the licenses of what Bruk ships
   (`factory-licenses`). `factory-nsh-runners` holds no code and is never
   built: it locks the crates of the workspace nsh builds the app through, so pnpm vendors them
   (see [Building](building.md)).
+
+## Secret providers
+
+`factory-secrets` resolves profile-local bindings using a registry supplied by
+`factory-modules`. The registry holds weak references to the module handlers
+so a resolver cannot keep a provider running. Each handle identifies one live
+registration. Account changes and disconnects retire it so a
+late result cannot be used under a new account. The host checks picker grants on
+both sides of a provider read. Module-private sign-in credentials and audit storage
+use the profile's OS store directly so a provider can sign in before it is available.
+
+`factory-storage` records a mutation ID before a write. An interrupted call can have
+committed remotely, so recovery checks the same operation at the original store.
+Only confirmation of a create supplies the managed reference. Linking a field
+independently never confers ownership. Field references and stable parent item IDs
+serve different purposes. Reads target the field, while delete checks cover the
+whole item across this profile's bindings.
 
 ## Licenses of what Bruk ships
 
