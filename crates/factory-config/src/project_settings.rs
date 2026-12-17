@@ -12,7 +12,7 @@ use factory_github::github::{DetectedGitRemote, current_unix_seconds};
 use factory_types::{AgentProviderId, SecretId, default_provider, is_retired_provider};
 
 use crate::{
-    ProjectIntakes, ProjectSources, bruk_home::validate_branch_name, mcp::McpServerDef,
+    ProjectIntakes, ProjectSources, bruk_home::validate_branch_name,
     sandbox_policy::SandboxNetworkPolicy,
 };
 
@@ -85,13 +85,7 @@ impl ProjectEnvVar {
         if !self.is_secret {
             return self.value.clone();
         }
-        let chars: Vec<char> = self.value.chars().collect();
-        if chars.len() <= 4 {
-            "••••••••".to_owned()
-        } else {
-            let tail: String = chars[chars.len() - 4..].iter().collect();
-            format!("••••••••••••{tail}")
-        }
+        "••••••••".to_owned()
     }
 }
 
@@ -111,8 +105,6 @@ pub struct ProjectWorkflowSetting {
 /// Validation errors returned when editing Project Settings.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProjectSettingsError {
-    #[error("personal access token cannot be empty")]
-    EmptyToken,
     #[error("runs at once must be a whole number between 1 and 16")]
     InvalidConcurrency,
     #[error("branch prefix '{0}' doesn't make a valid git branch name, as in '{0}chat-sample'")]
@@ -197,14 +189,6 @@ pub struct ProjectSettings {
     #[serde(default)]
     pub sandbox_network: SandboxNetworkPolicy,
     pub preferred_runner: String,
-
-    // MCP servers come only from the repository's file. Settings saved before then can also
-    // hold `approved_mcp_fingerprint`, which is ignored.
-    /// The MCP servers this user once added for this project. Never used, and never saved
-    /// again: read only so the plaintext-secrets migration can drop any credential written in
-    /// them.
-    #[serde(default, rename = "mcp_servers", skip_serializing)]
-    pub legacy_mcp_servers: Vec<McpServerDef>,
 
     next_env_id: u64,
 }
@@ -335,7 +319,6 @@ impl ProjectSettings {
             sandbox_network: SandboxNetworkPolicy::default(),
             preferred_runner: "Any available machine".to_owned(),
 
-            legacy_mcp_servers: Vec::new(),
             next_env_id: 1,
         }
     }
@@ -463,7 +446,7 @@ impl ProjectSettings {
                 ProjectEnvVar {
                     id: 4,
                     key: "STAGING_API_TOKEN".to_owned(),
-                    value: "sf_stg_live_token_9b4e".to_owned(),
+                    value: String::new(),
                     is_secret: true,
                 },
             ],
@@ -475,7 +458,6 @@ impl ProjectSettings {
             sandbox_network: SandboxNetworkPolicy::default(),
             preferred_runner: "Auto".to_owned(),
 
-            legacy_mcp_servers: Vec::new(),
             next_env_id: 5,
         }
     }
@@ -611,7 +593,7 @@ impl ProjectSettings {
         self.max_concurrent_runs = (self.max_concurrent_runs as i32 + delta).clamp(1, 16) as u32;
     }
 
-    /// Adds a project environment variable.
+    /// Adds a plain variable or a masked demo placeholder. Real secrets live in bindings.
     pub fn add_env_var(
         &mut self,
         key: &str,
@@ -634,7 +616,11 @@ impl ProjectSettings {
         self.env_vars.push(ProjectEnvVar {
             id,
             key: key.to_owned(),
-            value: value.trim().to_owned(),
+            value: if is_secret {
+                String::new()
+            } else {
+                value.trim().to_owned()
+            },
             is_secret,
         });
         Ok(id)
@@ -764,7 +750,6 @@ mod tests {
         );
 
         let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
-        assert_eq!(loaded.legacy_mcp_servers.len(), 1);
         let saved = serde_json::to_value(&loaded).unwrap();
         assert!(saved.get("mcp_servers").is_none());
         assert!(saved.get("approved_mcp_fingerprint").is_none());
@@ -1032,15 +1017,18 @@ mod tests {
             .unwrap();
         assert_eq!(
             settings.env_vars.last().unwrap().display_value(),
-            "••••••••••••1234"
+            "••••••••"
+        );
+        assert!(
+            !serde_json::to_string(&settings)
+                .unwrap()
+                .contains("whsec_abcdef1234")
         );
         assert!(settings.remove_env_var(env_id));
     }
 
-    /// Masks keep whole characters: a token or secret of multibyte characters neither panics
-    /// nor shows part of a character (BRUK-33).
     #[test]
-    fn token_and_secret_masks_count_characters_not_bytes() {
+    fn secret_masks_never_show_fragments() {
         let mut settings =
             ProjectSettings::for_project("api-gateway", "/workspace/api-gateway", "main");
 
@@ -1054,7 +1042,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             settings.env_vars.last().unwrap().display_value(),
-            "••••••••••••ab𝄞𝄞"
+            "••••••••"
         );
     }
 }

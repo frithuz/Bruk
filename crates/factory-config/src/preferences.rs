@@ -272,13 +272,7 @@ impl Default for MachinesSettings {
 /// saved before the repository's MCP file became the only MCP source an
 /// `allow_project_mcp_servers` switch, which is ignored too.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModulesSettings {
-    /// The MCP servers this user once added to every project, from before the repository's
-    /// file became the only source. Never used, and never saved again: read only so the
-    /// plaintext-secrets migration can drop any credential written in them.
-    #[serde(default, rename = "mcp_servers", skip_serializing)]
-    pub legacy_mcp_servers: Vec<crate::mcp::McpServerDef>,
-}
+pub struct ModulesSettings {}
 
 impl ModulesSettings {
     pub fn empty() -> Self {
@@ -1466,7 +1460,6 @@ mod tests {
         );
 
         let loaded: AppPreferences = serde_json::from_value(json).unwrap();
-        assert_eq!(loaded.modules.legacy_mcp_servers.len(), 1);
         assert_eq!(
             serde_json::to_value(&loaded).unwrap()["modules"],
             serde_json::json!({}),
@@ -1512,8 +1505,6 @@ mod tests {
         );
 
         let loaded: AppPreferences = serde_json::from_value(json).unwrap();
-        assert_eq!(loaded.modules.legacy_mcp_servers.len(), 1);
-        assert_eq!(loaded.modules.legacy_mcp_servers[0].name, "mine");
 
         let saved = serde_json::to_value(&loaded).unwrap();
         let modules = saved["modules"].as_object().unwrap();
