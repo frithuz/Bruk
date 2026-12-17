@@ -30,8 +30,6 @@ use factory_secrets::{
     redactor::SecretRedactor,
     store::{SecretError, SecretStore, StoreStatus},
 };
-#[cfg(test)]
-use factory_secrets::{store::write_and_verify, validate_secret_value};
 use factory_types::{
     AgentProviderId, Project, ProjectId, ProjectSourceId, WorkKey, current_unix_seconds,
     default_provider, micros_to_cents,
@@ -919,9 +917,24 @@ impl ProjectDatabase {
              DELETE FROM app_settings WHERE key IN ('keychain_relabel_pending','secrets_migration_v1','mcp_only_secrets_notice_v1');
              UPDATE app_settings SET value_json=json_remove(value_json,'$.secrets')
                WHERE key='app_preferences' AND json_valid(value_json);
-             UPDATE project_settings SET value_json=json_remove(value_json,'$.github_token_last4')
-               WHERE json_valid(value_json);"
+             UPDATE project_settings SET value_json=json_remove(value_json,
+                 '$.github_token_last4','$.github_pat_id','$.excluded_app_secrets')
+               WHERE json_valid(value_json);
+             UPDATE project_settings SET value_json=json_set(value_json,'$.env_vars',
+                (SELECT json_group_array(json(value)) FROM json_each(value_json, '$.env_vars')
+                 WHERE NOT coalesce(json_extract(value, '$.is_secret'), 0)))
+               WHERE json_valid(value_json) AND json_type(value_json, '$.env_vars')='array'
+                 AND EXISTS (SELECT 1 FROM json_each(value_json, '$.env_vars')
+                             WHERE json_extract(value, '$.is_secret'));"
         )?;
+        // A profile that never started the module host may have no picker table.
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='module_secret_picks')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            self.conn.execute("DELETE FROM module_secret_picks", [])?;
+        }
         Ok(())
     }
 
@@ -2180,38 +2193,6 @@ impl ProjectDatabase {
         Ok(record)
     }
 
-    /// In one SQLite transaction, deletes the `secrets` row and, when `account_key` is given,
-    /// inserts `(id, account_key)` into `secret_tombstones`. Returns whether a row was deleted.
-    #[cfg(test)]
-    fn delete_secret_row_with_tombstone(
-        &self,
-        id: &str,
-        account_key: Option<&str>,
-    ) -> Result<bool, StorageError> {
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let tx_res = (|| -> Result<bool, StorageError> {
-            let affected = self
-                .conn
-                .execute("DELETE FROM secrets WHERE id = ?1", params![id])?;
-            if affected > 0
-                && let Some(account_key) = account_key
-            {
-                self.add_tombstone(id, account_key)?;
-            }
-            Ok(affected > 0)
-        })();
-        match tx_res {
-            Ok(deleted) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(deleted)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(err)
-            }
-        }
-    }
-
     /// Records that the Keychain item `account_key` of secret `id` is to be deleted.
     fn add_tombstone(&self, id: &str, account_key: &str) -> Result<(), StorageError> {
         self.conn.execute(
@@ -2269,6 +2250,28 @@ impl ProjectDatabase {
                 Err(err)
             }
         }
+    }
+
+    /// A delayed "missing item" report must not downgrade a repaired binding.
+    pub fn mark_missing_keychain_items(
+        &self,
+        missing: &[(SecretId, u64)],
+    ) -> Result<(), StorageError> {
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.in_transaction(|| {
+            let mut stmt = self.conn.prepare(
+                "UPDATE secrets SET state='needs_value', updated_at=unixepoch()
+                 WHERE id=?1 AND json_extract(detail_json,'$.revision')=?2
+                   AND json_extract(detail_json,'$.binding.module')='bruk.keychain'
+                   AND json_extract(detail_json,'$.pending') IS NULL",
+            )?;
+            for (id, revision) in missing {
+                stmt.execute(params![id, *revision as i64])?;
+            }
+            Ok(())
+        })
     }
 
     /// Marks missing Keychain secrets as `needs_value` in SQLite.
@@ -2550,11 +2553,8 @@ impl ProjectDatabase {
     }
 }
 
-/// Two-store secret operations, which keep a secret's SQLite row and its Keychain item consistent
-/// (§5). They run on a [`ProjectDatabase`] used directly, or on one shared behind a [`Mutex`]:
-/// then the lock is held for each SQLite step only and released before the Keychain is touched, so
-/// a slow Keychain, or one waiting on the user at a prompt, never keeps the rest of Bruk from the
-/// database.
+/// Coordinate local binding transactions with provider calls. When shared
+/// behind a mutex, only SQLite steps hold the lock.
 pub trait TwoStoreSecrets {
     /// Runs one SQLite step of a two-store operation with the database to itself.
     fn sqlite_step<T>(
@@ -2647,121 +2647,6 @@ pub trait TwoStoreSecrets {
         delivery::personal::save(self, project, git_identity, destination, authorization)
     }
 
-    /// Two-store consistent **Create** for a Keychain-backed secret (§5):
-    /// 1. Insert SQLite row as `needs_value` (verifying cross-store uniqueness)
-    /// 2. Write Keychain item + read back & verify exact byte equality
-    /// 3. Mark SQLite row `ready`
-    ///
-    /// On Keychain error, rolls back the `needs_value` row. A row deleted while its Keychain
-    /// item was written has the item deleted again, and the create fails.
-    #[cfg(test)]
-    fn create_keychain_secret(
-        &self,
-        store: &dyn SecretStore,
-        mut record: SecretRecord,
-        value: &SecretString,
-        project_name: Option<&str>,
-    ) -> Result<SecretRecord, StorageError> {
-        validate_secret_value(value.expose_secret()).map_err(StorageError::Secret)?;
-        if !record.binding.is_keychain() {
-            return Err(StorageError::Secret("Expected Keychain".into()));
-        }
-        record.state = SecretState::NeedsValue;
-        record.validate().map_err(StorageError::Secret)?;
-
-        let instance_id = self.sqlite_step(|db| {
-            let instance_id = db.ensure_db_instance_id()?;
-            db.insert_secret_row(&record)?;
-            Ok(instance_id)
-        })?;
-
-        let account_key = keychain_account_key(&instance_id, &record.id);
-        let label = keychain_item_label(&record, project_name);
-        if let Err(err) = write_and_verify(store, &account_key, &label, value) {
-            if let Err(rollback) = self.sqlite_step(|db| db.delete_secret_row_only(&record.id)) {
-                log::warn!(
-                    "db.secret_rollback_failed secret_id={} err={rollback}",
-                    record.id
-                );
-            }
-            return Err(StorageError::Secret(err.to_string()));
-        }
-
-        record.state = SecretState::Ready;
-        record.updated_at = current_unix_seconds();
-        let saved = self.sqlite_step(|db| {
-            if db.get_secret(&record.id)?.is_none() {
-                db.add_tombstone(&record.id, &account_key)?;
-                return Ok(false);
-            }
-            db.update_secret_row(&record)?;
-            Ok(true)
-        })?;
-        if !saved {
-            delete_tombstoned_item(self, store, &record.id, &account_key);
-            return Err(StorageError::Secret(format!(
-                "secret '{}' was deleted before its value was saved",
-                record.name
-            )));
-        }
-        Ok(record)
-    }
-
-    /// Two-store consistent **Replace** for an existing Keychain secret (§5):
-    /// Writes and verifies the Keychain item FIRST without flipping a working `ready` secret to
-    /// `needs_value`. If the user cancels or Keychain fails, the existing secret stays intact. A
-    /// secret deleted while its new value was written has the item deleted again, and the
-    /// replace fails.
-    ///
-    /// The secret keeps its id and name, so whatever picked it gets the new value from its next
-    /// read, and takes `expires_on` as its expiry date.
-    #[cfg(test)]
-    fn replace_keychain_secret(
-        &self,
-        store: &dyn SecretStore,
-        id: &str,
-        new_value: &SecretString,
-        expires_on: Option<NaiveDate>,
-        project_name: Option<&str>,
-    ) -> Result<SecretRecord, StorageError> {
-        validate_secret_value(new_value.expose_secret()).map_err(StorageError::Secret)?;
-        let (record, instance_id) = self.sqlite_step(|db| {
-            let record = db
-                .get_secret(id)?
-                .ok_or_else(|| StorageError::Secret(format!("secret '{id}' not found")))?;
-            Ok((record, db.ensure_db_instance_id()?))
-        })?;
-        let account_key = keychain_account_key(&instance_id, &record.id);
-        let label = keychain_item_label(&record, project_name);
-
-        // Write & verify Keychain FIRST; SQLite row remains untouched on failure!
-        write_and_verify(store, &account_key, &label, new_value)
-            .map_err(|err| StorageError::Secret(err.to_string()))?;
-
-        let saved = self.sqlite_step(|db| {
-            // The row as it is now, which may have changed while the Keychain was written.
-            let Some(mut record) = db.get_secret(id)? else {
-                db.add_tombstone(id, &account_key)?;
-                return Ok(None);
-            };
-            if !record.binding.is_keychain() {
-                return Err(StorageError::Secret("Expected Keychain".into()));
-            }
-            record.state = SecretState::Ready;
-            record.expires_on = expires_on;
-            record.updated_at = current_unix_seconds();
-            db.update_secret_row(&record)?;
-            Ok(Some(record))
-        })?;
-        match saved {
-            Some(record) => Ok(record),
-            None => {
-                delete_tombstoned_item(self, store, id, &account_key);
-                Err(StorageError::Secret(format!("secret '{id}' not found")))
-            }
-        }
-    }
-
     /// Updates metadata (name, sharing, exposure, description) and best-effort
     /// updates the Keychain `kSecAttrLabel` if Keychain-backed.
     fn update_secret_metadata(
@@ -2803,33 +2688,6 @@ pub trait TwoStoreSecrets {
         Ok(record)
     }
 
-    /// Two-store consistent **Delete** (§5):
-    /// In one SQLite transaction, deletes the `secrets` row and inserts `(id, account_key)` into
-    /// `secret_tombstones` (even when `state == 'needs_value'`), then deletes the Keychain item
-    /// and clears the tombstone.
-    #[cfg(test)]
-    fn delete_secret(&self, store: &dyn SecretStore, id: &str) -> Result<bool, StorageError> {
-        let removed = self.sqlite_step(|db| {
-            let Some(record) = db.get_secret(id)? else {
-                return Ok(None);
-            };
-            let instance_id = db.ensure_db_instance_id()?;
-            let account_key = record
-                .binding
-                .is_keychain()
-                .then(|| keychain_account_key(&instance_id, &record.id));
-            let deleted = db.delete_secret_row_with_tombstone(id, account_key.as_deref())?;
-            Ok(Some((deleted, account_key)))
-        })?;
-        let Some((deleted, account_key)) = removed else {
-            return Ok(false);
-        };
-        if deleted && let Some(account_key) = account_key {
-            delete_tombstoned_item(self, store, id, &account_key);
-        }
-        Ok(deleted)
-    }
-
     /// Launch sweep retrying outstanding tombstones (§5).
     /// Skips when no tombstones exist, when store is unavailable/locked, when `store.is_memory()`
     /// (unless `allow_memory`), or when a database path change has not yet been confirmed.
@@ -2854,7 +2712,16 @@ pub trait TwoStoreSecrets {
         }
         let mut swept = 0usize;
         let total = tombstones.len();
+        let instance = self.sqlite_step(|db| db.ensure_db_instance_id())?;
         for (id, account_key) in tombstones {
+            // A stale or damaged row must never target another profile or a
+            // module's private sign-in credentials.
+            if id.is_empty()
+                || id.contains(':')
+                || account_key != keychain_account_key(&instance, &id)
+            {
+                continue;
+            }
             match store.delete(&account_key) {
                 Ok(()) => {
                     self.sqlite_step(|db| db.delete_tombstone(&id))?;
@@ -3633,6 +3500,86 @@ mod tests {
         assert_eq!(reopened.list_projects().unwrap()[0].name, "web-app");
     }
 
+    use std::sync::Arc;
+
+    fn local_provider(
+        db: &impl TwoStoreSecrets,
+        store: Arc<dyn SecretStore>,
+    ) -> (Arc<SecretResolver>, Destination) {
+        let snapshot = db
+            .sqlite_step(|db| db.build_secrets_metadata_snapshot(&Default::default()))
+            .unwrap();
+        let resolver = Arc::new(SecretResolver::new(store, snapshot));
+        let destination = resolver.destinations().remove(0);
+        (resolver, destination)
+    }
+
+    #[test]
+    fn cutover_drops_old_bindings_and_grants_but_preserves_profile_data() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("bruk.db");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let profile = db.ensure_db_instance_id().unwrap();
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        db.set_app_setting_raw(
+            PREFERENCES_KEY,
+            r#"{"secrets":{"old":"removed"},"other":42}"#,
+        )
+        .unwrap();
+        db.set_app_setting_raw("independent", "keep").unwrap();
+        let old = serde_json::json!({
+            "github_pat_id":"gone", "github_token_last4":"tail", "excluded_app_secrets":["gone"],
+            "env_vars":[{"key":"REGION","value":"west","is_secret":false},
+                        {"key":"TOKEN","value":"removed","is_secret":true}],
+            "unrelated": ["keep"]
+        });
+        db.conn
+            .execute(
+                "INSERT OR REPLACE INTO project_settings (project_id,value_json) VALUES (?1,?2)",
+                params![project.id as i64, old.to_string()],
+            )
+            .unwrap();
+        db.conn.execute_batch(
+            "INSERT INTO secrets (id,name,kind,state,detail_json) VALUES ('gone','OLD','env','ready','{}');
+             INSERT INTO secret_tombstones VALUES ('gone','other:item');
+             CREATE TABLE module_secret_picks (secret_id TEXT);
+             INSERT INTO module_secret_picks VALUES ('gone');
+             PRAGMA user_version=21;"
+        ).unwrap();
+        drop(db);
+        let db = ProjectDatabase::open(&path).unwrap();
+        assert_eq!(db.ensure_db_instance_id().unwrap(), profile);
+        assert!(db.list_secrets().unwrap().is_empty());
+        assert!(db.list_tombstones().unwrap().is_empty());
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(*) FROM module_secret_picks", [], |r| r
+                    .get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.get_app_setting_raw("independent").unwrap().as_deref(),
+            Some("keep")
+        );
+        assert_eq!(
+            db.get_app_setting_raw(PREFERENCES_KEY).unwrap().as_deref(),
+            Some(r#"{"other":42}"#)
+        );
+        let kept: String = db
+            .conn
+            .query_row(
+                "SELECT value_json FROM project_settings WHERE project_id=?1",
+                [project.id as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&kept).unwrap(),
+            serde_json::json!({"env_vars":[old["env_vars"][0]],"unrelated":["keep"]})
+        );
+    }
+
     /// An expiry date is kept with the rest of the record, in the database only: it survives a
     /// restart, and an update can set or clear it (BRUK-203).
     #[test]
@@ -3641,23 +3588,26 @@ mod tests {
 
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("bruk.db");
-        let store = MemoryStore::new();
+        let store = Arc::new(MemoryStore::new());
         let march = NaiveDate::from_ymd_opt(2027, 3, 3).unwrap();
         let june = NaiveDate::from_ymd_opt(2027, 6, 30).unwrap();
         let (dated, undated) = {
             let db = ProjectDatabase::open(&db_path).unwrap();
+            let (resolver, dest) = local_provider(&db, store.clone());
             let dated = db
-                .create_keychain_secret(
-                    &store,
+                .create_managed(
+                    &resolver,
                     app_env_secret("DATED_TOKEN").with_expiry(Some(march)),
+                    &dest,
                     &SecretString::from("dated-value-0000"),
                     None,
                 )
                 .unwrap();
             let undated = db
-                .create_keychain_secret(
-                    &store,
+                .create_managed(
+                    &resolver,
                     app_env_secret("UNDATED_TOKEN"),
+                    &dest,
                     &SecretString::from("undated-value-0000"),
                     None,
                 )
@@ -3683,17 +3633,17 @@ mod tests {
         assert!(!store.label_of(&account_key).unwrap().contains("2027"));
 
         // A new value comes with the expiry date it's given.
+        let (resolver, _) = local_provider(&db, store.clone());
         let renewed = db
-            .replace_keychain_secret(
-                &store,
-                &dated.id,
-                &SecretString::from("renewed-value-1111"),
-                Some(june),
-                None,
+            .replace_managed(
+                &resolver,
+                &dated.clone().with_expiry(Some(june)),
+                &SecretString::from("renewed-value-1!Q4"),
+                &[],
             )
             .unwrap();
         assert_eq!(renewed.expires_on, Some(june));
-        assert!(!serde_json::to_string(&renewed).unwrap().contains("1111"));
+        assert!(!serde_json::to_string(&renewed).unwrap().contains("1!Q4"));
         assert_eq!(
             db.set_secret_expiry(&dated.id, None).unwrap().expires_on,
             None
@@ -3808,11 +3758,18 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let db = Mutex::new(ProjectDatabase::open(temp.path().join("bruk.db")).unwrap());
         let value = SecretString::from("value-0123456789".to_owned());
+        let instance_id = db.lock().unwrap().ensure_db_instance_id().unwrap();
         for name in ["FIRST_TOKEN", "SECOND_TOKEN"] {
-            db.create_keychain_secret(store, app_env_secret(name), &value, None)
+            let record = app_env_secret(name);
+            db.lock().unwrap().insert_secret_row(&record).unwrap();
+            store
+                .set(
+                    &keychain_account_key(&instance_id, &record.id),
+                    name,
+                    &value,
+                )
                 .unwrap();
         }
-        let instance_id = db.lock().unwrap().ensure_db_instance_id().unwrap();
         for account_key in [
             keychain_account_key(&instance_id, "module:bruk.claude:api-key"),
             keychain_account_key(&instance_id, "deleted-earlier"),
@@ -3949,28 +3906,15 @@ mod tests {
             .register_project("api", "/work/api", "main", "")
             .unwrap();
         let instance_id = db.lock().unwrap().ensure_db_instance_id().unwrap();
-        let store = LockProbeStore::new(std::sync::Arc::clone(&db));
-
-        // Used directly while locked, the database keeps the lock through Keychain calls.
-        let held = db
-            .lock()
-            .unwrap()
-            .create_keychain_secret(
-                &store,
-                app_env_secret("HELD_TOKEN"),
-                &SecretString::from("held-value-0000"),
-                None,
-            )
-            .unwrap();
-        assert_eq!(store.take_locked_calls(), vec!["set", "get"]);
-        db.lock().unwrap().delete_secret(&store, &held.id).unwrap();
-        assert_eq!(store.take_locked_calls(), vec!["delete"]);
+        let store = Arc::new(LockProbeStore::new(db.clone()));
+        let (resolver, dest) = local_provider(db.as_ref(), store.clone());
 
         // Shared, it's locked only for each SQLite step.
         let created = db
-            .create_keychain_secret(
-                &store,
+            .create_managed(
+                &resolver,
                 app_env_secret("API_TOKEN"),
+                &dest,
                 &SecretString::from("first-value-1234"),
                 None,
             )
@@ -3978,12 +3922,11 @@ mod tests {
         assert_eq!(created.state, SecretState::Ready);
         let key = keychain_account_key(&instance_id, &created.id);
         let replaced = db
-            .replace_keychain_secret(
-                &store,
-                &created.id,
+            .replace_managed(
+                &resolver,
+                &created,
                 &SecretString::from("second-value-5678"),
-                None,
-                None,
+                &[],
             )
             .unwrap();
         assert_eq!(replaced.id, created.id);
@@ -3993,19 +3936,21 @@ mod tests {
         );
         let mut renamed = replaced;
         renamed.name = "API_KEY".to_owned();
-        db.update_secret_metadata(&store, renamed, None).unwrap();
+        let renamed = db
+            .update_secret_metadata(store.as_ref(), renamed, None)
+            .unwrap();
         assert!(
             store
                 .inner
                 .label_of(&key)
                 .is_some_and(|label| label.contains("API_KEY"))
         );
-        assert!(db.delete_secret(&store, &created.id).unwrap());
+        db.remove_local(&resolver, &renamed).unwrap();
         assert!(store.inner.is_empty());
 
         // A removed project's secrets are swept from the Keychain the same way.
-        db.create_keychain_secret(
-            &store,
+        db.create_managed(
+            &resolver,
             SecretRecord::new_keychain(
                 "DEPLOY_KEY",
                 SecretKind::Env {
@@ -4014,13 +3959,14 @@ mod tests {
                 },
                 100,
             ),
+            &dest,
             &SecretString::from("deploy-value-0001"),
             Some("api"),
         )
         .unwrap();
         db.lock().unwrap().delete_project(project.id).unwrap();
         assert_eq!(db.lock().unwrap().list_tombstones().unwrap().len(), 1);
-        assert_eq!(db.sweep_secret_tombstones(&store, true).unwrap(), 1);
+        assert_eq!(db.sweep_secret_tombstones(store.as_ref(), true).unwrap(), 1);
         assert!(store.inner.is_empty());
         assert!(db.lock().unwrap().list_tombstones().unwrap().is_empty());
 
@@ -4033,41 +3979,52 @@ mod tests {
         let db = std::sync::Arc::new(Mutex::new(
             ProjectDatabase::open(temp.path().join("bruk.db")).unwrap(),
         ));
-        let store = LockProbeStore::new(std::sync::Arc::clone(&db));
+        let store = Arc::new(LockProbeStore::new(db.clone()));
+        let (resolver, dest) = local_provider(db.as_ref(), store.clone());
         let delete_first = |id: String| {
             let db = std::sync::Arc::clone(&db);
-            move |store: &dyn SecretStore| assert!(db.delete_secret(store, &id).unwrap())
+            let resolver = resolver.clone();
+            move |_: &dyn SecretStore| {
+                let row = db.lock().unwrap().get_secret(&id).unwrap().unwrap();
+                db.remove_local(&resolver, &row).unwrap()
+            }
         };
 
         // Deleted while it's first saved.
         let record = app_env_secret("NEW_TOKEN");
         store.before_next_set(delete_first(record.id.clone()));
         let err = db
-            .create_keychain_secret(&store, record, &SecretString::from("new-value-1234"), None)
+            .create_managed(
+                &resolver,
+                record,
+                &dest,
+                &SecretString::from("new-value-1234"),
+                None,
+            )
             .unwrap_err();
-        assert!(err.to_string().contains("was deleted"), "{err}");
+        assert!(err.to_string().contains("secret changed"), "{err}");
         assert!(store.inner.is_empty());
 
         // Deleted while its value is replaced.
         let saved = db
-            .create_keychain_secret(
-                &store,
+            .create_managed(
+                &resolver,
                 app_env_secret("OLD_TOKEN"),
+                &dest,
                 &SecretString::from("old-value-1234"),
                 None,
             )
             .unwrap();
         store.before_next_set(delete_first(saved.id.clone()));
         let err = db
-            .replace_keychain_secret(
-                &store,
-                &saved.id,
+            .replace_managed(
+                &resolver,
+                &saved,
                 &SecretString::from("next-value-5678"),
-                None,
-                None,
+                &[],
             )
             .unwrap_err();
-        assert!(err.to_string().contains("not found"), "{err}");
+        assert!(err.to_string().contains("secret changed"), "{err}");
         assert!(store.inner.is_empty());
 
         let db = db.lock().unwrap();

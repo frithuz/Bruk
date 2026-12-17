@@ -1,5 +1,5 @@
 //! A provider handles the value. Only the host chooses a binding's origin.
-use crate::{KEYCHAIN_MODULE, KEYCHAIN_STORE, valid_id};
+use crate::{KEYCHAIN_MODULE, KEYCHAIN_STORE};
 use factory_module_api::secret_provider::*;
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
@@ -59,7 +59,7 @@ impl SecretBinding {
                 || self.item_id.is_some() && self.item_id == other.item_id)
     }
     pub fn validate(&self, id: &str) -> Result<(), String> {
-        if !valid_id(&self.module)
+        if factory_module_api::ModuleId::new(self.module.as_str()).is_err()
             || self.store.is_empty()
             || self.store.len() > 256
             || !self
@@ -151,4 +151,37 @@ impl Selection {
 pub struct SelectionPage {
     pub candidates: Vec<Selection>,
     pub next: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_valid_destinations_and_non_bearer_locators_can_be_saved() {
+        let mut binding = SecretBinding::keychain("local");
+        assert!(binding.validate("other").is_err());
+        binding.module = "example.vault".into();
+        binding.origin = SecretOrigin::Linked;
+        binding.reference = "item/field".into();
+        assert!(binding.validate("local").is_ok());
+        for id in ["", "BadCase", "_bad", "with space", &"a".repeat(65)] {
+            let mut bad = binding.clone();
+            bad.module = id.into();
+            assert!(bad.validate("local").is_err());
+        }
+        for reference in [
+            "",
+            "https://example.test/share",
+            "BEARER xyz",
+            "line\nbreak",
+            &"x".repeat(MAX_REFERENCE + 1),
+        ] {
+            let mut bad = binding.clone();
+            bad.reference = reference.into();
+            assert!(bad.validate("local").is_err());
+        }
+        binding.store = "invalid/store".into();
+        assert!(binding.validate("local").is_err());
+    }
 }

@@ -165,6 +165,10 @@ fn concurrent_aliases_share_one_read_and_cancellation_is_local() {
         );
         thread::yield_now();
     }
+    let mut refreshed = (*resolver.snapshot()).clone();
+    refreshed.records[0].last_used_at = Some(123);
+    refreshed.settings.preferred_store = Some(("example.vault".into(), "work".into()));
+    resolver.update_snapshot(refreshed);
     token.cancel();
     assert!(matches!(
         stopped.join().unwrap(),

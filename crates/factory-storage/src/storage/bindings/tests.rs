@@ -511,10 +511,23 @@ fn local_cleanup_retries_only_the_profiles_own_keychain_item() {
             .expose_secret(),
         "abc"
     );
+    db.mark_missing_keychain_items(&[(created.id.clone(), created.revision)])
+        .unwrap();
+    assert_eq!(
+        db.get_secret(&saved.id).unwrap().unwrap().state,
+        factory_secrets::SecretState::Ready
+    );
     store.set("other:secret", "Other", &value()).unwrap();
     store.inject_next_delete_error(factory_secrets::SecretError::Locked);
     db.remove_local(&r, &saved).unwrap();
     assert_eq!(db.list_tombstones().unwrap().len(), 1);
     assert_eq!(db.sweep_secret_tombstones(store.as_ref(), true).unwrap(), 1);
     assert_eq!(store.keys(), ["other:secret"]);
+    let private = format!("{}:module:sign-in", db.ensure_db_instance_id().unwrap());
+    store.set(&private, "Private", &value()).unwrap();
+    db.add_tombstone("secret", "other:secret").unwrap();
+    db.add_tombstone("module:sign-in", &private).unwrap();
+    assert_eq!(db.sweep_secret_tombstones(store.as_ref(), true).unwrap(), 0);
+    assert!(store.get(&private).unwrap().is_some());
+    assert!(store.get("other:secret").unwrap().is_some());
 }

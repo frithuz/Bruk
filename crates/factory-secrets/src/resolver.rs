@@ -366,7 +366,7 @@ pub struct SecretResolver {
     single_flight: Mutex<BTreeMap<(FlightKey, String), Arc<Flight>>>,
     active_operations: Mutex<BTreeSet<String>>,
     pending_last_used: Mutex<BTreeMap<SecretId, i64>>,
-    pending_needs_value: Mutex<BTreeSet<SecretId>>,
+    pending_needs_value: Mutex<BTreeSet<(SecretId, u64)>>,
     /// Every value read, kept until Bruk quits.
     handled: Arc<HandledSecrets>,
 }
@@ -423,13 +423,30 @@ impl SecretResolver {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Replaces the metadata snapshot and bumps `secrets_generation` for instant cache invalidation.
+    /// Usage timestamps and the preferred store for future creates do not
+    /// change an existing grant. Flushing them must not cancel unrelated reads.
     pub fn update_snapshot(&self, snapshot: SecretsMetadataSnapshot) {
-        *self
+        let mut old = self
             .snapshot
             .write()
-            .expect("resolver snapshot lock poisoned") = Arc::new(snapshot);
-        self.bump_generation();
+            .expect("resolver snapshot lock poisoned");
+        if old.db_instance_id != snapshot.db_instance_id
+            || old.project_plain_env != snapshot.project_plain_env
+            || old.project_excluded_app_secrets != snapshot.project_excluded_app_secrets
+            || old.records.len() != snapshot.records.len()
+            || old.records.iter().zip(&snapshot.records).any(|(a, b)| {
+                a.id != b.id
+                    || a.revision != b.revision
+                    || a.state != b.state
+                    || a.kind != b.kind
+                    || a.name != b.name
+                    || a.binding != b.binding
+                    || a.pending != b.pending
+            })
+        {
+            self.bump_generation();
+        }
+        *old = Arc::new(snapshot);
     }
 
     pub fn snapshot(&self) -> Arc<SecretsMetadataSnapshot> {
@@ -594,7 +611,7 @@ impl SecretResolver {
     }
 
     /// Drains secret IDs that were `Ready` in SQLite but missing in Keychain, to downgrade to `NeedsValue`.
-    pub fn drain_needs_value_downgrades(&self) -> Vec<SecretId> {
+    pub fn drain_needs_value_downgrades(&self) -> Vec<(SecretId, u64)> {
         let mut guard = self
             .pending_needs_value
             .lock()
@@ -611,12 +628,12 @@ impl SecretResolver {
         self.handled.add(label, value);
     }
 
-    fn record_needs_value_downgrade(&self, id: &str) {
+    fn record_needs_value_downgrade(&self, id: &str, revision: u64) {
         if self
             .pending_needs_value
             .lock()
             .expect("needs_value lock poisoned")
-            .insert(id.to_owned())
+            .insert((id.to_owned(), revision))
         {
             log::info!(target: "bruk::secrets", "secrets.needs_value secret_id={id} reason=keychain_item_missing");
         }
@@ -864,7 +881,7 @@ impl SecretResolver {
                             && self.provider_generation() == epoch
                             && !cancel.is_cancelled()
                         {
-                            self.record_needs_value_downgrade(&rec.id)
+                            self.record_needs_value_downgrade(&rec.id, rec.revision)
                         }
                         Err(missing(rec))
                     }
