@@ -566,7 +566,7 @@ impl SecretResolver {
                         candidate,
                         profile: profile.clone(),
                         generation,
-                        cancel: SelectionGuard(cancel.clone()),
+                        cancel: SelectionGuard(Arc::new(cancel.clone())),
                     })
                     .collect(),
                 next: page.next_cursor,
@@ -602,14 +602,8 @@ impl SecretResolver {
         std::mem::take(&mut *guard).into_iter().collect()
     }
 
-    /// Notes that `rec`'s value was read: when, for its `last_used_at`, and the value itself, kept
-    /// in [`Self::handled_secrets`] until Bruk quits.
-    fn record_read(&self, rec: &SecretRecord, value: &SecretString) {
-        let now = current_unix_seconds();
-        self.pending_last_used
-            .lock()
-            .expect("last_used lock poisoned")
-            .insert(rec.id.clone(), now);
+    // Protect even a late result. Only successful, current reads count as usage.
+    fn protect_read(&self, rec: &SecretRecord, value: &SecretString) {
         let label = match rec.kind {
             SecretKind::Env { .. } => rec.name.as_str(),
             SecretKind::Internal { .. } => "internal",
@@ -861,12 +855,15 @@ impl SecretResolver {
             for rec in group {
                 let result = values[&rec.binding.reference].clone();
                 if let Ok(v) = &result {
-                    self.record_read(rec, v);
+                    self.protect_read(rec, v);
                 }
                 let result = match result {
                     Ok(v) => Ok(v),
                     Err(ProviderError::Missing) if rec.binding.is_keychain() => {
-                        if self.generation() == generation {
+                        if self.generation() == generation
+                            && self.provider_generation() == epoch
+                            && !cancel.is_cancelled()
+                        {
                             self.record_needs_value_downgrade(&rec.id)
                         }
                         Err(missing(rec))
@@ -887,11 +884,14 @@ impl SecretResolver {
                     rec.id.clone(),
                     Err(problem(rec, ProviderError::Unavailable)),
                 );
-            } else if isolated
-                && rec.binding.is_keychain()
-                && let Some(Ok(value)) = out.get(&rec.id)
-            {
-                cache.insert(rec.id.clone(), value.clone(), generation);
+            } else if let Some(Ok(value)) = out.get(&rec.id) {
+                self.pending_last_used
+                    .lock()
+                    .unwrap()
+                    .insert(rec.id.clone(), current_unix_seconds());
+                if isolated && rec.binding.is_keychain() {
+                    cache.insert(rec.id.clone(), value.clone(), generation);
+                }
             }
         }
         out
@@ -1053,11 +1053,14 @@ impl SecretResolver {
 }
 
 #[cfg(test)]
+mod flights;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CredentialKind, InternalPurpose, MemoryStore, SecretBinding, Sharing};
     use secrecy::ExposeSecret;
-    fn make_env_record(
+    pub(super) fn make_env_record(
         id: &str,
         name: &str,
         scope: EnvScope,

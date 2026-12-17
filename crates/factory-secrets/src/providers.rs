@@ -125,10 +125,10 @@ pub struct Selection {
 }
 
 #[derive(Clone)]
-pub(crate) struct SelectionGuard(pub crate::CancellationToken);
+pub(crate) struct SelectionGuard(pub Arc<crate::CancellationToken>);
 impl PartialEq for SelectionGuard {
     fn eq(&self, other: &Self) -> bool {
-        self.0.is_cancelled() == other.0.is_cancelled()
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 impl Eq for SelectionGuard {}
