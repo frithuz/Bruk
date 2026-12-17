@@ -16,6 +16,7 @@ tempfile.workspace = true
 ureq.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+factory-module-api.workspace = true
 factory-chat.workspace = true
 factory-config.workspace = true
 factory-github.workspace = true
@@ -32,5 +33,4 @@ thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-factory-module-api.workspace = true
 factory-modules.workspace = true
