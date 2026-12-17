@@ -26,9 +26,10 @@ Under `~/Library/Application Support/Bruk Dev/` you can find both kinds of data.
 
 ## Secrets and sign-in
 
-Bruk keeps its own secrets in the Keychain. Named Dev profiles use a separate Dev service
-with separate entries for each database. A fresh session keeps Bruk secrets in memory until
-it quits. Provider accounts have their own rules.
+Named Dev profiles use a separate Keychain service with separate entries for each database.
+A fresh session keeps the built-in store in memory and forgets it on quit. Changes you make
+in an [external vault](../projects/secrets.md#connect-a-store) can outlast any session.
+Agent accounts have their own rules.
 
 - [Claude](../agents/anthropic-claude.md) needs a separate login for each private home.
 - [Codex](../agents/openai-codex.md) can link a named profile to your Codex CLI login file.

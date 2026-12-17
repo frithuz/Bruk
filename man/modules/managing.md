@@ -58,6 +58,8 @@ Use the switch on the module's page. Bruk stops a local module's process and can
 restarts. It remembers your choice, settings and approval. While the module is off, Bruk
 skips it at launch.
 
+- Its secret stores become unavailable. Existing links still point to the same account
+  and item. Affected work stops until you [reconnect the store](../projects/secrets.md#repair-a-connection).
 - Its agents disappear from provider settings and the new chat picker. They stay installed.
   Chats using them freeze.
 - A workflow that needs one of those agents can't start. A run that still needs one pauses
@@ -104,6 +106,11 @@ edit its settings. Bruk saves each change once it fits its field and the module 
 it. Problems appear under the field. You can also open the same settings from the full
 module list in **Settings › Modules**.
 
+A module can ask you to sign in with a masked field beside an action. Enter the
+token and choose the action to send it. Bruk clears that field and leaves the value
+out of saved settings. Other modules may open a browser or desktop app when you
+start sign-in. A module can keep its own credentials in private profile storage.
+
 **Picking a credential** gives that module access to the selected secret in this Bruk profile.
 A choice on the module or provider page applies across projects. On an issue connection or
 workflow step, it applies only to that project. Save the workflow to apply a step's choice.
@@ -116,6 +123,10 @@ Opening a workflow from a repository gives its modules no new credential access.
 
 ## What modules add
 
+- **Secret providers** add stores to **Settings › Secrets**. You can
+  [save an item or link a vault field](../projects/secrets.md#store-new-or-link-existing).
+  Review the provider's access to read, find, create, replace and delete items.
+  Permission to check a write lets it report the outcome of the original request.
 - **Color themes** appear in **Settings › Appearance › Color theme**. The default,
   **macOS**, uses system colors and your accent. Choose **System**, **Light** or **Dark**
   separately for any theme. If you turn off or remove the module, Bruk uses macOS

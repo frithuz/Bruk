@@ -41,7 +41,8 @@ choice and any staged Bruk update in place. Shared provider logins stay signed i
   changes. If you add the project again, the worktrees its runs left follow the usual cleanup of old
   run folders, after the days set in Settings › Advanced › **Log retention**. A worktree you no
   longer need goes with `git worktree remove`, as any other.
-- Values in your secret managers. Only Bruk's references to them go.
+- Items in external vaults, including those you created through Bruk. Reset removes the
+  [local references](secrets.md#remove-a-secret-or-delete-a-vault-item).
 - Logins other apps use too: Antigravity's, Claude Code's, your own Codex login that Bruk links to,
   and those of `gh`, AWS, Google Cloud and SSH.
 - Keychain items of any other Bruk folder on the Mac.

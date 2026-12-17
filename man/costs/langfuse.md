@@ -12,10 +12,9 @@ or send traces to multiple services with separate access choices.
    the **project ID** from its settings and create a dedicated secret key
    for that project.
 2. In **Settings › Secrets › Credentials**, choose **Add Credential**.
-   Choose **API key**, name it, paste the secret key as the value and save.
-   A [credential](../projects/secrets.md#credentials) stays out of the
-   environment of agents and shell steps. Bruk stores it in Keychain.
-   A fresh Bruk Dev session uses memory and forgets it on quit.
+   Choose **API key**, name it, then [store the key or link a vault field](../projects/secrets.md#store-new-or-link-existing)
+   and save. A [credential](../projects/secrets.md#credentials) stays out of the
+   environment of agents and shell steps.
 3. Open **Settings › Telemetry › Langfuse** and turn the module on.
    For Langfuse Cloud, choose the project's **Data region**. For a private
    installation, choose **Self-hosted** and enter the **Base URL**,

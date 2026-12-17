@@ -7,7 +7,7 @@ A typical Bruk folder looks like this
 
 ```text
 ~/Bruk/
-├── bruk.db           SQLite: projects, preferences, project settings, secrets' names (not their values), run history, chats and their token use
+├── bruk.db           SQLite: projects, preferences, project settings, secret names and store references, run history, chats and their token use
 ├── projects/<name>/  Repositories Bruk cloned for you
 ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
 ├── artifacts/        Local versions of workflow files
@@ -35,7 +35,7 @@ Projects come in two kinds:
 **Remove** leaves the repository files in place. For a clone Bruk made, the status
 line says where it still is. Removing the project deletes its run history,
 [local artifacts](../workflows/README.md#keeping-local-artifacts), chats,
-project secrets, local [audit evidence](../workflows/audit-evidence.md) and delivery
+local secret references, project Keychain items, local [audit evidence](../workflows/audit-evidence.md) and delivery
 queue. Bruk asks before removal if it detects unresolved deliveries or recording
 problems. Export any records you need before choosing **Remove**.
 Bruk also warns about queued or active [archive deliveries](../workflows/publishing-artifacts.md#check-one-version).
@@ -47,8 +47,8 @@ Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
 - [Audit evidence](../workflows/audit-delivery.md#set-up-your-own-project)
   covers how to include Git details and send signed records to your own receiver.
 - [Issues and intake](issues.md): bringing issues and pull requests from several sources into one queue.
-- [Secrets and credentials](secrets.md): environment secrets, credentials of every kind, expiry
-  dates, and updating a value in place.
+- [Secrets and credentials](secrets.md) explains how to [connect a store](secrets.md#connect-a-store),
+  save or link a value, change who gets it and [check an unconfirmed write](secrets.md#check-an-unconfirmed-write).
 - [A project's environment](environment.md): what shell steps and agents run with, and the login
   shell's `PATH`.
 - [Definitions](definitions.md): the agents, skills, workflows and composites a project keeps in

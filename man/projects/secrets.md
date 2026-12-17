@@ -1,51 +1,83 @@
 # Secrets and credentials
 
-Settings › Secrets keeps the secrets Bruk uses for you. Their values live in your Keychain, or in
-the secret manager you read them from, and never in `bruk.db` or a repository. `bruk.db` keeps
-only what Bruk needs to list them: each secret's name, its kind, its last four characters and its
-expiry date.
+To save a secret for one project, open **Project Settings › Environment**, choose
+**Add Variable** and turn on **Store as secret**. Enter a name such as `DEPLOY_TOKEN`,
+paste the value into the masked field and choose **Save Variable**. On a new profile
+Bruk saves it in macOS Keychain, the only built-in store.
 
-[Bruk Dev](../about/bruk-dev.md) uses a separate Keychain service for named profiles.
-A fresh Dev session keeps Bruk's own secrets in memory and forgets them on quit.
-Provider logins follow the [agent's sign-in rules](../agents/README.md).
+A teammate can [link a vault field](#store-new-or-link-existing) under the same name.
+Both of you can use `${DEPLOY_TOKEN}` in the same project without changing a tracked
+file. Bruk keeps the name, store, item reference, labels and access settings in this
+profile. It keeps the value out of its database and the repository.
 
-A secret is one of two things:
+## Who gets the value
 
-- **An environment secret**: an environment variable for the agent and the workflow shell steps.
-  It is either an app secret, shared with every project or with none, or a project's own secret
-  under Project Settings › Environment. MCP servers' `${NAME}`s are filled from these too.
-- **A credential**: a value Bruk reads for you, by name, and never hands to an agent or a shell
-  step. You can use a credential to sign a project in to GitHub, or pick it on a module's settings.
+- **Environment secrets** go to the project's agents and workflow shell steps. Those
+  programs can read them. Bruk also fills in `${NAME}` in
+  [MCP server settings](../agents/mcp-servers.md).
+- **App Environment Secrets** in **Settings › Secrets** let you share a value. Choose
+  **Add Secret**, enter the name and choose **All projects** or **No projects**.
+  In a project's **Project Settings › Environment › Inherited from App Secrets**, use **Exclude** to
+  leave one out, **Re-include** to restore it or **Override** to give that project
+  a different value. A project secret of the same name wins.
+- **Credentials** stay sealed. Bruk uses one for the sign-in or module you choose.
+  It never adds credentials to an agent's or shell step's environment.
+
+## Connect a store
+
+1. Open **Settings › Modules** and [install a module](../modules/managing.md#installing-a-local-module)
+   from a source you trust. Review **Requested access**, including which operations it
+   offers, then choose **Approve All & Turn On**. A native module runs with your Mac
+   account's privileges. The provider handles the actual values it reads or saves.
+   Turning it on gives it no automatic access to secrets in other stores.
+2. Open the module's settings and connect your account or vault. Depending on the
+   module, start sign-in in a browser or desktop app, enter a token in a masked field
+   and press the corresponding button, or use both. The private field goes to that
+   action only. It isn't a saved setting. Modules can keep sign-in credentials in
+   this profile's private Keychain storage, independent of your chosen vault.
+   [Audit delivery credentials](../workflows/audit-delivery.md) also stay separate.
+3. Open **Settings › Secrets › Secret Storage**. Use **Refresh Stores** to check which
+   accounts are available and what each supports. If several stores can save new
+   items, choose a **Default for new secrets**. Changing it leaves saved items and
+   open forms on their original store.
+
+[Bruk Dev](../about/bruk-dev.md#secrets-and-sign-in) separates named profiles. A fresh
+Dev session uses memory for its built-in store and forgets those values on quit.
+Writing to an external vault can still make a lasting change.
+
+## Store new or link existing
+
+Choose the store when you add an environment secret or a credential. When Keychain
+is the only choice, just enter the masked value. When the store offers both actions,
+choose how to get the value.
+
+- **Store new** sends the value to the named provider in plain text. The field is
+  masked on screen. Check the store before saving. Once the store confirms creation,
+  Bruk lists the item as **Managed**.
+- **Link existing** leaves the vault unchanged. Enter an **Exact reference** in the
+  format the module expects, or use **Search** if offered. Choose **Find**, select
+  the precise item or field, then save. A store with read-only access can offer
+  linking alone. Bruk lists the selection as **Linked**.
+
+An item such as *Deployment* in *Work* might hold both a username and a token.
+A link points to the field you chose, even when several fields share one parent
+item. Bruk shows labels such as *Work* and *Deployment token*. Keep sensitive data
+out of names and labels. Enter values only in the masked field.
 
 ## Credentials
 
-The **Credentials** card in Settings › Secrets lists every credential. **Add Credential** asks for:
+In **Settings › Secrets › Credentials**, choose **Add Credential**. Pick a kind,
+give it a name such as *Work GitHub*, then [store the value or link a field](#store-new-or-link-existing).
+You can also set an [expiry date](#expiry-dates). Choose **Save Credential**.
 
-- **Kind**: **GitHub token**, **API key** or **Other**.
-- **Name**: what pickers and lists call it, e.g. *Work GitHub* or *It's a Plan*.
-- **Value**: the token or key itself. The field is masked.
-- **Expires**: an optional [expiry date](#expiry-dates).
-
-The kind shows as the row's badge. It also names the Keychain item, e.g. *Bruk: API key — It's a
-Plan*. Credentials stay sealed: no agent, chat or shell step gets one in its environment.
-
-What each kind is for:
-
-- **GitHub tokens** are what a project can sign in to GitHub with. Pick one for worktree
-  cleanup under Project Settings › General › Pull requests, or for the
-  [GitHub](issues.md#github) source. A GitHub token's row lists the projects that
-  sign in with it. **Use a Token Instead...** on a project's Sign-in row saves the token you paste
-  as a GitHub token named after the project, e.g. *web GitHub token*.
-- **API keys** and **Other** credentials are for modules. A module's secret picker lists the app
-  secrets under *App secrets*, then every credential under its kind: *GitHub tokens*, *API keys*,
-  *Other credentials*. A project's GitHub sign-in lists GitHub tokens only.
-
-GitHub tokens saved before credentials had kinds became GitHub token credentials, still picked
-wherever they were. If Bruk can't verify who selected the token for a module, open that
-[module’s settings](../modules/managing.md#settings) and choose the token again. A token
-used for worktree cleanup needs a separate selection for the GitHub issue source.
-The Keychain items take the new names the next time Bruk starts and can
-reach the Keychain.
+- **GitHub token** is available for worktree cleanup under **Project Settings ›
+  General › Pull requests** and for the [GitHub issue source](issues.md#github).
+  Select it separately in each place. **Use a Token Instead...** on a project's
+  **Sign-in** row lets you save or link a token there. Its row in Settings › Secrets
+  lists the projects that sign in with it.
+- **API key** and **Other** are for modules. A module's secret picker offers app secrets
+  and credentials grouped by kind, including GitHub tokens. Pick one only if you trust
+  that module to read the value. A project's GitHub sign-in offers GitHub tokens only.
 
 ## GitHub in chats
 
@@ -68,43 +100,69 @@ shares the secret with the project's agents. Shell steps never inherit Bruk's ow
 
 ## Expiry dates
 
-When you add or update a secret or a credential, you can give it the date it expires: press **No
-expiry date** and pick the day from the calendar. **×** beside the date clears it. Secrets saved
-before dates existed have none. The date has no time of day: the secret counts as expired from the
-start of that day, in your local time.
+Choose **No expiry date** to pick a day from the calendar or press **×** to clear it.
+The date is a local reminder. The service decides when the value stops working.
+Bruk keeps using it even after the date passes.
 
-A row with a date shows it:
-
-- **Expires Mar 3, 2027**, more than 14 days away.
-- **Expires in 5 days · Mar 3, 2027**, with a warning, once it is 14 days away or less.
-- **Expired · Mar 3, 2027**, in red, from that day on.
-
-The same notices (*Expires in 5 days*, *Expired*) show beside the name in module secret pickers,
-in the project's list of saved GitHub tokens and on its Sign-in row. The date is only a reminder:
-Bruk keeps using the value until you update it, and the service decides when the value stops
-working. The date is kept in Bruk's database alone, never in the Keychain or a repository.
+Rows, pickers and GitHub sign-in show **Expires Mar 3, 2027** for a date more than
+14 days away. Within 14 days a warning shows the time left, for example **Expires
+in 5 days · Mar 3, 2027**. From the start of that day in your local time, the row
+shows **Expired · Mar 3, 2027** in red.
 
 ## Updating a value
 
-Every secret and credential has **Update…** wherever it's listed: Settings › Secrets, a project's
-Environment and its Inherited from App Secrets list, and the project's Sign-in row under Project
-Settings › General › Pull requests. The field opens empty: Bruk never shows or fills in the current
-value.
+- For a **Managed** item, choose **Update…** and enter the replacement value if the
+  store supports it. Review the projects and modules that use the secret. If other
+  names in this profile point to the same item, Bruk warns you before replacement.
+  Check the list even if you think the fields are different.
+- For a **Linked** item, rotate the value in the vault. To point the name at a
+  different field, choose **Change Link…**, find the field and save. Check who
+  will receive the new value first.
+- To change only the expiry date, leave the value or lookup empty and save.
 
-- A Keychain secret takes a new value, in a masked field.
-- A secret read from a secret manager takes a new reference, e.g. a new `secret/app/linear` path
-  in HashiCorp Vault.
-- The expiry date shows as it is. Pick another day, clear it with **×**, or keep it. To change only
-  the date, leave the value empty.
+The next chat turn or workflow step reads the current value. Changing an app secret
+from **Inherited from App Secrets** affects every project that uses it. Choose
+**Override** to change just one project's value.
 
-The secret keeps its name, so everything that uses it gets the new value the next time it reads
-it. That covers projects that sign in with a GitHub token, module settings that picked it, and
-`${NAME}` lookups. Every preview, the project's Sign-in row included, shows the new last four
-characters at once. Runs and chats that start afterwards get the new value, and an open chat reads
-it again before its next turn. Setup problems in the Inbox about that secret clear.
+## Remove a secret or delete a vault item
 
-An app secret is shared: updating it from a project's Inherited from App Secrets list changes it for
-every project it's shared with. To give one project a different value, use **Override** there.
+| Action | What happens |
+| --- | --- |
+| **Unlink** | Removes the local name for a linked field. The vault item stays as it was. |
+| **Remove from Bruk** | Removes the local name for a managed external item, even if the store is offline. Other links keep working and stay linked. None gains permission to manage the item. |
+| **Delete** or **Remove** for Keychain | Removes Bruk's own Keychain item for this profile. |
+| **Update… › Delete Vault Item…** | Deletes a managed external item, including its other fields, if the provider supports deletion. Check the store and item in the separate confirmation before agreeing. |
+
+Bruk blocks vault deletion while another known link or secret in this profile depends
+on the same parent item, including a different field or another project's secret.
+It can't check other profiles or apps. If you're unsure, remove only the local name.
+[Resetting Bruk](resetting.md) also leaves external vault items alone.
+
+## Repair a connection
+
+If the store is locked, signed out, turned off or missing, Bruk stops affected work.
+It won't switch stores or open a sign-in prompt in the background. Follow the action
+in **Inbox** or use **Module Settings** beside the problem in **Settings › Secrets**.
+Enable the module, reconnect the original account or unlock the store. Choose **Check
+Again**. If a linked field is gone, use **Change Link…** to select its replacement.
+
+## Check an unconfirmed write
+
+A connection can drop after the vault saved or deleted an item. Inspect the store,
+item and operation ID shown with the secret. When the original provider reconnects,
+Bruk asks for the outcome if the provider supports **Check writes**. You can also
+choose **Check Again**. Checking never repeats the write.
+
+| Outcome | What to do |
+| --- | --- |
+| Confirmed success | Bruk applies the result once. Only confirmation of the original creation with its item and reference can recover a new **Managed** item. |
+| Confirmed failure | Use **Retry…** and enter the value again. For a failed deletion choose **Update… › Retry Vault Deletion…** and confirm. |
+| Pending | Wait for the vault to finish and check again later. |
+| Unknown or no way to check | Inspect the vault before doing anything else. Use **Link Manually…** if available, or **Discard Operation** to stop checking. |
+
+A manual link always stays **Linked**. Finding an item doesn't prove that Bruk
+created it. Discarding an operation leaves the vault untouched and removes an
+unconfirmed new secret from Bruk. It can't undo a write or prove that it failed.
 
 ## Redaction
 
