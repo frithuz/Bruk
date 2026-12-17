@@ -2,7 +2,7 @@
 //! disconnect and reapproval on the native side.
 use super::*;
 use factory_module_api::secret_provider::*;
-use std::{io::Write, time::Instant};
+use std::{io::Write, sync::OnceLock, time::Instant};
 
 const ID: &str = "acme.secret-test";
 const QUERY: &str = "private-query";
@@ -10,19 +10,30 @@ const REFERENCE: &str = "opaque-field";
 pub(super) const FEATURES: &[&str] = &[factory_module_protocol::provider::FEATURE];
 
 #[derive(Default, Clone)]
-pub(super) struct Probe(Arc<Mutex<PathBuf>>);
+pub(super) struct Probe(Arc<OnceLock<(PathBuf, ModuleContext)>>);
+
+struct Started(mpsc::Sender<()>);
+impl NotificationSink for Started {
+    fn show(&self, _: &ModuleId, _: &Notification) {
+        self.0.send(()).unwrap();
+    }
+}
+
 impl Module for Probe {
     fn manifest(&self) -> ModuleManifest {
         use Operation::*;
         ModuleManifest::new(ModuleId::from_static(ID), "Probe", "1")
             .with_capability(Capability::Storage)
+            .with_capability(Capability::Notifications)
             .with_secret_provider(ProviderDescriptor::new(
                 [Stores, Read, Find, Create, Replace, Delete, Status],
                 true,
             ))
     }
     fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
-        *self.0.lock().unwrap() = ctx.storage().data_dir()?.join("calls");
+        let _ = self
+            .0
+            .set((ctx.storage().data_dir()?.join("calls"), ctx.clone()));
         Ok(())
     }
     fn secret_provider(&self) -> Option<Arc<dyn SecretProvider>> {
@@ -34,7 +45,7 @@ impl Probe {
         let mut out = fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&*self.0.lock().unwrap())
+            .open(&self.0.get().unwrap().0)
             .unwrap();
         writeln!(out, "{method}").unwrap();
     }
@@ -95,6 +106,13 @@ impl SecretProvider for Probe {
         for r in req {
             if r.reference == "wait" {
                 self.record("waiting");
+                self.0
+                    .get()
+                    .unwrap()
+                    .1
+                    .notifications()
+                    .notify(Notification::new("read", "Waiting", "Ready to withdraw"))
+                    .unwrap();
                 ctx.cancel.wait_timeout(WAIT);
             }
             let id = if r.reference == "malformed" {
@@ -263,14 +281,12 @@ pub(super) fn parity() {
             )
             .unwrap();
         assert_eq!(calls(), "find\ncreate\nstatus\nreplace\ndelete\n");
+        let (started, reading) = mpsc::channel();
+        host.set_notification_sink(Some(Arc::new(Started(started))));
         let worker = provider.clone();
         let pending =
             std::thread::spawn(move || worker.read(&context(), dest, &[read("3", "wait")]));
-        let start = Instant::now();
-        while !calls().contains("waiting") {
-            assert!(start.elapsed() < WAIT);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        reading.recv_timeout(WAIT).unwrap();
         if remote {
             host.set_package_enabled(&id, false).unwrap();
         } else {

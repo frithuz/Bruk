@@ -332,6 +332,8 @@ mod tests {
         ctx: Arc<Mutex<Option<ModuleContext>>>,
         reads: Arc<AtomicUsize>,
         writes: Arc<AtomicUsize>,
+        reading: CancelToken,
+        resume: CancelToken,
     }
 
     impl Module for Vault {
@@ -369,6 +371,10 @@ mod tests {
             requests: &[ReadRequest],
         ) -> Result<Vec<ReadResult>, ProviderError> {
             self.reads.fetch_add(1, Ordering::Relaxed);
+            if requests.iter().any(|req| req.reference == "wait") {
+                self.reading.cancel();
+                assert!(self.resume.wait_timeout(Duration::from_secs(5)));
+            }
             Ok(requests
                 .iter()
                 .map(|req| ReadResult {
@@ -495,5 +501,121 @@ mod tests {
                 .provider(factory_secrets::KEYCHAIN_MODULE)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn only_a_current_grant_can_release_a_value_from_a_blocked_provider() {
+        use factory_secrets::{
+            EnvScope, Exposure, SecretBinding, SecretKind, SecretOrigin, SecretRecord,
+            SecretResolver, SecretsMetadataSnapshot, Sharing,
+        };
+        struct Consumer(&'static str);
+        impl Module for Consumer {
+            fn manifest(&self) -> ModuleManifest {
+                ModuleManifest::new(ModuleId::from_static(self.0), "Reader", "1")
+                    .with_capability(Capability::Secrets)
+            }
+        }
+        struct Picks(Arc<SecretResolver>);
+        impl PickedSecrets for Picks {
+            fn resolve(&self, id: &str) -> Result<Option<secrecy::SecretString>, String> {
+                self.0
+                    .resolve_picked(&id.to_owned(), &CancelToken::new())
+                    .map_err(|_| "Not available".into())
+            }
+        }
+        let mut record = SecretRecord::new_keychain(
+            "DEPLOY_TOKEN",
+            SecretKind::Env {
+                scope: EnvScope::App {
+                    shared_with: Sharing::AllProjects,
+                },
+                exposure: Exposure::AgentAndSteps,
+            },
+            0,
+        );
+        record.binding = SecretBinding {
+            module: MODULE.into(),
+            store: "work".into(),
+            reference: "wait".into(),
+            item_id: Some("service".into()),
+            store_label: "Work".into(),
+            item_label: "Deployment".into(),
+            origin: SecretOrigin::Linked,
+        };
+        let id = record.id.clone();
+        let resolver = Arc::new(SecretResolver::new(
+            Arc::new(MemoryStore::new()),
+            SecretsMetadataSnapshot {
+                db_instance_id: "profile".into(),
+                records: vec![record],
+                ..Default::default()
+            },
+        ));
+        let temp = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault::default());
+        let host = ModuleHost::start(
+            ModuleHostConfig::new(temp.path())
+                .with_settings(Arc::new(SqliteSettings::open_in_memory().unwrap()))
+                .with_picked_secrets(Arc::new(Picks(resolver.clone()))),
+            vec![
+                vault.clone(),
+                Arc::new(Consumer("first")),
+                Arc::new(Consumer("other")),
+            ],
+        );
+        resolver.set_registry(host.secret_providers());
+        let first = host.entry("first").unwrap();
+        let grant = |value: Option<&str>| {
+            host.set_picked_secret(
+                &first.manifest.id,
+                SettingsScope::Project(7),
+                "token",
+                value,
+            )
+            .unwrap()
+        };
+        grant(Some(&id));
+        let scoped = first.ctx.for_project(Some(7));
+        assert!(scoped.secrets().get_picked("forged").is_err());
+        assert!(first.ctx.secrets().get_picked(&id).is_err());
+        assert!(
+            first
+                .ctx
+                .for_project(Some(8))
+                .secrets()
+                .get_picked(&id)
+                .is_err()
+        );
+        assert!(
+            host.entry("other")
+                .unwrap()
+                .ctx
+                .for_project(Some(7))
+                .secrets()
+                .get_picked(&id)
+                .is_err()
+        );
+        assert_eq!(vault.reads.load(Ordering::Relaxed), 0);
+        thread::scope(|scope| {
+            let pending = scope.spawn(|| scoped.secrets().get_picked(&id));
+            assert!(vault.reading.wait_timeout(Duration::from_secs(5)));
+            grant(Some("replacement"));
+            vault.resume.cancel();
+            assert!(matches!(
+                pending.join().unwrap(),
+                Err(ModuleError::Denied { .. })
+            ));
+        });
+        assert_eq!(vault.reads.load(Ordering::Relaxed), 1);
+        grant(Some(&id));
+        assert_eq!(
+            scoped.secrets().get_picked(&id).unwrap().unwrap().expose(),
+            "dev"
+        );
+        assert_eq!(host.secret_recipients(&id), ["first"]);
+        host.forget_secret(&id).unwrap();
+        assert!(scoped.secrets().get_picked(&id).is_err());
+        assert_eq!(vault.reads.load(Ordering::Relaxed), 2);
     }
 }
