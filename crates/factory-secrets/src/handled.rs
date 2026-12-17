@@ -9,7 +9,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use secrecy::{ExposeSecret, SecretString};
 
 use super::{
-    redactor::{MIN_REDACT_CHARS, SecretRedactor},
+    redactor::SecretRedactor,
     store::{SecretError, SecretStore, StoreStatus},
 };
 
@@ -35,11 +35,10 @@ impl HandledSecrets {
     }
 
     /// Keeps `value` until Bruk quits, under `label`: the secret's name for a project's or the
-    /// app's secrets, `internal` for Bruk's own credentials. A value already kept keeps its label,
-    /// and one shorter than [`MIN_REDACT_CHARS`] isn't kept, as no redactor removes it.
+    /// app's secrets, `internal` for Bruk's own credentials. A value already kept keeps its label.
     pub fn add(&self, label: &str, value: &SecretString) {
         let raw = value.expose_secret();
-        if raw.chars().count() < MIN_REDACT_CHARS || self.redactor().covers(raw) {
+        if raw.is_empty() || self.redactor().covers(raw) {
             return;
         }
         let mut redactor = self
@@ -62,9 +61,7 @@ impl HandledSecrets {
         self.redactor().redact(text)
     }
 
-    /// `store`, with every value read from it kept here (as `internal`): for the store secret
-    /// managers read their own credentials from (a command manager's variables), which nothing
-    /// else reads.
+    /// `store`, with every value read from it kept here (as `internal`).
     pub fn watching(self: &Arc<Self>, store: Arc<dyn SecretStore>) -> Arc<dyn SecretStore> {
         Arc::new(Watched {
             store,
@@ -134,12 +131,11 @@ mod tests {
         handled.add("internal", &secret("ghp_0123456789abcdef"));
         // Read again under another name, it keeps its first label.
         handled.add("OTHER", &secret("lin_api_0123456789"));
-        // Too short for any redactor to remove.
         handled.add("PIN", &secret("1234"));
 
         assert_eq!(
             handled.redact("lin_api_0123456789 ghp_0123456789abcdef 1234"),
-            "[secret:LINEAR_TOKEN] [secret:internal] 1234"
+            "[secret:LINEAR_TOKEN] [secret:internal] [secret:PIN]"
         );
         // The redactor handed out before a value was added stays as it was.
         let before = handled.redactor();

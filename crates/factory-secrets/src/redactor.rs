@@ -5,7 +5,7 @@
 
 use std::{fmt, sync::Arc};
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use base64::Engine as _;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
@@ -17,8 +17,8 @@ pub trait Redactable {
     fn redact_with(&mut self, redactor: &SecretRedactor);
 }
 
-/// Minimum character length for a secret value to be registered for redaction (§7).
-pub const MIN_REDACT_CHARS: usize = 8;
+/// Minimum number of Unicode scalar values for matching inside a word.
+pub const SUBSTRING_CHARS: usize = 8;
 
 /// Multi-pattern longest-first secret redactor built per execution from resolved secret values.
 /// `Debug` shows how many patterns it has, never the patterns themselves.
@@ -28,7 +28,7 @@ pub struct SecretRedactor {
     /// Every pattern with its replacement, longest first, so a redactor with more can be built
     /// from this one ([`SecretRedactor::with_raw_pairs`]).
     entries: Vec<(String, String)>,
-    replacements: Vec<String>,
+
     max_pattern_len: usize,
 }
 
@@ -52,7 +52,7 @@ impl SecretRedactor {
         Self {
             automaton: None,
             entries: Vec::new(),
-            replacements: Vec::new(),
+
             max_pattern_len: 0,
         }
     }
@@ -60,27 +60,18 @@ impl SecretRedactor {
     /// Builds a redactor from `(placeholder_label, secret)` pairs.
     ///
     /// Pass the Env secret's name (e.g. `"LINEAR_TOKEN"`) for Env secrets or `"internal"` for
-    /// sealed Internal credentials. Values shorter than 8 characters are skipped.
+    /// sealed Internal credentials. Empty values are skipped.
     pub fn from_secrets<'a>(
         secrets: impl IntoIterator<Item = (&'a str, &'a SecretString)>,
     ) -> Self {
-        let mut entries: Vec<(String, String)> = Vec::new();
-        for (label, secret) in secrets {
-            let raw = secret.expose_secret();
-            if raw.chars().count() < MIN_REDACT_CHARS {
-                continue;
-            }
-            let replacement = format!("[secret:{label}]");
-            for variant in secret_variants(raw) {
-                if variant.chars().count() >= MIN_REDACT_CHARS {
-                    entries.push((variant, replacement.clone()));
-                }
-            }
-        }
-        Self::from_pattern_pairs(entries)
+        Self::from_raw_pairs(
+            secrets
+                .into_iter()
+                .map(|(label, secret)| (label.to_owned(), secret.expose_secret().to_owned())),
+        )
     }
 
-    /// Builds a redactor from raw `(placeholder_label, value)` pairs (used in migration Step 6).
+    /// Builds a redactor from raw `(placeholder_label, value)` pairs.
     pub fn from_raw_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
         Self::from_pattern_pairs(raw_entries(pairs))
     }
@@ -105,17 +96,14 @@ impl SecretRedactor {
 
         let max_pattern_len = entries.iter().map(|(p, _)| p.len()).max().unwrap_or(0);
         let patterns: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
-        let replacements: Vec<String> = entries.iter().map(|(_, r)| r.clone()).collect();
-
-        let automaton = AhoCorasickBuilder::new()
-            .match_kind(MatchKind::LeftmostLongest)
-            .build(patterns)
-            .ok();
+        // An invalid short match must not hide another valid match at the same
+        // position or inside it. Filter all overlaps before choosing the longest.
+        let automaton = AhoCorasickBuilder::new().build(patterns).ok();
 
         Self {
             automaton,
             entries,
-            replacements,
+
             max_pattern_len,
         }
     }
@@ -124,9 +112,17 @@ impl SecretRedactor {
         self.automaton.is_none()
     }
 
-    /// Detect known secrets in a file without decoding or changing its bytes.
+    /// Respect word boundaries in text and conservatively match any occurrence in binary files.
     pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
-        self.automaton.as_ref().is_some_and(|ac| ac.is_match(bytes))
+        let Some(ac) = &self.automaton else {
+            return false;
+        };
+        match std::str::from_utf8(bytes) {
+            Ok(text) => ac
+                .find_overlapping_iter(text)
+                .any(|m| valid_match(text, m, false)),
+            Err(_) => ac.is_match(bytes),
+        }
     }
 
     /// Whether `raw` is one of the values this redactor removes, as it was given.
@@ -140,26 +136,40 @@ impl SecretRedactor {
 
     /// Redacts all registered secret variants in `text`.
     pub fn redact(&self, text: &str) -> String {
+        self.prefix(text, text.len(), false).0
+    }
+
+    /// Only starts before `settled` have enough lookahead to decide word boundaries.
+    /// Return the raw length consumed as a replacement may run beyond that point.
+    fn prefix(&self, text: &str, settled: usize, left_word: bool) -> (String, usize) {
         let Some(ac) = &self.automaton else {
-            return text.to_owned();
+            return (text.to_owned(), text.len());
         };
-        if text.is_empty() {
-            return String::new();
+        let mut matches: Vec<_> = ac
+            .find_overlapping_iter(text)
+            .filter(|&m| m.start() < settled && valid_match(text, m, left_word))
+            .collect();
+        matches.sort_unstable_by_key(|m| (m.start(), std::cmp::Reverse(m.end())));
+        let mut out = String::with_capacity(settled);
+        let mut cut = 0;
+        for m in matches {
+            if m.start() < cut {
+                continue;
+            }
+            out.push_str(&text[cut..m.start()]);
+            out.push_str(&self.entries[m.pattern().as_usize()].1);
+            cut = m.end();
         }
-        let mut out = String::with_capacity(text.len());
-        ac.replace_all_with(text, &mut out, |mat, _, dst| {
-            dst.push_str(&self.replacements[mat.pattern().as_usize()]);
-            true
-        });
-        out
+        if cut < settled {
+            out.push_str(&text[cut..settled]);
+            cut = settled;
+        }
+        (out, cut)
     }
 
     /// Recursively scrubs every `Value::String` leaf in a parsed JSON value without corrupting
     /// JSON syntax or object keys.
     pub fn redact_json_value(&self, value: &mut Value) {
-        if self.is_empty() {
-            return;
-        }
         match value {
             Value::String(s) => {
                 let redacted = self.redact(s);
@@ -183,7 +193,11 @@ impl SecretRedactor {
                     {
                         continue;
                     }
-                    self.redact_json_value(val);
+                    if super::looks_like_secret_key(key) && !val.is_null() {
+                        *val = Value::String("[secret:internal]".into());
+                    } else {
+                        self.redact_json_value(val);
+                    }
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -213,19 +227,25 @@ impl SecretRedactor {
     }
 }
 
-/// The patterns for raw `(placeholder_label, value)` pairs: each value's variants, skipping values
-/// shorter than [`MIN_REDACT_CHARS`].
+fn word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn valid_match(text: &str, m: aho_corasick::Match, left_word: bool) -> bool {
+    text[m.range()].chars().take(SUBSTRING_CHARS).count() == SUBSTRING_CHARS
+        || (!text[..m.start()]
+            .chars()
+            .next_back()
+            .map_or(left_word, word)
+            && !text[m.end()..].chars().next().is_some_and(word))
+}
+
 fn raw_entries(pairs: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
-    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut entries = Vec::new();
     for (label, raw) in pairs {
-        if raw.chars().count() < MIN_REDACT_CHARS {
-            continue;
-        }
         let replacement = format!("[secret:{label}]");
         for variant in secret_variants(&raw) {
-            if variant.chars().count() >= MIN_REDACT_CHARS {
-                entries.push((variant, replacement.clone()));
-            }
+            entries.push((variant, replacement.clone()));
         }
     }
     entries
@@ -233,16 +253,23 @@ fn raw_entries(pairs: impl IntoIterator<Item = (String, String)>) -> Vec<(String
 
 /// Rolling-tail streaming redactor for token-delta streams (e.g. Claude `--include-partial-messages`).
 ///
-/// Holds back at most `max_pattern_len - 1` trailing raw bytes across chunks, until no secret
+/// Keeps the longest possible unfinished pattern and lookahead until no secret
 /// starting in them can still grow, so neither a secret split across arbitrarily many small token
 /// deltas nor the rest of a longer secret that starts with a shorter one appears unredacted in
 /// the UI.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StreamingRedactor {
     redactor: Arc<SecretRedactor>,
     /// Raw text not emitted yet. It is never redacted in place: a match that runs into the next
     /// delta has to be found in the original bytes.
     pending: String,
+    left_word: bool,
+}
+
+impl fmt::Debug for StreamingRedactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamingRedactor").finish_non_exhaustive()
+    }
 }
 
 impl StreamingRedactor {
@@ -250,57 +277,46 @@ impl StreamingRedactor {
         Self {
             redactor,
             pending: String::new(),
+            left_word: false,
         }
     }
 
     /// Appends a streaming delta and returns the safe, redacted prefix ready to emit immediately.
     pub fn push(&mut self, delta: &str) -> String {
-        let Some(ac) = &self.redactor.automaton else {
+        if self.redactor.is_empty() {
             return delta.to_owned();
-        };
+        }
         self.pending.push_str(delta);
-
-        // Every pattern that could start before `settled` ends inside the buffer, so under
-        // leftmost-longest matching more text can no longer change what matches there. A match
-        // starting at or after it may still grow into a longer secret with the next delta.
-        let hold = self.redactor.max_pattern_len().saturating_sub(1);
-        let mut settled = self.pending.len().saturating_sub(hold);
+        // At least one byte beyond a short match is needed. Input is valid UTF-8
+        // so a following scalar is complete whenever its first byte is present.
+        let mut settled = self
+            .pending
+            .len()
+            .saturating_sub(self.redactor.max_pattern_len());
         while !self.pending.is_char_boundary(settled) {
             settled -= 1;
         }
-
-        let mut emit = String::new();
-        let mut cut = 0;
-        for mat in ac.find_iter(&self.pending) {
-            if mat.start() >= settled {
-                break;
-            }
-            emit.push_str(&self.pending[cut..mat.start()]);
-            emit.push_str(&self.redactor.replacements[mat.pattern().as_usize()]);
-            cut = mat.end();
+        if settled == 0 {
+            return String::new();
         }
-        if cut < settled {
-            emit.push_str(&self.pending[cut..settled]);
-            cut = settled;
-        }
+        let (emit, cut) = self.redactor.prefix(&self.pending, settled, self.left_word);
+        self.left_word = self.pending[..cut].chars().next_back().is_some_and(word);
         self.pending.drain(..cut);
         emit
     }
 
     /// Flushes and redacts all remaining buffered text (call at end of message or turn).
     pub fn flush(&mut self) -> String {
-        if self.pending.is_empty() {
-            return String::new();
-        }
+        let left = std::mem::take(&mut self.left_word);
         let remaining = std::mem::take(&mut self.pending);
-        self.redactor.redact(&remaining)
+        self.redactor.prefix(&remaining, remaining.len(), left).0
     }
 }
 
 fn secret_variants(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |s: String| {
-        if s.chars().count() >= MIN_REDACT_CHARS && !out.contains(&s) {
+        if !s.is_empty() && !out.contains(&s) {
             out.push(s);
         }
     };
@@ -318,7 +334,7 @@ fn secret_variants(raw: &str) -> Vec<String> {
 
     // JSON-string-escaped variant (inner content without surrounding quotes).
     for base in [raw, trimmed_nl] {
-        if base.chars().count() < MIN_REDACT_CHARS {
+        if base.chars().count() < SUBSTRING_CHARS {
             continue;
         }
         if let Ok(json_str) = serde_json::to_string(base)
@@ -330,7 +346,7 @@ fn secret_variants(raw: &str) -> Vec<String> {
 
     // Standard & URL-safe base64 (with and without `=`).
     for base in [raw, trimmed_nl] {
-        if base.chars().count() < MIN_REDACT_CHARS {
+        if base.chars().count() < SUBSTRING_CHARS {
             continue;
         }
         let bytes = base.as_bytes();
@@ -398,7 +414,7 @@ mod tests {
             run.redact("0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
             "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
         );
-        let empty = SecretRedactor::empty().with_raw_pairs([("T".to_owned(), "short".to_owned())]);
+        let empty = SecretRedactor::empty().with_raw_pairs([("T".to_owned(), String::new())]);
         assert!(empty.is_empty());
         // Debug never shows a pattern.
         let shown = format!("{session:?}");
@@ -428,14 +444,14 @@ mod tests {
     }
 
     /// Streams `chunks` through a fresh [`StreamingRedactor`] and returns everything it emitted,
-    /// checking that it never holds back more than the longest pattern minus one byte.
+    /// checking that it never holds back more than the longest pattern plus a partial UTF-8 character.
     fn stream_all(redactor: &Arc<SecretRedactor>, chunks: &[&str]) -> String {
         let mut stream = StreamingRedactor::new(Arc::clone(redactor));
         let mut emitted = String::new();
         for chunk in chunks {
             emitted.push_str(&stream.push(chunk));
             assert!(
-                stream.pending.len() < redactor.max_pattern_len(),
+                stream.pending.len() <= redactor.max_pattern_len() + 3,
                 "held back {} bytes",
                 stream.pending.len()
             );
@@ -552,5 +568,39 @@ mod tests {
         assert_eq!(val["type"], "messages");
         assert!(val["messages"].is_array());
         assert_eq!(val["messages"][0]["text"], "hello [secret:WEAK] world");
+    }
+
+    #[test]
+    fn standalone_matches_wait_for_both_unicode_boundaries_even_after_rotation() {
+        let r = Arc::new(SecretRedactor::from_raw_pairs(
+            ["dev", "dev.x", "x", "1234567", "八二三四五六七八", "1234"]
+                .map(|s| ("T".into(), s.into())),
+        ));
+        let text = "development dév αdev devβ _dev dev_ token=dev, dev.xy /x/ 1234567 01234  a八二三四五六七八b 1234 dev";
+        let expected = "development dév αdev devβ _dev dev_ token=[secret:T], [secret:T].xy /[secret:T]/ [secret:T] 01234  a[secret:T]b [secret:T] [secret:T]";
+        assert_eq!(r.redact(text), expected);
+        assert!(!r.matches_bytes("αdev.devβ development".as_bytes()));
+        assert!(r.matches_bytes(b"token=dev"));
+        for (i, _) in text.char_indices() {
+            assert_eq!(stream_all(&r, &[&text[..i], &text[i..]]), expected);
+        }
+        let mut stream = StreamingRedactor::new(Arc::new(SecretRedactor::from_raw_pairs([(
+            "S".into(),
+            "dev".into(),
+        )])));
+        assert_eq!(stream.push("dev"), "");
+        assert!(!format!("{stream:?}").contains("dev"));
+        assert_eq!(stream.push("elopment") + &stream.flush(), "development");
+        assert_eq!(stream.push("dev") + &stream.flush(), "[secret:S]");
+    }
+
+    #[test]
+    fn sensitive_fields_are_hidden_even_before_registration() {
+        let mut v = serde_json::json!({"password":"x","env":{"DEPLOY_TOKEN":"development"},"name":"development"});
+        SecretRedactor::empty().redact_json_value(&mut v);
+        assert_eq!(
+            v,
+            serde_json::json!({"password":"[secret:internal]","env":{"DEPLOY_TOKEN":"[secret:internal]"},"name":"development"})
+        );
     }
 }

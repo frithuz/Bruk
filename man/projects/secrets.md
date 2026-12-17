@@ -105,3 +105,12 @@ it again before its next turn. Setup problems in the Inbox about that secret cle
 
 An app secret is shared: updating it from a project's Inherited from App Secrets list changes it for
 every project it's shared with. To give one project a different value, use **Override** there.
+
+## Redaction
+
+Bruk hides the entire contents of known secret fields, even for a one-character value.
+In ordinary text it masks values of eight or more characters wherever they appear.
+For shorter values it checks the characters on either side. Letters, numbers and
+underscores count as part of a word. For instance, Bruk masks `dev` in `token=dev`,
+but leaves `development` intact. A short secret embedded in another word can remain
+visible. Avoid printing secrets in commands, logs and messages.
