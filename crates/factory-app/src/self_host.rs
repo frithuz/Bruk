@@ -269,6 +269,8 @@ fn mount(
     if links || viewer {
         expected.push(trace_links::ID);
     }
+    // The profile provider follows the fixture modules and uses the same memory store.
+    expected.push("bruk.keychain");
     if !mounted.in_memory
         || modules != expected
         || !host.failures().is_empty()

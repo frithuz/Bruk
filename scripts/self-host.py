@@ -160,6 +160,7 @@ def event(child, deadline, token, name, home, links=False, receiver=False):
         expected.append("fixture.receiver")
     if links:
         expected.append("bruk.langfuse")
+    expected.append("bruk.keychain")
     profile = Path(message["profile"])
     sessions = home / "Library/Application Support" / channel.CHANNELS["dev"]["name"] / "Sessions"
     if (profile.parent != sessions or profile.resolve() != profile

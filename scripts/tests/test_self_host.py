@@ -31,7 +31,7 @@ profile = Path.home() / "Library/Application Support/Bruk Dev/Sessions" / str(uu
 profile.mkdir(parents=True)
 def send(kind, token=sys.argv[2], modules=None):
     print(json.dumps(dict(event=kind, channel="dev", token=token, pid=os.getpid(),
-        db=str(profile / "bruk.db"), modules=modules or ["fixture.offline"], profile=str(profile),
+        db=str(profile / "bruk.db"), modules=modules or ["fixture.offline", "bruk.keychain"], profile=str(profile),
         secrets="memory")), flush=True)
 """ + body)
         self.exe.chmod(0o755)
@@ -47,6 +47,11 @@ send("complete")
         self.assertEqual(result["result"], "succeeded")
         self.assertTrue(Path(result["profile"]).is_relative_to(self.home))
         self.assertEqual(set(result), {"channel", "profile", "pid", "result"})
+
+    def test_missing_memory_backed_provider_fails_the_handshake(self):
+        self.fixture('send("ready", modules=["fixture.offline"])')
+        with self.assertRaisesRegex(ValueError, "unexpected ready"):
+            launcher.launch(self.exe, self.home, 10)
 
     @skipUnless(sys.platform == "darwin", "macOS application sandbox")
     def test_offline_examples_are_run_without_ip_networking(self):
@@ -74,7 +79,7 @@ send("complete")
         self.fixture("""
 assert sys.argv[3:] == ["--archive"]
 assert "a" * 32 not in str(os.environ)
-services = ["fixture.offline", "fixture.receiver", "bruk.langfuse"]
+services = ["fixture.offline", "fixture.receiver", "bruk.langfuse", "bruk.keychain"]
 send("ready", modules=services)
 assert input() == sys.argv[2] + " both 1 2 3 4 5 " + "a" * 32
 send("complete", modules=services)

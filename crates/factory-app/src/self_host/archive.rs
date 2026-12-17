@@ -104,7 +104,7 @@ impl Probe {
         let desktop = mount(launch, Offline::Artifacts(agents), false, true)?;
         let host = desktop.mounted.modules.current().ok_or("host")?;
         telemetry::register_bridge(&host)?;
-        if !host.artifact_exporter_ready(SDK) || host.modules().len() != 4 {
+        if !host.artifact_exporter_ready(SDK) || host.modules().len() != desktop.modules.len() + 1 {
             return Err("archive registration after restart");
         }
         Ok(desktop)
