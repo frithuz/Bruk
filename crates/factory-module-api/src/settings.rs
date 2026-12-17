@@ -112,6 +112,14 @@ impl SettingsSchema {
 
         let mut item_ids = BTreeSet::new();
         for item in self.items() {
+            if let SettingsItem::Action(action) = item
+                && let Some(label) = &action.private_input
+                && (label.trim().is_empty()
+                    || label.len() > 256
+                    || label.contains(char::is_control))
+            {
+                return Err(SchemaError::InvalidPrivateLabel);
+            }
             if item.id().is_empty() {
                 return Err(SchemaError::EmptyId);
             }
@@ -740,6 +748,11 @@ pub struct SettingAction {
     pub label: String,
     #[serde(default)]
     pub description: Option<String>,
+    /// On a module pane, ask for one masked value alongside this button.
+    /// Only the label is part of the schema. The value is passed directly
+    /// to [`ModuleSettingsHandler::invoke_private_action`](crate::ModuleSettingsHandler::invoke_private_action).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_input: Option<String>,
     /// Ask for confirmation first and draw the button as destructive.
     #[serde(default)]
     pub destructive: bool,
@@ -754,12 +767,14 @@ impl SettingAction {
             label: label.into(),
             description: None,
             destructive: false,
+            private_input: None,
             visible_when: None,
         }
     }
 }
 
 setters!(SettingAction {
+    with_private_input(private_input): some String;
     with_description(description): some String;
     with_destructive(destructive): exact bool;
     with_visible_when(visible_when): some_exact FieldCondition;
@@ -784,6 +799,8 @@ pub enum SettingActionOutcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SchemaError {
+    #[error("a private input needs a short single-line label")]
+    InvalidPrivateLabel,
     #[error("a section or item has an empty id")]
     EmptyId,
     #[error("the id `{id}` is used more than once")]
@@ -830,6 +847,29 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_private_action_has_a_label_but_no_field_or_default() {
+        let schema = |label: &str| {
+            SettingsSchema::new().with_section(
+                SettingsSection::new("auth", "Authentication")
+                    .with_item(SettingAction::new("sign-in", "Sign in").with_private_input(label)),
+            )
+        };
+        let valid = schema("Token");
+        assert!(valid.validate().is_ok());
+        assert_eq!(valid.fields().count(), 0);
+        assert!(valid.defaults().is_empty());
+        assert_eq!(
+            schema(" ").validate(),
+            Err(SchemaError::InvalidPrivateLabel)
+        );
+        let encoded = serde_json::to_value(&valid).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SettingsSchema>(encoded).unwrap(),
+            valid
+        );
+    }
 
     fn codex_like() -> SettingsSchema {
         SettingsSchema::new()

@@ -57,6 +57,28 @@ impl ModuleSettingsHandler for Window {
         Ok(SettingsSchema::new())
     }
 
+    fn invoke_private_action(
+        &self,
+        _: &ModuleContext,
+        action_id: &str,
+        values: &SettingsMap,
+        input: factory_module_api::secret::SecretString,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        self.0.send(CancelToken::new()).unwrap();
+        if action_id == "login"
+            && values.len() == 1
+            && values["account"] == "work"
+            && input.expose() == "dev"
+        {
+            Ok(SettingActionOutcome::RefreshSchema)
+        } else {
+            Err(ModuleError::other(format!(
+                "bad credential {}",
+                input.expose()
+            )))
+        }
+    }
+
     fn invoke_setting_action(
         &self,
         _: &ModuleContext,
@@ -144,6 +166,30 @@ fn connect_session(
         .request("module.init", json!(init), &CancelToken::new(), WAIT)
         .unwrap();
     (host, registration)
+}
+
+#[test]
+fn private_submissions_keep_the_input_separate_and_discard_private_errors() {
+    let (host, calls) = connect();
+    let submit = |params| {
+        host.call(
+            "settings.invoke_private_action",
+            params,
+            &CancelToken::new(),
+            WAIT,
+        )
+    };
+    let mut params = json!({"action_id":"login","values":{"account":"work"},"input":"dev"});
+    assert_eq!(submit(params.clone()), Ok(json!("refresh_schema")));
+    calls.recv_timeout(WAIT).unwrap();
+    params["input"] = json!("pin");
+    let error = submit(params.clone()).unwrap_err();
+    calls.recv_timeout(WAIT).unwrap();
+    assert!(error.data.is_none());
+    assert!(!error.message.contains("pin"));
+    params["pick_context"] = json!(15);
+    assert_eq!(submit(params), Err(RpcError::invalid()));
+    assert!(calls.try_recv().is_err());
 }
 
 #[test]

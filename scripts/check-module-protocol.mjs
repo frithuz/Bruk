@@ -27,6 +27,13 @@ for (const name of ["hello", "init"]) {
   check(name, result, reply.result);
   check(name, result, { ...reply.result, manifest: {}, settings_pane: "yes" }, false);
 }
+const privateAction = {
+  jsonrpc: "2.0", id: 2, method: "settings.invoke_private_action",
+  params: { values: { account: "work" }, action_id: "login", input: "dev" },
+};
+check("private settings action", rpc, privateAction);
+check("missing private input", rpc, { ...privateAction, params: { ...privateAction.params, input: "" } }, false);
+check("unintended private input", rpc, { ...privateAction, method: "settings.validate_settings" }, false);
 const registration = ajv.getSchema(`${schema.$id}#/$defs/initResult`);
 const artifacts = { version: 1, contents: true };
 const moduleManifest = {

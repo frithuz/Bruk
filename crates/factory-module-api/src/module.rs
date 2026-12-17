@@ -39,6 +39,11 @@ use crate::{
 pub trait Module: Send + Sync {
     fn manifest(&self) -> ModuleManifest;
 
+    /// Since API 0.11. Must match the reviewed secret provider declaration.
+    fn secret_provider(&self) -> Option<Arc<dyn crate::secret_provider::SecretProvider>> {
+        None
+    }
+
     /// Since API 0.8. Independent of the OpenTelemetry exporter.
     fn artifact_exporter(&self) -> Option<Arc<dyn crate::artifact::Exporter>> {
         None
@@ -141,6 +146,20 @@ pub trait ModuleSettingsHandler: Send + Sync {
         _values: &SettingsMap,
     ) -> Result<Vec<FieldProblem>, ModuleError> {
         Ok(Vec::new())
+    }
+
+    /// Run a user-initiated module pane action with a single masked input.
+    /// Keep this out of settings, diagnostics and results. If it must survive
+    /// this call, use the module's private SecretsService with its own grant.
+    /// The host clears the draft even on failure. Since API 0.11.
+    fn invoke_private_action(
+        &self,
+        _ctx: &ModuleContext,
+        _action_id: &str,
+        _values: &SettingsMap,
+        _input: crate::secret::SecretString,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        Err(ModuleError::unsupported("a private settings action"))
     }
 
     /// Runs one of the schema's [`SettingAction`](crate::settings::SettingAction) buttons (a

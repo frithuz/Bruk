@@ -136,8 +136,8 @@ impl Session {
                 if matches!(method, "step.verify" | "issues.verify") {
                     return handlers.verify(method, &params, cancel);
                 }
-                if method.starts_with("artifact.") {
-                    // Deliveries never borrow a project picker context.
+                if method.starts_with("artifact.") || method == "settings.invoke_private_action" {
+                    // Deliveries and private submissions never borrow a project picker context.
                     return handlers.dispatch(ctx, peer, method, params, cancel);
                 }
                 let mut params = params;

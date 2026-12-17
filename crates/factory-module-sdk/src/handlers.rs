@@ -233,6 +233,26 @@ impl Handlers {
             }
             "settings.settings_schema" => reply(pane()?.settings_schema(ctx)),
             "settings.validate_settings" => reply(pane()?.validate_settings(ctx, &values()?)),
+            "settings.invoke_private_action" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Submission {
+                    action_id: String,
+                    values: SettingsMap,
+                    input: factory_module_api::secret::SecretString,
+                }
+                let submit: Submission = object(&params)?;
+                if submit.input.is_empty()
+                    || submit.input.expose().len() > 65536
+                    || submit.action_id.is_empty()
+                {
+                    return Err(RpcError::invalid());
+                }
+                let result = pane()?
+                    .invoke_private_action(ctx, &submit.action_id, &submit.values, submit.input)
+                    .map_err(|_| RpcError::new(-32000, "Private action failed"))?;
+                reply(Ok(result))
+            }
             "settings.invoke_setting_action" => reply(pane()?.invoke_setting_action(
                 ctx,
                 params["action_id"].as_str().ok_or_else(RpcError::invalid)?,

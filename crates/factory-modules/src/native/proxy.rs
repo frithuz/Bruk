@@ -274,6 +274,24 @@ impl ModuleSettingsHandler for RemoteWindow {
             .request("settings.validate_settings", json!({ "values": values }))
     }
 
+    fn invoke_private_action(
+        &self,
+        _ctx: &ModuleContext,
+        action_id: &str,
+        values: &SettingsMap,
+        input: factory_module_api::secret::SecretString,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        self.0
+            .peer()
+            .request(
+                "settings.invoke_private_action",
+                json!({"action_id":action_id, "values":values, "input":input}),
+                &CancelToken::new(),
+                ACTION_TIMEOUT,
+            )
+            .map_err(|_| ModuleError::other("Private action failed"))
+    }
+
     fn invoke_setting_action(
         &self,
         _ctx: &ModuleContext,

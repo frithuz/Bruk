@@ -485,9 +485,21 @@
         },
         {
           "properties": {
+            "method": {"const": "settings.invoke_private_action"},
+            "params": {
+              "type": "object", "required": ["action_id", "values", "input"], "additionalProperties": false,
+              "properties": {
+                "action_id": {"type": "string", "minLength": 1}, "values": {"type": "object"},
+                "input": {"type": "string", "minLength": 1, "maxLength": 65536}
+              }
+            }
+          }
+        },
+        {
+          "properties": {
             "method": {"enum": ["settings.validate_settings", "settings.invoke_setting_action"]},
             "params": {
-              "type": "object", "required": ["values"],
+              "type": "object", "required": ["values"], "additionalProperties": false,
               "properties": {"values": {"type": "object"}, "action_id": {"type": "string", "minLength": 1}}
             }
           },
