@@ -30,13 +30,14 @@ pub struct ProjectRemoval {
     db: Database,
     shown: ProjectRemovalImpact,
     active: (usize, usize),
+    archived: bool,
 }
 
 pub fn exporting_project(id: ProjectId) -> bool {
     project_forms().with(|f| f.exporting.contains(&id))
 }
 
-fn active_work(id: ProjectId, db: &Database) -> Result<(usize, usize), &'static str> {
+pub(super) fn active_work(id: ProjectId, db: &Database) -> Result<(usize, usize), &'static str> {
     let runs = runner_registry()
         .lock()
         .map_err(|_| UNAVAILABLE)?
@@ -82,7 +83,13 @@ impl ProjectRemoval {
             .map_err(|_| UNAVAILABLE)?
             .project_removal_impact(id)
             .map_err(|_| UNAVAILABLE)?;
-        let review = Self { db, shown, active };
+        let archived = core().with_untracked(|c| c.archived_projects.contains_key(&id));
+        let review = Self {
+            db,
+            shown,
+            active,
+            archived,
+        };
         review.current().then_some(review).ok_or(CHANGED)
     }
 
@@ -90,7 +97,8 @@ impl ProjectRemoval {
         core().with_untracked(|c| {
             !c.using_sample_projects
                 && c.db.as_ref().is_some_and(|db| Arc::ptr_eq(db, &self.db))
-                && c.factory.project(self.shown.id).is_some_and(|p| {
+                && c.archived_projects.contains_key(&self.shown.id) == self.archived
+                && c.registered_project(self.shown.id).is_some_and(|p| {
                     p.name == self.shown.name && p.root_path == Path::new(&self.shown.path)
                 })
         }) && !untracked(|| exporting_project(self.shown.id))

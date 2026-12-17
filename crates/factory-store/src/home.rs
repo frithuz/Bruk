@@ -139,8 +139,7 @@ pub fn project_is_managed(id: ProjectId) -> bool {
         let Some(home) = s.home.as_ref() else {
             return false;
         };
-        s.factory
-            .project(id)
+        s.registered_project(id)
             .is_some_and(|project| home.is_managed_project(&project.root_path))
     })
 }

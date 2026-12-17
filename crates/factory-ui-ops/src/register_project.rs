@@ -114,7 +114,8 @@ pub fn register_project_view() -> impl IntoElement {
                 create_card,
             ))
             .child(when(move || mode.get() == RegisterMode::Link, link_card))
-            .child(tracked_projects_card()),
+            .child(tracked_projects_card())
+            .child(when(|| !store::archived_project_ids().is_empty(), archived_projects_card)),
     )
 }
 
@@ -552,7 +553,11 @@ fn tracked_projects_card() -> impl IntoElement {
         .child(when(
             || store::tracked_project_ids().is_empty(),
             || {
-                text("No projects yet. Clone a repository, create a new local repository, or link an existing clone above.")
+                text(|| if store::archived_project_ids().is_empty() {
+                    "No projects yet. Clone a repository, create a new local repository, or link an existing clone above."
+                } else {
+                    "No active projects. Restore an archived project below."
+                })
                     .text_size(px(12.5))
                     .text_color(palette::text_muted())
             },
@@ -560,16 +565,55 @@ fn tracked_projects_card() -> impl IntoElement {
         .child(each(
             store::tracked_project_ids,
             |id: &ProjectId| *id,
-            |id, _| tracked_project_row(id.get_untracked()),
+            |id, _| project_row(id.get_untracked(), false),
         ))
 }
 
-/// A tracked project's row: its name, where its clone is, and its path, with Open and Remove
+fn archived_projects_card() -> impl IntoElement {
+    view()
+        .test_id("register-archived-projects")
+        .p(px(16.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .gap(px(10.0))
+        .child(
+            text("Archived projects")
+                .role(AccessibilityRole::Header)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            text("Restore keeps your history and leaves automatic starts off. Remove permanently deletes project records after confirmation.")
+                .text_size(px(12.5))
+                .text_color(palette::text_muted()),
+        )
+        .child(each(
+            store::archived_project_ids,
+            |id: &ProjectId| *id,
+            |id, _| project_row(id.get_untracked(), true),
+        ))
+}
+
+/// A project's row: its name, where its clone is, and its path, with actions
 /// beside them. A name too long for the room they leave is cut with an ellipsis before its badge,
 /// and the path wraps under it, so the badge and the buttons stay whole inside the row (BRUK-245).
-fn tracked_project_row(id: ProjectId) -> impl IntoElement {
+fn project_row(id: ProjectId, archived: bool) -> impl IntoElement {
+    let list = if archived { "archived" } else { "tracked" };
+    let row = format!("register-{list}-project-{id}");
+    let verb = if archived { "restore" } else { "archive" };
+    let name = untracked(|| store::project_by_id(id))
+        .map(|p| p.name)
+        .unwrap_or_default();
+    let action = if archived {
+        "Restore"
+    } else {
+        "Archive Project"
+    };
     view()
-        .test_id(&format!("register-tracked-project-{id}"))
+        .test_id(&row)
         .flex_row()
         .items_center()
         .justify_between()
@@ -593,7 +637,7 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                             text(move || {
                                 store::project_by_id(id).map(|p| p.name).unwrap_or_default()
                             })
-                            .test_id(&format!("register-tracked-project-{id}-name"))
+                            .test_id(&format!("{row}-name"))
                             .shrink_and_truncate()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -601,7 +645,7 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                         )
                         .child(
                             view()
-                                .test_id(&format!("register-tracked-project-{id}-badge"))
+                                .test_id(&format!("{row}-badge"))
                                 .flex_shrink_0()
                                 .px(px(6.0))
                                 .py(px(1.5))
@@ -627,21 +671,47 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                             .map(|p| p.root_path.display().to_string())
                             .unwrap_or_default()
                     })
-                    .test_id(&format!("register-tracked-project-{id}-path"))
+                    .test_id(&format!("{row}-path"))
                     .text_size(px(11.5))
                     .text_color(palette::text_muted()),
                 ),
         )
         .child(
             view()
-                .test_id(&format!("register-tracked-project-{id}-actions"))
+                .test_id(&format!("{row}-actions"))
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .child(when(
+                    move || !archived,
+                    move || {
+                        button()
+                            .on_press(move || store::select_project(id))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(palette::border_color())
+                            .bg(palette::control_bg())
+                            .active(|s| s.opacity(0.75))
+                            .child(
+                                text("Open")
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::text_primary()),
+                            )
+                    },
+                ))
                 .child(
                     button()
-                        .on_press(move || store::select_project(id))
+                        .test_id(&format!("{row}-{verb}"))
+                        .accessibility_label(format!("{action} “{name}”"))
+                        .disabled(move || store::exporting_project(id))
+                        .disabled_style(|s| s.opacity(0.4))
+                        .on_press(move || {
+                            factory_ui_common::confirmation::review_project_archive(id, archived)
+                        })
                         .px(px(10.0))
                         .py(px(5.0))
                         .rounded(px(7.0))
@@ -650,14 +720,15 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                         .bg(palette::control_bg())
                         .active(|s| s.opacity(0.75))
                         .child(
-                            text("Open")
+                            text(action)
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
+                                .text_color(palette::accent_text()),
                         ),
                 )
                 .child(
                     button()
+                        .test_id(&format!("{row}-remove"))
                         .disabled(move || store::exporting_project(id))
                         .disabled_style(|s| s.opacity(0.4))
                         .on_press(move || review_removal(id))
@@ -668,10 +739,14 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                         .border_color(palette::destructive_text())
                         .active(|s| s.opacity(0.75))
                         .child(
-                            text("Remove")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::destructive_text()),
+                            text(if archived {
+                                "Remove Permanently…"
+                            } else {
+                                "Remove"
+                            })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::destructive_text()),
                         ),
                 ),
         )

@@ -341,7 +341,9 @@ fn project_menu(snapshot: &MenuSnapshot) -> MenuItem {
             .disabled(!snapshot.has_selected_project)
             .on_select(reveal_selected_project_in_finder),
         MenuItem::separator(),
-        MenuItem::new("Archive Project…").disabled(true),
+        MenuItem::new("Archive Project…")
+            .disabled(snapshot.demo_mode || !snapshot.has_selected_project)
+            .on_select(archive_selected_project),
     ];
     items.extend(from_modules_group(snapshot, ModuleMenu::Project));
     MenuItem::submenu("Project", items)
@@ -571,6 +573,15 @@ pub(crate) fn open_modules_preferences() {
 pub(crate) fn open_new_project() {
     store::open_register_project();
     main_window().focus();
+}
+
+pub(crate) fn archive_selected_project() {
+    if let Some(id) = store::selected_project_id() {
+        main_window().focus();
+        // The command palette closes as soon as the command is invoked.
+        Owner::detached()
+            .run(|| factory_ui_common::confirmation::review_project_archive(id, false));
+    }
 }
 
 pub(crate) fn open_project_dialog() {

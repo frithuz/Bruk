@@ -212,7 +212,8 @@ fn clones_repository_into_bruk_folder_registers_it_and_keeps_clone_on_remove() {
         .unwrap();
 
     // Removing the project leaves the clone on disk.
-    app.press("role:button[Remove]").unwrap();
+    app.open_alert("role:button[Remove]");
+    app.choose_alert("Remove Project");
     app.wait_for(&format!(
         "Removed project 'billing-api'. Its clone is still at {}.",
         factory_core::display_with_tilde(&clone)

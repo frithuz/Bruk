@@ -1,5 +1,6 @@
 //! The projects in the sidebar: registering, opening, selecting and removing them.
 
+pub(crate) mod archive;
 pub(crate) mod clone;
 pub(crate) mod create;
 pub(crate) mod removal;
@@ -45,6 +46,20 @@ pub(crate) fn project_forms() -> Signal<ProjectForms> {
 }
 
 impl Core {
+    /// Registration, retention and credential scopes outlive sidebar membership.
+    pub(crate) fn registered_project(&self, id: ProjectId) -> Option<&Project> {
+        self.factory
+            .project(id)
+            .or_else(|| self.archived_projects.get(&id))
+    }
+
+    pub(crate) fn registered_projects(&self) -> impl Iterator<Item = &Project> {
+        self.factory
+            .projects()
+            .iter()
+            .chain(self.archived_projects.values())
+    }
+
     /// Where new projects are cloned: the custom directory from preferences, or the Bruk
     /// folder's `projects/`.
     pub(crate) fn projects_dir(&self) -> Option<std::path::PathBuf> {
@@ -149,7 +164,26 @@ pub fn tracked_project_ids() -> Vec<ProjectId> {
 }
 
 pub fn project_by_id(id: ProjectId) -> Option<Project> {
-    core().with(|s| s.factory.project(id).cloned())
+    core().with(|s| s.registered_project(id).cloned())
+}
+
+pub fn archived_project_ids() -> Vec<ProjectId> {
+    core().with(|s| s.archived_projects.keys().copied().collect())
+}
+
+fn restore_hint(name: &str) -> String {
+    format!("“{name}” is archived. Choose Restore under Archived projects on Register Project.")
+}
+
+/// Historical links must never select an archived ID or fall back to a
+/// different project's settings.
+pub(crate) fn redirect_archived_project(name: &str) -> bool {
+    if !core().with_untracked(|c| c.archived_projects.values().any(|p| p.name == name)) {
+        return false;
+    }
+    open_register_project();
+    crate::shell::set_status_message(restore_hint(name));
+    true
 }
 
 pub fn selected_project_id() -> Option<ProjectId> {
@@ -165,6 +199,9 @@ pub fn selected_project() -> Option<Project> {
 
 /// Selects project `id` and opens it on its Workspace page.
 pub fn select_project(id: ProjectId) {
+    if core().with_untracked(|c| c.factory.project(id).is_none()) {
+        return;
+    }
     batch(|| {
         core().update(|core| {
             shell().update(|shell| {
@@ -221,6 +258,11 @@ impl AppStateMut<'_> {
         path: &str,
         default_branch: &str,
     ) -> bool {
+        if let Err(message) = self.core.check_project_path(Path::new(path.trim())) {
+            self.forms.registration_error = Some(message.clone());
+            self.shell.status_message = Some(message);
+            return false;
+        }
         let Some(db_arc) = self.core.db.as_ref() else {
             self.forms.registration_error = Some("SQLite database is not available.".to_owned());
             return false;
@@ -361,14 +403,38 @@ impl Core {
         let name = name.trim();
         !self.using_sample_projects
             && self
-                .factory
-                .projects()
-                .iter()
+                .registered_projects()
                 .any(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    pub(crate) fn check_project_path(&self, path: &Path) -> Result<(), String> {
+        if self.using_sample_projects || path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let canonical = path.canonicalize().ok();
+        if let Some(project) = self.registered_projects().find(|project| {
+            project.root_path == path
+                || canonical.as_ref().is_some_and(|root| {
+                    project.root_path.canonicalize().as_ref().ok() == Some(root)
+                })
+        }) {
+            if self.archived_projects.contains_key(&project.id) {
+                return Err(restore_hint(&project.name));
+            }
+            return Err(StorageError::DuplicateRepositoryPath(path.to_owned()).to_string());
+        }
+        Ok(())
     }
 
     /// Refuses a name a tracked project has, before anything is cloned or created for it.
     pub(crate) fn check_new_project_name(&self, name: &str) -> Result<(), String> {
+        if let Some(project) = self
+            .archived_projects
+            .values()
+            .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+        {
+            return Err(restore_hint(&project.name));
+        }
         if self.project_name_taken(name) {
             Err(StorageError::DuplicateProjectName(name.trim().to_owned()).to_string())
         } else {
@@ -459,11 +525,12 @@ fn project_removed(id: ProjectId, name: &str) {
             .core
             .home
             .as_ref()
-            .zip(s.core.factory.project(id))
+            .zip(s.core.registered_project(id))
             .filter(|(home, project)| home.is_managed_project(&project.root_path))
             .map(|(_, project)| display_with_tilde(&project.root_path));
         s.secrets.refresh_secrets_state(s.core);
         s.core.factory.remove_project(id);
+        s.core.archived_projects.remove(&id);
         s.shell.expanded_projects.remove(&id);
         s.settings.unreadable_settings.remove(&id);
         s.forget_project_state(name);

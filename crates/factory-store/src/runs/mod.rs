@@ -64,9 +64,7 @@ pub(crate) fn sweep_old_run_folders_async() {
                 let runs_dir = core.home.as_ref()?.runs_dir();
                 let days = core.preferences.advanced.log_retention_days.max(1);
                 let projects: Vec<(std::path::PathBuf, String)> = core
-                    .factory
-                    .projects()
-                    .iter()
+                    .registered_projects()
                     .map(|project| {
                         let base = settings
                             .project_settings

@@ -144,13 +144,7 @@ pub fn create_local_repository_project() {
                             return;
                         }
                     };
-                    if !core.using_sample_projects
-                        && core
-                            .factory
-                            .projects()
-                            .iter()
-                            .any(|project| project.root_path == destination)
-                    {
+                    if core.check_project_path(&destination).is_err() {
                         forms.registration_error = Some(format!(
                             "A project is already registered at '{}'.",
                             destination.display()

@@ -100,6 +100,10 @@ pub fn clone_and_register_project() {
                         .general
                         .projects_dir(&home)
                         .join(project_dir_name(&name));
+                    if let Err(message) = core.check_project_path(&destination) {
+                        forms.registration_error = Some(message);
+                        return;
+                    }
                     forms.clone_in_progress = true;
                     forms.registration_error = None;
                     shell.status_message = Some(format!(

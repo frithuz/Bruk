@@ -146,6 +146,13 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
             .shortcut("alt+mod+enter"),
         );
     }
+    if snapshot.has_selected_project && !snapshot.demo_mode {
+        commands.push(BuiltinCommand::new(
+            "archive-project",
+            "Archive Project…",
+            menu::archive_selected_project,
+        ));
+    }
     if snapshot.on_workflow_run || snapshot.on_workflows {
         commands.push(
             BuiltinCommand::new("edit-workflow", "Edit Workflow", menu::edit_active_workflow)

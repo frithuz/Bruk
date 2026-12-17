@@ -4,6 +4,7 @@ use factory_github::work_queue::MergeHistory;
 use factory_storage::{DashboardDataset, DashboardGranularity, DashboardQuery, DashboardSnapshot};
 use factory_types::Project;
 use nsh_core::prelude::*;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::chats::{Chats, chats};
@@ -95,6 +96,18 @@ pub(crate) fn refresh_dashboard_if_out_of_date() {
     }
 }
 
+// Even an empty week needs period controls when the only project's
+// activity is in a previous week and it has since been archived.
+fn dashboard_projects(core: &Core) -> Cow<'_, [Project]> {
+    if core.using_sample_projects {
+        Cow::Borrowed(&[])
+    } else if core.archived_projects.is_empty() {
+        Cow::Borrowed(core.factory.projects())
+    } else {
+        Cow::Owned(core.registered_projects().cloned().collect())
+    }
+}
+
 pub fn dashboard_snapshot() -> DashboardSnapshot {
     core().with(|core| {
         dashboard().with(|dashboard| {
@@ -103,12 +116,9 @@ pub fn dashboard_snapshot() -> DashboardSnapshot {
                 period_offset: dashboard.dashboard_period_offset,
                 project_filter: dashboard.dashboard_project_filter.clone(),
             };
-            let tracked: &[Project] = if core.using_sample_projects {
-                &[]
-            } else {
-                core.factory.projects()
-            };
-            dashboard.dashboard_dataset.snapshot(&query, tracked)
+            dashboard
+                .dashboard_dataset
+                .snapshot(&query, &dashboard_projects(core))
         })
     })
 }
@@ -147,12 +157,9 @@ pub fn set_dashboard_project_filter(filter: Option<String>) {
 pub fn dashboard_filter_options() -> Vec<String> {
     core().with(|core| {
         dashboard().with(|dashboard| {
-            let tracked: &[Project] = if core.using_sample_projects {
-                &[]
-            } else {
-                core.factory.projects()
-            };
-            dashboard.dashboard_dataset.available_project_names(tracked)
+            dashboard
+                .dashboard_dataset
+                .available_project_names(&dashboard_projects(core))
         })
     })
 }

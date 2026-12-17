@@ -450,6 +450,14 @@ fn dashboard_period_buttons_step_back_to_a_recorded_run_outside_demo_mode() {
     assert!(app.screen().shows("No token usage in this period"));
     assert!(!app.screen().matches("id:dashboard-token-chart").unwrap());
 
+    // Even with no active projects or usage this week, last week's totals
+    // must still be reachable, including the individual project's column.
+    app.press("role:button[Register Project]").unwrap();
+    app.open_alert("id:register-tracked-project-1-archive");
+    app.choose_alert("Archive Project");
+    app.wait_for("id:register-archived-project-1-restore")
+        .unwrap();
+    app.press("id:sidebar-dashboard-btn").unwrap();
     app.press("role:button[Previous period]").unwrap();
     app.wait_for("Last week").unwrap();
     assert!(app.screen().shows(RUN));

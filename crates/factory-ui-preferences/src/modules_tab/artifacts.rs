@@ -12,10 +12,20 @@ pub(super) fn panel(module: &str, busy: bool) -> impl IntoElement {
         .gap(px(8.))
         .px(px(16.))
         .pb(px(12.));
-    for project in store::tracked_project_ids() {
+    // A project can still have grants and pending deliveries while archived.
+    let archived = store::archived_project_ids();
+    for project in store::tracked_project_ids()
+        .into_iter()
+        .chain(archived.iter().copied())
+    {
         if let Some(p) = store::project_by_id(project) {
+            let name = if archived.contains(&project) {
+                format!("{} (archived)", p.name)
+            } else {
+                p.name
+            };
             picker = picker.child(
-                secondary_button(p.name, move || selected.set(Some(project)))
+                secondary_button(name, move || selected.set(Some(project)))
                     .test_id(&id(module, &format!("artifact-project-{project}")))
                     .disabled(busy),
             );

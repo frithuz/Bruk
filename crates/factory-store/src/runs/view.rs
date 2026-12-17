@@ -344,6 +344,11 @@ pub fn open_workflow_run_by_id(run_id: &str) {
         set_status_message(format!("Run {run_id} isn't there any more"));
         return;
     };
+    if let RunToOpen::Saved(saved) = &run
+        && crate::projects::redirect_archived_project(&saved.project_name)
+    {
+        return;
+    }
     batch(|| {
         core().update(|core| {
             shell().update(|shell| {

@@ -233,12 +233,12 @@ pub use project_settings::{
     step_project_issue_check_minutes, step_project_max_concurrent_runs,
     step_project_max_concurrent_subagents, step_project_max_parallel_steps,
     step_project_step_timeout, toggle_project_account_approval, toggle_project_account_restriction,
-    toggle_project_add_working_label, toggle_project_archived,
-    toggle_project_auto_cleanup_worktrees, toggle_project_auto_reload_workflows,
-    toggle_project_auto_start, toggle_project_inherit_host_path, toggle_project_intake,
-    toggle_project_isolated_worktrees, toggle_project_trusted_authors_only,
-    toggle_project_workflow, use_project_github_cli,
+    toggle_project_add_working_label, toggle_project_auto_cleanup_worktrees,
+    toggle_project_auto_reload_workflows, toggle_project_auto_start,
+    toggle_project_inherit_host_path, toggle_project_intake, toggle_project_isolated_worktrees,
+    toggle_project_trusted_authors_only, toggle_project_workflow, use_project_github_cli,
 };
+pub use projects::archive::ProjectArchive;
 pub use projects::clone::{
     clone_and_register_project, clone_destination_caption, clone_in_progress, clone_name_input,
     clone_source_input, set_clone_name_input, set_clone_source_input,
@@ -251,9 +251,10 @@ pub use projects::create::{
 };
 pub use projects::removal::{ProjectRemoval, exporting_project};
 pub use projects::{
-    clear_registration_error, is_project_expanded, open_or_register_project_path, project_by_id,
-    project_ids, recent_projects, register_project, registration_error, select_project,
-    selected_project, selected_project_id, toggle_project_expanded, tracked_project_ids,
+    archived_project_ids, clear_registration_error, is_project_expanded,
+    open_or_register_project_path, project_by_id, project_ids, recent_projects, register_project,
+    registration_error, select_project, selected_project, selected_project_id,
+    toggle_project_expanded, tracked_project_ids,
 };
 pub use quit::{OpenBruk, close_idle_session, shut_down_for_quit};
 pub use reset::{

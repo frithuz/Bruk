@@ -784,24 +784,6 @@ pub fn toggle_project_auto_cleanup_worktrees() {
     });
 }
 
-pub fn toggle_project_archived() {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let archived = {
-                let settings = settings_state.ensure_project_settings_mut(core);
-                settings.archived = !settings.archived;
-                settings.archived
-            };
-            settings_state.project_settings_feedback = Some(if archived {
-                "Project archived. Automatic intake is paused.".to_owned()
-            } else {
-                "Project restored from archive.".to_owned()
-            });
-            settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
 pub fn set_project_default_provider(provider: AgentProviderId) {
     core().with_untracked(|core| {
         project_settings().update(|settings| {

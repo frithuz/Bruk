@@ -197,7 +197,7 @@ pub fn unidentified_bindings(record: &SecretRecord) -> bool {
 pub fn secret_scope(record: &SecretRecord) -> String {
     if let Some(id) = record.project_id() {
         return core()
-            .with(|c| c.factory.project(id).map(|p| p.name.clone()))
+            .with(|c| c.registered_project(id).map(|p| p.name.clone()))
             .unwrap_or_else(|| format!("Project {id}"));
     }
     record
@@ -221,9 +221,7 @@ pub fn secret_projects(record: &SecretRecord) -> Vec<String> {
     core().with(|c| {
         super::project_settings().with(|settings| {
             secrets().with(|s| {
-                c.factory
-                    .projects()
-                    .iter()
+                c.registered_projects()
                     .filter(|project| match scope {
                         factory_secrets::EnvScope::Project(id) => project.id == *id,
                         factory_secrets::EnvScope::App { shared_with } => {
@@ -345,7 +343,9 @@ pub(crate) fn sync_setup(
         inbox.sync_inbox_selection_and_drafts();
     }
     for problem in notices {
-        let project = problem.project_id.and_then(|id| core.factory.project(id));
+        let project = problem
+            .project_id
+            .and_then(|id| core.registered_project(id));
         let _ = inbox.file_secret_problem(
             McpProblemContext {
                 project_name: project.map_or("App", |p| p.name.as_str()),

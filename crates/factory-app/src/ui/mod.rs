@@ -758,14 +758,28 @@ fn sidebar() -> impl IntoElement {
                             .px(px(8.0))
                             .gap(px(8.0))
                             .child(
-                                text("No projects yet")
-                                    .text_size(px(12.5))
-                                    .text_color(palette::text_muted()),
+                                text(|| {
+                                    if store::archived_project_ids().is_empty() {
+                                        "No projects yet"
+                                    } else {
+                                        "No active projects"
+                                    }
+                                })
+                                .text_size(px(12.5))
+                                .text_color(palette::text_muted()),
                             )
                             .child(
                                 button()
                                     .test_id("sidebar-empty-register-project")
-                                    .accessibility_label("Register a Project")
+                                    .accessibility_label(|| {
+                                        Some(SharedString::from(
+                                            if store::archived_project_ids().is_empty() {
+                                                "Register a Project"
+                                            } else {
+                                                "Archived projects"
+                                            },
+                                        ))
+                                    })
                                     .on_press(store::open_register_project)
                                     .py(px(7.0))
                                     .rounded(px(7.0))
@@ -776,10 +790,16 @@ fn sidebar() -> impl IntoElement {
                                     .hover(|s| s.bg(palette::subtle_surface_bg()))
                                     .active(|s| s.opacity(0.8))
                                     .child(
-                                        text("Register Project")
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette::accent_text()),
+                                        text(|| {
+                                            if store::archived_project_ids().is_empty() {
+                                                "Register Project"
+                                            } else {
+                                                "Archived projects"
+                                            }
+                                        })
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette::accent_text()),
                                     ),
                             )
                     },

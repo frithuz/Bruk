@@ -420,6 +420,7 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                         }
 
                         let settings = match settings_state.project_settings.get(project_name) {
+                            Some(settings) if settings.archived => return,
                             Some(settings) => settings.clone(),
                             None if !quiet && core.selected_project_name() == project_name => {
                                 settings_state.active_project_settings_clone(core)
@@ -780,6 +781,7 @@ fn launch_sync(job: SyncJob) {
         known,
     } = job;
     let project_name = key.project.clone();
+    let project_id = project.id;
     let source_id = key.source.clone();
     let from_settings = kind == SyncKind::TestAndSync;
     let quiet = kind == SyncKind::Check;
@@ -855,7 +857,10 @@ fn launch_sync(job: SyncJob) {
                         queues().update(|queues| {
                             project_settings().update(|settings_state| {
                                 queues.syncing.remove(&key);
-                                if core.pause.blocked() || core.demo_mode {
+                                if queues.discarded_syncs.remove(&key)
+                                    || core.pause.blocked()
+                                    || core.project_id_by_name(&project_name) != Some(project_id)
+                                {
                                     return;
                                 }
                                 // The picker can change while the request is in flight.
@@ -868,20 +873,18 @@ fn launch_sync(job: SyncJob) {
                                 // A run started from the workflow form can own work
                                 // without ever having reserved a queue card.
                                 let mut busy = BTreeSet::new();
-                                if let Some(id) = core.project_id_by_name(&project_name) {
-                                    let runs = crate::runs::view::run_views().with_untracked(|views| {
-                                        crate::runs::hold::held_runs().with_untracked(|held| {
-                                            crate::runs::project_runs::try_live_and_held_runs(core, views, held, id)
-                                        })
-                                    });
-                                    match runs {
-                                        Ok(runs) => busy.extend(runs.into_iter().filter_map(|run| run.work_key)),
-                                        Err(message) => {
-                                            status = "failed";
-                                            log::warn!(target: "bruk::work_queue", "work_queue.sync.failed project={project_name:?} source={} err=live_runs_unavailable", source_id.as_str().escape_debug());
-                                            shell.status_message = Some(message);
-                                            return;
-                                        }
+                                let runs = crate::runs::view::run_views().with_untracked(|views| {
+                                    crate::runs::hold::held_runs().with_untracked(|held| {
+                                        crate::runs::project_runs::try_live_and_held_runs(core, views, held, project_id)
+                                    })
+                                });
+                                match runs {
+                                    Ok(runs) => busy.extend(runs.into_iter().filter_map(|run| run.work_key)),
+                                    Err(message) => {
+                                        status = "failed";
+                                        log::warn!(target: "bruk::work_queue", "work_queue.sync.failed project={project_name:?} source={} err=live_runs_unavailable", source_id.as_str().escape_debug());
+                                        shell.status_message = Some(message);
+                                        return;
                                     }
                                 }
                                 let Some(SyncOutcome { updated, result, diffs }) = apply_listings(

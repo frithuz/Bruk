@@ -1,7 +1,8 @@
-//! What removing a project discards, and the subset safe to take out of Bruk.
+//! Putting a project aside, reviewing its records and permanently removing it.
 use super::{ProjectDatabase, ProjectId, RunExecutionState, StorageError};
 use factory_chat::ChatSessionStatus;
-use factory_types::current_unix_millis;
+use factory_config::ProjectSettings;
+use factory_types::{Project, current_unix_millis};
 use factory_workflow_runtime::audit::sha256;
 use factory_workflows::definitions::validate_identifier;
 use rusqlite::{Row, params};
@@ -37,6 +38,64 @@ struct History {
 }
 
 impl ProjectDatabase {
+    /// A damaged checkpoint still needs a decision. Include both sources even
+    /// when one part of a run hasn't been saved yet.
+    pub fn unfinished_project_runs(&self, id: ProjectId) -> Result<u32, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM (
+                 SELECT id FROM workflow_runs WHERE project_id=?1 AND status NOT IN (?2,?3,?4)
+                 UNION SELECT run_id FROM workflow_journals WHERE project_id=?1 AND terminal=0
+             )",
+            params![
+                id as i64,
+                serde_json::to_string(&RunExecutionState::Succeeded)?,
+                serde_json::to_string(&RunExecutionState::Failed)?,
+                serde_json::to_string(&RunExecutionState::Stopped)?,
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Check the registration and unfinished work again under the write lock.
+    /// Only the archive flag and the explicit decision about automatic starts
+    /// change. A project without a settings row gets its current defaults.
+    pub fn set_project_archived(
+        &self,
+        project: &Project,
+        current: &ProjectSettings,
+        archived: bool,
+        resume: bool,
+    ) -> Result<bool, StorageError> {
+        self.in_transaction(|| {
+            let id = project.id;
+            let matches: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM projects WHERE id=?1 AND name=?2 AND root_path=?3)",
+                params![id as i64, project.name, project.root_path.to_string_lossy()],
+                |row| row.get(0),
+            )?;
+            if !matches || (archived && self.unfinished_project_runs(id)? > 0) {
+                return Ok(false);
+            }
+            let mut settings = match self.load_project_settings(id)? {
+                Some(saved) => saved,
+                None if archived => current.clone(),
+                // Restoring requires a saved archive, never a new settings row.
+                None => return Ok(false),
+            };
+            if settings.archived == archived
+                || settings.auto_start_matching_work != current.auto_start_matching_work
+            {
+                return Ok(false);
+            }
+            settings.archived = archived;
+            if !archived && !resume {
+                settings.auto_start_matching_work = false;
+            }
+            self.save_project_settings(id, &settings)?;
+            Ok(true)
+        })
+    }
+
     /// Include archived chats, expired artifact entries and evidence that exists
     /// independently of a saved run. Never load a transcript or resolve a secret.
     pub fn project_removal_impact(
@@ -45,37 +104,30 @@ impl ProjectDatabase {
     ) -> Result<ProjectRemovalImpact, StorageError> {
         let pending_archives = self.pending_archive_count(Some(id))?;
         let audit_warning = self.audit_delivery_warning(Some(id))?;
+        let unfinished = self.unfinished_project_runs(id)?;
         Ok(self.conn.query_row(
             "WITH runs AS (
                  SELECT id FROM workflow_runs WHERE project_id=?1
                  UNION SELECT run_id FROM workflow_journals WHERE project_id=?1
-             ), unfinished AS (
-                 SELECT id FROM workflow_runs WHERE project_id=?1 AND status NOT IN (?2,?3,?4)
-                 UNION SELECT run_id FROM workflow_journals WHERE project_id=?1 AND terminal=0
              )
-             SELECT name, root_path, (SELECT count(*) FROM runs), (SELECT count(*) FROM unfinished),
+             SELECT name, root_path, (SELECT count(*) FROM runs),
                     (SELECT count(*) FROM chat_sessions WHERE project_id=?1),
                     (SELECT count(*) FROM workflow_artifacts WHERE project_id=?1),
                     (SELECT count(*) FROM secrets WHERE project_id=?1) +
                     (SELECT count(credential) FROM audit_preferences WHERE project_id=?1),
                     (SELECT count(*) FROM audit_events JOIN audit_runs USING(run_id) WHERE project_id=?1)
              FROM projects WHERE id=?1",
-            params![
-                id as i64,
-                serde_json::to_string(&RunExecutionState::Succeeded)?,
-                serde_json::to_string(&RunExecutionState::Failed)?,
-                serde_json::to_string(&RunExecutionState::Stopped)?,
-            ],
+            [id as i64],
             |row| Ok(ProjectRemovalImpact {
                 id,
                 name: row.get(0)?,
                 path: row.get(1)?,
                 runs: row.get(2)?,
-                unfinished: row.get(3)?,
-                chats: row.get(4)?,
-                artifacts: row.get(5)?,
-                credentials: row.get(6)?,
-                audit_records: row.get(7)?,
+                unfinished,
+                chats: row.get(3)?,
+                artifacts: row.get(4)?,
+                credentials: row.get(5)?,
+                audit_records: row.get(6)?,
                 pending_archives,
                 audit_warning,
             }),

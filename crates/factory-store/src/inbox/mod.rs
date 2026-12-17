@@ -813,6 +813,9 @@ pub fn inbox_open_selected_run() {
     let Some((project_name, workflow_name)) = target else {
         return;
     };
+    if crate::projects::redirect_archived_project(&project_name) {
+        return;
+    }
     batch(|| {
         core().update(|core| {
             shell().update(|shell| {

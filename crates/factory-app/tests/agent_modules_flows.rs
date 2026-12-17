@@ -7238,6 +7238,78 @@ fn completion_project() -> (TempDir, ProjectDatabase, u64) {
 }
 
 #[test]
+fn archiving_discards_in_flight_intake_and_only_new_checks_can_start_restored_work() {
+    use std::sync::mpsc;
+    let fake = Fake::ready();
+    let (request, requests) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(FakeIssuesModule {
+            on_list: Some(Arc::new(move |list| {
+                request.send(()).unwrap();
+                factory_store::wait_outside(|| lock(&gate).recv_timeout(WAIT)).unwrap();
+                Ok(list)
+            })),
+            ..FakeIssuesModule::new(false)
+        }),
+    ]);
+    let (temp, db, project) = completion_project();
+    let path = temp.path().join("factory.db");
+    let mut app = start_with_claude(path.clone());
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press("id:wq-header-sync").unwrap();
+    requests.recv_timeout(WAIT).unwrap();
+    app.press_key("mod+k").unwrap();
+    app.open_alert("id:palette-archive-project");
+    app.choose_alert("Archive Project");
+    let restore = "id:register-archived-project-1-restore";
+    app.open_alert(restore);
+    app.choose_alert("Restore and Resume");
+    app.wait_for("id:sidebar-work-queue-1").unwrap();
+    release.send(()).unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(fake.prompt_texts().is_empty());
+    assert!(db.list_all_workflow_runs().unwrap().is_empty());
+
+    // Only a fresh listing is eligible, and only once.
+    release.send(()).unwrap();
+    sync_intake(&mut app);
+    requests.recv_timeout(WAIT).unwrap();
+    wait_started_by_itself(&mut app, &path, &fake);
+    app.press("role:button[Register Project]").unwrap();
+    app.open_alert("id:register-tracked-project-1-archive");
+    app.choose_alert("Archive Project");
+    app.wait_for(restore).unwrap();
+    let queue = db.load_project_work_queue(project).unwrap().unwrap();
+    app.press_window_close("main").unwrap();
+    drop(app);
+
+    // This source has synced, so startup would normally check it immediately.
+    let mut app = start_with_db(path);
+    app.wait_until_idle().unwrap();
+    assert!(requests.try_recv().is_err());
+    app.press("role:button[Register Project]").unwrap();
+    app.open_alert(restore);
+    app.choose_alert("Restore");
+    app.wait_for("id:sidebar-work-queue-1").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(
+        !db.load_project_settings(project)
+            .unwrap()
+            .unwrap()
+            .auto_start_matching_work
+    );
+    assert_eq!(
+        queue.items,
+        db.load_project_work_queue(project).unwrap().unwrap().items
+    );
+    assert_eq!(db.list_all_workflow_runs().unwrap().len(), 1);
+    assert_eq!(fake.prompt_texts(), ["Review built"]);
+}
+
+#[test]
 fn intake_preview_only_reads_on_request_and_discards_late_results() {
     use std::sync::mpsc;
     let (requests, calls) = mpsc::channel();

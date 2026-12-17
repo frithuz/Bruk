@@ -243,6 +243,11 @@ states:
     launch(&mut app, 1);
     app.wait_for("Review required").unwrap();
     app.press("role:button[Register Project]").unwrap();
+    let archive = "id:register-tracked-project-1-archive";
+    let blocked = app.open_alert(archive);
+    assert!(blocked.message.unwrap().contains("active runs and chats"));
+    assert_eq!(blocked.buttons.len(), 1);
+    app.choose_alert("Close");
     let alert = app.open_alert(REMOVE);
     assert!(alert.message.unwrap().contains("Active runs: 1"));
     assert!(!alert.buttons.iter().any(|b| b.text == "Remove Project"));
@@ -254,6 +259,11 @@ states:
     app.press_key("mod+.").unwrap();
     let run = wait_for_run_saved(&mut app, 1, RunExecutionState::Paused);
     app.press("role:button[Register Project]").unwrap();
+    let blocked = app.open_alert(archive);
+    assert!(blocked.message.unwrap().contains("Run history"));
+    assert_eq!(blocked.buttons.len(), 1);
+    app.choose_alert("Close");
+    assert!(app.screen().matches("id:sidebar-project-1").unwrap());
     let alert = app.open_alert(REMOVE);
     let message = alert.message.unwrap();
     assert!(message.contains("Unfinished runs: 1"));

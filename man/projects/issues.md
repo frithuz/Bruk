@@ -207,7 +207,8 @@ Once a source has synced successfully, Bruk checks it in the background at launc
 at the interval set under **Check for new work every**, whichever project is open. Each source counts
 from the end of its own last sync or check, even one that failed. Background checks update the
 Work Queue and each source's status and can start matching work. They leave the status line
-alone. Bruk skips archived projects and sources whose modules are off.
+alone. Bruk skips [archived projects](README.md#archive-and-restore-a-project)
+and sources whose modules are off.
 
 ## Worked on and Done
 

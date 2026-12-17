@@ -2,7 +2,7 @@
 //! draws again only what reads that domain. [`AppState`] holds every domain's state at once: what
 //! Bruk builds as it opens a Bruk folder or switches Demo Mode, and installs in the signals.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use factory_config::{
 use factory_runner_api::Runner;
 use factory_secrets::{MemoryStore, SecretStore, profile_secret_store};
 use factory_storage::ProjectDatabase;
-use factory_types::{CommandPath, ProjectId};
+use factory_types::{CommandPath, Project, ProjectId};
 use factory_workflows::FactoryState;
 use nsh_core::prelude::*;
 
@@ -84,7 +84,9 @@ impl PathLookup {
 #[derive(Clone, Default)]
 pub(crate) struct Core {
     pub(crate) pause: crate::pause::ProfilePause,
+    /// Only active projects are eligible for selection, watches and new work.
     pub(crate) factory: FactoryState,
+    pub(crate) archived_projects: BTreeMap<ProjectId, Project>,
     pub(crate) db: Option<Arc<Mutex<ProjectDatabase>>>,
     pub(crate) db_path_display: String,
     pub(crate) home: Option<BrukHome>,

@@ -57,6 +57,50 @@ fn read_db<T>(
     read(&guard).map_err(|err| err.diagnostic())
 }
 
+/// Populate the Workflows page from the same saved summaries on launch and
+/// when a previously disconnected project comes back.
+fn load_workflow_history(
+    overviews: &mut BTreeMap<String, ProjectWorkflowsOverview>,
+    runs: &[WorkflowRunSummary],
+) {
+    for run in runs {
+        if let Some(overview) = overviews.get_mut(&run.project_name)
+            && let Some(entry) = overview.workflow_mut(&run.workflow_id)
+        {
+            let dot = RunOutcomeDot::of(run.status);
+            if entry.last_ten_runs.len() >= 10 {
+                entry.last_ten_runs.remove(0);
+            }
+            entry.last_ten_runs.push(dot);
+            entry.last_run_caption = format!("Run #{}", run.run_number);
+            entry.last_run_order = entry.last_run_order.min(run.run_number);
+            if entry.recent_runs.len() < 5 {
+                entry.recent_runs.push(WorkflowRecentRun {
+                    run_id: run.id.clone(),
+                    run_number: run.run_number,
+                    summary: run.summary.clone(),
+                    status: RecentRunStatus::of(run.status),
+                });
+            }
+        }
+    }
+}
+
+pub(crate) fn restore_workflow_history(
+    workflows: &mut Workflows,
+    db: &Mutex<ProjectDatabase>,
+    project: &Project,
+) {
+    match read_db(db, |db| {
+        db.list_workflow_run_summaries_for_project(project.id, usize::MAX, 0)
+    }) {
+        Ok(page) => load_workflow_history(&mut workflows.workflows_overviews, &page.runs),
+        Err(err) => {
+            log::error!(target: "bruk::storage", "db.load_project_runs_failed project_id={} err={err}", project.id)
+        }
+    }
+}
+
 impl AppState {
     pub(crate) fn from_launch(
         launch: Launch,
@@ -335,7 +379,7 @@ impl AppState {
         };
 
         let selected_provider_id = default_selected_provider_id(&preferences);
-        let active_view = landing_to_active_view(preferences.general.default_landing_view);
+        let mut active_view = landing_to_active_view(preferences.general.default_landing_view);
 
         let using_sample_projects = demo_mode && persisted_projects.is_empty();
         let projects = if using_sample_projects {
@@ -344,12 +388,7 @@ impl AppState {
             persisted_projects
         };
 
-        let factory = FactoryState::with_projects(projects);
-        let selected_project = factory.projects().first().map(|project| project.id);
-        let mut expanded_projects = BTreeSet::new();
-        if let Some(pid) = selected_project {
-            expanded_projects.insert(pid);
-        }
+        let mut archived_projects = BTreeMap::new();
 
         // Runs held before a step keep the work queue items they are for in progress (BRUK-105).
         let held = if demo_mode || using_sample_projects {
@@ -365,9 +404,26 @@ impl AppState {
         let mut unreadable_settings = BTreeSet::new();
         {
             let projects_span = factory_logging::boot_log::span("boot.store.load_projects_data");
-            for project in factory.projects() {
+            for project in &projects {
                 let path_str = project.root_path.display().to_string();
+                let project_span = factory_logging::boot_log::span("boot.store.project_load");
+                let t_settings = std::time::Instant::now();
+                let loaded_settings = db.as_ref().filter(|_| !using_sample_projects).and_then(|db| {
+                        read_db(db, |db| db.load_project_settings(project.id)).unwrap_or_else(|err| {
+                            log::error!(target: "bruk::storage", "db.load_project_settings_failed project_id={} err={err}", project.id);
+                            unreadable_settings.insert(project.id);
+                            None
+                        })
+                    });
+                let archived = loaded_settings.as_ref().is_some_and(|s| s.archived);
+                if archived {
+                    archived_projects.insert(project.id, project.clone());
+                }
                 if demo_mode {
+                    project_span.finish(format!("project_id={} demo_mode=true", project.id));
+                    if archived {
+                        continue;
+                    }
                     let settings = ProjectSettings::for_project(
                         &project.name,
                         &path_str,
@@ -382,15 +438,6 @@ impl AppState {
                     );
                     project_settings.insert(project.name.clone(), settings);
                 } else {
-                    let project_span = factory_logging::boot_log::span("boot.store.project_load");
-                    let t_settings = std::time::Instant::now();
-                    let loaded_settings = db.as_ref().and_then(|db| {
-                        read_db(db, |db| db.load_project_settings(project.id)).unwrap_or_else(|err| {
-                            log::error!(target: "bruk::storage", "db.load_project_settings_failed project_id={} err={err}", project.id);
-                            unreadable_settings.insert(project.id);
-                            None
-                        })
-                    });
                     let mut settings = loaded_settings.unwrap_or_else(|| {
                         ProjectSettings::empty(&project.name, &path_str, &project.default_branch)
                     });
@@ -398,8 +445,9 @@ impl AppState {
 
                     let t_git = std::time::Instant::now();
                     let mut probed_git = false;
-                    if (settings.git_remote.trim().is_empty()
-                        || settings.github_repo.trim().is_empty())
+                    if !settings.archived
+                        && (settings.git_remote.trim().is_empty()
+                            || settings.github_repo.trim().is_empty())
                         && {
                             probed_git = true;
                             true
@@ -430,8 +478,17 @@ impl AppState {
                     let t_catalog = std::time::Instant::now();
                     // The module host for this folder starts once it's loaded, and reads the
                     // catalogs again with its modules' definitions when they have some.
-                    let catalog = BrukCatalog::load_for_project(&project.root_path);
-                    sync_project_workflows_from_catalog(&mut settings, &catalog);
+                    // An archived checkout may be disconnected. Its definitions and
+                    // recent runs are loaded together when the project is restored.
+                    if !archived {
+                        let catalog = BrukCatalog::load_for_project(&project.root_path);
+                        sync_project_workflows_from_catalog(&mut settings, &catalog);
+                        workflows_overviews.insert(
+                            project.name.clone(),
+                            ProjectWorkflowsOverview::from_catalog(&project.name, &catalog),
+                        );
+                        catalogs.insert(project.name.clone(), catalog);
+                    }
                     let catalog_ms = t_catalog.elapsed().as_secs_f64() * 1000.0;
 
                     let t_queue = std::time::Instant::now();
@@ -495,11 +552,6 @@ impl AppState {
                     let queue_ms = t_queue.elapsed().as_secs_f64() * 1000.0;
 
                     work_queues.insert(project.name.clone(), queue);
-                    workflows_overviews.insert(
-                        project.name.clone(),
-                        ProjectWorkflowsOverview::from_catalog(&project.name, &catalog),
-                    );
-                    catalogs.insert(project.name.clone(), catalog);
                     project_settings.insert(project.name.clone(), settings);
                     project_span.finish(format!(
                         "project_id={} settings_ms={settings_ms:.1} git_remote_ms={git_remote_ms:.1} git_probed={probed_git} catalog_ms={catalog_ms:.1} queue_ms={queue_ms:.1}",
@@ -507,10 +559,22 @@ impl AppState {
                     ));
                 }
             }
-            projects_span.finish(format!(
-                "projects={} demo_mode={demo_mode}",
-                factory.projects().len()
-            ));
+            projects_span.finish(format!("projects={} demo_mode={demo_mode}", projects.len()));
+        }
+
+        let factory = FactoryState::with_projects(
+            projects
+                .into_iter()
+                .filter(|project| !archived_projects.contains_key(&project.id))
+                .collect(),
+        );
+        let selected_project = factory.projects().first().map(|project| project.id);
+        let expanded_projects = selected_project.into_iter().collect();
+        if selected_project.is_none()
+            && !archived_projects.is_empty()
+            && active_view == ActiveView::Workspace
+        {
+            active_view = ActiveView::RegisterProject;
         }
 
         let work_queue_selected_issue = selected_project
@@ -581,6 +645,7 @@ impl AppState {
                     .iter()
                     .map(PersistedWorkflowRun::to_summary)
                     .collect();
+                load_workflow_history(&mut workflows_overviews, &summaries);
                 let requests = db.as_ref().and_then(|db| read_db(db, ProjectDatabase::dashboard_requests)
                     .inspect_err(|err| log::error!(target:"bruk::storage","db.dashboard_requests_failed err={err}")).ok()).unwrap_or_default();
                 DashboardDataset::from_records(&summaries, &chat_usage, &requests, &merges)
@@ -589,7 +654,7 @@ impl AppState {
             let mut active_key = (String::new(), String::new());
             for run in &persisted_runs {
                 let key = (run.project_name.clone(), run.workflow_name.clone());
-                if active_key.0.is_empty() {
+                if active_key.0.is_empty() && !archived_projects.contains_key(&run.project_id) {
                     active_key = key.clone();
                 }
                 // Capture the same persisted run's ID as its view, so an
@@ -602,25 +667,6 @@ impl AppState {
                     view.work_key = run.work_key.clone();
                     view
                 });
-                if let Some(overview) = workflows_overviews.get_mut(&run.project_name)
-                    && let Some(entry) = overview.workflow_mut(&run.workflow_id)
-                {
-                    let dot = RunOutcomeDot::of(run.status);
-                    if entry.last_ten_runs.len() >= 10 {
-                        entry.last_ten_runs.remove(0);
-                    }
-                    entry.last_ten_runs.push(dot);
-                    entry.last_run_caption = format!("Run #{}", run.run_number);
-                    entry.last_run_order = entry.last_run_order.min(run.run_number);
-                    if entry.recent_runs.len() < 5 {
-                        entry.recent_runs.push(WorkflowRecentRun {
-                            run_id: run.id.clone(),
-                            run_number: run.run_number,
-                            summary: run.summary.clone(),
-                            status: RecentRunStatus::of(run.status),
-                        });
-                    }
-                }
             }
             (
                 dashboard,
@@ -673,6 +719,7 @@ impl AppState {
             core: Core {
                 pause: crate::pause::ProfilePause::load(db.as_ref()),
                 factory,
+                archived_projects,
                 db,
                 db_path_display,
                 home,
@@ -749,6 +796,7 @@ impl AppState {
                 work_queue_inspector_visible: true,
                 work_queue_unmatched_expanded: false,
                 syncing: BTreeSet::new(),
+                discarded_syncs: BTreeSet::new(),
             },
             dashboard: Dashboard {
                 dashboard_dataset,

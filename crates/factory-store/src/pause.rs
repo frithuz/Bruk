@@ -40,6 +40,12 @@ pub(crate) struct ProfilePause {
 }
 
 impl ProfilePause {
+    pub(crate) fn will_resume_chat(&self, id: &str) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|scope| scope.turns.contains_key(id) || scope.followups.contains_key(id))
+    }
+
     pub(crate) fn confirmed(&self) -> bool {
         !self.draining && self.error.is_none() && self.scope.as_ref().is_some_and(|s| s.confirmed)
     }

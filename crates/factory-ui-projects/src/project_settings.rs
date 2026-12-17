@@ -1347,15 +1347,15 @@ fn general_tab() -> impl IntoElement {
                         grouped_card("Project status")
                             .child(card_divider())
                             .child(setting_row(
-                                if settings.archived {
-                                    "Project is archived"
-                                } else {
-                                    "Archive project"
-                                },
-                                "Archived projects stop automatic intake and stay read-only in run history.",
+                                "Archive project",
+                                "Hide this project and pause automatic intake. Restore it on Register Project.",
                                 button()
                                     .test_id("ps-general-archive")
-                                    .on_press(store::toggle_project_archived)
+                                    .on_press(|| {
+                                        if let Some(id) = store::selected_project_id() {
+                                            factory_ui_common::confirmation::review_project_archive(id, false);
+                                        }
+                                    })
                                     .px(px(12.0))
                                     .py(px(5.5))
                                     .rounded(px(7.0))
@@ -1365,18 +1365,10 @@ fn general_tab() -> impl IntoElement {
                                     .hover(|s| s.bg(palette::subtle_surface_bg()))
                                     .active(|s| s.opacity(0.8))
                                     .child(
-                                        text(if settings.archived {
-                                            "Restore Project"
-                                        } else {
-                                            "Archive Project..."
-                                        })
+                                        text("Archive Project…")
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if settings.archived {
-                                            palette::text_primary()
-                                        } else {
-                                            palette::destructive_text()
-                                        }),
+                                        .text_color(palette::text_primary()),
                                     ),
                             )),
                     )

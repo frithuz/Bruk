@@ -1286,6 +1286,9 @@ pub fn open_held_run(run_id: &str) {
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
         return;
     };
+    if crate::projects::redirect_archived_project(&run.saved.project_name) {
+        return;
+    }
     let key = (
         run.saved.project_name.clone(),
         run.saved.workflow_name.clone(),

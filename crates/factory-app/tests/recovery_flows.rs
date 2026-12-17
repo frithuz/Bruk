@@ -779,6 +779,11 @@ fn project_removal_warns_before_discarding_an_interrupted_run() {
     let pending = db.unfinished_workflow_runs().unwrap();
     assert_eq!(pending.len(), 1);
     app.press("role:button[Register Project]").unwrap();
+    let blocked = app.open_alert("id:register-tracked-project-1-archive");
+    assert!(blocked.message.unwrap().contains("interrupted runs"));
+    assert_eq!(blocked.buttons.len(), 1);
+    app.choose_alert("Close");
+    assert!(app.screen().matches("id:sidebar-project-1").unwrap());
     let remove = "id:register-tracked-project-1-actions >> role:button[Remove]";
     let message = app.open_alert(remove).message.unwrap();
     assert!(message.contains("Unfinished runs: 1"));

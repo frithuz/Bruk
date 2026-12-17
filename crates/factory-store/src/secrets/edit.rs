@@ -307,9 +307,9 @@ fn save(
         return;
     }
     record.expires_on = expires;
-    let project = record
-        .project_id()
-        .and_then(|pid| core().with_untracked(|c| c.factory.project(pid).map(|p| p.name.clone())));
+    let project = record.project_id().and_then(|pid| {
+        core().with_untracked(|c| c.registered_project(pid).map(|p| p.name.clone()))
+    });
     if creating != matches!(input.0, Input::Create(_, _)) && !matches!(input.0, Input::Link(_)) {
         error("Check the selected item and store before saving.");
         return;
@@ -500,9 +500,9 @@ fn edit_metadata(id: &str, edit: impl FnOnce(&mut SecretRecord) -> Option<String
     let Some(message) = edit(&mut record) else {
         return;
     };
-    let project = record
-        .project_id()
-        .and_then(|pid| core().with_untracked(|c| c.factory.project(pid).map(|p| p.name.clone())));
+    let project = record.project_id().and_then(|pid| {
+        core().with_untracked(|c| c.registered_project(pid).map(|p| p.name.clone()))
+    });
     submit(
         format!("update:{id}"),
         id.to_owned(),

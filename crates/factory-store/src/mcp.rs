@@ -69,6 +69,9 @@ pub fn open_project_mcp_file() {
 pub fn apply_mcp_fix(project_name: Option<&str>, fix: &factory_config::mcp::McpFix) {
     use factory_config::mcp::McpFix;
     if let Some(name) = project_name {
+        if crate::projects::redirect_archived_project(name) {
+            return;
+        }
         core().update(|s| {
             if let Some(project) = s.factory.projects().iter().find(|p| p.name == name) {
                 s.selected_project = Some(project.id);

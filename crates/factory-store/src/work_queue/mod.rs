@@ -36,6 +36,9 @@ pub(crate) struct Queues {
     pub(crate) work_queue_unmatched_expanded: bool,
     /// Manual syncs, tests and periodic checks share one slot per project source.
     pub(crate) syncing: BTreeSet<SyncKey>,
+    /// A listing started before archiving cannot launch work, even if
+    /// the user restores the project before the source replies.
+    pub(crate) discarded_syncs: BTreeSet<SyncKey>,
 }
 
 /// The signal that holds [`Queues`]: what reads it draws again when it changes, and only then.
@@ -56,7 +59,10 @@ impl Queues {
         let Some(project) = settings.project_settings.get(project_name) else {
             return Vec::new();
         };
-        if core.pause.blocked() || core.demo_mode || !project.starts_matching_work_automatically() {
+        if core.pause.blocked()
+            || core.project_id_by_name(project_name).is_none()
+            || !project.starts_matching_work_automatically()
+        {
             return Vec::new();
         }
         let Some(queue) = self.work_queues.get_mut(project_name) else {

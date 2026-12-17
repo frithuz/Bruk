@@ -559,6 +559,9 @@ pub fn var_resolves_to_inherited_app_secret(var_name: &str) -> bool {
 /// Dispatches a `SecretFix` action from Inbox items or inline run/chat banners.
 pub fn apply_secret_fix(project_name: Option<&str>, fix: &SecretFix) {
     if let Some(name) = project_name {
+        if crate::projects::redirect_archived_project(name) {
+            return;
+        }
         core().update(|s| {
             if let Some(project) = s.factory.projects().iter().find(|p| p.name == name) {
                 s.selected_project = Some(project.id);
@@ -598,6 +601,12 @@ pub fn apply_secret_fix(project_name: Option<&str>, fix: &SecretFix) {
                     .and_then(|r| r.project_id())
             });
             if let Some(pid) = scope_project {
+                if let Some(name) =
+                    core().with_untracked(|c| c.archived_projects.get(&pid).map(|p| p.name.clone()))
+                {
+                    crate::projects::redirect_archived_project(&name);
+                    return;
+                }
                 core().update(|s| s.selected_project = Some(pid));
                 open_project_settings_tab(ProjectSettingsTab::Environment);
             } else {

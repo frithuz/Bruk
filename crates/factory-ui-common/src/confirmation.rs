@@ -1,8 +1,43 @@
-//! System alerts for decisions with one destructive action. More detailed
+//! System alerts for decisions. More detailed
 //! decisions, for example resetting Bruk, use an in-app dialog.
 
 use nsh_base::{AlertDialogOptions, alert_dialog};
 use nsh_core::prelude::*;
+
+/// Project Settings and Register Project share the same review and safeguards.
+pub fn review_project_archive(id: factory_types::ProjectId, restoring: bool) {
+    let review = match factory_store::ProjectArchive::review(id, restoring) {
+        Ok(review) => review,
+        Err(message) => {
+            let title = if restoring {
+                "Cannot restore project"
+            } else {
+                "Cannot archive project"
+            };
+            return blocked(title, message);
+        }
+    };
+    let mut alert = alert_dialog()
+        .title(review.title())
+        .description(review.description())
+        .cancel("cancel", "Cancel")
+        .action(
+            "confirm",
+            if restoring {
+                "Restore"
+            } else {
+                "Archive Project"
+            },
+        );
+    if review.can_resume() {
+        alert = alert.action("resume", "Restore and Resume");
+    }
+    show(alert, move |action| match action {
+        "confirm" => review.confirm(false),
+        "resume" => review.confirm(true),
+        _ => {}
+    });
+}
 
 /// Only an explicit destructive response proceeds. Cancel comes first so
 /// platforms that default to the first button have a safe default.

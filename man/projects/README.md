@@ -46,10 +46,37 @@ Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
 - [Resetting Bruk](resetting.md): starting over as on a new install, what that deletes, and what
   stays.
 
+## Archive and restore a project
+
+To put a project aside, choose **Project › Archive Project…**. You can also
+choose **Archive Project** on **Register Project**
+(the **+** beside Projects) or in **Project Settings › General**. Finish or
+stop active runs and chats first. Check the **Inbox** for pending decisions and
+**Run history** for [paused, held or interrupted runs](../workflows/held-runs.md).
+Bruk leaves the project in the sidebar until you resolve them.
+
+Archiving takes the project out of the sidebar and **File › Open Recent**.
+It pauses source checks and automatic starts. Your checkout stays where it is.
+Bruk keeps the work queue, settings, runs, chats, artifact references and
+credential bindings. The usual access and retention rules still apply.
+The Dashboard still counts the project's usage.
+
+Open **Register Project › Archived projects** and choose **Restore** to reopen
+the same project. If the checkout is missing, reconnect its drive or move the
+original checkout back to the path shown, then try **Restore** again. You
+don't need to register it again.
+
+Scheduled [source checks](issues.md) can resume. **Restore** leaves automatic
+starts off. If they were on when you archived the project, **Restore and
+Resume** turns them back on too. Matching work can then start at the next
+check. You can also turn on **Start matching work automatically** later in
+**Project Settings › Issues & intake**.
+
 ## Remove a project
 
-On **Register Project**, choose **Remove** beside a tracked project. Check the
-name and path in the confirmation. The repository and its files stay there,
+On **Register Project**, choose **Remove** beside a tracked project or
+**Remove Permanently…** beside an archived one. Check the name and path
+in the confirmation. The repository and its files stay there,
 even if Bruk cloned it. **Cancel** or Escape keeps the project and its records.
 
 Bruk shows how many saved runs, chats, artifact versions, project credentials
