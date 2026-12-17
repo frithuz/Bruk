@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Registration {
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::provider::read_descriptor"
+    )]
+    pub secret_provider: Option<factory_module_api::secret_provider::ProviderDescriptor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact_exporter: Option<factory_module_api::artifact::Contribution>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,7 +98,17 @@ impl Registration {
     ) -> Result<(), crate::RpcError> {
         let c = &manifest.contributions;
         let verify = selected.features.iter().any(|f| f == crate::VERIFY);
-        if self.artifact_exporter != c.artifact_exporter
+        if self.secret_provider != c.secret_provider
+            || self.secret_provider.as_ref().is_some_and(|decl| {
+                decl.validate().is_err()
+                    || manifest.api_version < factory_module_api::ApiVersion::new(0, 11)
+                    || selected.api_version < factory_module_api::ApiVersion::new(0, 11)
+                    || !selected
+                        .features
+                        .iter()
+                        .any(|f| f == crate::provider::FEATURE)
+            })
+            || self.artifact_exporter != c.artifact_exporter
             || self.artifact_exporter.is_some_and(|decl| {
                 decl.version != factory_module_api::artifact::VERSION
                     || !manifest.grants(factory_module_api::CapabilityRequest::ArtifactExport)

@@ -64,6 +64,17 @@
       "required": ["protocol", "manifest"],
       "allOf": [{
         "if": {"properties": {"manifest": {"type": "object", "required": ["contributions"],
+          "properties": {"contributions": {"type": "object", "required": ["secret_provider"]}}
+        }}},
+        "then": {
+          "required": ["features", "required_features"],
+          "properties": {
+            "features": {"type": "array", "contains": {"const": "secret.provider.v1"}},
+            "required_features": {"type": "array", "contains": {"const": "secret.provider.v1"}}
+          }
+        }
+      }, {
+        "if": {"properties": {"manifest": {"type": "object", "required": ["contributions"],
           "properties": {"contributions": {"type": "object", "required": ["exporter"],
             "properties": {"exporter": {"type": "object", "required": ["logs"]}}
           }}
@@ -126,6 +137,7 @@
     "initResult": {
       "type": "object",
       "properties": {
+        "secret_provider": {"$ref": "manifest.schema.json#/$defs/secretProvider"},
         "artifact_exporter": {"$ref": "manifest.schema.json#/$defs/artifactExporter"},
         "exporter": {"$ref": "manifest.schema.json#/$defs/exporter"},
         "settings_pane": {"type": "boolean"},
@@ -396,6 +408,102 @@
         }}
       }
     },
+    "secretId": {"type": "string", "pattern": "^[a-zA-Z0-9_.:-]{1,256}$"},
+    "secretText": {"type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^[^\u0000-\u001f\u007f-\u009f]*$"},
+    "secretValue": {"type": "string", "minLength": 1, "maxLength": 65536, "pattern": "^[^\u0000]*$"},
+    "secretError": {"enum": ["locked", "sign_in_required", "denied", "missing", "unavailable", "unknown_outcome", "unsupported", "cancelled", "timeout", "invalid"]},
+    "secretStore": {
+      "type": "object", "required": ["id", "label", "operations", "search"], "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/secretId"}, "label": {"$ref": "#/$defs/secretText"},
+        "operations": {"$ref": "manifest.schema.json#/$defs/secretOperations"}, "search": {"type": "boolean"},
+        "error": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/secretError"}]}
+      }
+    },
+    "secretCandidate": {
+      "type": "object", "required": ["reference", "item_id", "label", "field"], "additionalProperties": false,
+      "properties": {
+        "reference": {"$ref": "#/$defs/secretText"}, "label": {"$ref": "#/$defs/secretText"},
+        "item_id": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/secretText"}]},
+        "field": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/secretText"}]}
+      }
+    },
+    "secretRead": {
+      "type": "array", "minItems": 1, "maxItems": 256, "uniqueItems": true,
+      "items": {
+        "type": "object", "required": ["id", "reference"], "additionalProperties": false,
+        "properties": {"id": {"$ref": "#/$defs/secretId"}, "reference": {"$ref": "#/$defs/secretText"}}
+      }
+    },
+    "secretFind": {
+      "type": "object", "required": ["query", "exact"], "additionalProperties": false,
+      "properties": {"query": {"$ref": "#/$defs/secretText"}, "exact": {"type": "boolean"},
+        "cursor": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/secretText"}]}}
+    },
+    "secretCreate": {
+      "type": "object", "required": ["operation_id", "item_key", "label", "value"], "additionalProperties": false,
+      "properties": {"operation_id": {"$ref": "#/$defs/secretId"}, "item_key": {"$ref": "#/$defs/secretId"},
+        "label": {"$ref": "#/$defs/secretText"}, "value": {"$ref": "#/$defs/secretValue"}}
+    },
+    "secretReplace": {
+      "type": "object", "required": ["operation_id", "reference", "value"], "additionalProperties": false,
+      "properties": {"operation_id": {"$ref": "#/$defs/secretId"}, "reference": {"$ref": "#/$defs/secretText"},
+        "value": {"$ref": "#/$defs/secretValue"}}
+    },
+    "secretDelete": {
+      "type": "object", "required": ["operation_id", "item_id"], "additionalProperties": false,
+      "properties": {"operation_id": {"$ref": "#/$defs/secretId"}, "item_id": {"$ref": "#/$defs/secretText"}}
+    },
+    "secretStatus": {
+      "type": "object", "required": ["operation_id", "kind"], "additionalProperties": false,
+      "properties": {"operation_id": {"$ref": "#/$defs/secretId"}, "kind": {"enum": ["create", "replace", "delete"]}}
+    },
+    "secretOutcome": {
+      "oneOf": [
+        {"enum": ["succeeded", "failed", "pending", "unknown"]},
+        {"type": "object", "required": ["created"], "additionalProperties": false,
+          "properties": {"created": {"$ref": "#/$defs/secretCandidate"}}}
+      ]
+    },
+    "secretReadResult": {
+      "type": "object", "required": ["id", "result"], "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/secretId"},
+        "result": {"type": "object", "oneOf": [
+          {"required": ["Ok"], "properties": {"Ok": {"$ref": "#/$defs/secretValue"}}, "additionalProperties": false},
+          {"required": ["Err"], "properties": {"Err": {"$ref": "#/$defs/secretError"}}, "additionalProperties": false}
+        ]}
+      }
+    },
+    "secretPage": {
+      "type": "object", "required": ["candidates", "next_cursor"], "additionalProperties": false,
+      "properties": {
+        "candidates": {"type": "array", "maxItems": 50, "uniqueItems": true, "items": {"$ref": "#/$defs/secretCandidate"}},
+        "next_cursor": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/secretText"}]}
+      }
+    },
+    "secretReply": {
+      "type": "object", "required": ["result"], "additionalProperties": false,
+      "properties": {
+        "store": {"$ref": "#/$defs/secretId"}, "operation": {"$ref": "#/$defs/secretStatus"},
+        "result": {"type": "object", "oneOf": [
+          {"required": ["Ok"], "additionalProperties": false, "properties": {"Ok": {"anyOf": [
+            {"type": "null"}, {"$ref": "#/$defs/secretOutcome"}, {"$ref": "#/$defs/secretCandidate"},
+            {"$ref": "#/$defs/secretPage"},
+            {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/secretStore"}},
+            {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "#/$defs/secretReadResult"}}
+          ]}}},
+          {"required": ["Err"], "properties": {"Err": {"$ref": "#/$defs/secretError"}}, "additionalProperties": false}
+        ]}
+      }
+    },
+    "secretCall": {
+      "type": "object", "required": ["interaction", "timeout_ms"], "additionalProperties": false,
+      "properties": {
+        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 120000},
+        "interaction": {"const": "non_interactive"}, "store": {"$ref": "#/$defs/secretId"}, "request": {}
+      }
+    },
     "artifactUuid": {"type": "string", "pattern": "^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$"},
     "artifactDestination": {
       "type": "object", "additionalProperties": false, "required": ["id", "label"],
@@ -442,6 +550,25 @@
     "contribution": {
       "type": "object",
       "oneOf": [
+        {"properties": {"method": {"const": "secret.stores"}, "params": {"$ref": "#/$defs/secretCall", "type": "object", "maxProperties": 2}}},
+        {"properties": {"method": {"const": "secret.read"},
+          "params": {"$ref": "#/$defs/secretCall", "type": "object", "required": ["store", "request"],
+            "properties": {"request": {"$ref": "#/$defs/secretRead"}}}}},
+        {"properties": {"method": {"const": "secret.find"},
+          "params": {"$ref": "#/$defs/secretCall", "type": "object", "required": ["store", "request"],
+            "properties": {"request": {"$ref": "#/$defs/secretFind"}}}}},
+        {"properties": {"method": {"const": "secret.create"},
+          "params": {"$ref": "#/$defs/secretCall", "type": "object", "required": ["store", "request"],
+            "properties": {"request": {"$ref": "#/$defs/secretCreate"}}}}},
+        {"properties": {"method": {"const": "secret.replace"},
+          "params": {"$ref": "#/$defs/secretCall", "type": "object", "required": ["store", "request"],
+            "properties": {"request": {"$ref": "#/$defs/secretReplace"}}}}},
+        {"properties": {"method": {"const": "secret.delete"},
+          "params": {"$ref": "#/$defs/secretCall", "type": "object", "required": ["store", "request"],
+            "properties": {"request": {"$ref": "#/$defs/secretDelete"}}}}},
+        {"properties": {"method": {"const": "secret.status"},
+          "params": {"$ref": "#/$defs/secretCall", "type": "object", "required": ["store", "request"],
+            "properties": {"request": {"$ref": "#/$defs/secretStatus"}}}}},
         {"properties": {"method": {"const": "artifact.destination"}, "params": {"type": "object", "maxProperties": 0}}},
         {"properties": {"method": {"const": "artifact.export"},
           "params": {"type": "object", "required": ["delivery"], "additionalProperties": false, "properties": {

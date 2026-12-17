@@ -24,6 +24,38 @@ function checkStep(step, label) {
     throw new Failure(`${label}: specify either an exact result or an integer error code`);
   }
   if ("result" in step) {
+    if (step.method.startsWith("secret.")) {
+      schema("secretReply", step.result, label);
+      const { store, request } = step.params;
+      const op = step.method.split(".")[1];
+      const operation = op === "status" ? request
+        : ["create", "replace", "delete"].includes(op) ? { kind: op, operation_id: request.operation_id } : undefined;
+      if (store !== step.result.store || !isDeepStrictEqual(step.result.operation, operation)) {
+        throw new Failure(`${label}: echo the original store and operation`);
+      }
+      if ("Ok" in step.result.result) {
+        const value = step.result.result.Ok;
+        if (op === "stores" || op === "read") {
+          if (!Array.isArray(value)) throw new Failure(`${label}: expect a list`);
+          const ids = new Set();
+          for (const row of value) {
+            schema(op === "stores" ? "secretStore" : "secretReadResult", row, label);
+            if (ids.has(row.id)) throw new Failure(`${label}: duplicate ID`);
+            ids.add(row.id);
+          }
+          if (op === "read" && (ids.size !== request.length || request.some(r => !ids.delete(r.id)))) {
+            throw new Failure(`${label}: expect exactly one result per request ID`);
+          }
+        } else if (op === "find") schema("secretPage", value, label);
+        else if (op === "create") schema("secretCandidate", value, label);
+        else if (op === "status") {
+          schema("secretOutcome", value, label);
+          if (request.kind === "create" ? value === "succeeded" : value.created) {
+            throw new Failure(`${label}: return a created item only for a successful create`);
+          }
+        } else if (value !== null) throw new Failure(`${label}: expect a null mutation result`);
+      }
+    }
     if (step.method === "artifact.export") {
       schema("artifactOutcome", step.result, label);
       if (step.result.receipt && !step.params.reader) throw new Failure(`${label}: inventory has no content receipt`);
@@ -93,6 +125,8 @@ function checkStep(step, label) {
 function registered({ method, params }, registration) {
   const has = list => list?.some(item => item.id === params.id);
   switch (method.split(".")[0]) {
+    case "secret":
+      return registration.secret_provider?.operations.includes(method.split(".")[1]);
     case "artifact":
       return registration.artifact_exporter &&
         ((!params.reader && method !== "artifact.restore") || registration.artifact_exporter.contents) &&

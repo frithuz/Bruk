@@ -33,6 +33,14 @@
   "allOf": [{
     "if": {
       "required": ["contributions"],
+      "properties": {"contributions": {"type": "object", "required": ["secret_provider"]}}
+    },
+    "then": {"properties": {"api_version": {"type": "object", "properties": {
+      "major": {"const": 0}, "minor": {"type": "integer", "minimum": 11}
+    }}}}
+  }, {
+    "if": {
+      "required": ["contributions"],
       "properties": {"contributions": {"type": "object", "required": ["exporter"],
         "properties": {"exporter": {"type": "object", "properties": {"version": {"const": 2}}}}
       }}
@@ -73,6 +81,20 @@
         "light": {"$ref": "#/$defs/themeColors"},
         "dark": {"$ref": "#/$defs/themeColors"}
       }
+    },
+    "secretOperations": {
+      "type": "array", "uniqueItems": true,
+      "items": {"enum": ["stores", "read", "find", "create", "replace", "delete", "status"]},
+      "contains": {"const": "read"}
+    },
+    "secretProvider": {
+      "type": "object", "required": ["version", "operations", "stable_item_ids"], "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1}, "stable_item_ids": {"type": "boolean"},
+        "operations": {"$ref": "#/$defs/secretOperations", "type": "array", "contains": {"const": "stores"}}
+      },
+      "if": {"properties": {"operations": {"type": "array", "contains": {"const": "delete"}}}},
+      "then": {"properties": {"stable_item_ids": {"const": true}}}
     },
     "artifactCapability": {"type": "object", "properties": {"kind": {"const": "artifact_export"}}},
     "artifactExporter": {
@@ -158,6 +180,7 @@
       "properties": {
         "agent_providers": {"$ref": "#/$defs/ids"},
         "themes": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/theme"}},
+        "secret_provider": {"$ref": "#/$defs/secretProvider"},
         "artifact_exporter": {"$ref": "#/$defs/artifactExporter"},
         "exporter": {"$ref": "#/$defs/exporter"},
         "settings_pane": {"type": "boolean"},

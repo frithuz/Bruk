@@ -15,7 +15,7 @@
       "type": "object",
       "properties": {
         "id": {
-          "not": {"enum": ["external", "bruk.claude", "bruk.codex", "bruk.antigravity", "bruk.github", "bruk.itsaplan", "bruk.openrouter"]}
+          "not": {"enum": ["external", "bruk.keychain", "bruk.claude", "bruk.codex", "bruk.antigravity", "bruk.github", "bruk.itsaplan", "bruk.openrouter"]}
         }
       }
     }

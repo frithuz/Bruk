@@ -1,1 +1,1 @@
-{"jsonrpc":"2.0","id":1,"method":"module.hello","params":{"protocol":{"major":1,"minor":0},"api_version":{"major":0,"minor":10},"features":["operation.verify","telemetry.export.v1","telemetry.export.v2","artifact.export.v1"]}}
+{"jsonrpc":"2.0","id":1,"method":"module.hello","params":{"protocol":{"major":1,"minor":0},"api_version":{"major":0,"minor":11},"features":["operation.verify","secret.provider.v1","telemetry.export.v1","telemetry.export.v2","artifact.export.v1"]}}

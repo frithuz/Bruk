@@ -8,6 +8,7 @@ function declaration({ protocol, features = [], required_features = [], manifest
     settings_pane: false, agent_providers: [], step_types: [], issue_sources: [],
     ...manifest.contributions,
   };
+  if (contributions.secret_provider) contributions.secret_provider = normalized(contributions.secret_provider);
   if (contributions.exporter) contributions.exporter = { links: false, ...contributions.exporter };
   for (const [kind, defaults] of Object.entries({
     commands: { description: "", keywords: [], shortcut: null, when: null },
@@ -63,7 +64,15 @@ function select(pkg, offer) {
   return init;
 }
 
+function normalized(provider) {
+  return provider && { ...provider, operations: [...provider.operations].sort() };
+}
+
 function registration(result, declared, features) {
+  if (!isDeepStrictEqual(normalized(result.secret_provider), declared.secret_provider) ||
+      (result.secret_provider && !features.includes("secret.provider.v1"))) {
+    throw new Failure("module.init: negotiate secret.provider.v1 and register the declared operations");
+  }
   schema("initResult", result, "module.init");
   for (const field of ["settings_pane", "commands", "views"]) {
     const expected = field === "settings_pane" ? declared[field] : declared[field].length > 0;

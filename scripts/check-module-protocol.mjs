@@ -142,3 +142,26 @@ for (const entrypoint of ["", "/bin/notes", "../notes", "bin/../notes", "bin//no
 for (const id of ["external", "bruk.github", "bad/id"]) {
   check("reserved or invalid id", validatePackage, { ...notes, manifest: { ...notes.manifest, id } }, false);
 }
+
+const secretReply = ajv.getSchema(`${schema.$id}#/$defs/secretReply`);
+const secretFeature = ["secret.provider.v1"];
+for (const operations of [["stores", "read", "find"], ["stores", "read", "create"], ["stores", "read", "create", "status"]]) {
+  const secret_provider = { version: 1, operations, stable_item_ids: false };
+  const manifest = { ...notes.manifest, api_version: { major: 0, minor: 11 }, contributions: { secret_provider } };
+  const pkg = { ...notes, manifest, features: secretFeature, required_features: secretFeature };
+  check("vault", validatePackage, pkg);
+  check("provider registration", registration, { secret_provider });
+  for (const key of ["features", "required_features"]) check("missing feature", validatePackage, { ...pkg, [key]: [] }, false);
+  for (const change of [{version: 2}, {operations: ["read"]}, {operations: [...operations, "delete"]}, {operations: [...operations, "read"]}]) {
+    check("unsupported declaration", registration, { secret_provider: { ...secret_provider, ...change } }, false);
+  }
+}
+for (const line of read("examples/secret-provider.ndjson").split("\n")) {
+  const frame = JSON.parse(line);
+  check("provider frame", rpc, frame);
+  if (frame.result) check("provider reply", secretReply, frame.result);
+  if (frame.method === "secret.status") {
+    frame.params.request.value = "dev";
+    check("mutation in status", rpc, frame, false);
+  }
+}

@@ -3,6 +3,7 @@
 
 mod callbacks;
 mod frame;
+pub mod provider;
 mod registration;
 mod transport;
 mod verification;
@@ -43,6 +44,7 @@ impl Default for Offer {
             api_version: API_VERSION,
             features: vec![
                 VERIFY.into(),
+                provider::FEATURE.into(),
                 factory_module_api::exporter::FEATURE.into(),
                 factory_module_api::exporter::LOGS_FEATURE.into(),
                 factory_module_api::artifact::FEATURE.into(),
@@ -103,6 +105,9 @@ fn checked_manifest<'de, D: serde::Deserializer<'de>>(
     {
         return Err(D::Error::custom("invalid artifact exporter declaration"));
     }
+    if let Some(decl) = raw.pointer("/contributions/secret_provider") {
+        provider::descriptor(decl).map_err(D::Error::custom)?;
+    }
     let manifest = ModuleManifest::deserialize(&raw).map_err(D::Error::custom)?;
     if let Some(requests) = raw.get("capabilities").and_then(|v| v.as_array()) {
         for (request, capability) in requests.iter().zip(&manifest.capabilities) {
@@ -156,6 +161,22 @@ impl Offer {
             .filter(|f| module.features.contains(f))
             .cloned()
             .collect();
+        for list in [&module.features, &module.required_features, &self.features] {
+            let mut seen = std::collections::BTreeSet::new();
+            if list.iter().any(|f| f.trim().is_empty() || !seen.insert(f)) {
+                return Err(Incompatible::Feature);
+            }
+        }
+        if let Some(decl) = &module.manifest.contributions.secret_provider
+            && (decl.validate().is_err()
+                || module.manifest.api_version < ApiVersion::new(0, 11)
+                || !module
+                    .required_features
+                    .iter()
+                    .any(|f| f == provider::FEATURE))
+        {
+            return Err(Incompatible::Feature);
+        }
         if let Some(decl) = module.manifest.contributions.exporter
             && decl.supports_logs()
             && (module.manifest.api_version < ApiVersion::new(0, 8)

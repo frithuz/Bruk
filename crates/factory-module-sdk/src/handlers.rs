@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use crate::Reply;
 
 pub(crate) struct Handlers {
+    provider: Option<factory_module_protocol::provider::Handler>,
     artifacts: Option<artifacts::Handler>,
     exporter: Option<(
         factory_module_api::exporter::Contribution,
@@ -68,6 +69,7 @@ impl Handlers {
             _ => return Err(RpcError::invalid()),
         };
         let mut handlers = Self {
+            provider: factory_module_protocol::provider::Handler::collect(module, selected)?,
             artifacts: artifacts::Handler::collect(module, selected)?,
             exporter,
             sessions: sessions::Sessions::default(),
@@ -107,6 +109,7 @@ impl Handlers {
             }
         }
         let registration = Registration {
+            secret_provider: handlers.provider.as_ref().map(|h| h.descriptor().clone()),
             artifact_exporter: handlers.artifacts.as_ref().map(|h| h.decl),
             exporter: handlers.exporter.as_ref().map(|p| p.0),
             agent_providers,
@@ -186,6 +189,11 @@ impl Handlers {
             || SettingsMap::deserialize(&params["values"]).map_err(|_| RpcError::invalid());
         let views = || self.views.as_ref().ok_or_else(RpcError::unknown);
         match method {
+            _ if method.starts_with("secret.") => self
+                .provider
+                .as_ref()
+                .ok_or_else(RpcError::unknown)?
+                .dispatch(method, params, cancel),
             _ if method.starts_with("artifact.") => self
                 .artifacts
                 .as_ref()
