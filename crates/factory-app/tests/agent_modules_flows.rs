@@ -4274,7 +4274,10 @@ fn antigravity_chats_stream_live_context_and_token_use() {
 
 /// A module with a settings pane: which of Bruk's secrets it posts with, a region, a data center
 /// from a long list, and a button that shows what the module reads back from its saved settings.
-struct WebhookModule;
+#[derive(Clone, Default)]
+struct WebhookModule {
+    pause_login: Option<(CancelToken, CancelToken)>,
+}
 
 impl Module for WebhookModule {
     fn manifest(&self) -> ModuleManifest {
@@ -4289,13 +4292,11 @@ impl Module for WebhookModule {
     }
 
     fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
-        Some(Arc::new(WebhookSettings))
+        Some(Arc::new(self.clone()))
     }
 }
 
-struct WebhookSettings;
-
-impl ModuleSettingsHandler for WebhookSettings {
+impl ModuleSettingsHandler for WebhookModule {
     fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
         let saved = ctx.settings().load(SettingsScope::Global)?;
         let region = saved
@@ -4385,6 +4386,13 @@ impl ModuleSettingsHandler for WebhookSettings {
         values: &SettingsMap,
         input: factory_module_api::secret::SecretString,
     ) -> Result<SettingActionOutcome, ModuleError> {
+        if input.expose() == "synthetic-slow"
+            && let Some((started, release)) = &self.pause_login
+        {
+            started.cancel();
+            factory_store::wait_outside(|| assert!(release.wait_timeout(WAIT)));
+            return Ok(SettingActionOutcome::RefreshSchema);
+        }
         if action_id != "login" || values["region"] != "us" || input.expose() != "synthetic-320" {
             return Err(ModuleError::other(format!("Bad token {}", input.expose())));
         }
@@ -4435,7 +4443,7 @@ fn the_settings_sidebar_scrolls_independently_to_contributed_pages() {
             .with_settings_pane()
         }
         fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
-            Some(Arc::new(WebhookSettings))
+            Some(Arc::new(WebhookModule::default()))
         }
     }
     let _modules = with_modules(
@@ -4471,9 +4479,13 @@ fn the_settings_sidebar_scrolls_independently_to_contributed_pages() {
 
 #[test]
 fn private_inputs_clear_on_cancel_account_switch_dismissal_and_failure() {
+    let started = CancelToken::new();
+    let release = CancelToken::new();
     let _modules = with_modules(vec![
         Arc::new(FakeModule(Fake::ready())),
-        Arc::new(WebhookModule),
+        Arc::new(WebhookModule {
+            pause_login: Some((started.clone(), release.clone())),
+        }),
     ]);
     let temp = TempDir::new().unwrap();
     let db = temp.path().join("factory.db");
@@ -4500,6 +4512,15 @@ fn private_inputs_clear_on_cancel_account_switch_dismissal_and_failure() {
     app.press(webhook).unwrap();
     app.wait_for_within(field, WAIT).unwrap();
     assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
+    app.type_text(field, "synthetic-slow").unwrap();
+    app.press(login).unwrap();
+    wait_until(&mut app, "login started", || started.is_cancelled());
+    app.press("id:prefs-module-row-test-claude").unwrap();
+    app.press(webhook).unwrap();
+    release.cancel();
+    app.wait_for_within(field, WAIT).unwrap();
+    assert!(!app.screen().shows("Connect webhook: done."));
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
     app.type_text(field, "synthetic-rejected").unwrap();
     app.press(login).unwrap();
     app.wait_for_within("id:prefs-module-acme-webhook-error", WAIT)
@@ -4523,7 +4544,7 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
     let fake = Fake::ready();
     let _modules = with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
-        Arc::new(WebhookModule),
+        Arc::new(WebhookModule::default()),
     ]);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -4566,7 +4587,12 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
     let list = "role:tablist[Loaded modules]";
     assert_eq!(
         app.screen().count(&format!("{list} >> role:tab")).unwrap(),
-        2
+        3
+    );
+    assert!(
+        app.screen()
+            .matches("id:prefs-module-row-bruk-keychain")
+            .unwrap()
     );
     let first = "id:prefs-module-row-test-claude";
     let webhook = "id:prefs-module-row-acme-webhook";
@@ -4710,7 +4736,7 @@ fn a_long_pop_up_narrows_its_choices_to_what_is_typed() {
     let fake = Fake::ready();
     let _modules = with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
-        Arc::new(WebhookModule),
+        Arc::new(WebhookModule::default()),
     ]);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");

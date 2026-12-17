@@ -90,6 +90,9 @@ impl ModulesPage {
 /// A module's settings pane, and its switch.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModulePane {
+    // A reopened pane or a new account invalidates old buttons and action replies,
+    // even if the settings and selected module match again when the reply arrives.
+    generation: u64,
     pub schema: Option<SettingsSchema>,
     /// What is saved (defaults not filled in).
     pub values: SettingsMap,
@@ -431,7 +434,10 @@ fn load_module_pane(module: &ModuleInfo) {
     let Ok(host) = host() else {
         return;
     };
-    update_pane(&id, |pane| pane.loading = true);
+    update_pane(&id, |pane| {
+        pane.generation += 1;
+        pane.loading = true;
+    });
     let module = id.clone();
     let current = pane_is_current(&host, &id);
     run_in_background(
@@ -522,6 +528,7 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
         return;
     }
     update_pane(module, |pane| {
+        pane.generation += 1;
         pane.switching = true;
         pane.error = None;
         pane.feedback = None;
@@ -603,6 +610,7 @@ pub fn set_module_setting(module: &str, field_id: &str, change: crate::SettingCh
     let previous = pane.values.clone();
     update_pane(module, |pane| {
         pane.problems.retain(|problem| problem.field != field_id);
+        pane.generation += 1;
         pane.values = values.clone();
         pane.error = None;
         pane.feedback = None;
@@ -651,6 +659,16 @@ pub fn set_module_setting(module: &str, field_id: &str, change: crate::SettingCh
     );
 }
 
+fn showing_settings(id: &str) -> bool {
+    crate::preferences::preferences_open()
+        && match crate::preferences::preferences_module() {
+            Some(module) => module == id,
+            None => {
+                crate::preferences::preferences_tab() == factory_config::PreferencesTab::Modules
+            }
+        }
+}
+
 impl ModulePane {
     /// Pin this button to the profile, process and saved account it was drawn for.
     pub fn submission(&self, module: &str) -> impl Fn(&str, Option<SecretString>) + Clone + use<> {
@@ -660,6 +678,7 @@ impl ModulePane {
         move |action, input| {
             let page = page_untracked();
             if current.as_ref().is_some_and(|valid| valid())
+                && showing_settings(&id)
                 && page
                     .selected_module()
                     .is_some_and(|m| m.manifest.id.as_str() == id)
@@ -736,8 +755,11 @@ fn run_action(module: &str, action_id: &str, input: Option<SecretString>) {
                 return;
             }
             let page = page_untracked();
+            let latest = page.pane(&module);
             if sensitive
-                && (page.pane(&module).values != pane.values
+                && (!showing_settings(&module)
+                    || latest.generation != pane.generation
+                    || latest.values != pane.values
                     || page
                         .selected_module()
                         .is_none_or(|m| m.manifest.id.as_str() != module))
