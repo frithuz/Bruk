@@ -404,6 +404,8 @@ fn execute(
         events,
         live,
         batch: vec![],
+        after_commit: vec![],
+        waiting_reviews: Default::default(),
         running: BTreeMap::new(),
         started,
         start_ms,

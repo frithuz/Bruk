@@ -335,11 +335,14 @@ fn kpi_row(snap: &DashboardSnapshot) -> impl IntoElement {
             snap.work_items_delta_text.clone(),
         ))
         .child(view().w(px(1.0)).bg(palette::divider_color()))
-        .child(metric(
-            "Pull requests merged",
-            snap.prs_merged.to_string(),
-            snap.prs_delta_text.clone(),
-        ))
+        .child(
+            metric(
+                "Pull requests merged",
+                snap.merge_coverage.display(snap.prs_merged),
+                snap.prs_delta_text.clone(),
+            )
+            .test_id("dashboard-merges"),
+        )
         .child(view().w(px(1.0)).bg(palette::divider_color()))
         .child(metric("Runs", snap.total_runs.to_string(), runs_sub));
 
@@ -382,7 +385,7 @@ fn metric_group() -> View {
         .py(px(15.0))
 }
 
-fn metric(label: &'static str, value: String, subtitle: String) -> impl IntoElement {
+fn metric(label: &'static str, value: String, subtitle: String) -> View {
     view()
         .accessible(true)
         .label(format!("{label}, {value}, {subtitle}"))
@@ -1034,6 +1037,11 @@ fn projects_worked_on_card(
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
         )
+        .child(
+            text("PRs merged counts confirmed merges among synced pull requests. A + marks a partial count. A dash means the count is unavailable.")
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        )
 }
 
 fn table_col_header(label: impl IntoReactive<SharedString>) -> Text {
@@ -1080,7 +1088,11 @@ fn activity_data(rows: &[ProjectActivityRow]) -> DataTableRows {
             "work-items",
             rows.iter().map(|row| f64::from(row.work_items_processed)),
         )
-        .numbers("prs", rows.iter().map(|row| f64::from(row.prs_merged)))
+        .texts(
+            "prs",
+            rows.iter()
+                .map(|row| row.merge_coverage.display(row.prs_merged)),
+        )
         .numbers("runs", rows.iter().map(|row| f64::from(row.runs)))
         .numbers("chats", rows.iter().map(|row| f64::from(row.chats)))
         .texts(
@@ -1257,15 +1269,17 @@ fn high_token_run_item(run: &HighTokenRun) -> impl IntoElement {
 
 fn wait_time_card(snap: &DashboardSnapshot) -> impl IntoElement {
     let wait = &snap.wait_metrics;
-    let median_display = if wait.requests_answered == 0 {
-        "—".to_owned()
-    } else {
-        format_wait_minutes(wait.median_answer_minutes)
+    let duration = |count, minutes| match (count, minutes) {
+        (0, _) => "—".to_owned(),
+        (_, 0) => "<1 min".to_owned(),
+        _ => format_wait_minutes(minutes),
     };
-    let longest_display = if wait.requests_answered == 0 {
-        "—".to_owned()
-    } else {
-        format_wait_minutes(wait.longest_wait_minutes)
+    let median_display = duration(wait.measured_answers, wait.median_answer_minutes);
+    let longest_display = duration(wait.measured_waits, wait.longest_wait_minutes);
+    let total_display = match (wait.measured_waits, wait.total_waiting_tenths_hours) {
+        (0, _) => "—".to_owned(),
+        (_, 0) => "<0.1 h".to_owned(),
+        (_, total) => format_tenths_hours(total),
     };
 
     card()
@@ -1293,12 +1307,13 @@ fn wait_time_card(snap: &DashboardSnapshot) -> impl IntoElement {
                 .child(wait_stat("longest", longest_display, "Longest wait"))
                 .child(wait_stat(
                     "total",
-                    format_tenths_hours(wait.total_waiting_tenths_hours),
+                    total_display,
                     "Agent time spent waiting",
                 )),
         )
         .child(
             text(wait.summary_sentence())
+                .test_id("dashboard-request-summary")
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
         )
@@ -1338,10 +1353,12 @@ fn wait_stat(key: &str, value: String, label: &'static str) -> impl IntoElement 
 fn worth_a_look_card(snap: &DashboardSnapshot) -> impl IntoElement {
     let mut items = view().gap(px(8.0));
     if snap.insights.is_empty() {
-        let empty_msg = if snap.has_activity() {
-            "Everything looks healthy for this selection."
+        let empty_msg = if snap.failed_runs > 0 {
+            "Some runs failed in this selection."
+        } else if snap.total_runs > 0 {
+            "No failed runs recorded for this selection."
         } else {
-            "No insights yet. Suggestions will appear here as workflows run."
+            "No runs recorded for this selection."
         };
         items = items.child(
             text(empty_msg)
@@ -1371,9 +1388,8 @@ fn worth_a_look_card(snap: &DashboardSnapshot) -> impl IntoElement {
         .child(items)
 }
 
-fn insight_row(insight: &DashboardInsight) -> impl IntoElement {
-    view()
-        .accessible(true)
+fn insight_row(insight: &DashboardInsight) -> AnyElement {
+    let row = view()
         .flex_row()
         .items_start()
         .gap(px(10.0))
@@ -1402,7 +1418,25 @@ fn insight_row(insight: &DashboardInsight) -> impl IntoElement {
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
-        )
+        );
+    if let Some(id) = &insight.run_id {
+        let id = id.clone();
+        button()
+            .test_id(&format!("dashboard-open-run-{id}"))
+            .accessibility_label(format!(
+                "Open run in {} · {}",
+                insight.project_name.as_deref().unwrap_or_default(),
+                insight.headline
+            ))
+            .items_stretch()
+            .rounded(px(9.0))
+            .hover(|s| s.opacity(0.8))
+            .child(row)
+            .on_press(move || store::open_workflow_run_by_id(&id))
+            .into_element()
+    } else {
+        row.accessible(true).into_element()
+    }
 }
 
 pub fn project_dot(color: ProjectColor) -> impl IntoElement {

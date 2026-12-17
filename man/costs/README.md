@@ -77,11 +77,24 @@ you, and suggestions under **Worth a look**. The footnote under the providers sa
 out the costs agents worked out at API rates themselves, which are marked ~."
 
 The Dashboard shows one week (Monday to Sunday) or one month at a time by the local calendar,
-back to the first recorded run or chat: a run counts in the period it started in, and a chat turn
-in the one it was recorded in. Filtered to one project, the billed cost, working time, providers
-and what the costs cover are that project's own.
+back to the earliest recorded activity. A run counts in the period it started in and a chat turn
+in the one it was recorded in. Select a project to see its own totals and waiting times. Under
+**Worth a look**, select a failed or stopped run to open it.
 
 **Work items processed** counts each issue or pull request with at least one successful run in
 the selected period. Repeated successes and later failures leave the count at one. Items with
 the same number count separately across projects, sources and kinds. Closing an item in the
 tracker has no effect on the count. The **Runs** card includes all runs, including ad hoc runs.
+
+**Pull requests merged** counts pull requests Bruk has synced and the tracker has confirmed
+as merged, using the merge date. Opening a pull request, closing it without merging or finishing
+a workflow leaves the count unchanged. If two projects track the same repository and pull request,
+it appears in both rows and counts once in the workspace total. A `+` marks a partial count.
+A dash means Bruk lacks enough sync history to give a count.
+
+Each workflow review, permission prompt or round of questions counts once in the period when
+Bruk asked, whether you answer in Inbox or in the run. Answering next week updates this week's
+figures. The median includes answered requests only. The longest wait and total time waiting
+also include requests that timed out. Requests still waiting or withdrawn count as unanswered
+and contribute no duration. Bruk flags incomplete history and shows a dash for a waiting time
+it can't measure.

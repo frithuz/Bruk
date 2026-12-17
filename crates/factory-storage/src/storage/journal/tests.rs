@@ -525,11 +525,15 @@ fn audit_offline_parallel_hold_reopen_and_stop_keep_the_original_answer() {
             json!({"output":"SECRET output"}),
         ))
         .unwrap();
+    let key = gate.gate_id().unwrap();
+    let events = [
+        json!({"kind":"approval_requested","step_index":1,"gate_id":key}).to_string(),
+        json!({"kind":"run_finished"}).to_string(),
+    ];
     journal
-        .commit(&session, &host, Phase::Paused, &store, &[])
+        .commit(&session, &host, Phase::Paused, &store, &events)
         .unwrap();
     assert!(store.observe("run", &late).is_err());
-    let key = gate.gate_id().unwrap();
     let answer = GateAnswer::Approve {
         note: Some("SECRET review".into()),
     };
@@ -541,6 +545,13 @@ fn audit_offline_parallel_hold_reopen_and_stop_keep_the_original_answer() {
         .find(|e| e["action"] == "gate.answer")
         .unwrap();
     assert_eq!(decision["fields"]["choice"], "approve");
+    let history = store.db.lock().unwrap().dashboard_requests().unwrap();
+    let request = &history.runs[&(project, "run".into())].requests
+        [&(crate::InboxRequestKind::Review, key.clone())];
+    assert_eq!(
+        request.resolution.unwrap().1,
+        decision["time_ms"].as_i64().unwrap()
+    );
     drop(store);
     let db = ProjectDatabase::open(&path).unwrap();
     let mut resumed = db.workflow_journal(project, "run").unwrap().unwrap();

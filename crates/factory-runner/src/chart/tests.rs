@@ -85,6 +85,8 @@ fn controlled(
         events,
         live: &live,
         batch: vec![],
+        after_commit: vec![],
+        waiting_reviews: Default::default(),
         running: Default::default(),
         started: Instant::now(),
         start_ms: 0,

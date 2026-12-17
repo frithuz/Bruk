@@ -7927,6 +7927,54 @@ states:
 }
 
 #[test]
+fn dashboard_opens_the_failed_run_instead_of_reporting_an_all_clear() {
+    use factory_core::{ProjectDatabase, RunExecutionState};
+    let temp = TempDir::new().unwrap();
+    let db = temp.path().join("factory.db");
+    let repo = temp.path().join("build");
+    let workflows = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("check.yaml"),
+        r#"id: check
+meta: {bruk: {name: Check build}}
+initial: Check
+states:
+  Check:
+    invoke: {id: check, src: bruk.fail, input: {message: Missing file}}
+"#,
+    )
+    .unwrap();
+    ProjectDatabase::open(&db)
+        .unwrap()
+        .register_project("build", &repo, "main", "")
+        .unwrap();
+    let mut app = start_with_db(db.clone());
+    run_workflow_from_its_page(
+        &mut app,
+        "check",
+        "Check build",
+        "Failed 'Check build': Missing file",
+    );
+    let id = wait_for_run_saved(&mut app, 1, RunExecutionState::Failed);
+    app.press("id:sidebar-dashboard-btn").unwrap();
+    app.wait_for("0 succeeded · 1 failed").unwrap();
+    assert!(
+        !app.screen()
+            .shows("Everything looks healthy for this selection.")
+    );
+    assert!(app.screen().shows("Check build #1 failed"));
+    assert!(app.screen().shows("No PR sync history"));
+    assert!(
+        app.screen()
+            .shows("No workflow requests recorded in this period.")
+    );
+    app.press(&format!("id:dashboard-open-run-{id}")).unwrap();
+    app.wait_for("Run #1").unwrap();
+    assert!(app.screen().shows("Check build"));
+}
+
+#[test]
 fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_sqlite() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -7969,6 +8017,8 @@ states:
 
     // Runner executes the shell step and pauses on the Approval Gate, posting to Inbox.
     app.wait_for("Review required").unwrap();
+    app.press("id:sidebar-dashboard-btn").unwrap();
+    app.wait_for("1 unanswered").unwrap();
     app.press("id:sidebar-inbox-btn").unwrap();
     app.wait_for("Final approval").unwrap();
     app.wait_for("Please approve the real run").unwrap();
@@ -7986,6 +8036,11 @@ states:
     assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
     // Its view, gate and all, can be rebuilt from the events saved as it went (BRUK-165).
     assert_view_rebuilds_from_history(&mut app, &db_path, &runs[0]);
+    app.press("id:sidebar-dashboard-btn").unwrap();
+    app.wait_for("1 request answered · 1 review").unwrap();
+    drop(app);
+    let mut reopened = start_with_db(db_path);
+    reopened.wait_for("1 request answered · 1 review").unwrap();
 }
 
 /// Starting a run with Run… opens its run view in place of the page it was started from, form
@@ -8135,12 +8190,18 @@ states:
     app.wait_for("Approve the release").unwrap();
     app.wait_for("Needs approval \u{b7} step 3 of 3").unwrap();
 
+    app.press("id:sidebar-dashboard-btn").unwrap();
+    app.wait_for("1 request answered · 1 review · 1 unanswered")
+        .unwrap();
+
     // The Inbox offers the second gate only.
     app.press("id:sidebar-inbox-btn").unwrap();
     app.wait_for("Second approval").unwrap();
     assert!(!app.screen().shows("First approval"));
     app.press("id:inbox-approve-review").unwrap();
     app.wait_for("Completed 'Two Gates' (3 steps)").unwrap();
+    app.press("id:sidebar-dashboard-btn").unwrap();
+    app.wait_for("2 requests answered · 2 reviews").unwrap();
 
     let runs = factory_core::ProjectDatabase::open(&db_path)
         .unwrap()

@@ -1752,7 +1752,19 @@ fn start_machine(
                     }
                 });
                 } else {
-                    // Every other event changes the run's view alone.
+                    let request_changed = match &event {
+                        RunnerEvent::QuestionsRequested { .. } | RunnerEvent::AnswersSaved { .. }
+                        | RunnerEvent::PermissionRequested { .. } | RunnerEvent::PermissionSettled { .. }
+                        | RunnerEvent::ApprovalRequested { .. } => true,
+                        RunnerEvent::StepFinished { step_index, .. } => run_views().with_untracked(|views| {
+                            views.live_view(&run_key, &run_id).and_then(|view| view.steps.get(*step_index))
+                                .is_some_and(|step| step.gate_id.is_some())
+                        }),
+                        _ => false,
+                    };
+                    if request_changed {
+                        crate::dashboard::refresh_dashboard();
+                    }
                     run_views().update(|s| {
                         let view = s.apply_run_event(&run_key, &run_id, &event);
                         if matches!(event,RunnerEvent::StepStarted { .. }) {

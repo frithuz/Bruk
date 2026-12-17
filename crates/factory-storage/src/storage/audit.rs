@@ -33,6 +33,14 @@ pub(super) fn valid_record(signed: &str, id: &str, seq: u64) -> bool {
     Record::verified(signed, id, seq).is_some()
 }
 
+pub(super) fn gate_answer_time(signed: &str, run: &str, seq: u64, gate: &str) -> Option<i64> {
+    let (event, _) = Record::verified(signed, run, seq)?;
+    (event.action == "gate.answer"
+        && event.outcome == "confirmed"
+        && event.fields.get("gate_id")? == gate)
+        .then_some(event.time_ms)
+}
+
 impl ProjectDatabase {
     pub(super) fn keep_audit_records(&self) -> Result<(), StorageError> {
         self.conn.execute_batch(

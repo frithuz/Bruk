@@ -414,11 +414,17 @@ fn review_hands_off_by_label_and_only_the_trackers_finish_the_work() {
     check(Done, WorkedOn, 3);
 
     pulls[0]["state"] = json!("closed");
-    pulls[0]["merged_at"] = json!(yesterday());
+    assert!(queue().merge_history().confirmed.is_empty());
+    pulls[0]["merged_at"] = json!(chrono::Utc::now().to_rfc3339());
     fs::write(root.join("merged.json"), pulls.to_string()).unwrap();
     fs::remove_file(pull).unwrap();
-    fixture.start().wait_until_idle().unwrap();
-    check(Done, Done, 3);
+    {
+        let mut app = fixture.start();
+        app.wait_until_idle().unwrap();
+        check(Done, Done, 3);
+        app.press("id:sidebar-dashboard-btn").unwrap();
+        app.wait_for("id:dashboard-merges >> text:1").unwrap();
+    }
 
     fs::write(root.join("offline"), "").unwrap();
     lock(&fixture.plan.issues).push(listed(14, 2, None));

@@ -522,6 +522,10 @@ impl AppState {
             .and_then(|project| workflows_overviews.get(&project.name))
             .and_then(ProjectWorkflowsOverview::default_selected_id);
 
+        let merges = work_queues
+            .iter()
+            .map(|(name, queue)| (name.clone(), queue.merge_history()))
+            .collect();
         let mut workflow_run_slots = BTreeMap::new();
         let (
             dashboard_dataset,
@@ -577,7 +581,9 @@ impl AppState {
                     .iter()
                     .map(PersistedWorkflowRun::to_summary)
                     .collect();
-                DashboardDataset::from_usage(&summaries, &chat_usage)
+                let requests = db.as_ref().and_then(|db| read_db(db, ProjectDatabase::dashboard_requests)
+                    .inspect_err(|err| log::error!(target:"bruk::storage","db.dashboard_requests_failed err={err}")).ok()).unwrap_or_default();
+                DashboardDataset::from_records(&summaries, &chat_usage, &requests, &merges)
             };
             let mut runs_detail = BTreeMap::new();
             let mut active_key = (String::new(), String::new());
@@ -745,6 +751,7 @@ impl AppState {
             },
             dashboard: Dashboard {
                 dashboard_dataset,
+                merges,
                 dashboard_granularity: DashboardGranularity::Week,
                 dashboard_period_offset: 0,
                 dashboard_project_filter: None,

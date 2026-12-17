@@ -380,6 +380,9 @@ impl RecoveryEvents for Logs {
 
 impl Driver<'_> {
     pub(super) fn committed(&mut self) {
+        for event in self.after_commit.drain(..) {
+            let _ = self.live.send(event);
+        }
         if let Some(logs) = &mut self.logs {
             logs.committed(&mut self.session, self.journal.revision());
         }

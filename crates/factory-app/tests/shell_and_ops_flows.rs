@@ -4,6 +4,8 @@
 //! `machines_flows.rs`.
 
 mod common;
+#[path = "shell_and_ops_flows/dashboard.rs"]
+mod dashboard;
 
 use factory_flags::Flag;
 use tempfile::TempDir;

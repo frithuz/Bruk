@@ -455,6 +455,7 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                             }
                             if let Some(queue) = queues.work_queues.get_mut(project_name) {
                                 queue.begin_source_sync(&key.source);
+                                crate::dashboard::sync_merges(core, project_name, queue);
                                 queues.persist_work_queue_by_name(core, project_name);
                             }
                             fail(shell, settings_state, "source_unavailable", why);
@@ -591,7 +592,10 @@ fn apply_listings<'a>(
             for (listing, result) in results {
                 if current.contains(&listing) {
                     match result {
-                        Ok(verified) => {
+                        Ok(mut verified) => {
+                            if !verified.errors.is_empty() {
+                                verified.listing.list.complete = false;
+                            }
                             errors.extend(verified.errors);
                             lists.push((listing.kind, verified.listing));
                         }
@@ -903,6 +907,9 @@ fn launch_sync(job: SyncJob) {
                                 // Even a failed listing invalidates the previous check.
                                 if updated || result.is_err() {
                                     queues.persist_work_queue_by_name(core, &project_name);
+                                    if let Some(queue) = queues.work_queues.get(&project_name) {
+                                        crate::dashboard::sync_merges(core, &project_name, queue);
+                                    }
                                 }
                                 match result {
                                     Ok(summary) => {

@@ -315,6 +315,68 @@ impl IntakeWinner {
     }
 }
 
+/// The pull requests the tracker has confirmed merged, by target repository and number.
+/// Completion rules, queue stages and workflow outcomes are independent of this history.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeHistory {
+    /// Whether the last pull request listing for each source was complete.
+    sources: BTreeMap<ProjectSourceId, bool>,
+    /// Tracker timestamps in Unix seconds.
+    pub confirmed: BTreeMap<String, BTreeMap<u32, i64>>,
+}
+
+impl MergeHistory {
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+    }
+
+    pub fn complete(&self) -> bool {
+        !self.is_empty() && self.sources.values().all(|complete| *complete)
+    }
+
+    fn observe(&mut self, issue: &Issue, source_label: &str) -> bool {
+        let Some(state) = issue.tracker_state.as_ref() else {
+            return false;
+        };
+        if issue.pull_request.is_none() || issue.number == 0 || is_ad_hoc_number(issue.number) {
+            return false;
+        }
+        if state.id != "merged" {
+            return matches!(state.id.as_str(), "open" | "closed");
+        }
+        let Some(at) = issue
+            .completed_at
+            .as_deref()
+            .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+            .filter(|at| at.timestamp() > 0)
+        else {
+            return false;
+        };
+        // Take the repository from the PR itself when possible. A project's last
+        // queue label can belong to an entirely different tracker.
+        let url = issue
+            .url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+        let repository = url
+            .rsplit_once("/pull/")
+            .filter(|(_, number)| number.parse::<u32>() == Ok(issue.number))
+            .and_then(|(repo, _)| crate::parse_github_repo_slug(repo))
+            .or_else(|| crate::normalize_github_repo_slug(source_label).ok());
+        let Some(repository) = repository else {
+            return false;
+        };
+        self.confirmed
+            .entry(repository.to_ascii_lowercase())
+            .or_default()
+            .entry(issue.number)
+            .or_insert(at.timestamp());
+        true
+    }
+}
+
 /// Complete work queue state for one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectWorkQueue {
@@ -333,6 +395,9 @@ pub struct ProjectWorkQueue {
     #[serde(default)]
     issue_labels: BTreeMap<WorkKey, Vec<String>>,
     issue_snapshots: BTreeMap<WorkKey, Issue>,
+    /// Preserve confirmations even when an intake or its discovery window changes.
+    #[serde(default, skip_serializing_if = "MergeHistory::is_empty")]
+    merges: MergeHistory,
     /// Winner at the latest listing, including provider-only matches
     /// that cannot be reconstructed from the issue snapshot at run start.
     intake_winners: BTreeMap<WorkKey, IntakeWinner>,
@@ -470,6 +535,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            merges: MergeHistory::default(),
             intake_winners: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
@@ -740,6 +806,7 @@ impl ProjectWorkQueue {
             next_run_number: 45,
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            merges: MergeHistory::default(),
             intake_winners: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
@@ -892,6 +959,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            merges: MergeHistory::default(),
             intake_winners: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
@@ -997,6 +1065,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            merges: MergeHistory::default(),
             intake_winners: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
@@ -1064,6 +1133,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            merges: MergeHistory::default(),
             intake_winners: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
@@ -1190,6 +1260,20 @@ impl ProjectWorkQueue {
 
     pub fn snapshot(&self, key: &WorkKey) -> Option<&Issue> {
         self.issue_snapshots.get(key)
+    }
+
+    /// Older queues retained individual PR snapshots without listing coverage.
+    pub fn merge_history(&self) -> MergeHistory {
+        let mut history = self.merges.clone();
+        for (key, issue) in &self.issue_snapshots {
+            if key.kind == WorkKind::PullRequest
+                && !self.merges.sources.contains_key(&key.source_id)
+            {
+                history.sources.insert(key.source_id.clone(), false);
+                history.observe(issue, "");
+            }
+        }
+        history
     }
 
     /// Default issue selected when opening the queue.
@@ -1373,6 +1457,9 @@ impl ProjectWorkQueue {
     /// Reserve the source for a fresh check before any other worker can
     /// finish and start work from this project.
     pub fn begin_source_sync(&mut self, source: &ProjectSourceId) -> BTreeSet<WorkKey> {
+        if let Some(complete) = self.merges.sources.get_mut(source) {
+            *complete = false;
+        }
         self.verified_work.retain(|key| &key.source_id != source);
         self.tracked_keys(source)
     }
@@ -1616,6 +1703,16 @@ impl ProjectWorkQueue {
                 ready_count: 0,
                 unmatched_count: 0,
             };
+        }
+        if kind == WorkKind::PullRequest {
+            if !self.merges.sources.contains_key(source_id) {
+                self.merges = self.merge_history();
+            }
+            let mut complete = list.complete;
+            for issue in &list.issues {
+                complete &= self.merges.observe(issue, &list.source_label);
+            }
+            self.merges.sources.insert(source_id.clone(), complete);
         }
         let tracker = tracker_name.trim();
         if !tracker.is_empty() {
@@ -4341,6 +4438,58 @@ mod tests {
         let before = queue.items.clone();
         sync_from_plan(&mut queue, Vec::new(), true);
         assert_eq!(queue.items, before);
+    }
+
+    #[test]
+    fn a_merge_needs_a_repository_and_a_date_and_survives_discovery_changes() {
+        use factory_module_api::issues::{PullRequest, TrackerState};
+        let mut queue = completing_queue();
+        let source = ProjectSourceId::new("team:repo");
+        let kind = WorkKind::PullRequest;
+        let merged = Issue::new(5, "Review", "https://github.com/Acme/App/pull/5")
+            .with_pull_request(PullRequest::new(
+                "fix",
+                "main",
+                "abc",
+                false,
+                "refs/pull/5/head",
+            ))
+            .with_tracker_state(TrackerState::new("merged", "Merged", true));
+        queue.apply_issue_list(
+            &source,
+            kind,
+            "GitHub",
+            &snapshot(vec![merged.clone()], true),
+        );
+        assert!(!queue.merge_history().complete());
+        assert!(queue.merge_history().confirmed.is_empty());
+
+        let dated = completed(merged);
+        queue.apply_issue_list(
+            &source,
+            kind,
+            "GitHub",
+            &snapshot(vec![dated.clone()], true),
+        );
+        let history = queue.merge_history();
+        assert!(history.complete());
+        assert_eq!(history.confirmed["acme/app"].len(), 1);
+        queue.apply_issue_list(&source, kind, "GitHub", &snapshot(vec![], true));
+        assert_eq!(queue.merge_history(), history);
+
+        let mut legacy = completing_queue();
+        legacy
+            .issue_snapshots
+            .insert(WorkKey::new(source, kind, 5), dated);
+        assert_eq!(legacy.merge_history().confirmed, history.confirmed);
+        assert!(!legacy.merge_history().complete());
+        let mut missing = completed(
+            bug(6)
+                .with_pull_request(PullRequest::new("fix", "main", "abc", false, "ref"))
+                .with_tracker_state(TrackerState::new("merged", "Merged", true)),
+        );
+        missing.url.clear();
+        assert!(!MergeHistory::default().observe(&missing, ""));
     }
 
     #[test]

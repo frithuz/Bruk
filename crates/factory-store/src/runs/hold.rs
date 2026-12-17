@@ -1103,6 +1103,7 @@ pub(crate) fn keep_held_gate_answer(gate_id: &str, decision: &GateDecision) -> b
             run.record = record;
         }
     });
+    crate::dashboard::refresh_dashboard();
     log::info!(
         target: "bruk::workflow",
         "workflow.run.held_gate_answer_kept run_id={run_id} gate_id={gate_id}"

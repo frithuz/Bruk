@@ -1,8 +1,10 @@
 //! The Dashboard: what runs and chats used, by week or month and by project.
 
+use factory_github::work_queue::MergeHistory;
 use factory_storage::{DashboardDataset, DashboardGranularity, DashboardQuery, DashboardSnapshot};
 use factory_types::Project;
 use nsh_core::prelude::*;
+use std::collections::BTreeMap;
 
 use crate::chats::{Chats, chats};
 use crate::state::{Core, core};
@@ -11,6 +13,7 @@ use crate::state::{Core, core};
 #[derive(Clone, Default)]
 pub(crate) struct Dashboard {
     pub(crate) dashboard_dataset: DashboardDataset,
+    pub(crate) merges: BTreeMap<String, MergeHistory>,
     pub(crate) dashboard_granularity: DashboardGranularity,
     pub(crate) dashboard_period_offset: i32,
     pub(crate) dashboard_project_filter: Option<String>,
@@ -27,23 +30,56 @@ impl Dashboard {
     /// without their views. A chat's turns count as a deleted chat's once Bruk no longer has the
     /// chat, whether or not its deletion has been written yet ([`chat_saves`](crate::chats::saves)).
     pub(crate) fn refresh_dashboard_dataset(&mut self, core: &Core, chats: &Chats) {
-        if core.using_sample_projects {
+        if core.demo_mode || core.using_sample_projects {
             return;
         }
-        let (runs, mut chat_usage) = {
+        let (runs, mut chat_usage, requests) = {
             let Some(db) = core.db.as_ref().and_then(|arc| arc.lock().ok()) else {
                 return;
             };
+            let runs = match db.list_workflow_run_summaries() {
+                Ok(runs) => runs,
+                Err(err) => {
+                    log::error!(target:"bruk::storage","db.dashboard_runs_failed err={}",err.diagnostic());
+                    return;
+                }
+            };
             (
-                db.list_workflow_run_summaries().unwrap_or_default(),
+                runs,
                 db.list_chat_usage_records().unwrap_or_default(),
+                db.dashboard_requests().unwrap_or_else(|err| {
+                    log::error!(target:"bruk::storage","db.dashboard_requests_failed err={}",err.diagnostic());
+                    Default::default()
+                }),
             )
         };
         for turn in &mut chat_usage {
             turn.deleted = !chats.chat_sessions.contains_key(&turn.chat_id);
         }
-        self.dashboard_dataset = DashboardDataset::from_usage(&runs, &chat_usage);
+        self.dashboard_dataset =
+            DashboardDataset::from_records(&runs, &chat_usage, &requests, &self.merges);
     }
+}
+
+/// A source can confirm a merge without any workflow or chat ending.
+pub(crate) fn sync_merges(core: &Core, project: &str, queue: &factory_github::ProjectWorkQueue) {
+    let history = queue.merge_history();
+    if dashboard().with_untracked(|s| s.merges.get(project) == Some(&history)) {
+        return;
+    }
+    dashboard().update(|s| {
+        s.merges.insert(project.to_owned(), history);
+        chats().with_untracked(|chats| s.refresh_dashboard_dataset(core, chats));
+    });
+}
+
+/// A workflow can stay open for days after a request or its answer.
+pub(crate) fn refresh_dashboard() {
+    core().with_untracked(|core| {
+        chats().with_untracked(|chats| {
+            dashboard().update(|dashboard| dashboard.refresh_dashboard_dataset(core, chats));
+        })
+    });
 }
 
 /// Rebuilds the Dashboard's dataset when it was built on an earlier day, whose weeks and months
@@ -55,11 +91,7 @@ pub(crate) fn refresh_dashboard_if_out_of_date() {
             && dashboard().with_untracked(|dashboard| dashboard.dashboard_dataset.is_out_of_date())
     });
     if out_of_date {
-        core().with_untracked(|core| {
-            chats().with_untracked(|chats| {
-                dashboard().update(|dashboard| dashboard.refresh_dashboard_dataset(core, chats));
-            })
-        });
+        refresh_dashboard();
     }
 }
 

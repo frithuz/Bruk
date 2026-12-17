@@ -51,7 +51,9 @@ pub use audit::AuditStatus;
 pub use delivery::AuditPreferences;
 pub mod inspection;
 mod journal;
+pub(crate) mod requests;
 pub use journal::JournalStore;
+pub use requests::RequestHistory;
 
 /// One event of a run's history (`run_events`, BRUK-165).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,6 +325,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_artifact_links,
     ProjectDatabase::keep_run_account_summary,
     ProjectDatabase::start_provider_bindings,
+    ProjectDatabase::index_request_events,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -4383,7 +4386,12 @@ mod tests {
 
         // A run's history is read in its order by its key, not a sort of its events, and goes
         // with its project through an index.
-        assert_eq!(index_names(&db, "run_events"), ["run_events_by_project"]);
+        assert_eq!(
+            index_names(&db, "run_events"),
+            ["run_events_by_project", "run_request_events"]
+        );
+        let plan = query_plan(&db, &requests::query());
+        assert!(plan.contains("run_request_events"), "{plan}");
         let history = query_plan(
             &db,
             "SELECT seq, at_ms, event_json FROM run_events WHERE run_id = 'run-1' ORDER BY seq ASC",

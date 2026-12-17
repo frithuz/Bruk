@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 
 pub use factory_types::ProjectColor;
 
-use factory_github::work_queue::is_ad_hoc_number;
+use factory_github::work_queue::{MergeHistory, is_ad_hoc_number};
 use factory_types::model::{Project, ProjectId};
 use factory_types::{AgentProviderId, ProviderLabel, WorkKey, micros_to_cents};
 use factory_workflows::workflow_run::RunExecutionState;
 
-use crate::storage::{ChatUsageRecord, PersistedWorkflowRun, WorkflowRunSummary};
+use crate::storage::requests::{Request, Resolution};
+use crate::storage::{ChatUsageRecord, PersistedWorkflowRun, RequestHistory, WorkflowRunSummary};
 
 /// Time bucket granularity for the dashboard overview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -66,6 +67,25 @@ pub struct ProviderUsage {
     pub tokens: u64,
 }
 
+/// How much of the selected projects' PR history the tracker supplied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MergeCoverage {
+    #[default]
+    Unavailable,
+    Partial,
+    Recorded,
+}
+
+impl MergeCoverage {
+    pub fn display(self, count: u32) -> String {
+        match (self, count) {
+            (Self::Recorded, _) => count.to_string(),
+            (_, 0) => "—".into(),
+            _ => format!("{count}+"),
+        }
+    }
+}
+
 /// Per-project activity row shown in "Projects worked on".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectActivityRow {
@@ -74,6 +94,10 @@ pub struct ProjectActivityRow {
     pub color: ProjectColor,
     pub work_items_processed: u32,
     pub prs_merged: u32,
+    #[serde(default)]
+    pub merge_coverage: MergeCoverage,
+    #[serde(default)]
+    pub wait_metrics: WaitMetrics,
     pub runs: u32,
     pub succeeded: u32,
     pub failed: u32,
@@ -128,35 +152,73 @@ pub struct WaitMetrics {
     pub questions: u32,
     pub reviews: u32,
     pub timed_out: u32,
+    /// No recorded answer or timeout, including withdrawn requests.
+    #[serde(default)]
+    pub unanswered: u32,
+    #[serde(default)]
+    pub incomplete: bool,
+    #[serde(default)]
+    pub measured_answers: u32,
+    #[serde(default)]
+    pub measured_waits: u32,
 }
 
 impl WaitMetrics {
+    fn has_requests(&self) -> bool {
+        self.requests_answered > 0 || self.unanswered > 0 || self.timed_out > 0
+    }
+
     pub fn summary_sentence(&self) -> String {
-        if self.requests_answered == 0 {
-            return "No agent requests required operator input in this period.".to_owned();
+        if !self.has_requests() {
+            return if self.incomplete {
+                "Request history is incomplete for this selection.".into()
+            } else {
+                "No workflow requests recorded in this period.".into()
+            };
         }
-        let timeout_clause = match self.timed_out {
-            0 => String::new(),
-            1 => " 1 question timed out and the agent decided.".to_owned(),
-            n => format!(" {n} questions timed out and the agent decided."),
-        };
-        format!(
-            "{} requests answered: {} permissions, {} questions, {} reviews.{}",
-            self.requests_answered, self.permissions, self.questions, self.reviews, timeout_clause
-        )
+        let mut parts = Vec::new();
+        if self.requests_answered > 0 {
+            let count =
+                |n: u32, label: &str| format!("{n} {label}{}", if n == 1 { "" } else { "s" });
+            parts.push(format!(
+                "{} answered",
+                count(self.requests_answered, "request")
+            ));
+            for (n, label) in [
+                (self.permissions, "permission"),
+                (self.questions, "question"),
+                (self.reviews, "review"),
+            ] {
+                if n > 0 {
+                    parts.push(count(n, label));
+                }
+            }
+        }
+        if self.unanswered > 0 {
+            parts.push(format!("{} unanswered", self.unanswered));
+        }
+        if self.timed_out > 0 {
+            parts.push(format!("{} timed out", self.timed_out));
+        }
+        if self.incomplete {
+            parts.push("Incomplete request history".into());
+        }
+        parts.join(" · ")
     }
 }
 
 /// Actionable callout shown in the "Worth a look" card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DashboardInsight {
+    #[serde(default)]
+    pub run_id: Option<String>,
     pub headline: String,
     pub detail: String,
     pub project_name: Option<String>,
 }
 
 /// Category of an operator request waiting in the Inbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InboxRequestKind {
     Permission,
@@ -234,6 +296,7 @@ pub struct DashboardSnapshot {
     pub work_items_processed: u32,
     pub work_items_delta_text: String,
     pub prs_merged: u32,
+    pub merge_coverage: MergeCoverage,
     pub prs_delta_text: String,
     pub total_runs: u32,
     pub succeeded_runs: u32,
@@ -271,6 +334,7 @@ impl DashboardSnapshot {
             || self.total_tokens > 0
             || self.work_items_processed > 0
             || self.prs_merged > 0
+            || self.wait_metrics.has_requests()
     }
 }
 
@@ -282,6 +346,8 @@ struct PeriodData {
     date_range_label: String,
     work_items_delta_prev: i32,
     prs_delta_prev: i32,
+    /// A repository can be tracked in several projects. Count it once across them.
+    distinct_merges: Option<u32>,
     /// `None` when the period before used no tokens but this one did.
     tokens_delta_pct: Option<i32>,
     billed_cost_cents: u64,
@@ -321,6 +387,8 @@ pub struct DashboardDataset {
     /// The day a live dataset's periods were worked out on (`None` for the sample and an empty
     /// dataset, which have no calendar to fall behind).
     built_on: Option<NaiveDate>,
+    /// None only for the sample, where every figure is supplied.
+    merge_coverage: Option<BTreeMap<String, MergeCoverage>>,
 }
 
 impl Default for DashboardDataset {
@@ -339,6 +407,7 @@ impl DashboardDataset {
                 date_range_label: "No activity yet".to_owned(),
                 work_items_delta_prev: 0,
                 prs_delta_prev: 0,
+                distinct_merges: None,
                 tokens_delta_pct: Some(0),
                 billed_cost_cents: 0,
                 cost_unreported: false,
@@ -358,6 +427,7 @@ impl DashboardDataset {
                 date_range_label: "No activity yet".to_owned(),
                 work_items_delta_prev: 0,
                 prs_delta_prev: 0,
+                distinct_merges: None,
                 tokens_delta_pct: Some(0),
                 billed_cost_cents: 0,
                 cost_unreported: false,
@@ -372,6 +442,7 @@ impl DashboardDataset {
                 per_project: None,
             }],
             built_on: None,
+            merge_coverage: Some(BTreeMap::new()),
         }
     }
 
@@ -398,25 +469,91 @@ impl DashboardDataset {
         chats: &[ChatUsageRecord],
         now: &DateTime<Tz>,
     ) -> Self {
-        if runs.is_empty() && chats.is_empty() {
-            return Self::empty();
-        }
+        Self::from_records_at(
+            runs,
+            chats,
+            &RequestHistory::default(),
+            &BTreeMap::new(),
+            now,
+        )
+    }
+
+    pub fn from_records(
+        runs: &[WorkflowRunSummary],
+        chats: &[ChatUsageRecord],
+        requests: &RequestHistory,
+        merges: &BTreeMap<String, MergeHistory>,
+    ) -> Self {
+        Self::from_records_at(runs, chats, requests, merges, &Local::now())
+    }
+
+    /// Attribute each request to the date it was made, even when the run started
+    /// earlier or the answer arrives later. PRs belong to the tracker's merge date.
+    pub fn from_records_at<Tz: TimeZone>(
+        runs: &[WorkflowRunSummary],
+        chats: &[ChatUsageRecord],
+        requests: &RequestHistory,
+        merges: &BTreeMap<String, MergeHistory>,
+        now: &DateTime<Tz>,
+    ) -> Self {
         let today = now.date_naive();
         let zone = now.timezone();
-        let day_of = |at: i64| {
+        let day = |at: i64| {
             zone.timestamp_opt(at, 0)
                 .earliest()
                 .map_or(today, |time| time.date_naive().min(today))
         };
-        let run_days: Vec<NaiveDate> = runs.iter().map(|run| day_of(run.started_at)).collect();
-        let turn_days: Vec<NaiveDate> = chats.iter().map(|turn| day_of(turn.recorded_at)).collect();
-        let periods = |granularity| {
-            LiveCalendar { granularity, today }.periods(runs, &run_days, chats, &turn_days)
-        };
+        let mut records = Vec::new();
+        for run in runs {
+            let history = requests.runs.get(&(run.project_id, run.id.clone()));
+            let incomplete = history.is_none_or(|h| {
+                h.incomplete || !h.started || (run.status.is_terminal() && !h.finished)
+            });
+            records.push((day(run.started_at), Activity::Run(run, incomplete)));
+            if let Some(history) = history {
+                for ((kind, _), request) in &history.requests {
+                    records.push((
+                        day(request.at_ms / 1000),
+                        Activity::Request(&run.project_name, *kind, request, incomplete),
+                    ));
+                }
+            }
+        }
+        for chat in chats {
+            records.push((day(chat.recorded_at), Activity::Chat(chat)));
+        }
+        let mut coverage = BTreeMap::new();
+        let mut confirmed = BTreeMap::new();
+        for (name, history) in merges {
+            let status = if history.is_empty() {
+                MergeCoverage::Unavailable
+            } else if history.complete() {
+                MergeCoverage::Recorded
+            } else {
+                MergeCoverage::Partial
+            };
+            coverage.insert(name.clone(), status);
+            for (repo, pulls) in &history.confirmed {
+                for (&number, &at) in pulls {
+                    let (date, projects) =
+                        confirmed.entry((repo, number)).or_insert((at, Vec::new()));
+                    *date = (*date).min(at);
+                    projects.push(name.as_str());
+                }
+            }
+        }
+        for (at, projects) in confirmed.into_values() {
+            records.push((day(at), Activity::Merge(projects)));
+        }
+        if records.is_empty() && coverage.values().all(|c| *c == MergeCoverage::Unavailable) {
+            return Self::empty();
+        }
+        let periods = |granularity| LiveCalendar { granularity, today }.periods(&records);
         Self {
             weekly: periods(DashboardGranularity::Week),
             monthly: periods(DashboardGranularity::Month),
             built_on: Some(today),
+            merge_coverage: Some(coverage),
         }
     }
 
@@ -455,6 +592,7 @@ impl DashboardDataset {
                 Self::this_week_in_progress(),
             ],
             monthly: vec![Self::month_october(), Self::month_november()],
+            merge_coverage: None,
             built_on: None,
         }
     }
@@ -619,6 +757,8 @@ impl DashboardDataset {
                         color: ProjectColor::for_project_name(&project.name),
                         work_items_processed: 0,
                         prs_merged: 0,
+                        merge_coverage: MergeCoverage::Recorded,
+                        wait_metrics: WaitMetrics::default(),
                         runs: 0,
                         succeeded: 0,
                         failed: 0,
@@ -738,7 +878,40 @@ impl DashboardDataset {
         };
 
         let work_items_processed: u32 = rows.iter().map(|r| r.work_items_processed).sum();
-        let prs_merged: u32 = rows.iter().map(|r| r.prs_merged).sum();
+        let prs_merged = match (filter, period.distinct_merges) {
+            (None, Some(count)) => count,
+            _ => rows.iter().map(|r| r.prs_merged).sum(),
+        };
+        let coverage = |name: &str| match &self.merge_coverage {
+            None => MergeCoverage::Recorded,
+            Some(projects) => projects.get(name).copied().unwrap_or_default(),
+        };
+        for row in &mut rows {
+            row.merge_coverage = coverage(&row.project_name);
+        }
+        let merge_coverage = match (filter, &self.merge_coverage) {
+            (Some(name), _) => coverage(name),
+            (_, None) => MergeCoverage::Recorded,
+            (_, Some(projects)) => {
+                let mut observed = false;
+                let mut missing = false;
+                for value in projects
+                    .values()
+                    .copied()
+                    .chain(tracked_projects.iter().map(|p| coverage(&p.name)))
+                {
+                    observed |= value != MergeCoverage::Unavailable;
+                    missing |= value != MergeCoverage::Recorded;
+                }
+                if !observed {
+                    MergeCoverage::Unavailable
+                } else if missing {
+                    MergeCoverage::Partial
+                } else {
+                    MergeCoverage::Recorded
+                }
+            }
+        };
         let total_runs: u32 = rows.iter().map(|r| r.runs).sum();
         let succeeded_runs: u32 = rows.iter().map(|r| r.succeeded).sum();
         let failed_runs: u32 = rows.iter().map(|r| r.failed).sum();
@@ -773,7 +946,11 @@ impl DashboardDataset {
         } else {
             format_count_delta(period.work_items_delta_prev, period_unit)
         };
-        let prs_delta_text = if filter.is_some() {
+        let prs_delta_text = if merge_coverage == MergeCoverage::Unavailable {
+            "No PR sync history".to_owned()
+        } else if merge_coverage == MergeCoverage::Partial {
+            "Partial PR history".to_owned()
+        } else if filter.is_some() {
             format!("In {filter_label}")
         } else if !has_baseline_data && prs_merged == 0 {
             "No activity yet".to_owned()
@@ -812,7 +989,11 @@ impl DashboardDataset {
             })
             .collect();
 
-        let wait_metrics = if filter.is_some() {
+        let wait_metrics = if filter.is_some() && period.per_project.is_some() {
+            rows.first()
+                .map(|row| row.wait_metrics.clone())
+                .unwrap_or_default()
+        } else if filter.is_some() {
             let scaled_answered =
                 ((period.wait_metrics.requests_answered as f64) * share_ratio).round() as u32;
             let scaled_perms =
@@ -832,6 +1013,10 @@ impl DashboardDataset {
                     * share_ratio)
                     .round() as u32,
                 requests_answered: scaled_answered,
+                measured_answers: scaled_answered,
+                measured_waits: scaled_answered,
+                unanswered: 0,
+                incomplete: false,
                 permissions: scaled_perms,
                 questions: scaled_questions,
                 reviews: scaled_reviews,
@@ -864,6 +1049,7 @@ impl DashboardDataset {
             work_items_processed,
             work_items_delta_text,
             prs_merged,
+            merge_coverage,
             prs_delta_text,
             total_runs,
             succeeded_runs,
@@ -895,6 +1081,7 @@ impl DashboardDataset {
             date_range_label: "Mon Nov 9 – Sun Nov 15, 2026".to_owned(),
             work_items_delta_prev: 4,
             prs_delta_prev: 2,
+                distinct_merges: None,
             tokens_delta_pct: Some(12),
             billed_cost_cents: 890,
             cost_unreported: false,
@@ -979,6 +1166,8 @@ impl DashboardDataset {
                     color: ProjectColor::Blue,
                     work_items_processed: 9,
                     prs_merged: 7,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 31,
                     succeeded: 28,
                     failed: 3,
@@ -992,6 +1181,8 @@ impl DashboardDataset {
                     color: ProjectColor::Orange,
                     work_items_processed: 3,
                     prs_merged: 3,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 12,
                     succeeded: 11,
                     failed: 1,
@@ -1005,6 +1196,8 @@ impl DashboardDataset {
                     color: ProjectColor::Green,
                     work_items_processed: 2,
                     prs_merged: 1,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 9,
                     succeeded: 7,
                     failed: 2,
@@ -1060,19 +1253,23 @@ impl DashboardDataset {
                 questions: 9,
                 reviews: 8,
                 timed_out: 3,
+                measured_answers: 38, measured_waits: 38 + 3, ..WaitMetrics::default()
             },
             insights: vec![
                 DashboardInsight {
+                    run_id: None,
                     headline: "Docs refresh failed 2 of its last 3 runs".to_owned(),
                     detail: "Both stopped at the review gate with requested changes.".to_owned(),
                     project_name: Some("marketing-site".to_owned()),
                 },
                 DashboardInsight {
+                    run_id: None,
                     headline: "Dependency upgrade ran out of attempts twice".to_owned(),
                     detail: "Its loop limit is 3; both runs needed 5 or more.".to_owned(),
                     project_name: Some("mobile-app".to_owned()),
                 },
                 DashboardInsight {
+                    run_id: None,
                     headline: "#329 has been queued for 3 days".to_owned(),
                     detail: "api-gateway agent slots were full most of the week. Consider allowing 3 runs at once.".to_owned(),
                     project_name: Some("api-gateway".to_owned()),
@@ -1089,6 +1286,7 @@ impl DashboardDataset {
             date_range_label: "Mon Nov 2 – Sun Nov 8, 2026".to_owned(),
             work_items_delta_prev: 1,
             prs_delta_prev: 1,
+            distinct_merges: None,
             tokens_delta_pct: Some(6),
             billed_cost_cents: 740,
             cost_unreported: false,
@@ -1173,6 +1371,8 @@ impl DashboardDataset {
                     color: ProjectColor::Blue,
                     work_items_processed: 6,
                     prs_merged: 5,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 26,
                     succeeded: 24,
                     failed: 2,
@@ -1186,6 +1386,8 @@ impl DashboardDataset {
                     color: ProjectColor::Orange,
                     work_items_processed: 2,
                     prs_merged: 2,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 10,
                     succeeded: 9,
                     failed: 1,
@@ -1199,6 +1401,8 @@ impl DashboardDataset {
                     color: ProjectColor::Green,
                     work_items_processed: 2,
                     prs_merged: 2,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 8,
                     succeeded: 7,
                     failed: 1,
@@ -1254,15 +1458,20 @@ impl DashboardDataset {
                 questions: 8,
                 reviews: 6,
                 timed_out: 2,
+                measured_answers: 31,
+                measured_waits: 31 + 2,
+                ..WaitMetrics::default()
             },
             insights: vec![
                 DashboardInsight {
+                    run_id: None,
                     headline: "api-gateway test suite slowed by 35%".to_owned(),
                     detail: "Docker fixture startup added ~4 min per run on builder-us-east-01."
                         .to_owned(),
                     project_name: Some("api-gateway".to_owned()),
                 },
                 DashboardInsight {
+                    run_id: None,
                     headline: "mobile-app iOS simulator cache hit 94%".to_owned(),
                     detail: "Saved ~18 min across 8 runs after enabling derived-data caching."
                         .to_owned(),
@@ -1280,6 +1489,7 @@ impl DashboardDataset {
             date_range_label: "Mon Oct 26 – Sun Nov 1, 2026".to_owned(),
             work_items_delta_prev: -1,
             prs_delta_prev: 0,
+            distinct_merges: None,
             tokens_delta_pct: Some(-4),
             billed_cost_cents: 680,
             cost_unreported: false,
@@ -1364,6 +1574,8 @@ impl DashboardDataset {
                     color: ProjectColor::Blue,
                     work_items_processed: 5,
                     prs_merged: 5,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 22,
                     succeeded: 20,
                     failed: 2,
@@ -1377,6 +1589,8 @@ impl DashboardDataset {
                     color: ProjectColor::Orange,
                     work_items_processed: 2,
                     prs_merged: 2,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 9,
                     succeeded: 8,
                     failed: 1,
@@ -1390,6 +1604,8 @@ impl DashboardDataset {
                     color: ProjectColor::Green,
                     work_items_processed: 2,
                     prs_merged: 1,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 7,
                     succeeded: 6,
                     failed: 1,
@@ -1419,8 +1635,12 @@ impl DashboardDataset {
                 questions: 7,
                 reviews: 5,
                 timed_out: 1,
+                measured_answers: 27,
+                measured_waits: 27 + 1,
+                ..WaitMetrics::default()
             },
             insights: vec![DashboardInsight {
+                run_id: None,
                 headline: "All scheduled maintenance runs passed".to_owned(),
                 detail: "Zero retries needed across nightly dependency and lint sweeps.".to_owned(),
                 project_name: None,
@@ -1436,6 +1656,7 @@ impl DashboardDataset {
             date_range_label: "Mon Nov 16 – Sun Nov 22, 2026".to_owned(),
             work_items_delta_prev: -5,
             prs_delta_prev: -4,
+            distinct_merges: None,
             tokens_delta_pct: Some(-28),
             billed_cost_cents: 590,
             cost_unreported: false,
@@ -1520,6 +1741,8 @@ impl DashboardDataset {
                     color: ProjectColor::Blue,
                     work_items_processed: 6,
                     prs_merged: 4,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 21,
                     succeeded: 19,
                     failed: 2,
@@ -1533,6 +1756,8 @@ impl DashboardDataset {
                     color: ProjectColor::Orange,
                     work_items_processed: 2,
                     prs_merged: 2,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 8,
                     succeeded: 7,
                     failed: 1,
@@ -1546,6 +1771,8 @@ impl DashboardDataset {
                     color: ProjectColor::Green,
                     work_items_processed: 1,
                     prs_merged: 1,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 7,
                     succeeded: 6,
                     failed: 1,
@@ -1589,8 +1816,12 @@ impl DashboardDataset {
                 questions: 6,
                 reviews: 5,
                 timed_out: 1,
+                measured_answers: 24,
+                measured_waits: 24 + 1,
+                ..WaitMetrics::default()
             },
             insights: vec![DashboardInsight {
+                run_id: None,
                 headline: "4 requests are waiting in Inbox right now".to_owned(),
                 detail: "Answering the two api-gateway items will unblock queued runs.".to_owned(),
                 project_name: Some("api-gateway".to_owned()),
@@ -1606,6 +1837,7 @@ impl DashboardDataset {
             date_range_label: "Sun Nov 1 – Mon Nov 30, 2026".to_owned(),
             work_items_delta_prev: 9,
             prs_delta_prev: 7,
+            distinct_merges: None,
             tokens_delta_pct: Some(18),
             billed_cost_cents: 2910,
             cost_unreported: false,
@@ -1666,6 +1898,8 @@ impl DashboardDataset {
                     color: ProjectColor::Blue,
                     work_items_processed: 26,
                     prs_merged: 21,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 100,
                     succeeded: 91,
                     failed: 9,
@@ -1679,6 +1913,8 @@ impl DashboardDataset {
                     color: ProjectColor::Orange,
                     work_items_processed: 9,
                     prs_merged: 9,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 39,
                     succeeded: 35,
                     failed: 4,
@@ -1692,6 +1928,8 @@ impl DashboardDataset {
                     color: ProjectColor::Green,
                     work_items_processed: 7,
                     prs_merged: 5,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 31,
                     succeeded: 26,
                     failed: 5,
@@ -1747,20 +1985,26 @@ impl DashboardDataset {
                 questions: 30,
                 reviews: 24,
                 timed_out: 7,
+                measured_answers: 120,
+                measured_waits: 120 + 7,
+                ..WaitMetrics::default()
             },
             insights: vec![
                 DashboardInsight {
+                    run_id: None,
                     headline: "Monthly throughput rose 18% with steady 89% success rate".to_owned(),
                     detail: "152 of 170 runs completed without manual intervention.".to_owned(),
                     project_name: None,
                 },
                 DashboardInsight {
+                    run_id: None,
                     headline: "Dependency upgrade ran out of attempts twice".to_owned(),
                     detail: "Raising the loop limit from 3 to 5 avoids wasted partial runs."
                         .to_owned(),
                     project_name: Some("mobile-app".to_owned()),
                 },
                 DashboardInsight {
+                    run_id: None,
                     headline: "api-gateway slots saturated during Thu–Fri peaks".to_owned(),
                     detail: "Average queue wait reached 4.2 hours during peak PR merges."
                         .to_owned(),
@@ -1778,6 +2022,7 @@ impl DashboardDataset {
             date_range_label: "Thu Oct 1 – Sat Oct 31, 2026".to_owned(),
             work_items_delta_prev: 5,
             prs_delta_prev: 4,
+            distinct_merges: None,
             tokens_delta_pct: Some(9),
             billed_cost_cents: 2420,
             cost_unreported: false,
@@ -1838,6 +2083,8 @@ impl DashboardDataset {
                     color: ProjectColor::Blue,
                     work_items_processed: 20,
                     prs_merged: 16,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 82,
                     succeeded: 74,
                     failed: 8,
@@ -1851,6 +2098,8 @@ impl DashboardDataset {
                     color: ProjectColor::Orange,
                     work_items_processed: 8,
                     prs_merged: 7,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 34,
                     succeeded: 31,
                     failed: 3,
@@ -1864,6 +2113,8 @@ impl DashboardDataset {
                     color: ProjectColor::Green,
                     work_items_processed: 5,
                     prs_merged: 5,
+                    merge_coverage: MergeCoverage::Recorded,
+                    wait_metrics: WaitMetrics::default(),
                     runs: 26,
                     succeeded: 22,
                     failed: 4,
@@ -1893,8 +2144,12 @@ impl DashboardDataset {
                 questions: 25,
                 reviews: 20,
                 timed_out: 5,
+                measured_answers: 102,
+                measured_waits: 102 + 5,
+                ..WaitMetrics::default()
             },
             insights: vec![DashboardInsight {
+                run_id: None,
                 headline: "Review turnaround improved by 22% over September".to_owned(),
                 detail: "Median operator response dropped from 10 min to 8 min.".to_owned(),
                 project_name: None,
@@ -1989,31 +2244,40 @@ impl LiveCalendar {
         }
     }
 
-    /// Every period from the oldest record's through the current one, oldest first. `run_days`
-    /// and `turn_days` are the local days `runs` started and `turns` were recorded on.
-    fn periods(
-        self,
-        runs: &[WorkflowRunSummary],
-        run_days: &[NaiveDate],
-        turns: &[ChatUsageRecord],
-        turn_days: &[NaiveDate],
-    ) -> Vec<PeriodData> {
-        let oldest = run_days
+    /// Every period from the oldest record through the current one, oldest first.
+    fn periods(self, records: &[(NaiveDate, Activity<'_>)]) -> Vec<PeriodData> {
+        let oldest = records
             .iter()
-            .chain(turn_days)
-            .map(|day| self.offset_of(*day))
+            .map(|(day, _)| self.offset_of(*day))
             .min()
             .unwrap_or(0)
             .min(0);
         let mut tallies: Vec<PeriodTally> = (oldest..=0)
             .map(|offset| PeriodTally::new(self.bucket_labels(offset).len()))
             .collect();
-        let index = |day: &NaiveDate| (self.offset_of(*day) - oldest) as usize;
-        for (run, day) in runs.iter().zip(run_days) {
-            tallies[index(day)].add_run(run, self.bucket_of(*day));
-        }
-        for (turn, day) in turns.iter().zip(turn_days) {
-            tallies[index(day)].add_chat_turn(turn, self.bucket_of(*day));
+        for (day, record) in records {
+            let tally = &mut tallies[(self.offset_of(*day) - oldest) as usize];
+            match record {
+                Activity::Run(run, incomplete) => {
+                    tally.add_run(run, self.bucket_of(*day), *incomplete)
+                }
+                Activity::Chat(turn) => tally.add_chat_turn(turn, self.bucket_of(*day)),
+                Activity::Request(name, kind, request, incomplete) => {
+                    tally.waits.add(*kind, request, *incomplete);
+                    tally
+                        .projects
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .waits
+                        .add(*kind, request, *incomplete);
+                }
+                Activity::Merge(projects) => {
+                    tally.merges += 1;
+                    for name in projects {
+                        tally.projects.entry((*name).to_owned()).or_default().merges += 1;
+                    }
+                }
+            }
         }
         let mut previous = PeriodTotals::default();
         tallies
@@ -2053,9 +2317,81 @@ fn tenths_of_hours(ms: u64) -> u32 {
     }
 }
 
+enum Activity<'a> {
+    Run(&'a WorkflowRunSummary, bool),
+    Chat(&'a ChatUsageRecord),
+    Request(&'a str, InboxRequestKind, &'a Request, bool),
+    Merge(Vec<&'a str>),
+}
+
+/// Durations stay in milliseconds until the median, longest and total are known.
+#[derive(Default)]
+struct WaitTally {
+    metrics: WaitMetrics,
+    answers: Vec<u64>,
+    longest: u64,
+    total: u64,
+}
+
+impl WaitTally {
+    fn add(&mut self, kind: InboxRequestKind, request: &Request, incomplete: bool) {
+        let m = &mut self.metrics;
+        // A request may be in a different week or month from its run.
+        m.incomplete |= incomplete;
+        let Some((resolution, at)) = request.resolution else {
+            m.unanswered += 1;
+            return;
+        };
+        match resolution {
+            Resolution::Withdrawn => {
+                m.unanswered += 1;
+                return;
+            }
+            Resolution::TimedOut => m.timed_out += 1,
+            Resolution::Answered => {
+                m.requests_answered += 1;
+                match kind {
+                    InboxRequestKind::Review => m.reviews += 1,
+                    InboxRequestKind::Question => m.questions += 1,
+                    InboxRequestKind::Permission => m.permissions += 1,
+                }
+            }
+        }
+        // A permission and its resolution in one old checkpoint have no
+        // independent times. Keep the outcome, omit the unknown duration.
+        if at < request.at_ms || (at == request.at_ms && kind == InboxRequestKind::Permission) {
+            m.incomplete = true;
+            return;
+        }
+        let ms = (at - request.at_ms) as u64;
+        if matches!(resolution, Resolution::Answered) {
+            self.answers.push(ms);
+        }
+        m.measured_waits += 1;
+        self.longest = self.longest.max(ms);
+        self.total = self.total.saturating_add(ms);
+    }
+
+    fn finish(mut self) -> WaitMetrics {
+        let minutes = |ms: u64| (ms as f64 / 60_000.0).round() as u32;
+        let n = self.answers.len();
+        if n > 0 {
+            self.answers.sort_unstable();
+            self.metrics.median_answer_minutes =
+                minutes(self.answers[(n - 1) / 2].midpoint(self.answers[n / 2]));
+        }
+        self.metrics.measured_answers = n as u32;
+        self.metrics.longest_wait_minutes = minutes(self.longest);
+        self.metrics.total_waiting_tenths_hours = (self.total as f64 / 360_000.0).round() as u32;
+        self.metrics
+    }
+}
+
 /// One project's share of a live period.
 #[derive(Default)]
 struct ProjectTally {
+    merges: u32,
+    waits: WaitTally,
     runs: u32,
     succeeded: u32,
     failed: u32,
@@ -2123,6 +2459,9 @@ struct ChatTally {
 
 /// What a live period's runs and chat turns add up to, before it becomes a [`PeriodData`].
 struct PeriodTally {
+    merges: u32,
+    waits: WaitTally,
+    insights: Vec<DashboardInsight>,
     projects: BTreeMap<String, ProjectTally>,
     chats: BTreeMap<String, ChatTally>,
     runs: Vec<HighTokenRun>,
@@ -2133,6 +2472,7 @@ struct PeriodTally {
 /// What the period after this one measures its changes against.
 #[derive(Default)]
 struct PeriodTotals {
+    merges: u32,
     work_items_processed: u32,
     tokens: u64,
 }
@@ -2140,6 +2480,9 @@ struct PeriodTotals {
 impl PeriodTally {
     fn new(buckets: usize) -> Self {
         Self {
+            merges: 0,
+            waits: WaitTally::default(),
+            insights: Vec::new(),
             projects: BTreeMap::new(),
             chats: BTreeMap::new(),
             runs: Vec::new(),
@@ -2154,7 +2497,7 @@ impl PeriodTally {
         }
     }
 
-    fn add_run(&mut self, run: &WorkflowRunSummary, bucket: usize) {
+    fn add_run(&mut self, run: &WorkflowRunSummary, bucket: usize, incomplete: bool) {
         let provider = if run.provider.trim().is_empty() {
             "Claude"
         } else {
@@ -2162,6 +2505,8 @@ impl PeriodTally {
         };
         let project = self.projects.entry(run.project_name.clone()).or_default();
         project.runs += 1;
+        project.waits.metrics.incomplete |= incomplete;
+        self.waits.metrics.incomplete |= incomplete;
         match run.status {
             RunExecutionState::Succeeded => {
                 project.succeeded += 1;
@@ -2171,7 +2516,20 @@ impl PeriodTally {
                     project.processed.insert((run.project_id, key.clone()));
                 }
             }
-            RunExecutionState::Failed | RunExecutionState::Stopped => project.failed += 1,
+            RunExecutionState::Failed | RunExecutionState::Stopped => {
+                project.failed += 1;
+                self.insights.push(DashboardInsight {
+                    run_id: Some(run.id.clone()),
+                    project_name: Some(run.project_name.clone()),
+                    headline: format!(
+                        "{} #{} {}",
+                        run.workflow_name,
+                        run.run_number,
+                        run.status.label().to_lowercase()
+                    ),
+                    detail: format!("{} · Open run", run.project_name),
+                });
+            }
             _ => {}
         }
         project.add_usage(UsageAdded {
@@ -2244,6 +2602,9 @@ impl PeriodTally {
     ) -> (PeriodData, PeriodTotals) {
         let Self {
             mut projects,
+            merges,
+            waits,
+            insights,
             chats,
             runs,
             buckets,
@@ -2295,13 +2656,15 @@ impl PeriodTally {
         }
         let work_items_processed: u32 = projects.values().map(|p| p.processed.len() as u32).sum();
         let project_rows = projects
-            .iter()
+            .iter_mut()
             .map(|(name, tally)| ProjectActivityRow {
                 project_name: name.clone(),
                 source: "Local runner".to_owned(),
                 color: ProjectColor::for_project_name(name),
                 work_items_processed: tally.processed.len() as u32,
-                prs_merged: 0,
+                prs_merged: tally.merges,
+                merge_coverage: MergeCoverage::Recorded,
+                wait_metrics: std::mem::take(&mut tally.waits).finish(),
                 runs: tally.runs,
                 succeeded: tally.succeeded,
                 failed: tally.failed,
@@ -2340,7 +2703,8 @@ impl PeriodTally {
             date_range_label: calendar.date_range_label(offset),
             work_items_delta_prev: work_items_processed as i32
                 - previous.work_items_processed as i32,
-            prs_delta_prev: 0,
+            prs_delta_prev: merges as i32 - previous.merges as i32,
+            distinct_merges: Some(merges),
             tokens_delta_pct,
             billed_cost_cents: micros_to_cents(cost_micros.saturating_sub(estimated_micros)),
             cost_unreported,
@@ -2356,13 +2720,14 @@ impl PeriodTally {
                 .collect(),
             project_rows,
             highest_token_runs: heaviest,
-            wait_metrics: WaitMetrics::default(),
-            insights: Vec::new(),
+            wait_metrics: waits.finish(),
+            insights,
             per_project: Some(per_project),
         };
         (
             period,
             PeriodTotals {
+                merges,
                 work_items_processed,
                 tokens,
             },
@@ -2567,6 +2932,142 @@ mod tests {
             },
             &[],
         )
+    }
+
+    fn recorded_requests(events: &[(i64, &str)]) -> WaitMetrics {
+        let db = crate::ProjectDatabase::open_in_memory().unwrap();
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        let mut run = run("api", noon(12, 1) + events[0].0 * 60, 0, 0);
+        run.project_id = project.id;
+        run.finished_at = Some(noon(12, 1) + events.last().unwrap().0 * 60);
+        for &(minute, event) in events {
+            db.append_run_events(
+                &run.id,
+                project.id,
+                noon(12, 1) * 1000 + minute * 60_000,
+                &[event.to_owned()],
+            )
+            .unwrap();
+        }
+        let history = db.dashboard_requests().unwrap();
+        let dataset =
+            DashboardDataset::from_records_at(&[run], &[], &history, &BTreeMap::new(), &now());
+        let week = period(&dataset, DashboardGranularity::Week, 0);
+        assert_eq!(week.wait_metrics, week.project_rows[0].wait_metrics);
+        assert_eq!(week.wait_metrics, filtered(&dataset, "api").wait_metrics);
+        assert_eq!(
+            week.wait_metrics,
+            period(&dataset, DashboardGranularity::Month, 0).wait_metrics
+        );
+        week.wait_metrics
+    }
+
+    #[test]
+    fn request_ids_survive_reannouncements_but_are_scoped_to_the_kind() {
+        let metrics = recorded_requests(&[
+            (0, r#"{"kind":"run_started"}"#),
+            (
+                0,
+                r#"{"kind":"permission_requested","prompt":{"id":"same"}}"#,
+            ),
+            (0, r#"{"kind":"questions_requested","id":"same"}"#),
+            (
+                0,
+                r#"{"kind":"permission_requested","prompt":{"id":"later"}}"#,
+            ),
+            (
+                0,
+                r#"{"kind":"permission_requested","prompt":{"id":"stopped"}}"#,
+            ),
+            (
+                1,
+                r#"{"kind":"permission_requested","prompt":{"id":"same"}}"#,
+            ),
+            (
+                2,
+                r#"{"kind":"permission_settled","prompt_id":"same","how":"denied"}"#,
+            ),
+            (
+                3,
+                r#"{"kind":"permission_settled","prompt_id":"same","how":"denied"}"#,
+            ),
+            (4, r#"{"kind":"answers_saved","id":"same"}"#),
+            (
+                5,
+                r#"{"kind":"permission_settled","prompt_id":"stopped","how":"withdrawn"}"#,
+            ),
+            (
+                6,
+                r#"{"kind":"approval_requested","gate_id":"open","step_index":3}"#,
+            ),
+            (
+                7,
+                r#"{"kind":"step_finished","step_index":4,"status":"timed_out"}"#,
+            ),
+            (
+                12,
+                r#"{"kind":"permission_settled","prompt_id":"later","how":"timed_out"}"#,
+            ),
+            (13, r#"{"kind":"run_finished"}"#),
+        ]);
+        assert_eq!(
+            metrics.summary_sentence(),
+            "2 requests answered · 1 permission · 1 question · 2 unanswered · 1 timed out"
+        );
+        assert_eq!(metrics.median_answer_minutes, 3);
+        assert_eq!(metrics.longest_wait_minutes, 12);
+        assert_eq!(metrics.total_waiting_tenths_hours, 3);
+    }
+
+    #[test]
+    fn damaged_history_preserves_known_answers_but_never_invents_waits() {
+        let metrics = recorded_requests(&[
+            (0, r#"{"kind":"run_started"}"#),
+            (0, "invalid"),
+            (1, r#"{"kind":"answers_saved","id":"missing"}"#),
+            (2, r#"{"kind":"questions_requested","id":"q"}"#),
+            (1, r#"{"kind":"answers_saved","id":"q"}"#),
+            (3, r#"{"kind":"permission_requested","prompt":{"id":"p"}}"#),
+            (
+                3,
+                r#"{"kind":"permission_settled","prompt_id":"p","how":"allowed"}"#,
+            ),
+            (4, r#"{"kind":"run_finished"}"#),
+        ]);
+        assert!(metrics.incomplete);
+        assert_eq!(metrics.requests_answered, 2);
+        assert_eq!(metrics.measured_waits, 0);
+        assert_eq!(metrics.measured_answers, 0);
+    }
+
+    #[test]
+    fn requests_in_a_later_period_keep_their_history_warning() {
+        // The run started on the preceding Sunday and lost its final events.
+        let metrics = recorded_requests(&[
+            (-2 * 24 * 60, r#"{"kind":"run_started"}"#),
+            (0, r#"{"kind":"questions_requested","id":"q"}"#),
+        ]);
+        assert_eq!(metrics.unanswered, 1);
+        assert!(metrics.incomplete);
+    }
+
+    #[test]
+    fn a_gate_saved_with_its_answer_can_recover_its_own_duration() {
+        let metrics = recorded_requests(&[
+            (0, r#"{"kind":"run_started"}"#),
+            (
+                7,
+                r#"{"kind":"approval_requested","gate_id":"review","step_index":2}"#,
+            ),
+            (
+                7,
+                r#"{"kind":"step_finished","step_index":2,"status":"done","duration_ms":300000}"#,
+            ),
+            (7, r#"{"kind":"run_finished"}"#),
+        ]);
+        assert_eq!(metrics.reviews, 1);
+        assert_eq!(metrics.median_answer_minutes, 5);
+        assert!(!metrics.incomplete);
     }
 
     fn bucket_totals(snap: &DashboardSnapshot) -> Vec<(&str, u64)> {
@@ -3191,7 +3692,7 @@ mod tests {
         );
         assert_eq!(
             snap.wait_metrics.summary_sentence(),
-            "38 requests answered: 21 permissions, 9 questions, 8 reviews. 3 questions timed out and the agent decided."
+            "38 requests answered · 21 permissions · 9 questions · 8 reviews · 3 timed out"
         );
     }
 

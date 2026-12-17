@@ -383,6 +383,10 @@ impl AppStateMut<'_> {
     fn forget_project_state(&mut self, name: &str) {
         self.settings.project_settings.remove(name);
         self.queues.work_queues.remove(name);
+        self.dashboard.merges.remove(name);
+        if self.dashboard.dashboard_project_filter.as_deref() == Some(name) {
+            self.dashboard.dashboard_project_filter = None;
+        }
         self.workflows.catalog_reads.cancel(name);
         self.workflows.catalogs.remove(name);
         self.workflows.workflows_overviews.remove(name);
@@ -490,6 +494,7 @@ pub fn remove_project(id: ProjectId) {
         // Per-project state is kept by name; a project added later under this name starts fresh.
         if let Some(name) = project_name.as_deref() {
             s.forget_project_state(name);
+            s.dashboard.refresh_dashboard_dataset(s.core, s.chats);
         }
         let removed_chats: Vec<String> = s
             .chats

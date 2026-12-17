@@ -66,6 +66,10 @@ struct Driver<'a> {
     events: mpsc::Receiver<RunnerEvent>,
     live: &'a mpsc::Sender<RunnerEvent>,
     batch: Vec<String>,
+    /// Publish operator requests after their timestamp is durable. Keep subsequent
+    /// events behind them so the run view receives the same sequence as recovery.
+    after_commit: Vec<RunnerEvent>,
+    waiting_reviews: std::collections::BTreeSet<usize>,
     running: BTreeMap<WorkId, RunningWork>,
     started: Instant,
     start_ms: u64,
@@ -86,7 +90,24 @@ impl<'a> Driver<'a> {
         for event in self.events.try_iter() {
             self.batch
                 .push(event.to_history_json().map_err(|e| e.to_string())?);
-            let _ = self.live.send(event);
+            let request_changed = match &event {
+                RunnerEvent::ApprovalRequested { step_index, .. } => {
+                    self.waiting_reviews.insert(*step_index);
+                    true
+                }
+                RunnerEvent::StepFinished { step_index, .. } => {
+                    self.waiting_reviews.remove(step_index)
+                }
+                RunnerEvent::PermissionRequested { .. } | RunnerEvent::PermissionSettled { .. } => {
+                    true
+                }
+                _ => false,
+            };
+            if request_changed || !self.after_commit.is_empty() {
+                self.after_commit.push(event);
+            } else {
+                let _ = self.live.send(event);
+            }
         }
         self.host.steering = self
             .env
@@ -296,6 +317,11 @@ impl<'a> Driver<'a> {
         let mut was_paused = false;
         loop {
             self.flush_events()?;
+            // Otherwise a worker waiting on a person can go until the end of
+            // its step without a checkpoint, dating both events at the answer.
+            if !self.after_commit.is_empty() {
+                self.save(Phase::Running)?;
+            }
             self.accept_answers()?;
             match self.env.control.run_stop() {
                 Some(RunStop::Interrupt) => {
