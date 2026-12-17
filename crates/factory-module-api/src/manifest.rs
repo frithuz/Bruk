@@ -60,6 +60,11 @@ pub enum Capability {
     /// selected step, a step's output and the run's changes
     /// ([`WorkspaceReadService`](crate::services::WorkspaceReadService)). Since API 0.3.
     WorkspaceRead,
+    /// Host approval for a provider operation. Derived from the descriptor
+    /// by ModuleManifest::requested_access. Never accepted as a host service.
+    SecretProvider {
+        operation: crate::secret_provider::Operation,
+    },
     /// Handle approved artifact deliveries. Grants no standing file access.
     ArtifactExport,
 }
@@ -102,6 +107,7 @@ impl Capability {
             Self::Secrets => "secrets",
             Self::WorkspaceRead => "workspace_read",
             Self::ArtifactExport => "artifact_export",
+            Self::SecretProvider { .. } => "secret_provider",
         }
     }
 
@@ -364,6 +370,22 @@ impl ModuleManifest {
         self
     }
 
+    /// Profile grants needed to run this module. Each new provider operation
+    /// requires review, independently of access to module-private credentials.
+    pub fn requested_access(&self) -> std::borrow::Cow<'_, [Capability]> {
+        let Some(provider) = self.contributions.secret_provider.as_ref() else {
+            return std::borrow::Cow::Borrowed(&self.capabilities);
+        };
+        let mut access = self.capabilities.clone();
+        access.extend(
+            provider
+                .operations
+                .iter()
+                .map(|&operation| Capability::SecretProvider { operation }),
+        );
+        std::borrow::Cow::Owned(access)
+    }
+
     /// Whether the manifest's capabilities cover `request`.
     pub fn grants(&self, request: CapabilityRequest<'_>) -> bool {
         Capability::granted(&self.capabilities, request)
@@ -372,8 +394,17 @@ impl ModuleManifest {
     /// Checks what can be checked without loading the module. The host also checks
     /// [`ModuleManifest::api_version`] against its own with [`ApiVersion::check_supports`].
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if let Some(decl) = &self.contributions.secret_provider
-            && (decl.validate().is_err() || self.api_version < ApiVersion::new(0, 11))
+        if self
+            .capabilities
+            .iter()
+            .any(|c| matches!(c, Capability::SecretProvider { .. }))
+            || self
+                .contributions
+                .secret_provider
+                .as_ref()
+                .is_some_and(|decl| {
+                    decl.validate().is_err() || self.api_version < ApiVersion::new(0, 11)
+                })
         {
             return Err(ManifestError::InvalidSecretProvider {
                 module: self.id.clone(),

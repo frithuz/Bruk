@@ -12,7 +12,7 @@ pub const MAX_PAGE: usize = 50;
 pub const MAX_REFERENCE: usize = 2048;
 pub const MAX_VALUE: usize = 65536;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     Stores,

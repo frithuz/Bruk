@@ -466,7 +466,7 @@ fn module_detail(
                 module_id,
                 "capabilities",
                 "Requested access",
-                &manifest.capabilities,
+                &manifest.requested_access(),
             ));
         if let Some(package) = package {
             column = column.child(packages::management(package, busy));
@@ -693,9 +693,21 @@ fn capability_text(capability: &Capability) -> (String, String) {
         ),
         Capability::Secrets => (
             "Use secrets",
-            "Keeps secrets of its own in the Keychain, and reads the ones you pick for it."
+            "Keeps private credentials in Keychain. Modules that don’t provide secret stores can also read secrets you pick for them."
                 .to_owned(),
         ),
+        Capability::SecretProvider { operation } => {
+            use factory_module_api::secret_provider::Operation;
+            match operation {
+                Operation::Stores => ("List secret stores", "Shows destinations and their availability without reading values.".into()),
+                Operation::Read => ("Handle secret values", "This module handles plaintext for the items you choose. It cannot read other secrets through a picker.".into()),
+                Operation::Find => ("Find vault items", "Receives your search or reference and returns item and field labels.".into()),
+                Operation::Create => ("Create vault items", "Receives plaintext when you store a new secret here.".into()),
+                Operation::Replace => ("Replace vault values", "Receives replacement values for items Bruk manages.".into()),
+                Operation::Delete => ("Delete vault items", "Can delete a managed item after separate confirmation.".into()),
+                Operation::Status => ("Check write outcomes", "May check an interrupted write without repeating it.".into()),
+            }
+        }
         Capability::ArtifactExport => (
             "Export workflow files",
             "Receives only separately approved inventory and file contents.".to_owned(),

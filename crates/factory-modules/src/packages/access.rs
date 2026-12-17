@@ -19,10 +19,9 @@ impl ExternalState {
     /// The caller has already looked up this record by the live manifest's ID.
     pub fn allows(&self, manifest: &ModuleManifest) -> bool {
         self.enabled
-            && self
-                .approved
-                .as_ref()
-                .is_some_and(|grants| additional_access(grants, &manifest.capabilities).is_empty())
+            && self.approved.as_ref().is_some_and(|grants| {
+                additional_access(grants, &manifest.requested_access()).is_empty()
+            })
     }
 }
 
@@ -79,7 +78,7 @@ impl ModuleHost {
             .as_ref()
             .and_then(|s| s.approved.as_deref())
             .unwrap_or_default();
-        let additional = additional_access(approved, &package.manifest().capabilities);
+        let additional = additional_access(approved, &package.manifest().requested_access());
         Ok(PackageReview {
             package,
             state,
@@ -105,7 +104,7 @@ impl ModuleHost {
         let _guard = lock(&self.toggling);
         let current = self.check_review(review)?;
         let state = ExternalState {
-            approved: Some(current.package.manifest().capabilities.clone()),
+            approved: Some(current.package.manifest().requested_access().into_owned()),
             enabled: current
                 .state
                 .is_none_or(|s| s.approved.is_none() || s.enabled),
@@ -444,6 +443,33 @@ mod tests {
             assert_eq!(additional_access(&narrower, &broader), [wide]);
             assert!(additional_access(&broader, &narrower).is_empty());
         }
+    }
+
+    #[test]
+    fn approving_lookup_never_grants_writes_or_reconciliation() {
+        use factory_module_api::secret_provider::{Operation::*, ProviderDescriptor};
+        let manifest = |extra| {
+            ModuleManifest::new(ModuleId::from_static("example.vault"), "Vault", "1")
+                .with_secret_provider(ProviderDescriptor::new([Stores, Read, Find, extra], true))
+        };
+        let initial = manifest(Find);
+        let state = ExternalState {
+            approved: Some(initial.requested_access().into_owned()),
+            enabled: true,
+        };
+        assert!(state.allows(&initial));
+        for operation in [Create, Replace, Delete, Status] {
+            assert!(!state.allows(&manifest(operation)));
+            assert_eq!(
+                additional_access(
+                    state.approved.as_ref().unwrap(),
+                    &manifest(operation).requested_access()
+                ),
+                [Capability::SecretProvider { operation }]
+            );
+        }
+        let forged = initial.with_capability(Capability::SecretProvider { operation: Delete });
+        assert!(forged.validate().is_err());
     }
 
     #[test]
