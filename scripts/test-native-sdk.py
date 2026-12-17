@@ -37,6 +37,16 @@ class NativeSdk(unittest.TestCase):
                 "--scenario", str(EXAMPLE / "relay/scenario.json"),
             ], cwd=ROOT, check=True, timeout=60)
 
+    def test_vault_protocol(self):
+        with tempfile.TemporaryDirectory() as out:
+            subprocess.run([
+                "python3", str(EXAMPLE / "package.py"), "--example", "vault", out,
+            ], cwd=EXAMPLE, check=True, timeout=300)
+            subprocess.run([
+                "node", "scripts/module-conformance.mjs", str(Path(out) / "acme.vault"),
+                "--scenario", str(EXAMPLE / "vault/scenario.json"),
+            ], cwd=ROOT, check=True, timeout=60)
+
     def test_archive_protocol(self):
         with tempfile.TemporaryDirectory() as out:
             subprocess.run([

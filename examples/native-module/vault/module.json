@@ -1,0 +1,21 @@
+{
+  "entrypoint": "bin/vault",
+  "protocol": {"major": 1, "minor": 0},
+  "features": ["secret.provider.v1"],
+  "required_features": ["secret.provider.v1"],
+  "manifest": {
+    "id": "acme.vault",
+    "name": "Offline vault",
+    "version": "1.2.0",
+    "api_version": {"major": 0, "minor": 11},
+    "contributions": {
+      "settings_pane": true,
+      "secret_provider": {
+        "version": 1,
+        "operations": ["stores", "read", "find", "create", "replace", "delete", "status"],
+        "stable_item_ids": true
+      }
+    },
+    "capabilities": [{"kind": "settings"}, {"kind": "storage"}, {"kind": "secrets"}]
+  }
+}

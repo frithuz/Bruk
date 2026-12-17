@@ -1,0 +1,86 @@
+{
+  "features": ["secret.provider.v1"],
+  "steps": [
+    {
+      "method": "secret.stores",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000},
+      "result": {"result": {"Ok": [{"id": "work", "label": "Work", "operations": ["read", "find", "create", "replace", "delete", "status"], "search": true, "error": null}, {"id": "shared", "label": "Shared", "operations": ["read", "find"], "search": false, "error": null}]}}
+    },
+    {
+      "method": "secret.find",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "shared", "request": {"query": "deploy/key", "exact": true}},
+      "result": {"result": {"Ok": {"candidates": [{"item_id": "deploy", "label": "Deploy", "reference": "deploy/token", "field": "Token"}], "next_cursor": null}}, "store": "shared"}
+    },
+    {
+      "method": "secret.find",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "work", "request": {"query": "Deploy", "exact": false}},
+      "result": {"result": {"Ok": {"candidates": [{"item_id": "deploy", "label": "Deploy", "reference": "deploy/token", "field": "Token"}, {"item_id": "deploy", "label": "Deploy", "reference": "deploy/pin", "field": "PIN"}], "next_cursor": null}}, "store": "work"}
+    },
+    {
+      "method": "secret.read",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "shared", "request": [{"id": "a", "reference": "deploy/token"}, {"id": "b", "reference": "missing"}]},
+      "result": {"result": {"Ok": [{"id": "b", "result": {"Err": "missing"}}, {"id": "a", "result": {"Ok": "team"}}]}, "store": "shared"}
+    },
+    {
+      "method": "secret.create",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "shared", "request": {"operation_id": "not-allowed", "item_key": "a", "label": "Test", "value": "dev"}},
+      "result": {"result": {"Err": "denied"}, "store": "shared", "operation": {"kind": "create", "operation_id": "not-allowed"}}
+    },
+    {
+      "method": "secret.create",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "work", "request": {"operation_id": "first", "item_key": "a", "label": "Test", "value": "dev"}},
+      "callbacks": [{"method": "host.secrets.set", "params": {"name": "fixture-1", "label": "Synthetic vault item", "value": "dev"}, "result": null}],
+      "result": {"result": {"Ok": {"item_id": "a", "label": "Test", "reference": "a/token", "field": "Token"}}, "store": "work", "operation": {"kind": "create", "operation_id": "first"}}
+    },
+    {
+      "method": "secret.status",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "work", "request": {"kind": "create", "operation_id": "first"}},
+      "result": {"result": {"Ok": {"created": {"item_id": "a", "label": "Test", "reference": "a/token", "field": "Token"}}}, "store": "work", "operation": {"kind": "create", "operation_id": "first"}}
+    },
+    {
+      "method": "secret.replace",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "work", "request": {"operation_id": "second", "reference": "a/token", "value": "r2"}},
+      "callbacks": [{"method": "host.secrets.set", "params": {"name": "fixture-1", "label": "Synthetic vault item", "value": "r2"}, "result": null}],
+      "result": {"result": {"Ok": null}, "store": "work", "operation": {"kind": "replace", "operation_id": "second"}}
+    },
+    {
+      "method": "secret.delete",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "work", "request": {"operation_id": "third", "item_id": "a"}},
+      "callbacks": [{"method": "host.secrets.delete", "params": {"name": "fixture-1"}, "result": null}],
+      "result": {"result": {"Ok": null}, "store": "work", "operation": {"kind": "delete", "operation_id": "third"}}
+    },
+    {
+      "method": "secret.status",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "work", "request": {"kind": "delete", "operation_id": "third"}},
+      "result": {"result": {"Ok": "succeeded"}, "store": "work", "operation": {"kind": "delete", "operation_id": "third"}}
+    },
+    {
+      "method": "secret.status",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "work", "request": {"kind": "delete", "operation_id": "first"}},
+      "result": {"result": {"Ok": "unknown"}, "store": "work", "operation": {"kind": "delete", "operation_id": "first"}}
+    },
+    {
+      "method": "settings.invoke_setting_action",
+      "params": {"action_id": "logout", "values": {}},
+      "callbacks": [{"method": "host.secrets.delete", "params": {"name": "fixture-login"}, "result": null}],
+      "result": "refresh_schema"
+    },
+    {
+      "method": "secret.read",
+      "params": {"interaction": "non_interactive", "timeout_ms": 5000, "store": "work", "request": [{"id": "a", "reference": "deploy/pin"}]},
+      "result": {"result": {"Err": "sign_in_required"}, "store": "work"}
+    },
+    {
+      "method": "settings.invoke_private_action",
+      "params": {"action_id": "token", "values": {}, "input": "123"},
+      "callbacks": [{"method": "host.secrets.set", "params": {"name": "fixture-login", "label": "Synthetic vault login", "value": "123"}, "result": null}],
+      "result": "refresh_schema"
+    },
+    {
+      "method": "settings.invoke_setting_action",
+      "params": {"action_id": "browser", "values": {}},
+      "callbacks": [{"method": "host.secrets.set", "params": {"name": "fixture-login", "label": "Synthetic vault login", "value": "synthetic-session"}, "result": null}],
+      "result": "refresh_schema"
+    }
+  ]
+}

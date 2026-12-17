@@ -254,6 +254,7 @@ fn packaged_sdk_examples_match_the_api_their_executables_advertise() {
         include_str!("../../../examples/native-module/greeting/module.json"),
         include_str!("../../../examples/native-module/relay/module.json"),
         include_str!("../../../examples/native-module/themes/module.json"),
+        include_str!("../../../examples/native-module/vault/module.json"),
     ] {
         let package: Value = serde_json::from_str(source).unwrap();
         let manifest: factory_module_api::ModuleManifest =
