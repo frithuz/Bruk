@@ -1297,3 +1297,296 @@ fn a_local_provider_follows_the_live_package_in_settings_projects_and_chats() {
             .is_some()
     );
 }
+
+fn install_vault(home: &Path) -> App {
+    let out = home.join("packages");
+    package_example(&out, "vault");
+    let mut app = modules(home);
+    app.on_pick_paths(vec![out.join("acme.vault.zip")]).unwrap();
+    app.press(INSTALL).unwrap();
+    app.wait_for_within("id:prefs-module-acme-vault-approve", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-acme-vault-approve").unwrap();
+    app
+}
+
+fn vault_calls(path: &Path, op: &str) -> usize {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.split_whitespace().next() == Some(op))
+        .count()
+}
+
+#[test]
+fn packaged_vault_offers_only_reviewed_destinations_and_keeps_links_local() {
+    use factory_core::{ProjectDatabase, secrets::SecretOrigin};
+
+    const LOGIN: &str = "id:prefs-module-acme-vault-setting-action-token";
+    const VALUE: &str = "id:prefs-secrets-app-value-input";
+    const WORK: &str = "id:secret-prefer-acme.vault-work";
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let path = home.join("factory.db");
+    let repo = home.join("billing");
+    fs::create_dir(&repo).unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db.register_project("Billing", &repo, "main", "").unwrap();
+    let mut app = install_vault(home);
+    let field = format!("{LOGIN}-input");
+    app.wait_for_within(&field, WAIT).unwrap();
+    let calls = home.join("modules/acme.vault/data/calls");
+    let count = |op| vault_calls(&calls, op);
+    assert_eq!(count("token") + count("browser"), 0);
+    app.type_text(&field, "synthetic-password").unwrap();
+    assert!(!app.screen().shows("synthetic-password"));
+    app.press(LOGIN).unwrap();
+    app.wait_for_within(&field, WAIT).unwrap();
+    assert_eq!(app.screen().input_text(&field).unwrap(), Some(""));
+    assert_eq!(count("token"), 1);
+    app.press("id:prefs-module-acme-vault-setting-action-browser")
+        .unwrap();
+    app.wait_for_within(&field, WAIT).unwrap();
+    assert_eq!(count("browser"), 1);
+
+    app.press("id:prefs-tab-secrets").unwrap();
+    app.wait_for_within(WORK, WAIT).unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:secret-prefer-acme.vault-shared")
+            .unwrap()
+    );
+    resize_settings(&mut app, 760.0);
+    let layout = Layout::of(app.screen());
+    layout.assert_within_sides(WORK, "id:prefs-surface");
+    app.press("id:prefs-secrets-add-app-btn").unwrap();
+    app.type_text(VALUE, "synthetic-draft").unwrap();
+    // Changing preferences cannot redirect an open form.
+    app.press(WORK).unwrap();
+    assert!(app.shows("Store new in Keychain. Keychain receives the value."));
+    app.press(&format!("{VALUE}-store-acme.vault-work"))
+        .unwrap();
+    assert_eq!(app.screen().input_text(VALUE).unwrap(), Some(""));
+    app.type_text(VALUE, "synthetic-hidden").unwrap();
+    app.press(&format!("{VALUE}-link")).unwrap();
+    assert_eq!(
+        app.screen().input_text(&format!("{VALUE}-query")).unwrap(),
+        Some("")
+    );
+    let query = format!("{VALUE}-query");
+    app.type_text(&query, "nonexistent").unwrap();
+    app.press(&format!("{VALUE}-find")).unwrap();
+    app.wait_for_within("No matching items.", WAIT).unwrap();
+    app.press(&format!("{VALUE}-create")).unwrap();
+    assert_eq!(app.screen().input_text(VALUE).unwrap(), Some(""));
+    app.type_text("id:prefs-secrets-app-name-input", "SERVICE_KEY")
+        .unwrap();
+    app.type_text(VALUE, "synthetic-value").unwrap();
+    app.press("id:prefs-secrets-app-save").unwrap();
+    app.wait_for_within("Saved app secret 'SERVICE_KEY' in Work.", WAIT)
+        .unwrap();
+    let managed = db.list_secrets().unwrap().pop().unwrap();
+    assert_eq!(managed.binding.origin, SecretOrigin::Managed);
+    assert_eq!(count("create"), 1);
+
+    let find = |app: &mut App, id: &str, reference: &str| {
+        app.type_text(&format!("id:{id}-query"), reference).unwrap();
+        app.press(&format!("id:{id}-find")).unwrap();
+        let choice = format!("id:{id}-item-0");
+        app.wait_for_within(&choice, WAIT).unwrap();
+        app.press(&choice).unwrap();
+    };
+    app.press("id:prefs-secrets-add-credential-btn").unwrap();
+    app.type_text("id:prefs-secrets-credential-name-input", "Work token")
+        .unwrap();
+    app.press("id:prefs-secrets-credential-value-input-link")
+        .unwrap();
+    let parent = managed.binding.item_id.as_ref().unwrap();
+    find(
+        &mut app,
+        "prefs-secrets-credential-value-input",
+        &format!("{parent}/pin"),
+    );
+    app.press("id:prefs-secrets-credential-save").unwrap();
+    app.wait_for_within("id:prefs-credential-update-Work token", WAIT)
+        .unwrap();
+    assert_eq!(count("read"), 0);
+    assert_eq!(count("create"), 1);
+    app.press("id:prefs-secret-update-SERVICE_KEY").unwrap();
+    assert!(app.shows("Replacing this value may also affect Work token (GitHub token). You cannot delete the vault item while these bindings exist. Removing it from Bruk leaves the other links intact."));
+    assert!(
+        !app.screen()
+            .matches(&format!("id:secret-delete-vault-{}", managed.id))
+            .unwrap()
+    );
+    app.type_text("id:prefs-secret-update-input", "new")
+        .unwrap();
+    app.press("id:prefs-secret-update-save").unwrap();
+    app.wait_for_within("Updated 'SERVICE_KEY'.", WAIT).unwrap();
+    assert_eq!(count("replace"), 1);
+    app.press("id:prefs-secret-delete-SERVICE_KEY").unwrap();
+    app.wait_for_within("Removed secret 'SERVICE_KEY'.", WAIT)
+        .unwrap();
+    let linked = db.list_secrets().unwrap().pop().unwrap();
+    assert_eq!(linked.binding.origin, SecretOrigin::Linked);
+    assert_eq!(linked.binding.item_id, managed.binding.item_id);
+    assert_eq!(count("delete"), 0);
+    app.press("id:prefs-credential-update-Work token").unwrap();
+    find(&mut app, "prefs-credential-update-input", "deploy/key");
+    app.press("id:prefs-credential-update-save").unwrap();
+    app.wait_for_within("Updated 'Work token'.", WAIT).unwrap();
+    assert_eq!(
+        db.get_secret(&linked.id)
+            .unwrap()
+            .unwrap()
+            .binding
+            .reference,
+        "deploy/token"
+    );
+    app.press("id:prefs-credential-delete-Work token").unwrap();
+    app.wait_for_within("Unlinked secret 'Work token'.", WAIT)
+        .unwrap();
+    assert_eq!(count("delete"), 0);
+
+    app.press_window_close("preferences").unwrap();
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("Billing · Issues & intake").unwrap();
+    app.press("id:ps-tab-environment").unwrap();
+    app.press("id:ps-env-add-btn").unwrap();
+    app.type_text("id:ps-env-key-input", "PROJECT_KEY").unwrap();
+    app.press("id:ps-env-secret-checkbox").unwrap();
+    app.type_text("id:ps-env-value-input", "synthetic-hidden")
+        .unwrap();
+    app.press("id:ps-env-secret-checkbox").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:ps-env-value-input").unwrap(),
+        Some("")
+    );
+    app.press("id:ps-env-secret-checkbox").unwrap();
+    app.press("id:ps-env-value-input-store-acme.vault-shared")
+        .unwrap();
+    assert!(!app.screen().matches("id:ps-env-value-input").unwrap());
+    find(&mut app, "ps-env-value-input", "deploy/token");
+    app.press("id:ps-env-save").unwrap();
+    app.wait_for_within("id:ps-secret-row-PROJECT_KEY", WAIT)
+        .unwrap();
+    app.press("id:ps-tab-general").unwrap();
+    app.press("id:ps-use-token-btn").unwrap();
+    app.press("id:ps-token-input-link").unwrap();
+    find(&mut app, "ps-token-input", "deploy/token");
+    app.press("id:ps-token-save").unwrap();
+    app.wait_for_within(
+        "Personal access token · Billing GitHub token (Work · Deploy · Token)",
+        WAIT,
+    )
+    .unwrap();
+    let settings = db.load_project_settings(project.id).unwrap().unwrap();
+    let pat = db
+        .get_secret(&settings.github_pat_id.unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(pat.is_github_token());
+    assert_eq!(pat.binding.origin, SecretOrigin::Linked);
+    let records = db.list_secrets().unwrap();
+    assert!(records.iter().any(|r| r.project_id() == Some(project.id)
+        && r.binding.store == "shared"
+        && r.binding.origin == SecretOrigin::Linked));
+    assert_eq!(count("create"), 1);
+    assert_eq!(count("delete"), 0);
+    assert_eq!(count("read"), 0);
+    assert_eq!(count("replace"), 1);
+    for file in [path.clone(), path.with_extension("db-wal"), calls.clone()] {
+        if let Ok(bytes) = fs::read(file) {
+            assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-"));
+        }
+    }
+    assert_eq!(fs::read_dir(repo).unwrap().count(), 0);
+}
+
+#[test]
+fn packaged_vault_rechecks_a_lost_reply_without_replaying_and_confirms_remote_deletion() {
+    use factory_core::{ProjectDatabase, secrets::SecretOrigin};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let db = ProjectDatabase::open(home.join("factory.db")).unwrap();
+    let mut app = install_vault(home);
+    let data = home.join("modules/acme.vault/data");
+    let count = |op| vault_calls(&data.join("calls"), op);
+    app.press("id:prefs-tab-secrets").unwrap();
+    let work = "id:secret-prefer-acme.vault-work";
+    app.wait_for_within(work, WAIT).unwrap();
+    app.press(work).unwrap();
+    assert_eq!(
+        count("token") + count("browser") + count("find") + count("read"),
+        0
+    );
+    fs::write(data.join("locked"), "").unwrap();
+    app.press("id:secret-stores-refresh").unwrap();
+    app.wait_for_within(
+        "Preferred store unavailable (acme.vault/work). Choose a store before saving.",
+        WAIT,
+    )
+    .unwrap();
+    app.press("id:prefs-secrets-add-app-btn").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:prefs-secrets-app-value-input")
+            .unwrap()
+    );
+    fs::remove_file(data.join("locked")).unwrap();
+    app.press("id:secret-stores-refresh").unwrap();
+    app.wait_for_within("id:prefs-secrets-app-value-input", WAIT)
+        .unwrap();
+    app.type_text("id:prefs-secrets-app-name-input", "RELEASE_KEY")
+        .unwrap();
+    app.type_text("id:prefs-secrets-app-value-input", "synthetic-value")
+        .unwrap();
+    fs::write(data.join("drop-next"), "").unwrap();
+    fs::write(data.join("pending"), "").unwrap();
+    app.press("id:prefs-secrets-app-save").unwrap();
+    // The peer commits the create, exits without replying, then reconnects automatically.
+    app.wait_for_within(
+        "Create in Work is pending. Check again later.",
+        Duration::from_secs(25),
+    )
+    .unwrap();
+    let row = db.list_secrets().unwrap().pop().unwrap();
+    assert!(row.pending.is_some());
+    assert_eq!(count("create"), 1);
+    assert!(count("status") >= 1);
+    assert!(
+        !app.screen()
+            .matches("id:prefs-secret-update-RELEASE_KEY")
+            .unwrap()
+    );
+    fs::remove_file(data.join("pending")).unwrap();
+    app.press(&format!("id:secret-recheck-{}", row.id)).unwrap();
+    app.wait_for_within("id:prefs-secret-update-RELEASE_KEY", WAIT)
+        .unwrap();
+    let row = db.get_secret(&row.id).unwrap().unwrap();
+    assert!(row.pending.is_none());
+    assert_eq!(row.binding.origin, SecretOrigin::Managed);
+    assert_eq!(count("create"), 1);
+    app.press("id:prefs-secret-update-RELEASE_KEY").unwrap();
+    let delete = format!("id:secret-delete-vault-{}", row.id);
+    let alert = app.open_alert(&delete);
+    assert_eq!(
+        alert.title,
+        Some(format!("Delete {} from Work?", row.binding.item_label))
+    );
+    app.choose_alert("Cancel");
+    assert_eq!(count("delete"), 0);
+    app.open_alert(&delete);
+    app.choose_alert("Delete Vault Item");
+    app.wait_for_within("Deleted secret 'RELEASE_KEY'.", WAIT)
+        .unwrap();
+    assert!(db.list_secrets().unwrap().is_empty());
+    assert_eq!(count("delete"), 1);
+    assert_eq!(count("create"), 1);
+    assert_eq!(
+        count("token") + count("browser") + count("find") + count("read"),
+        0
+    );
+}
