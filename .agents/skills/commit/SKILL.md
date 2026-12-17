@@ -1,118 +1,112 @@
 ---
 name: commit
 description: >-
-  Stages changes that are ready to commit, determines and suggests release
-  trailers (`Version-Bump` and `Changelog`), and creates a git commit using a
-  Go-style commit message (`<scope>: <lowercase summary>`). Use when the user
-  asks to commit changes, create a commit, or prepare staged work for commit.
+  Create a local Git commit or draft a commit message using Bruk's release
+  trailers. Use when the user asks to commit changes, prepare staged work
+  for commit, or write a commit message.
 ---
 
-# Commit (Go-Style)
+# Commit changes
 
-Inspect the working tree, stage only the changes that are ready, determine
-whether release trailers are warranted, and commit them with a Go-style commit
-message.
+## Select the changes
 
-## Steps
+Inspect `git status --short`, `git diff --cached`, `git diff`, and relevant
+untracked files. For a draft, use the requested diff and leave the index
+and history untouched.
 
-1. **Inspect the working tree**
-   Run `git status` and review `git diff` (and `git diff --cached` if anything
-   is already staged) to understand every modified and untracked file.
+For a commit, stage only the intended paths or hunks. Preserve unrelated
+staged and unstaged work. If other work is staged, use
+`git commit --only -- <paths>` only when the full working copies of those
+paths belong in the commit. For mixed hunks, use a temporary index to
+isolate the intended changes.
 
-2. **Stage only what is ready**
-   - Stage complete, coherent changes that belong together using explicit paths
-     (`git add <path>...`).
-   - Do **not** blindly run `git add -A` if there are unrelated edits,
-     work-in-progress files, scratch files, build artifacts, or secrets in the
-     working tree.
-   - If the user has already curated the index (`git diff --cached`), respect
-     what is staged and only add other ready files if clearly intended.
-   - Verify the staged set with `git diff --cached --stat` before committing.
+Review the exact diff for accidental files and secrets. Check the intended
+index with `git diff --cached --stat` and `git diff --cached --check`.
+Run checks relevant to the change.
 
-3. **Determine and suggest release trailers**
-   Releases are versioned from `Version-Bump` trailers and assembled into
-   GitHub Release notes from `Changelog` trailers via `git-cliff` (`cliff.toml`).
+## Write the message
 
-   - **Evaluate the staged diff** to decide what is needed:
-     - **Omit both trailers** for internal-only changes with no user-facing
-       impact (CI workflows, build/release scripts, tests, internal refactors,
-       docs, agent skills).
-     - **`Version-Bump: Patch`** for user-visible bug fixes, crash/hang fixes,
-       or small UX polish.
-     - **`Version-Bump: Minor`** for backwards-compatible new user-facing
-       features, settings, or workflow capabilities.
-     - **`Version-Bump: Major`** for breaking changes to user data,
-       configuration/workflow schemas, or behavior that break compatibility or
-       require migration.
-   - **If the user did not specify trailer values** (and did not ask to commit
-     without confirmation):
-     - Make your own determination from the diff and draft clear, user-facing
-       `Changelog:` sentence(s) describing the user impact (not internal
-       implementation details).
-     - **Suggest** your proposed trailers (or explain why no release trailers
-       are needed) and ask the user to confirm or adjust before running
-       `git commit`.
-   - **If the user gave only a bump level or only a changelog note**, infer and
-     suggest the missing counterpart so the pair is valid before committing.
+### Subject
 
-4. **Write a Go-style commit message**
-   Follow the Go project's commit message conventions:
+Use `<area>: <imperative summary>` with a short, stable component name.
+Add a second prefix only when it clarifies the scope, as in
+`settings: fonts: keep custom choices on one row`. Use lowercase except
+for proper nouns and acronyms. Omit the trailing period. Aim for 50
+characters. **Never exceed 60 characters**, including prefixes and spaces.
 
-   - **Subject line**: `<scope>: <short summary>`
-     - `<scope>` names the primary crate, module, directory, or area changed
-       (e.g., `factory-core`, `factory-app/ui`, `agents`, `docs`, or `all` for
-       repo-wide changes).
-     - Start `<short summary>` with a **lowercase** imperative verb (`add`,
-       `fix`, `refactor`, `update`, `remove`) — unless starting with an
-       identifier or proper noun.
-     - No trailing period.
-     - Aim for ≤ 72 characters.
-   - **Body** *(include for non-trivial changes; omit for tiny, self-evident ones)*:
-     - Leave one blank line after the subject.
-     - Write complete sentences explaining **why** the change is made and any
-       important design decisions or caveats.
-     - Wrap prose around 72 characters.
-   - **Trailers** *(placed as the final paragraph at the end of the commit
-     message with no trailing paragraphs afterward; validated in CI by
-     `scripts/lint-commit-trailers.sh`)*:
-     - `Version-Bump: Major|Minor|Patch` — optional; at most one per commit;
-       exact key casing (`Version-Bump:`) and exact value (`Major`, `Minor`, or
-       `Patch`).
-     - `Changelog: <sentence>` — **required** whenever `Version-Bump` is
-       present and **forbidden** without `Version-Bump`; exact key casing
-       (`Changelog:`), non-empty user-facing sentence. May be repeated when a
-       single commit includes multiple distinct user-facing changes.
-     - **Issue trailers** *(when applicable)*: use `Fixes: #123` / `Updates: #123`
-       (with a colon so git's trailer block stays valid alongside `Version-Bump`
-       and `Changelog`).
+### Body
 
-   **Examples:**
+Leave a blank line after the subject. Describe the current behavior in
+the present tense, explain why it matters, and state the solution in the
+imperative. Wrap body lines at 60 characters. A trivial internal change
+can use the subject alone.
 
-   ```text
-   factory-core: skip pending steps when cancelling a run
+### Release trailers
 
-   Cancelling an active run previously left unstarted steps in the pending
-   state, making run summaries ambiguous. Mark both running and pending
-   steps as skipped so terminal runs have no lingering active steps.
+Choose trailers automatically. If the change affects how people use Bruk
+or its features, include one `Version-Bump:` and at least one `Changelog:`.
+Omit both for internal-only changes. Use any values the user supplied
+and fill in missing ones. Choose the highest applicable bump.
 
-   Version-Bump: Patch
-   Changelog: Fixed cancelled workflow runs leaving unstarted steps stuck in pending state.
-   ```
+- **Major** for breaking changes or required migrations.
+- **Minor** for backward-compatible features, settings, or deprecations.
+- **Patch** for compatible fixes, UX polish, and small improvements.
 
-   ```text
-   factory-app/ui: add inline project registration form
+**Only `Version-Bump: Major` requires explicit user approval.** If the user
+hasn't already approved a Major bump for this commit, explain what breaks,
+show the proposed trailers, and wait for approval before committing.
+Proceed without confirmation for Minor, Patch, or no release trailers.
 
-   Version-Bump: Minor
-   Changelog: Added an inline form for registering projects directly from the sidebar.
-   ```
+After a blank line, group all trailers in the final paragraph. Match the
+key and value casing exactly. Write each `Changelog:` entry on one unwrapped
+line for end users. Use separate entries for distinct changes. For Major,
+include what breaks and how to migrate. Put any issue references in the
+same block using `Fixes: #123` or `Updates: #123`.
 
-   ```text
-   all: initialize Rust and Native Shell macOS workspace
-   ```
+```text
+workflows: skip pending steps on cancellation
 
-5. **Commit and verify**
-   - Commit with `git commit` (using `-m` paragraphs or a heredoc — never
-     amend or bypass hooks unless the user explicitly asks).
-   - Verify with `bash scripts/lint-commit-trailers.sh HEAD`,
-     `git log -1 --stat`, and `git status --short`, and report the commit hash,
-     subject, release trailers (if any), and any intentionally unstaged files.
+Pending steps make cancelled runs look active. Mark
+unstarted steps as skipped when a run is cancelled.
+
+Version-Bump: Patch
+Changelog: Show unstarted steps as skipped in cancelled workflow runs
+```
+
+```text
+projects: register projects from the sidebar
+
+The registration form hides the project list, making it
+hard to check which projects are already registered.
+Open the form inline so the list stays visible.
+
+Version-Bump: Minor
+Changelog: Add projects directly from the sidebar
+```
+
+```text
+tests: remove an unused workflow fixture
+```
+
+### Reverts
+
+Keep a native Git revert separate from other changes. Preserve Git's
+full `This reverts commit <hash>.` line. Keep the generated `Revert "..."`
+subject if it fits within 60 characters. Otherwise shorten it to
+`<area>: revert <summary>`. Check stable release history. Omit both release
+trailers when cancelling an unreleased change. Flag any original trailers
+that Bruk still counts toward the next release. Classify reversions of
+shipped changes by their impact on users.
+
+## Verify the result
+
+Check that the entire subject and each body line fit within 60 characters.
+Leave trailer lines and Git's exact revert reference unwrapped. For a
+draft, return the message and stop.
+
+Commit with hooks enabled. If a hook fails, resolve the issue within
+scope and review any changed files before retrying. Verify with
+`bash scripts/lint-commit-trailers.sh HEAD`, `git show --stat HEAD`, and
+`git status --short`. Report the short hash, subject, release trailers
+(if any), checks, and remaining changes. Amend, rewrite history, or push
+only when explicitly requested.

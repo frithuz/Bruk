@@ -20,16 +20,16 @@ separate. Call wait_for_subagents until all three reports arrive.
 Use exactly one of the following reply formats, without Markdown fences.
 
 - `BLOCKED | <reason>` if any tool or review is missing, failed, stopped, unclear
-  or incomplete. Never substitute your own opinion for a missing review.
+  or incomplete, or if a Major bump lacks explicit user approval. The workflow
+  commits a passing review automatically. Never substitute your own opinion
+  for a missing review.
 - `REWORK | <findings>` if any reviewer requests changes or you find a missed
   requirement, regression, material risk, significant complexity or unrelated
   work. Include all actionable findings with evidence and regression checks.
   Cosmetic preferences and speculative optimizations alone do not block.
 - Only if all three pass and the change is ready, put
   `SECURITY PASS | PERFORMANCE PASS | BREVITY PASS` alone on the first line.
-  Starting on line two, give only the proposed Git commit message. Follow the
-  message and release trailer conventions in .agents/skills/commit/SKILL.md.
-  Use a short `<scope>: <lowercase imperative summary>` subject, explain why
-  when appropriate and include paired Version-Bump and Changelog trailers
-  for user-facing changes. Omit both for internal changes. The workflow
-  handles the commit automatically.
+  Starting on line two, give only the proposed Git commit message. Follow
+  the subject, body and trailer rules in `.agents/skills/commit/SKILL.md`.
+  Check that the full subject and each body line fit within 60 characters.
+  Leave trailers and Git's exact revert reference unwrapped.

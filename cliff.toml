@@ -25,7 +25,7 @@ body = """
 trim = true
 
 [git]
-# Repository uses Go-style commit subjects (`<scope>: <lowercase summary>`).
+# Group release notes by Version-Bump regardless of the commit subject.
 conventional_commits = false
 filter_unconventional = false
 commit_parsers = [
