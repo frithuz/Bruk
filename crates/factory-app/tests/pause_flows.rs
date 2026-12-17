@@ -392,14 +392,20 @@ states:
             .any(|request| gate.gate_id.ends_with(&request.work.attempt))
     })
     .unwrap();
-    app.wait_for("id:wf-approve-gate-btn").unwrap();
-    app.wait_for("id:wf-artifact-0-compare").unwrap();
+    // Let the resumed review finish verifying the files before corrupting
+    // one. The press should exercise the second check at approval time.
+    let ready = |screen: &nsh_testing::Screen| {
+        screen.matches("id:wf-artifact-0-compare").unwrap_or(false)
+            && screen.enabled("id:wf-approve-gate-btn").unwrap_or(false)
+    };
+    app.wait_until_idle().unwrap();
+    app.wait_until("resumed approval", RUN_WAIT, ready).unwrap();
     fs::write(&file, b"Private plan X\n").unwrap();
-    app.press("id:wf-approve-gate-btn").unwrap();
+    app.press_now("id:wf-approve-gate-btn").unwrap();
     app.wait_for("Cannot verify artifact").unwrap();
     fs::write(&file, b"Private plan 2\n").unwrap();
     app.press("id:wf-artifact-refresh").unwrap();
-    app.wait_for("id:wf-artifact-0-compare").unwrap();
+    app.wait_until("restored plan", RUN_WAIT, ready).unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
     assert_eq!(wait_for_run_saved(&mut app, 1, State::Succeeded), run);
     drop(app);
