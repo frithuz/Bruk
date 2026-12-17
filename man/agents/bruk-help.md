@@ -106,6 +106,17 @@ Call `validate_agent` with `{"fallback_id":"review","markdown":"---\nsandbox: re
 The fallback supplies a missing ID and defaults to `draft`. Check warnings for ignored keys
 and references that need project context.
 
+## Checking color themes
+
+Call `validate_theme` with
+`{"json":"{\"id\":\"ink\",\"title\":\"Ink\",\"light\":{\"background\":\"#FFFFFF\",\"surface\":\"#FAFAFA\",\"sidebar\":\"#EEEEEE\",\"foreground\":\"#222222\"},\"dark\":{\"background\":\"#111111\",\"surface\":\"#222222\",\"sidebar\":\"#181818\",\"foreground\":\"#FFFFFF\"}}","wcag":"aaa"}`.
+
+Send up to 64 KiB of JSON text for one theme, a themes block, a manifest or a
+complete `module.json`. The tool reads only the text you send. Check `valid` and
+`errors` for the format, then review `warnings` for color pairs below the
+[contrast thresholds](../modules/themes.md#validate-a-theme). Omit `wcag` for AA.
+The tool returns the first 256 warnings and the full `warning_count`.
+
 ## Checking server configuration
 
 Call `validate_mcp_config` with

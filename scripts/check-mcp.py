@@ -435,6 +435,78 @@ class Protocol(unittest.TestCase):
         self.assertTrue(check("---\nextends: project/base\n---")["warnings"])
         self.assertFalse(check("PRIVATE", fallback_id="../a")["valid"])
 
+    def test_validate_theme(self):
+        source = Path(__file__).resolve().parents[1] / "examples/native-module/themes/module.json"
+        draft = json.loads(source.read_text())
+        report = self.client.call("validate_theme", json=source.read_text())
+        self.assertTrue(report["valid"])
+        self.assertEqual(report["themes"], ["paper", "indigo"])
+        self.assertEqual(report["wcag"], "aa")
+        self.assertEqual(report["warnings"], [])
+
+        def cli(*args, stdin=None):
+            return subprocess.run([binary, "theme", "validate", *args], input=stdin,
+                                  cwd=self.client.cwd, env=self.client.env,
+                                  timeout=10, capture_output=True, text=True)
+
+        # The packaged binary may have no access to this checkout.
+        with tempfile.TemporaryDirectory(dir=self.client.cwd) as directory:
+            module = Path(directory) / "module.json"
+            module.write_text(source.read_text())
+            for path in [module, module.parent]:
+                result = cli("--format=json", path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), report)
+            plain = cli(module)
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            self.assertIn("indigo", plain.stdout)
+            explicit = cli("--format=text", module)
+            self.assertEqual(explicit.returncode, 0, explicit.stderr)
+            self.assertEqual(explicit.stdout, plain.stdout)
+
+        selection, = self.client.call("validate_theme", json=source.read_text(), wcag="aaa")["warnings"]
+        self.assertEqual(selection["theme"], "indigo")
+        self.assertEqual(selection["foreground_color"], "#FFFFFF")
+        self.assertEqual(selection["background"], "accent")
+        self.assertAlmostEqual(selection["ratio"], 6.744776, places=6)
+        paper = draft["manifest"]["contributions"]["themes"][0]
+        paper["dark"]["foreground"] = "#949494"
+        text = json.dumps(paper)
+        self.assertFalse(self.client.call("validate_theme", json=text)["warnings"])
+        enhanced = self.client.call("validate_theme", json=text, wcag="aaa")
+        self.assertTrue(enhanced["valid"])
+        self.assertTrue(enhanced["warnings"])
+        for warning in enhanced["warnings"]:
+            self.assertEqual(warning["theme"], "paper")
+            self.assertEqual(warning["appearance"], "dark")
+            self.assertEqual(warning["minimum"], 7)
+            self.assertLess(warning["ratio"], 7)
+        result = cli("-", "--wcag", "aaa", "--format=json", stdin=text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), enhanced)
+
+        paper["dark"]["foreground"] = "SENTINEL"
+        text = json.dumps(draft)
+        invalid = self.client.call("validate_theme", json=text)
+        self.assertFalse(invalid["valid"])
+        self.assertIn("dark.foreground", str(invalid["errors"]))
+        self.assertNotIn("SENTINEL", str(invalid))
+        result = cli("-", stdin=text)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("#RRGGBB", result.stderr)
+        result = cli("--format=json", "-", stdin=text)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), invalid)
+        for option in ["--json", "--format=xml", "--format="]:
+            self.assertEqual(cli(option, "-", stdin=text).returncode, 2)
+        self.assertEqual(cli("--wcag", "a", "-").returncode, 2)
+        self.assertEqual(cli("--help").returncode, 0)
+        self.assertFalse(self.client.call("validate_theme", json=str(source))["valid"])
+        self.client.rejects("validate_theme", path=str(source))
+        self.client.rejects("validate_theme", json=text, wcag="a")
+        self.client.rejects("validate_theme", json=" " * 65537)
+        self.assertFalse(any(self.client.cwd.iterdir()))
+
     def test_validate_mcp_config(self):
         def check(text, **args):
             r = self.client.call("validate_mcp_config", json=text, **args)
@@ -750,7 +822,7 @@ states:
         checkout = {"list_workflows", "export_workflow_json"}
         both = {"diagnose_project"}
         defaults = {t["name"] for t in self.tools}
-        self.assertEqual(len(defaults), 18)
+        self.assertEqual(len(defaults), 19)
         manual = (Path(__file__).resolve().parents[1] / "man/agents/bruk-help.md").read_text()
         allowed = self.connect(root, "--app-data", "--checkout", str(root))
         tools = allowed.request("tools/list")["result"]["tools"]

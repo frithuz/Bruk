@@ -20,14 +20,16 @@ mod copy;
 mod install;
 #[cfg(test)]
 mod tests;
+mod themes;
 
 pub use access::{AccessError, ExternalState, PackageReview};
+pub use themes::parse_theme_config;
 
 /// Under the active profile's `modules` directory, alongside per-module writable storage.
 pub const EXTERNAL_DIR: &str = "external";
 
-// A hello response has to fit in one protocol frame. Also bound reads of a growing file.
-const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
+/// A hello response has to fit in one protocol frame. Also bound reads of a growing file.
+pub const MAX_MANIFEST_BYTES: u64 = factory_module_protocol::MAX_FRAME as u64;
 
 #[derive(Deserialize)]
 struct PackageFile {
@@ -161,22 +163,13 @@ fn read_package_file<T: serde::de::DeserializeOwned>(directory: &Path) -> Result
     serde_json::from_slice(&bytes).map_err(|err| format!("Invalid module.json: {err}"))
 }
 
-fn read_package(directory: &Path) -> Result<Package, String> {
-    let PackageFile { hello, entrypoint } = read_package_file(directory)?;
+// The package declaration can be checked before there is an executable on disk.
+fn check_metadata(hello: &Hello, entrypoint: &str) -> Result<(), String> {
     let manifest = &hello.manifest;
     let id = manifest.id.as_str();
     if id == EXTERNAL_DIR || BUILTIN_MODULE_IDS.contains(&id) {
         return Err(format!("Bruk reserves the module ID `{id}`"));
     }
-    // Only the correctly named directory can claim this ID, regardless of scan order.
-    if directory.file_name().and_then(|name| name.to_str()) != Some(id) {
-        return Err(if directory.with_file_name(id).symlink_metadata().is_ok() {
-            format!("Duplicate module ID `{id}`. Only the directory named `{id}` may use it.")
-        } else {
-            format!("The directory name must match the module ID `{id}`")
-        });
-    }
-    manifest.validate().map_err(|err| err.to_string())?;
     if manifest.version.contains(char::is_control) || manifest.name.contains(char::is_control) {
         return Err("The module name and version cannot contain control characters".into());
     }
@@ -190,8 +183,33 @@ fn read_package(directory: &Path) -> Result<Package, String> {
         }
     }
     Offer::default()
-        .negotiate(&hello)
+        .negotiate(hello)
         .map_err(|err| err.to_string())?;
+    // Check the unnormalised components, including on platforms where backslashes are legal.
+    if entrypoint.contains(['\\', ':', '\0'])
+        || entrypoint
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err("The entrypoint must be a relative path inside the package".into());
+    }
+    Ok(())
+}
+
+fn read_package(directory: &Path) -> Result<Package, String> {
+    let PackageFile { hello, entrypoint } = read_package_file(directory)?;
+    check_metadata(&hello, &entrypoint)?;
+    let manifest = &hello.manifest;
+    let id = manifest.id.as_str();
+    // Only the correctly named directory can claim this ID, regardless of scan order.
+    if directory.file_name().and_then(|name| name.to_str()) != Some(id) {
+        return Err(if directory.with_file_name(id).symlink_metadata().is_ok() {
+            format!("Duplicate module ID `{id}`. Only the directory named `{id}` may use it.")
+        } else {
+            format!("The directory name must match the module ID `{id}`")
+        });
+    }
+    manifest.validate().map_err(|err| err.to_string())?;
     let directory = directory.canonicalize().map_err(|err| err.to_string())?;
     // Opening a path by ID may have matched a differently spelled folder on macOS.
     if directory.file_name().and_then(|name| name.to_str()) != Some(id) {
@@ -207,14 +225,6 @@ fn read_package(directory: &Path) -> Result<Package, String> {
 }
 
 fn executable_path(directory: &Path, entrypoint: &str) -> Result<PathBuf, String> {
-    // Check the unnormalised components, including on platforms where backslashes are legal.
-    if entrypoint.contains(['\\', ':', '\0'])
-        || entrypoint
-            .split('/')
-            .any(|part| matches!(part, "" | "." | ".."))
-    {
-        return Err("The entrypoint must be a relative path inside the package".into());
-    }
     let mut path = directory.to_owned();
     let mut parts = entrypoint.split('/').peekable();
     while let Some(part) = parts.next() {

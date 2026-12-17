@@ -13,6 +13,7 @@ mod projects;
 mod runs;
 mod server;
 mod simulation;
+mod themes;
 mod workflows;
 
 use rmcp::{
@@ -22,8 +23,10 @@ use rmcp::{
 
 pub fn run_if_asked(version: impl FnOnce() -> String) -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
-    if args.next()?.as_os_str() != "mcp" {
-        return None;
+    match args.next()?.to_str()? {
+        "theme" => return Some(themes::run(args)),
+        "mcp" => {}
+        _ => return None,
     }
     let mut app_data = false;
     let mut checkout = None;

@@ -47,6 +47,40 @@ Omit `accent` to follow the user's macOS accent color. To supply your own, add a
 such as `"accent": "#5147CB"` to either or both palettes. Bruk adjusts label contrast
 and chooses light or dark text for filled selections.
 
+## Validate a theme
+
+Check a draft before building or installing the module. Run the command from the folder
+containing `module.json`.
+
+```sh
+bruk=/Applications/Bruk.app/Contents/MacOS/Bruk
+"$bruk" theme validate module.json
+"$bruk" theme validate --wcag aaa --format=json module.json
+```
+
+Pass a file, a directory containing `module.json`, or `-` to read standard input.
+You can also check just the manifest, the `{"themes":[…]}` block above or a single
+theme object. Fragments use the current module API unless the manifest specifies a
+version. The command reads up to 8 MiB and never runs the module.
+
+The exit status is 0 for a valid declaration, 1 for a format error and 2 for a usage
+or I/O error. Contrast warnings leave the status unchanged. The default is
+`--format=text`. Use `--format=json` for a report like the one from
+[Bruk's MCP tool](../agents/bruk-help.md#checking-color-themes).
+
+Both appearances are checked. Bruk compares `foreground` with `background`, `surface`
+and `sidebar`. For an explicit `accent`, Bruk also checks the black or white label
+on a filled selection and the accent itself as a selection indicator on each surface.
+The default [WCAG AA](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html)
+minimum for normal text is 4.5:1. Use `--wcag aaa` to raise it to
+[7:1](https://www.w3.org/WAI/WCAG22/Understanding/contrast-enhanced.html).
+[Non-text indicators](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html)
+need 3:1 at either level.
+
+Treat these as checks on the supplied colors. Bruk adjusts labels at runtime, and
+system accents and derived states can vary. Review the rendered theme in both
+appearances before shipping.
+
 ## Try the example
 
 The [Studio package](../../examples/native-module/themes/module.json) offers Paper,
