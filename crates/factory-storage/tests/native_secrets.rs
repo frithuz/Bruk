@@ -192,21 +192,19 @@ fn native_and_builtin_with_one_profile_across_disconnects_and_restarts() {
             .is_none()
     );
 
-    let package = if let Some(path) = std::env::var_os("BRUK_TEST_VAULT_PACKAGE") {
-        PathBuf::from(path)
-    } else {
-        let build = Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../examples/native-module/package.py"
-            ))
-            .args(["--example", "vault"])
-            .arg(root)
-            .status()
-            .unwrap();
-        assert!(build.success());
-        root.join("acme.vault.zip")
-    };
+    let build = Command::new("python3")
+        .arg("-I")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/native-module/package.py"
+        ))
+        .args(["--example", "vault"])
+        .arg(root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .status()
+        .unwrap();
+    assert!(build.success());
+    let package = root.join("acme.vault.zip");
     let installed = app.host.install_package(&package, &cancel).unwrap();
     assert!(app.host.secret_providers().provider(MODULE).is_none());
     app.host
@@ -254,6 +252,28 @@ fn native_and_builtin_with_one_profile_across_disconnects_and_restarts() {
         }
         profile.flag("rotated");
     }
+    // A later transcript can quote both revisions and an earlier Keychain value.
+    let redactor = app.resolver.handled_secrets().redactor();
+    let mut stream = factory_secrets::StreamingRedactor::new(redactor.clone());
+    let mut text = String::new();
+    for chunk in [
+        "development token=d",
+        "ev n",
+        "ew key=prefix",
+        VALUE,
+        "suffix",
+    ] {
+        text.push_str(&stream.push(chunk));
+    }
+    text.push_str(&stream.flush());
+    assert!(text.starts_with("development token=[secret:"));
+    assert_eq!(text.matches("[secret:").count(), 3);
+    assert!(!text.contains(VALUE));
+    let mut payload = serde_json::json!({"password":"a", "description":"development"});
+    redactor.redact_json_value(&mut payload);
+    assert_eq!(payload["password"], "[secret:internal]");
+    assert_eq!(payload["description"], "development");
+
     let values = app.host.module_settings(MODULE).unwrap();
     app.host
         .invoke_module_setting_action(MODULE, "logout", &values)
