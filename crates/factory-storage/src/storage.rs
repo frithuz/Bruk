@@ -10,7 +10,9 @@ use std::{
 use chrono::NaiveDate;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
-use secrecy::{ExposeSecret, SecretString};
+#[cfg(test)]
+use secrecy::ExposeSecret;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -26,9 +28,10 @@ use factory_secrets::{
     SecretsMetadataSnapshot, Sharing, keychain_account_key, keychain_item_label,
     new_db_instance_id,
     redactor::SecretRedactor,
-    store::{SecretError, SecretStore, StoreStatus, write_and_verify},
-    validate_secret_value,
+    store::{SecretError, SecretStore, StoreStatus},
 };
+#[cfg(test)]
+use factory_secrets::{store::write_and_verify, validate_secret_value};
 use factory_types::{
     AgentProviderId, Project, ProjectId, ProjectSourceId, WorkKey, current_unix_seconds,
     default_provider, micros_to_cents,
@@ -36,6 +39,8 @@ use factory_types::{
 use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
 
+mod bindings;
+use factory_secrets::{Destination, SecretResolver, Selection};
 mod artifacts;
 pub use artifacts::{
     ArchivedVersion, ArtifactAttempt, ArtifactOutcome, ArtifactProgress, ArtifactRecipient,
@@ -2103,7 +2108,7 @@ impl ProjectDatabase {
     }
 
     /// Low-level update of an existing `SecretRecord` row.
-    pub fn update_secret_row(&self, record: &SecretRecord) -> Result<(), StorageError> {
+    fn update_secret_row(&self, record: &SecretRecord) -> Result<(), StorageError> {
         record.validate().map_err(StorageError::Secret)?;
         self.check_cross_store_env_uniqueness(record, Some(&record.id))?;
         let detail_json = serde_json::to_string(&SecretDetailJson::from_record(record))?;
@@ -2163,6 +2168,12 @@ impl ProjectDatabase {
         let mut record = self
             .get_secret(id)?
             .ok_or_else(|| StorageError::Secret(format!("secret '{id}' not found")))?;
+        if record.pending.is_some() {
+            return Err(StorageError::Secret(
+                "Resolve the pending operation first.".into(),
+            ));
+        }
+        record.revision += 1;
         record.expires_on = expires_on;
         record.updated_at = current_unix_seconds();
         self.update_secret_row(&record)?;
@@ -2171,6 +2182,7 @@ impl ProjectDatabase {
 
     /// In one SQLite transaction, deletes the `secrets` row and, when `account_key` is given,
     /// inserts `(id, account_key)` into `secret_tombstones`. Returns whether a row was deleted.
+    #[cfg(test)]
     fn delete_secret_row_with_tombstone(
         &self,
         id: &str,
@@ -2550,6 +2562,79 @@ pub trait TwoStoreSecrets {
         step: impl FnOnce(&ProjectDatabase) -> Result<T, StorageError>,
     ) -> Result<T, StorageError>;
 
+    /// Reserve the name before sending the value. The destination is selected
+    /// explicitly and is never taken from a preference during dispatch.
+    fn create_managed(
+        &self,
+        resolver: &SecretResolver,
+        record: SecretRecord,
+        destination: &Destination,
+        value: &SecretString,
+        project_name: Option<&str>,
+    ) -> Result<SecretRecord, StorageError> {
+        bindings::create(self, resolver, record, destination, value, project_name)
+    }
+
+    /// The editor supplies the other records shown in its replacement warning.
+    fn replace_managed(
+        &self,
+        resolver: &SecretResolver,
+        record: &SecretRecord,
+        value: &SecretString,
+        affected: &[SecretRecord],
+    ) -> Result<SecretRecord, StorageError> {
+        bindings::replace(self, resolver, record, value, affected)
+    }
+
+    fn link_secret(
+        &self,
+        resolver: &SecretResolver,
+        record: SecretRecord,
+        selection: &Selection,
+    ) -> Result<SecretRecord, StorageError> {
+        bindings::link(self, resolver, record, selection, false)
+    }
+
+    fn relink_secret(
+        &self,
+        resolver: &SecretResolver,
+        record: &SecretRecord,
+        selection: &Selection,
+    ) -> Result<SecretRecord, StorageError> {
+        bindings::link(self, resolver, record.clone(), selection, true)
+    }
+
+    /// The only removal available to an offline or linked destination.
+    fn remove_local(
+        &self,
+        resolver: &SecretResolver,
+        record: &SecretRecord,
+    ) -> Result<(), StorageError> {
+        bindings::remove(self, resolver, record)
+    }
+
+    /// Requires an explicit confirmation of the exact managed item shown.
+    fn delete_remote(
+        &self,
+        resolver: &SecretResolver,
+        confirmed: &SecretRecord,
+    ) -> Result<(), StorageError> {
+        bindings::delete(self, resolver, confirmed)
+    }
+
+    fn abandon_operation(
+        &self,
+        resolver: &SecretResolver,
+        record: &SecretRecord,
+    ) -> Result<(), StorageError> {
+        bindings::abandon(self, resolver, record)
+    }
+
+    /// Does not accept a value or dispatch a write, even after a restart.
+    fn reconcile_operations(&self, resolver: &SecretResolver) -> Result<(), StorageError> {
+        bindings::reconcile(self, resolver)
+    }
+
     /// Save the receiver credential outside the database lock. The project
     /// and its enrollment are checked again before activating the change.
     fn save_audit_preferences(
@@ -2569,6 +2654,7 @@ pub trait TwoStoreSecrets {
     ///
     /// On Keychain error, rolls back the `needs_value` row. A row deleted while its Keychain
     /// item was written has the item deleted again, and the create fails.
+    #[cfg(test)]
     fn create_keychain_secret(
         &self,
         store: &dyn SecretStore,
@@ -2629,6 +2715,7 @@ pub trait TwoStoreSecrets {
     ///
     /// The secret keeps its id and name, so whatever picked it gets the new value from its next
     /// read, and takes `expires_on` as its expiry date.
+    #[cfg(test)]
     fn replace_keychain_secret(
         &self,
         store: &dyn SecretStore,
@@ -2685,6 +2772,22 @@ pub trait TwoStoreSecrets {
     ) -> Result<SecretRecord, StorageError> {
         record.updated_at = current_unix_seconds();
         let instance_id = self.sqlite_step(|db| {
+            let existing = db
+                .get_secret(&record.id)?
+                .ok_or_else(|| StorageError::Secret("Secret no longer exists.".into()))?;
+            if existing.binding != record.binding
+                || existing.revision != record.revision
+                || existing.pending.is_some()
+                || record.pending.is_some()
+            {
+                return Err(StorageError::Secret(
+                    "Secret changed. Reopen the editor.".into(),
+                ));
+            }
+            record.revision += 1;
+            if record.binding.is_keychain() {
+                record.binding.item_label = keychain_item_label(&record, project_name)
+            }
             db.update_secret_row(&record)?;
             if record.binding.is_keychain() {
                 db.ensure_db_instance_id().map(Some)
@@ -2704,6 +2807,7 @@ pub trait TwoStoreSecrets {
     /// In one SQLite transaction, deletes the `secrets` row and inserts `(id, account_key)` into
     /// `secret_tombstones` (even when `state == 'needs_value'`), then deletes the Keychain item
     /// and clears the tombstone.
+    #[cfg(test)]
     fn delete_secret(&self, store: &dyn SecretStore, id: &str) -> Result<bool, StorageError> {
         let removed = self.sqlite_step(|db| {
             let Some(record) = db.get_secret(id)? else {

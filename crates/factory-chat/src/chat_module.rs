@@ -1325,10 +1325,11 @@ pub(crate) fn run_module_turn(
     if control.is_stopped() {
         return Ok((ChatSessionStatus::Stopped, None));
     }
-    let redactor = Arc::new(match resolved.as_ref() {
-        Some(resolved) => resolved.build_redactor_with_internals(std::iter::empty()),
-        None => SecretRedactor::empty(),
-    });
+    // A session can still quote values it received before rotation.
+    let redactor = request.secret_resolver.as_ref().map_or_else(
+        || Arc::new(SecretRedactor::empty()),
+        |resolver| resolver.handled_secrets().redactor(),
+    );
     let command_path = turn_command_path(request);
     if !request.project_env.contains_key("PATH")
         && let Some(notice) = command_path.notice()

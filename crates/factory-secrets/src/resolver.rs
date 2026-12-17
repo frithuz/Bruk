@@ -364,6 +364,7 @@ pub struct SecretResolver {
     registry: RwLock<Option<Arc<dyn ProviderRegistry>>>,
     generation: AtomicU64,
     single_flight: Mutex<BTreeMap<(FlightKey, String), Arc<Flight>>>,
+    active_operations: Mutex<BTreeSet<String>>,
     pending_last_used: Mutex<BTreeMap<SecretId, i64>>,
     pending_needs_value: Mutex<BTreeSet<SecretId>>,
     /// Every value read, kept until Bruk quits.
@@ -386,6 +387,7 @@ impl SecretResolver {
             registry: RwLock::new(None),
             generation: AtomicU64::new(1),
             single_flight: Mutex::new(BTreeMap::new()),
+            active_operations: Mutex::default(),
             pending_last_used: Mutex::new(BTreeMap::new()),
             pending_needs_value: Mutex::new(BTreeSet::new()),
             handled: HandledSecrets::new(),
@@ -437,6 +439,22 @@ impl SecretResolver {
                 .read()
                 .expect("resolver snapshot lock poisoned"),
         )
+    }
+
+    /// Hold this guard from before reserving a mutation through its last local
+    /// transaction. A concurrent reconnect must not check a still-live call.
+    pub fn claim_operation(&self, id: &str) -> Option<impl Drop + '_> {
+        struct Claim<'a>(&'a Mutex<BTreeSet<String>>, String);
+        impl Drop for Claim<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().remove(&self.1);
+            }
+        }
+        self.active_operations
+            .lock()
+            .unwrap()
+            .insert(id.into())
+            .then(|| Claim(&self.active_operations, id.into()))
     }
 
     pub fn set_registry(&self, registry: Arc<dyn ProviderRegistry>) {
@@ -801,22 +819,26 @@ impl SecretResolver {
         cancel: &CancellationToken,
     ) -> BTreeMap<String, Result<SecretString, SecretFailure>> {
         let epoch = self.provider_generation();
+        // Live handles can be revoked independently of the execution cache.
+        let isolated = self.registry().is_none();
         let mut out = BTreeMap::new();
         let mut groups = BTreeMap::<(&str, &str), Vec<&SecretRecord>>::new();
         for &rec in records {
             let b = &rec.binding;
-            if rec
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.outcome != PendingOutcome::Failed)
-            {
+            if snap.records.iter().any(|r| {
+                r.pending
+                    .as_ref()
+                    .is_some_and(|p| p.outcome != PendingOutcome::Failed)
+                    && (r.id == rec.id || r.binding.same_item(b))
+            }) {
                 out.insert(
                     rec.id.clone(),
                     Err(problem(rec, ProviderError::UnknownOutcome)),
                 );
             } else if rec.state == SecretState::NeedsValue {
                 out.insert(rec.id.clone(), Err(missing(rec)));
-            } else if b.is_keychain()
+            } else if isolated
+                && b.is_keychain()
                 && let Some(value) = cache.get(&rec.id, generation)
             {
                 out.insert(rec.id.clone(), Ok(value));
@@ -865,7 +887,8 @@ impl SecretResolver {
                     rec.id.clone(),
                     Err(problem(rec, ProviderError::Unavailable)),
                 );
-            } else if rec.binding.is_keychain()
+            } else if isolated
+                && rec.binding.is_keychain()
                 && let Some(Ok(value)) = out.get(&rec.id)
             {
                 cache.insert(rec.id.clone(), value.clone(), generation);
@@ -903,9 +926,19 @@ impl SecretResolver {
                 })
                 .collect();
             let perform = || -> Result<_, ProviderError> {
+                let stale = || {
+                    key.generation != self.generation() || key.epoch != self.provider_generation()
+                };
+                if stale() {
+                    return Err(ProviderError::Unavailable);
+                }
                 let (p, _) =
                     self.authorized_provider(&key.module, &key.store, Operation::Read, &ctx)?;
+                if stale() {
+                    return Err(ProviderError::Unavailable);
+                }
                 let results = p.read(&ctx, &key.store, &requests)?;
+                ctx.check()?;
                 validate_results(&requests, &results)?;
                 Ok(results
                     .into_iter()
