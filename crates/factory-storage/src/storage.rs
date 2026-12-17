@@ -921,8 +921,8 @@ impl ProjectDatabase {
                  '$.github_token_last4','$.github_pat_id','$.excluded_app_secrets')
                WHERE json_valid(value_json);
              UPDATE project_settings SET value_json=json_set(value_json,'$.env_vars',
-                (SELECT json_group_array(json(value)) FROM json_each(value_json, '$.env_vars')
-                 WHERE NOT coalesce(json_extract(value, '$.is_secret'), 0)))
+                json((SELECT json_group_array(json(value)) FROM json_each(value_json, '$.env_vars')
+                      WHERE NOT coalesce(json_extract(value, '$.is_secret'), 0))))
                WHERE json_valid(value_json) AND json_type(value_json, '$.env_vars')='array'
                  AND EXISTS (SELECT 1 FROM json_each(value_json, '$.env_vars')
                              WHERE json_extract(value, '$.is_secret'));"
