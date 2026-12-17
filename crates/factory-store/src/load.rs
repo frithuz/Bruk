@@ -16,8 +16,7 @@ use factory_secrets::{
     SecretFix, SecretProblem, SecretResolver, SecretStore, SecretsMetadataSnapshot, StoreStatus,
 };
 use factory_storage::{
-    DashboardDataset, DashboardGranularity, PersistedWorkflowRun, ProjectDatabase, StorageError,
-    WorkflowRunSummary,
+    DashboardDataset, PersistedWorkflowRun, ProjectDatabase, StorageError, WorkflowRunSummary,
 };
 use factory_types::{Project, default_provider};
 use factory_workflows::{
@@ -590,9 +589,12 @@ impl AppState {
             .iter()
             .map(|(name, queue)| (name.clone(), queue.merge_history()))
             .collect();
+        let mut dashboard = Dashboard {
+            merges,
+            ..Default::default()
+        };
         let mut workflow_run_slots = BTreeMap::new();
         let (
-            dashboard_dataset,
             inbox,
             machines_fleet,
             workflow_runs_detail,
@@ -607,8 +609,8 @@ impl AppState {
                 ("api-gateway".to_owned(), "Release prep".to_owned()),
                 default_run,
             );
+            dashboard.dashboard_dataset = DashboardDataset::sample();
             (
-                DashboardDataset::sample(),
                 InboxState::sample(),
                 MachinesFleet::sample(),
                 runs_detail,
@@ -639,7 +641,7 @@ impl AppState {
                 span.finish(format!("count={}", usage.len()));
                 usage
             };
-            let dashboard = {
+            {
                 let _span = factory_logging::boot_log::span("boot.store.build_dashboard_dataset");
                 let summaries: Vec<WorkflowRunSummary> = persisted_runs
                     .iter()
@@ -648,8 +650,8 @@ impl AppState {
                 load_workflow_history(&mut workflows_overviews, &summaries);
                 let requests = db.as_ref().and_then(|db| read_db(db, ProjectDatabase::dashboard_requests)
                     .inspect_err(|err| log::error!(target:"bruk::storage","db.dashboard_requests_failed err={err}")).ok()).unwrap_or_default();
-                DashboardDataset::from_records(&summaries, &chat_usage, &requests, &merges)
-            };
+                dashboard.record_activity(&summaries, &chat_usage, &requests);
+            }
             let mut runs_detail = BTreeMap::new();
             let mut active_key = (String::new(), String::new());
             for run in &persisted_runs {
@@ -669,7 +671,6 @@ impl AppState {
                 });
             }
             (
-                dashboard,
                 InboxState::empty(),
                 MachinesFleet::empty(),
                 runs_detail,
@@ -798,14 +799,7 @@ impl AppState {
                 syncing: BTreeSet::new(),
                 discarded_syncs: BTreeSet::new(),
             },
-            dashboard: Dashboard {
-                dashboard_dataset,
-                merges,
-                dashboard_granularity: DashboardGranularity::Week,
-                dashboard_period_offset: 0,
-                dashboard_project_filter: None,
-                tokens_show_table: false,
-            },
+            dashboard,
             inbox: Inbox {
                 inbox,
                 inbox_filter: InboxFilter::All,

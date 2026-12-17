@@ -65,9 +65,33 @@ saved with a budget loads without it.
 
 ## The Dashboard
 
+**Current work** shows what's happening now across active projects. Select a project in the
+toolbar to narrow both current work and usage. Changing the week or month affects only
+**Usage and history**.
+
+Each run or chat counts once. When the list is long, choose **Show all** to see the rest.
+If a run has several requests, select the one you want to open in the Inbox. A step waiting
+for setup opens directly on that step, even if another step is running. Select a run or chat
+to open it directly. Press ⇧⌘D to return to the Dashboard with the same project and period
+selected.
+
+- **Needs attention** includes questions, permission requests, setup problems, paused or held
+  work and interrupted runs. These take priority over reviews. Open an interrupted run to check
+  its saved work before continuing.
+- **Ready for review** counts runs waiting only for review. Two pending reviews on one run
+  give you two decisions and count as one run.
+- **Running** counts runs and chat replies working without a pending decision.
+- **Failed** shows a workflow's latest attempt for each issue or pull request if it failed.
+  Runs without a work item are grouped by workflow within the project. Starting another attempt
+  replaces the failure here. A chat appears here if its latest reply failed. Stopped work and
+  archived chats stay out of current work.
+
+### Usage and history
+
 Every token and cent a chat uses is recorded per turn and counted on the **Dashboard** next to
 workflow runs, even after the chat is deleted, together with whether its cost was an agent's own
-estimate and whether some of its tokens came without a cost.
+estimate and whether some of its tokens came without a cost. Select an entry in **Highest token
+runs & chats** to open it. A deleted chat keeps its usage figures but has no transcript to open.
 
 The Dashboard's cards are **Work items processed**, **Pull requests merged**, **Runs**, **Tokens used**,
 **Reported cost** (what runs and chats reported, agents' estimates included, with what was billed
@@ -76,7 +100,7 @@ the projects worked on, the runs and chats that used the most tokens, how long a
 you, and suggestions under **Worth a look**. The footnote under the providers says "Billed leaves
 out the costs agents worked out at API rates themselves, which are marked ~."
 
-The Dashboard shows one week (Monday to Sunday) or one month at a time by the local calendar,
+Usage covers one week (Monday to Sunday) or one month at a time by the local calendar,
 back to the earliest recorded activity. A run counts in the period it started in and a chat turn
 in the one it was recorded in. Select a project to see its own totals and waiting times. Under
 **Worth a look**, select a failed or stopped run to open it.

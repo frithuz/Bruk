@@ -242,11 +242,10 @@ fn header_title_block() -> impl IntoElement {
         .child(
             text(move || match store::active_view() {
                 ActiveView::Dashboard => {
-                    let snap = store::dashboard_snapshot();
-                    if snap.is_empty() {
+                    if store::project_ids().is_empty() && store::dashboard_snapshot().is_empty() {
                         "No activity yet".to_owned()
                     } else {
-                        format!("{} · {}", snap.filter_label, snap.date_range_label)
+                        "Dates apply to usage and history only".to_owned()
                     }
                 }
                 ActiveView::Inbox => store::inbox_state().header_subtitle(),
@@ -549,7 +548,7 @@ fn dashboard_header_controls() -> impl IntoElement {
 
 fn period_navigator() -> impl IntoElement {
     nsh_base::toolbar_group()
-        .accessibility_label("Period")
+        .accessibility_label("Usage period")
         .flex_row()
         .items_center()
         .h(px(30.0))

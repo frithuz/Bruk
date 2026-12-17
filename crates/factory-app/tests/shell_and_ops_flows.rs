@@ -99,9 +99,13 @@ fn the_project_tree_is_one_tab_stop_between_register_and_the_dashboard() {
     app.press("role:treeitem[api-gateway]").unwrap();
     app.press_key("right").unwrap();
     app.wait_for("role:treeitem[Work queue]").unwrap();
-    app.press_key("tab").unwrap();
+    let first = "id:dashboard-live-request-req-vitest";
+    app.assert_focus_after("tab", first);
     app.press_key("space").unwrap();
-    app.wait_for("Show chart").unwrap();
+    app.wait_for("id:inbox-allow-once").unwrap();
+    assert!(app.screen().selected("id:inbox-row-req-vitest").unwrap());
+    app.press_key("mod+shift+d").unwrap();
+    app.wait_for(first).unwrap();
 
     // Back through the tree, and one more stop to the independent Register button.
     app.press_key("shift+tab").unwrap();
@@ -186,6 +190,8 @@ fn the_welcome_page_opens_demo_mode_with_accessible_chart_and_table_data() {
     let temp = TempDir::new().unwrap();
     let mut app = start_with_db(temp.path().join("factory.db"));
     assert!(!app.screen().matches("id:dashboard-project-filter").unwrap());
+    assert!(!app.screen().matches("id:dashboard-live").unwrap());
+    assert!(!app.screen().shows("Usage and history"));
     assert!(!app.screen().matches("role:tree[Projects]").unwrap());
     app.press("id:dashboard-empty-demo").unwrap();
     app.wait_for("id:dashboard-activity").unwrap();
@@ -266,6 +272,11 @@ fn the_dashboard_stacks_cards_in_a_narrow_window_and_unstacks_when_resized() {
             .unwrap()
     );
     let layout = Layout::of(app.screen());
+    let live = "id:dashboard-live";
+    layout.assert_within_sides(live, "id:dashboard");
+    layout.assert_inside("id:dashboard-live-request-req-vitest", live);
+    layout.assert_inside("id:dashboard-live-request-req-71d0", live);
+    assert!(layout.edges(live).bottom <= layout.edges("id:dashboard-activity").top);
     let activity = layout.edges("id:dashboard-activity");
     let usage = layout.edges("id:dashboard-usage");
     assert!(usage.top >= activity.bottom);

@@ -190,7 +190,9 @@ fn archived_history_usage_chat_and_bindings_survive_a_missing_checkout() {
     let mut app = start_with_db(path);
     app.wait_for("id:dashboard-token-chart").unwrap();
     assert_eq!(usage(&app), before);
-    app.press(REGISTER).unwrap();
+    app.press("id:dashboard-tokens-chat-first").unwrap();
+    app.wait_for(RESTORE).unwrap();
+    assert!(!app.screen().matches(SIDEBAR).unwrap());
     let blocked = app.open_alert(RESTORE);
     assert!(blocked.message.unwrap().contains(root.to_str().unwrap()));
     assert_eq!(blocked.buttons.len(), 1);

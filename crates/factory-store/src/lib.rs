@@ -120,7 +120,8 @@ pub use commands::{
     set_command_palette_open, toggle_command_palette,
 };
 pub use dashboard::{
-    dashboard_filter_options, dashboard_granularity, dashboard_project_filter, dashboard_snapshot,
+    DashboardAction, DashboardStatus, DashboardTarget, DashboardWork, dashboard_filter_options,
+    dashboard_granularity, dashboard_project_filter, dashboard_snapshot, dashboard_work,
     set_dashboard_granularity, set_dashboard_project_filter, step_dashboard_period,
     toggle_tokens_show_table, tokens_show_table,
 };

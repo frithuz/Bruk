@@ -124,6 +124,9 @@ impl ProjectActivityRow {
 /// One entry in the "Highest token runs & chats" card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HighTokenRun {
+    /// The run or chat to open. Samples and deleted chats have no destination.
+    #[serde(default)]
+    pub id: Option<String>,
     pub rank: u8,
     pub title: String,
     pub project_name: String,
@@ -1208,6 +1211,7 @@ impl DashboardDataset {
             ],
             highest_token_runs: vec![
                 HighTokenRun {
+                    id: None,
                     rank: 1,
                     title: "Dependency upgrade · run #6".to_owned(),
                     project_name: "mobile-app".to_owned(),
@@ -1220,6 +1224,7 @@ impl DashboardDataset {
                     is_chat: false,
                 },
                 HighTokenRun {
+                    id: None,
                     rank: 2,
                     title: "Fix issue · run #36".to_owned(),
                     project_name: "api-gateway".to_owned(),
@@ -1232,6 +1237,7 @@ impl DashboardDataset {
                     is_chat: false,
                 },
                 HighTokenRun {
+                    id: None,
                     rank: 3,
                     title: "Docs refresh · run #10".to_owned(),
                     project_name: "marketing-site".to_owned(),
@@ -1413,6 +1419,7 @@ impl DashboardDataset {
             ],
             highest_token_runs: vec![
                 HighTokenRun {
+                    id: None,
                     rank: 1,
                     title: "Schema migration · run #24".to_owned(),
                     project_name: "api-gateway".to_owned(),
@@ -1425,6 +1432,7 @@ impl DashboardDataset {
                     is_chat: false,
                 },
                 HighTokenRun {
+                    id: None,
                     rank: 2,
                     title: "Navigation refactor · run #4".to_owned(),
                     project_name: "mobile-app".to_owned(),
@@ -1437,6 +1445,7 @@ impl DashboardDataset {
                     is_chat: false,
                 },
                 HighTokenRun {
+                    id: None,
                     rank: 3,
                     title: "Changelog automation · run #8".to_owned(),
                     project_name: "marketing-site".to_owned(),
@@ -1615,6 +1624,7 @@ impl DashboardDataset {
                 },
             ],
             highest_token_runs: vec![HighTokenRun {
+                id: None,
                 rank: 1,
                 title: "OpenTelemetry tracing · run #19".to_owned(),
                 project_name: "api-gateway".to_owned(),
@@ -1783,6 +1793,7 @@ impl DashboardDataset {
             ],
             highest_token_runs: vec![
                 HighTokenRun {
+                    id: None,
                     rank: 1,
                     title: "Fix issue · run #38".to_owned(),
                     project_name: "api-gateway".to_owned(),
@@ -1795,6 +1806,7 @@ impl DashboardDataset {
                     is_chat: false,
                 },
                 HighTokenRun {
+                    id: None,
                     rank: 2,
                     title: "Dependency upgrade · run #7".to_owned(),
                     project_name: "mobile-app".to_owned(),
@@ -1940,6 +1952,7 @@ impl DashboardDataset {
             ],
             highest_token_runs: vec![
                 HighTokenRun {
+                    id: None,
                     rank: 1,
                     title: "Dependency upgrade · run #6".to_owned(),
                     project_name: "mobile-app".to_owned(),
@@ -1952,6 +1965,7 @@ impl DashboardDataset {
                     is_chat: false,
                 },
                 HighTokenRun {
+                    id: None,
                     rank: 2,
                     title: "Schema migration · run #24".to_owned(),
                     project_name: "api-gateway".to_owned(),
@@ -1964,6 +1978,7 @@ impl DashboardDataset {
                     is_chat: false,
                 },
                 HighTokenRun {
+                    id: None,
                     rank: 3,
                     title: "Fix issue · run #36".to_owned(),
                     project_name: "api-gateway".to_owned(),
@@ -2124,6 +2139,7 @@ impl DashboardDataset {
                 },
             ],
             highest_token_runs: vec![HighTokenRun {
+                id: None,
                 rank: 1,
                 title: "Auth middleware v3 · run #14".to_owned(),
                 project_name: "api-gateway".to_owned(),
@@ -2543,6 +2559,7 @@ impl PeriodTally {
         project.duration_ms = project.duration_ms.saturating_add(run.duration_ms);
         self.add_tokens(bucket, &run.project_name, run.total_tokens);
         self.runs.push(HighTokenRun {
+            id: Some(run.id.clone()),
             rank: 0,
             title: format!("{} #{}", run.workflow_name, run.run_number),
             project_name: run.project_name.clone(),
@@ -2616,12 +2633,13 @@ impl PeriodTally {
         }
 
         let mut heaviest = runs;
-        heaviest.extend(chats.into_values().map(|chat| {
+        heaviest.extend(chats.into_iter().map(|(id, chat)| {
             let replies = match chat.turns {
                 1 => "1 reply".to_owned(),
                 n => format!("{n} replies"),
             };
             HighTokenRun {
+                id: (!chat.deleted).then_some(id),
                 rank: 0,
                 title: chat.title,
                 project_name: chat.project_name,

@@ -635,7 +635,21 @@ fn recovery_restores_only_the_unanswered_gate_and_uses_the_frozen_closure() {
         .unwrap();
     assert_eq!(checkpoint.issued().len(), 1);
     write_approval_flow(root, "new");
-    let mut app = open_interrupted(&path);
+    // The interrupted checkpoint, its Inbox notice and the step left
+    // waiting at a gate are one recovery decision.
+    let mut app = start_with_db(path.clone());
+    app.wait_for("label:Needs attention, 1").unwrap();
+    assert!(app.screen().matches("label:Ready for review, 0").unwrap());
+    assert!(app.screen().matches("label:Failed, 0").unwrap());
+    assert_eq!(
+        app.screen()
+            .count("id:dashboard-live >> role:button")
+            .unwrap(),
+        1
+    );
+    app.press(&format!("id:dashboard-live-run-{}", before.id))
+        .unwrap();
+    app.wait_for("id:wf-recovery-banner").unwrap();
     app.press("id:wf-recovery-check").unwrap();
     app.wait_for("id:wf-recovery-continue").unwrap();
     app.press("id:wf-recovery-continue").unwrap();
@@ -654,7 +668,10 @@ fn recovery_restores_only_the_unanswered_gate_and_uses_the_frozen_closure() {
         saved.issued()[0].operation_id(),
         checkpoint.issued()[0].operation_id()
     );
-    app.press("id:sidebar-inbox-btn").unwrap();
+    app.press_key("mod+shift+d").unwrap();
+    app.wait_for("label:Ready for review, 1").unwrap();
+    assert!(app.screen().matches("label:Needs attention, 0").unwrap());
+    app.press("id:dashboard-live >> role:button").unwrap();
     app.wait_for("Second approval").unwrap();
     assert!(!app.screen().shows("First approval"));
     assert!(!root.join("checkout/outcome").exists());

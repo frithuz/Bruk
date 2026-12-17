@@ -1,5 +1,6 @@
-//! Dashboard landing page: KPI overview, daily token usage chart/table, project & provider
-//! breakdowns, project activity table, highest token runs, wait latency, and insights.
+//! Dashboard landing page with current work above the selected period's usage and history.
+
+mod live;
 
 use std::rc::Rc;
 
@@ -26,7 +27,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use factory_store as store;
+use factory_store::{self as store, DashboardTarget};
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 const RIGHT_COLUMN_WIDTH: f32 = 344.0;
@@ -121,6 +122,33 @@ pub fn dashboard_view() -> impl IntoElement {
                 .flex_1()
                 .p(px(18.0))
                 .gap(px(14.0))
+                .child(live::current_work())
+                .child(
+                    view()
+                        .mt(px(6.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(px(12.0))
+                        .gap_y(px(4.0))
+                        .child(
+                            text("Usage and history")
+                                .role(AccessibilityRole::Header)
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary()),
+                        )
+                        .child(
+                            text(move || {
+                                snap.with(|s| {
+                                    format!("{} · {}", s.filter_label, s.date_range_label)
+                                })
+                            })
+                            .shrink_and_truncate()
+                            .text_size(px(13.0))
+                            .text_color(palette::text_secondary()),
+                        ),
+                )
                 .child(dynamic(move || kpi_row(&snap.get()).into_element()))
                 .child(
                     view()
@@ -309,6 +337,55 @@ fn card() -> View {
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::card_bg())
+}
+
+/// The same run may appear in all three places. Restore the link that
+/// opened it, even if its position or rank has changed in the meantime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Current,
+    Tokens,
+    Insight,
+}
+
+#[derive(Clone, Default)]
+struct ReturnTo(Option<(Section, DashboardTarget)>);
+
+fn dashboard_link(section: Section, target: DashboardTarget) -> nsh_base::ButtonElement {
+    let prefix = match section {
+        Section::Current => "live",
+        Section::Tokens => "tokens",
+        Section::Insight => "open",
+    };
+    let id = match &target {
+        DashboardTarget::Run(id) => format!("run-{id}"),
+        DashboardTarget::Setup { run_id, step_index } => format!("setup-{run_id}-{step_index}"),
+        DashboardTarget::Chat(id) => format!("chat-{id}"),
+        DashboardTarget::Request(id) => format!("request-{id}"),
+    };
+    let row = element_ref();
+    let back = global::<ReturnTo>();
+    if back.with_untracked(
+        |back| matches!(&back.0, Some((from, to)) if *from == section && *to == target),
+    ) {
+        back.set(ReturnTo::default());
+        nsh_core::element::after_answer(move || {
+            row.focus();
+            row.reveal(nsh_core::RevealOptions::default().animated(false));
+        });
+    }
+    button()
+        .test_id(&format!("dashboard-{prefix}-{id}"))
+        .element_ref(&row)
+        .accessibility_hint("Return to Dashboard with Shift-Command-D")
+        .items_stretch()
+        .rounded(px(8.0))
+        .hover(|s| s.bg(palette::sidebar_hover_bg()))
+        .active(|s| s.opacity(0.8))
+        .on_press(move || {
+            back.set(ReturnTo(Some((section, target.clone()))));
+            target.open();
+        })
 }
 
 // --- Row 1: Activity and usage -----------------------------------------------------------------
@@ -1184,9 +1261,8 @@ fn highest_token_runs_card(snap: &DashboardSnapshot, stacked: Signal<bool>) -> i
         .child(list)
 }
 
-fn high_token_run_item(run: &HighTokenRun) -> impl IntoElement {
-    view()
-        .accessible(true)
+fn high_token_run_item(run: &HighTokenRun) -> AnyElement {
+    let row = view()
         .flex_row()
         .items_start()
         .gap(px(10.0))
@@ -1226,7 +1302,11 @@ fn high_token_run_item(run: &HighTokenRun) -> impl IntoElement {
                                 .truncate()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
+                                .text_color(if run.id.is_some() {
+                                    palette::link_blue()
+                                } else {
+                                    palette::text_primary()
+                                }),
                         )
                         .child(
                             text(format_tokens(run.tokens))
@@ -1262,7 +1342,34 @@ fn high_token_run_item(run: &HighTokenRun) -> impl IntoElement {
                     .text_size(px(12.0))
                     .text_color(palette::text_muted()),
                 ),
-        )
+        );
+    let Some(id) = run.id.as_ref() else {
+        let row = if run.is_chat {
+            view()
+                .test_id(&format!("dashboard-deleted-chat-{}", run.rank))
+                .child(row)
+                .child(
+                    text("Deleted chat · Usage is kept, but the transcript can’t be opened.")
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
+                )
+        } else {
+            row
+        };
+        return row.accessible(true).into_element();
+    };
+    let (kind, target) = if run.is_chat {
+        ("chat", DashboardTarget::Chat(id.clone()))
+    } else {
+        ("run", DashboardTarget::Run(id.clone()))
+    };
+    dashboard_link(Section::Tokens, target)
+        .accessibility_label(format!(
+            "Open {kind} {} in {}, {} tokens",
+            run.title, run.project_name, run.tokens
+        ))
+        .child(row)
+        .into_element()
 }
 
 // --- Row 4 Left: Time agents waited on you ----------------------------------------------
@@ -1420,19 +1527,14 @@ fn insight_row(insight: &DashboardInsight) -> AnyElement {
                 ),
         );
     if let Some(id) = &insight.run_id {
-        let id = id.clone();
-        button()
-            .test_id(&format!("dashboard-open-run-{id}"))
+        dashboard_link(Section::Insight, DashboardTarget::Run(id.clone()))
             .accessibility_label(format!(
                 "Open run in {} · {}",
                 insight.project_name.as_deref().unwrap_or_default(),
                 insight.headline
             ))
-            .items_stretch()
-            .rounded(px(9.0))
             .hover(|s| s.opacity(0.8))
             .child(row)
-            .on_press(move || store::open_workflow_run_by_id(&id))
             .into_element()
     } else {
         row.accessible(true).into_element()

@@ -8379,6 +8379,40 @@ states:
 }
 
 #[test]
+fn dashboard_counts_one_run_with_parallel_reviews_and_opens_each_gate() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_parallel_reviews(&temp, [1, 2], ["", ""]);
+    app.press_key("mod+shift+d").unwrap();
+    app.wait_for("label:Ready for review, 1").unwrap();
+    let first = "id:dashboard-live >> text:Review · First review · Approve A?";
+    let second = "id:dashboard-live >> text:Review · Second review · Approve B?";
+    assert!(app.screen().matches("label:Running, 0").unwrap());
+    assert!(app.screen().matches("label:Needs attention, 0").unwrap());
+    assert_eq!(
+        app.screen()
+            .count("id:dashboard-live >> role:button")
+            .unwrap(),
+        2
+    );
+    app.press(second).unwrap();
+    app.wait_for("Approve B?").unwrap();
+    app.press_key("mod+shift+d").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Approve B?").unwrap();
+    app.press("id:inbox-approve-review").unwrap();
+    app.press_key("mod+shift+d").unwrap();
+    app.wait_for(first).unwrap();
+    assert!(!app.screen().matches(second).unwrap());
+    assert!(app.screen().matches("label:Ready for review, 1").unwrap());
+    app.press_key("enter").unwrap();
+    app.wait_for("Approve A?").unwrap();
+    app.press("id:inbox-approve-review").unwrap();
+    wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
+    app.press_key("mod+shift+d").unwrap();
+    app.wait_for("No current work for this selection.").unwrap();
+}
+
+#[test]
 fn approving_the_second_parallel_card_leaves_only_the_first_review_in_the_inbox() {
     let temp = TempDir::new().unwrap();
     let mut app = start_parallel_reviews(&temp, [1, 2], ["", ""]);

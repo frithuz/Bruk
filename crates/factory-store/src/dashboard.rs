@@ -1,7 +1,13 @@
-//! The Dashboard: what runs and chats used, by week or month and by project.
+//! Current work and historical usage. Both follow the same project filter.
+
+mod live;
+pub use live::{DashboardAction, DashboardStatus, DashboardTarget, DashboardWork, dashboard_work};
 
 use factory_github::work_queue::MergeHistory;
-use factory_storage::{DashboardDataset, DashboardGranularity, DashboardQuery, DashboardSnapshot};
+use factory_storage::{
+    ChatUsageRecord, DashboardDataset, DashboardGranularity, DashboardQuery, DashboardSnapshot,
+    WorkflowRunSummary, storage::RequestHistory,
+};
 use factory_types::Project;
 use nsh_core::prelude::*;
 use std::borrow::Cow;
@@ -14,6 +20,7 @@ use crate::state::{Core, core};
 #[derive(Clone, Default)]
 pub(crate) struct Dashboard {
     pub(crate) dashboard_dataset: DashboardDataset,
+    pub(crate) saved_work: live::SavedWork,
     pub(crate) merges: BTreeMap<String, MergeHistory>,
     pub(crate) dashboard_granularity: DashboardGranularity,
     pub(crate) dashboard_period_offset: i32,
@@ -27,6 +34,17 @@ pub(crate) fn dashboard() -> Signal<Dashboard> {
 }
 
 impl Dashboard {
+    pub(crate) fn record_activity(
+        &mut self,
+        runs: &[WorkflowRunSummary],
+        chats: &[ChatUsageRecord],
+        requests: &RequestHistory,
+    ) {
+        self.saved_work = live::saved_work(runs);
+        self.dashboard_dataset =
+            DashboardDataset::from_records(runs, chats, requests, &self.merges);
+    }
+
     /// Rebuilds the Dashboard from every recorded workflow run and chat turn, reading runs
     /// without their views. A chat's turns count as a deleted chat's once Bruk no longer has the
     /// chat, whether or not its deletion has been written yet ([`chat_saves`](crate::chats::saves)).
@@ -57,8 +75,7 @@ impl Dashboard {
         for turn in &mut chat_usage {
             turn.deleted = !chats.chat_sessions.contains_key(&turn.chat_id);
         }
-        self.dashboard_dataset =
-            DashboardDataset::from_records(&runs, &chat_usage, &requests, &self.merges);
+        self.record_activity(&runs, &chat_usage, &requests);
     }
 }
 

@@ -2687,7 +2687,23 @@ states:
         )
         .unwrap();
     }
-    app.press("id:wf-step-card-2").unwrap();
+    // Both decisions and the shared MCP setup notice belong to one run.
+    app.press_key("mod+shift+d").unwrap();
+    app.wait_for("label:Needs attention, 1").unwrap();
+    assert!(app.screen().matches("label:Running, 0").unwrap());
+    assert_eq!(
+        app.screen()
+            .count("id:dashboard-live >> role:button")
+            .unwrap(),
+        if broken_mcp { 3 } else { 2 }
+    );
+    let reason = if broken_mcp {
+        "Couldn’t start MCP servers · broken"
+    } else {
+        "Timed out opening the agent session"
+    };
+    app.press(&format!("id:dashboard-live >> text:Step 2 · {reason}"))
+        .unwrap();
     app.wait_for(action).unwrap();
     app.press(action).unwrap();
     app.wait_for_within("id:wf-step-card-2 >> text:Done", WAIT)
@@ -3013,6 +3029,13 @@ fn a_chat_asks_before_reaching_a_host_the_project_doesnt_trust() {
     // The question shows in the turn, with only Allow Once and Deny.
     app.wait_for_within("id:chat-permission-prompt", WAIT)
         .unwrap();
+    // This decision belongs to the chat itself. It has no Inbox request.
+    app.press_key("mod+shift+d").unwrap();
+    app.wait_for("label:Needs attention, 1").unwrap();
+    assert!(app.screen().matches("label:Running, 0").unwrap());
+    app.press("id:dashboard-live >> text:Allow Claude to reach api.example.com?")
+        .unwrap();
+    app.wait_for("id:chat-permission-prompt").unwrap();
     assert!(app.screen().shows("Allow Claude to reach api.example.com?"));
     assert!(app.screen().shows("api.example.com"));
     assert!(app.screen().shows("Claude is waiting for your answer…"));
@@ -3712,6 +3735,12 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
     let chat_dir = worktree.parent().unwrap().to_path_buf();
     assert!(worktree.is_dir());
 
+    app.press_key("mod+shift+d").unwrap();
+    app.wait_for("label:Running, 1").unwrap();
+    app.press(&format!("id:dashboard-live-chat-{}", chat.id))
+        .unwrap();
+    app.wait_for("Working on it").unwrap();
+
     // Deleting the chat stops the reply; its worktree stays until the turn has ended.
     app.open_alert("id:chat-delete-btn");
     app.choose_alert("Delete");
@@ -3743,6 +3772,10 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
     assert!(usage[0].deleted);
     factory_store::flush_chat_saves();
     assert!(db.list_chat_sessions().unwrap().is_empty());
+    app.press_key("mod+shift+d").unwrap();
+    app.wait_for("No current work for this selection.").unwrap();
+    app.wait_for("id:dashboard-deleted-chat-1 >> text:12")
+        .unwrap();
 }
 
 #[test]
