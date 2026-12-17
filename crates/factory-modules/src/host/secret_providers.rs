@@ -59,6 +59,9 @@ impl ModuleHost {
 }
 
 impl Registry {
+    pub(super) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
     pub(super) fn register(
         &self,
         entry: &ModuleEntry,
@@ -66,7 +69,7 @@ impl Registry {
         redactors: Arc<ActiveRedactors>,
     ) {
         let mut entries = lock(&self.entries);
-        if self.retired.load(Ordering::Acquire) {
+        if self.is_retired() {
             return;
         }
         let handle = Handle {

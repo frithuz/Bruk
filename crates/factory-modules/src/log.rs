@@ -9,6 +9,8 @@ use std::sync::{
 use factory_module_api::{
     ModuleId,
     services::{LogLevel, LogService},
+    settings::{SettingsItem, SettingsSchema},
+    steps::StepExecOutcome,
 };
 use factory_secrets::{HandledSecrets, SecretRedactor};
 
@@ -81,16 +83,12 @@ impl ActiveRedactors {
                     }
                 }
                 serde_json::Value::Object(map) => {
-                    // A private action's schema carries a prompt label. The
-                    // submission itself never travels through this renderer.
-                    let action = map.get("item").and_then(|v| v.as_str()) == Some("action");
                     for (key, item) in map.iter_mut() {
-                        if !item.is_null()
-                            && factory_secrets::is_secret_field(key)
-                            && !(action && key == "private_input")
-                        {
+                        if !item.is_null() && factory_secrets::is_secret_field(key) {
                             *item = serde_json::Value::String("[secret:internal]".into());
-                        } else if key != "kind" && key != "type" && key != "state" {
+                        } else if !item.is_string()
+                            || !matches!(key.as_str(), "kind" | "type" | "state")
+                        {
                             walk(redactors, item);
                         }
                     }
@@ -101,6 +99,51 @@ impl ActiveRedactors {
         let mut json = serde_json::to_value(value).ok()?;
         walk(self, &mut json);
         serde_json::from_value(json).ok()
+    }
+
+    pub(crate) fn settings_schema(&self, mut schema: SettingsSchema) -> Option<SettingsSchema> {
+        // In the typed schema private_input is a prompt, never a submission.
+        // A module cannot opt a payload out of masking by naming it "action".
+        // Keep field and action IDs stable even when a short token matches one.
+        for section in &mut schema.sections {
+            section.title = self.redact(&section.title);
+            section.description = section.description.as_deref().map(|s| self.redact(s));
+            for item in &mut section.items {
+                match item {
+                    SettingsItem::Action(action) => {
+                        action.label = self.redact(&action.label);
+                        action.description = action.description.as_deref().map(|s| self.redact(s));
+                        action.private_input =
+                            action.private_input.as_deref().map(|s| self.redact(s));
+                    }
+                    SettingsItem::Field(field) => {
+                        field.label = self.redact(&field.label);
+                        field.description = field.description.as_deref().map(|s| self.redact(s));
+                        field.default = self.try_redact_value(&field.default)?;
+                        field.kind = self.try_redact_value(&field.kind)?;
+                    }
+                    _ => *item = self.try_redact_value(item)?,
+                }
+            }
+        }
+        Some(schema)
+    }
+
+    pub(crate) fn step_outcome(&self, mut outcome: StepExecOutcome) -> StepExecOutcome {
+        // A secret such as "failed" can collide with an enum discriminator.
+        // Redact the text directly to keep status and usage intact.
+        outcome.summary = self.redact(&outcome.summary);
+        for (name, value) in &mut outcome.outputs {
+            *value = if factory_secrets::is_secret_field(name) {
+                "[secret:internal]".into()
+            } else {
+                self.redact(value)
+            };
+        }
+        if let Some(model) = outcome.usage.as_mut().and_then(|u| u.model.as_mut()) {
+            *model = self.redact(model);
+        }
+        outcome
     }
 
     /// Check the complete bounded snapshot, including binary data and
@@ -312,10 +355,39 @@ mod tests {
 #[test]
 fn structured_credentials_are_masked_before_the_first_read() {
     let redactors = ActiveRedactors::new();
-    let event = serde_json::json!({"github_token":"embedded-t","slots":[{"password":"d"},{"secret_value":42}],"input_tokens":1});
+    let event = serde_json::json!({
+        "github_token":"embedded-t",
+        "slots":[{"password":"d"},{"secret_value":42}],
+        "state":{"type":[{"kind":{"token":"q"}}]},
+        "item":"action",
+        "private_input":"d",
+        "input_tokens":1
+    });
     let safe = redactors.try_redact_value(&event).unwrap();
     assert_eq!(safe["github_token"], "[secret:internal]");
     assert_eq!(safe["slots"][0]["password"], "[secret:internal]");
     assert_eq!(safe["slots"][1]["secret_value"], "[secret:internal]");
+    assert_eq!(
+        safe["state"]["type"][0]["kind"]["token"],
+        "[secret:internal]"
+    );
+    assert_eq!(safe["private_input"], "[secret:internal]");
     assert_eq!(safe["input_tokens"], 1);
+}
+
+#[test]
+fn a_secret_matching_a_status_cannot_bypass_step_redaction() {
+    let redactors = ActiveRedactors::new();
+    redactors
+        .module_values
+        .add("picked", &"failed".to_owned().into());
+    let safe = redactors.step_outcome(
+        StepExecOutcome::failed("reason=failed")
+            .with_output("state", "failed")
+            .with_output("token", "x"),
+    );
+    assert!(!safe.is_success());
+    assert!(!safe.summary.contains("failed"));
+    assert!(!safe.outputs["state"].contains("failed"));
+    assert_eq!(safe.outputs["token"], "[secret:internal]");
 }

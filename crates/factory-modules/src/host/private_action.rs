@@ -73,13 +73,21 @@ mod tests {
     use serde_json::json;
 
     #[derive(Clone, Default)]
-    struct Login(Arc<AtomicUsize>);
+    struct Login {
+        calls: Arc<AtomicUsize>,
+        legacy: bool,
+    }
 
     impl Module for Login {
         fn manifest(&self) -> ModuleManifest {
-            ModuleManifest::new(ModuleId::from_static("test.login"), "Login", "1")
+            let manifest = ModuleManifest::new(ModuleId::from_static("test.login"), "Login", "1")
                 .with_capability(Capability::Settings)
-                .with_settings_pane()
+                .with_settings_pane();
+            if self.legacy {
+                manifest.with_api_version(factory_module_api::ApiVersion::new(0, 10))
+            } else {
+                manifest
+            }
         }
         fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
             Some(Arc::new(self.clone()))
@@ -105,7 +113,7 @@ mod tests {
             values: &SettingsMap,
             input: SecretString,
         ) -> Result<SettingActionOutcome, ModuleError> {
-            self.0.fetch_add(1, Ordering::Relaxed);
+            self.calls.fetch_add(1, Ordering::Relaxed);
             assert_eq!(action, "submit");
             assert_eq!(values.len(), 1);
             if input.expose() == "dev" {
@@ -120,13 +128,32 @@ mod tests {
     }
 
     #[test]
+    fn private_input_requires_module_api_0_11() {
+        let home = tempfile::tempdir().unwrap();
+        let login = Login {
+            legacy: true,
+            ..Login::default()
+        };
+        let host = ModuleHost::start(ModuleHostConfig::new(home.path()), vec![Arc::new(login)]);
+        let error = host.module_settings_schema("test.login").unwrap_err();
+        assert!(error.to_string().contains("API 0.11"), "{error}");
+    }
+
+    #[test]
     fn only_the_current_action_can_receive_the_value() {
         let home = tempfile::tempdir().unwrap();
         let login = Login::default();
-        let calls = login.0.clone();
-        let host = ModuleHost::start(ModuleHostConfig::new(home.path()), vec![Arc::new(login)]);
+        let calls = login.calls.clone();
+        let host = Arc::new(ModuleHost::start(
+            ModuleHostConfig::new(home.path()),
+            vec![Arc::new(login)],
+        ));
         let id = "test.login";
-        let old = host.module_settings_schema(id).unwrap().defaults();
+        let schema = host.module_settings_schema(id).unwrap();
+        assert!(schema.items().any(|item| {
+            matches!(item, SettingsItem::Action(a) if a.private_input.as_deref() == Some("Token"))
+        }));
+        let old = schema.defaults();
         let submit = |action: &str, values: &SettingsMap, value: &str| {
             host.invoke_private_action(id, None, action, values, SecretString::new(value))
         };
@@ -149,5 +176,17 @@ mod tests {
         let error = submit("submit", &new, "321").unwrap_err();
         assert!(!format!("{error:?}").contains("321"));
         assert_eq!(host.module_settings(id).unwrap(), new);
+        for token in ["action", "submit", "work", "field"] {
+            host.shared
+                .redactors
+                .module_values
+                .add("picked", &token.to_owned().into());
+        }
+        assert!(submit("submit", &new, "dev").is_ok());
+        let slot = crate::ModuleHostSlot::running(host.clone());
+        slot.begin_start();
+        assert!(!host.is_shut_down());
+        assert!(submit("submit", &new, "dev").is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 }

@@ -415,7 +415,7 @@ impl ModuleHost {
             )
         });
         let mut outcome = match outcome {
-            Ok(outcome) => self.shared.redactors.redact_value(outcome),
+            Ok(outcome) => self.shared.redactors.step_outcome(outcome),
             Err(err) => {
                 // Host and provider errors can embed an entire request or response.
                 // Keep that detail in the redacted transcript only.

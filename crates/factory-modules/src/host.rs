@@ -806,6 +806,7 @@ impl LoadedAgent {
 /// A module's settings pane, ready to be called.
 struct Pane {
     ctx: ModuleContext,
+    api_version: factory_module_api::ApiVersion,
     handler: Arc<dyn ModuleSettingsHandler>,
     _busy: Busy,
 }
@@ -1777,6 +1778,11 @@ impl ModuleHost {
     // -----------------------------------------------------------------------------------------
 
     fn pane(&self, module: &str) -> Result<Pane, HostError> {
+        // An old profile can still be draining sessions when a delayed
+        // sign-in is ready to dispatch. Its settings are no longer current.
+        if self.secret_providers.is_retired() {
+            return Err(HostError::ShutDown);
+        }
         let entry = self.entry(module)?;
         // A settings action can carry a private credential. Recheck
         // approval before handing the request to this connection.
@@ -1793,6 +1799,7 @@ impl ModuleHost {
             .ok_or_else(|| HostError::NoSettingsPane(entry.manifest.id.clone()))?;
         Ok(Pane {
             ctx: entry.ctx.base.clone(),
+            api_version: entry.manifest.api_version,
             handler,
             // Counted while the module is known to be on, so turning it off sees it.
             _busy: Busy::new(&entry.activity),
@@ -1805,7 +1812,22 @@ impl ModuleHost {
         let schema = self.call("describing its settings pane", || {
             pane.handler.settings_schema(&pane.ctx)
         })?;
-        let schema = self.shared.redactors.redact_value(schema);
+        if pane.api_version < factory_module_api::ApiVersion::new(0, 11)
+            && schema.items().any(|item| {
+                matches!(item, factory_module_api::settings::SettingsItem::Action(a)
+                    if a.private_input.is_some())
+            })
+        {
+            return Err(ModuleError::invalid_input(
+                "A private settings action requires module API 0.11 or later.",
+            )
+            .into());
+        }
+        let schema = self
+            .shared
+            .redactors
+            .settings_schema(schema)
+            .ok_or_else(|| ModuleError::other("Could not safely display the module's settings."))?;
         schema.validate().map_err(|err| {
             HostError::Module(ModuleError::invalid_input(format!(
                 "the settings pane of `{module}` is malformed: {err}"
