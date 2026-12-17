@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use factory_config::profile::Launch;
 use factory_config::{
-    AppPreferences, BrukHome, HomeEnvironment, InboxFilter, InboxState, PreferencesTab,
-    ProjectSettings, ProjectSettingsTab, display_with_tilde,
+    AppPreferences, BrukHome, HomeEnvironment, InboxFilter, InboxState, ProjectSettings,
+    ProjectSettingsTab, display_with_tilde,
 };
 use factory_github::{ProjectWorkQueue, WorkQueueViewMode, detect_git_remote_info};
 use factory_machines::MachinesFleet;
@@ -864,13 +864,9 @@ impl AppState {
                 machines_settings_open: false,
             },
             prefs_window: PreferencesWindow {
-                preferences_open: false,
-                preferences_focused: false,
-                preferences_tab: PreferencesTab::Providers,
                 selected_provider_id,
                 selected_prefs_machine_id: selected_machine_id,
-                preferences_feedback: None,
-                preferences_error: None,
+                ..Default::default()
             },
             settings: ProjectSettingsState {
                 project_settings,

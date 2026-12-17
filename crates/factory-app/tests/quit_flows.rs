@@ -181,7 +181,7 @@ fn closing_the_main_window_quits_whatever_else_is_open() {
     // Preferences closes with the main window, and doesn't keep Bruk open.
     let mut app = start("preferences.db");
     app.press_key("mod+,").unwrap();
-    app.wait_for("No agents yet").unwrap();
+    app.wait_for("id:prefs-surface").unwrap();
     app.press_window_close("main").unwrap();
     assert!(app.window_state("preferences").unwrap().is_none());
     assert!(app.quit());
@@ -203,11 +203,11 @@ fn closing_another_window_leaves_bruk_open() {
     let mut app = start_with_db(temp.path().join("factory.db"));
 
     app.press_key("mod+,").unwrap();
-    app.wait_for("No agents yet").unwrap();
+    app.wait_for("id:prefs-surface").unwrap();
     app.press_key("mod+w").unwrap();
     assert!(app.window_state("preferences").unwrap().is_none());
     app.press_key("mod+,").unwrap();
-    app.wait_for("No agents yet").unwrap();
+    app.wait_for("id:prefs-surface").unwrap();
     app.press_window_close("preferences").unwrap();
 
     assert!(app.window_state("main").unwrap().is_some());

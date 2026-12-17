@@ -109,7 +109,7 @@ fn palette_refocuses_the_reader_and_close_tracks_the_front_window() {
     app.wait_for("id:docs-article").unwrap();
     draggable();
     app.press_key("mod+,").unwrap();
-    app.wait_for("No agents yet").unwrap();
+    app.wait_for("id:prefs-surface").unwrap();
     assert!(app.window_state("preferences").unwrap().unwrap().focused);
     app.press_key("mod+w").unwrap();
     assert!(app.window_state("preferences").unwrap().is_none());

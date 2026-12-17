@@ -1562,6 +1562,8 @@ fn font_preference_picker(
         .gap(px(8.0))
         .child(
             radio_row(label)
+                // The group shares a small wrapper with Choose… inside the setting row.
+                .max_w(relative(1.0))
                 .child(
                     radio_option("Atkinson", is_default, move || {
                         on_select(FontPreference::Default)

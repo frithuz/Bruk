@@ -110,7 +110,7 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
         // the Dashboard first: Project Settings' default provider picker shows Claude, the
         // project's default.)
         app.press_key("mod+shift+d").unwrap();
-        app.press_key("mod+,").unwrap();
+        open_provider_settings(&mut app);
         app.wait_for("No agents yet").unwrap();
         assert!(
             !app.screen()
@@ -220,7 +220,7 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
     // Reopen: the added agents persisted. Remove Codex, then Claude.
     {
         let mut reopened = start_with_db(db_path.clone());
-        reopened.press_key("mod+,").unwrap();
+        open_provider_settings(&mut reopened);
         select_provider(&mut reopened, "role:tab[Codex]", "id:prefs-codex-remove");
         // Tab to the trigger. The native alert must offer a safe default
         // and dismiss without consuming the trigger's keyboard focus.
@@ -271,7 +271,7 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
 
     // Reopen again: Claude and Codex stay removed. Removing the last agent empties the list.
     let mut after_remove = start_with_db(db_path.clone());
-    after_remove.press_key("mod+,").unwrap();
+    open_provider_settings(&mut after_remove);
     select_provider(
         &mut after_remove,
         "role:tab[Antigravity]",
@@ -393,6 +393,32 @@ fn the_agents_moved_item_opens_the_providers_settings_and_goes() {
             .agent_modules
             .move_notice_pending
     );
+}
+
+#[test]
+fn font_choices_stay_on_one_row_at_default_and_minimum_settings_widths() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("settings.db"));
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-appearance").unwrap();
+    for width in [860.0, 760.0] {
+        resize_settings(&mut app, width);
+        let layout = Layout::of(app.screen());
+        for font in ["ui", "mono"] {
+            let id = |option| format!("id:prefs-{font}-font-{option}");
+            let first = layout.edges(&id("default"));
+            let mut right = first.right;
+            for option in ["system", "custom", "choose"] {
+                let next = layout.edges(&id(option));
+                assert!(
+                    next.left >= right && next.top < first.bottom && next.bottom > first.top,
+                    "{font} font {option} at {width}pt: {next:?} must sit beside {first:?}"
+                );
+                right = next.right;
+            }
+            layout.assert_inside(&id("choose"), "id:prefs-surface");
+        }
+    }
 }
 
 #[test]
@@ -1541,8 +1567,9 @@ fn settings_tabs_radios_and_add_account_keep_keyboard_focus() {
     let mut app = start_with_db(db.clone());
     app.press_key("mod+,").unwrap();
     app.wait_for("role:tablist[Preferences]").unwrap();
-    app.tab_to("id:prefs-tab-providers");
-    app.press_key("left").unwrap();
+    assert!(app.screen().selected("id:prefs-tab-general").unwrap());
+    app.tab_to("id:prefs-tab-general");
+    app.press_key("right").unwrap();
     assert!(app.screen().selected("id:prefs-tab-appearance").unwrap());
 
     app.press_key("tab").unwrap();

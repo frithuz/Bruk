@@ -229,7 +229,7 @@ fn fresh_launch_without_demo_mode_shows_empty_machines_states() {
     app.tab_to("id:machines-empty-add");
 
     app.press_key("mod+,").unwrap();
-    app.wait_for("No agents yet").unwrap();
+    app.wait_for("id:prefs-surface").unwrap();
     app.press("id:prefs-tab-machines").unwrap();
     app.wait_for("No machines configured").unwrap();
     assert!(

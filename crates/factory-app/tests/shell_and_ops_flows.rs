@@ -586,7 +586,7 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
 
         // Sidebar does not expose a Settings button; open via the app menu shortcut (⌘,).
         assert!(!app.screen().matches("role:button[Settings]").unwrap());
-        app.press_key("mod+,").unwrap();
+        open_provider_settings(&mut app);
         app.wait_for("jonathan@garbee.me · Max").unwrap();
         assert!(app.window_state("preferences").unwrap().is_some());
 
@@ -628,7 +628,7 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
     let real_db_path = real_temp.path().join("factory.db");
     {
         let mut real_app = start_with_db(real_db_path.clone());
-        real_app.press_key("mod+,").unwrap();
+        open_provider_settings(&mut real_app);
         real_app.wait_for("No agents yet").unwrap();
         assert!(!real_app.screen().shows("Acme team"));
         assert!(!real_app.screen().shows("OpenRouter"));
@@ -648,9 +648,23 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
     assert_eq!(saved.appearance.mode, factory_core::AppearanceMode::Dark);
 
     let mut reopened = start_with_db(real_db_path);
-    reopened.press_key("mod+,").unwrap();
+    open_provider_settings(&mut reopened);
     reopened.wait_for("No agents yet").unwrap();
     assert!(!reopened.screen().shows("Acme team"));
+}
+
+#[test]
+fn settings_starts_on_general_and_configure_providers_opens_providers() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    app.press_key("mod+,").unwrap();
+    app.wait_for("Default landing view").unwrap();
+    assert!(app.screen().selected("id:prefs-tab-general").unwrap());
+    app.press_window_close("preferences").unwrap();
+
+    app.press("id:dashboard-empty-providers").unwrap();
+    app.wait_for("No agents yet").unwrap();
+    assert!(app.screen().selected("id:prefs-tab-providers").unwrap());
 }
 
 #[test]
@@ -661,7 +675,7 @@ fn preferences_opens_centred_on_the_main_window_and_escape_closes_it() {
     let mut app = start_with_db(temp.path().join("factory.db"));
     let draggable = watch_title_bar(&mut app, "preferences-title-bar");
     app.press_key("mod+,").unwrap();
-    app.wait_for("No agents yet").unwrap();
+    app.wait_for("Default landing view").unwrap();
 
     draggable();
     let main = app.window_state("main").unwrap().unwrap().bounds;
@@ -726,7 +740,7 @@ fn the_dock_and_the_pages_menu_items_bring_the_main_window_forward() {
             app.press_window_close("preferences").unwrap();
         }
         app.press_key("mod+,").unwrap();
-        app.wait_for("No agents yet").unwrap();
+        app.wait_for("id:prefs-surface").unwrap();
         assert!(focused(app, "preferences") && !focused(app, "main"));
     };
     assert!(focused(&mut app, "main"));
@@ -996,7 +1010,7 @@ fn application_menu_shortcuts_navigate_views_and_toggle_sidebar() {
 
     // App › Settings… (⌘,) and File › Close Window (⌘W) closes Preferences when focused.
     app.press_key("mod+,").unwrap();
-    app.wait_for("jonathan@garbee.me · Max").unwrap();
+    app.wait_for("Default landing view").unwrap();
     assert!(app.window_state("preferences").unwrap().is_some());
 
     app.press_key("mod+w").unwrap();
@@ -1387,7 +1401,7 @@ fn fresh_launch_without_demo_mode_shows_proper_empty_states_across_views() {
     assert!(!app.screen().shows("@vitest/coverage-v8"));
 
     // Preferences lists no agents, Claude included, and no fake modules.
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(&mut app);
     app.wait_for("No agents yet").unwrap();
     assert!(
         app.screen()

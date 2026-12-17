@@ -353,6 +353,12 @@ pub fn resize_settings(app: &mut App, width: f32) {
     resize_window_holding(app, "id:prefs-surface", Size::new(px(width), px(740.0)));
 }
 
+/// Opens Settings and selects the Providers tab.
+pub fn open_provider_settings(app: &mut App) {
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-providers").unwrap();
+}
+
 /// Presses an agent's row in Preferences, once the launch-time agent checks have landed, and waits
 /// for that agent's detail pane to show `pane`.
 pub fn select_provider(app: &mut App, row: &str, pane: &str) {

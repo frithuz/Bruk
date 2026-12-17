@@ -1210,7 +1210,7 @@ fn start_with_claude(db_path: PathBuf) -> App {
 /// Opens Preferences on Claude's page, the only agent on the list.
 fn open_module_page(db_path: PathBuf) -> App {
     let mut app = start_with_claude(db_path);
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(&mut app);
     app.wait_for_within("id:prefs-claude-module-install", WAIT)
         .unwrap();
     app
@@ -1879,7 +1879,7 @@ fn a_session_superseding_the_launch_check_still_updates_the_account_page() {
     wait_until(&mut app, "the newer status saved", || {
         saved_check(&db_path) == Some(ready_as("me@example.com"))
     });
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(&mut app);
     app.wait_for("Linked CLI login").unwrap();
     app.wait_for("Ready").unwrap();
 }
@@ -1934,7 +1934,7 @@ fn a_page_opened_during_the_launch_check_doesnt_check_the_agent_again() {
     });
 
     // The fake holds the check, parked, so the key pressed doesn't wait for it.
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(&mut app);
     app.wait_for_within("A fake Claude for UI tests.", WAIT)
         .unwrap();
     app.wait_for_within("Checking\u{2026}", WAIT).unwrap();
@@ -1971,7 +1971,7 @@ fn an_agent_is_checked_through_its_module_at_launch() {
         saved_check(&db_path) == Some(ready_as("other@example.com"))
     });
     assert!(fake.state().status_calls > calls);
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(&mut app);
     app.wait_for_within("other@example.com · Max", WAIT)
         .unwrap();
     app.wait_for_within("Ready", WAIT).unwrap();
@@ -2204,9 +2204,7 @@ fn resetting_preferences_while_an_agents_module_is_off_deletes_its_key_once_its_
     wait_until(&mut app, "the module deleting the key", || {
         fake.kept_key().is_none() && pending().is_empty()
     });
-    app.press_key("mod+,").unwrap();
-    app.wait_for_within("id:prefs-tab-providers", WAIT).unwrap();
-    app.press("id:prefs-tab-providers").unwrap();
+    open_provider_settings(&mut app);
     add_claude_again(&mut app);
 }
 
@@ -5403,7 +5401,7 @@ fn wait_unlocked(app: &mut App, chat_id: &str) {
 /// Checks Claude again from its page in Settings › Providers until the page says `found`, then
 /// closes Preferences.
 fn check_claude_again(app: &mut App, found: &str) {
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(app);
     app.wait_for_within(CHECK, WAIT).unwrap();
     press_for(app, CHECK, found);
     app.press_window_close("preferences").unwrap();
@@ -5412,7 +5410,7 @@ fn check_claude_again(app: &mut App, found: &str) {
 /// Signs Claude out on its page in Settings › Providers, waits until the check after it is saved,
 /// and closes Preferences.
 fn sign_claude_out(app: &mut App, db_path: &Path) {
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(app);
     app.wait_for_within("id:prefs-claude-module-sign-out", WAIT)
         .unwrap();
     app.open_alert("id:prefs-claude-module-sign-out");
@@ -5555,7 +5553,7 @@ fn simultaneous_chats_keep_their_homes_and_logins_when_one_account_is_removed() 
     assert_eq!(key(&sessions[0]).as_deref(), Some("fake-personal-key"));
     assert_eq!(key(&sessions[1]).as_deref(), Some("fake-work-key"));
 
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(&mut app);
     app.wait_for("role:tab[Personal]").unwrap();
     app.press("role:tab[Personal]").unwrap();
     app.open_alert("id:prefs-claude-remove");
@@ -5616,7 +5614,7 @@ fn named_chats_keep_the_original_login_and_session_after_a_default_change() {
     press_for(&mut app, "id:chat-new-account", "role:option[Work]");
     app.press("role:option[Work]").unwrap();
     send_and_wait(&mut app, &fake, "Work message", 2);
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(&mut app);
     app.wait_for("role:tab[Work]").unwrap();
     app.press("role:tab[Work]").unwrap();
     app.press("id:prefs-account-default").unwrap();
@@ -5667,7 +5665,7 @@ fn a_chat_stays_frozen_after_an_account_is_removed_and_recreated() {
     send_and_wait(&mut app, &fake, "Hello there", 1);
     let chat_id = only_chat_id(&db_path);
 
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(&mut app);
     app.wait_for_within("id:prefs-claude-remove", WAIT).unwrap();
     app.open_alert("id:prefs-claude-remove");
     app.choose_alert("Remove");
@@ -10173,7 +10171,7 @@ fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
     // Settings opens once the module host has started and the fake's module has named the agent
     // (BRUK-255), so the header over its row reads its name from the start.
     wait_for_event(&mut app, |event| *event == AppEvent::AgentsNamed);
-    app.press_key("mod+,").unwrap();
+    open_provider_settings(&mut app);
     let (header, name) = (
         "id:prefs-provider-group-acme-security",
         "id:prefs-provider-group-acme-security-name",
@@ -10216,6 +10214,8 @@ fn settings_shows_the_name_and_badge_a_module_gives_its_agent_once_it_names_it()
     // The fake holds the module host starting, which the steps would wait for, until it names the
     // agent.
     app.press_key_now("mod+,").unwrap();
+    app.wait_for_within("id:prefs-tab-providers", WAIT).unwrap();
+    app.press_now("id:prefs-tab-providers").unwrap();
     let (header, row_badge, page_badge, remove) = (
         "id:prefs-provider-group-acme-sentinel",
         "id:prefs-provider-row-acme-sentinel-badge",

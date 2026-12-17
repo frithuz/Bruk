@@ -20,9 +20,9 @@ use crate::bruk_home::BrukHome;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreferencesTab {
+    #[default]
     General,
     Appearance,
-    #[default]
     Providers,
     Secrets,
     Machines,
