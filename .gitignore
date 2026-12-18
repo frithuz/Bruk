@@ -3,4 +3,5 @@ target/
 .DS_Store
 __pycache__/
 .pnpm/
+/examples/native-module/.cargo/config.toml
 node_modules/
