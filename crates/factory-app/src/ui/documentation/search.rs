@@ -1,5 +1,6 @@
 //! Window-local search of the same passages the help tools return.
 use factory_ui_common::controls::button;
+use factory_ui_kit::sidebar;
 use nsh_base::{Command, CommandApi, CommandEntry, CommandItem, command};
 use nsh_core::{
     element::{KeyOptions, on_key_with},
@@ -55,19 +56,19 @@ impl Passage {
             .gap(px(3.))
             .child(
                 text(page.title)
-                    .text_size(px(11.5))
+                    .text_size(sidebar::label(11.5))
                     .text_color(palette::text_muted()),
             )
             .child(
                 text(heading.text)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(13.))
+                    .text_size(sidebar::label(13.))
                     .text_color(palette::text_primary()),
             )
             .child(
                 text(self.excerpt.clone())
                     .number_of_lines(4u32)
-                    .text_size(px(12.))
+                    .text_size(sidebar::label(12.))
                     .text_color(palette::text_secondary()),
             )
     }
@@ -181,7 +182,7 @@ pub(super) fn sidebar() -> impl IntoElement {
             } else {
                 "No matches. Try another search or press Escape to return to Contents."
             })
-            .text_size(px(13.))
+            .text_size(sidebar::label(13.))
             .p(px(18.))
             .text_color(palette::text_secondary())
         }))
@@ -190,13 +191,13 @@ pub(super) fn sidebar() -> impl IntoElement {
         .render_item(move |entry: &CommandEntry| match entry.id.as_str() {
             "reference" => view().child(
                 text("Press Return to open this manual reference.")
-                    .text_size(px(13.))
+                    .text_size(sidebar::label(13.))
                     .p(px(8.))
                     .text_color(palette::text_secondary()),
             ).into_element(),
             "more" => view().test_id("docs-more").p(px(9.)).child(
                 text(entry.label.clone())
-                    .text_size(px(13.))
+                    .text_size(sidebar::label(13.))
                     .text_color(palette::link_blue()),
             ).into_element(),
             _ => {

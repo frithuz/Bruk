@@ -2,20 +2,49 @@
 
 use nsh_core::{element::ImageSrc, prelude::*};
 
-fn icon_svg(markup: &'static str, size_px: f32) -> Svg {
-    svg(ImageSrc::svg_markup(markup))
-        .w(px(size_px))
-        .h(px(size_px))
-        .flex_shrink_0()
+/// A glyph with a default size. Only navigation rows opt into the system sidebar size.
+pub struct Icon {
+    svg: Svg,
+    size: f32,
+}
+
+fn icon_svg(markup: &'static str, size: f32) -> Icon {
+    Icon {
+        svg: svg(ImageSrc::svg_markup(markup)).flex_shrink_0(),
+        size,
+    }
+}
+
+impl Icon {
+    fn text_color(mut self, color: impl IntoReactive<AdaptiveColor>) -> Self {
+        self.svg = self.svg.text_color(color);
+        self
+    }
+
+    fn default_size(self) -> Svg {
+        self.svg.size(px(self.size))
+    }
+
+    pub fn in_sidebar(self) -> Svg {
+        self.svg.size(crate::sidebar::icon_size(self.size))
+    }
+}
+
+impl IntoElement for Icon {
+    fn into_element(self) -> AnyElement {
+        self.default_size().into_element()
+    }
 }
 
 /// Decorative alongside the welcome heading.
 pub fn bruk_mark() -> impl IntoElement {
-    icon_svg(include_str!("../../../assets/icon.svg"), 68.0).accessibility_elements_hidden(true)
+    icon_svg(include_str!("../../../assets/icon.svg"), 68.0)
+        .default_size()
+        .accessibility_elements_hidden(true)
 }
 
 /// 2x2 rounded grid icon for the Dashboard sidebar item.
-pub fn dashboard(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn dashboard(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="4.8" height="4.8" rx="1.1"/><rect x="9.2" y="2" width="4.8" height="4.8" rx="1.1"/><rect x="2" y="9.2" width="4.8" height="4.8" rx="1.1"/><rect x="9.2" y="9.2" width="4.8" height="4.8" rx="1.1"/></svg>"#,
         15.0,
@@ -24,7 +53,7 @@ pub fn dashboard(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Speech/inbox bubble icon for the Inbox sidebar item.
-pub fn inbox(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn inbox(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H6.2l-3.2 2.3v-2.3h-.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/></svg>"#,
         15.0,
@@ -33,7 +62,7 @@ pub fn inbox(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Desktop monitor icon for the Machines sidebar item.
-pub fn machines(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn machines(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="8.5" rx="1.3"/><path d="M5.5 13.5h5"/><path d="M8 11v2.5"/></svg>"#,
         15.0,
@@ -51,7 +80,7 @@ pub fn chevron_left(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement
 }
 
 /// Right chevron `>` for period navigation.
-pub fn chevron_right(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn chevron_right(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 3.5 10.7 8l-4.5 4.5"/></svg>"#,
         13.0,
@@ -60,7 +89,7 @@ pub fn chevron_right(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElemen
 }
 
 /// Down chevron `▾` for dropdown triggers.
-pub fn chevron_down(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn chevron_down(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.2 8 10l3.8-3.8"/></svg>"#,
         13.0,
@@ -69,7 +98,7 @@ pub fn chevron_down(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement
 }
 
 /// Plus `+` icon for adding/registering a project.
-pub fn plus(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn plus(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>"#,
         13.0,
@@ -78,7 +107,7 @@ pub fn plus(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Exclamation circle `(!)` icon for "Worth a look" insight callouts.
-pub fn alert_circle(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn alert_circle(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 5.1v3.4"/><circle cx="8" cy="11.1" r="0.6" fill="currentColor" stroke="none"/></svg>"#,
         15.0,
@@ -87,7 +116,7 @@ pub fn alert_circle(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement
 }
 
 /// Gear / cog icon for Preferences General tab and project settings entry.
-pub fn settings_gear(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn settings_gear(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="2.9"/><path d="M10 2.6v2.1M10 15.3v2.1M2.6 10h2.1M15.3 10h2.1M4.8 4.8l1.5 1.5M13.7 13.7l1.5 1.5M15.2 4.8l-1.5 1.5M6.3 13.7l-1.5 1.5"/></svg>"#,
         size_px,
@@ -96,7 +125,7 @@ pub fn settings_gear(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> i
 }
 
 /// Half-filled contrast circle for the Preferences Appearance tab.
-pub fn appearance(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn appearance(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="10" cy="10" r="6.8"/><path d="M10 3.2A6.8 6.8 0 0 0 10 16.8Z" fill="currentColor" stroke="none"/></svg>"#,
         20.0,
@@ -105,7 +134,7 @@ pub fn appearance(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Stacked provider / server bars icon for the Preferences Providers tab.
-pub fn providers(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn providers(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="14" height="5" rx="1.5"/><rect x="3" y="11" width="14" height="5" rx="1.5"/><circle cx="6.2" cy="6.5" r="0.8" fill="currentColor" stroke="none"/><circle cx="6.2" cy="13.5" r="0.8" fill="currentColor" stroke="none"/></svg>"#,
         20.0,
@@ -114,7 +143,7 @@ pub fn providers(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Larger desktop monitor icon for the Preferences Machines tab.
-pub fn machines_toolbar(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn machines_toolbar(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="3.5" width="14.4" height="9.8" rx="1.6"/><path d="M6.8 16.5h6.4"/><path d="M10 13.3v3.2"/></svg>"#,
         20.0,
@@ -123,7 +152,7 @@ pub fn machines_toolbar(color: impl IntoReactive<AdaptiveColor>) -> impl IntoEle
 }
 
 /// Puzzle piece icon for the Preferences Modules tab.
-pub fn modules(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn modules(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 4.2a1.7 1.7 0 0 1 3.4 0h3.3a1.3 1.3 0 0 1 1.3 1.3v3.3a1.7 1.7 0 0 1 0 3.4v3.3a1.3 1.3 0 0 1-1.3 1.3H5.5a1.3 1.3 0 0 1-1.3-1.3V5.5a1.3 1.3 0 0 1 1.3-1.3h2Z"/></svg>"#,
         20.0,
@@ -132,7 +161,7 @@ pub fn modules(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Key icon for the Preferences Secrets tab.
-pub fn secrets(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn secrets(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.2" cy="10" r="3.4"/><path d="M10.6 10h6.4"/><path d="M14.2 10v2.4"/><path d="M16.8 10v1.8"/></svg>"#,
         20.0,
@@ -141,7 +170,7 @@ pub fn secrets(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Signal trace for Telemetry in Preferences.
-pub fn telemetry(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn telemetry(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10h3.6l2.6-7 3.6 14 2.6-7H18"/></svg>"#,
         20.0,
@@ -150,7 +179,7 @@ pub fn telemetry(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Horizontal sliders icon for the Preferences Advanced tab.
-pub fn advanced(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn advanced(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"><path d="M3.2 6h4.2M11 6h5.8M3.2 10h8.6M15.4 10h1.4M3.2 14h2.6M9.4 14h7.4"/><circle cx="9.2" cy="6" r="1.6"/><circle cx="13.6" cy="10" r="1.6"/><circle cx="7.6" cy="14" r="1.6"/></svg>"#,
         20.0,
@@ -159,7 +188,7 @@ pub fn advanced(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Crisp checkmark icon for provider verification status ("Key works").
-pub fn check(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn check(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.8"/></svg>"#,
         13.0,
@@ -186,7 +215,7 @@ pub fn sidebar_toggle(color: impl IntoReactive<AdaptiveColor>) -> impl IntoEleme
 }
 
 /// Folder icon for project groups in the sidebar.
-pub fn folder(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn folder(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.4a1.2 1.2 0 0 1 1.2-1.2h3.1l1.3 1.4h5.2A1.2 1.2 0 0 1 14 5.8v6a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.4Z"/></svg>"#,
         14.0,
@@ -195,7 +224,7 @@ pub fn folder(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Tray/queue icon for the Work queue sidebar item.
-pub fn work_queue(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn work_queue(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.6"/><path d="M2.2 8.8h3.4l1.1 1.5h2.6l1.1-1.5h3.4"/></svg>"#,
         14.5,
@@ -204,7 +233,7 @@ pub fn work_queue(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Small workflow branch icon used in sidebar workflow rows and issue cards.
-pub fn workflow_branch(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn workflow_branch(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="4.2" r="1.7"/><circle cx="11" cy="11.8" r="1.7"/><path d="M5 5.9v2.2a3.7 3.7 0 0 0 3.7 3.7h.6"/></svg>"#,
         size_px,
@@ -258,7 +287,7 @@ pub fn status_queued(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElemen
 }
 
 /// Progress ring indicator for actively running agent tasks.
-pub fn status_running(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn status_running(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8" cy="8" r="5.3" stroke-opacity="0.28"/><path d="M8 2.7a5.3 5.3 0 0 1 5.3 5.3"/></svg>"#,
         13.0,
@@ -321,7 +350,7 @@ pub fn pencil(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Loop / repeat arrows icon for loop attempt badges.
-pub fn loop_arrows(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn loop_arrows(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5A4.8 4.8 0 0 1 11.4 4.3L13 5.8"/><path d="M13 3.2v2.6h-2.6"/><path d="M13 8.5a4.8 4.8 0 0 1-8.4 3.2L3 10.2"/><path d="M3 12.8v-2.6h2.6"/></svg>"#,
         12.0,
@@ -330,7 +359,7 @@ pub fn loop_arrows(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement 
 }
 
 /// Shield icon for Needs approval step cards.
-pub fn shield_approval(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn shield_approval(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2 13 4.2v3.6c0 3.1-2.1 5.1-5 6-2.9-.9-5-2.9-5-6V4.2L8 2.2Z"/></svg>"#,
         13.0,
@@ -402,7 +431,7 @@ pub fn external_link(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElemen
 }
 
 /// Clock / progress circle icon for Inspector Progress header and Run history sidebar row.
-pub fn clock_progress(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn clock_progress(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.6"/><path d="M8 5v3.2l2.1 1.4"/></svg>"#,
         size_px,
@@ -548,7 +577,7 @@ pub fn status_unreachable(color: impl IntoReactive<AdaptiveColor>) -> impl IntoE
 }
 
 /// Padlock icon for permission requests in the Inbox list.
-pub fn lock_permission(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn lock_permission(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="3.4" y="7.2" width="9.2" height="6.4" rx="1.5"/><path d="M5.4 7.2V5.3a2.6 2.6 0 0 1 5.2 0v1.9"/><circle cx="8" cy="10.4" r="0.85" fill="currentColor" stroke="none"/></svg>"#,
         14.0,
@@ -557,7 +586,7 @@ pub fn lock_permission(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElem
 }
 
 /// Speech bubble with question mark for agent question requests in the Inbox list.
-pub fn question_bubble(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn question_bubble(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 3.6h10.8a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.4l-2.8 2.2v-2.2h-1a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z"/><path d="M6.8 6.4a1.25 1.25 0 0 1 2.4.4c0 .8-.9 1.1-1.2 1.6"/><circle cx="8" cy="10" r="0.55" fill="currentColor" stroke="none"/></svg>"#,
         14.0,
@@ -575,7 +604,7 @@ pub fn globe(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
 }
 
 /// Two overlapping speech bubbles for Chats.
-pub fn chat_bubbles(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn chat_bubbles(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.6a1.1 1.1 0 0 1 1.1-1.1h6.3a1.1 1.1 0 0 1 1.1 1.1v3.9a1.1 1.1 0 0 1-1.1 1.1H5.4L3.2 10.2V8.6h-.1A1.1 1.1 0 0 1 2 7.5Z"/><path d="M12.4 5.6h.5a1.1 1.1 0 0 1 1.1 1.1v3.7a1.1 1.1 0 0 1-1.1 1.1h-.1v1.6l-2.2-1.6H7.6a1.1 1.1 0 0 1-1.1-1.1v-.3"/></svg>"#,
         size_px,

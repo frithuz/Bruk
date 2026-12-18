@@ -5,15 +5,12 @@ use std::collections::HashMap;
 
 use factory_types::{ProjectColor, ProjectId};
 use factory_ui_common::controls::focus_ring;
-use factory_ui_kit::{icons, long_text::TextInRow, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette, sidebar};
 use factory_workflows::RunExecutionState;
 use nsh_base::{Tree, TreeApi, TreeEntry, TreeItem, tree};
 use nsh_core::prelude::*;
 
 use super::{ActiveView, store};
-
-/// A workflow keeps this much room for its name even with a long badge (BRUK-237).
-const SIDEBAR_WORKFLOW_NAME_MIN_WIDTH: f32 = 80.0;
 
 #[derive(PartialEq)]
 struct WorkflowStatus {
@@ -175,18 +172,12 @@ fn project(link: View, id: ProjectId, name: SharedString) -> impl IntoElement {
         .child(
             view()
                 .w(px(24.0))
-                .h(px(30.0))
+                .h(sidebar::metric(30.0, 6.0))
                 .rounded(px(5.0))
                 .items_center()
                 .justify_center()
                 .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                .child(dynamic(move || {
-                    if is_expanded() {
-                        icons::chevron_down(palette::text_muted()).into_element()
-                    } else {
-                        icons::chevron_right(palette::text_muted()).into_element()
-                    }
-                })),
+                .child(dynamic(move || sidebar::disclosure(is_expanded()))),
         )
         .child(
             link.test_id(&format!("sidebar-project-{id}"))
@@ -196,15 +187,15 @@ fn project(link: View, id: ProjectId, name: SharedString) -> impl IntoElement {
                 .items_center()
                 .gap(px(7.5))
                 .px(px(6.0))
-                .py(px(7.0))
+                .py(sidebar::row_padding(7.0))
                 .rounded(px(7.0))
                 .hover(|s| s.bg(palette::sidebar_hover_bg()))
                 .active(|s| s.opacity(0.8))
-                .child(icons::folder(color))
+                .child(icons::folder(color).in_sidebar())
                 .child(
                     text(name)
                         .shrink_and_truncate()
-                        .text_size(px(13.5))
+                        .text_size(sidebar::label(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
                 ),
@@ -223,20 +214,11 @@ fn destination_row(
     let active = computed(move || page.with(|page| page.as_ref() == Some(&key)));
     let icon_color = move || ink(active, palette::text_secondary());
     let (slug, icon) = match path {
-        "workspace" => ("workspace", icons::dashboard(icon_color).into_element()),
-        "queue" => ("work-queue", icons::work_queue(icon_color).into_element()),
-        "workflows" => (
-            "workflows",
-            icons::workflow_branch(14.0, icon_color).into_element(),
-        ),
-        "chats" => (
-            "chats",
-            icons::chat_bubbles(14.0, icon_color).into_element(),
-        ),
-        "history" => (
-            "run-history",
-            icons::clock_progress(12.5, icon_color).into_element(),
-        ),
+        "workspace" => ("workspace", icons::dashboard(icon_color)),
+        "queue" => ("work-queue", icons::work_queue(icon_color)),
+        "workflows" => ("workflows", icons::workflow_branch(14.0, icon_color)),
+        "chats" => ("chats", icons::chat_bubbles(14.0, icon_color)),
+        "history" => ("run-history", icons::clock_progress(12.5, icon_color)),
         _ => unreachable!("unknown project destination {path}"),
     };
     let test_id = format!("sidebar-{slug}-{id}");
@@ -246,7 +228,7 @@ fn destination_row(
         .justify_between()
         .gap(px(6.0))
         .px(px(9.0))
-        .py(px(6.0))
+        .py(sidebar::row_padding(6.0))
         .rounded(px(7.0))
         .bg(move || {
             if active.get() {
@@ -261,10 +243,10 @@ fn destination_row(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(icon)
+                .child(icon.in_sidebar())
                 .child(
                     text(entry.label.clone())
-                        .text_size(px(12.5))
+                        .text_size(sidebar::label(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || ink(active, palette::text_primary())),
                 ),
@@ -303,7 +285,7 @@ fn badges(id: ProjectId, path: &str, active: Memo<bool>, test_id: &str) -> View 
             text(format!("{count} {}", state.label().to_lowercase()))
                 .test_id(&held)
                 .shrink_and_truncate()
-                .text_size(px(11.5))
+                .text_size(sidebar::label(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .tabular_nums()
                 .text_color(ink(active, palette::pill_warning_text()))
@@ -313,7 +295,7 @@ fn badges(id: ProjectId, path: &str, active: Memo<bool>, test_id: &str) -> View 
     let muted = move || ink(active, palette::text_muted());
     let count = move |value: usize| {
         text(value.to_string())
-            .text_size(px(11.0))
+            .text_size(sidebar::label(11.0))
             .font_weight(FontWeight::MEDIUM)
             .tabular_nums()
             .text_color(muted)
@@ -332,7 +314,7 @@ fn badges(id: ProjectId, path: &str, active: Memo<bool>, test_id: &str) -> View 
             })
             .test_id(&format!("{test_id}-badge"))
             .shrink_and_truncate_middle()
-            .text_size(px(11.0))
+            .text_size(sidebar::label(11.0))
             .font_weight(FontWeight::MEDIUM)
             .tabular_nums()
             .text_color(muted),
@@ -343,7 +325,9 @@ fn badges(id: ProjectId, path: &str, active: Memo<bool>, test_id: &str) -> View 
         "chats" => badges.child(dynamic(move || {
             let (total, running) = store::chat_counts_for_project(id);
             if running > 0 {
-                icons::status_running(ink(active, palette::link_blue())).into_element()
+                icons::status_running(ink(active, palette::link_blue()))
+                    .in_sidebar()
+                    .into_element()
             } else {
                 count(total).into_element()
             }
@@ -353,7 +337,7 @@ fn badges(id: ProjectId, path: &str, active: Memo<bool>, test_id: &str) -> View 
             if counts.running + counts.needs_approval > 0 {
                 view()
                     .test_id(&format!("sidebar-run-history-{id}-running"))
-                    .child(icons::status_running(ink(active, palette::link_blue())))
+                    .child(icons::status_running(ink(active, palette::link_blue())).in_sidebar())
                     .into_element()
             } else {
                 count(store::work_queue_for_project(id).total_run_count() as usize).into_element()
@@ -389,7 +373,9 @@ fn workflow(link: View, id: ProjectId, entry: &TreeEntry, data: Memo<Projects>) 
             );
         let held = store::held_runs_for_workflow(id, &name);
         let trailing: AnyElement = if show_running_ring {
-            icons::status_running(palette::nav_active_fg()).into_element()
+            icons::status_running(palette::nav_active_fg())
+                .in_sidebar()
+                .into_element()
         } else if let Some((state, count)) = held {
             // Runs held before a step (BRUK-105), as visibly as a failed one.
             text(if count == 1 {
@@ -401,7 +387,7 @@ fn workflow(link: View, id: ProjectId, entry: &TreeEntry, data: Memo<Projects>) 
             // Cut with an ellipsis rather than leave the workflow's name no room
             // (BRUK-237).
             .shrink_and_truncate()
-            .text_size(px(11.5))
+            .text_size(sidebar::label(11.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if is_active {
                 palette::nav_active_fg()
@@ -411,7 +397,8 @@ fn workflow(link: View, id: ProjectId, entry: &TreeEntry, data: Memo<Projects>) 
             .into_element()
         } else if failed {
             text("Failed")
-                .text_size(px(11.5))
+                .shrink_and_truncate()
+                .text_size(sidebar::label(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if is_active {
                     palette::nav_active_fg()
@@ -421,7 +408,8 @@ fn workflow(link: View, id: ProjectId, entry: &TreeEntry, data: Memo<Projects>) 
                 .into_element()
         } else if running > 0 {
             text(format!("{running} running"))
-                .text_size(px(11.5))
+                .shrink_and_truncate()
+                .text_size(sidebar::label(11.5))
                 .tabular_nums()
                 .text_color(if is_active {
                     palette::nav_active_fg()
@@ -450,7 +438,7 @@ fn workflow(link: View, id: ProjectId, entry: &TreeEntry, data: Memo<Projects>) 
                     .justify_between()
                     .gap(px(6.0))
                     .px(px(9.0))
-                    .py(px(6.0))
+                    .py(sidebar::row_padding(6.0))
                     .rounded(px(6.5))
                     .bg(if is_active {
                         palette::nav_active_bg()
@@ -460,23 +448,28 @@ fn workflow(link: View, id: ProjectId, entry: &TreeEntry, data: Memo<Projects>) 
                     .child(
                         view()
                             .flex_1()
-                            .min_w(px(SIDEBAR_WORKFLOW_NAME_MIN_WIDTH))
+                            // Keep half the row for the name even with a long badge (BRUK-237).
+                            // In compact mode this still leaves room for "1 running" at Large.
+                            .min_w(relative(0.5))
                             .flex_row()
                             .items_center()
                             .gap(px(7.0))
-                            .child(icons::workflow_branch(
-                                12.5,
-                                if is_active {
-                                    palette::nav_active_fg()
-                                } else {
-                                    palette::text_muted()
-                                },
-                            ))
+                            .child(
+                                icons::workflow_branch(
+                                    12.5,
+                                    if is_active {
+                                        palette::nav_active_fg()
+                                    } else {
+                                        palette::text_muted()
+                                    },
+                                )
+                                .in_sidebar(),
+                            )
                             .child(
                                 text(name.clone())
                                     .flex_1()
                                     .shrink_and_truncate()
-                                    .text_size(px(12.5))
+                                    .text_size(sidebar::label(12.5))
                                     .font_weight(if is_active {
                                         FontWeight::MEDIUM
                                     } else {

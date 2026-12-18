@@ -16,6 +16,7 @@ use factory_licenses::{
 };
 use factory_ui_common::controls::{detail_tab, detail_tabs, focus_ring};
 use factory_ui_kit::long_text::{paragraphs, wrapping_mono_block};
+use factory_ui_kit::sidebar;
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
     element::desktop::{current_window, window},
@@ -208,7 +209,7 @@ fn rail() -> impl IntoElement {
                 .px(px(6.0))
                 .pt(px(2.0))
                 .pb(px(8.0))
-                .text_size(px(11.5))
+                .text_size(sidebar::label(11.5))
                 .text_color(palette::text_muted()),
         )
         .child(section_label("Fonts".to_owned()))
@@ -239,11 +240,11 @@ fn rail() -> impl IntoElement {
                 view()
                     .test_id("licenses-missing")
                     .px(px(8.0))
-                    .py(px(6.0))
+                    .py(sidebar::row_padding(6.0))
                     .gap(px(3.0))
                     .child(
                         text("Not in this build")
-                            .text_size(px(12.5))
+                            .text_size(sidebar::label(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_primary()),
                     )
@@ -252,7 +253,7 @@ fn rail() -> impl IntoElement {
                             "This development build was made without the list of its crates and their licenses: {reason}"
                         ))
                         .selectable(true)
-                        .text_size(px(11.5))
+                        .text_size(sidebar::label(11.5))
                         .text_color(palette::text_muted()),
                     ),
             );
@@ -307,7 +308,7 @@ fn section_label(label: String) -> impl IntoElement {
         .px(px(8.0))
         .pt(px(10.0))
         .pb(px(4.0))
-        .text_size(px(11.0))
+        .text_size(sidebar::label(11.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette::text_muted())
 }
@@ -322,7 +323,7 @@ fn row(test_id: String, title: String, subtitle: String, entry: Entry) -> impl I
         .w_full()
         .rounded(px(8.0))
         .px(px(8.0))
-        .py(px(6.0))
+        .py(sidebar::row_padding(6.0))
         .gap(px(1.5))
         .bg(move || {
             if is_selected() {
@@ -341,7 +342,7 @@ fn row(test_id: String, title: String, subtitle: String, entry: Entry) -> impl I
         .active(|s| s.opacity(0.85))
         .child(
             text(title)
-                .text_size(px(13.0))
+                .text_size(sidebar::label(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if is_selected() {
@@ -351,13 +352,17 @@ fn row(test_id: String, title: String, subtitle: String, entry: Entry) -> impl I
                     }
                 }),
         )
-        .child(text(subtitle).text_size(px(11.5)).text_color(move || {
-            if is_selected() {
-                palette::nav_active_muted_fg()
-            } else {
-                palette::text_muted()
-            }
-        }))
+        .child(
+            text(subtitle)
+                .text_size(sidebar::label(11.5))
+                .text_color(move || {
+                    if is_selected() {
+                        palette::nav_active_muted_fg()
+                    } else {
+                        palette::text_muted()
+                    }
+                }),
+        )
 }
 
 // --- The selected entry -----------------------------------------------------------------------

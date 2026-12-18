@@ -13,7 +13,7 @@
 
 use crate::controls::focus_ring;
 use factory_store::{self as store, ModuleViewPlace};
-use factory_ui_kit::{icons, long_text::TextInRow, palette};
+use factory_ui_kit::{long_text::TextInRow, palette, sidebar};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -71,18 +71,12 @@ fn sidebar_section(place: ModuleViewPlace) -> impl IntoElement {
         .rounded(px(5.0))
         .hover(|s| s.opacity(0.85))
         .active(|s| s.opacity(0.75))
-        .child(dynamic(move || {
-            if folded.get() {
-                icons::chevron_right(palette::text_muted()).into_element()
-            } else {
-                icons::chevron_down(palette::text_muted()).into_element()
-            }
-        }))
+        .child(dynamic(move || sidebar::disclosure(!folded.get())))
         .child(
             text(place.title.clone())
                 .test_id(&format!("{id}-title"))
                 .shrink_and_truncate()
-                .text_size(px(11.5))
+                .text_size(sidebar::label(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_muted()),
         );

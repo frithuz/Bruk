@@ -22,7 +22,7 @@ use factory_module_api::commands::CommandSource;
 use factory_storage::DashboardGranularity;
 use factory_ui_common::controls::{button, segment, select};
 use factory_ui_common::module_chrome;
-use factory_ui_kit::long_text::TextInRow;
+use factory_ui_kit::{long_text::TextInRow, sidebar};
 use factory_workflows::RunExecutionState;
 use nsh_base::{SelectItem, SelectValue};
 use nsh_core::prelude::*;
@@ -725,7 +725,7 @@ fn sidebar() -> impl IntoElement {
                         .child(
                             text("Projects")
                                 .role(AccessibilityRole::Header)
-                                .text_size(px(13.0))
+                                .text_size(sidebar::label(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_muted()),
                         )
@@ -734,20 +734,23 @@ fn sidebar() -> impl IntoElement {
                                 .accessibility_label("Register Project")
                                 .selected(|| store::active_view() == ActiveView::RegisterProject)
                                 .on_press(store::open_register_project)
-                                .size(px(28.0))
+                                .size(sidebar::metric(28.0, 3.0))
                                 .rounded(px(6.0))
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(palette::sidebar_hover_bg()))
                                 .selected_style(|s| s.bg(palette::nav_active_bg()))
                                 .active(|s| s.opacity(0.75))
-                                .child(icons::plus(move || {
-                                    if store::active_view() == ActiveView::RegisterProject {
-                                        palette::nav_active_fg()
-                                    } else {
-                                        palette::text_muted()
-                                    }
-                                })),
+                                .child(
+                                    icons::plus(move || {
+                                        if store::active_view() == ActiveView::RegisterProject {
+                                            palette::nav_active_fg()
+                                        } else {
+                                            palette::text_muted()
+                                        }
+                                    })
+                                    .in_sidebar(),
+                                ),
                         ),
                 )
                 .child(when(
@@ -764,7 +767,7 @@ fn sidebar() -> impl IntoElement {
                                         "No active projects"
                                     }
                                 })
-                                .text_size(px(12.5))
+                                .text_size(sidebar::label(12.5))
                                 .text_color(palette::text_muted()),
                             )
                             .child(
@@ -780,7 +783,7 @@ fn sidebar() -> impl IntoElement {
                                         ))
                                     })
                                     .on_press(store::open_register_project)
-                                    .py(px(7.0))
+                                    .py(sidebar::row_padding(7.0))
                                     .rounded(px(7.0))
                                     .border_1()
                                     .border_color(palette::border_color())
@@ -796,7 +799,7 @@ fn sidebar() -> impl IntoElement {
                                                 "Archived projects"
                                             }
                                         })
-                                        .text_size(px(12.5))
+                                        .text_size(sidebar::label(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette::accent_text()),
                                     ),
@@ -835,13 +838,13 @@ fn sidebar_agent_slots_summary() -> impl IntoElement {
         .gap(px(1.5))
         .child(
             text("Agent slots")
-                .text_size(px(11.5))
+                .text_size(sidebar::label(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_secondary()),
         )
         .child(
             text(move || store::active_work_queue().agent_slots_summary())
-                .text_size(px(11.5))
+                .text_size(sidebar::label(11.5))
                 .tabular_nums()
                 .text_color(palette::text_muted()),
         )
@@ -850,7 +853,7 @@ fn sidebar_agent_slots_summary() -> impl IntoElement {
 fn sidebar_item(
     destination: ActiveView,
     title: &'static str,
-    icon: impl IntoElement,
+    icon: icons::Icon,
 ) -> nsh_base::ButtonElement {
     let selected = move || store::active_view() == destination;
     button()
@@ -860,15 +863,16 @@ fn sidebar_item(
         .items_center()
         .gap(px(9.0))
         .px(px(10.0))
-        .h(px(35.0))
+        .h(sidebar::metric(35.0, 6.0))
         .hover(|s| s.bg(palette::sidebar_hover_bg()))
         .selected_style(|s| s.bg(palette::nav_active_bg()))
         .active(|s| s.opacity(0.85))
-        .child(icon)
+        .child(icon.in_sidebar())
         .child(
             text(title)
                 .flex_1()
-                .text_size(px(14.0))
+                .shrink_and_truncate()
+                .text_size(sidebar::label(14.0))
                 .font_weight(FontWeight::MEDIUM)
                 .style_when(selected, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
@@ -933,7 +937,7 @@ fn sidebar_inbox_item() -> impl IntoElement {
                 })
                 .child(
                     text(|| store::pending_inbox_count().to_string())
-                        .text_size(px(12.0))
+                        .text_size(sidebar::label(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .tabular_nums()
                         .text_color(move || {
@@ -962,7 +966,7 @@ fn sidebar_machines_item() -> impl IntoElement {
     .on_press(store::open_machines)
     .child(
         text(|| store::machines().len().to_string())
-            .text_size(px(12.0))
+            .text_size(sidebar::label(12.0))
             .font_weight(FontWeight::MEDIUM)
             .tabular_nums()
             .text_color(|| sidebar_tint(ActiveView::Machines)),

@@ -38,7 +38,7 @@ use factory_store::{
 use factory_ui_kit::{
     icons,
     long_text::{TextInRow, paragraphs, wrapping_mono_block},
-    palette,
+    palette, sidebar,
 };
 
 const LIST_WIDTH: f32 = 252.0;
@@ -355,19 +355,13 @@ fn archived_chats_section(
         .items_center()
         .gap(px(5.0))
         .px(px(8.0))
-        .py(px(5.0))
+        .py(sidebar::row_padding(5.0))
         .rounded(px(7.0))
         .hover(|s| s.bg(palette::sidebar_hover_bg()))
-        .child(dynamic(move || {
-            if open() {
-                icons::chevron_down(palette::text_muted()).into_element()
-            } else {
-                icons::chevron_right(palette::text_muted()).into_element()
-            }
-        }))
+        .child(dynamic(move || sidebar::disclosure(open())))
         .child(
             text(move || format!("Archived · {}", archived.with(Vec::len)))
-                .text_size(px(11.5))
+                .text_size(sidebar::label(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_muted()),
         );
@@ -472,7 +466,7 @@ fn chat_list_row(
         .child(
             view()
                 .px(px(10.0))
-                .py(px(8.0))
+                .py(sidebar::row_padding(8.0))
                 .gap(px(3.0))
                 .rounded(px(8.0))
                 .border_1()
@@ -510,7 +504,7 @@ fn chat_list_row(
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
-                                .text_size(px(12.5))
+                                .text_size(sidebar::label(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_primary()),
                         )
@@ -529,7 +523,7 @@ fn chat_list_row(
                 .child(
                     text(move || preview.get())
                         .truncate()
-                        .text_size(px(11.0))
+                        .text_size(sidebar::label(11.0))
                         .text_color(palette::text_muted()),
                 ),
         )

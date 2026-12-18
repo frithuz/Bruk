@@ -91,6 +91,89 @@ fn the_sidebar_toggle_works_from_the_keyboard_and_reports_its_state() {
 }
 
 #[test]
+fn sidebar_size_updates_open_windows_and_keeps_compact_navigation_usable() {
+    use factory_ui_kit::sidebar::SidebarSize;
+    use nsh_core::{
+        ViewKind,
+        element::on_host_event,
+        prelude::{effect, global},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let mut prefs = factory_core::AppPreferences::empty();
+    prefs.appearance.compact_sidebar = true;
+    prefs.demo_mode = true;
+    factory_core::ProjectDatabase::open(&path)
+        .unwrap()
+        .save_preferences(&prefs)
+        .unwrap();
+    let mut app = start_window(
+        factory_app::root_with_db_path_and_path_env(path, Default::default()),
+        || {
+            // The effect owns the listener for the life of this test engine.
+            effect(|| {
+                on_host_event("sidebar-size", |value| {
+                    global::<SidebarSize>().set(match value.as_str().unwrap() {
+                        "small" => SidebarSize::Small,
+                        "large" => SidebarSize::Large,
+                        _ => SidebarSize::Medium,
+                    });
+                })
+            });
+        },
+    );
+    app.wait_for("id:sidebar-work-queue-1").unwrap();
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-appearance").unwrap();
+    let dashboard = "id:sidebar-dashboard-btn";
+    let appearance = "id:prefs-tab-appearance";
+    let icon_width = |app: &App, row: &str| {
+        let row = app.screen().id(row).unwrap();
+        let nodes = app.screen().layout_nodes();
+        let icon = nodes
+            .iter()
+            .find(|n| n.parent == row && matches!(n.kind, ViewKind::Canvas | ViewKind::Image))
+            .unwrap();
+        assert_eq!(icon.bounds.size.width, icon.bounds.size.height);
+        icon.bounds.size.width.0
+    };
+    assert_eq!(icon_width(&app, dashboard), 15.0);
+    let tree = app.screen().id("id:sidebar-project-tree").unwrap();
+    let project = "id:sidebar-project-1";
+    let toggle = "role:button[Toggle Sidebar]";
+    let medium = Layout::of(app.screen()).edges(project).height();
+    let toolbar_icon = icon_width(&app, toggle);
+    for (size, main, settings, height) in [
+        ("small", 12.0, 16.0, 29.0),
+        ("large", 18.0, 24.0, 41.0),
+        ("medium", 15.0, 20.0, 35.0),
+    ] {
+        app.send_host_event("sidebar-size", size.into()).unwrap();
+        app.wait_until_idle().unwrap();
+        assert_eq!(icon_width(&app, dashboard), main);
+        assert_eq!(icon_width(&app, appearance), settings);
+        assert_eq!(icon_width(&app, toggle), toolbar_icon);
+        assert_eq!(app.screen().id("id:sidebar-project-tree").unwrap(), tree);
+        assert!(app.screen().selected(appearance).unwrap());
+        let layout = Layout::of(app.screen());
+        assert_eq!(layout.edges("id:sidebar").width(), 188.0);
+        assert_eq!(layout.edges(dashboard).height(), height);
+        assert_eq!(
+            layout.edges(project).height().total_cmp(&medium),
+            main.total_cmp(&15.0)
+        );
+        layout.assert_one_line("id:prefs-tab-appearance >> text:Appearance");
+        layout.assert_one_line("id:sidebar-work-queue-1 >> text:Work queue");
+        layout.assert_inside("id:sidebar-work-queue-1-badge", "id:sidebar-work-queue-1");
+        let workflow = "id:sidebar-workflow-1-dependency-upgrade";
+        let running = format!("{workflow} >> text:1 running");
+        layout.assert_one_line(&running);
+        layout.assert_inside(&running, workflow);
+    }
+}
+
+#[test]
 fn the_project_tree_is_one_tab_stop_between_register_and_the_dashboard() {
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));

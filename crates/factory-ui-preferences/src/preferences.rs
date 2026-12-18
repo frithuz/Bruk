@@ -22,7 +22,7 @@ use nsh_core::{
 };
 
 use factory_store::{self as store, GeneralFlag};
-use factory_ui_kit::{icons, long_text::TextInRow, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette, sidebar};
 
 use crate::agent_module_page::{AgentModulePageUi, agent_module_page, readiness};
 use crate::modules_tab::{self, SettingsEntry};
@@ -264,15 +264,17 @@ fn section_button(nav: Navigation, tab: PreferencesTab) -> impl IntoElement {
     };
 
     rail_tab(move || tab.label().to_owned(), selected)
+        .py(sidebar::metric(7.0, 1.0))
         .test_id(test_id)
         .on_press(move || store::set_preferences_tab(tab))
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(tab_icon(tab, tint))
+        .child(tab_icon(tab, tint).in_sidebar())
         .child(
             text(tab.label())
-                .text_size(px(13.0))
+                .shrink_and_truncate()
+                .text_size(sidebar::label(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if selected() {
@@ -295,16 +297,17 @@ fn module_button(nav: Navigation, entry: ReadSignal<SettingsEntry>) -> impl Into
     let name = move || entry.with(|e| e.name.clone());
     let id = entry.get_untracked().id.replace('.', "-");
     rail_tab(name, selected)
+        .py(sidebar::row_padding(7.0))
         .test_id(&format!("prefs-tab-module-{id}"))
         .accessibility_description(move || Some(entry.with(|e| e.id.clone()).into()))
         .on_press(move || entry.get_untracked().open())
-        .pl(px(36.0))
+        .pl(sidebar::metric(36.0, 4.0))
         .flex_row()
         .items_center()
         .child(
             text(name)
                 .shrink_and_truncate()
-                .text_size(px(12.5))
+                .text_size(sidebar::label(12.5))
                 .text_color(move || {
                     if selected() {
                         palette::nav_active_fg()
@@ -315,16 +318,16 @@ fn module_button(nav: Navigation, entry: ReadSignal<SettingsEntry>) -> impl Into
         )
 }
 
-fn tab_icon(tab: PreferencesTab, color: impl IntoReactive<AdaptiveColor> + 'static) -> AnyElement {
+fn tab_icon(tab: PreferencesTab, color: impl IntoReactive<AdaptiveColor> + 'static) -> icons::Icon {
     match tab {
-        PreferencesTab::General => icons::settings_gear(20.0, color).into_element(),
-        PreferencesTab::Appearance => icons::appearance(color).into_element(),
-        PreferencesTab::Providers => icons::providers(color).into_element(),
-        PreferencesTab::Machines => icons::machines_toolbar(color).into_element(),
-        PreferencesTab::Modules => icons::modules(color).into_element(),
-        PreferencesTab::Secrets => icons::secrets(color).into_element(),
-        PreferencesTab::Telemetry => icons::telemetry(color).into_element(),
-        PreferencesTab::Advanced => icons::advanced(color).into_element(),
+        PreferencesTab::General => icons::settings_gear(20.0, color),
+        PreferencesTab::Appearance => icons::appearance(color),
+        PreferencesTab::Providers => icons::providers(color),
+        PreferencesTab::Machines => icons::machines_toolbar(color),
+        PreferencesTab::Modules => icons::modules(color),
+        PreferencesTab::Secrets => icons::secrets(color),
+        PreferencesTab::Telemetry => icons::telemetry(color),
+        PreferencesTab::Advanced => icons::advanced(color),
     }
 }
 
@@ -1626,7 +1629,7 @@ fn appearance_tab() -> impl IntoElement {
                             .child(card_divider())
                             .child(dynamic(|| toggle_row(
                                 "Compact navigation sidebar",
-                                "Reduce row spacing in the left navigation rail.",
+                                "Narrow the main sidebar. Icon and text sizes follow macOS Appearance settings.",
                                 store::preferences().appearance.compact_sidebar,
                                 store::toggle_compact_sidebar,
                             ))),

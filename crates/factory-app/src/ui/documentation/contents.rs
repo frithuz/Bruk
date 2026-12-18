@@ -2,7 +2,7 @@
 //! just that page out of the API guide, keeping the index's link order.
 use factory_manual::{Link, Page, page};
 use factory_ui_common::controls::{focus_ring, select};
-use factory_ui_kit::long_text::TextInRow;
+use factory_ui_kit::{long_text::TextInRow, sidebar};
 use nsh_base::{SelectItem, SelectValue, Tree, TreeApi, TreeEntry, TreeItem, tree};
 use nsh_core::prelude::*;
 
@@ -131,11 +131,7 @@ pub(super) fn contents() -> impl IntoElement {
                                 .rounded(px(5.))
                                 .hover(|s| s.bg(palette::sidebar_hover_bg()))
                                 .child(dynamic(move || {
-                                    if state().with(|s| s.expanded.contains(p.id)) {
-                                        icons::chevron_down(palette::text_muted()).into_element()
-                                    } else {
-                                        icons::chevron_right(palette::text_muted()).into_element()
-                                    }
+                                    sidebar::disclosure(state().with(|s| s.expanded.contains(p.id)))
                                 })),
                         );
                     } else {
@@ -157,7 +153,7 @@ pub(super) fn contents() -> impl IntoElement {
                                 })
                                 .flex_1()
                                 .min_w(px(0.))
-                                .py(px(6.))
+                                .py(sidebar::row_padding(6.))
                                 .px(px(8.))
                                 .rounded(px(7.))
                                 .bg(move || {
@@ -176,7 +172,7 @@ pub(super) fn contents() -> impl IntoElement {
                                 })
                                 .child(
                                     text(p.title)
-                                        .text_size(px(13.))
+                                        .text_size(sidebar::label(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || {
                                             if active.get() {
@@ -197,7 +193,7 @@ fn label(title: &'static str) -> impl IntoElement {
         .px(px(8.))
         .pt(px(14.))
         .pb(px(4.))
-        .text_size(px(12.))
+        .text_size(sidebar::label(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette::text_muted())
 }

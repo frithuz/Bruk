@@ -23,7 +23,7 @@ use nsh_core::{
 };
 
 use factory_store as store;
-use factory_ui_kit::{icons, long_text::TextInRow, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette, sidebar};
 
 /// Right-hand toolbar controls rendered in the main window header while viewing Inbox.
 pub fn inbox_header_controls() -> impl IntoElement {
@@ -227,7 +227,7 @@ fn inbox_master_list() -> impl IntoElement {
                 .px(px(6.0))
                 .pt(px(2.0))
                 .pb(px(4.0))
-                .text_size(px(11.5))
+                .text_size(sidebar::label(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_muted()),
         )
@@ -306,22 +306,16 @@ fn answered_section(
             )))
         })
         .px(px(6.0))
-        .py(px(5.0))
+        .py(sidebar::row_padding(5.0))
         .rounded(px(6.0))
         .flex_row()
         .items_center()
         .gap(px(5.0))
         .hover(|s| s.bg(palette::sidebar_hover_bg()))
-        .child(dynamic(move || {
-            if expanded.get() {
-                icons::chevron_down(palette::text_muted()).into_element()
-            } else {
-                icons::chevron_right(palette::text_muted()).into_element()
-            }
-        }))
+        .child(dynamic(move || sidebar::disclosure(expanded.get())))
         .child(
             text(move || format!("Answered today · {}", count.get()))
-                .text_size(px(12.0))
+                .text_size(sidebar::label(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .tabular_nums()
                 .text_color(palette::text_muted()),
@@ -447,18 +441,18 @@ fn empty_requests(none: bool, idle: bool) -> impl IntoElement {
         .gap(px(3.0))
         .child(
             text(title)
-                .text_size(px(12.5))
+                .text_size(sidebar::label(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         )
         .child(
             text(description)
-                .text_size(px(11.5))
+                .text_size(sidebar::label(11.5))
                 .text_color(palette::text_muted()),
         )
 }
 
-fn kind_icon(kind: AttentionRequestKind, selected: bool) -> AnyElement {
+fn kind_icon(kind: AttentionRequestKind, selected: bool) -> icons::Icon {
     let color = if selected {
         palette::nav_active_fg()
     } else {
@@ -471,11 +465,11 @@ fn kind_icon(kind: AttentionRequestKind, selected: bool) -> AnyElement {
         }
     };
     match kind {
-        AttentionRequestKind::LoopExhausted => icons::loop_arrows(color).into_element(),
-        AttentionRequestKind::Review => icons::shield_approval(color).into_element(),
-        AttentionRequestKind::Question => icons::question_bubble(color).into_element(),
-        AttentionRequestKind::Permission => icons::lock_permission(color).into_element(),
-        AttentionRequestKind::Setup => icons::alert_circle(color).into_element(),
+        AttentionRequestKind::LoopExhausted => icons::loop_arrows(color),
+        AttentionRequestKind::Review => icons::shield_approval(color),
+        AttentionRequestKind::Question => icons::question_bubble(color),
+        AttentionRequestKind::Permission => icons::lock_permission(color),
+        AttentionRequestKind::Setup => icons::alert_circle(color),
     }
 }
 
@@ -509,27 +503,27 @@ fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement 
                 .child(
                     text(req.inbox_title.clone())
                         .flex_1()
-                        .text_size(px(13.0))
+                        .text_size(sidebar::label(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(title_color)
                         .truncate(),
                 )
                 .child(
                     text(req.compact_age())
-                        .text_size(px(11.5))
+                        .text_size(sidebar::label(11.5))
                         .tabular_nums()
                         .text_color(meta_color),
                 ),
         )
         .child(
             text(req.breadcrumb())
-                .text_size(px(11.5))
+                .text_size(sidebar::label(11.5))
                 .text_color(meta_color)
                 .truncate(),
         )
         .child(
             text(req.inbox_subtitle.clone())
-                .text_size(px(12.0))
+                .text_size(sidebar::label(12.0))
                 .text_color(subtitle_color)
                 .truncate(),
         );
@@ -570,7 +564,7 @@ fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement 
     view()
         .w_full()
         .px(px(10.0))
-        .py(px(10.0))
+        .py(sidebar::row_padding(10.0))
         .rounded(px(10.0))
         .bg(if selected {
             palette::nav_active_bg()
@@ -588,7 +582,11 @@ fn pending_list_row(req: &AttentionRequest, selected: bool) -> impl IntoElement 
         .flex_row()
         .items_start()
         .gap(px(9.0))
-        .child(view().pt(px(2.0)).child(kind_icon(req.kind, selected)))
+        .child(
+            view()
+                .pt(px(2.0))
+                .child(kind_icon(req.kind, selected).in_sidebar()),
+        )
         .child(content)
 }
 
@@ -607,7 +605,7 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
     view()
         .w_full()
         .px(px(10.0))
-        .py(px(8.0))
+        .py(sidebar::row_padding(8.0))
         .rounded(px(9.0))
         .bg(if selected {
             palette::nav_active_bg()
@@ -624,11 +622,16 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
         .flex_row()
         .items_start()
         .gap(px(8.0))
-        .child(view().pt(px(2.0)).child(icons::check(if selected {
-            palette::nav_active_fg()
-        } else {
-            palette::success_text()
-        })))
+        .child(
+            view().pt(px(2.0)).child(
+                icons::check(if selected {
+                    palette::nav_active_fg()
+                } else {
+                    palette::success_text()
+                })
+                .in_sidebar(),
+            ),
+        )
         .child(
             view()
                 .flex_1()
@@ -643,7 +646,7 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
                         .child(
                             text(item.subtitle.clone())
                                 .flex_1()
-                                .text_size(px(12.0))
+                                .text_size(sidebar::label(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(title_color)
                                 .truncate(),
@@ -656,7 +659,7 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
                 )
                 .child(
                     text(item.outcome.clone())
-                        .text_size(px(11.0))
+                        .text_size(sidebar::label(11.0))
                         .text_color(meta_color)
                         .truncate(),
                 ),

@@ -19,7 +19,7 @@ use factory_ui_common::{
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{long_text::TextInRow, palette};
+use factory_ui_kit::{long_text::TextInRow, palette, sidebar};
 
 /// Main-panel Project Settings split view: section rail on the left, settings content on the right.
 pub fn project_settings_view() -> impl IntoElement {
@@ -128,7 +128,7 @@ fn sidebar_tab_item(tab: ProjectSettingsTab) -> impl IntoElement {
         .w_full()
         .rounded(px(7.0))
         .px(px(10.0))
-        .py(px(7.0))
+        .py(sidebar::row_padding(7.0))
         .items_start()
         .bg(move || {
             if is_active() {
@@ -147,7 +147,7 @@ fn sidebar_tab_item(tab: ProjectSettingsTab) -> impl IntoElement {
         .active(|s| s.opacity(0.85))
         .child(
             text(tab.label())
-                .text_size(px(13.0))
+                .text_size(sidebar::label(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if is_active() {

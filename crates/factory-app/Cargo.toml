@@ -48,6 +48,11 @@ factory-workflows.workspace = true
 nsh-base.workspace = true
 nsh-core.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+futures.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSUserDefaults"] }
+
 [dev-dependencies]
 chrono.workspace = true
 factory-core.workspace = true

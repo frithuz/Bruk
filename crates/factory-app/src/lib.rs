@@ -9,6 +9,8 @@ mod commands;
 #[cfg(bruk_dev)]
 pub mod self_host;
 mod sessions;
+#[cfg(target_os = "macos")]
+mod sidebar_size;
 pub mod startup;
 pub use factory_types::Channel;
 mod menu;
@@ -55,6 +57,8 @@ pub fn App() -> impl IntoElement {
         boot_log::event("boot.app.mount.enter", &format!("proc_age_ms={age_ms:.1}"));
     }
     store::init_default(startup::take_launch(), factory_runner::LocalRunner);
+    #[cfg(target_os = "macos")]
+    sidebar_size::watch();
     #[cfg(bruk_dev)]
     self_host::mounted();
     let surface = app_surface();
