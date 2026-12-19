@@ -18,6 +18,5 @@ else
 fi
 
 bin="${CARGO_TARGET_DIR:-target}/debug/factory-desktop"
-python3 scripts/channel.py verify-image dev "$bin"
 bash scripts/sign-dev.sh "$bin"
 exec "$bin" "$@"

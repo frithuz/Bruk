@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 from pathlib import Path
 
-from support import TempDirTestCase, run_script
+from support import REPO_ROOT, TempDirTestCase, run_script
 
 # What `nm -ap` lists for an executable with a debug map: a source file's stabs, an object file's
 # OSO entry and a symbol. The fake xcrun's nm prints the fake executable, and its strip drops the
@@ -78,8 +79,20 @@ class StripMacosAppTests(TempDirTestCase):
 
     def fake_app(self, nm_output: str = UNSTRIPPED) -> None:
         self.make_bundle()
+        contents = self.bundle / "Contents"
+        config = json.loads((REPO_ROOT / "nsh.json").read_text())
+        (contents / "Info.plist").write_bytes(plistlib.dumps(dict(
+            CFBundleExecutable=self.executable.name, CFBundleIconFile="AppIcon",
+            CFBundleDisplayName=config["name"], CFBundleName=config["name"],
+            CFBundleIdentifier=config["id"], CFBundleShortVersionString=config["version"],
+            CFBundleVersion=str(config["build"]),
+        )))
+        resources = contents / "Resources"
+        (resources / "nsh").mkdir(parents=True)
+        (resources / "AppIcon.icns").write_text("icon")
+        (resources / "nsh/app.json").write_text(json.dumps(config))
         self.executable.parent.mkdir(parents=True)
-        self.executable.write_text(nm_output, encoding="utf-8")
+        self.executable.write_text(nm_output + "BRUK-CHANNEL:dev!\n", encoding="utf-8")
         self.executable.chmod(0o755)
 
     def strip(self, **env: str):

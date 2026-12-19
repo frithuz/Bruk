@@ -8,7 +8,7 @@ import sys
 from unittest import skipUnless
 from unittest.mock import patch
 
-from support import SCRIPTS_DIR, TempDirTestCase, load_script
+from support import SCRIPTS_DIR, TempDirTestCase, copy_channel, load_script
 
 with patch.object(sys, "path", [str(SCRIPTS_DIR), *sys.path]):
     launcher = load_script("self-host.py")
@@ -138,6 +138,8 @@ send("complete")
         self.assertIsNotNone(child.returncode)
 
     def test_receipt_binds_checkout_inputs_and_entire_bundle_before_execution(self):
+        (self.tmp / "scripts").mkdir()
+        copy_channel(self.tmp)
         out = self.tmp / ".nsh/out"
         bundle = out / "Bruk Dev.app"
         bundle.mkdir(parents=True)
@@ -145,7 +147,7 @@ send("complete")
         image.write_text("one")
         receipt = out / "self-host.json"
         with patch.multiple(launcher, ROOT=self.tmp, OUTPUT=out, BUNDLE=bundle, RECEIPT=receipt), \
-             patch.object(launcher.channel, "verify", side_effect=lambda channel, app: app / "fixture"), \
+             patch.object(launcher, "verify", side_effect=lambda app: app / "fixture"), \
              patch.object(launcher, "source_digest", return_value="a") as source:
             dest = self.tmp / "launch"
             with self.assertRaisesRegex(ValueError, "missing build receipt"):

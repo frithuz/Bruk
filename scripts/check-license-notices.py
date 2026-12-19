@@ -28,8 +28,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-from channel import executable
-
 FONTS_HEADING = "Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono\nSIL Open Font License 1.1\n"
 NO_CRATES = "was made without the list of its Rust crates"
 APP_CRATE = re.compile(r"\bnsh-macos-app \d")
@@ -79,7 +77,10 @@ def run(binary: str, command: str, timeout: float) -> tuple[int | None, bytes, s
 
 
 def main(argv: list[str]) -> int:
-    binary = argv[1] if len(argv) > 1 else str(executable(Path(".nsh/out/Bruk Dev.app")))
+    binary = argv[1] if len(argv) > 1 else subprocess.check_output(
+        ["bash", Path(__file__).with_name("bundle.sh"), "verify", "dev", ".nsh/out/Bruk Dev.app"],
+        text=True,
+    ).rstrip("\n")
     wait = argv[2] if len(argv) > 2 else "30"
     try:
         timeout = float(wait)

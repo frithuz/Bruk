@@ -1,0 +1,17 @@
+[package]
+name = "factory-bundle"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+aho-corasick.workspace = true
+anyhow.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

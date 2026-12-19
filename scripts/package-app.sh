@@ -28,7 +28,7 @@ bash scripts/add-internet-access-policy.sh "$bundle"
 bash scripts/strip-macos-app.sh "$bundle"
 bash scripts/apply-macos-icon.sh "$bundle" "assets/${name// /}.icon"
 bash scripts/sign-dev.sh "$bundle"
-python3 scripts/channel.py verify dev "$bundle" >/dev/null
+bash scripts/bundle.sh verify dev "$bundle" >/dev/null
 
 # Don't replace a Release app even if someone renamed it to the Dev bundle's name.
 if [[ -e "$output" || -L "$output" ]]; then

@@ -10,7 +10,7 @@ set -euo pipefail
 #
 # Usage: check-mcp-relay.sh [<binary>] [<seconds to wait, fractions allowed>]
 
-BINARY="${1:-$(python3 "$(dirname "${BASH_SOURCE[0]}")/channel.py" executable ".nsh/out/Bruk Dev.app")}"
+BINARY="${1:-$(bash "$(dirname "${BASH_SOURCE[0]}")/bundle.sh" verify dev ".nsh/out/Bruk Dev.app")}"
 WAIT_SECONDS="${2:-30}"
 
 if [ ! -f "$BINARY" ] || [ ! -x "$BINARY" ]; then

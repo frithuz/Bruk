@@ -1458,6 +1458,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-bundle"
+version = "0.0.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "rustix",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "factory-chat"
 version = "0.0.0"
 dependencies = [

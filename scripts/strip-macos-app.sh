@@ -15,18 +15,14 @@ set -euo pipefail
 # Usage: strip-macos-app.sh <app bundle>
 
 APP_BUNDLE="${1:?expected an app bundle}"
-
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [ ! -d "$APP_BUNDLE" ]; then
   echo "error: app bundle not found at $APP_BUNDLE" >&2
   exit 1
 fi
 
-EXECUTABLE="$(python3 "$(dirname "${BASH_SOURCE[0]}")/channel.py" executable "$APP_BUNDLE")"
-if [ ! -f "$EXECUTABLE" ] || [ ! -x "$EXECUTABLE" ]; then
-  echo "error: no executable at $EXECUTABLE" >&2
-  exit 1
-fi
+EXECUTABLE="$(bash "$ROOT/scripts/bundle.sh" verify-unsigned "$(cat "$ROOT/build-channel")" "$APP_BUNDLE")"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT

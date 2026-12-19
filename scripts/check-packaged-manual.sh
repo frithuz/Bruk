@@ -8,7 +8,8 @@ scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 bundle="Bruk Dev.app"
 ditto "$root/.nsh/out/$bundle" "$scratch/$bundle"
-export BRUK_TEST_EXE="$(python3 "$root/scripts/channel.py" verify dev "$scratch/$bundle")"
+BRUK_TEST_EXE="$(bash "$root/scripts/bundle.sh" verify dev "$scratch/$bundle")"
+export BRUK_TEST_EXE
 cd "$scratch"
 scratch="$(pwd -P)"
 mkdir desktop client

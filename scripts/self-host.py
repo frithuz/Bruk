@@ -21,12 +21,17 @@ import tempfile
 import time
 import uuid
 
-import channel
-
-ROOT = channel.ROOT
+ROOT = Path(__file__).resolve().parents[1]
+DEV_NAME = json.loads((ROOT / "channels.json").read_text())["dev"]["name"]
 OUTPUT = ROOT / ".nsh/out"
-BUNDLE = OUTPUT / (channel.CHANNELS["dev"]["name"] + ".app")
+BUNDLE = OUTPUT / (DEV_NAME + ".app")
 RECEIPT = OUTPUT / "self-host.json"
+
+
+def verify(bundle):
+    return Path(subprocess.check_output(
+        ["bash", ROOT / "scripts/bundle.sh", "verify", "dev", bundle], text=True,
+    ).rstrip("\n"))
 
 
 def digest(paths, root):
@@ -68,7 +73,7 @@ def receipt(bundle):
 
 
 def write_receipt(inputs):
-    channel.verify("dev", BUNDLE)
+    verify(BUNDLE)
     build = receipt(BUNDLE)
     if inputs != build["sources"]:
         raise ValueError("sources changed during packaging, rebuild before launching")
@@ -113,7 +118,7 @@ def owned_process(command, **kwargs):
 
 
 def snapshot(dest, build):
-    channel.validate("dev")
+    subprocess.run(["bash", ROOT / "scripts/channel.sh", "validate", "dev"], check=True)
     if OUTPUT.is_symlink() or OUTPUT.parent.is_symlink():
         raise ValueError("checkout output directory is a link")
     OUTPUT.mkdir(parents=True, exist_ok=True)
@@ -131,13 +136,13 @@ def snapshot(dest, build):
         if RECEIPT.is_symlink() or not RECEIPT.is_file():
             raise ValueError("missing build receipt, run pnpm package")
         expected = json.loads(RECEIPT.read_text())
-        channel.verify("dev", BUNDLE)
+        verify(BUNDLE)
         if expected != receipt(BUNDLE):
             raise ValueError("stale or foreign Dev bundle, run pnpm package")
         shutil.copytree(BUNDLE, dest, symlinks=True)
         if digest(dest.rglob("*"), dest) != expected["bundle"]:
             raise ValueError("Dev bundle changed while preparing the launch")
-    return channel.verify("dev", dest)
+    return verify(dest)
 
 
 def event(child, deadline, token, name, home, links=False, receiver=False):
@@ -162,7 +167,7 @@ def event(child, deadline, token, name, home, links=False, receiver=False):
         expected.append("bruk.langfuse")
     expected.append("bruk.keychain")
     profile = Path(message["profile"])
-    sessions = home / "Library/Application Support" / channel.CHANNELS["dev"]["name"] / "Sessions"
+    sessions = home / "Library/Application Support" / DEV_NAME / "Sessions"
     if (profile.parent != sessions or profile.resolve() != profile
             or str(uuid.UUID(profile.name)) != profile.name or not profile.is_dir()
             or message["db"] != str(profile / "bruk.db")
@@ -295,7 +300,7 @@ if __name__ == "__main__":
         main()
     except (TimeoutError, subprocess.TimeoutExpired):
         sys.exit("Bruk Dev self-host timed out")
-    except (OSError, KeyError, TypeError, ValueError, shutil.Error) as error:
+    except (OSError, KeyError, TypeError, ValueError, shutil.Error, subprocess.CalledProcessError) as error:
         # Do not echo child output, user paths or the environment in CI diagnostics.
         reason = str(error) if type(error) is ValueError else type(error).__name__
         sys.exit(f"Bruk Dev self-host failed ({reason})")

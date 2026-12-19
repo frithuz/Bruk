@@ -3,6 +3,11 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bash "$root/scripts/channel.sh" validate dev
+if [[ -d "$1" ]]; then
+  bash "$root/scripts/bundle.sh" verify-unsigned dev "$1" >/dev/null
+else
+  bash "$root/scripts/bundle.sh" verify-image dev "$1"
+fi
 identifier="$("$root/node_modules/.bin/jq" -r .dev.id "$root/channels.json")"
 identity="${BRUK_DEV_SIGN_IDENTITY:-}"
 if [[ -z "$identity" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Bruk Local Dev"'; then

@@ -301,7 +301,7 @@ jobs:
           bundle=".nsh/out/Bruk.app"
           bash scripts/apply-macos-icon.sh "$bundle" "assets/Bruk.icon"
           codesign --force --sign - --timestamp=none --identifier "$(jq -r .release.id channels.json)" "$bundle"
-          exe="$(python3 scripts/channel.py verify release "$bundle")"
+          exe="$(bash scripts/bundle.sh verify release "$bundle")"
           echo "BRUK_RELEASE_EXE=$exe" >> "$GITHUB_ENV"
           # Bruk runs on Apple silicon only, so its executable holds arm64 and nothing else.
           archs="$(lipo -archs "$exe")"
@@ -402,7 +402,7 @@ jobs:
           echo "requirement=${requirement}" >> "$GITHUB_OUTPUT"
 
           codesign --verify --deep --strict --verbose=2 -R="$requirement" ".nsh/out/Bruk.app"
-          python3 scripts/channel.py verify release ".nsh/out/Bruk.app"
+          bash scripts/bundle.sh verify release ".nsh/out/Bruk.app"
           codesign --display --verbose=2 --entitlements - ".nsh/out/Bruk.app"
           # The signature just verified covers the Internet Access Policy Little Snitch shows.
           plutil -lint ".nsh/out/Bruk.app/Contents/Resources/InternetAccessPolicy.plist"
@@ -486,7 +486,7 @@ jobs:
           xcrun stapler validate -v ".nsh/out/Bruk.app"
           codesign --verify --deep --strict --verbose=2 -R="$CODE_REQUIREMENT" ".nsh/out/Bruk.app"
           spctl --assess --type execute --verbose=4 ".nsh/out/Bruk.app"
-          python3 scripts/channel.py verify release ".nsh/out/Bruk.app"
+          bash scripts/bundle.sh verify release ".nsh/out/Bruk.app"
 
           archive="dist/Bruk-${RELEASE_VERSION}-macos-aarch64.tar.gz"
           COPYFILE_DISABLE=1 tar -czf "$archive" -C .nsh/out Bruk.app

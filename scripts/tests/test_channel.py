@@ -7,7 +7,6 @@ import os
 import plistlib
 import shutil
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 
@@ -15,22 +14,33 @@ from support import REPO_ROOT, TempDirTestCase, copy_channel, has_command
 
 
 class ChannelTests(TempDirTestCase):
+    @classmethod
+    def setUpClass(cls):
+        # The test checkout stubs cargo for the desktop build. Use the real bundle tool.
+        build = subprocess.check_output(
+            ["cargo", "build", "--offline", "--locked", "-p", "factory-bundle", "--message-format=json"],
+            cwd=REPO_ROOT, text=True,
+        )
+        cls.verifier = next(msg["executable"] for msg in map(json.loads, build.splitlines())
+                            if msg.get("executable"))
+
     def setUp(self) -> None:
         super().setUp()
         self.root = self.tmp / "a checkout"
         self.scripts = self.root / "scripts"
         self.scripts.mkdir(parents=True)
-        for name in ("channel.py", "package-app.sh", "strip-macos-app.sh", "apply-macos-icon.sh",
+        for name in ("package-app.sh", "strip-macos-app.sh", "apply-macos-icon.sh",
                      "add-internet-access-policy.sh", "run-signed-dev.sh", "sign-dev.sh"):
             shutil.copy2(REPO_ROOT / "scripts" / name, self.scripts / name)
         copy_channel(self.root)
+        (self.scripts / "bundle.sh").write_text('exec "$VERIFIER" "$@"\n')
         (self.root / "assets/BrukDev.icon").mkdir(parents=True)
         shutil.copy2(REPO_ROOT / "assets/InternetAccessPolicy.plist", self.root / "assets")
         self.bin = self.tmp / "test tools"
         self.bin.mkdir()
         self.log = self.tmp / "calls"
         self.env = dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
-                        CALLS=str(self.log), SIGNED_ID="dev.frithuz.bruk.dev",
+                        CALLS=str(self.log), SIGNED_ID="dev.frithuz.bruk.dev", VERIFIER=self.verifier,
                         BRUK_DEV_SIGN_IDENTITY="-", CARGO_TARGET_DIR="target")
         self.fake("codesign", '''
 echo "codesign $*" >> "$CALLS"
@@ -53,7 +63,7 @@ if [ "$1" = "--display" ]; then echo "Identifier=$SIGNED_ID" >&2; fi
     def channel(self, *args, success=True):
         if args[0] in ("validate", "stamp-release"):
             return self.run_cli("bash", "scripts/channel.sh", *args, success=success)
-        return self.run_cli(sys.executable, "scripts/channel.py", *args, success=success)
+        return self.run_cli(self.verifier, *args, success=success)
 
     def make_bundle(self, channel: str) -> Path:
         config = json.loads((self.root / "nsh.json").read_text())
@@ -64,13 +74,14 @@ if [ "$1" = "--display" ]; then echo "Identifier=$SIGNED_ID" >&2; fi
         (contents / "MacOS").mkdir()
         info = dict(CFBundleExecutable="App With Spaces", CFBundleIconFile="AppIcon",
                     CFBundleDisplayName=config["name"], CFBundleIdentifier=config["id"],
-                    CFBundleName=config["name"], CFBundleShortVersionString=config["version"])
+                    CFBundleName=config["name"], CFBundleShortVersionString=config["version"],
+                    CFBundleVersion=str(config["build"]))
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         (contents / "Resources/AppIcon.icns").write_text(config["icon"])
         (nsh / "app.json").write_text(json.dumps(
             {key: config[key] for key in ("name", "id", "version", "window")}))
         if "updater" in config:
-            updater = {key: config[key] for key in ("name", "id", "version")}
+            updater = {key: config[key] for key in ("name", "id", "version", "build")}
             updater.update(config["updater"])
             (nsh / "assets/nsh-updater.json").write_text(json.dumps(updater))
         exe = contents / "MacOS/App With Spaces"
