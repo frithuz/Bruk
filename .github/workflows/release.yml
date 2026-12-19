@@ -326,10 +326,15 @@ jobs:
           fi
           echo "The app checks update manifests against the UPDATER_PUBLIC_KEY variable's key"
 
+      - name: Check Release startup and locked profiles
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: bash scripts/bundle.sh startup release "$BRUK_RELEASE_EXE" "$RELEASE_VERSION"
+
       - name: Check the app runs Bruk's MCP relay
         # Agents start the app's own binary with --bruk-mcp-relay for subagents' tools. A build
         # that starts the app instead would open a second Bruk for every session with subagents.
-        run: bash scripts/check-mcp-relay.sh "$BRUK_RELEASE_EXE"
+        run: bash scripts/bundle.sh relay "$BRUK_RELEASE_EXE"
 
       - name: Check the packaged help server
         env:

@@ -179,7 +179,7 @@ binary as the relay only once that check has run in its process (`McpRelay::curr
 build whose entry point doesn't look for the flag never has agents open a second Bruk. Without a
 relay, a session given Bruk's tools starts without them, with a warning that subagents aren't
 available, as it does on an agent that can't start stdio servers. The release workflow checks
-that the packaged binary answers the flag as the relay (`scripts/check-mcp-relay.sh`). Tests give
+that the packaged binary answers the flag as the relay (`bash scripts/bundle.sh relay`). Tests give
 agents the same relay built as an executable of its own (`factory-modules`' `bruk-mcp-relay`, and
 the runner's and chat's copies), and the app flows' fake agents connect to the socket themselves.
 

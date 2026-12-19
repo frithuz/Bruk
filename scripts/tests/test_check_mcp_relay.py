@@ -1,4 +1,4 @@
-"""Tests for scripts/check-mcp-relay.sh, which the release workflow runs on the packaged app."""
+"""Tests for the bundle verifier's relay check, run against the packaged app before release."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ class CheckMcpRelayTests(TempDirTestCase):
         return path
 
     def check(self, binary: Path, wait_seconds: str = "10"):
-        return run_script("check-mcp-relay.sh", str(binary), wait_seconds, cwd=self.tmp)
+        return run_script("bundle.sh", "relay", str(binary), wait_seconds, cwd=self.tmp)
 
     def test_passes_when_the_binary_answers_as_the_relay(self) -> None:
         # As the relay does: the flag first, the socket next, the token in the environment.

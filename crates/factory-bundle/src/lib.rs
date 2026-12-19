@@ -42,7 +42,7 @@ fn json(path: &Path) -> Result<Value> {
     serde_json::from_reader(File::open(path)?).with_context(|| path.display().to_string())
 }
 
-fn executable_file(path: &Path) -> Result<()> {
+pub fn check_executable(path: &Path) -> Result<()> {
     // Cargo may hard-link a bare development executable to its copy in target/debug/deps.
     ensure!(
         path.symlink_metadata()?.is_file(),
@@ -55,7 +55,7 @@ fn executable_file(path: &Path) -> Result<()> {
 
 /// Scan the entire image, including markers split between reads or in another slice.
 pub fn verify_image(channel: &str, image: &Path) -> Result<()> {
-    executable_file(image)?;
+    check_executable(image)?;
     let expected = match channel {
         "dev" => 0,
         "release" => 1,
@@ -102,7 +102,7 @@ fn inspect(bundle: &Path) -> Result<(PathBuf, Value)> {
     let image = macos.join(name);
     directory(&macos)
         .and_then(|_| regular(&image))
-        .and_then(|_| executable_file(&image))
+        .and_then(|_| check_executable(&image))
         .with_context(|| format!("no executable at {}", image.display()))?;
     Ok((image, info))
 }

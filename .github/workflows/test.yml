@@ -93,7 +93,7 @@ jobs:
         run: |
           cargo build --locked -p factory-desktop
           python3 scripts/check-mcp.py target/debug/factory-desktop
-          python3 scripts/check-channel-startup.py target/debug/factory-desktop dev "$(jq -r .version nsh.json)"
+          bash scripts/bundle.sh startup dev target/debug/factory-desktop "$(jq -r .version nsh.json)"
 
       - name: Wait for script and module tests
         wait-all: true

@@ -10,8 +10,8 @@ doctest = false
 [dependencies]
 aho-corasick.workspace = true
 anyhow.workspace = true
+factory-types.workspace = true
+libc.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
