@@ -425,6 +425,30 @@ fn a_clarified_crate_cargo_about_cant_read_is_listed_with_its_files_whatever_its
 }
 
 #[test]
+fn windows_crates_use_the_mit_notice_they_ship() {
+    for krate in [
+        "windows-link",
+        "windows-sys",
+        "windows-targets",
+        "windows_aarch64_msvc",
+    ] {
+        let mut entries = entries_of(krate, &[("MIT", false)]);
+        let path = format!("/pkg/{krate}/license-mit");
+        let (warnings, problems) = clarify::apply(
+            &mut entries,
+            &[package(krate)],
+            reading(&[(&path, "Microsoft's MIT notice")]),
+        );
+        assert!(warnings.is_empty() && problems.is_empty(), "{krate}");
+        assert_eq!(
+            summary(&entries),
+            [("MIT".to_owned(), "Microsoft's MIT notice".to_owned(), true)],
+            "{krate}"
+        );
+    }
+}
+
+#[test]
 fn built_in_code_is_listed_with_its_license_and_the_build_fails_without_it() {
     let mut entries = entries_of("onig_sys", &[("MIT", true)]);
     let (warnings, problems) = clarify::apply(
@@ -756,6 +780,44 @@ fn the_app_starts_unless_asked_for_the_licenses_or_sbom() {
         (None, String::new(), String::new())
     );
     assert_eq!(run_with(&["licenses"]).0, None);
+}
+
+#[test]
+fn the_notices_and_sbom_match_the_build_target() {
+    use std::env::consts::{ARCH, OS};
+
+    if missing_crates().is_some() || std_library().is_err() {
+        return;
+    }
+    let target = match (ARCH, OS) {
+        ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
+        ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
+        ("x86_64", "windows") => "x86_64-pc-windows-msvc",
+        ("aarch64", "windows") => "aarch64-pc-windows-msvc",
+        ("aarch64", "macos") => "aarch64-apple-darwin",
+        _ => return,
+    };
+    let bom: serde_json::Value = serde_json::from_str(sbom().unwrap()).unwrap();
+    let properties = bom["metadata"]["properties"].as_array().unwrap();
+    assert!(
+        properties
+            .iter()
+            .any(|p| p["name"] == "bruk:target" && p["value"] == target)
+    );
+
+    let components = bom["components"].as_array().unwrap();
+    for (os, name) in [
+        ("linux", "dbus-secret-service-keyring-store"),
+        ("windows", "windows-native-keyring-store"),
+        ("macos", "security-framework"),
+    ] {
+        assert_eq!(listed(name).is_some(), OS == os, "{name} in notices");
+        assert_eq!(
+            components.iter().any(|c| c["name"] == name),
+            OS == os,
+            "{name} in SBOM"
+        );
+    }
 }
 
 #[test]

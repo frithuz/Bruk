@@ -53,6 +53,7 @@ struct Bom {
 pub(super) fn generate(
     repo: &Path,
     manifest: &Path,
+    target: &str,
     groups: &[Group],
     toolchain: &str,
     embedded: &[Embedded],
@@ -64,8 +65,7 @@ pub(super) fn generate(
     let lock = lockfile_of(manifest).ok_or("missing app Cargo.lock")?;
     let lock: Lockfile = toml::from_str(&fs::read_to_string(lock).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    let target = env::var("TARGET").expect("Cargo sets TARGET");
-    let tree = cargo_tree(repo, manifest, &target)?;
+    let tree = cargo_tree(repo, manifest, target)?;
     let mut refs = BTreeMap::new();
     let mut components = registry_crates(lock, groups, embedded, &mut refs)?;
     let mut graph = dependencies(&tree, &refs)?;

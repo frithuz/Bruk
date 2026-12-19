@@ -1,5 +1,6 @@
 # cargo-about's settings for the list of crates Bruk is built with and their licenses, which this
-# crate's build script generates (BRUK-71).
+# crate's build script generates (BRUK-71). It passes Cargo's TARGET to both cargo-about and
+# cargo tree so the notices and SBOM cover the same platform.
 
 # The licenses Bruk takes crates under, in the order cargo-about picks one when a crate offers a
 # choice ("MIT OR Apache-2.0" is listed as MIT). A crate under any other fails the build. Keep the
@@ -21,8 +22,6 @@ accepted = [
     "CDLA-Permissive-2.0",
     "MPL-2.0",
 ]
-# Bruk is built for Apple silicon Macs only.
-targets = ["aarch64-apple-darwin"]
 # Tests' crates aren't in the app.
 ignore-dev-dependencies = true
 # Bruk's own crates, and the crates nsh writes to build the app through, have no license to list.

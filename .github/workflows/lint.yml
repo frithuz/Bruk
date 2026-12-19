@@ -129,6 +129,9 @@ jobs:
       - name: Run Clippy
         run: bash scripts/core.sh clippy --all-targets --locked -- -D warnings
 
+      - name: Test Linux license notices and SBOM
+        run: cargo test --locked -p factory-licenses --lib
+
       - name: Test Langfuse and S3 publishing against RustFS
         run: |
           pnpm exec rustfs --version

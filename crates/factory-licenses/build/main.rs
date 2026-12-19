@@ -49,6 +49,7 @@ fn main() {
         .expect("the crate is in the workspace's crates folder")
         .to_path_buf();
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets it"));
+    let target = env::var("TARGET").expect("Cargo sets TARGET");
     let manifest = env::var_os(APP_MANIFEST_ENV)
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -108,6 +109,7 @@ fn main() {
                 &repo,
                 &crate_dir.join("about.toml"),
                 &manifest,
+                &target,
                 &out_dir,
             )
         });
@@ -147,7 +149,7 @@ fn main() {
 
     let sbom = match (&crates, &std) {
         (Ok(groups), Ok((toolchain, _))) => {
-            sbom::generate(&repo, &manifest, groups, toolchain, &embedded)
+            sbom::generate(&repo, &manifest, &target, groups, toolchain, &embedded)
         }
         _ => Err("the license inventory is unavailable".to_owned()),
     };
@@ -190,12 +192,16 @@ fn main() {
 
 /// The cargo-about pnpm installs, else one on `PATH`.
 fn cargo_about(repo: &Path) -> Option<PathBuf> {
-    let installed = repo.join("node_modules").join(".bin").join("cargo-about");
+    // The tool runs on the host, even when generating notices for a different target.
+    // On Windows use the executable directly, bypassing pnpm's shell shims.
+    let binary = format!("cargo-about{}", env::consts::EXE_SUFFIX);
+    let dir = if cfg!(windows) { "cargo-about" } else { ".bin" };
+    let installed = repo.join("node_modules").join(dir).join(&binary);
     if installed.is_file() {
         return Some(installed);
     }
     env::split_paths(&env::var_os("PATH")?)
-        .map(|dir| dir.join("cargo-about"))
+        .map(|dir| dir.join(&binary))
         .find(|path| path.is_file())
 }
 
@@ -312,6 +318,7 @@ fn list(
     repo: &Path,
     config: &Path,
     manifest: &Path,
+    target: &str,
     out_dir: &Path,
 ) -> Result<Listing, String> {
     let json = out_dir.join("about.json");
@@ -324,6 +331,8 @@ fn list(
             "--frozen",
             "--fail",
             "--all-features",
+            "--target",
+            target,
         ])
         .arg("--config")
         .arg(config)

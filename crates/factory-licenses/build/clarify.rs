@@ -78,6 +78,23 @@ pub const CLARIFIED: &[Files] = &[
         krate: "constant_time_eq",
         files: &[("LICENSE-APACHE", "Apache-2.0")],
     },
+    // cargo-about can miss Microsoft's lowercase license-mit on case-sensitive filesystems.
+    Files {
+        krate: "windows-link",
+        files: &[("license-mit", "MIT")],
+    },
+    Files {
+        krate: "windows-sys",
+        files: &[("license-mit", "MIT")],
+    },
+    Files {
+        krate: "windows-targets",
+        files: &[("license-mit", "MIT")],
+    },
+    Files {
+        krate: "windows_aarch64_msvc",
+        files: &[("license-mit", "MIT")],
+    },
     // ring's are read by cargo-about's own workaround for it (about.toml), with the notices at the
     // top of its files; these stand in should that stop matching a later version.
     Files {
