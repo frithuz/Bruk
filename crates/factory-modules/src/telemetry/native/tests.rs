@@ -63,9 +63,22 @@ fn no_receiver_without_permissions_known_module_and_eligible_version() {
     );
     let ticket = turn.native_launch("bruk.codex", "codex").unwrap();
     assert!(ticket.start("2.15.0", "0.177.4", None).is_none());
+    assert!(ticket.start("2.16.1", "0.177.4", None).is_none());
+    assert!(ticket.start("2.14.1", "0.178.0", None).is_none());
+    assert!(ticket.start("2.16.1", "0.178.1", None).is_none());
     assert!(lock(&t.0.receiver.hub).upgrade().is_none());
     t.remove("native");
     assert!(ticket.listen().is_none());
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn verified_codex_pairs_start_the_receiver() {
+    for (adapter, runtime) in [("2.14.1", "0.177.4"), ("2.16.1", "0.178.0")] {
+        let (t, _) = runtime_with_clock(SharedClock::default());
+        let mut turn = t.start(Operation::Turn);
+        let ticket = turn.native_launch("bruk.codex", "codex").unwrap();
+        assert!(ticket.start(adapter, runtime, None).is_some());
+    }
 }
 #[test]
 fn delayed_claude_batch_waits_for_real_ancestors_and_stops_on_reuse() {

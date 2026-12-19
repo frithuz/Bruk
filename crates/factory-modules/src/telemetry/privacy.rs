@@ -10,6 +10,7 @@ pub struct Capture {
     pub tools: bool,
     pub native: bool,
     pub transcript: bool,
+    pub codex_rollout: bool,
     pub prompts: bool,
     pub replies: bool,
     pub tool_inputs: bool,
@@ -23,6 +24,7 @@ impl Default for Capture {
             tools: true,
             native: false,
             transcript: false,
+            codex_rollout: false,
             prompts: false,
             replies: false,
             tool_inputs: false,
@@ -38,6 +40,7 @@ impl Capture {
             tools: self.tools && other.tools,
             native: self.native && other.native,
             transcript: self.transcript && other.transcript,
+            codex_rollout: self.codex_rollout && other.codex_rollout,
             prompts: self.prompts && other.prompts,
             replies: self.replies && other.replies,
             tool_inputs: self.tool_inputs && other.tool_inputs,
@@ -73,6 +76,7 @@ impl Context {
             capture.tool_outputs = false;
             capture.native = false;
             capture.transcript = false;
+            capture.codex_rollout = false;
         }
         capture
     }
@@ -190,19 +194,17 @@ impl Telemetry {
                 if !c.tools && f.tool_kind.is_some() {
                     return None;
                 }
-                if matches!(f.source, Some(Source::Native)) && !c.native
-                    || matches!(f.source, Some(Source::Transcript)) && !c.transcript
-                {
+                let permitted = |source| match source {
+                    Source::Native => c.native,
+                    Source::Transcript => c.transcript,
+                    Source::CodexRollout => c.codex_rollout,
+                    _ => true,
+                };
+                if !f.source.is_none_or(permitted) {
                     return None;
                 }
-                s.events.retain(|event| {
-                    c.permits(area, event.operation)
-                        && match event.source {
-                            Source::Native => c.native,
-                            Source::Transcript => c.transcript,
-                            _ => true,
-                        }
-                });
+                s.events
+                    .retain(|event| c.permits(area, event.operation) && permitted(event.source));
                 for id in [
                     &mut f.run_id,
                     &mut f.workflow_id,
@@ -237,17 +239,28 @@ impl Telemetry {
                     usage.context_used_tokens = None;
                     usage.context_window_tokens = None;
                 }
-                let host_content = !matches!(f.source, Some(Source::Native | Source::Transcript));
+                let host_content = !matches!(
+                    f.source,
+                    Some(Source::Native | Source::Transcript | Source::CodexRollout)
+                );
                 self.text(&mut f.content.prompt, host_content && c.prompts);
                 self.text(&mut f.content.reply, host_content && c.replies);
                 self.text(
                     &mut f.content.tool_input,
                     host_content && c.tools && c.tool_inputs,
                 );
-                self.text(
-                    &mut f.content.tool_output,
-                    host_content && c.tools && c.tool_outputs,
-                );
+                let output_allowed = host_content && c.tools && c.tool_outputs;
+                let provided = f.content.tool_output.is_some();
+                self.text(&mut f.content.tool_output, output_allowed);
+                if s.operation == Operation::Tool && f.tool_id.is_some() {
+                    f.tool_output_status = Some(match f.content.tool_output.as_deref() {
+                        _ if !output_allowed => ToolOutput::Withheld,
+                        Some("") => ToolOutput::Empty,
+                        Some(_) => ToolOutput::Captured,
+                        None if provided => ToolOutput::Filtered,
+                        None => f.tool_output_status.unwrap_or(ToolOutput::Missing),
+                    });
+                }
                 Some(Record::Trace(s))
             }
             _ => None,

@@ -164,6 +164,7 @@ impl JsonSpan {
                 output_tokens: Some(output),
                 cache_read_tokens: Some(read),
                 cache_write_tokens: Some(write),
+                reasoning_tokens: None,
             });
         }
         Some(span)
@@ -203,10 +204,8 @@ impl BinarySpan {
         let op = match self.name.as_str() {
             "model_client.stream_responses_api" => Operation::ModelRequest,
             "session_task.turn" | "turn/start" => Operation::Interaction,
-            "tool_call"
-            | "tool_dispatch"
-            | "dispatch_tool_call"
-            | "dispatch_tool_call_with_state" => Operation::Tool,
+            // Several internal dispatch spans can describe the same call.
+            // Keep them only as ancestors. ACP owns the tool observation.
             _ => Operation::ProviderDetail,
         };
         let mut span = SpanData {
@@ -247,6 +246,7 @@ impl BinarySpan {
                     output_tokens: count("output_tokens"),
                     cache_read_tokens: count("cached_input_tokens"),
                     cache_write_tokens: count("cache_write_input_tokens"),
+                    reasoning_tokens: None,
                 });
             }
         }
@@ -282,6 +282,7 @@ impl BinarySpan {
                     output_tokens: None,
                     cache_read_tokens: None,
                     cache_write_tokens: None,
+                    reasoning_tokens: None,
                 });
             }
         }

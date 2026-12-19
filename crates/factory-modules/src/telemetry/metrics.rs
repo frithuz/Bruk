@@ -24,7 +24,7 @@ impl Subscription {
         let f = &span.fields;
         // Supplemental transcript events are neither additional turns
         // nor missing usage reports.
-        if f.source == Some(Source::Transcript) {
+        if matches!(f.source, Some(Source::Transcript | Source::CodexRollout)) {
             return;
         }
         let op = span.operation;

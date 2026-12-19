@@ -166,6 +166,7 @@ fn sample(start: u64) -> Batch {
         output_tokens: None,
         cache_read_tokens: None,
         cache_write_tokens: None,
+        reasoning_tokens: None,
     };
     span(
         28,
@@ -286,9 +287,8 @@ fn chat_sample(start: u64) -> Batch {
                         .with_cost_micros(2088)
                         .with_cost_is_estimate(true),
                 );
-            } else {
-                fields.content = content.clone();
             }
+            fields.content = content.clone();
             records.push(Record::Trace(Box::new(SpanData {
                 context: SpanContext {
                     trace_id: format!("{}{}", id(3), id(4)),
@@ -410,10 +410,12 @@ fn approved_chat_roots_stand_alone_and_only_turns_count() {
             assert_eq!(attr(span, "langfuse.observation.model.name"), None);
             assert_eq!(attr(span, "langfuse.observation.cost_details"), None);
         }
-        for span in [root, prompt] {
+        for span in [root, prompt, turn] {
             assert_eq!(attr(span, "langfuse.observation.input"), Some(input));
             assert_eq!(attr(span, "langfuse.observation.output"), Some(output));
-            assert_eq!(attr(span, "langfuse.observation.usage_details"), None);
+            if span != turn {
+                assert_eq!(attr(span, "langfuse.observation.usage_details"), None);
+            }
         }
         let usage: Value =
             serde_json::from_str(attr(turn, "langfuse.observation.usage_details").unwrap())
@@ -566,6 +568,110 @@ fn workflow_and_chat_text_cannot_create_external_media_references() {
             !wire::encode(&batch, "test")
                 .to_string()
                 .contains("unapproved")
+        );
+    }
+}
+
+#[test]
+fn codex_tool_and_rollout_children_explain_one_turn_charge() {
+    use factory_module_api::telemetry::{ToolKind, ToolOutput};
+    let mut sample = chat_sample(1_800_000_000_000_000_000);
+    sample.records.truncate(3);
+    for record in &mut sample.records {
+        let Record::Trace(s) = record else {
+            unreachable!()
+        };
+        s.fields.provider = Some("codex".into());
+        s.fields.reported_model = None;
+        s.fields.requested_model = None;
+        if s.operation == Op::Turn {
+            s.fields.usage = Some(
+                UsageReport::default()
+                    .with_input_tokens(70)
+                    .with_cache_read_tokens(30)
+                    .with_output_tokens(13)
+                    .with_reasoning_tokens(7),
+            );
+        }
+    }
+    let Record::Trace(prompt) = &sample.records[0] else {
+        unreachable!()
+    };
+    let mut tool = prompt.clone();
+    tool.parent_id = Some(prompt.context.span_id.clone());
+    tool.context.span_id = "aaaaaaaaaaaaaaaa".into();
+    tool.operation = Op::Tool;
+    tool.outcome = End::Failure;
+    tool.fields.content = Content {
+        tool_output: Some("command failed".into()),
+        ..Default::default()
+    };
+    tool.fields.exit_code = Some(2);
+    tool.fields.tool_kind = Some(ToolKind::Command);
+    tool.fields.tool_output_status = Some(ToolOutput::Captured);
+    let mut detail = prompt.clone();
+    detail.context.span_id = "bbbbbbbbbbbbbbbb".into();
+    detail.parent_id = Some(prompt.context.span_id.clone());
+    detail.operation = Op::Usage;
+    detail.fields.content = Content::default();
+    detail.fields.source = Some(Source::CodexRollout);
+    detail.events.push(Event {
+        time_ns: detail.end_ns,
+        source: Source::CodexRollout,
+        operation: Op::Usage,
+        outcome: End::Success,
+        tokens: Some(120),
+        input_tokens: Some(70),
+        output_tokens: Some(13),
+        cache_read_tokens: Some(30),
+        cache_write_tokens: Some(0),
+        reasoning_tokens: Some(7),
+    });
+    sample
+        .records
+        .extend([Record::Trace(tool), Record::Trace(detail)]);
+    assert!(sample.valid(TRACES));
+    let encoded = wire::encode(&sample, "test");
+    let spans = encoded["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    let [prompt, turn, root, tool, detail, event] = spans.as_slice() else {
+        panic!("unexpected hierarchy")
+    };
+    for (child, parent) in [
+        (turn, root),
+        (prompt, turn),
+        (tool, prompt),
+        (detail, prompt),
+        (event, detail),
+    ] {
+        assert_eq!(child["traceId"], root["traceId"]);
+        assert_eq!(child["parentSpanId"], parent["spanId"]);
+    }
+    assert_eq!(
+        attr(tool, "langfuse.observation.output"),
+        Some("command failed")
+    );
+    assert_eq!(
+        attr(tool, "langfuse.observation.metadata.exit_code"),
+        Some("2")
+    );
+    assert_eq!(attr(tool, "langfuse.observation.level"), Some("ERROR"));
+    assert_eq!(
+        attr(event, "langfuse.observation.metadata.source"),
+        Some("codex_rollout")
+    );
+    assert_eq!(
+        attr(event, "langfuse.observation.metadata.reasoning_tokens"),
+        Some("7")
+    );
+    assert_eq!(attr(event, "langfuse.observation.type"), Some("event"));
+    for span in spans {
+        assert!(attr(span, "langfuse.observation.model.name").is_none());
+        assert!(attr(span, "langfuse.observation.cost_details").is_none());
+        assert_eq!(
+            attr(span, "langfuse.observation.usage_details").is_some(),
+            span == turn
         );
     }
 }

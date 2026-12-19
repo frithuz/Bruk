@@ -12,6 +12,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) mod codex;
+
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -241,7 +243,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<Step>> {
 #[cfg(unix)]
 fn read(parent: &Context, root: &Path, session: Uuid) -> Option<Vec<Step>> {
     use rustix::fs::{Mode, OFlags, open, openat};
-    use std::{fs::File, io::Read, os::unix::fs::MetadataExt};
+    use std::fs::File;
     let consent = || parent.captures(|c| c.transcript);
     if !consent() {
         return None;
@@ -263,7 +265,13 @@ fn read(parent: &Context, root: &Path, session: Uuid) -> Option<Vec<Step>> {
         }
         dir = openat(&dir, name, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
     }
-    let mut file = File::from(openat(&dir, "transcript.jsonl", flags, Mode::empty()).ok()?);
+    let file = File::from(openat(&dir, "transcript.jsonl", flags, Mode::empty()).ok()?);
+    parse(&bounded_read(file, consent)?)
+}
+
+#[cfg(unix)]
+fn bounded_read(mut file: std::fs::File, consent: impl Fn() -> bool) -> Option<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_BYTES as u64 {
         return None;
@@ -283,10 +291,16 @@ fn read(parent: &Context, root: &Path, session: Uuid) -> Option<Vec<Step>> {
         }
         bytes.extend_from_slice(&chunk[..n]);
     }
-    if bytes.len() as u64 != meta.len() || !consent() {
+    let after = file.metadata().ok()?;
+    if bytes.len() as u64 != meta.len()
+        || after.len() != meta.len()
+        || after.nlink() != 1
+        || after.modified().ok()? != meta.modified().ok()?
+        || !consent()
+    {
         return None;
     }
-    parse(&bytes)
+    Some(bytes)
 }
 
 #[cfg(not(unix))]
@@ -340,6 +354,7 @@ fn emit(job: &Job, responses: Vec<Counts>) {
             input_tokens: Some(c.input),
             cache_read_tokens: Some(c.cached),
             cache_write_tokens: None,
+            reasoning_tokens: None,
             output_tokens: Some(c.output),
         });
     }

@@ -24,7 +24,7 @@ use factory_module_api::{
         AgentDescriptor, AgentError, AgentEvent, AgentSession, AgentSessionCallbacks,
         BRUK_MCP_SERVER, BRUK_MCP_TOKEN_ENV, McpServerConfig, McpServerState, PermissionDecision,
         PermissionRequest, PromptRequest, SandboxMode, SessionConfigOption, SessionStartRequest,
-        StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport, UsageScope,
+        StopReason, ToolCallStatus, ToolEvidence, ToolKind, ToolPolicy, UsageReport, UsageScope,
         mcp_server_name_reads_as,
     },
     services::{SessionEnvToken, SettingsScope, diagnostic_id},
@@ -766,6 +766,7 @@ struct CallbackState {
 /// permission requests from the session's mode.
 pub(crate) struct HostCallbacks {
     transcript: Option<transcript::Reader>,
+    rollout: Option<transcript::codex::Reader>,
     native: Option<crate::telemetry::native::Launch>,
     sink: Arc<dyn SessionEventSink>,
     policy: PolicyContext,
@@ -899,6 +900,7 @@ impl HostCallbacks {
     fn finish_turn(
         &self,
         cancelled: bool,
+        operation: &mut Span,
     ) -> (
         String,
         Vec<Refusal>,
@@ -906,12 +908,20 @@ impl HostCallbacks {
         observation::AcpEvidence,
     ) {
         let mut state = lock(&self.state);
-        let (events, text) = state.redactor.finish_turn();
+        let (events, text, last_message) = state.redactor.finish_turn();
+        // Each attempt replaces the previous preview, even if it ended
+        // without a reply. Only complete, stream-redacted messages qualify.
+        operation.fields().content.reply = last_message
+            .filter(|_| operation.context().captures(|c| c.replies))
+            .map(|range| self.shown(&text[range]));
         for event in events {
             self.deliver(event);
         }
         self.flush_paths();
-        let calls = state.tools.take();
+        let mut calls = state.tools.take();
+        if let Some(calls) = &mut calls {
+            calls.redact(&state.redactor);
+        }
         let result = (
             self.shown(&text),
             std::mem::take(&mut state.refusals),
@@ -965,6 +975,12 @@ impl HostCallbacks {
 }
 
 impl AgentSessionCallbacks for HostCallbacks {
+    fn on_tool_evidence(&self, id: &str, evidence: ToolEvidence<'_>) {
+        if let Some(calls) = &mut lock(&self.state).tools {
+            calls.evidence(id, evidence);
+        }
+    }
+
     fn native_trace_requested(&self) -> bool {
         self.native.is_some()
     }
@@ -985,9 +1001,23 @@ impl AgentSessionCallbacks for HostCallbacks {
         }
     }
 
+    fn codex_rollout_requested(&self) -> bool {
+        self.rollout.is_some()
+    }
+
+    fn on_codex_launch(&self, adapter: &str, runtime: &str) {
+        if let Some(reader) = &self.rollout {
+            reader.launch(adapter, runtime);
+        }
+    }
+
     fn on_acp_message_id(&self, id: &str) {
         if self.transcript.is_some() {
             lock(&self.state).acp.messages.note(id);
+        }
+        if self.rollout.is_some() {
+            lock(&self.state).acp.codex_message =
+                transcript::codex::message_id(id).map(str::to_owned);
         }
     }
 
@@ -1919,7 +1949,7 @@ impl HostSession {
             .map(|limit| QuietWatch::start(&self.inner, limit, turn));
         let refusal_cancels_turn = inner.agent.descriptor.capabilities.refusal_cancels_turn;
 
-        let mut request = request.map(|r| inner.asked(r));
+        let mut request = request;
         let mut outcome = TurnOutcome::new(StopReason::EndTurn);
         loop {
             if pause.is_cancelled() && !cancel.is_cancelled() {
@@ -1935,7 +1965,13 @@ impl HostSession {
             inner.agent.check_dispatch()?;
             let mut attempt = operation.child(Operation::Prompt);
             attempt.fields().attempt = Some(outcome.recovery_prompts + 1);
-            if let Some(request) = &request {
+            if outcome.recovery_prompts == 0 {
+                operation.fields().content.prompt = request
+                    .as_ref()
+                    .and_then(|r| self.trace_prompt(operation, r));
+            }
+            let request_for_agent = request.take().map(|r| inner.asked(r));
+            if let Some(request) = &request_for_agent {
                 attempt.fields().content.prompt = self.trace_prompt(&attempt, request);
             }
             inner.callbacks.begin_turn(attempt.context());
@@ -1947,7 +1983,7 @@ impl HostSession {
                 .ctx
                 .disconnected()
                 .map(|_| inner.callbacks.watch_cancel(cancel));
-            let result = guard("running a prompt", || match request {
+            let result = guard("running a prompt", || match request_for_agent {
                 // A delegated turn owes its parent a final report. Fence
                 // follow-ups, but drain the issued prompt to completion.
                 Some(request) if inner.child => inner.session.prompt(request, cancel),
@@ -1968,7 +2004,8 @@ impl HostSession {
                 || result
                     .as_ref()
                     .is_ok_and(|turn| turn.stop_reason == StopReason::Cancelled);
-            let (text, refusals, reported_usage, wire) = inner.callbacks.finish_turn(cancelled);
+            let (text, refusals, reported_usage, wire) =
+                inner.callbacks.finish_turn(cancelled, operation);
             if let Some(reader) = &inner.callbacks.transcript
                 && let Some(usage) = reported_usage.as_ref()
             {
@@ -1981,6 +2018,25 @@ impl HostSession {
                         || wire.stop != Some(StopReason::EndTurn)
                         || result.is_err()
                         || text.contains("⚠ agent executor error:"),
+                );
+            }
+            if let Some(reader) = &inner.callbacks.rollout
+                && !inner
+                    .callbacks
+                    .native
+                    .as_ref()
+                    .is_some_and(|launch| launch.live())
+            {
+                reader.submit(
+                    attempt.context(),
+                    self.session_id(),
+                    wire.codex_message.as_deref(),
+                    reported_usage.as_ref(),
+                    wire.tokens_reported == Some(true)
+                        && !wire.snapshot_only
+                        && wire.stop == Some(StopReason::EndTurn)
+                        && result.is_ok()
+                        && !cancelled,
                 );
             }
             wire.apply(operation, &mut attempt);
@@ -2039,6 +2095,7 @@ impl HostSession {
             if !refusal_ended_turn {
                 break;
             }
+            operation.fields().content.reply = None;
             if outcome.recovery_prompts >= MAX_REFUSAL_RECOVERIES {
                 outcome.gave_up_after_refusals = true;
                 break;
@@ -2050,10 +2107,10 @@ impl HostSession {
                 inner.callbacks.label,
                 outcome.recovery_prompts
             );
-            request = Some(inner.asked(PromptRequest::text(recovery_prompt(
+            request = Some(PromptRequest::text(recovery_prompt(
                 &refusals,
                 inner.sandbox_mode,
-            ))));
+            )));
         }
         outcome.read_only_check = self.check_read_only();
         Ok(outcome)
@@ -2636,6 +2693,14 @@ impl ModuleHost {
         // clones of it are.
         request.activity.adopt(&self.clock);
         let callbacks = Arc::new(HostCallbacks {
+            rollout: transcript::codex::Reader::new(
+                turn.context(),
+                &self.shared.modules_dir,
+                agent.module_id.as_str(),
+                descriptor.id.as_str(),
+                agent.ctx.account(),
+                request.resume_session_id.as_deref(),
+            ),
             transcript: transcript::Reader::new(
                 turn.context(),
                 &self.shared.modules_dir,

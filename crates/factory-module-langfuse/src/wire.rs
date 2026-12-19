@@ -115,7 +115,10 @@ fn usage(a: &mut Attributes, s: &SpanData) {
     // As with Bruk metrics, the turn owns ACP totals even when native
     // requests arrive later. A direct model step owns its own report.
     let measured = matches!(s.operation, Op::Turn | Op::Usage)
-        && !matches!(f.source, Some(Source::Native | Source::Transcript))
+        && !matches!(
+            f.source,
+            Some(Source::Native | Source::Transcript | Source::CodexRollout)
+        )
         || s.operation == Op::ModelRequest
             && f.source == Some(Source::Module)
             && kind(s) == "generation";
@@ -194,6 +197,8 @@ fn observation(s: &SpanData, environment: &str) -> Value {
         .filter(safe)
     {
         attrs.set("langfuse.observation.output", output);
+    } else if content.tool_output.is_some() {
+        attrs.metadata("tool_output_status", "filtered");
     }
     let mut span = json!({
         "traceId":s.context.trace_id,"spanId":s.context.span_id,"flags":1,

@@ -123,7 +123,7 @@ jq -r '.resourceSpans[].scopeSpans[].spans[]
 For managed agents, count the main report on `agent.turn` and separately
 reported late deltas on `agent.usage`. For direct OpenRouter steps count
 `model.request` with `bruk.source = module`. Ignore inclusive step totals,
-native request counters and transcript events in that sum. The token fields
+native request counters, rollout events and transcript events in that sum. The token fields
 under `bruk.usage` are `input_tokens`, `cache_read_tokens`, `cache_write_tokens`,
 `output_tokens` and `reasoning_tokens`. A missing cost stays unknown.
 `bruk.usage.cost_is_estimate` distinguishes a provider estimate. A price a
@@ -147,7 +147,7 @@ policy, ancestry, retries and usage before relying on native detail.
 | Provider and tested build | What to expect |
 | --- | --- |
 | Claude Agent ACP 0.117.1, SDK 0.3.341, Claude Code 2.1.341 | One parent per SDK query. Interactions, requests, tools, permissions and titles can nest beneath it. A refusal and re-prompt can share that parent. A new turn needs a new query for fresh ancestry. Late titles may affect a later cumulative cost report. Subscription figures are estimates. |
-| Codex ACP 2.14.1, Codex 0.177.4 | One parent per app-server process. Look for HTTP attempts in events, including a retry inside a single request. A title can run on a separate thread of conversation. The requested model does not prove the served model. Cost is unknown. |
+| Codex ACP 2.14.1 with Codex 0.177.4, or Codex ACP 2.16.1 with Codex 0.178.0 | One parent per app-server process. Look for HTTP attempts in events, including a retry inside a single request. A title can run on a separate thread of conversation. The requested model does not prove the served model. Cost is unknown. |
 | Antigravity CLI 1.5.30 | Bruk spans and Agent Client Protocol (ACP) events. No native tracing. A normal ACP stop can leave an uncertain outcome when warnings and provider failures look alike. Request time, background work, served model and price may be unavailable. |
 | OpenRouter Model call | The module supplies request and attempt information, actual reported usage and cost when available. |
 
@@ -157,6 +157,18 @@ for another turn can continue with Bruk-only coverage. The receiver
 requires the actual trace ID and parent chain. No separate correlation
 mode or hook-based capture has been verified for release. Read-only
 sessions retain the same workspace and tool restrictions.
+
+**Codex response usage from local rollouts** starts off. To use it, enable
+it at capture and for the trace recipient. When native tracing is unavailable
+on Codex ACP 2.16.1 with Codex 0.178.0, Bruk can check the selected account's
+local session history. It matches the final message to a completed turn and
+checks each token category against the ACP totals. Only numeric response
+detail leaves that file. Bruk skips ambiguous, partial or oversized histories.
+
+Look for `agent.usage` under `agent.prompt` with `bruk.source = codex_rollout`.
+An incomplete observation means Bruk couldn't verify a breakdown. Event
+times show when Bruk recorded the counts. They don't measure request latency
+or establish which model served the request or what it cost.
 
 **Antigravity response usage from local transcripts** is a separate
 permission at capture and at the trace recipient. It lets Bruk read the

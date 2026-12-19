@@ -14,7 +14,7 @@ use factory_acp::{
 };
 use factory_module_api::agent::{
     AgentError, AgentEvent, AuthEvent, McpServerConfig, McpServerState, PermissionRequest,
-    SessionConfigOption, SessionStartRequest,
+    SessionConfigOption, SessionStartRequest, ToolEvidence,
 };
 use serde_json::{Map, Value, json};
 
@@ -140,6 +140,26 @@ struct SessionReports {
 }
 
 impl EventFilter for SessionReports {
+    fn tool_evidence<'a>(&self, update: &'a Value) -> Option<ToolEvidence<'a>> {
+        let meta = &update["_meta"];
+        if meta["is_mcp_tool_call"] == true {
+            return Some(ToolEvidence::Mcp);
+        }
+        let id = update["toolCallId"].as_str()?;
+        let terminal = |key: &str| {
+            meta.get(key)
+                .filter(|part| part.is_object() && part.get("terminal_id").is_none_or(|v| v == id))
+        };
+        let delta = terminal("terminal_output_delta")
+            .or_else(|| terminal("terminal_output"))
+            .and_then(|part| part["data"].as_str());
+        let exit_code = terminal("terminal_exit")
+            .and_then(|part| part["exit_code"].as_i64())
+            .and_then(|code| i32::try_from(code).ok());
+        (delta.is_some() || exit_code.is_some() || terminal("terminal_info").is_some())
+            .then_some(ToolEvidence::Terminal { delta, exit_code })
+    }
+
     fn filter(&mut self, update: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent> {
         let events = self.startup.filter(update, events);
         self.failures.filter(update, events)

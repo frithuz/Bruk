@@ -1002,3 +1002,155 @@ fn a_failed_turn_fails_its_reply_however_each_agent_reports_it() {
         }
     }
 }
+
+#[test]
+fn codex_tool_evidence_survives_interleaving_and_late_updates_once() {
+    use factory_modules::telemetry::{Capture, Grant, Operation, Outcome, ToolKind, ToolOutput};
+    let agent = BuiltinAgent::Codex;
+    let fake = agent.fake().on_prompt(|turn| {
+        turn.message("Checking");
+        let ids = ["mcp", "bad", "ok", "large", "private", "empty", "missing"];
+        for id in ids {
+            turn.tool_call(json!({
+                "toolCallId":id, "title":"hidden-title", "kind":if id=="bad" { "search" } else { "execute" },
+                "status":"in_progress", "_meta":{"is_mcp_tool_call":id=="mcp"},
+                "rawInput":{"arguments":"tool-input"}
+            }));
+        }
+        let chunk = |id: &str, data: &str| turn.tool_call_update(json!({
+            "toolCallId":id, "_meta":{"terminal_output_delta":{"data":data, "terminal_id":id}}
+        }));
+        chunk("bad", "failure ");
+        chunk("ok", "result CANARY_");
+        chunk("large", &"x".repeat(4096));
+        chunk("private", "authori");
+        chunk("empty", "");
+        turn.tool_call_update(json!({
+            "toolCallId":"ok", "_meta":{"terminal_output_delta":{"data":"wrong-call","terminal_id":"bad"}}
+        }));
+        for id in ids {
+            turn.tool_call_update(json!({"toolCallId":id, "status":"completed"}));
+        }
+        chunk("bad", "message");
+        chunk("ok", "VALUE");
+        chunk("large", "oversize-tail");
+        chunk("private", "zation: unsafe");
+        turn.tool_call_update(json!({"toolCallId":"mcp","rawOutput":{"result":{
+            "content":[{"type":"image","data":"private-preview"}]
+        }}}));
+        turn.tool_call_update(json!({"toolCallId":"mcp","rawOutput":{
+            "result":{"content":[{"type":"text","text":"MCP answer CANARY_"},
+                {"type":"image","data":"private-image"}, {"type":"text","text":"VALUE"}],
+                "structuredContent":{"note":"private-structure"}},"error":"private-error","exit_code":17
+        }}));
+        turn.tool_call_update(json!({"toolCallId":"mcp","content":[{
+            "type":"content","content":{"type":"resource_link","name":"resource","uri":"file:///private-resource"}
+        }]}));
+        for (id, exit) in [("bad", 2), ("ok", 0), ("empty", 0)] {
+            turn.tool_call_update(json!({"toolCallId":id,
+                "_meta":{"terminal_exit":{"terminal_id":id,"exit_code":exit}}
+            }));
+        }
+        turn.message("All done");
+        FakeTurnEnd::end_turn().with_usage(usage())
+    });
+    let f = fixture(agent, fake);
+    f.host.set_app_redactor(Some(Arc::new(
+        factory_secrets::SecretRedactor::from_raw_pairs([("KEY".into(), "CANARY_VALUE".into())]),
+    )));
+    let capture = Capture {
+        prompts: true,
+        replies: true,
+        tool_outputs: true,
+        tool_inputs: true,
+        ..Default::default()
+    };
+    f.host.telemetry.set_capture(capture);
+    let rich = f.host.telemetry.record_with(
+        "approved",
+        Grant {
+            traces: true,
+            metrics: true,
+            capture,
+        },
+    );
+    let hidden = f.host.telemetry.record("metadata");
+    let events = turn(f.request(ProjectSandboxMode::ReadOnly));
+    assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
+    let spans = rich.spans();
+    let span = |op| spans.iter().find(|s| s.operation == op).unwrap();
+    let root = span(Operation::Chat);
+    let turn = span(Operation::Turn);
+    let prompt = span(Operation::Prompt);
+    assert_eq!(turn.parent_id.as_ref(), Some(&root.context.span_id));
+    assert_eq!(prompt.parent_id.as_ref(), Some(&turn.context.span_id));
+    assert_eq!(turn.fields.content, root.fields.content);
+    assert_eq!(turn.fields.content.prompt.as_deref(), Some(PROMPT));
+    assert_eq!(turn.fields.content.reply.as_deref(), Some("All done"));
+    assert_eq!(turn.fields.usage.as_ref().unwrap().total_tokens(), TOKENS);
+    assert_eq!(spans.iter().filter(|s| s.fields.usage.is_some()).count(), 1);
+    let tools: Vec<_> = spans
+        .iter()
+        .filter(|s| s.operation == Operation::Tool)
+        .collect();
+    assert_eq!(tools.len(), 7);
+    assert!(
+        tools
+            .iter()
+            .all(|s| s.parent_id.as_ref() == Some(&prompt.context.span_id))
+    );
+    let call = |id: &str| {
+        let opaque = f.host.telemetry.opaque(&prompt.context.span_id, id);
+        tools
+            .iter()
+            .find(|s| s.fields.tool_id.as_ref() == Some(&opaque))
+            .copied()
+            .unwrap()
+    };
+    assert_eq!(call("mcp").fields.tool_kind, Some(ToolKind::Mcp));
+    assert_eq!(call("mcp").fields.exit_code, None);
+    assert_eq!(
+        call("mcp").fields.content.tool_output.as_deref(),
+        Some("MCP answer [secret:KEY]")
+    );
+    assert_eq!(call("bad").fields.tool_kind, Some(ToolKind::Command));
+    assert_eq!(call("bad").fields.exit_code, Some(2));
+    assert_eq!(call("bad").outcome, Outcome::Failure);
+    assert_eq!(call("bad").fields.stop, Some(Outcome::Success));
+    assert_eq!(
+        call("bad").fields.content.tool_output.as_deref(),
+        Some("failure message")
+    );
+    assert_eq!(call("ok").fields.exit_code, Some(0));
+    assert_eq!(
+        call("ok").fields.content.tool_output.as_deref(),
+        Some("result [secret:KEY]")
+    );
+    for (id, status) in [
+        ("missing", ToolOutput::Missing),
+        ("large", ToolOutput::Oversized),
+        ("private", ToolOutput::Filtered),
+        ("empty", ToolOutput::Empty),
+    ] {
+        assert_eq!(call(id).fields.tool_output_status, Some(status));
+    }
+    let json = serde_json::to_string(&rich.records()).unwrap();
+    for marker in [
+        "CANARY_",
+        "VALUE",
+        "private-",
+        "hidden-title",
+        "wrong-call",
+        "oversize-tail",
+        "xxxx",
+        "unsafe",
+    ] {
+        assert!(!json.contains(marker), "{marker}");
+    }
+    for s in hidden.spans() {
+        assert_eq!(s.fields.content, Default::default());
+        if s.operation == Operation::Tool {
+            assert_eq!(s.fields.tool_output_status, Some(ToolOutput::Withheld));
+        }
+    }
+}

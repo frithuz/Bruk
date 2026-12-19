@@ -2698,7 +2698,7 @@ fn chat_traces_intersect_prompt_and_reply_permissions_for_each_recipient() {
             let prompt = (capture.prompts && grant.prompts).then_some(req.prompt.as_str());
             let reply = (capture.replies && grant.replies).then_some("Final answer");
             let spans = sink.spans();
-            for operation in [Operation::Chat, Operation::Prompt] {
+            for operation in [Operation::Chat, Operation::Turn, Operation::Prompt] {
                 let content = &only_span(&spans, operation).fields.content;
                 assert_eq!(content.prompt.as_deref(), prompt);
                 assert_eq!(content.reply.as_deref(), reply);
@@ -2789,6 +2789,7 @@ fn chat_traces_keep_recovery_and_intermediate_messages_off_the_root() {
     );
     let turn = only_span(&spans, Operation::Turn);
     let late = only_span(&spans, Operation::Usage);
+    assert_eq!(turn.fields.content, root.fields.content);
     assert_eq!(turn.fields.usage.as_ref().unwrap().total_tokens(), 20);
     assert_eq!(late.fields.usage.as_ref().unwrap().total_tokens(), 3);
     assert_eq!(spans.iter().filter(|s| s.fields.usage.is_some()).count(), 2);

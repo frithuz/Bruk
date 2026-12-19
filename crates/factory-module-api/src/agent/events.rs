@@ -412,6 +412,16 @@ pub struct NativeTrace {
     pub resource: String,
 }
 
+/// Provider evidence outside the ordinary tool transcript. A delta may
+/// split a secret. Only the host may assemble it for an approved preview.
+pub enum ToolEvidence<'a> {
+    Mcp,
+    Terminal {
+        delta: Option<&'a str>,
+        exit_code: Option<i32>,
+    },
+}
+
 /// How a session reports to the host. The host passes these to
 /// [`AgentProvider::open_session`](super::AgentProvider::open_session); every call can come from
 /// any thread.
@@ -440,9 +450,19 @@ pub trait AgentSessionCallbacks: Send + Sync {
 
     fn on_event(&self, event: AgentEvent);
 
+    /// Additional facts for an announced call, before its result update.
+    fn on_tool_evidence(&self, _id: &str, _evidence: ToolEvidence<'_>) {}
+
     /// Identify a managed Antigravity launch before session startup. Only
     /// a host with separate local transcript consent may read that source.
     fn on_antigravity_launch(&self, _version: &str) {}
+
+    /// Local response usage is a separate grant from native tracing.
+    fn codex_rollout_requested(&self) -> bool {
+        false
+    }
+
+    fn on_codex_launch(&self, _adapter: &str, _runtime: &str) {}
 
     /// The wire message ID, used locally to reject mismatched usage detail.
     fn on_acp_message_id(&self, _id: &str) {}

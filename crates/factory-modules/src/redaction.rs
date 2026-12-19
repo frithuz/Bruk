@@ -24,6 +24,8 @@ pub(crate) struct EventRedactor {
     thought_open: bool,
     /// The redacted reply text of the turn so far.
     turn_text: String,
+    message_start: usize,
+    last_message: Option<std::ops::Range<usize>>,
 }
 
 impl EventRedactor {
@@ -35,6 +37,8 @@ impl EventRedactor {
             message_open: false,
             thought_open: false,
             turn_text: String::new(),
+            message_start: 0,
+            last_message: None,
         }
     }
 
@@ -93,6 +97,11 @@ impl EventRedactor {
                 let rest = self.message.flush();
                 self.message_open = false;
                 self.turn_text.push_str(&rest);
+                let range = self.message_start..self.turn_text.len();
+                if !self.turn_text[range.clone()].trim().is_empty() {
+                    self.last_message = Some(range);
+                }
+                self.message_start = self.turn_text.len();
                 let mut out = non_empty(rest, false);
                 out.push(AgentEvent::MessageBoundary);
                 out
@@ -159,7 +168,9 @@ impl EventRedactor {
 
     /// Ends the turn: flushes both streams, closing a block the agent left open with its
     /// boundary, and returns those events with the turn's redacted reply text.
-    pub(crate) fn finish_turn(&mut self) -> (Vec<AgentEvent>, String) {
+    pub(crate) fn finish_turn(
+        &mut self,
+    ) -> (Vec<AgentEvent>, String, Option<std::ops::Range<usize>>) {
         let mut out = Vec::new();
         if self.thought_open {
             out.extend(self.event(AgentEvent::ThoughtBoundary));
@@ -167,7 +178,12 @@ impl EventRedactor {
         if self.message_open {
             out.extend(self.event(AgentEvent::MessageBoundary));
         }
-        (out, std::mem::take(&mut self.turn_text))
+        self.message_start = 0;
+        (
+            out,
+            std::mem::take(&mut self.turn_text),
+            self.last_message.take(),
+        )
     }
 
     /// Closes the streams that text from outside a turn left open (a reopened session's replayed
@@ -240,7 +256,7 @@ mod tests {
         assert!(!text.contains("sk-live"), "{text}");
         assert!(text.contains("[secret:OPENAI_API_KEY]"), "{text}");
         assert_eq!(out.last(), Some(&AgentEvent::MessageBoundary));
-        let (_, persisted) = redactor.finish_turn();
+        let (_, persisted, _) = redactor.finish_turn();
         assert_eq!(persisted, text);
     }
 
@@ -262,7 +278,7 @@ mod tests {
         let mut redactor = redactor();
         redactor.event(AgentEvent::thought("thinking about it"));
         redactor.event(AgentEvent::message("done"));
-        let (events, text) = redactor.finish_turn();
+        let (events, text, _) = redactor.finish_turn();
         assert_eq!(shown(&events), "thinking about itdone");
         assert!(events.contains(&AgentEvent::ThoughtBoundary));
         assert!(events.contains(&AgentEvent::MessageBoundary));

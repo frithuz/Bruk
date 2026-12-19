@@ -9,6 +9,7 @@ use factory_module_api::agent::PromptContent;
 #[derive(Default)]
 pub(super) struct AcpEvidence {
     pub messages: transcript::Messages,
+    pub codex_message: Option<String>,
     pub stop: Option<StopReason>,
     pub configured: Option<String>,
     pub reported: Option<String>,

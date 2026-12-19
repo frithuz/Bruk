@@ -53,7 +53,8 @@ fn span(s: &SpanData) -> Value {
         "timeUnixNano":event.time_ns.to_string(),
         "attributes":attributes(json!({"source":event.source,"outcome":event.outcome,"tokens":event.tokens,
             "input_tokens":event.input_tokens,"output_tokens":event.output_tokens,
-            "cache_read_tokens":event.cache_read_tokens,"cache_write_tokens":event.cache_write_tokens}))})).collect::<Vec<_>>();
+            "cache_read_tokens":event.cache_read_tokens,"cache_write_tokens":event.cache_write_tokens,
+            "reasoning_tokens":event.reasoning_tokens}))})).collect::<Vec<_>>();
     let code = match s.outcome {
         Outcome::Success => 1,
         Outcome::Failure | Outcome::Timeout | Outcome::Denied | Outcome::Refused => 2,

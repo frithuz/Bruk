@@ -50,6 +50,7 @@ fn choices(section: &mut SettingsSection, values: &mut SettingsMap, prefix: &str
         ("chats", "Chats"),
         ("tools", "Tool activity"),
         ("native", "Verified native spans"),
+        ("codex_rollout", "Codex response usage from local rollouts"),
         (
             "transcript",
             "Antigravity response usage from local transcripts",
@@ -80,6 +81,7 @@ fn capture(map: &SettingsMap, prefix: &str) -> Capture {
         tools: enabled("tools"),
         native: enabled("native"),
         transcript: enabled("transcript"),
+        codex_rollout: enabled("codex_rollout"),
         prompts: enabled("prompts"),
         replies: enabled("replies"),
         tool_inputs: enabled("tool_inputs"),
@@ -182,7 +184,7 @@ impl ModuleHost {
         };
         let mut values = self.telemetry_values()?;
         let mut host=SettingsSection::new("capture","OpenTelemetry")
-            .with_description("External delivery starts off. Both Bruk and the destination must allow each source. Claude and Codex need a verified local build for request detail. Antigravity provides ACP events and optional local transcript usage. OpenRouter reports chat usage directly. Organization-managed traffic is separate.")
+            .with_description("External delivery starts off. Both Bruk and the destination must allow each source. Claude and Codex need a verified local build for request detail. Codex and Antigravity have separate options for local response usage. OpenRouter reports chat usage directly. Organization-managed traffic is separate.")
             .with_item(Field::new("enabled","Allow external delivery",FieldKind::Bool).with_default(false));
         host.items.push(
             InfoRow::new(

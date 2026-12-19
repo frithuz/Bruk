@@ -33,8 +33,8 @@ pub use descriptor::{
 pub use error::AgentError;
 pub use events::{
     AgentEvent, AgentSessionCallbacks, FileDiff, FileLocation, McpServerState, NativeTrace,
-    PlanEntry, PlanEntryStatus, PlanPriority, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind,
-    UsageReport, UsageScope,
+    PlanEntry, PlanEntryStatus, PlanPriority, ToolCall, ToolCallStatus, ToolCallUpdate,
+    ToolEvidence, ToolKind, UsageReport, UsageScope,
 };
 pub use install::{AgentStatus, DownloadPreview, InstallRequest, InstallStatus};
 pub use permission::{

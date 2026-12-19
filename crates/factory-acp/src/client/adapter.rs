@@ -9,7 +9,7 @@
 use factory_module_api::{
     agent::{
         AgentError, AgentEvent, AuthEvent, McpServerConfig, PermissionRequest, SessionConfigOption,
-        SessionStartRequest,
+        SessionStartRequest, ToolEvidence,
     },
     services::LogLevel,
 };
@@ -179,6 +179,12 @@ pub trait EventFilter: Send {
     /// `update` is the raw `update` object of a `session/update` notification, `events` what the
     /// crate made of it. Return the events to report instead.
     fn filter(&mut self, update: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent>;
+
+    /// Tool metadata for the host only. Do not copy terminal fragments
+    /// into the chat or treat them as individually redactable results.
+    fn tool_evidence<'a>(&self, _update: &'a Value) -> Option<ToolEvidence<'a>> {
+        None
+    }
 
     /// The turn is ending, however it ends, once every update before the agent's answer has been
     /// through [`filter`](Self::filter): return the events to report before the turn's streams

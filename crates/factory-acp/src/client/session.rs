@@ -377,7 +377,30 @@ impl SessionCore {
         ) {
             events.extend(self.mode_drift(state));
         }
-        self.emit(events);
+        // One update can announce a call and supply its result. Put
+        // provider metadata between them, once, and never during replay.
+        let mut evidence = state.turn.as_ref().and_then(|_| {
+            let filter = state.filter.as_ref()?;
+            matches!(
+                update,
+                acp::SessionUpdate::ToolCall(_) | acp::SessionUpdate::ToolCallUpdate(_)
+            )
+            .then(|| filter.tool_evidence(raw))
+            .flatten()
+        });
+        for event in events {
+            if let AgentEvent::ToolCallUpdated(call) = &event
+                && let Some(detail) = evidence.take()
+            {
+                self.callbacks.on_tool_evidence(&call.id, detail);
+            }
+            self.callbacks.on_event(event);
+        }
+        if let Some(detail) = evidence
+            && let Some(id) = raw["toolCallId"].as_str()
+        {
+            self.callbacks.on_tool_evidence(id, detail);
+        }
     }
 
     /// A warning, once, when the agent reports another mode than the session's own after the

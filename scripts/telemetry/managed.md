@@ -13,7 +13,7 @@ It says nothing about organization policy.
 | Provider | Local build tested | Local evidence | Forced policy | Disabled policy |
 | --- | --- | --- | --- | --- |
 | Claude Code | claude-agent-acp 0.117.1, SDK 0.3.341, Claude Code 2.1.341 | [SDK query parent](claude/README.md) | Unverified | Unverified |
-| Codex | Node 26.15.0, codex-acp 2.14.1, Codex 0.177.4 | [App-server launch parent](codex/README.md) | Unverified | Unverified |
+| Codex | Node 26.15.0, codex-acp 2.14.1, Codex 0.177.4 and Node 26.15.1, codex-acp 2.16.1, Codex 0.178.0 | [App-server launch parent](codex/README.md) | Unverified | Unverified |
 
 Bruk can send its own approved spans to a separate destination. The
 provider controls telemetry sent directly to its organization. Bruk

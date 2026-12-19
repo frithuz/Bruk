@@ -170,10 +170,10 @@ Sign in to the matching project in your browser. A newly accepted batch
 can take a few seconds to appear.
 
 To preview a conversation, allow **Chats** and choose **Prompt text**,
-**Reply text** or both under capture and for Langfuse. Each `chat.turn`
-shows the approved parts of the original message and the lead agent's
-last reply. Bruk omits prompts with attachments. Expand `agent.turn`
-to inspect individual `agent.prompt` attempts, including retries.
+**Reply text** or both under capture and for Langfuse. Both `chat.turn`
+and the lead `agent.turn` show the approved parts of the original message
+and final reply. Bruk omits prompts with attachments. Expand `agent.turn`
+to see each `agent.prompt` attempt's own prompt and reply, including retries.
 With both text options off, the previews stay empty.
 
 **No Langfuse trace yet** can mean the work predates approval, delivery
@@ -196,6 +196,12 @@ individual observation.
 | Tool calls | Type `TOOL`. Look under `agent.child` for work done by a delegated agent. |
 | Usage | Metadata `usage_kind` equal to `turn_summary` for agent turns, `after_turn` for additional late usage or `generation` for a direct model step. |
 
+Under a Codex `agent.prompt`, check `tool_kind` for `mcp` or `command`. A nonzero
+`exit_code` marks the tool as failed even when the agent recovered.
+With tool outputs approved, Bruk can show MCP text and joined terminal
+output up to 4,096 bytes. Check `tool_output_status` to distinguish an
+empty result from a missing, withheld, filtered, unsupported or oversized one.
+
 ## Read totals and limits
 
 An agent's turn owns its reported usage. Individual native requests,
@@ -204,6 +210,12 @@ adding to that total. A direct OpenRouter model step reports its own
 generation. A late batch can fill in previously missing ancestors.
 Check [provider coverage](opentelemetry.md#provider-coverage) before
 expecting native requests. Antigravity has no native tracing.
+
+If you enable **Codex response usage from local rollouts** for both capture
+and Langfuse, look for `agent.usage` events with source `codex_rollout`
+when native tracing is unavailable. Compare `event_index` and the token
+counts to see how the turn accumulated usage. These events carry no
+additional charge. An incomplete observation marks a missing breakdown.
 
 An unknown price stays unknown in Bruk. Look for `estimated_cost_usd`
 and `cost_source = estimate` in the usage observation's metadata.

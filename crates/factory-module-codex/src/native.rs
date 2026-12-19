@@ -16,14 +16,17 @@ pub(super) fn for_launch(
     host: &HostInfo,
     callbacks: &dyn AgentSessionCallbacks,
 ) -> Option<NativeTrace> {
-    if !callbacks.native_trace_requested()
+    if !(callbacks.native_trace_requested() || callbacks.codex_rollout_requested())
         || host.os != "macos"
-        || launch.version != "2.14.1"
-        || !local_policy(home, host.provider_logins)
+        || !matches!(launch.version.as_str(), "2.14.1" | "2.16.1")
     {
         return None;
     }
     let runtime = package_version(&launch.install_dir, PACKAGE, "@openai/codex")?;
+    callbacks.on_codex_launch(&launch.version, &runtime);
+    if !callbacks.native_trace_requested() || !local_policy(home, host.provider_logins) {
+        return None;
+    }
     callbacks.native_trace(&launch.version, &runtime, None)
 }
 

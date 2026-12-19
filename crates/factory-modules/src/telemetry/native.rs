@@ -109,6 +109,7 @@ impl Launch {
                 (self.kind, adapter, runtime, sdk),
                 (Kind::Claude, "0.117.1", "2.1.341", Some("0.3.341"))
                     | (Kind::Codex, "2.14.1", "0.177.4", None)
+                    | (Kind::Codex, "2.16.1", "0.178.0", None)
             )
         {
             return None;
@@ -157,7 +158,7 @@ impl Launch {
             endpoint: hub.endpoint.clone(),
         })
     }
-    fn live(&self) -> bool {
+    pub(crate) fn live(&self) -> bool {
         let now = self.parent.telemetry.0.clock.now();
         matches!(*lock(&self.phase), Phase::Active(end) | Phase::Draining(end) if now < end)
             && self.parent.captures(|c| c.native)
