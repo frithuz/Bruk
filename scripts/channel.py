@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stamp the release workspace and check a bundle without executing its code."""
+"""Check a bundle without executing its code."""
 
 from __future__ import annotations
 
@@ -15,8 +15,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CHANNELS = json.loads((ROOT / "channels.json").read_text())
 CONFIG = ROOT / "nsh.json"
-BUILD = ROOT / "build-channel"
-FEED = "frithuz/Bruk"
 
 
 def check(condition: bool, what: str) -> None:
@@ -25,33 +23,8 @@ def check(condition: bool, what: str) -> None:
 
 
 def validate(channel: str) -> dict:
-    spec = CHANNELS[channel]
-    check(BUILD.read_text().strip() == channel, f"build channel (expected {channel})")
-    config = json.loads(CONFIG.read_text())
-    for key in ("name", "id", "icon"):
-        check(config.get(key) == spec[key], f"nsh.json {key}")
-    check("dataDir" not in config and "logDir" not in config, "nsh.json storage override")
-    check(config["window"].get("restoreBounds") is (channel == "release"), "window restoration policy")
-    if spec["updates"]:
-        updater = config["updater"]
-        check(updater.get("github") == FEED and updater.get("publicKey"), "Release updater")
-    else:
-        check("updater" not in config, "Dev updater policy")
-    return config
-
-
-def stamp_release() -> None:
-    # Only called on the release workflow's throwaway checkout after version stamping.
-    config = validate("dev")
-    public_key = "".join(os.environ.get("UPDATER_PUBLIC_KEY", "").split())
-    check(public_key and config["version"] != "0.0.0", "release key or version")
-    for key in ("name", "id", "icon"):
-        config[key] = CHANNELS["release"][key]
-    config["window"]["restoreBounds"] = True
-    config["updater"] = {"github": FEED, "publicKey": public_key}
-    CONFIG.write_text(json.dumps(config, indent=2) + "\n")
-    BUILD.write_text("release\n")
-    validate("release")
+    subprocess.run(["bash", ROOT / "scripts/channel.sh", "validate", channel], check=True)
+    return json.loads(CONFIG.read_text())
 
 
 def executable(bundle: Path) -> Path:
@@ -121,19 +94,13 @@ def verify(channel: str, bundle: Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("stamp-release")
     sub.add_parser("executable").add_argument("path", type=Path)
-    for name in ("validate", "verify", "verify-image"):
+    for name in ("verify", "verify-image"):
         command = sub.add_parser(name)
         command.add_argument("channel", choices=CHANNELS)
-        if name != "validate":
-            command.add_argument("path", type=Path)
+        command.add_argument("path", type=Path)
     args = parser.parse_args()
-    if args.action == "stamp-release":
-        stamp_release()
-    elif args.action == "validate":
-        validate(args.channel)
-    elif args.action == "executable":
+    if args.action == "executable":
         print(executable(args.path))
     elif args.action == "verify-image":
         verify_image(args.channel, args.path)
@@ -144,5 +111,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (KeyError, AttributeError, TypeError, OSError, ValueError, plistlib.InvalidFileException) as error:
+    except (subprocess.CalledProcessError, KeyError, AttributeError, TypeError, OSError, ValueError, plistlib.InvalidFileException) as error:
         sys.exit(f"error: {error}")

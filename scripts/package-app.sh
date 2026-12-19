@@ -13,9 +13,9 @@ for arg in "$@"; do
     *) echo 'usage: pnpm package [--verbose] [--arch <arch>]' >&2; exit 2 ;;
   esac
 done
-python3 scripts/channel.py validate dev
+bash scripts/channel.sh validate dev
 inputs="$(python3 scripts/self-host.py inputs)"
-name="$(jq -r .dev.name channels.json)"
+name="$(node_modules/.bin/jq -r .dev.name channels.json)"
 mkdir -p .nsh/out
 scratch="$(mktemp -d .nsh/out/.package-XXXXXXXX)"
 trap 'rm -rf "$scratch"' EXIT
@@ -32,7 +32,7 @@ python3 scripts/channel.py verify dev "$bundle" >/dev/null
 
 # Don't replace a Release app even if someone renamed it to the Dev bundle's name.
 if [[ -e "$output" || -L "$output" ]]; then
-  if [[ -L "$output" || "$(plutil -extract CFBundleIdentifier raw "$output/Contents/Info.plist")" != "$(jq -r .dev.id channels.json)" ]]; then
+  if [[ -L "$output" || "$(plutil -extract CFBundleIdentifier raw "$output/Contents/Info.plist")" != "$(node_modules/.bin/jq -r .dev.id channels.json)" ]]; then
     echo "error: move the unrelated bundle at $output before rebuilding." >&2
     exit 1
   fi

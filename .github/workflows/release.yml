@@ -265,6 +265,7 @@ jobs:
         # The app checks update manifests against this key and refuses to update without one, so
         # a release needs the key and the signing key that signs its manifest (docs/building.md).
         env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
           UPDATER_PUBLIC_KEY: ${{ vars.UPDATER_PUBLIC_KEY }}
           UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
         run: |
@@ -279,7 +280,7 @@ jobs:
             exit 1
           fi
           # Only this ephemeral workspace selects Release, for prereleases too.
-          python3 scripts/channel.py stamp-release
+          bash scripts/channel.sh stamp-release
 
       - name: Package macOS app bundle
         run: |

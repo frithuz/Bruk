@@ -11,7 +11,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from support import REPO_ROOT, TempDirTestCase, has_command
+from support import REPO_ROOT, TempDirTestCase, copy_channel, has_command
 
 
 class ChannelTests(TempDirTestCase):
@@ -23,8 +23,7 @@ class ChannelTests(TempDirTestCase):
         for name in ("channel.py", "package-app.sh", "strip-macos-app.sh", "apply-macos-icon.sh",
                      "add-internet-access-policy.sh", "run-signed-dev.sh", "sign-dev.sh"):
             shutil.copy2(REPO_ROOT / "scripts" / name, self.scripts / name)
-        for name in ("channels.json", "nsh.json", "build-channel"):
-            shutil.copy2(REPO_ROOT / name, self.root / name)
+        copy_channel(self.root)
         (self.root / "assets/BrukDev.icon").mkdir(parents=True)
         shutil.copy2(REPO_ROOT / "assets/InternetAccessPolicy.plist", self.root / "assets")
         self.bin = self.tmp / "test tools"
@@ -52,6 +51,8 @@ if [ "$1" = "--display" ]; then echo "Identifier=$SIGNED_ID" >&2; fi
         return proc.stdout.strip()
 
     def channel(self, *args, success=True):
+        if args[0] in ("validate", "stamp-release"):
+            return self.run_cli("bash", "scripts/channel.sh", *args, success=success)
         return self.run_cli(sys.executable, "scripts/channel.py", *args, success=success)
 
     def make_bundle(self, channel: str) -> Path:
@@ -78,7 +79,8 @@ if [ "$1" = "--display" ]; then echo "Identifier=$SIGNED_ID" >&2; fi
         return app
 
     def test_release_stamp_is_separate_from_version_and_environment(self) -> None:
-        self.env.update(BRUK_CHANNEL="release", UPDATER_PUBLIC_KEY="test")
+        self.env.update(BRUK_CHANNEL="release", UPDATER_PUBLIC_KEY="test", GITHUB_ACTIONS="true",
+                        GITHUB_WORKSPACE=str(self.root), RELEASE_VERSION="0.2.1-rc.2")
         path = self.root / "nsh.json"
         config = json.loads(path.read_text())
         self.assertNotIn("updater", config)

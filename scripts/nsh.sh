@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the Native Shell CLI ($NSH_BIN, or nsh on PATH) on this repository, with the lockfile of the
-# workspace it builds the app through started from Cargo.lock. Takes what nsh takes:
+# workspace it builds the app through started from Cargo.lock. Always build this checkout:
 #
 #   NSH_BIN=/path/to/nsh scripts/nsh.sh package --target macos
 #
@@ -24,6 +24,41 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+# Keep the default entry (.) and the identity we validated. Only run passes everything
+# after -- to the app. For package, even after --, a positional argument selects another app.
+check_args() {
+  [[ $# -gt 0 ]] || { echo 'usage: nsh.sh <command> [options]' >&2; exit 2; }
+  local command="$1"
+  shift
+  while (( $# )); do
+    case "$1" in
+      --) [[ "$command" == run ]] && return 0; break ;;
+      --name|--name=*|--id|--id=*|--app-version|--app-version=*|--build|--build=*|--icon|--icon=*)
+        break ;;
+      --target|-o|--out|--sign|--arch|--profile|--installer-sign|--format|--device|--port|--host|\
+      --points-per-cell|--window-size|--display|--extension|--filter|--junit|-j|--jobs|--browser|\
+      --web-host|--tsc|--keystore|--key-alias|--keystore-password|--abi|--asset-url)
+        [[ $# -ge 2 && ( "$2" != -* || "$2" == - ) ]] || break
+        shift ;;
+      --limits) if [[ "${2-}" == *=* && "$2" != -* ]]; then shift; fi ;;
+      .|-?*) ;;
+      *) break ;;
+    esac
+    shift
+  done
+  if (( $# )); then
+    echo "error: expected Bruk's default entry and identity, unexpected argument '$1'" >&2
+    exit 2
+  fi
+}
+check_args "$@"
+channel=dev
+if [[ "${1-}" == package ]]; then
+  channel="$(cat "$root/build-channel")"
+fi
+bash "$root/scripts/channel.sh" validate "$channel"
 case "${1-}" in
   run | dev | test) workspace="$root/.nsh/rust" ;;
   *) workspace="$root/.nsh/rust-describe" ;;

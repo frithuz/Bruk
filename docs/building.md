@@ -17,6 +17,9 @@
 `channels.json` defines both identities. The checked-in `build-channel` selects Dev for Cargo
 and Native Shell, independently of optimization, version and `unreleased`. The release job
 stamps its disposable checkout before building Bruk, including official prereleases.
+Use `bash scripts/channel.sh validate dev` after `pnpm install` to check both identities
+and the selected configuration with the pinned jq before compiling. Only the release job
+runs `bash scripts/channel.sh stamp-release`, after stamping the release version.
 Keep the checked-in Native Shell settings aligned with Dev. Its bundle has no update feed,
 doesn't restore window bounds and uses the Dev identifier for ad hoc signing or the optional
 **Bruk Local Dev** certificate. Use `pnpm macos:setup-dev-cert` for a stable local signature.

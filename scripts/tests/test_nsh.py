@@ -7,7 +7,7 @@ import stat
 import subprocess
 import unittest
 
-from support import SCRIPTS_DIR, TempDirTestCase
+from support import SCRIPTS_DIR, TempDirTestCase, copy_channel
 
 # Stands in for nsh: prints its arguments, the crate whose dependencies the app lists with their
 # licenses, and the lockfile beside it, which nsh's workspace starts from.
@@ -34,6 +34,7 @@ class NshTests(TempDirTestCase):
         super().setUp()
         # A copy of the script in a repository of its own, since it writes next to itself.
         (self.tmp / "scripts").mkdir()
+        copy_channel(self.tmp)
         shutil.copy2(SCRIPTS_DIR / "nsh.sh", self.tmp / "scripts" / "nsh.sh")
         (self.tmp / "Cargo.lock").write_text("version = 4\n# the app's lock\n", encoding="utf-8")
         self.nsh = self.tmp / "fake-nsh"

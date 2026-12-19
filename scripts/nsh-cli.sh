@@ -33,15 +33,10 @@ if [[ "$pinned" != "$version" ]]; then
   exit 1
 fi
 
-# Both the macOS runner and the app it embeds read this identity. Check before spawning
-# either of them, including the unbundled development host.
-case "${1-}" in
-  --check | run | dev | test)
-    python3 "$root/scripts/channel.py" validate dev
-    [[ "$1" == --check ]] && exit 0
-    ;;
-  package) python3 "$root/scripts/channel.py" validate "$(cat "$root/build-channel")" ;;
-esac
+# The build paths check the channel in nsh.sh, including direct invocations.
+if [[ "${1-}" == --check ]]; then
+  exec bash "$root/scripts/channel.sh" validate dev
+fi
 
 nsh="$root/node_modules/.bin/nsh"
 if [[ ! -x "$nsh" ]]; then

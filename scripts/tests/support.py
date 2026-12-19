@@ -21,6 +21,14 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = SCRIPTS_DIR.parent
 
 
+def copy_channel(root: Path) -> None:
+    for name in ("build-channel", "channels.json", "nsh.json", "scripts/channel.sh"):
+        shutil.copy2(REPO_ROOT / name, root / name)
+    tools = root / "node_modules/.bin"
+    tools.mkdir(parents=True)
+    (tools / "jq").symlink_to(REPO_ROOT / "node_modules/.bin/jq")
+
+
 def isolate_git() -> None:
     """Keep git, in this process and every child it starts, off the machine's config.
 

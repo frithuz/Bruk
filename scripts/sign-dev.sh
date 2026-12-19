@@ -2,8 +2,8 @@
 # Sign only the local channel's executable or bundle. Both paths use the same Keychain identity.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-python3 "$root/scripts/channel.py" validate dev
-identifier="$(jq -r .dev.id "$root/channels.json")"
+bash "$root/scripts/channel.sh" validate dev
+identifier="$("$root/node_modules/.bin/jq" -r .dev.id "$root/channels.json")"
 identity="${BRUK_DEV_SIGN_IDENTITY:-}"
 if [[ -z "$identity" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Bruk Local Dev"'; then
   identity="Bruk Local Dev"

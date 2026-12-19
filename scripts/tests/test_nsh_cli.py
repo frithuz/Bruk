@@ -8,7 +8,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from support import REPO_ROOT, SCRIPTS_DIR, TempDirTestCase
+from support import SCRIPTS_DIR, TempDirTestCase, copy_channel
 
 CARGO_LOCK = """version = 4
 
@@ -57,9 +57,8 @@ class NshCliTests(TempDirTestCase):
         super().setUp()
         # Copies of the scripts in a repository of their own, since nsh.sh writes next to itself.
         (self.tmp / "scripts").mkdir()
-        for name in ("build-channel", "channels.json", "nsh.json"):
-            shutil.copy2(REPO_ROOT / name, self.tmp / name)
-        for script in ("nsh-cli.sh", "nsh.sh", "channel.py"):
+        copy_channel(self.tmp)
+        for script in ("nsh-cli.sh", "nsh.sh"):
             shutil.copy2(SCRIPTS_DIR / script, self.tmp / "scripts" / script)
         (self.tmp / "Cargo.lock").write_text(CARGO_LOCK, encoding="utf-8")
         self.pin_nsh("0.6.1")
