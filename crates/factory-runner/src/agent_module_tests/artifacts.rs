@@ -21,6 +21,7 @@ use factory_workflows::{
 };
 
 const MODULE: &str = "https://subscriber.invalid/collect";
+const VISIBLE_REPLY: &str = "ordinary visible reply";
 
 struct Subscriber;
 impl Module for Subscriber {
@@ -252,6 +253,14 @@ fn fixture(dir: &Path, yaml: &str, script: Arc<Script>) -> (ProjectDatabase, Exe
         received.entry(post.url).or_default().push_str(&bytes);
     }
     assert_eq!(received.len(), 2);
+    let spans = recording.spans();
+    let visible_replies = spans
+        .iter()
+        .filter(|s| {
+            matches!(s.operation, Operation::Prompt | Operation::Turn)
+                && s.fields.content.reply.as_deref() == Some(VISIBLE_REPLY)
+        })
+        .count();
     for address in [OtlpReceiver::TRACES, MODULE] {
         let bytes = &received[address];
         for private in [
@@ -267,19 +276,12 @@ fn fixture(dir: &Path, yaml: &str, script: Arc<Script>) -> (ProjectDatabase, Exe
             );
         }
         assert!(bytes.contains("outcome"));
-        if recording
-            .spans()
-            .iter()
-            .any(|s| s.fields.content.reply.as_deref() == Some("ordinary visible reply"))
-        {
-            assert_eq!(
-                bytes.matches("ordinary visible reply").count(),
-                1,
-                "{address}"
-            );
-        }
-        if recording
-            .spans()
+        assert_eq!(
+            bytes.matches(VISIBLE_REPLY).count(),
+            visible_replies,
+            "{address}"
+        );
+        if spans
             .iter()
             .any(|s| s.fields.usage.as_ref().is_some_and(|u| u.output_tokens > 0))
         {
@@ -444,7 +446,7 @@ fn reply_capture_grant_excludes_partial_failed_retried_and_unsaved_artifact_repl
                     turn.send(AgentEvent::message("PRIVATE-first"));
                     turn.send(AgentEvent::message("PRIVATE-last"));
                 }
-                3 => turn.send(AgentEvent::message("ordinary visible reply")),
+                3 => turn.send(AgentEvent::message(VISIBLE_REPLY)),
                 _ => panic!("unexpected retry"),
             }
             Ok(PromptOutcome::new(StopReason::EndTurn))
@@ -495,13 +497,15 @@ states:
                 .contains(if unavailable { "storage" } else { "size limit" }),
             "{error}"
         );
-        let replies = recording
-            .spans()
-            .into_iter()
-            .filter(|s| s.operation == Operation::Prompt)
-            .map(|s| s.fields.content.reply)
-            .collect::<Vec<_>>();
-        assert_eq!(replies, [None, None, Some("ordinary visible reply".into())]);
+        let spans = recording.spans();
+        for operation in [Operation::Prompt, Operation::Turn] {
+            let replies = spans
+                .iter()
+                .filter(|s| s.operation == operation)
+                .map(|s| s.fields.content.reply.as_deref())
+                .collect::<Vec<_>>();
+            assert_eq!(replies, [None, None, Some(VISIBLE_REPLY)], "{operation:?}");
+        }
     }
 }
 
