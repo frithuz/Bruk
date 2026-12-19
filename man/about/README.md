@@ -22,7 +22,7 @@ The list on the left has:
 - **Embedded in crates**: the syntax definitions and themes Bruk highlights code with, each under
   the license of the project it comes from.
 
-Select one to read it. With the keyboard, press Tab to reach the list, then use Up and Down to
+Select one to read it. With the keyboard, press Tab until you reach the list, then use Up and Down to
 read different entries. Home and End jump to the first and last entries. Press Tab again to
 move to the license text or Shift+Tab to return to the list from the text. You can select and
 copy any of the notices.
@@ -35,3 +35,20 @@ The same notices print as text in Terminal, from the app's own program:
 
 The agents Bruk installs for you, such as Claude, Codex and Antigravity, aren't part of Bruk and
 aren't listed here: each comes under its own terms.
+
+## Software bill of materials (SBOM)
+
+Choose **Bruk › Licenses…**, click **Download SBOM…** above the list and pick where to save
+`bruk.cdx.json`. You can also type “sbom” in the command palette to find the Licenses window.
+
+The file lists the third-party Rust packages used to build this version of Bruk, including
+packages needed only during the build. It gives each package’s version, licenses and checksum
+and shows which packages depend on one another. It also lists the Rust standard library and
+bundled fonts. Separately installed agents and modules have their own dependencies.
+
+`bruk sbom` prints the same CycloneDX JSON to standard output. To save it from Terminal
+using the app's executable, run
+
+```sh
+/Applications/Bruk.app/Contents/MacOS/Bruk sbom > bruk.cdx.json
+```

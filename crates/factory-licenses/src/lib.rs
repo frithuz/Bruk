@@ -8,7 +8,8 @@
 //!
 //! The build script (`build/`) lists them, and checks they hold everything that has to ship while
 //! it's in the app. The app shows them in Bruk › Licenses…, and the app's binary prints them all
-//! as text when it's started as `<binary> license` ([`run_if_asked`]).
+//! as text when it's started as `<binary> license` ([`run_if_asked`]). The window's download
+//! and `<binary> sbom` both use the same embedded CycloneDX document ([`sbom`]).
 
 use std::{
     ffi::OsString,
@@ -24,6 +25,13 @@ mod generated {
 
 /// The argument that has the app's binary print the notices instead of starting the app.
 pub const SUBCOMMAND: &str = "license";
+const SBOM_COMMAND: &str = "sbom";
+
+/// The build's CycloneDX JSON, including its final newline. A development build made
+/// without the inventory returns the reason instead.
+pub fn sbom() -> Result<&'static str, &'static str> {
+    generated::SBOM
+}
 
 /// The fonts Bruk bundles (`factory-fonts`) and their license, which has to ship with them.
 #[derive(Debug)]
@@ -273,8 +281,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Prints the notices when this process was started as `<binary> license`, and gives the
-/// exit code to end it with; `None` when it wasn't, and the app starts. Every entry point of
+/// Prints the notices or the SBOM on request and returns the exit code.
+/// Other arguments return `None` so startup can continue. Every entry point of
 /// the app calls it before anything else: `factory-desktop`'s `main`, and the native module
 /// that the `main` nsh generates calls.
 pub fn run_if_asked() -> Option<i32> {
@@ -295,18 +303,25 @@ fn run(
     err: &mut impl Write,
 ) -> Option<i32> {
     let mut args = args.into_iter();
-    if args.next()? != SUBCOMMAND {
-        return None;
-    }
+    let (command, description, what) = match args.next()?.to_str()? {
+        SUBCOMMAND => (
+            SUBCOMMAND,
+            "Prints the licenses of the fonts, Rust code and other works Bruk is built with.",
+            "the licenses",
+        ),
+        SBOM_COMMAND => (
+            SBOM_COMMAND,
+            "Prints Bruk's software bill of materials (SBOM) as CycloneDX JSON.",
+            "the SBOM",
+        ),
+        _ => return None,
+    };
     let program = Path::new(program)
         .file_name()
         .map_or_else(|| "bruk".into(), |name| name.to_string_lossy());
-    let usage = format!(
-        "usage: {program} {SUBCOMMAND}\n\n\
-         Prints the licenses of the fonts, Rust code and other works Bruk is built with."
-    );
     let rest: Vec<OsString> = args.collect();
     if !rest.is_empty() {
+        let usage = format!("usage: {program} {command}\n\n{description}");
         if rest.len() == 1 && (rest[0] == "-h" || rest[0] == "--help") {
             let _ = writeln!(out, "{usage}");
             return Some(0);
@@ -315,16 +330,20 @@ fn run(
         return Some(2);
     }
     let mut buffered = io::BufWriter::new(out);
-    let written = write_notices(&mut buffered).and_then(|()| buffered.flush());
+    let written = if command == SBOM_COMMAND {
+        sbom()
+            .map_err(io::Error::other)
+            .and_then(|json| buffered.write_all(json.as_bytes()))
+    } else {
+        write_notices(&mut buffered)
+    }
+    .and_then(|()| buffered.flush());
     Some(match written {
         Ok(()) => 0,
         // Read only in part, as by `head`.
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => 0,
         Err(error) => {
-            let _ = writeln!(
-                err,
-                "{program} {SUBCOMMAND}: couldn't print the licenses: {error}"
-            );
+            let _ = writeln!(err, "{program} {command}: couldn't print {what}: {error}");
             1
         }
     })

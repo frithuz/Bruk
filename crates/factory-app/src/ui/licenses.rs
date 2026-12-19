@@ -4,7 +4,8 @@
 //! crates embed; the selected one's texts show on the right, each under what it covers. They're
 //! many (one for each copyright line, for MIT), so only those near the view are drawn.
 //!
-//! Test ids: `licenses-row-fonts`, `licenses-row-std`, `licenses-row-<license>` (the
+//! Test ids: `licenses-download-sbom` for the download, `licenses-row-fonts`,
+//! `licenses-row-std`, `licenses-row-<license>` (the
 //! license's SPDX id in lower case with dashes for anything else: `licenses-row-apache-2-0`) and
 //! `licenses-row-embedded-<crate>` (`licenses-row-embedded-two-face`) for the rows;
 //! `licenses-detail` for what the selected row shows; `licenses-text` for each license's text in
@@ -14,7 +15,7 @@
 use factory_licenses::{
     Embedded, FONTS, LicenseGroup, LicenseText, Notice, STANDARD_TEXT_NOTE, STD_TITLE,
 };
-use factory_ui_common::controls::{detail_tab, detail_tabs, focus_ring};
+use factory_ui_common::controls::{button, detail_tab, detail_tabs, focus_ring};
 use factory_ui_kit::long_text::{paragraphs, wrapping_mono_block};
 use factory_ui_kit::sidebar;
 use nsh_core::{
@@ -23,7 +24,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::palette;
+use super::{icons, palette};
 use crate::store;
 
 /// What the list on the left has selected.
@@ -45,6 +46,7 @@ struct LicensesWindow {
     open: bool,
     focused: bool,
     entry: Entry,
+    download_notice: Option<String>,
 }
 
 fn state() -> Signal<LicensesWindow> {
@@ -63,6 +65,7 @@ fn close_licenses() {
     state().update(|s| {
         s.open = false;
         s.focused = false;
+        s.download_notice = None;
     });
 }
 
@@ -181,6 +184,80 @@ fn licenses_surface() -> impl IntoElement {
         )
 }
 
+fn sbom_download() -> impl IntoElement {
+    let panel = view()
+        .flex_shrink_0()
+        .gap(px(6.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .border_b_1()
+        .border_color(palette::border_color())
+        .child(
+            text("Software bill of materials")
+                .text_size(sidebar::label(13.0))
+                .font_weight(FontWeight::MEDIUM),
+        );
+    let Ok(json) = factory_licenses::sbom() else {
+        return panel.child(
+            text("Unavailable in this development build.")
+                .test_id("licenses-sbom-missing")
+                .text_size(sidebar::label(11.5))
+                .text_color(palette::text_muted()),
+        );
+    };
+    panel
+        .child(
+            button()
+                .test_id("licenses-download-sbom")
+                .accessibility_label("Download SBOM")
+                .on_press(move || download_sbom(json))
+                .flex_row()
+                .justify_center()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .active(|s| s.opacity(0.85))
+                .child(icons::download_tray(palette::text_secondary()))
+                .child(text("Download SBOM…").text_size(sidebar::label(12.5))),
+        )
+        .child(
+            text(|| {
+                state().with(|s| {
+                    s.download_notice
+                        .clone()
+                        .unwrap_or_else(|| "CycloneDX JSON".to_owned())
+                })
+            })
+            .text_size(sidebar::label(11.5))
+            .text_color(palette::text_secondary()),
+        )
+}
+
+fn download_sbom(json: &'static str) {
+    use std::io::Write;
+
+    state().update(|s| s.download_notice = None);
+    store::export_json_file(
+        "Download SBOM",
+        "bruk.cdx.json".to_owned(),
+        move |file| file.write_all(json.as_bytes()),
+        |result| {
+            state().update(|s| {
+                s.download_notice = Some(match result {
+                    Ok(()) => "Saved the SBOM as CycloneDX JSON.".to_owned(),
+                    Err(err) => format!("Couldn’t save the SBOM. {err}"),
+                });
+            });
+        },
+    );
+}
+
 fn header() -> impl IntoElement {
     nsh_base::title_bar()
         .test_id("licenses-title-bar")
@@ -293,6 +370,7 @@ fn rail() -> impl IntoElement {
         .bg(palette::sidebar_bg())
         .border_r_1()
         .border_color(palette::border_color())
+        .child(sbom_download())
         .child(
             scroll()
                 .test_id("licenses-scroll")

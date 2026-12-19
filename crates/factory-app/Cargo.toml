@@ -23,7 +23,7 @@ factory-config.workspace = true
 factory-flags.workspace = true
 factory-fonts.workspace = true
 factory-github.workspace = true
-# The licenses of what Bruk ships, for Bruk › Licenses… and `<binary> license`.
+# The notices and SBOM for Bruk › Licenses… and the license and sbom commands.
 factory-licenses.workspace = true
 factory-logging.workspace = true
 factory-manual.workspace = true

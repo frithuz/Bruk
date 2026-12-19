@@ -171,6 +171,38 @@ fn licenses_are_one_stop_with_the_selected_notice_beside_them() {
     assert!(app.screen().selected(&last).unwrap());
 }
 
+#[test]
+fn licenses_downloads_the_embedded_sbom_and_keeps_the_selected_notice() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = start_with_db(tmp.path().join("licenses.db"));
+    palette(&mut app, "sbom", "licenses");
+    let download = "role:button[Download SBOM]";
+    let Ok(json) = factory_licenses::sbom() else {
+        app.wait_for("id:licenses-sbom-missing").unwrap();
+        assert!(!app.screen().matches(download).unwrap());
+        return;
+    };
+    let std = "role:tab[Standard library]";
+    app.press(std).unwrap();
+    app.tab_to(download);
+    let path = tmp.path().join("bruk.cdx.json");
+    app.on_pick_save_path(None).unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(!path.exists());
+    assert!(app.screen().shows("CycloneDX JSON"));
+
+    app.on_pick_save_path(Some(tmp.path().join("missing/bruk.json")))
+        .unwrap();
+    app.press(download).unwrap();
+    app.wait_for("text:/Couldn’t save the SBOM/").unwrap();
+    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.press(download).unwrap();
+    app.wait_for("Saved the SBOM as CycloneDX JSON.").unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), json);
+    assert!(app.screen().selected(std).unwrap());
+}
+
 fn selected_title(app: &App) -> Option<String> {
     let tree = app
         .screen()

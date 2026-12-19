@@ -1,4 +1,4 @@
-//! Generates the notices of what Bruk ships that others made (BRUK-71), which `src/lib.rs`
+//! Generates the SBOM and notices of what Bruk ships that others made, which `src/lib.rs`
 //! includes:
 //!
 //! - the Rust crates the app is built with, grouped by the license Bruk uses each under, with the
@@ -17,6 +17,7 @@
 mod clarify;
 mod embedded;
 mod guards;
+mod sbom;
 mod std_notice;
 mod text;
 
@@ -70,6 +71,8 @@ fn main() {
     let watched = [
         repo.join("pnpm-lock.yaml"),
         repo.join("node_modules").join(".bin"),
+        repo.join("nsh.json"),
+        repo.join("Cargo.toml"),
         manifest.clone(),
     ]
     .into_iter()
@@ -83,6 +86,13 @@ fn main() {
     );
     for path in watched.filter(|path| path.exists()) {
         println!("cargo:rerun-if-changed={}", path.display());
+    }
+    // A feature or dependency edge can change without changing the lockfile.
+    for entry in fs::read_dir(repo.join("crates")).unwrap().flatten() {
+        let path = entry.path().join("Cargo.toml");
+        if path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
 
     let required = env::var("PROFILE").is_ok_and(|profile| profile == "release")
@@ -135,6 +145,16 @@ fn main() {
         ));
     }
 
+    let sbom = match (&crates, &std) {
+        (Ok(groups), Ok((toolchain, _))) => {
+            sbom::generate(&repo, &manifest, groups, toolchain, &embedded)
+        }
+        _ => Err("the license inventory is unavailable".to_owned()),
+    };
+    if let Err(err) = &sbom {
+        problems.push(format!("couldn't generate Bruk's SBOM: {err}"));
+    }
+
     for warning in &warnings {
         println!(
             "cargo:warning={}",
@@ -144,7 +164,7 @@ fn main() {
     if !problems.is_empty() {
         if required {
             panic!(
-                "the notices Bruk has to ship are incomplete:\n- {}",
+                "Bruk's notices or SBOM are incomplete:\n- {}",
                 problems.join("\n- ")
             );
         }
@@ -155,8 +175,17 @@ fn main() {
             );
         }
     }
-    fs::write(out_dir.join("notices.rs"), code(&crates, &std, &embedded))
-        .expect("OUT_DIR can be written");
+    let mut generated = code(&crates, &std, &embedded);
+    generated.push_str("pub(crate) const SBOM: Result<&str, &str> = ");
+    match sbom {
+        Ok(json) => {
+            fs::write(out_dir.join("bruk.cdx.json"), json).expect("OUT_DIR can be written");
+            generated
+                .push_str("Ok(include_str!(concat!(env!(\"OUT_DIR\"), \"/bruk.cdx.json\")));\n");
+        }
+        Err(reason) => writeln!(generated, "Err({reason:?});").unwrap(),
+    }
+    fs::write(out_dir.join("notices.rs"), generated).expect("OUT_DIR can be written");
 }
 
 /// The cargo-about pnpm installs, else one on `PATH`.

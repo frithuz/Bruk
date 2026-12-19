@@ -27,6 +27,8 @@ mod inbox;
 mod issue_sources;
 mod jitter;
 mod jobs;
+mod json_export;
+pub use json_export::export_json_file;
 mod load;
 mod machines;
 mod main_window;

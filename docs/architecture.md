@@ -59,8 +59,9 @@ whole item across this profile's bindings.
 - and what those crates embed from elsewhere under licenses of its own: the syntax definitions and
   themes of two-face, whose licenses it keeps in `generated/acknowledgements_full.bin`.
 
-Bruk › Licenses… shows them, and the binary prints them as text when started as
-`<binary> license`, which both entry points check before the relay's flag (see below).
+Bruk › Licenses… shows the notices and offers the build's embedded CycloneDX SBOM for download.
+Both entry points handle `<binary> license` and `<binary> sbom` before opening a profile or
+checking the relay's flag (see below).
 
 Its build script (`build/`) lists the crates with cargo-about, from the crate the app is built
 from: `factory-desktop` under Cargo, and nsh's macOS runner (`rust-macos` in the workspace nsh

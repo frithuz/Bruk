@@ -110,7 +110,9 @@ and moved on purpose.
 Both packaging paths request an intermediate ad hoc signature with `--sign -` so the strip
 script can preserve its metadata. Dev and Release each sign the finished bundle separately.
 Release discards nsh's preliminary archive and generates the update manifest from a fresh
-archive of the signed, stapled app.
+archive of the signed, stapled app. Each GitHub Release also includes the packaged app's
+CycloneDX SBOM and its SHA-256 checksum. The release check saves the JSON it validated from
+`Bruk sbom` so the download matches the inventory embedded in that build.
 
 Cargo's release profile strips debug info, which rustc does on macOS with the toolchain's
 `rust-objcopy`. Rust 1.100's can't load `libLLVM.dylib`
@@ -159,14 +161,18 @@ diskutil compresses the image.
 prints (see [Architecture](architecture.md)): it runs cargo-about to list the crates the app is
 built with and their licenses, reads the standard library's notices from the toolchain, and reads
 the licenses of what the crates embed. It takes pnpm's cargo-about from `node_modules/.bin` even
-outside `pnpm`, so rust-analyzer's builds have it too. Each run takes a few seconds, again only
-when a lockfile, the tool, the toolchain or `about.toml` changes.
+outside `pnpm`, so rust-analyzer's builds have it too.
 
-Then it checks the notices hold what has to ship while what needs it is in the app. A release build,
-and any build in CI, fails on anything missing: cargo-about, the standard library's notices, a
-crate that ships its own license listed with the license's standard text, or the license file of
-code a crate builds in from elsewhere. Any other build warns and goes without what's missing, which
-the app then says. None of this pins a crate's version or the words of its license, so updating
+The same build script embeds a CycloneDX 1.6 SBOM for the Licenses window and `<binary> sbom`.
+It matches the licensed crates to the app's frozen Cargo tree (normal and build dependencies,
+all features for the target) and takes archive checksums from that workspace's lockfile. This
+keeps other runners and test dependencies out of the inventory. The version comes from
+`nsh.json`, which the release stamps even when the runner's own version stays at 0.0.0.
+
+Release and CI builds fail if the SBOM cannot be generated or the notices are incomplete.
+The checks catch missing tools and license files, including when a crate ships its own license
+but cargo-about lists it with the standard text. Other builds warn and report missing items in
+the app. None of this pins a crate's version or the words of its license, so updating
 dependencies or the toolchain fails a build only when a notice really can't be made.
 
 Each message says what to do. A crate whose license files cargo-about can't read, a new one or one
@@ -178,8 +184,8 @@ license `deny.toml` doesn't allow. Allowing another is a decision to make on pur
 `deny.toml` and `crates/factory-licenses/about.toml` together. That check sees the workspace's
 crates; the crates nsh adds for the app it packages are checked against the same list as the
 packaged build lists them, and the release workflow checks that the packaged binary prints them,
-the standard library's notices, and what the crates on its list need
-(`scripts/check-license-notices.py`).
+the standard library's notices, what the crates on its list need, and an SBOM for that runner
+and release (`scripts/check-license-notices.py`).
 
 ## Build flags
 

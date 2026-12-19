@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that a packaged Bruk prints the licenses of what it ships (BRUK-71).
+"""Check that a packaged Bruk prints its licenses and a CycloneDX SBOM for the same runner.
 
 Started as `<binary> license`, the app prints the fonts' license, the Rust standard library's
 notices, the licenses of the Rust crates it's built with and those of what the crates embed, as
@@ -9,14 +9,17 @@ build): a list without nsh-macos-app is that of another crate. A build made with
 without the toolchain's notices, says so. While two-face is on the list, it has to print the licenses
 of the syntax definitions and themes it embeds. It looks only for Bruk's own headings, never for
 crates' versions or the words of their licenses, so updating them alone doesn't fail it: the build
-checks the rest. A build whose entry point doesn't look for `license` starts the app instead: it
-doesn't exit in time and is stopped, and the check fails.
+checks the rest. The `sbom` command must return CycloneDX JSON that includes the runner and
+identifies the release when RELEASE_VERSION is set. If BRUK_RELEASE_SBOM is set, save the
+checked output there for the release. If either command starts the app, the check stops it
+after the timeout and fails.
 
 Usage: check-license-notices.py [<binary>] [<seconds to wait, fractions allowed>]
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -51,24 +54,23 @@ def fail(message: str, stderr: str = "") -> int:
     return 1
 
 
-def run(binary: str, timeout: float) -> tuple[int | None, str, str]:
-    """Runs `binary license` in a session of its own, with a Bruk folder of its own should it
+def run(binary: str, command: str, timeout: float) -> tuple[int | None, bytes, str]:
+    """Runs a command in a session of its own, with a Bruk folder of its own should it
     start the app after all, and gives its exit status (None once stopped), stdout and stderr."""
     with tempfile.TemporaryDirectory(prefix="bruk-license-check-") as tmp:
         proc = subprocess.Popen(
-            [binary, "license"],
+            [binary, command],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             start_new_session=True,
             env={**os.environ, "HOME": tmp, "CFFIXED_USER_HOME": tmp, "BRUK_HOME": os.path.join(tmp, "home")},
         )
         try:
             out, err = proc.communicate(timeout=timeout)
-            return proc.returncode, out, err
+            return proc.returncode, out, err.decode("utf-8", errors="replace")
         except subprocess.TimeoutExpired:
-            return None, "", ""
+            return None, b"", ""
         finally:
             # Stopping the check, or the wait running out, stops what the binary started too.
             if proc.returncode is None:
@@ -88,13 +90,14 @@ def main(argv: list[str]) -> int:
     # As a cancelled job does, stopping the check runs the cleanup that stops the binary.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
 
-    status, out, err = run(binary, timeout)
+    status, notices, err = run(binary, "license", timeout)
     if status is None:
         return fail(
             f"{binary} license was still running after {wait}s: it started the app instead of printing the licenses"
         )
     if status != 0:
         return fail(f"{binary} license exited with {status}", err)
+    out = notices.decode("utf-8")
     if FONTS_HEADING not in out:
         return fail(f"{binary} license doesn't print the Atkinson Hyperlegible fonts' license", err)
     if NO_CRATES in out:
@@ -114,7 +117,25 @@ def main(argv: list[str]) -> int:
         listed = re.search(rf"(?<![\w-]){re.escape(crate)} \d", out)
         if listed and words not in out:
             return fail(f"{binary} license lists {crate} but doesn't print {what}", err)
-    print(f"{binary} prints the licenses of what it ships")
+    status, sbom, err = run(binary, "sbom", timeout)
+    if status is None:
+        return fail(f"{binary} sbom was still running after {wait}s")
+    if status != 0:
+        return fail(f"{binary} sbom exited with {status}", err)
+    try:
+        bom = json.loads(sbom)
+        if bom["bomFormat"] != "CycloneDX" or not bom["specVersion"]:
+            return fail(f"{binary} sbom didn't print a CycloneDX document", err)
+        if not any(c["name"] == "nsh-macos-app" for c in bom["components"]):
+            return fail(f"{binary} sbom doesn't list nsh-macos-app", err)
+        version = os.environ.get("RELEASE_VERSION")
+        if version and bom["metadata"]["component"]["version"] != version:
+            return fail(f"{binary} sbom doesn't identify release {version}", err)
+    except (ValueError, KeyError, TypeError) as error:
+        return fail(f"{binary} sbom printed invalid CycloneDX JSON ({error})", err)
+    if destination := os.environ.get("BRUK_RELEASE_SBOM"):
+        Path(destination).write_bytes(sbom)
+    print(f"{binary} prints the licenses of what it ships and its CycloneDX SBOM")
     return 0
 
 

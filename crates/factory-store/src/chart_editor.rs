@@ -287,51 +287,22 @@ pub(crate) fn choose_export(
     title: &str,
     report: impl FnOnce(String) + 'static,
 ) {
-    use nsh_core::file_dialog::{FileFilter, SaveDialog};
-    let answer = pick_save_path(
-        SaveDialog::new()
-            .title(title)
-            .file_name(name)
-            .filter(FileFilter::new("JSON", ["json"]))
-            .button_label("Export"),
-    );
-    // The inspector menu unmounts as soon as Export is chosen.
-    Owner::detached().run(|| {
-        spawn(async move {
-            let path = match answer.await {
-                Ok(Some(path)) => path,
-                Ok(None) => return,
-                Err(err) => return report(format!("Cannot choose an export file. {err}")),
-            };
-            crate::jobs::run_in_background(
-                "exporting workflow JSON",
-                move || write_export(&path, &value),
-                move |result| {
-                    report(match crate::jobs::flatten_worker_result(result) {
-                        Ok(()) => "Exported workflow JSON".to_owned(),
-                        Err(err) => format!("Cannot export workflow. {err}"),
-                    })
-                },
-            );
-        })
-    });
-}
-
-fn write_export(path: &std::path::Path, value: &serde_json::Value) -> std::io::Result<()> {
     use std::io::Write;
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    {
-        return Err(std::io::Error::other("Choose a .json file"));
-    }
-    // Replace the chosen file atomically, without following a link or exposing
-    // a partial definition. NamedTempFile is private to the user on macOS.
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    writeln!(file)?;
-    file.persist(path)?;
-    Ok(())
+
+    crate::export_json_file(
+        title,
+        name,
+        move |file| {
+            serde_json::to_writer_pretty(&mut *file, &value)?;
+            writeln!(file)
+        },
+        move |result| {
+            report(match result {
+                Ok(()) => "Exported workflow JSON".to_owned(),
+                Err(err) => format!("Cannot export workflow. {err}"),
+            })
+        },
+    );
 }
 
 pub fn edit(f: impl FnOnce(&mut Editor) -> Result<(), Diagnostic>) {

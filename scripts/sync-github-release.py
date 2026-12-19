@@ -30,7 +30,7 @@ FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 VERSIONED_ASSET_PATTERNS = (
-    re.compile(r"^Bruk-v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?-macos-arm64\.dmg(?:\.sha256)?$"),
+    re.compile(r"^Bruk-v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?-macos-arm64\.(?:dmg|cdx\.json)(?:\.sha256)?$"),
     re.compile(r"^Bruk-[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?-macos-aarch64\.tar\.gz(?:\.sha256)?$"),
 )
 
@@ -296,6 +296,8 @@ def expected_required_assets(tag: str, version: str) -> set[str]:
     return {
         f"Bruk-{tag}-macos-arm64.dmg",
         f"Bruk-{tag}-macos-arm64.dmg.sha256",
+        f"Bruk-{tag}-macos-arm64.cdx.json",
+        f"Bruk-{tag}-macos-arm64.cdx.json.sha256",
         f"Bruk-{version}-macos-aarch64.tar.gz",
         f"Bruk-{version}-macos-aarch64.tar.gz.sha256",
         "latest.json",

@@ -216,6 +216,8 @@ class HelperTests(TempDirTestCase):
             {
                 "Bruk-v1.2.3-macos-arm64.dmg",
                 "Bruk-v1.2.3-macos-arm64.dmg.sha256",
+                "Bruk-v1.2.3-macos-arm64.cdx.json",
+                "Bruk-v1.2.3-macos-arm64.cdx.json.sha256",
                 "Bruk-1.2.3-macos-aarch64.tar.gz",
                 "Bruk-1.2.3-macos-aarch64.tar.gz.sha256",
                 "latest.json",
@@ -362,9 +364,20 @@ class DraftStalenessTests(TempDirTestCase):
         self.assert_stale([draft], "missing required asset(s) (latest.json.sig)")
 
     def test_an_asset_from_an_older_version_rebuilds(self) -> None:
-        draft = self.draft()
-        draft["assets"].append({"name": "Bruk-v0.1.9-macos-arm64.dmg", "state": "uploaded"})
-        self.assert_stale([draft], "stale versioned asset(s) (Bruk-v0.1.9-macos-arm64.dmg)")
+        for suffix in ("dmg", "cdx.json", "cdx.json.sha256"):
+            with self.subTest(suffix=suffix):
+                draft = self.draft()
+                name = f"Bruk-v0.1.9-macos-arm64.{suffix}"
+                draft["assets"].append({"name": name, "state": "uploaded"})
+                self.assert_stale([draft], f"stale versioned asset(s) ({name})")
+
+    def test_a_draft_without_the_sbom_or_its_checksum_rebuilds(self) -> None:
+        for suffix in ("cdx.json", "cdx.json.sha256"):
+            with self.subTest(suffix=suffix):
+                draft = self.draft()
+                name = f"Bruk-{self.TAG}-macos-arm64.{suffix}"
+                draft["assets"] = [a for a in draft["assets"] if a["name"] != name]
+                self.assert_stale([draft], f"missing required asset(s) ({name})")
 
     def test_a_target_that_is_not_a_commit_sha_rebuilds(self) -> None:
         self.assert_stale([self.draft(target_commitish="main")], "is not a pinned commit SHA")

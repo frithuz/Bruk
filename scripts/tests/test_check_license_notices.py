@@ -46,6 +46,9 @@ Embedded in two-face 1.2.3
 Covers Rust syntax
 """
 
+SBOM = """{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"version":"1.2.3"}},
+           "components":[{"name":"nsh-macos-app","version":"1.2.3"}]}"""
+
 
 class CheckLicenseNoticesTests(TempDirTestCase):
     def fake_binary(self, body: str) -> Path:
@@ -56,10 +59,12 @@ class CheckLicenseNoticesTests(TempDirTestCase):
         path.chmod(0o755)
         return path
 
-    def printing(self, notices: str, status: int = 0) -> Path:
-        """A binary that prints `notices` when started as `<binary> license`."""
+    def printing(self, notices: str, status: int = 0, sbom: str = SBOM) -> Path:
+        """A binary that prints its notices or SBOM on request."""
         (self.tmp / "notices.txt").write_text(notices, encoding="utf-8")
+        (self.tmp / "sbom.json").write_text(sbom, encoding="utf-8")
         return self.fake_binary(
+            f'if [ "$1" = sbom ] && [ $# -eq 1 ]; then cat "{self.tmp / "sbom.json"}"; exit; fi\n'
             '[ "$1" = license ] && [ $# -eq 1 ] || exit 3\n'
             f'cat "{self.tmp / "notices.txt"}"\n'
             f"exit {status}\n"
@@ -69,15 +74,34 @@ class CheckLicenseNoticesTests(TempDirTestCase):
         return subprocess.run(
             [sys.executable, str(SCRIPTS_DIR / "check-license-notices.py"), str(binary), wait_seconds],
             cwd=self.tmp,
+            env={
+                **os.environ,
+                "RELEASE_VERSION": "1.2.3",
+                "BRUK_RELEASE_SBOM": str(self.tmp / "release.cdx.json"),
+            },
             capture_output=True,
             text=True,
             check=False,
         )
 
     def test_passes_when_the_binary_prints_the_licenses_of_the_crates_nsh_built_it_from(self) -> None:
-        proc = self.check(self.printing(NOTICES.format(crates="nsh-macos-app 1.2.3, serde 4.5.6")))
+        sbom = SBOM + "\r\n"
+        proc = self.check(self.printing(NOTICES.format(crates="nsh-macos-app 1.2.3, serde 4.5.6"), sbom=sbom))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("prints the licenses of what it ships", proc.stdout)
+        self.assertEqual((self.tmp / "release.cdx.json").read_bytes(), sbom.encode("utf-8"))
+
+    def test_rejects_malformed_sboms_and_the_wrong_build(self) -> None:
+        for sbom, error in [
+            ("log line\n" + SBOM, "invalid CycloneDX JSON"),
+            (SBOM.replace("nsh-macos-app", "factory-desktop"), "doesn't list nsh-macos-app"),
+            (SBOM.replace("1.2.3", "0.0.0"), "doesn't identify release 1.2.3"),
+        ]:
+            with self.subTest(error=error):
+                proc = self.check(self.printing(NOTICES.format(crates="nsh-macos-app 1.2.3"), sbom=sbom))
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(error, proc.stderr)
+                self.assertFalse((self.tmp / "release.cdx.json").exists())
 
     def test_passes_with_what_the_crates_on_the_list_need(self) -> None:
         notices = NOTICES.format(crates="nsh-macos-app 1.2.3, two-face 4.5.6")
@@ -167,6 +191,7 @@ class CheckLicenseNoticesTests(TempDirTestCase):
         )
         binary = self.fake_binary(
             f'printf "%s" "$BRUK_HOME" > "{seen}"\n'
+            f'if [ "$1" = sbom ]; then echo \'{SBOM}\'; exit; fi\n'
             f'cat "{self.tmp / "notices.txt"}"\n'
         )
         proc = self.check(binary)

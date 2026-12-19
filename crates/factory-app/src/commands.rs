@@ -103,6 +103,8 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
         BuiltinCommand::new("licenses", "Licenses…", crate::ui::licenses::open_licenses).keywords(
             &[
                 "acknowledgements",
+                "sbom",
+                "software bill of materials",
                 "notices",
                 "open source",
                 "third-party",

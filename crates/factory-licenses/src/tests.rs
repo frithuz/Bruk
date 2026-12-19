@@ -749,13 +749,109 @@ fn run_with(args: &[&str]) -> (Option<i32>, String, String) {
 }
 
 #[test]
-fn the_app_starts_unless_asked_for_the_licenses() {
+fn the_app_starts_unless_asked_for_the_licenses_or_sbom() {
     assert_eq!(run_with(&[]), (None, String::new(), String::new()));
     assert_eq!(
         run_with(&["--bruk-mcp-relay", "/tmp/bruk-1/1.sock"]),
         (None, String::new(), String::new())
     );
     assert_eq!(run_with(&["licenses"]).0, None);
+}
+
+#[test]
+fn sbom_prints_only_the_embedded_json_or_fails_on_stderr() {
+    let (code, out, err) = run_with(&["sbom"]);
+    if missing_crates().is_some() || std_library().is_err() {
+        assert_eq!(code, Some(1));
+        assert!(out.is_empty());
+        assert!(err.contains(sbom().unwrap_err()));
+        return;
+    }
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.is_empty());
+    assert_eq!(out, sbom().unwrap());
+    assert!(out.ends_with('\n'));
+    assert!(!out.contains(env!("CARGO_MANIFEST_DIR")));
+    assert!(!out.contains("file://"));
+    let bom: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(bom["bomFormat"], "CycloneDX");
+    assert_eq!(bom["specVersion"], "1.6");
+    let app = &bom["metadata"]["component"];
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../../nsh.json")).unwrap();
+    assert_eq!(app["name"], config["name"]);
+    assert_eq!(app["version"], config["version"]);
+    assert_eq!(app["type"], "application");
+
+    let components = bom["components"].as_array().unwrap();
+    let root = app["bom-ref"].as_str().unwrap();
+    let mut ids = BTreeSet::from([root]);
+    let mut packages = BTreeSet::new();
+    for component in components {
+        let id = component["bom-ref"].as_str().unwrap();
+        assert!(ids.insert(id), "repeated {id}");
+        if let Some(purl) = component["purl"].as_str() {
+            let name = component["name"].as_str().unwrap();
+            let version = component["version"].as_str().unwrap();
+            assert_eq!(
+                purl,
+                format!("pkg:cargo/{name}@{}", version.replace('+', "%2B"))
+            );
+            let hash = &component["hashes"][0];
+            assert_eq!(hash["alg"], "SHA-256");
+            assert_eq!(hash["content"].as_str().unwrap().len(), 64);
+            assert!(packages.insert((name, version)));
+            assert!(!component["licenses"].as_array().unwrap().is_empty());
+        }
+    }
+    assert_eq!(packages.len(), crate_count());
+    for krate in crate_licenses()
+        .iter()
+        .flat_map(|g| g.texts)
+        .flat_map(|t| t.used_by)
+    {
+        assert!(packages.contains(&(krate.name, krate.version)), "{krate}");
+    }
+    for family in FONTS.families {
+        assert!(components.iter().any(|c| c["name"] == *family));
+    }
+    let mut referenced = BTreeSet::from([root]);
+    for edge in bom["dependencies"].as_array().unwrap() {
+        let parent = edge["ref"].as_str().unwrap();
+        assert!(ids.contains(parent));
+        for child in edge["dependsOn"].as_array().unwrap() {
+            let child = child.as_str().unwrap();
+            assert_ne!(parent, child);
+            referenced.insert(child);
+        }
+    }
+    assert_eq!(ids, referenced);
+}
+
+#[test]
+fn sbom_handles_help_invalid_arguments_and_closed_pipes() {
+    for flag in ["-h", "--help"] {
+        let (code, out, err) = run_with(&["sbom", flag]);
+        assert_eq!(code, Some(0));
+        assert!(out.starts_with("usage: Bruk sbom\n"));
+        assert!(out.contains("CycloneDX JSON"));
+        assert!(err.is_empty());
+    }
+    let (code, out, err) = run_with(&["sbom", "extra"]);
+    assert_eq!(code, Some(2));
+    assert!(out.is_empty());
+    assert!(err.starts_with("usage: Bruk sbom\n"));
+    if sbom().is_ok() {
+        let mut err = Vec::new();
+        let code = run(
+            &OsString::from("Bruk"),
+            os(&["sbom"]),
+            &mut Failing(io::ErrorKind::BrokenPipe),
+            &mut err,
+        );
+        assert_eq!(code, Some(0));
+        assert!(err.is_empty());
+    }
 }
 
 #[test]
