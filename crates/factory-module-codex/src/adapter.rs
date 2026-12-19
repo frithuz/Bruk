@@ -66,6 +66,16 @@ impl AcpAdapter for CodexAdapter {
         codex::refine_permission(raw, request)
     }
 
+    fn refine_mcp_approval(&self, _raw: &Value, request: &mut PermissionRequest) {
+        if request.mcp_server.is_some() && request.tool_name.is_some() {
+            request.mcp_arguments = request
+                .raw_input
+                .as_ref()
+                .and_then(|v| v.get("arguments"))
+                .cloned();
+        }
+    }
+
     // Bruk's own MCP server goes in `CODEX_CONFIG` (see `home`), where it can be told not to ask.
     fn bruk_mcp_server_over_acp(&self) -> bool {
         false

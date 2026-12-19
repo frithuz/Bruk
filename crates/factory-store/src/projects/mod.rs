@@ -298,6 +298,7 @@ impl AppStateMut<'_> {
                     }
                     self.core.factory = FactoryState::with_projects(vec![project]);
                     self.core.using_sample_projects = false;
+                    self.settings.demo_mcp = crate::ProjectMcpView::for_demo(self.core);
                     self.shell.expanded_projects.clear();
                 } else {
                     self.core.factory.insert_project(project);

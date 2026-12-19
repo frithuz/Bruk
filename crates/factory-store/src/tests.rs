@@ -103,6 +103,7 @@ fn question(network_host: Option<&str>, command: Option<&str>, escapes: bool) ->
         agent: "Codex".to_owned(),
         tool_call_id: "t1".to_owned(),
         title: "Run a command".to_owned(),
+        mcp_arguments: None,
         kind: factory_module_api::agent::ToolKind::Execute,
         network_host: network_host.map(str::to_owned),
         command: command.map(str::to_owned),

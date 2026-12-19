@@ -188,6 +188,9 @@ pub struct ProjectSettings {
     /// How workspace-write steps and chats answer network requests and sandbox escapes.
     #[serde(default)]
     pub sandbox_network: SandboxNetworkPolicy,
+    /// Reviewed server definitions and tool effects, stored outside the checkout.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chat_mcp_trust: crate::mcp::ChatMcpTrust,
     pub preferred_runner: String,
 
     next_env_id: u64,
@@ -317,6 +320,7 @@ impl ProjectSettings {
             step_timeout_minutes: DEFAULT_STEP_TIMEOUT_MINUTES,
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
             sandbox_network: SandboxNetworkPolicy::default(),
+            chat_mcp_trust: BTreeMap::new(),
             preferred_runner: "Any available machine".to_owned(),
 
             next_env_id: 1,
@@ -456,6 +460,7 @@ impl ProjectSettings {
             step_timeout_minutes: 15,
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
             sandbox_network: SandboxNetworkPolicy::default(),
+            chat_mcp_trust: BTreeMap::new(),
             preferred_runner: "Auto".to_owned(),
 
             next_env_id: 5,

@@ -26,6 +26,8 @@ use crate::workflows_overview::{Workflows, workflows};
 #[derive(Clone, Default)]
 pub(crate) struct ProjectSettingsState {
     pub(crate) project_settings: BTreeMap<String, ProjectSettings>,
+    /// Sample servers and edits are confined to the settings UI, never available to a chat or run.
+    pub(crate) demo_mcp: Option<crate::ProjectMcpView>,
     /// Never save in-memory defaults over a row this launch couldn't read.
     pub(crate) unreadable_settings: BTreeSet<factory_types::ProjectId>,
     pub(crate) project_settings_tab: ProjectSettingsTab,

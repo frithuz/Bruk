@@ -1415,8 +1415,9 @@ fn transcript(
                 id: prompt.id.clone(),
                 question: prompt.question(),
                 target: prompt
-                    .command
+                    .mcp_arguments
                     .clone()
+                    .or_else(|| prompt.command.clone())
                     .or_else(|| prompt.network_host.clone())
                     .unwrap_or_else(|| prompt.title.clone()),
                 is_network: prompt.network_host.is_some() && !prompt.escapes_sandbox,
@@ -3730,7 +3731,7 @@ struct PromptShown {
     chat_id: String,
     id: String,
     question: String,
-    /// The command to run, or the host to reach.
+    /// The proposed MCP arguments, command to run or host to reach.
     target: String,
     is_network: bool,
     warning: Option<String>,
@@ -3738,7 +3739,7 @@ struct PromptShown {
     wait: String,
 }
 
-/// A question the running turn waits on (a host to reach, a command to run outside the sandbox),
+/// A question the running turn waits on (an MCP change, network access or a sandbox escape),
 /// with Allow Once and Deny. Nothing here allows it for longer. What it says changes in place, so
 /// its buttons stay as the chat changes around it.
 fn permission_prompt_card(prompt: ReadSignal<PromptShown>) -> impl IntoElement {

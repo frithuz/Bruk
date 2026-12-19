@@ -35,6 +35,7 @@ impl Fixture {
             secret_resolver: None,
             secrets_cache: None,
             agent_modules: self.modules(),
+            chat_mcp_trust: Default::default(),
             mcp_left_out: Vec::new(),
             sandbox_network: SandboxNetworkPolicy::default(),
             subagents: SubagentSettings::default(),

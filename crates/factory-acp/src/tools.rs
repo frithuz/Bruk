@@ -375,15 +375,18 @@ pub mod claude {
         if request.network_host.is_some() {
             return request;
         }
-        let name = raw
-            .pointer("/toolCall/_meta/claudeCode/toolName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
-        match name {
+        match tool_name(raw) {
             Some(name) => request.with_tool_name(name),
             None => request,
         }
+    }
+
+    /// Claude's explicit tool identity, independent of the shape of its arguments.
+    pub fn tool_name(raw: &Value) -> Option<&str> {
+        raw.pointer("/toolCall/_meta/claudeCode/toolName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
     }
 
     /// What Claude can't be held to: allow rules whose brackets Bruk can't check. Everything else

@@ -176,6 +176,7 @@ impl Fixture {
                 ModuleHostSlot::running(Arc::clone(&self.host)),
                 [provider],
             ),
+            chat_mcp_trust: Default::default(),
             mcp_left_out: Vec::new(),
             sandbox_network: SandboxNetworkPolicy::default(),
             subagents: SubagentSettings::default(),
@@ -856,6 +857,9 @@ fn a_reopened_chat_keeps_its_model_effort_and_mode_on_each_agent() {
 }
 
 // ---- MCP servers ------------------------------------------------------------------------------
+
+#[path = "agent_modules/read_only_mcp.rs"]
+mod read_only_mcp;
 
 /// How `agent` tells Bruk the project's `docs` server failed to start, on a session's first
 /// turn: Claude with a notice, Codex with a failed `mcp__docs__startup` tool call, and Antigravity

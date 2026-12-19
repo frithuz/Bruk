@@ -194,6 +194,10 @@ pub struct SessionStartRequest {
     pub config_overrides: SettingsMap,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Every project MCP call must wait for a fresh host decision, including
+    /// after resume. Never let repository settings preapprove these calls.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_mcp_approval: bool,
     /// Bruk's own MCP server ([`BRUK_MCP_SERVER`]), when Bruk gives the session tools of its own:
     /// a stdio helper the agent starts, with the session's token in its environment
     /// ([`BRUK_MCP_TOKEN_ENV`]). Give it to the agent the way it takes it, on every open
@@ -251,6 +255,7 @@ impl SessionStartRequest {
             reasoning_effort: None,
             config_overrides: SettingsMap::new(),
             mcp_servers: Vec::new(),
+            require_mcp_approval: false,
             bruk_mcp_server: None,
             workflow_conversation: false,
             tool_policy: ToolPolicy::default(),

@@ -493,6 +493,121 @@ fn appearance_font_preferences_default_to_atkinson_and_persist_user_overrides() 
 }
 
 #[test]
+fn demo_mcp_servers_show_reviewed_tools_local_startup_and_environment() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("api-gateway · Issues & intake").unwrap();
+    app.press("id:ps-tab-mcp-servers").unwrap();
+    app.wait_for("Demo Mode · Sample configuration").unwrap();
+    assert!(!app.screen().matches("id:ps-mcp-open-file").unwrap());
+    assert!(app.screen().shows("Trusted for read-only chats"));
+    assert!(app.screen().shows("Off in read-only chats"));
+    app.press("id:ps-mcp-review-issues").unwrap();
+    use nsh_core::Checked::{False, True};
+    let checked = |app: &App, id: &str| {
+        app.screen()
+            .accessibility_state(id)
+            .unwrap()
+            .checked
+            .unwrap()
+    };
+    app.wait_for("id:ps-mcp-reads-issues-get_issue").unwrap();
+    assert_eq!(checked(&app, "id:ps-mcp-reads-issues-get_issue"), True);
+    assert_eq!(checked(&app, "id:ps-mcp-reads-issues-search_issues"), False);
+    assert_eq!(checked(&app, "id:ps-mcp-changes-issues-create_issue"), True);
+    assert_eq!(checked(&app, "id:ps-mcp-changes-issues-add_comment"), False);
+    let update = "id:ps-mcp-auto-issues-project/planning-update_issue";
+    let create = "id:ps-mcp-auto-issues-project/planning-create_issue";
+    assert_eq!(checked(&app, update), False);
+    app.press(update).unwrap();
+    assert_eq!(checked(&app, update), True);
+    assert_eq!(checked(&app, create), False);
+    app.press("id:ps-mcp-changes-issues-update_issue").unwrap();
+    app.wait_for_gone(update, WAIT).unwrap();
+    app.press("id:ps-mcp-changes-issues-update_issue").unwrap();
+    app.wait_for(update).unwrap();
+    assert_eq!(checked(&app, update), False);
+    for (group, tool) in [("reads", "search_issues"), ("changes", "add_comment")] {
+        let toggle = format!("id:ps-mcp-{group}-all-issues");
+        let row = format!("id:ps-mcp-{group}-issues-{tool}");
+        app.press(&toggle).unwrap();
+        assert_eq!(checked(&app, &row), True);
+        assert_eq!(checked(&app, &toggle), True);
+        app.press(&toggle).unwrap();
+        assert_eq!(checked(&app, &row), False);
+        assert_eq!(checked(&app, &toggle), False);
+    }
+    app.press("id:ps-mcp-changes-issues-add_comment").unwrap();
+    app.press("id:ps-mcp-move-issues-add_comment").unwrap();
+    app.wait_for("id:ps-mcp-reads-issues-add_comment").unwrap();
+    assert_eq!(checked(&app, "id:ps-mcp-reads-issues-add_comment"), False);
+    assert!(
+        !app.screen()
+            .matches("id:ps-mcp-changes-issues-add_comment")
+            .unwrap()
+    );
+    app.wait_for("Saving with no tools selected will stop trusting this server.")
+        .unwrap();
+    app.press("id:ps-mcp-save-issues").unwrap();
+    app.wait_for_gone("Trusted for read-only chats", WAIT)
+        .unwrap();
+
+    app.press("id:ps-mcp-review-project-docs").unwrap();
+    app.wait_for("Trust command and save").unwrap();
+    app.press("id:ps-mcp-reads-project-docs-search_docs")
+        .unwrap();
+    app.press("id:ps-mcp-save-project-docs").unwrap();
+    app.wait_for("id:ps-mcp-revoke-project-docs").unwrap();
+    app.press("id:ps-tab-environment").unwrap();
+    app.wait_for("id:ps-mcp-needed-row-ISSUES_TOKEN").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:ps-mcp-needed-row-LOG_LEVEL")
+            .unwrap()
+    );
+    app.press("id:ps-tab-mcp-servers").unwrap();
+    app.wait_for("id:ps-mcp-revoke-project-docs").unwrap();
+    assert!(!app.screen().matches("id:ps-mcp-revoke-issues").unwrap());
+}
+
+#[test]
+fn demo_mcp_examples_leave_registered_projects_and_their_files_alone() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("widget");
+    std::fs::create_dir(&repo).unwrap();
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("widget", &repo, "main", "").unwrap();
+    let before = db.load_project_settings(project.id).unwrap();
+    {
+        let mut app = start_with_demo_db(db_path.clone());
+        app.press_key("mod+shift+,").unwrap();
+        app.wait_for("widget · Issues & intake").unwrap();
+        app.press("id:ps-tab-mcp-servers").unwrap();
+        app.wait_for("id:ps-mcp-revoke-issues").unwrap();
+        app.press("id:ps-mcp-revoke-issues").unwrap();
+        app.wait_for_gone("Trusted for read-only chats", WAIT)
+            .unwrap();
+    }
+    assert_eq!(db.load_project_settings(project.id).unwrap(), before);
+    assert!(!repo.join(".agents/mcp_config.json").exists());
+    assert!(!repo.join(".mcp.json").exists());
+    std::fs::write(
+        repo.join(".mcp.json"),
+        r#"{"mcpServers":{"wiki":{"url":"https://wiki.example/mcp"}}}"#,
+    )
+    .unwrap();
+    let mut app = start_with_demo_db(db_path);
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("widget · Issues & intake").unwrap();
+    app.press("id:ps-tab-mcp-servers").unwrap();
+    app.wait_for("id:ps-mcp-review-wiki").unwrap();
+    assert!(app.screen().matches("id:ps-mcp-open-file").unwrap());
+    assert!(!app.screen().matches("id:ps-mcp-review-issues").unwrap());
+}
+
+#[test]
 fn project_mcp_servers_come_from_the_repository_file_without_approval() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -545,11 +660,130 @@ fn project_mcp_servers_come_from_the_repository_file_without_approval() {
             .any(|t| t.contains("sk-written-out"))
     );
     assert!(app.screen().shows("Needs DOCS_TOKEN"));
-    // Nothing to approve, no servers of Bruk's own to add, and no error to show.
+    // The repository still defines the servers. Trust is separate and local to this project.
     assert!(!app.screen().matches("id:ps-mcp-approve").unwrap());
     assert!(!app.screen().matches("id:mcp-add-server").unwrap());
     assert!(!app.screen().matches("id:ps-mcp-file-error").unwrap());
     assert!(!app.screen().matches("id:ps-mcp-server-error").unwrap());
+
+    app.press("id:ps-mcp-review-docs").unwrap();
+    app.wait_for("Connect and list tools").unwrap();
+    app.press("id:ps-mcp-list-docs").unwrap();
+    app.wait_for("Set DOCS_TOKEN in Project Settings › Environment before loading tools.")
+        .unwrap();
+    assert!(!app.screen().matches("id:ps-mcp-save-docs").unwrap());
+}
+
+#[test]
+fn local_mcp_discovery_waits_for_consent_and_saves_only_selected_tools() {
+    use factory_config::mcp::ChatToolEffect;
+    use nsh_core::Checked::{False, True};
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("helpdesk");
+    std::fs::create_dir(&repo).unwrap();
+    let agents = repo.join(".agents/bruk/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(agents.join("planning.md"), "---\nname: Planning\nsandbox: read_only\ntools:\n  allow: [mcp__tracker__get_issue, mcp__tracker__create_issue]\n---\nPlan the work.").unwrap();
+    std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"tracker":{"command":"/usr/bin/env","args":["python3","server.py"], "env":{"TEAM":"${TEAM:-example}"}}}}"#).unwrap();
+    std::fs::write(repo.join("server.py"),r#"
+import json, os, sys
+log = open('requests', 'a', buffering=1)
+assert os.environ['TEAM'] == 'example'
+for line in sys.stdin:
+    r = json.loads(line)
+    print(r['method'],file=log)
+    if 'id' not in r:
+        continue
+    if r['method'] == 'initialize':
+        result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}}
+    elif r['method'] == 'tools/list' and 'cursor' not in r['params']:
+        result = {'tools': [{'name':'get_issue','annotations':{'readOnlyHint':True}}], 'nextCursor':'second'}
+    elif r['method'] == 'tools/list' and r['params']['cursor'] == 'second':
+        result = {'tools': [{'name':'create_issue','annotations':{'readOnlyHint':False}}, {'name':'mystery'}]}
+    else:
+        raise AssertionError(r['method'])
+    print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
+"#).unwrap();
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("helpdesk", &repo, "main", "").unwrap();
+    let mut app = start_with_db(db_path);
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("helpdesk · Issues & intake").unwrap();
+    app.press("id:ps-tab-mcp-servers").unwrap();
+    app.wait_for("id:ps-mcp-review-tracker").unwrap();
+    app.press("id:ps-mcp-review-tracker").unwrap();
+    app.wait_for("Start and list tools").unwrap();
+    assert!(!repo.join("requests").exists());
+    app.press("id:ps-mcp-list-tracker").unwrap();
+    let read = "id:ps-mcp-reads-tracker-get_issue";
+    let write = "id:ps-mcp-changes-tracker-create_issue";
+    let other = "id:ps-mcp-changes-tracker-mystery";
+    app.wait_for(read).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("requests")).unwrap(),
+        "initialize\nnotifications/initialized\ntools/list\ntools/list\n"
+    );
+    for row in [read, write, other] {
+        assert_eq!(
+            app.screen().accessibility_state(row).unwrap().checked,
+            Some(False)
+        );
+    }
+    app.press(read).unwrap();
+    let exception = "id:ps-mcp-auto-tracker-project/planning-create_issue";
+    assert!(!app.screen().matches(exception).unwrap());
+    app.press(write).unwrap();
+    app.wait_for(exception).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(exception).unwrap().checked,
+        Some(False)
+    );
+    app.press(exception).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(read).unwrap().checked,
+        Some(True)
+    );
+    app.press("id:ps-mcp-save-tracker").unwrap();
+    app.wait_for("Trusted for read-only chats").unwrap();
+    let saved_trust = || {
+        db.load_project_settings(project.id)
+            .unwrap()
+            .unwrap()
+            .chat_mcp_trust
+    };
+    let trust = saved_trust();
+    assert_eq!(
+        trust["tracker"].effect("get_issue"),
+        Some(ChatToolEffect::ReadOnly)
+    );
+    assert_eq!(
+        trust["tracker"].effect("create_issue"),
+        Some(ChatToolEffect::Mutation)
+    );
+    assert_eq!(trust["tracker"].effect("mystery"), None);
+    assert_eq!(trust["tracker"].agent_write_count(), 1);
+    app.wait_for("Saved agent exceptions · 1").unwrap();
+    app.press("id:ps-mcp-review-tracker").unwrap();
+    app.wait_for(read).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(exception).unwrap().checked,
+        Some(True)
+    );
+    app.press(exception).unwrap();
+    app.press("id:ps-mcp-save-tracker").unwrap();
+    app.wait_for_gone(exception, WAIT).unwrap();
+    assert_eq!(saved_trust()["tracker"].agent_write_count(), 0);
+    app.press("id:ps-mcp-review-tracker").unwrap();
+    app.wait_for(read).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(read).unwrap().checked,
+        Some(True)
+    );
+    app.press("id:ps-mcp-revoke-tracker").unwrap();
+    app.wait_for_gone("Trusted for read-only chats", WAIT)
+        .unwrap();
+    assert!(saved_trust().is_empty());
 }
 
 #[test]

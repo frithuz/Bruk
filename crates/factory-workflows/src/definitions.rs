@@ -27,7 +27,7 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use thiserror::Error;
 
-use factory_config::mcp::ProjectMcpState;
+use factory_config::mcp::{ChatMcpAgent, ProjectMcpState, fingerprint};
 use factory_module_api::{
     ModuleId,
     agent::{BRUK_MCP_SERVER, ToolPolicy},
@@ -551,7 +551,7 @@ impl AgentDef {
 }
 
 /// Fully resolved agent produced after applying any additive `extends` inheritance chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedAgent {
     pub id: String,
     pub canonical_id: String,
@@ -2218,6 +2218,32 @@ impl BrukCatalog {
             resolved.model = binding.model.clone();
         }
         Ok(resolved)
+    }
+
+    /// Use the same identity for the local tool review and the selected chat agent.
+    /// Include inherited instructions and attached skills so a changed definition
+    /// falls back to asking. Never store their contents in project settings.
+    pub fn chat_mcp_agent(&self, agent: &ResolvedAgent) -> Option<ChatMcpAgent> {
+        if !agent
+            .tools
+            .allow
+            .iter()
+            .any(|rule| rule.trim().starts_with("mcp__"))
+        {
+            return None;
+        }
+        let skills = agent
+            .skills
+            .iter()
+            .map(|id| self.resolve_skill(id))
+            .collect::<Option<Vec<_>>>()?;
+        Some(ChatMcpAgent {
+            canonical_id: agent.canonical_id.clone(),
+            name: agent.name.clone(),
+            definition: fingerprint(&serde_json::to_vec(&(agent, skills)).ok()?),
+            servers: agent.mcp.clone(),
+            tools: ToolPolicy::from(&agent.tools),
+        })
     }
 
     /// Freeze the routing defaults, including the absence of a named model.

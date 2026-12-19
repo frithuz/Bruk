@@ -264,6 +264,7 @@ impl AgentProvider for AntigravityAgent {
             .with_session_load(true)
             .with_cancel(true)
             .with_context_window(true)
+            .with_mcp_tool_approval(true)
             .with_mcp_stdio(true)
             .with_mcp_http(true)
             .with_mcp_sse(false)

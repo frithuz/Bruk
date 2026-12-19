@@ -322,6 +322,11 @@ pub trait AcpAdapter: Send + Sync {
         request
     }
 
+    /// In a read-only chat, identify the pending MCP call and supply its exact arguments
+    /// for review. Called after [`Self::refine_permission`]. Without arguments the host
+    /// refuses even classified changes.
+    fn refine_mcp_approval(&self, _raw: &Value, _request: &mut PermissionRequest) {}
+
     /// A warning for a new session about what of its tool lists
     /// ([`SessionStartRequest::tool_policy`]) the agent can't be held to: what it does without
     /// asking, and rules Bruk can't check for it. [`crate::tools`] works it out for Claude, Codex

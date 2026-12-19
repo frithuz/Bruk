@@ -104,6 +104,18 @@ impl AcpAdapter for ClaudeAdapter {
         tools::claude::name_tool(raw, self.sandbox.refine_permission(request))
     }
 
+    fn refine_mcp_approval(&self, raw: &Value, request: &mut PermissionRequest) {
+        // An MCP target may itself be called `host`. Explicit MCP identity wins
+        // over the inferred SandboxNetworkAccess request in that case.
+        if let Some(name) = tools::claude::tool_name(raw)
+            && factory_module_api::agent::is_mcp_tool(name)
+        {
+            request.network_host = None;
+            request.tool_name = Some(name.to_owned());
+            request.mcp_arguments = request.raw_input.clone();
+        }
+    }
+
     // The tool lists are in Claude's settings (`session_options`), and the rest is refused by name.
     fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
         tools::claude::gaps(&request.tool_policy).warning(self.label())

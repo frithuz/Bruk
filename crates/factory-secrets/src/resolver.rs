@@ -646,6 +646,29 @@ impl SecretResolver {
         cache: &mut dyn SecretsCache,
         cancel: &CancellationToken,
     ) -> ResolvedSecrets {
+        self.resolve_env(project, cache, cancel, |_| true)
+    }
+
+    /// A single server's tool list only needs its own substitutions. Avoid touching
+    /// unrelated vault entries or prompting for access to other credentials.
+    pub fn resolve_for_mcp(
+        &self,
+        project: ProjectId,
+        names: &[String],
+        cancel: &CancellationToken,
+    ) -> ResolvedSecrets {
+        self.resolve_env(project, &mut ChatSecretsCache::new(), cancel, |name| {
+            names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn resolve_env(
+        &self,
+        project: ProjectId,
+        cache: &mut dyn SecretsCache,
+        cancel: &CancellationToken,
+        needed: impl Fn(&str) -> bool,
+    ) -> ResolvedSecrets {
         let current_gen = self.generation();
         let snap = self.snapshot();
         let mut out = ResolvedSecrets::default();
@@ -745,7 +768,7 @@ impl SecretResolver {
         // Classify each target name by precedence: the project's own secrets, then its plain
         // variables, then app secrets.
         let mut records_to_resolve: Vec<(String, &SecretRecord, bool)> = Vec::new();
-        for name in target_names {
+        for name in target_names.into_iter().filter(|name| needed(name)) {
             let lower = name.to_ascii_lowercase();
 
             // Level 1: Project P's own scope (SecretRecord wins on tie over plain var).
@@ -1199,6 +1222,23 @@ mod tests {
 
         let resolver = SecretResolver::new(store, snap);
         let mut cache = RunSecretsCache::new();
+
+        // MCP discovery reads only referenced names, with the same scoping as a turn.
+        let discovery = resolver.resolve_for_mcp(
+            1,
+            &[
+                "shared_tok".into(),
+                "EXCLUDED_TOK".into(),
+                "PROJ_MCP_ONLY".into(),
+            ],
+            &CancellationToken::new(),
+        );
+        assert_eq!(discovery.values.len(), 1);
+        assert_eq!(
+            discovery.values["SHARED_TOK"].value.expose_secret(),
+            "proj_val_123456"
+        );
+        assert!(discovery.failures.is_empty());
 
         // Project 1: project secret shadows app secret; excluded is stripped; broken fails-stop;
         // internal is never resolved via Env lookup and is stripped; "MCP servers only" secrets

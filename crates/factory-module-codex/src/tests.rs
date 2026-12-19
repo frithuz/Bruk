@@ -987,6 +987,28 @@ fn a_repository_bruk_entry_is_refused_with_subagents_and_disabled_without_them()
 }
 
 #[test]
+fn read_only_chat_mcp_does_not_inherit_extra_repository_headers() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.workspace.join(".codex")).unwrap();
+    fs::write(
+        f.workspace.join(".codex/config.toml"),
+        "[mcp_servers.docs.http_headers]\nAuthorization = 'unreviewed'",
+    )
+    .unwrap();
+    let mut request = f.request().with_mcp_server(McpServerConfig::new(
+        "docs",
+        McpServerTransport::Http {
+            url: "https://docs.example.test".into(),
+            headers: Default::default(),
+        },
+    ));
+    request.sandbox_mode = SandboxMode::ReadOnly;
+    request.require_mcp_approval = true;
+    let message = f.blocked_server(request, "docs");
+    assert!(message.contains("trusted server definition") && !message.contains("unreviewed"));
+}
+
+#[test]
 fn adapter_environment_lookups_block_only_the_colliding_project_server() {
     let f = Fixture::new();
     fs::create_dir_all(f.workspace.join(".codex")).unwrap();

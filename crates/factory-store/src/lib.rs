@@ -179,7 +179,8 @@ pub use manual_start::{
     manual_start_warning, set_manual_account,
 };
 pub use mcp::{
-    McpServerError, ProjectMcpView, apply_mcp_fix, open_project_mcp_file, project_mcp_view,
+    ListedTool, McpServerError, ProjectMcpView, apply_mcp_fix, chat_mcp_agents,
+    list_chat_mcp_tools, open_project_mcp_file, project_mcp_view, set_chat_mcp_trust,
 };
 pub use module_pages::{
     ModuleInfo, ModulePane, ModulesPage, PackageFailure, PackageStatus, RestartStatus,

@@ -230,6 +230,7 @@ fn every_event_reads_back_from_a_runs_history_as_it_came_but_a_diffs_contents() 
                 agent: "Claude's subagent Scout (scout-1)".to_owned(),
                 tool_call_id: "t1".to_owned(),
                 title: "Fetch the docs".to_owned(),
+                mcp_arguments: None,
                 kind: factory_module_api::agent::ToolKind::Fetch,
                 network_host: Some("docs.rs".to_owned()),
                 command: None,

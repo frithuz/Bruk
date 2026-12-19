@@ -70,6 +70,13 @@ impl EventRedactor {
         }
     }
 
+    pub(crate) fn arguments(&self, value: &serde_json::Value) -> String {
+        let mut value = value.clone();
+        self.redactor.redact_json_value(&mut value);
+        // Also redact object keys and fields reserved for serde tags in events.
+        self.text(&serde_json::to_string_pretty(&value).expect("JSON value"))
+    }
+
     fn json(&self, value: &mut Option<serde_json::Value>) {
         if let Some(value) = value {
             self.redactor.redact_json_value(value);

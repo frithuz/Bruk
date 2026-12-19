@@ -16,7 +16,10 @@ use std::{
 
 use factory_config::{
     SandboxNetworkPolicy, SandboxRequestAnswer,
-    mcp::{McpRuntimeFailure, ResolvedMcpSet, acp_session_servers},
+    mcp::{
+        ChatMcpAccess, ChatMcpAgent, ChatMcpExclusion, ChatMcpTrust, McpRuntimeFailure,
+        ResolvedMcpSet, acp_session_servers,
+    },
 };
 use factory_module_api::{
     AgentProviderId, CancelRegistration, CancelToken,
@@ -151,6 +154,10 @@ pub struct SessionRequest {
     pub config_overrides: SettingsMap,
     /// The step's or chat's servers, from [`resolve_mcp_servers`](factory_config::mcp::resolve_mcp_servers).
     pub mcp_servers: ResolvedMcpSet,
+    /// Present only for read-only chats. Inherited by their subagent sessions.
+    pub chat_mcp_trust: Option<ChatMcpTrust>,
+    /// Only the user's selected agent can use its reviewed write exceptions.
+    pub chat_mcp_agent: Option<ChatMcpAgent>,
     pub environment: SessionEnvironment,
     /// The run's redactor. Without one, the host builds one from the environment's secrets.
     pub redactor: Option<Arc<SecretRedactor>>,
@@ -392,6 +399,8 @@ impl SessionRequest {
             reasoning_effort: None,
             config_overrides: SettingsMap::new(),
             mcp_servers: ResolvedMcpSet::default(),
+            chat_mcp_trust: None,
+            chat_mcp_agent: None,
             environment: SessionEnvironment::new(),
             redactor: None,
             project_id: None,
@@ -552,6 +561,9 @@ impl SessionRequest {
     #[must_use]
     pub fn with_chat_id(mut self, chat_id: &str) -> Self {
         self.origin = format!(" chat_id={chat_id}");
+        if self.sandbox_mode == SandboxMode::ReadOnly {
+            self.chat_mcp_trust.get_or_insert_default();
+        }
         self
     }
 
@@ -1285,21 +1297,30 @@ impl HostCallbacks {
         }
         let prompt = {
             let state = lock(&self.state);
+            let mcp = policy::is_mcp_call(request);
+            let title = if mcp { subject } else { &request.title };
             PermissionPrompt {
                 id: id.clone(),
                 agent: self.agent_name.clone(),
                 tool_call_id: request.tool_call_id.clone(),
-                title: self.shown(&state.redactor.text(&request.title)),
+                title: self.shown(&state.redactor.text(title)),
+                mcp_arguments: request
+                    .mcp_arguments
+                    .as_ref()
+                    .filter(|_| mcp)
+                    .map(|args| self.shown(&state.redactor.arguments(args))),
                 kind: request.kind,
                 network_host: request
                     .network_host
                     .as_deref()
+                    .filter(|_| !mcp)
                     .map(|host| self.shown(&state.redactor.text(host))),
                 command: request
                     .command
                     .as_deref()
+                    .filter(|_| !mcp)
                     .map(|command| self.shown(&state.redactor.text(command))),
-                escapes_sandbox: request.escapes_sandbox,
+                escapes_sandbox: !mcp && request.escapes_sandbox,
                 working_dir: self.copy_paths.as_ref().map_or_else(
                     || self.policy.working_dir().to_path_buf(),
                     |paths| paths.shown.path(self.policy.working_dir()),
@@ -1340,6 +1361,9 @@ impl HostCallbacks {
             self.label
         );
         match settled {
+            PromptSettled::Allowed if prompt.mcp_arguments.is_some() && self.stops_asking() => {
+                PermissionDecision::Cancelled
+            }
             PromptSettled::Allowed => {
                 let (decision, reason) = policy::allow_once(request);
                 match reason {
@@ -2365,8 +2389,8 @@ impl ModuleHost {
     ///   the files the session's tool calls name (BRUK-131);
     /// - fills in the MCP servers' `${VAR}`s from the session's environment and leaves out
     ///   servers the agent can't start, with a warning;
-    /// - for a read-only session, leaves out the servers neither the agent nor the step names,
-    ///   with a warning (BRUK-93);
+    /// - in read-only steps, limits MCP to named servers (BRUK-93). In read-only chats
+    ///   requires local trust and a provider that can hold calls for approval (BRUK-775);
     /// - warns about the servers the step's context left out because the agent's tool allow list
     ///   doesn't mention them and nothing names them, and counts the servers the agent or step
     ///   names as allowed by the agent's tool lists, unless a deny rule rules them out, both in its
@@ -2542,9 +2566,12 @@ impl ModuleHost {
             None
         };
 
-        // A read-only session only starts the servers its agent or step names.
         let mut mcp = request.mcp_servers.clone();
-        if request.sandbox_mode == SandboxMode::ReadOnly {
+        let chat_trust = request
+            .chat_mcp_trust
+            .take()
+            .filter(|_| request.sandbox_mode == SandboxMode::ReadOnly);
+        if request.sandbox_mode == SandboxMode::ReadOnly && chat_trust.is_none() {
             mcp.keep_named_only();
         }
         let left_out = |server: &str, reason: &str| {
@@ -2559,7 +2586,7 @@ impl ModuleHost {
         }
         if !mcp.unnamed_left_out.is_empty() {
             warnings.push(format!(
-                "Read-only steps and chats only start the MCP servers their agent or step names under `mcp:`, so this session starts without {}.",
+                "Read-only steps only start the MCP servers their agent or step names under `mcp:`, so this session starts without {}.",
                 listed(&mcp.unnamed_left_out)
             ));
         }
@@ -2589,6 +2616,30 @@ impl ModuleHost {
                 .filter(|server| server.required)
                 .map(|server| server.def.name.as_str()),
         );
+        if let Some(trust) = &chat_trust {
+            mcp.keep_trusted_for_chat(
+                ChatMcpAccess {
+                    trust,
+                    supports_approval: capabilities.supports_mcp_tool_approval,
+                },
+                &tool_policy,
+            );
+            for (reason, names) in &mcp.chat_left_out {
+                let servers = listed(names);
+                warnings.push(match reason {
+                    ChatMcpExclusion::Untrusted => format!(
+                        "This read-only chat starts without {servers}. Review and trust servers in Project Settings › MCP servers."
+                    ),
+                    ChatMcpExclusion::NoEligibleTools => format!(
+                        "This read-only chat starts without {servers} because the agent's tool lists allow none of their classified tools."
+                    ),
+                    ChatMcpExclusion::CannotApprove => format!(
+                        "{} can't guarantee approval before each MCP call, so this read-only chat starts without {servers}.",
+                        descriptor.name
+                    ),
+                });
+            }
+        }
         let mut servers: Vec<McpServerConfig> = Vec::new();
         for server in acp_session_servers(&mcp, &request.environment.agent_env()) {
             // Bruk's own server's name, and names whose tools agents would take for its tools
@@ -2692,6 +2743,7 @@ impl ModuleHost {
         // A request given no clock of its own is read by the host's, as the subagents opened from
         // clones of it are.
         request.activity.adopt(&self.clock);
+        let require_mcp_approval = chat_trust.is_some();
         let callbacks = Arc::new(HostCallbacks {
             rollout: transcript::codex::Reader::new(
                 turn.context(),
@@ -2714,6 +2766,13 @@ impl ModuleHost {
                 .with_network_policy(request.network_policy.clone())
                 .with_tool_policy(tool_policy.clone())
                 .with_mcp_servers(servers.iter().map(|server| server.name.clone()))
+                .with_chat_mcp_trust(chat_trust)
+                .with_chat_mcp_agent(
+                    request
+                        .chat_mcp_agent
+                        .take()
+                        .filter(|_| request.subagent_id.is_none()),
+                )
                 .with_bruk_server(bruk_mcp.is_some())
                 .with_protected_folders(capabilities.protected_folders.iter().cloned()),
             label: label.clone(),
@@ -2781,6 +2840,7 @@ impl ModuleHost {
         start.reasoning_effort = request.reasoning_effort.clone();
         start.config_overrides = request.config_overrides.clone();
         start.mcp_servers = servers;
+        start.require_mcp_approval = require_mcp_approval;
         start.bruk_mcp_server = bruk_mcp.as_ref().map(BrukMcpEndpoint::server_config);
         start.workflow_conversation = request.workflow_conversation;
         start.tool_policy = tool_policy;

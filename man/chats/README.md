@@ -56,9 +56,20 @@ The chat also gets the project's variables
 and "Agent and steps" secrets, and the servers in the repository's MCP file that the chat's agent
 allows: only those its `mcp:` list names when it names any, and not those its tool lists rule out
 (a server the list names counts as allowed, though a deny rule still keeps it out, and the chat
-says so). A Read-only chat gets only the servers its agent's `mcp:` list names, and none without
-one. See [MCP servers](../agents/mcp-servers.md), which also says what a chat shows when a server
-fails: the agent reports it once the session is open, usually as the reply starts. A server the
+says so).
+
+In a **Read-only** chat, you can look up an issue without granting workspace write access.
+Choose **Review tools** in **Project Settings › MCP servers** to
+[trust the server and classify its tools](../agents/mcp-servers.md#read-only-chats).
+This works without an agent or an `mcp:` list. Trusted reads run immediately. You can
+[let a selected agent make specific changes without asking](../agents/mcp-servers.md#allow-changes-for-one-agent).
+For other enabled changes, the reply shows the server, tool, target and proposed change
+with sensitive values hidden. **Allow Once** lets just that call run. Repeats need a new approval.
+**Deny**, Stop or no answer prevents the change. Bruk blocks unidentified or unclassified tools
+and enforces your agent's tool restrictions. The workspace stays read-only.
+
+The agent reports [server failures](../agents/mcp-servers.md#when-a-server-doesnt-work) once
+the session is open, usually as the reply starts. A server the
 chat left out with **Start Without It** or **Leave It Out** stays out of its later turns; the chat
 lists those servers over its composer, each with **Add Back**, which starts it again from the next
 message.

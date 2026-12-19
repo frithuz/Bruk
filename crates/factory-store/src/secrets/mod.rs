@@ -423,11 +423,8 @@ pub fn active_project_needed_mcp_vars() -> Vec<NeededMcpVarView> {
                 let pname = core.selected_project_name();
                 let pid = core.project_id_by_name(&pname);
                 let settings = settings_state.project_settings.get(&pname);
-                let project_root = core.project_root_by_name(&pname);
                 let mut by_var: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                if let Some(root) = project_root
-                    && let Some(config) = factory_config::mcp::load_project_mcp(&root).config()
-                {
+                if let Some(config) = settings_state.mcp_view(core).state.config() {
                     for server in &config.servers {
                         if !server.disabled {
                             for var in server.env_references() {

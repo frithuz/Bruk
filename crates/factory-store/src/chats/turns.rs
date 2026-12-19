@@ -419,6 +419,10 @@ impl Chats {
             secrets_cache: Some(secrets_cache),
             agent_modules: core.agent_modules(),
             mcp_left_out: session.mcp_left_out.clone(),
+            chat_mcp_trust: settings
+                .as_ref()
+                .map(|s| s.chat_mcp_trust.clone())
+                .unwrap_or_default(),
             sandbox_network: settings
                 .as_ref()
                 .map(|settings| settings.sandbox_network.clone())

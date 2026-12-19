@@ -72,6 +72,9 @@ pub struct AgentCapabilities {
     pub supports_mcp_stdio: bool,
     pub supports_mcp_http: bool,
     pub supports_mcp_sse: bool,
+    /// Can hold every project MCP call for a separate host decision before execution
+    /// in read-only chats. Providers that cannot guarantee this get no project servers.
+    pub supports_mcp_tool_approval: bool,
     /// The agent runs commands in a sandbox of its own. Without one, the host counts every
     /// command the agent asks to run as a sandbox escape
     /// ([`PermissionRequest::escapes_sandbox`](super::PermissionRequest::escapes_sandbox)), which
@@ -131,6 +134,7 @@ setters!(AgentCapabilities {
     with_mcp_stdio(supports_mcp_stdio): exact bool;
     with_mcp_http(supports_mcp_http): exact bool;
     with_mcp_sse(supports_mcp_sse): exact bool;
+    with_mcp_tool_approval(supports_mcp_tool_approval): exact bool;
     with_command_sandbox(supports_command_sandbox): exact bool;
     with_enforced_read_only(enforces_read_only): exact bool;
     with_protected_folders(protected_folders): extend String;

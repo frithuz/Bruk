@@ -1759,7 +1759,7 @@ fn read_only_sessions_start_only_the_mcp_servers_their_agent_or_step_names() {
         assert_eq!(
             read_only_warnings,
             [
-                "Read-only steps and chats only start the MCP servers their agent or step names under `mcp:`, so this session starts without `github`."
+                "Read-only steps only start the MCP servers their agent or step names under `mcp:`, so this session starts without `github`."
             ],
             "{agent:?}"
         );
@@ -2034,8 +2034,8 @@ fn codex_calls_the_tools_of_the_mcp_servers_its_session_started_as_the_tool_list
     assert_eq!(
         reasons,
         [
-            "`mcp__github__create_pr` belongs to an MCP server this read-only step didn't start: read-only steps and chats only use the servers their agent or step names under `mcp:`",
-            "`mcp__notion__search` belongs to an MCP server this read-only step didn't start: read-only steps and chats only use the servers their agent or step names under `mcp:`",
+            "`mcp__github__create_pr` belongs to an MCP server this read-only step didn't start: read-only steps only use the servers their agent or step names under `mcp:`",
+            "`mcp__notion__search` belongs to an MCP server this read-only step didn't start: read-only steps only use the servers their agent or step names under `mcp:`",
         ]
     );
     // None is a command or a sandbox escape.

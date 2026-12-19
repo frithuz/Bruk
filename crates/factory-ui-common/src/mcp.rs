@@ -4,6 +4,8 @@
 
 use std::rc::Rc;
 
+mod review;
+
 use crate::controls::button;
 use factory_config::display_with_tilde;
 use factory_config::mcp::{McpProblem, McpServerDef, ProjectMcpFile, ProjectMcpState};
@@ -100,10 +102,10 @@ pub fn mcp_problem_banner_with(
 }
 
 fn banner_button(
-    test_id: &'static str,
+    test_id: &str,
     label: &'static str,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> nsh_base::ButtonElement {
     button()
         .test_id(test_id)
         .accessibility_label(label)
@@ -138,10 +140,12 @@ pub fn project_mcp_tab() -> impl IntoElement {
             .gap(px(18.0))
             .child(dynamic(move || {
                 let mcp = store::project_mcp_view();
-                let mut column = view().gap(px(18.0)).child(heading(
-                    "MCP servers",
-                    "Servers agents get in workflow steps and chats, from the repository's MCP file. Edit the file to change them. Each step and chat reads the file from its own working directory, so a branch's changes apply on that branch.",
-                ));
+                let description = if mcp.path.is_none() && mcp.state.file().is_some() {
+                    "Choose Review tools to try the read-only chat settings. These sample servers only appear in Demo Mode. Changes reset when you leave Demo Mode."
+                } else {
+                    "Servers agents get in workflow steps and chats, from the repository's MCP file. Edit the file to change them. Each step and chat reads the file from its own working directory, so a branch's changes apply on that branch."
+                };
+                let mut column = view().gap(px(18.0)).child(heading("MCP servers", description));
                 if let ProjectMcpState::Invalid {
                     file,
                     message,
@@ -253,7 +257,9 @@ fn project_file_card(mcp: &store::ProjectMcpView) -> View {
                     .iter()
                     .filter(|e| e.server == server.name)
                     .collect();
-                card = card.child(divider()).child(server_row(server, &errors));
+                card = card
+                    .child(divider())
+                    .child(server_row(server, &errors, mcp));
             }
             for entry in &config.invalid {
                 card = card.child(divider()).child(problem_row(&format!(
@@ -263,6 +269,30 @@ fn project_file_card(mcp: &store::ProjectMcpView) -> View {
             }
         }
     }
+    for name in mcp.chat_trust.keys() {
+        if !mcp.state.config().is_some_and(|config| {
+            config
+                .servers
+                .iter()
+                .any(|s| &s.name == name && !s.disabled)
+        }) {
+            card = card.child(divider()).child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .gap(px(8.0))
+                    .child(
+                        text(format!(
+                            "{name} has saved trust but is missing or disabled here."
+                        ))
+                        .text_size(px(12.0)),
+                    )
+                    .child(revoke_trust(&mcp.project, name)),
+            );
+        }
+    }
     card
 }
 
@@ -270,6 +300,7 @@ fn project_file_card(mcp: &store::ProjectMcpView) -> View {
 fn file_caption(mcp: &store::ProjectMcpView) -> String {
     match &mcp.path {
         Some(path) => display_with_tilde(path),
+        None if mcp.state.file().is_some() => "Demo Mode · Sample configuration".to_owned(),
         None => "No .agents/mcp_config.json or .mcp.json".to_owned(),
     }
 }
@@ -277,7 +308,11 @@ fn file_caption(mcp: &store::ProjectMcpView) -> String {
 /// One server as the file defines it: its name, how it's reached, its env variables or headers
 /// (values only where they're written with `${VAR}`), whether it's disabled, and the last error
 /// each agent reported for it.
-fn server_row(server: &McpServerDef, errors: &[&McpServerError]) -> View {
+fn server_row(
+    server: &McpServerDef,
+    errors: &[&McpServerError],
+    mcp: &store::ProjectMcpView,
+) -> View {
     // A long name is cut with an ellipsis beside its transport and Disabled, which stay whole.
     let mut title = view()
         .test_id(&format!("ps-mcp-server-title-{}", server.name))
@@ -385,6 +420,9 @@ fn server_row(server: &McpServerDef, errors: &[&McpServerError]) -> View {
             );
         }
     }
+    if !server.disabled {
+        details = details.child(chat_trust(server, mcp));
+    }
     for error in errors {
         details = details.child(server_error(error));
     }
@@ -396,6 +434,72 @@ fn server_row(server: &McpServerDef, errors: &[&McpServerError]) -> View {
         .px(px(16.0))
         .py(px(9.0))
         .child(details)
+}
+
+fn revoke_trust(project: &str, name: &str) -> impl IntoElement + use<> {
+    let project = project.to_owned();
+    let name = name.to_owned();
+    banner_button(
+        &format!("ps-mcp-revoke-{name}"),
+        "Stop trusting",
+        move || store::set_chat_mcp_trust(&project, &name, None),
+    )
+}
+
+fn chat_trust(server: &McpServerDef, mcp: &store::ProjectMcpView) -> View {
+    let saved = mcp.chat_trust.get(&server.name);
+    let current = saved.filter(|t| t.matches(server));
+    let status = match (current, saved) {
+        (Some(_), _) => "Trusted for read-only chats",
+        (None, Some(_)) => "Server changed. Review again for read-only chats.",
+        _ => "Off in read-only chats",
+    };
+    let editing = signal(false);
+    let mut row = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(status)
+                .text_size(px(11.5))
+                .text_color(palette::text_secondary()),
+        )
+        .child(banner_button(
+            &format!("ps-mcp-review-{}", server.name),
+            "Review tools",
+            move || editing.set(!editing.get_untracked()),
+        ));
+    if saved.is_some() {
+        row = row.child(revoke_trust(&mcp.project, &server.name));
+    }
+    let server = server.clone();
+    let project = mcp.project.clone();
+    let current = current.cloned();
+    let sample = mcp.sample_tools(&server.name);
+    let mut settings = view().mt(px(4.0)).gap(px(6.0)).child(row);
+    if let Some(trust) = &current
+        && trust.agent_write_count() > 0
+    {
+        settings = settings.child(
+            text(format!(
+                "Saved agent exceptions · {}",
+                trust.agent_write_count()
+            ))
+            .text_size(px(11.5))
+            .text_color(palette::text_secondary()),
+        );
+    }
+    settings.child(when(
+        move || editing.get(),
+        move || {
+            review::form(
+                server.clone(),
+                project.clone(),
+                current.as_ref(),
+                sample.clone(),
+            )
+        },
+    ))
 }
 
 /// How a value written out in the file (not with `${VAR}`) shows: it may be a token.

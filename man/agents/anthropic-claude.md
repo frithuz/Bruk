@@ -101,8 +101,10 @@ approve a tool call before Bruk is asked: one that allows a call skips Bruk's ch
 the tool lists don't rule out, such as a web fetch or another server's MCP tool. A session whose
 repository has hooks that can approve tool calls or run commands says so as it starts, and
 Validate in the workflow editor warns about the steps that would run them. A repository skill or
-command with `allowed-tools` lets Claude use those tools without asking while it runs; a session
-whose repository has one says so. The tool lists' deny rules and the command sandbox still apply
+command with `allowed-tools` can let Claude use tools without asking while it runs. A session
+whose repository has one says so. In [read-only chats](mcp-servers.md#read-only-chats), Bruk
+adds an explicit ask rule for each project MCP server so these calls still go through Bruk.
+The tool lists' deny rules and the command sandbox still apply
 to both: a hook can't approve what a deny rule rules out, and the commands Claude runs stay in the
 sandbox.
 

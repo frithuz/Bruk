@@ -31,8 +31,9 @@ rules included), and doesn't ask about a request whose agent offers nothing else
 has an id of its own, so an answer left over from another one can't decide it, and an answer that
 comes after its wait ran out, or after Stop, changes nothing. A denied request is refused as any
 other; Codex, whose turn ends when it's refused, is told to carry on without it, up to three times a
-turn, and a fourth refusal fails the step or reply. Read-only steps and chats never ask: they deny
-both. Full access allows everything.
+turn, and a fourth refusal fails the step or reply. Read-only steps and chats deny both network
+requests and sandbox escapes. [MCP changes in read-only chats](mcp-servers.md#read-only-chats)
+have their own approval. Full access allows both network requests and sandbox escapes.
 
 ## The repository's hooks
 

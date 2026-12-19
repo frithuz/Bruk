@@ -4,7 +4,7 @@
 //!
 //! | Mode | Allowed | Asked about | Refused |
 //! |---|---|---|---|
-//! | Read-only | reads, searches, fetches, other tools, the tools of the MCP servers the session started | — | edits, deletes, moves, commands, network access (`network_host`), sandbox escapes, the tools of other MCP servers |
+//! | Read-only | reads, searches, fetches, other tools, eligible MCP tools in steps, trusted MCP reads and agent-approved writes in chats | other classified MCP changes in chats | edits, deletes, moves, commands, network access (`network_host`), sandbox escapes, the tools of other MCP servers |
 //! | Workspace write | the above, edits inside the working directory, sandboxed commands, the project's trusted hosts | other hosts and sandbox escapes, when the project's policy says to ask | edits elsewhere or to unnamed files, other hosts and sandbox escapes when it doesn't, the tools of MCP servers the session didn't start |
 //! | Full access | everything but the tools of MCP servers the session didn't start | — | the tools of MCP servers the session didn't start |
 //!
@@ -18,7 +18,7 @@
 //!
 //! A request the policy leaves to people ([`Ruling::Ask`]) is put to them by the host
 //! ([`PermissionPrompter`](crate::PermissionPrompter)): allowed once, or refused when they deny
-//! it, nobody answers in time, or there is nobody to ask. A read-only session never asks.
+//! it, nobody answers in time, or there is nobody to ask.
 //!
 //! Every mode refuses [`ToolKind::SwitchMode`]: the step's mode decides what the agent may do,
 //! so the agent can't switch itself into another one.
@@ -29,14 +29,16 @@
 //! and nobody is asked. A request is taken to be for it by
 //! [`PermissionRequest::is_for_mcp_server`].
 //!
-//! A read-only session only starts the MCP servers its agent or step names (BRUK-93), since not
-//! every agent asks before calling an MCP tool.
+//! Read-only workflow steps start only named servers (BRUK-93). Read-only chats require
+//! separately trusted server definitions and per-tool classifications (BRUK-775).
+//! Changes ask unless the user approved this tool for the selected agent's exact
+//! definition. Calls with unknown effects or only a server name are refused.
 //!
 //! A request that names an MCP server ([`PermissionRequest::mcp_server`]) or an MCP tool
 //! ([`PermissionRequest::tool_name`], `mcp__<server>__<tool>`) is an MCP call, whatever kind the
 //! agent gives it (Codex asks about one with an `execute` request): never a command, an edit or a
 //! sandbox escape, so neither the mode's rules for those nor the network policy apply (BRUK-121).
-//! In every mode it's allowed when the session started the server and the agent's tool lists
+//! Outside read-only chats it's allowed when the session started the server and the tool lists
 //! allow the call, and refused otherwise, in case the agent reached a server some other way. The
 //! lists check it by its tool when the request names one, and by its server when it doesn't
 //! (Codex's approval when several calls to a server are waiting): allowed when the lists allow
@@ -76,7 +78,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
+use factory_config::{
+    SandboxNetworkPolicy, SandboxRequestAnswer,
+    mcp::{ChatMcpAgent, ChatMcpTrust, ChatToolEffect},
+};
 use factory_module_api::agent::{
     BRUK_MCP_SERVER, PermissionDecision, PermissionOptionKind, PermissionRequest, SandboxMode,
     ToolCheck, ToolKind, ToolPolicy, is_mcp_tool, is_mcp_tool_of,
@@ -94,6 +99,9 @@ pub struct PolicyContext {
     tools: ToolPolicy,
     /// The MCP servers the session started, by name.
     mcp_servers: Vec<String>,
+    /// Some (even empty) only for read-only chats, including their subagents.
+    chat_mcp_trust: Option<ChatMcpTrust>,
+    chat_mcp_agent: Option<ChatMcpAgent>,
     /// The host serves the session Bruk's own MCP server.
     bruk_server: bool,
     /// Folders at the top of the working directory the agent's own sandbox protects, by name.
@@ -115,6 +123,8 @@ impl PolicyContext {
             network: SandboxNetworkPolicy::default(),
             tools: ToolPolicy::default(),
             mcp_servers: Vec::new(),
+            chat_mcp_trust: None,
+            chat_mcp_agent: None,
             bruk_server: false,
             protected_folders: Vec::new(),
         }
@@ -152,6 +162,16 @@ impl PolicyContext {
         S: Into<String>,
     {
         self.mcp_servers = servers.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub(crate) fn with_chat_mcp_trust(mut self, trust: Option<ChatMcpTrust>) -> Self {
+        self.chat_mcp_trust = trust;
+        self
+    }
+
+    pub(crate) fn with_chat_mcp_agent(mut self, agent: Option<ChatMcpAgent>) -> Self {
+        self.chat_mcp_agent = agent;
         self
     }
 
@@ -237,7 +257,15 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
         );
     }
     if let Some(call) = McpCall::of(request) {
-        return mcp_call(call, ctx);
+        return mcp_call(call, request, ctx);
+    }
+    if ctx.chat_mcp_trust.is_some()
+        && !ctx.mcp_servers.is_empty()
+        && request.tool_name.is_none()
+        && request.network_host.is_none()
+        && request.kind == ToolKind::Other
+    {
+        return Verdict::Refuse("the agent didn't identify the tool, so Bruk can't check its effects in a read-only chat".into());
     }
     if let Some(reason) = tool_list_refusal(request, &ctx.tools) {
         return Verdict::Refuse(reason);
@@ -506,11 +534,56 @@ pub(crate) fn is_mcp_call(request: &PermissionRequest) -> bool {
 /// Why an MCP call whose server the module couldn't tell is refused.
 const UNKNOWN_MCP_SERVER: &str = "the agent didn't say which MCP server's tool it's calling, so Bruk can't check the call against the servers this session started and the agent's tool list";
 
-/// An MCP call, in every mode: refused when the agent's tool lists rule it out or the session
-/// didn't start its server, and allowed otherwise.
-fn mcp_call(call: McpCall<'_>, ctx: &PolicyContext) -> Verdict {
+/// Check eligibility before asking about any change.
+fn mcp_call(call: McpCall<'_>, request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
     if let Some(reason) = mcp_tool_list_refusal(call, &ctx.tools) {
         return Verdict::Refuse(reason);
+    }
+    if let Some(trust) = &ctx.chat_mcp_trust {
+        let McpCall::Tool { tool, server } = call else {
+            return Verdict::Refuse("the agent named only the MCP server, so Bruk can't check which tool would run in this read-only chat".into());
+        };
+        // Claude identifies both parts with one name. Never guess the split when
+        // two started server names overlap, or accept conflicting provider fields.
+        let mut matches = ctx.mcp_servers.iter().filter_map(|name| {
+            tool.strip_prefix(&format!("mcp__{name}__"))
+                .map(|short| (name, short))
+        });
+        let Some((name, short)) = matches.next() else {
+            return Verdict::Refuse(format!(
+                "`{tool}` isn't on a server this read-only chat started"
+            ));
+        };
+        if matches.next().is_some() || server.is_some_and(|s| s != name) || short.is_empty() {
+            return Verdict::Refuse(
+                "the agent didn't identify a unique MCP server and tool".into(),
+            );
+        }
+        let trusted = trust.get(name);
+        return match trusted.and_then(|server| server.effect(short)) {
+            None => Verdict::Refuse(format!(
+                "Bruk doesn't know what `{short}` on `{name}` changes. Classify the tool in Project Settings › MCP servers"
+            )),
+            Some(ChatToolEffect::ReadOnly) => Verdict::Allow,
+            Some(ChatToolEffect::Mutation)
+                if request
+                    .mcp_arguments
+                    .as_ref()
+                    .is_some_and(serde_json::Value::is_object) =>
+            {
+                if trusted
+                    .zip(ctx.chat_mcp_agent.as_ref())
+                    .is_some_and(|(server, agent)| server.allows_agent_write(agent, name, short))
+                {
+                    Verdict::Allow
+                } else {
+                    Verdict::Ask(format!("MCP tool {short} on {name}"))
+                }
+            }
+            Some(ChatToolEffect::Mutation) => Verdict::Refuse(format!(
+                "the agent didn't supply the arguments for `{tool}`, so the change can't be reviewed"
+            )),
+        };
     }
     if call.is_to_one_of(&ctx.mcp_servers) {
         return Verdict::Allow;
@@ -527,7 +600,7 @@ fn mcp_call(call: McpCall<'_>, ctx: &PolicyContext) -> Verdict {
     };
     Verdict::Refuse(if read_only {
         format!(
-            "{unstarted}: read-only steps and chats only use the servers their agent or step names under `mcp:`"
+            "{unstarted}: read-only steps only use the servers their agent or step names under `mcp:`"
         )
     } else {
         unstarted
@@ -1573,7 +1646,7 @@ mod tests {
         assert_eq!(
             reason.as_deref(),
             Some(
-                "`mcp__github__create_pr` belongs to an MCP server this read-only step didn't start: read-only steps and chats only use the servers their agent or step names under `mcp:`"
+                "`mcp__github__create_pr` belongs to an MCP server this read-only step didn't start: read-only steps only use the servers their agent or step names under `mcp:`"
             )
         );
         // Tools that aren't MCP tools, and calls that name neither a tool nor a server, aren't
@@ -1648,6 +1721,57 @@ mod tests {
             Some(tool) => request.with_tool_name(format!("mcp__{server}__{tool}")),
             None => request,
         }
+    }
+
+    #[test]
+    fn chat_mcp_changes_require_an_unambiguous_tool_arguments_and_a_one_time_option() {
+        use factory_config::mcp::{TrustedChatServer, parse_mcp_json};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let server =
+            parse_mcp_json(r#"{"mcpServers":{"tracker":{"url":"https://tracker.example"}}}"#)
+                .unwrap()
+                .0
+                .remove(0);
+        let mut trust = TrustedChatServer::new(&server, &["get_issue"], &["create_issue"]).unwrap();
+        let planning = ChatMcpAgent {
+            canonical_id: "project/planning".into(),
+            name: "Planning".into(),
+            definition: "reviewed".into(),
+            servers: vec![],
+            tools: ToolPolicy::new(["mcp__tracker__create_issue"], Vec::<String>::new()),
+        };
+        trust.allow_agent_write(&planning, "tracker", "create_issue");
+        let chat = ctx(SandboxMode::ReadOnly, dir.path())
+            .with_mcp_servers(["tracker"])
+            .with_chat_mcp_trust(Some(ChatMcpTrust::from([("tracker".into(), trust)])));
+        let write = codex_mcp("tracker", Some("create_issue"));
+        let complete = write.clone().with_mcp_arguments(json!({"title": "New"}));
+        assert!(matches!(rule(&complete, &chat), Ruling::Ask { .. }));
+        let chat = chat.with_chat_mcp_agent(Some(planning));
+        assert!(matches!(rule(&complete, &chat), Ruling::Answer(_, None)));
+        let mut persistent = complete.clone();
+        persistent
+            .options
+            .retain(|o| o.kind != PermissionOptionKind::AllowOnce);
+        for blocked in [
+            write,
+            persistent,
+            complete.clone().with_mcp_server("different"),
+            codex_mcp("tracker", None),
+            codex_mcp("tracker", Some("other")),
+            request(ToolKind::Other),
+        ] {
+            assert!(
+                matches!(rule(&blocked, &chat), Ruling::Answer(_, Some(_))),
+                "{blocked:?}"
+            );
+        }
+        let overlap = chat.with_mcp_servers(["tracker", "tracker__other"]);
+        let ambiguous = request(ToolKind::Other).with_tool_name("mcp__tracker__other__get_issue");
+        assert!(
+            matches!(evaluate(&ambiguous, &overlap), Verdict::Refuse(reason) if reason.contains("unique"))
+        );
     }
 
     #[test]

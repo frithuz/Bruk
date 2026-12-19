@@ -137,6 +137,7 @@ impl Agent {
     fn capabilities(self) -> AgentCapabilities {
         let capabilities = AgentCapabilities::new()
             .with_cancel(true)
+            .with_mcp_tool_approval(true)
             .with_mcp_stdio(true);
         match self {
             Self::Claude => capabilities
@@ -405,6 +406,7 @@ impl Fixture {
                 ModuleHostSlot::running(Arc::clone(&self.host)),
                 [provider],
             ),
+            chat_mcp_trust: Default::default(),
             mcp_left_out: Vec::new(),
             sandbox_network: SandboxNetworkPolicy::default(),
             subagents: SubagentSettings {
@@ -2046,7 +2048,7 @@ fn write_mcp_file(repo: &Path) {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("mcp_config.json"),
-        r#"{ "mcpServers": { "linear": { "command": "linear-mcp" }, "github": { "command": "github-mcp" } } }"#,
+        r#"{ "mcpServers": { "linear": { "command": "/opt/linear-mcp" }, "github": { "command": "/opt/github-mcp" } } }"#,
     )
     .unwrap();
 }
@@ -2127,6 +2129,19 @@ fn a_codex_chat_calls_the_tools_of_the_mcp_servers_it_gets() {
     reader.agent = Some("reader".to_owned());
     reader.sandbox = ProjectSandboxMode::ReadOnly;
     reader.catalog = BrukCatalog::load_for_project(&f.repo);
+    let project = factory_config::mcp::load_project_mcp(&f.repo);
+    // Both servers are trusted, so only Reader's explicit selection leaves GitHub out.
+    for server in &project.config().unwrap().servers {
+        reader.chat_mcp_trust.insert(
+            server.name.clone(),
+            factory_config::mcp::TrustedChatServer::new(
+                server,
+                &["get_issue"],
+                &["create_issue", "create_pr"],
+            )
+            .unwrap(),
+        );
+    }
     let lead_servers: &[&str] = &["linear", "github"];
     for (req, mode, servers, answers) in [
         (
@@ -2139,7 +2154,7 @@ fn a_codex_chat_calls_the_tools_of_the_mcp_servers_it_gets() {
             reader,
             SandboxMode::ReadOnly,
             &["linear"][..],
-            "get=allow_once asked=allow_once github=cancel",
+            "get=allow_once asked=cancel github=cancel",
         ),
     ] {
         f.clear_starts();
@@ -2153,8 +2168,10 @@ fn a_codex_chat_calls_the_tools_of_the_mcp_servers_it_gets() {
         let mut expected = servers.to_vec();
         expected.sort_unstable();
         assert_eq!(started, expected, "{mode:?}");
-        // A started server's tools are allowed, by name or by server, and none is a command or a
-        // sandbox escape.
+        // A server-only request is refused in a read-only chat, even on a named server.
+        if mode == SandboxMode::ReadOnly {
+            assert!(events.iter().any(|e| matches!(e, ChatEvent::Notice { text } if text.contains("named only the MCP server"))));
+        }
         assert_eq!(reply(&events), answers, "{mode:?}");
     }
 }

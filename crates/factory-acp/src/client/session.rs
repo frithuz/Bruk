@@ -258,6 +258,7 @@ pub(crate) struct SessionCore {
     id: OnceLock<String>,
     callbacks: Arc<dyn AgentSessionCallbacks>,
     mcp_servers: Vec<String>,
+    require_mcp_approval: bool,
     /// The mode the adapter keeps the session in
     /// ([`session_mode`](super::AcpAdapter::session_mode)).
     mode: Option<String>,
@@ -493,7 +494,10 @@ impl SessionCore {
         let id = parsed.tool_call.tool_call_id.0.to_string();
         let known = state.events.tool(&id).cloned();
         let request = permission::request(&parsed, known.as_ref(), adapter.persistent_option_ids());
-        let request = adapter.refine_permission(&params, request);
+        let mut request = adapter.refine_permission(&params, request);
+        if self.require_mcp_approval {
+            adapter.refine_mcp_approval(&params, &mut request);
+        }
         if known.is_none() {
             // A call the agent first mentions in its permission request: announce it.
             let info = ToolInfo {
@@ -1074,6 +1078,7 @@ impl AcpConnection {
             id: OnceLock::new(),
             callbacks,
             mcp_servers,
+            require_mcp_approval: request.require_mcp_approval,
             mode: adapter.session_mode(request),
             state: Mutex::new(State {
                 phase: Phase::Opening {

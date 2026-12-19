@@ -5,10 +5,10 @@
 //! it, so the agent prefers `session/resume` where it has it), sends the message, and closes the
 //! session once the reply ends, so the agent runs for one turn at a time. The host
 //! redacts every event with the turn's redactor, answers permission requests from the chat's
-//! access mode and the project's network policy, and prompts again after a refusal ends the turn;
-//! this turns what comes back into the chat's events: its transcript, tokens and cost, and how
-//! full the context window is. A request the network policy leaves to the user goes to the chat
-//! as a question ([`ChatEvent::PermissionRequested`]) while the turn waits for the answer.
+//! access mode, MCP trust and network policy, and prompts again after a refusal ends the turn.
+//! This module turns the replies into transcript, usage and context window events. Requests
+//! that need user approval go to the chat as questions ([`ChatEvent::PermissionRequested`])
+//! while the turn waits for each answer.
 //!
 //! A chat whose agent declares subagents (BRUK-112) gives its session their start and wait tools
 //! ([`Subagents`]), as a workflow step does: each child runs in a session of its own on the chat's
@@ -1318,7 +1318,13 @@ pub(crate) fn run_module_turn(
     let secrets = resolve_chat_secrets(request, control.cancellation_token());
     let resolved = secrets.resolved;
     let mut problems = secrets.problems;
-    let bundle = compile_chat_context(request, &project_mcp, resolved.as_ref(), &mut problems)?;
+    let bundle = compile_chat_context(
+        request,
+        &project_mcp,
+        capabilities.supports_mcp_tool_approval,
+        resolved.as_ref(),
+        &mut problems,
+    )?;
     if let Some(reason) = report_preflight(tx, &problems, &bundle.mcp) {
         return Ok(failed(&reason));
     }
@@ -1407,6 +1413,13 @@ pub(crate) fn run_module_turn(
     .with_network_policy(request.sandbox_network.clone())
     .with_tool_policy(ToolPolicy::from(&bundle.tools))
     .with_permission_prompter(Arc::new(ChatPrompter { tx: tx.clone() }));
+    if let Some(trust) = &mut session_request.chat_mcp_trust {
+        trust.clone_from(&request.chat_mcp_trust);
+        session_request.chat_mcp_agent = bundle
+            .agent
+            .as_ref()
+            .and_then(|agent| request.catalog.chat_mcp_agent(agent));
+    }
     if let Some(account) = request.account.clone() {
         session_request = session_request
             .with_account_id(account.id())

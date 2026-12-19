@@ -1726,6 +1726,7 @@ fn run_agent_step(
                 .or_else(|| previous.map(|c| c.identity.left_out.as_slice()))
                 .unwrap_or_default(),
             sandbox: None,
+            chat_mcp: None,
         },
     )
     .map_err(|error| questions::setup_error(env, input, error.into()))?;

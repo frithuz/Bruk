@@ -255,6 +255,21 @@ impl RepositoryServers {
                 continue;
             };
             check_project_server(server, theirs)?;
+            // Codex merges maps key by key. Repository additions could change the
+            // reviewed process or redirect requests with extra headers.
+            if request.require_mcp_approval
+                && theirs.iter().any(|entry| {
+                    ["env", "cwd", "http_headers"]
+                        .iter()
+                        .any(|key| entry.contains_key(*key))
+                })
+            {
+                return Err(AgentError::McpServerFailed {
+                    server_name: server.name.clone(),
+                    message: "The repository's .codex/config.toml adds environment, working directory or header settings outside the trusted server definition. Remove those settings to use it in a read-only chat.".into(),
+                    blocks_session: true,
+                });
+            }
             let mut tools: Vec<String> = theirs
                 .iter()
                 .filter_map(|entry| entry.get("tools").and_then(toml::Value::as_table))

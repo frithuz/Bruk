@@ -321,6 +321,7 @@ impl Probe {
                     ModuleHostSlot::running(host.clone()),
                     [provider.clone()],
                 ),
+                chat_mcp_trust: Default::default(),
                 mcp_left_out: vec![],
                 sandbox_network: Default::default(),
                 subagents: Default::default(),

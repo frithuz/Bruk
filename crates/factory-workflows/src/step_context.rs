@@ -114,9 +114,10 @@ pub struct StepMcpScope<'a> {
     /// the file didn't have them, even when the agent names them.
     pub left_out: &'a [String],
     /// The sandbox mode the session runs in whatever the agent definition says (a chat's own
-    /// access setting), or `None` for the agent's mode, or else the default. A read-only session
-    /// only gets the servers its agent or step names.
+    /// access setting), or `None` for the agent's mode, or else the default.
     pub sandbox: Option<ProjectSandboxMode>,
+    /// Only for read-only chats and their children. Workflow steps keep BRUK-93.
+    pub chat_mcp: Option<factory_config::mcp::ChatMcpAccess<'a>>,
 }
 
 impl StepMcpScope<'static> {
@@ -131,6 +132,7 @@ impl StepMcpScope<'static> {
             project_id: None,
             left_out: &[],
             sandbox: None,
+            chat_mcp: None,
         }
     }
 }
@@ -348,9 +350,9 @@ pub fn compile_step_context(
 }
 
 /// The MCP servers a session gets from `mcp_scope`: the project's file, narrowed to the servers
-/// `allowlist` (the agent's and step's `mcp:` lists) names when it names any, only the named ones
-/// in read-only mode, and less those `tools` keeps the agent from, each checked against the
-/// session's environment. Also returns the secret problems found on the way.
+/// `allowlist` (the agent's and step's `mcp:` lists) names when it names any, only named ones
+/// for read-only steps or trusted ones for read-only chats, less those `tools` keeps the agent from.
+/// Check each against the session's environment and return any secret problems.
 fn session_mcp(
     mcp_scope: &StepMcpScope<'_>,
     allowlist: &[String],
@@ -359,9 +361,7 @@ fn session_mcp(
 ) -> (ResolvedMcpSet, Vec<SecretProblem>) {
     let mut mcp = resolve_mcp_servers(mcp_scope.project, allowlist);
     mcp.leave_out(mcp_scope.left_out);
-    // A read-only step or chat only gets the servers its agent or step names: MCP tools can
-    // change things, and not every agent asks before calling one (BRUK-93).
-    if sandbox == ProjectSandboxMode::ReadOnly {
+    if sandbox == ProjectSandboxMode::ReadOnly && mcp_scope.chat_mcp.is_none() {
         mcp.keep_named_only();
     }
     // A server whose every tool the agent's tool lists rule out doesn't start, whatever the agent:
@@ -381,6 +381,11 @@ fn session_mcp(
     }
     mcp.leave_out_denied(&denied);
     mcp.leave_out_not_allowed(&not_allowed);
+    if sandbox == ProjectSandboxMode::ReadOnly
+        && let Some(access) = mcp_scope.chat_mcp
+    {
+        mcp.keep_trusted_for_chat(access, &policy);
+    }
     let mut secret_problems = Vec::new();
     if let Some(resolved) = mcp_scope.resolved_secrets {
         secret_problems =
@@ -592,6 +597,7 @@ mod tests {
             project_id: None,
             left_out: &[],
             sandbox: None,
+            chat_mcp: None,
         }
     }
 
@@ -819,7 +825,7 @@ Work.
     }
 
     #[test]
-    fn read_only_steps_and_chats_get_only_the_servers_their_agent_or_step_names() {
+    fn read_only_steps_get_only_the_servers_their_agent_or_step_names() {
         let temp = TempDir::new().unwrap();
         let repo = mcp_repo(&temp);
         fs::create_dir_all(repo.join(BRUK_CONFIG_DIR).join("agents")).unwrap();

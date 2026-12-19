@@ -113,10 +113,13 @@ one, including a file over 1 MiB, the error names the file.
 
 When the repository's Codex config also names a project server, Bruk passes the server in
 `CODEX_CONFIG` and enables it. Bruk sets its default and per-tool approval modes to ask before
-every call. Other settings still merge, including extra `env` keys, `cwd`, tool lists and
-startup timeouts. Two conflicts stop the step or chat before Codex starts and offer
-**Start Without It** for that project server.
+every call. Other settings still merge, including tool lists and startup timeouts. The
+following conflicts stop the step or chat before Codex starts and offer **Start Without It**
+for that project server.
 
+- In a read-only chat, the Codex entry includes `env`, `cwd` or `http_headers`. Remove those
+  keys so the process and its headers match the definition you trusted. Other sessions still
+  accept these settings.
 - The files give the server different transports, a command in one and a URL in the other.
   Rename the server in one file or remove its entry from `.codex/config.toml`.
 - The Codex entry contains `env_http_headers`, `bearer_token_env_var` or `env_vars`. These
@@ -183,8 +186,13 @@ outside read-only, and the pr-author about `Edit` outside read-only. See
 
 ## MCP servers
 
-In read-only and workspace-write sessions Codex asks before each call to an MCP server's tool, and
-Bruk answers: the call goes ahead when the session started that server and the agent's tool lists
+In [read-only chats](mcp-servers.md#read-only-chats), Bruk allows trusted reads and asks you
+before each classified change unless you [approved the tool for this agent](mcp-servers.md#allow-changes-for-one-agent).
+Codex sometimes identifies only the server when it has several
+calls waiting. Bruk refuses these calls because it can't identify the tool.
+
+In read-only workflow steps and workspace-write sessions Codex asks Bruk before each MCP call.
+The call goes ahead when the session started that server and the agent's tool lists
 allow the tool, and is refused otherwise. Bruk doesn't treat it as a command, so neither a tool
 list without `Bash` nor the project's sandbox-escape setting stops it, and nobody is asked. When
 several calls to one server are waiting, Codex asks without naming the tool, and Bruk allows the

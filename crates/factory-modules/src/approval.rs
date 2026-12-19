@@ -1,6 +1,6 @@
-//! Asking people about the permission requests Bruk's policy leaves to them (BRUK-89): a
-//! workspace-write session's network requests and sandbox escapes, when the project's network
-//! policy says to ask.
+//! Asking people about individual MCP changes in read-only chats (BRUK-775) and about
+//! workspace-write network requests and sandbox escapes when the project's policy
+//! says to ask (BRUK-89).
 //!
 //! The host gives each question an id of its own and shows it through the session's
 //! [`PermissionPrompter`]: the runner puts it in the Inbox, a chat shows it in the running turn.
@@ -113,6 +113,9 @@ pub struct PermissionPrompt {
     pub tool_call_id: String,
     /// Redacted.
     pub title: String,
+    /// The pending change, with sensitive fields and registered secrets masked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_arguments: Option<String>,
     pub kind: ToolKind,
     /// The host the agent's sandbox asks to reach (Claude's network requests).
     pub network_host: Option<String>,
@@ -143,6 +146,9 @@ impl PermissionPrompt {
     /// What the agent asks to do, to follow "Allow …": `reach registry.npmjs.org`,
     /// `run “curl https://example.com” outside its sandbox`.
     pub fn action(&self) -> String {
+        if self.mcp_arguments.is_some() {
+            return format!("use {}", self.title);
+        }
         let what = self.command.as_deref().unwrap_or(&self.title);
         match (&self.network_host, self.escapes_sandbox) {
             (Some(host), false) => format!("reach {host}"),
@@ -156,6 +162,12 @@ impl PermissionPrompt {
 
     /// The question itself: "Allow Claude to reach registry.npmjs.org?"
     pub fn question(&self) -> String {
+        if self.mcp_arguments.is_some() {
+            return format!(
+                "Allow {} to make this change with {}?",
+                self.agent, self.title
+            );
+        }
         match (&self.network_host, self.escapes_sandbox) {
             (Some(host), false) => format!("Allow {} to reach {host}?", self.agent),
             (_, true) => format!("Allow {} to run a command outside its sandbox?", self.agent),
@@ -438,6 +450,7 @@ mod tests {
             agent: "Codex".into(),
             tool_call_id: "t1".into(),
             title: "curl".into(),
+            mcp_arguments: None,
             kind: ToolKind::Execute,
             network_host: None,
             command: Some("curl https://example.com".into()),

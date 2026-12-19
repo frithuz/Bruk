@@ -10,7 +10,7 @@ Subagents inherit the parent session's selection and automatic-start restriction
 directory and any extra readable folders, whether that directory is a worktree Bruk made, the
 `SandboxMode`, the Bruk agent's instructions, the model and reasoning effort, the MCP servers to
 start (already chosen and with every `${VAR}` filled in, so treat them as secret: their `Debug`
-output hides values; a read-only session only gets the ones the Bruk agent or step names), Bruk's
+output hides values), Bruk's
 own MCP server when Bruk gives the session tools of its own (`bruk_mcp_server`, see below), the
 Bruk agent's tool lists (`tool_policy`, see below), and the session's `SessionEnvToken`.
 
@@ -55,6 +55,8 @@ so fill in the ones that apply:
   when it says which tool, built with `mcp_tool_name(server, tool)` so the tool lists' rules
   apply. Bruk allows every request for its own server (see below), which it tells by
   `mcp_server` when the request has it, and otherwise by a `tool_name` of `mcp__bruk__<tool>`.
+- `mcp_arguments` with the complete argument object of the pending MCP call, so Bruk can show
+  the proposed change. Omit it if the provider doesn't supply the arguments.
 - `mcp_server_unknown` (since API 0.3) when the request is to call an MCP tool but says neither
   which server's nor which tool, so you can't fill in `mcp_server` (a Codex approval whose tool
   call wasn't announced). Bruk refuses it in every mode, saying so in the transcript, since it
@@ -63,10 +65,21 @@ so fill in the ones that apply:
 
 A request that names an MCP server or an MCP tool is an MCP call, whatever its `kind` (Codex asks
 about one with an `execute` request): Bruk never treats it as a command, an edit or a sandbox
-escape, so don't mark it `escapes_sandbox`. In every mode it's allowed when the session started
-the server and the tool lists allow the call, and refused otherwise. Without a `tool_name`, the
-lists decide it by server: allowed when they allow every tool of the server, refused when they
-allow or deny only some of them.
+escape, so don't mark it `escapes_sandbox`. Every mode requires a started server and a call
+the tool lists allow.
+
+Declare `supports_mcp_tool_approval` only if your provider can hold every project MCP call for
+a fresh host decision in a read-only chat, including on resume. Otherwise the host withholds
+project servers from these chats. When `require_mcp_approval` is set, ensure repository rules
+cannot skip the check. Each approval applies to precisely the pending call and its arguments.
+Bruk refuses calls without an identifiable tool or trusted classification, allows classified
+reads, and asks before each mutation unless the user approved that tool for the selected
+agent. A mutation without `mcp_arguments` is refused even with that approval.
+If you use Bruk's ACP client, `AcpAdapter::refine_mcp_approval` runs after
+`refine_permission` in these chats. Use it to supply the pending arguments.
+
+In other sessions the lists can decide a server-only request when they allow every tool
+of the server.
 
 ```rust
 // Claude's sandbox asking to reach a host.
@@ -430,7 +443,9 @@ When the repository also names one of the session's project servers, the module 
 into `CODEX_CONFIG`. An ACP `mcpServers` entry would replace the session settings for that name.
 In `CODEX_CONFIG`, `sandbox::codex::asking_mcp_server` sets `enabled = true`, sets
 `default_tools_approval_mode = "prompt"` and sets `approval_mode = "prompt"` for every tool the
-repository lists. Other repository keys still merge, including extra `env` keys.
+repository lists. Other repository keys still merge. With `require_mcp_approval`, the
+module rejects `env`, `cwd` and `http_headers` from the repository's Codex entry so they
+cannot change the trusted definition.
 Before launch the module rejects conflicting transports and repository keys that read the
 adapter's environment (`env_http_headers`, `bearer_token_env_var`, `env_vars`). A blocking
 `AgentError::McpServerFailed` names the project server so the host can offer **Start Without It**.

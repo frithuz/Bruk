@@ -203,6 +203,7 @@ fn check_turn(db: &ProjectDatabase, case: Case, tokens: u64, cost: Option<u64>) 
         secret_resolver: None,
         secrets_cache: None,
         agent_modules: AgentModules::new(ModuleHostSlot::running(host.clone()), [provider.clone()]),
+        chat_mcp_trust: Default::default(),
         mcp_left_out: vec![],
         sandbox_network: Default::default(),
         subagents: Default::default(),

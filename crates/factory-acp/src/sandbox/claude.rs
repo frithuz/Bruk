@@ -644,7 +644,16 @@ impl ClaudeSandbox {
             permissions.insert("deny".to_owned(), json!(denied));
         }
         // The repository's allow rules don't skip Bruk's permission check.
-        let ask = ProjectSettings::for_session(request).ask_rules(request);
+        let mut ask = ProjectSettings::for_session(request).ask_rules(request);
+        if request.require_mcp_approval {
+            // Ask rules beat allows, including a skill's allowed-tools.
+            for server in &request.mcp_servers {
+                let rule = format!("mcp__{}", server.name);
+                if !ask.contains(&rule) {
+                    ask.push(rule);
+                }
+            }
+        }
         if !ask.is_empty() {
             permissions.insert("ask".to_owned(), json!(ask));
         }
@@ -752,6 +761,24 @@ mod tests {
     fn request(mode: SandboxMode) -> SessionStartRequest {
         SessionStartRequest::new("/w/repo", mode, SessionEnvToken::new("t"))
             .with_additional_dir("/w/attachments")
+    }
+
+    #[test]
+    fn read_only_chat_mcp_forces_each_project_server_to_ask() {
+        use factory_module_api::agent::{McpServerConfig, McpServerTransport};
+        let mut chat = request(SandboxMode::ReadOnly).with_mcp_server(McpServerConfig::new(
+            "tracker",
+            McpServerTransport::Http {
+                url: "https://tracker.example".into(),
+                headers: Default::default(),
+            },
+        ));
+        chat.require_mcp_approval = true;
+        let settings = ClaudeSandbox::new(true).session_options(&chat);
+        assert_eq!(
+            settings["settings"]["permissions"]["ask"],
+            json!(["mcp__tracker"])
+        );
     }
 
     #[test]

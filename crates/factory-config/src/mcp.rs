@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use factory_module_api::agent::{McpServerConfig, McpServerTransport};
+use factory_module_api::agent::{
+    McpServerConfig, McpServerTransport, ToolCheck, ToolPolicy, mcp_tool_name,
+};
 use factory_secrets::ResolvedSecrets;
 use factory_types::{ProjectId, SecretProblem};
 
@@ -112,6 +114,167 @@ pub struct McpServerDef {
     /// Listed but not loaded (`"disabled": true` in the file).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+}
+
+/// Local project settings only. Neither the repository's MCP file nor a server's
+/// tool annotations can grant permission to start a server or run a tool.
+pub type ChatMcpTrust = BTreeMap<String, TrustedChatServer>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatToolEffect {
+    ReadOnly,
+    Mutation,
+}
+
+/// The selected agent's resolved definition, supplied by Bruk, never by a provider.
+/// Only an exact allow rule can be offered for a local write exception.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMcpAgent {
+    pub canonical_id: String,
+    pub name: String,
+    pub definition: String,
+    pub servers: Vec<String>,
+    pub tools: ToolPolicy,
+}
+
+impl ChatMcpAgent {
+    pub fn requests(&self, server: &str, tool: &str) -> bool {
+        let qualified = mcp_tool_name(server, tool);
+        (self.servers.is_empty() || self.servers.iter().any(|s| s == server))
+            && self.tools.allow.iter().any(|rule| rule.trim() == qualified)
+            && self.tools.check(&qualified, None) == ToolCheck::Allowed
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AgentWrites {
+    definition: String,
+    tools: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedChatServer {
+    /// Bind startup to the reviewed name and complete transport, without keeping a
+    /// second copy of arguments, headers or credentials in project settings.
+    definition: String,
+    tools: BTreeMap<String, ChatToolEffect>,
+    /// Local exceptions keyed by canonical agent id. Old reviews have none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    agent_writes: BTreeMap<String, AgentWrites>,
+}
+
+impl TrustedChatServer {
+    fn definition(server: &McpServerDef) -> String {
+        fingerprint(&serde_json::to_vec(server).expect("MCP definitions serialize to JSON"))
+    }
+
+    /// Check the startup target before listing tools as well as before saving trust.
+    pub fn check_server(server: &McpServerDef) -> Result<(), String> {
+        if server.disabled {
+            return Err("This server is disabled.".into());
+        }
+        match &server.transport {
+            McpTransport::Stdio { command, args, .. }
+                if !Path::new(command).is_absolute()
+                    || command.contains("${")
+                    || args.iter().any(|a| a.contains("${")) =>
+            {
+                return Err("Use an absolute command path and fixed arguments for read-only chats. Put variables in env.".into());
+            }
+            McpTransport::Http { url, .. } if url.contains("${") => {
+                return Err(
+                    "Use a fixed URL for read-only chats. Put variables in headers.".into(),
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Keep each exact selection associated with just one effect.
+    pub fn new(server: &McpServerDef, reads: &[&str], mutations: &[&str]) -> Result<Self, String> {
+        Self::check_server(server)?;
+        let mut tools = BTreeMap::new();
+        for (list, effect) in [
+            (reads, ChatToolEffect::ReadOnly),
+            (mutations, ChatToolEffect::Mutation),
+        ] {
+            for &tool in list {
+                if !valid_tool_name(tool) {
+                    return Err("The server supplied an unsupported tool name.".into());
+                }
+                if tools.insert(tool.to_owned(), effect).is_some() {
+                    return Err(format!("List {tool} only once, in one group."));
+                }
+            }
+        }
+        if tools.is_empty() {
+            return Err(
+                "Select at least one tool to trust this server for read-only chats.".into(),
+            );
+        }
+        Ok(Self {
+            definition: Self::definition(server),
+            tools,
+            agent_writes: BTreeMap::new(),
+        })
+    }
+
+    /// Called when saving the review. An exception cannot enable a blocked tool.
+    pub fn allow_agent_write(&mut self, agent: &ChatMcpAgent, server: &str, tool: &str) {
+        if self.effect(tool) != Some(ChatToolEffect::Mutation) || !agent.requests(server, tool) {
+            return;
+        }
+        let grant = self
+            .agent_writes
+            .entry(agent.canonical_id.clone())
+            .or_insert_with(|| AgentWrites {
+                definition: agent.definition.clone(),
+                tools: BTreeSet::new(),
+            });
+        if grant.definition == agent.definition {
+            grant.tools.insert(tool.to_owned());
+        }
+    }
+
+    pub fn allows_agent_write(&self, agent: &ChatMcpAgent, server: &str, tool: &str) -> bool {
+        self.effect(tool) == Some(ChatToolEffect::Mutation)
+            && self
+                .agent_writes
+                .get(&agent.canonical_id)
+                .is_some_and(|grant| {
+                    grant.definition == agent.definition && grant.tools.contains(tool)
+                })
+            && agent.requests(server, tool)
+    }
+
+    pub fn agent_write_count(&self) -> usize {
+        self.agent_writes
+            .values()
+            .map(|grant| grant.tools.len())
+            .sum()
+    }
+
+    pub fn matches(&self, server: &McpServerDef) -> bool {
+        !server.disabled && self.definition == Self::definition(server)
+    }
+
+    pub fn effect(&self, tool: &str) -> Option<ChatToolEffect> {
+        self.tools.get(tool).copied()
+    }
+
+    pub fn tools(&self) -> &BTreeMap<String, ChatToolEffect> {
+        &self.tools
+    }
+}
+
+/// A name must survive provider tool naming and policy matching literally.
+pub fn valid_tool_name(tool: &str) -> bool {
+    !tool.is_empty()
+        && tool
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 impl McpServerDef {
@@ -486,6 +649,20 @@ pub struct DeniedMcpServer {
     pub rule: String,
 }
 
+/// What a read-only chat may start, including before secrets are resolved.
+#[derive(Debug, Clone, Copy)]
+pub struct ChatMcpAccess<'a> {
+    pub trust: &'a ChatMcpTrust,
+    pub supports_approval: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChatMcpExclusion {
+    Untrusted,
+    NoEligibleTools,
+    CannotApprove,
+}
+
 /// The servers one step or chat turn gets, and why any others don't reach it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolvedMcpSet {
@@ -493,9 +670,11 @@ pub struct ResolvedMcpSet {
     pub problems: Vec<McpProblem>,
     /// The project's MCP file, if it has one.
     pub project_file: Option<ProjectMcpFile>,
-    /// Servers left out because the step or chat is read-only and neither its agent nor its step
+    /// Servers left out because the step is read-only and neither its agent nor its step
     /// names them ([`ResolvedMcpSet::keep_named_only`]), for the session to say so.
     pub unnamed_left_out: Vec<String>,
+    /// Servers withheld before startup in a read-only chat.
+    pub chat_left_out: BTreeMap<ChatMcpExclusion, Vec<String>>,
     /// Servers left out because the agent's tool allow list doesn't mention them and neither the
     /// agent nor the step names them ([`ResolvedMcpSet::leave_out_not_allowed`]), for the session
     /// to say so.
@@ -507,6 +686,33 @@ pub struct ResolvedMcpSet {
 }
 
 impl ResolvedMcpSet {
+    /// Apply before secret preflight, and again at the host boundary. In particular,
+    /// never launch a command to find out whether it has any safe tools.
+    pub fn keep_trusted_for_chat(&mut self, access: ChatMcpAccess<'_>, policy: &ToolPolicy) {
+        let mut excluded = Vec::new();
+        for server in &self.servers {
+            let name = &server.def.name;
+            let reason = match access.trust.get(name).filter(|t| t.matches(&server.def)) {
+                _ if !access.supports_approval => ChatMcpExclusion::CannotApprove,
+                None => ChatMcpExclusion::Untrusted,
+                Some(trusted)
+                    if trusted.tools.keys().any(|tool| {
+                        policy.check(&mcp_tool_name(name, tool), None) == ToolCheck::Allowed
+                    }) =>
+                {
+                    continue;
+                }
+                Some(_) => ChatMcpExclusion::NoEligibleTools,
+            };
+            self.chat_left_out
+                .entry(reason)
+                .or_default()
+                .push(name.clone());
+            excluded.push(name.clone());
+        }
+        self.leave_out(&excluded);
+    }
+
     pub fn has_blocking_problem(&self) -> bool {
         self.problems.iter().any(|p| p.blocking)
     }
@@ -541,10 +747,8 @@ impl ResolvedMcpSet {
     }
 
     /// Leaves out every server neither the agent nor the step names, and the problems about them,
-    /// noting their names in [`Self::unnamed_left_out`]. A read-only step or chat only starts the
-    /// servers its agent or step names (BRUK-93): MCP tools can change things, and not every agent
-    /// asks before calling one, so the server not starting is the only refusal that holds for
-    /// every agent. Without an `mcp:` list, no server is named.
+    /// noting their names in [`Self::unnamed_left_out`]. Applies to read-only workflow steps
+    /// (BRUK-93). Read-only chats use [`Self::keep_trusted_for_chat`] instead.
     pub fn keep_named_only(&mut self) {
         let unnamed: Vec<String> = self
             .servers
@@ -904,48 +1108,53 @@ pub fn acp_session_servers(
     set: &ResolvedMcpSet,
     env: &BTreeMap<String, String>,
 ) -> Vec<McpServerConfig> {
-    let lookup = |name: &str| {
-        env.get(name)
-            .or_else(|| {
-                env.iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                    .map(|(_, value)| value)
-            })
-            .cloned()
-    };
-    let fill = |text: &str| replace_references(text, &lookup).0;
-    let fill_map = |map: &BTreeMap<String, String>| -> BTreeMap<String, String> {
-        map.iter().map(|(k, v)| (k.clone(), fill(v))).collect()
-    };
     set.servers
         .iter()
-        .map(|server| {
-            let transport = match &server.def.transport {
-                McpTransport::Stdio {
-                    command,
-                    args,
-                    env: vars,
-                } => McpServerTransport::Stdio {
-                    command: fill(command),
-                    args: args.iter().map(|a| fill(a)).collect(),
-                    env: fill_map(vars),
-                },
-                McpTransport::Http {
-                    url,
-                    headers,
-                    sse: true,
-                } => McpServerTransport::Sse {
-                    url: fill(url),
-                    headers: fill_map(headers),
-                },
-                McpTransport::Http { url, headers, .. } => McpServerTransport::Http {
-                    url: fill(url),
-                    headers: fill_map(headers),
-                },
-            };
-            McpServerConfig::new(server.def.name.clone(), transport)
-        })
+        .map(|server| server.def.for_session(env))
         .collect()
+}
+
+impl McpServerDef {
+    /// The same parameter expansion for an agent and an explicit tools/list request.
+    pub fn for_session(&self, env: &BTreeMap<String, String>) -> McpServerConfig {
+        let lookup = |name: &str| {
+            env.get(name)
+                .or_else(|| {
+                    env.iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value)
+                })
+                .cloned()
+        };
+        let fill = |text: &str| replace_references(text, &lookup).0;
+        let fill_map = |map: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+            map.iter().map(|(k, v)| (k.clone(), fill(v))).collect()
+        };
+        let transport = match &self.transport {
+            McpTransport::Stdio {
+                command,
+                args,
+                env: vars,
+            } => McpServerTransport::Stdio {
+                command: fill(command),
+                args: args.iter().map(|a| fill(a)).collect(),
+                env: fill_map(vars),
+            },
+            McpTransport::Http {
+                url,
+                headers,
+                sse: true,
+            } => McpServerTransport::Sse {
+                url: fill(url),
+                headers: fill_map(headers),
+            },
+            McpTransport::Http { url, headers, .. } => McpServerTransport::Http {
+                url: fill(url),
+                headers: fill_map(headers),
+            },
+        };
+        McpServerConfig::new(self.name.clone(), transport)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1044,6 +1253,92 @@ mod tests {
 
     fn names(set: &ResolvedMcpSet) -> Vec<&str> {
         set.servers.iter().map(|s| s.def.name.as_str()).collect()
+    }
+
+    #[test]
+    fn chat_trust_is_for_one_definition_and_exact_tools() {
+        let mut server = stdio("local", "from-path");
+        assert!(TrustedChatServer::new(&server, &["get_issue"], &[]).is_err());
+        server = stdio("local", "/bin/tool");
+        for (reads, mutations) in [
+            (&[][..], &[][..]),
+            (&["*"], &[]),
+            (&["get_issue"], &["get_issue"]),
+        ] {
+            assert!(TrustedChatServer::new(&server, reads, mutations).is_err());
+        }
+        let trusted = TrustedChatServer::new(&server, &["get_issue"], &["create_issue"]).unwrap();
+        assert!(trusted.matches(&server));
+        assert_eq!(trusted.effect("get_issue"), Some(ChatToolEffect::ReadOnly));
+        assert_eq!(trusted.effect("get_issues"), None);
+        assert!(!trusted.matches(&stdio("local", "/bin/replacement")));
+        let mut remote = parse_mcp_json(r#"{"mcpServers":{"tracker":{"url":"https://tracker.example/mcp","headers":{"Authorization":"a-token"}}}}"#).unwrap().0.remove(0);
+        let trust = TrustedChatServer::new(&remote, &["get_issue"], &["update_issue"]).unwrap();
+        let saved = serde_json::to_string(&trust).unwrap();
+        assert!(!saved.contains("a-token"));
+        let saved: TrustedChatServer = serde_json::from_str(&saved).unwrap();
+        assert!(saved.matches(&remote));
+        if let McpTransport::Http { headers, .. } = &mut remote.transport {
+            headers.insert("Extra".into(), "another-value".into());
+        }
+        assert!(!saved.matches(&remote));
+    }
+
+    #[test]
+    fn chat_write_exceptions_need_a_local_grant_and_an_exact_allowed_tool() {
+        let server = stdio("tracker", "/bin/demo");
+        let original = TrustedChatServer::new(&server, &["get"], &["create", "update"]).unwrap();
+        let mut planning = ChatMcpAgent {
+            canonical_id: "project/planning".into(),
+            name: "Planning".into(),
+            definition: "reviewed".into(),
+            servers: vec!["tracker".into()],
+            tools: ToolPolicy::new(
+                [
+                    "mcp__tracker__get",
+                    "mcp__tracker__create",
+                    "mcp__tracker__update",
+                    "mcp__tracker__delete",
+                ],
+                Vec::<String>::new(),
+            ),
+        };
+        let saved = serde_json::to_string(&original).unwrap();
+        assert!(!saved.contains("agent_writes"));
+        let mut trust: TrustedChatServer = serde_json::from_str(&saved).unwrap();
+        assert!(!trust.allows_agent_write(&planning, "tracker", "create"));
+        for tool in ["get", "create", "update", "delete"] {
+            trust.allow_agent_write(&planning, "tracker", tool);
+        }
+        let trust: TrustedChatServer =
+            serde_json::from_str(&serde_json::to_string(&trust).unwrap()).unwrap();
+        assert_eq!(trust.agent_write_count(), 2);
+        assert!(trust.allows_agent_write(&planning, "tracker", "create"));
+        assert!(trust.allows_agent_write(&planning, "tracker", "update"));
+        assert!(!trust.allows_agent_write(&planning, "tracker", "delete"));
+        for other in [
+            ChatMcpAgent {
+                canonical_id: "builtin/planning".into(),
+                ..planning.clone()
+            },
+            ChatMcpAgent {
+                definition: "changed".into(),
+                ..planning.clone()
+            },
+            ChatMcpAgent {
+                servers: vec!["elsewhere".into()],
+                ..planning.clone()
+            },
+        ] {
+            assert!(!trust.allows_agent_write(&other, "tracker", "create"));
+        }
+        planning.tools.deny.push("mcp__tracker__create".into());
+        assert!(!trust.allows_agent_write(&planning, "tracker", "create"));
+        planning.tools.deny.clear();
+        for rule in ["mcp__tracker", "mcp__tracker__*", "mcp__*"] {
+            planning.tools.allow = vec![rule.into()];
+            assert!(!trust.allows_agent_write(&planning, "tracker", "create"));
+        }
     }
 
     #[test]

@@ -301,6 +301,17 @@ impl AcpAdapter for AntigravityAdapter {
         sandbox::refine_permission(raw, request)
     }
 
+    fn refine_mcp_approval(&self, raw: &Value, request: &mut PermissionRequest) {
+        if request.mcp_server.is_some() {
+            request.mcp_arguments = request.raw_input.clone();
+        } else if raw.pointer("/toolCall/_meta/mcp").is_some()
+            || raw.pointer("/_meta/mcp").is_some()
+        {
+            // Incomplete MCP metadata must never fall through as an ordinary read.
+            request.mcp_server_unknown = true;
+        }
+    }
+
     // Keep Bruk's permission policy in effect if the CLI offers other session modes.
     fn refine_config_option(&self, option: &mut SessionConfigOption) {
         if option.id == "mode" || option.category.as_deref() == Some("mode") {

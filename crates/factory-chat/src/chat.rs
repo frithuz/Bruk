@@ -6,9 +6,9 @@
 //! the module host, reopening the chat's own session after the first, so the agent keeps its
 //! whole conversation between turns while Bruk streams and records each turn. Messages sent
 //! during a reply steer it ([`ChatTurnControl::push_message`]), and the context window comes
-//! from the agent's usage reports. When the project's network policy leaves a request to people
-//! (a host to reach, a command to run outside the sandbox), the turn waits while the chat shows
-//! the question ([`ChatSession::permission_prompts`]) with Allow Once and Deny.
+//! from the agent's usage reports. For an MCP change in a read-only chat, or a network request
+//! or sandbox escape that needs approval, the turn waits while the chat shows the question
+//! ([`ChatSession::permission_prompts`]) with Allow Once and Deny.
 //!
 //! Turns get the same context as workflow steps (see [`crate::step_context`]): only the chosen
 //! agent and the skills it declares enter the agent's context, next to the repository's
@@ -1354,7 +1354,7 @@ pub enum ChatEvent {
     Notice {
         text: String,
     },
-    /// The agent asks for something the project's network policy leaves to the user, and the
+    /// The agent asks for a permission the host leaves to the user, and the
     /// turn waits until they answer through
     /// [`ModuleHost::answer_permission`](factory_modules::ModuleHost::answer_permission) with
     /// the prompt's id (Allow Once or Deny), or until its wait runs out.
@@ -1595,6 +1595,8 @@ pub struct ChatTurnRequest {
     pub agent_modules: AgentModules,
     /// MCP servers the chat starts without ([`ChatSession::mcp_left_out`]).
     pub mcp_left_out: Vec<String>,
+    /// The project's locally reviewed servers and tool classifications.
+    pub chat_mcp_trust: factory_config::mcp::ChatMcpTrust,
     /// How a workspace-write chat answers network requests and sandbox escapes: the project's
     /// policy.
     pub sandbox_network: SandboxNetworkPolicy,
@@ -1898,6 +1900,7 @@ pub(crate) fn resolve_chat_secrets(
 pub(crate) fn compile_chat_context(
     request: &ChatTurnRequest,
     project_mcp: &ProjectMcpState,
+    supports_approval: bool,
     resolved: Option<&ResolvedSecrets>,
     problems: &mut Vec<SecretProblem>,
 ) -> Result<StepContextBundle, ChatTurnError> {
@@ -1927,6 +1930,12 @@ pub(crate) fn compile_chat_context(
             left_out: &request.mcp_left_out,
             // The chat's access wins over the agent definition's.
             sandbox: Some(request.sandbox),
+            chat_mcp: (request.sandbox == ProjectSandboxMode::ReadOnly).then_some(
+                factory_config::mcp::ChatMcpAccess {
+                    trust: &request.chat_mcp_trust,
+                    supports_approval,
+                },
+            ),
         },
     )?;
     for problem in &bundle.secret_problems {

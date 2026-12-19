@@ -31,8 +31,8 @@ and start programs independently. Bruk's checks apply only to work it handles. R
 
   | Mode | Allowed | Asked about | Refused |
   |---|---|---|---|
-  | Read-only | reads, searches, fetches, other tools, the tools of the MCP servers the session started | — | edits, deletes, moves, commands, `network_host` requests, `escapes_sandbox` requests, the tools of MCP servers the session didn't start |
-  | Workspace write | the above, edits inside the working directory, sandboxed commands, `network_host` requests for the project's trusted hosts | other `network_host` requests, `escapes_sandbox` requests and edits in the agent's `protected_folders`, when the project says to ask | edits elsewhere (or that name no file), those requests and edits when it doesn't (the default), the tools of MCP servers the session didn't start |
+  | Read-only | reads, searches, fetches, other tools, eligible MCP tools in steps, trusted MCP reads and changes approved for the selected chat agent | other classified MCP changes in chats | edits, deletes, moves, commands, `network_host` and `escapes_sandbox` requests, other MCP calls |
+  | Workspace write | reads, searches, fetches, eligible MCP tools, other tools, edits inside the working directory, sandboxed commands, `network_host` requests for the project's trusted hosts | other `network_host` requests, `escapes_sandbox` requests and edits in the agent's `protected_folders`, when the project says to ask | edits elsewhere (or that name no file), those requests and edits when it doesn't (the default), the tools of MCP servers the session didn't start |
   | Full access | everything else | edits in the agent's `protected_folders`, when the project says to ask | those edits when it doesn't (the default), the tools of MCP servers the session didn't start |
 
   A question goes to the Inbox for a workflow step and into the chat for a chat turn, and
@@ -41,24 +41,26 @@ and start programs independently. Bruk's checks apply only to work it handles. R
   offers or picks the agent's "always" options, and doesn't ask about a request whose agent offers
   only those. Each question has an id of its own, and an answer for one that no longer waits is
   ignored. A module's part is only to fill in `network_host`, `escapes_sandbox`, `tool_name`,
-  `mcp_server` and `mcp_server_unknown`.
+  `mcp_server`, `mcp_arguments` and `mcp_server_unknown`.
 
   A request that names an MCP server (`mcp_server`) or an MCP tool (a `tool_name` of
   `mcp__<server>__<tool>`) is an MCP call, whatever its `kind` (Codex asks about one with an
   `execute` request): never an edit, a command or a sandbox escape, so neither the mode's rules for
-  those nor the network policy apply, and nobody is asked. In every mode it's allowed when the
-  session started its server and the tool lists allow the call, and refused otherwise. The lists
-  check it by its tool when it names one, and by its server when it names only that: allowed when
-  they allow every tool of the server, and refused when they allow only some of them. An edit,
+  those nor the network policy apply. The session must have started the server and its tool lists
+  must allow the call. [Read-only chats](../agents/mcp-servers.md#read-only-chats) also require
+  a trusted server and a classified tool. Changes require arguments and prompt the user unless
+  they [approved that tool for the selected agent](../agents/mcp-servers.md#allow-changes-for-one-agent).
+  In other sessions the lists check the tool when the request names one. A request naming
+  only the server can proceed when the lists allow every tool on that server. An edit,
   delete or move inside one of the agent's `protected_folders` (Codex's `.codex`, `.agents` and
   `.git`) isn't approved as one elsewhere in the working directory would be: in workspace write and
   full access it's asked about when the project's setting for sandbox escapes says to ask, and
   refused otherwise.
 
   Every mode refuses `ToolKind::SwitchMode`, an MCP call whose server the module couldn't tell
-  (`mcp_server_unknown`), and whatever the tool lists rule out; the tools of an
-  MCP server the agent's or step's `mcp:` list names count as allowed, so only a deny rule keeps
-  them out. A call to a tool of Bruk's own MCP server (`bruk`), in a session Bruk serves it to, is
+  (`mcp_server_unknown`), and whatever the tool lists rule out. An agent's or step's `mcp:`
+  list counts as allowing the named servers, subject to deny rules and any narrower tool
+  allow rules for that server. A call to a tool of Bruk's own MCP server (`bruk`), in a session Bruk serves it to, is
   allowed in every mode before any of this, and nobody is asked. Every command of an agent whose
   module leaves `supports_command_sandbox` off counts as a sandbox escape, but an MCP call never
   does. Each refusal shows in the transcript as a `Warning` event. For agents with
@@ -102,7 +104,8 @@ and start programs independently. Bruk's checks apply only to work it handles. R
 - **Sessions.** The host fills in the MCP servers' `${VAR}`s from the session's environment and
   leaves out, each with a warning, servers the agent can't start, a server named `bruk` (the name of
   Bruk's own) or one whose tools agents would take for its tools (`bruk__db`, `bruk_`), and in a
-  read-only session the servers neither the agent nor the step names. It also warns about each
+  read-only workflow step the servers neither the agent nor the step names. Read-only chats require
+  `supports_mcp_tool_approval` before a provider receives any project servers. The host warns about each
   server the agent or step names that a deny rule in the agent's tool lists kept out, naming the
   rule. A session Bruk gives tools of its own (subagents' start and wait tools) gets Bruk's own MCP
   server (see [Bruk's own MCP server](agent-providers/sessions.md#bruks-own-mcp-server)), or starts

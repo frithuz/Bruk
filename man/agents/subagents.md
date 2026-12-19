@@ -60,6 +60,8 @@ transcript or the chat says that subagents aren't available.
   again), its choice of repository settings, hooks and instruction files, and its effort.
 - **Its own tool lists,** `tools.allow` and `tools.deny`, not those of the agent that starts it.
   Bruk holds it to them as it holds a step's agent, whichever agent it runs on.
+  In a read-only chat, [automatic MCP changes](mcp-servers.md#allow-changes-for-one-agent)
+  apply only to the agent you selected. Subagents still need approval for each change.
 - **Its model** when the agent offers it, by value or name: one of the models the agent's last
   check listed, the list Validate checks it against, whatever the step's or chat's session offers
   (see [Models and effort](README.md#models-and-effort)). One that asks for none, or for

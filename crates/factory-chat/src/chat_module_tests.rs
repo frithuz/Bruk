@@ -362,6 +362,7 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
         secret_resolver: None,
         secrets_cache: None,
         agent_modules,
+        chat_mcp_trust: Default::default(),
         mcp_left_out: Vec::new(),
         sandbox_network: SandboxNetworkPolicy::default(),
         subagents: SubagentSettings::default(),
@@ -1883,6 +1884,42 @@ fn write_mcp(req: &ChatTurnRequest, json: &str) {
 }
 
 #[test]
+fn read_only_chat_withholds_trusted_servers_when_provider_cannot_gate_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Done."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    req.sandbox = ProjectSandboxMode::ReadOnly;
+    write_mcp(
+        &req,
+        r#"{"mcpServers":{"tracker":{"command":"/usr/bin/tracker"}}}"#,
+    );
+    let project = factory_config::mcp::load_project_mcp(&req.working_dir);
+    let server = &project.config().unwrap().servers[0];
+    req.chat_mcp_trust.insert(
+        server.name.clone(),
+        factory_config::mcp::TrustedChatServer::new(server, &["get_issue"], &["create_issue"])
+            .unwrap(),
+    );
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle);
+    assert!(rec.start().mcp_servers.is_empty());
+    assert!(
+        notices(&events)
+            .iter()
+            .any(|message| message.contains("can't guarantee approval"))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::McpServersReady(s) if !s.is_empty()))
+    );
+}
+
+#[test]
 fn a_chat_gets_the_servers_its_agent_names_whatever_its_allow_list_and_says_which_it_left_out() {
     let temp = tempfile::tempdir().unwrap();
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
@@ -2277,6 +2314,7 @@ fn a_chats_questions_are_not_saved_with_it() {
         agent: "Claude".to_owned(),
         tool_call_id: "net".to_owned(),
         title: "Network access".to_owned(),
+        mcp_arguments: None,
         kind: ToolKind::Other,
         network_host: Some("api.example.com".to_owned()),
         command: None,

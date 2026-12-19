@@ -539,6 +539,7 @@ impl AgentProvider for ClaudeAgent {
             .with_steering(true)
             .with_cost_reporting(true)
             .with_context_window(true)
+            .with_mcp_tool_approval(true)
             .with_mcp_stdio(true)
             .with_mcp_http(true)
             .with_mcp_sse(true)

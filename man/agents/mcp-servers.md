@@ -2,12 +2,11 @@
 
 Workflow steps and chats get MCP servers from one place: the repository's MCP file,
 `.agents/mcp_config.json`, or `.mcp.json` when that file doesn't exist (never both). The
-format is the usual `mcpServers` object; remote servers can give their address as `url`,
-`serverUrl` or `httpUrl`, and use SSE with `"type": "sse"`. Bruk keeps no server lists of its
-own and there's nothing to approve: every server in the file loads, except those marked
-`"disabled": true` and entries Bruk can't use (a name with anything but letters, digits, `-` and
-`_`, or neither a `command` nor a URL, or both). Put secrets in as `${VAR}`, and see
-**Secrets** below for where their values go.
+format is the usual `mcpServers` object. Remote servers can give their address as `url`,
+`serverUrl` or `httpUrl`, and use SSE with `"type": "sse"`. Bruk skips entries marked
+`"disabled": true` and entries it can't use. Use letters, digits, `-` and `_` in server names
+and supply either a `command` or a URL. Put secrets in as `${VAR}`.
+[Read-only chats](#read-only-chats) also require you to trust the server in Project Settings.
 
 ```json
 {
@@ -55,7 +54,8 @@ If the repository's `.codex/config.toml` also names a project server, Bruk gives
 server in `CODEX_CONFIG`. Its `env` and `http_headers` values, including secrets written
 literally in the MCP file, are then in the `codex-acp` process environment. Other processes
 running as your user can read them with `ps -E`. Bruk still accepts extra `env` keys in the
-Codex entry. It refuses `env_http_headers`, `bearer_token_env_var` and `env_vars` there because
+Codex entry except in read-only chats, where it refuses extra `env`, `cwd` or `http_headers`
+settings from that file. It refuses `env_http_headers`, `bearer_token_env_var` and `env_vars` there because
 they read from the adapter's environment. Remove the named keys or choose **Start Without It**
 for that server. See [Codex sessions](openai-codex.md#sessions).
 
@@ -72,9 +72,9 @@ inspector's **Config** row lists the servers chosen for a step (`MCP: linear`, o
 **Tool lists.** An agent's tool allow list (`tools.allow`) leaves out the servers it doesn't
 mention (`mcp__linear`), unless something names them. The built-in agents' allow lists mention no
 servers, so a step with one of them and no `mcp:` list gets no servers. A server the agent's or
-step's `mcp:` list names counts as allowed whatever the allow list says: it starts, and the agent
-may use its tools. So `agent: implementer` with `mcp: [linear]` gets Linear. Two rules still
-apply to a named server: a deny rule about the whole server (`mcp__linear`, `mcp__linear__*` or
+step's `mcp:` list names counts as allowed by the tool list. So a step with `agent: implementer`
+and `mcp: [linear]` gets Linear. Read-only chats also check the server and each tool as described
+below. Two tool rules still apply to a named server: a deny rule about the whole server (`mcp__linear`, `mcp__linear__*` or
 `mcp__*` under `tools.deny`) keeps it out, and the step's transcript or the chat says so, naming
 the server and the rule; and an allow list that mentions some of its tools
 (`mcp__linear__get_issue`) allows only those. When an allow list leaves a server out, the step's
@@ -83,25 +83,100 @@ the MCP file does; Bruk reads anything in the name but letters, digits, `-` and 
 Claude does in its tool names, so `mcp__my.db__query` is the rule `mcp__my_db__query`. Rules
 about Bruk's own server don't apply to its tools (see [Subagents](subagents.md)).
 
-**Calling a server's tools.** All three agents ask before calling an MCP tool in read-only and
-workspace-write steps and chats, and Bruk answers for you, without asking anyone: the call goes
-ahead when the session started its server and the agent's tool lists allow that tool, and is
-refused otherwise. It isn't a command, so a tool list without `Bash` (as the built-in planner's
-and reviewer's) doesn't stop it, and it never counts as running something outside the sandbox, so
-the project's network and sandbox-escape settings don't apply. When several of Codex's calls to
+## Read-only chats
+
+To look up issues while keeping your workspace read-only, open **Project Settings › MCP servers**
+and choose **Review tools** under the tracker. You can review existing selections without
+connecting. To get the current list, check the server definition first.
+
+- For a remote server, **Connect and list tools** sends the configured headers to its URL.
+- For a local server, **Start and list tools** runs the command in your project folder.
+  Startup itself can change files or contact services. Only start a program and arguments
+  you have checked, including any scripts they load. Use an absolute command path and fixed
+  arguments. Put variables in headers or the command's `env`.
+
+Bruk asks for the tool list without calling any tools. New tools start unchecked. A server's
+`readOnlyHint` suggests the **Read without asking** group. Tools without a positive hint go
+under **Ask before changes by default**. Check what each tool does before selecting it.
+
+- Select reads such as `get_issue` under **Read without asking** to let them run immediately.
+- Select tools such as `create_issue` or `update_issue` under **Ask before changes by default**
+  to review each call unless you [make an exception for an agent](#allow-changes-for-one-agent).
+- **Move to reads** and **Move to changes** let you correct the grouping. Moving a tool
+  clears its checkbox. **Select all** and **Deselect all** affect just their group.
+
+Choose **Trust server and save** or **Trust command and save**. Unchecked tools stay blocked.
+Trusting a local command lets it start automatically in eligible read-only chats. When editing
+an existing selection, choose **Save changes**. Saving with no tools selected removes trust.
+
+Bruk saves your choices locally for this project. A changed URL, command, arguments, headers or
+environment definition needs a fresh review. Changing the value of a referenced secret keeps the
+same definition. **Stop trusting** removes access from the next turn. A trusted server can start
+even without a selected agent or an `mcp:` list. Server selections, tool restrictions and servers
+you left out still apply. A provider that can't wait for approval before every call gets no project
+servers.
+
+When a change needs approval, the chat shows the server, tool and proposed arguments,
+including the target, with sensitive values hidden. **Allow Once** covers only that pending call. Even an identical repeat asks
+again. **Deny**, Stop, a timeout or an unavailable prompt leaves the change unmade. The chat
+and its subagents keep read-only access. Bruk refuses a call it can't identify, including when
+Codex asks about several pending calls by server alone. It also refuses a change without
+arguments to review.
+
+### Allow changes for one agent
+
+You can let Planning create and update issues without a prompt while keeping the workspace
+read-only. In the repository, give [the agent](../projects/definitions.md#agents) an exact
+allow rule for each tool it needs. For example, save this as `.agents/bruk/agents/planning.md`
+for an MCP server named `issues`.
+
+```markdown
+---
+name: Planning
+sandbox: read_only
+tools:
+  allow: [Read, Grep, Glob, mcp__issues__get_issue, mcp__issues__create_issue, mcp__issues__update_issue]
+---
+Plan the work and keep the issue tracker up to date.
+```
+
+1. Open **Project Settings › MCP servers › Review tools** for `issues`. Select `get_issue`
+   as a read and `create_issue` and `update_issue` as changes.
+2. Under **Allow changes without asking**, check the tools under **Planning · project/planning**
+   and save. You can check just one and review every call to the other.
+3. Select **Planning** in a **Read-only** chat. Planning can now use the checked tools
+   on any issue the server account can reach. This applies to every call in this project's
+   read-only chats with Planning. The workspace stays read-only.
+
+Only tools named individually in `tools.allow` appear here. A server name or wildcard alone
+doesn't qualify. Deny rules still apply. **Select all** in the changes group never
+grants exceptions. Each person reviews exceptions locally. A repository edit alone
+can't grant them.
+
+Other agents, chats without an agent and subagents still ask before changes. If the resolved
+agent definition or an attached skill changes, review the exceptions again. To restore
+prompts from the next turn, uncheck the exception and save. Unchecking the tool in the
+changes group blocks it for everyone in the project's read-only chats.
+
+## Workflow steps and other chat modes
+
+In read-only workflow steps and workspace-write steps and chats, all three agents ask Bruk
+before calling an MCP tool. Bruk allows the call when the session started its server and the
+agent's tool lists allow that tool. A tool list without `Bash`, like the built-in planner's or
+reviewer's, still permits eligible MCP calls. Bruk checks these calls separately from commands,
+so the project's network and sandbox-escape settings don't apply. When several of Codex's calls to
 one server are waiting, it asks about them without saying which tool each is: Bruk then allows the
 call when the tool lists allow every tool of that server, and refuses it, saying why, when they
 allow or deny only some of them. A Codex call that doesn't say which server it's for is refused,
 and the step's transcript or the chat says so: Bruk can't check it against the session's servers
 and the tool lists. The repository's own `.codex/config.toml` can't approve calls to a server
 Bruk gives Codex either (see [Codex](openai-codex.md#sessions)). In full access Codex and
-Antigravity call MCP tools without asking, so rules about some of a server's tools can't hold them there, and the session says so
-when it starts; a server the lists rule out entirely still doesn't start.
+Antigravity call MCP tools without asking, so rules about individual tools can't hold them
+there. The session warns you when it starts. A server the lists rule out entirely stays off.
 
-**Read-only steps and chats** only get the servers their agent or step names, and none without
-an `mcp:` list: MCP tools can change things, and not every agent asks before calling one. The
-session says which servers it started without. To use a server in a read-only step, name it in
-the step's or its agent's `mcp:` list. A read-only chat uses its agent's list.
+**Read-only workflow steps** still get only the servers their agent or step names, and none
+without an `mcp:` list. The session says which servers it started without. A step can name
+a server in its input.
 
 ```yaml
 id: triage
@@ -119,7 +194,9 @@ states:
   done: {type: final}
 ```
 
-**When a server doesn't work**, Bruk says so before the agent starts if it can tell (an invalid
+## When a server doesn't work
+
+Bruk says so before the agent starts if it can tell (an invalid
 file or entry, a `${VAR}` that isn't set, a server a step names that the file doesn't have or
 turns off), and afterwards from what the agent reports. Either way the step or chat shows a
 banner, red when the server stopped the work and amber when the agent went on without it, the
@@ -155,8 +232,8 @@ doing, since no agent waits for them: the step waits with **Try Again** and **St
 didn't open the session within 60 s. Try again, or stop the run."), and the chat's error has
 **Try Again**, which sends the message again. Neither leaves a server out.
 
-**Project Settings › MCP servers** shows the file as the project's checkout has it, read-only,
-with an **Open** button that opens it in its default app: each server's kind (stdio, http or
+**Project Settings › MCP servers** shows the file as the project's checkout has it. Choose
+**Open** to edit the file in its default app. The page shows each server's kind (stdio, http or
 sse), its command and arguments or URL, its env variables or headers by name (with values only
 where they use `${VAR}`, since others may be tokens), the variables it needs (and which of them
 are app secrets shared with the project), and whether it's disabled. An entry Bruk can't use says

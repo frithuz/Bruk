@@ -57,7 +57,7 @@ pub fn internal_credentials_redactor(
 
 /// The variable from Bruk's own environment, with the user's home folder as a fallback for
 /// `HOME`, which every module process gets.
-fn host_var(name: &str) -> Option<String> {
+pub(crate) fn host_var(name: &str) -> Option<String> {
     std::env::var(name).ok().or_else(|| {
         (name == "HOME")
             .then(dirs::home_dir)

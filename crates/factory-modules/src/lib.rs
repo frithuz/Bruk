@@ -90,6 +90,7 @@ mod issues_tests;
 #[cfg(all(test, feature = "langfuse"))]
 mod langfuse_s3_tests;
 mod log;
+pub mod mcp_discovery;
 pub mod native;
 mod notification;
 pub mod packages;

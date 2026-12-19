@@ -831,6 +831,7 @@ impl AppState {
             },
             settings: ProjectSettingsState {
                 project_settings,
+                demo_mcp: None,
                 unreadable_settings,
                 project_settings_tab: ProjectSettingsTab::IssuesAndIntake,
                 project_settings_feedback: None,
@@ -874,6 +875,7 @@ impl AppState {
             },
             held,
         };
+        app.settings.demo_mcp = crate::ProjectMcpView::for_demo(&app.core);
         app.inbox.file_agents_moved_notice(&app.core);
         file_held_run_items(
             &mut app.inbox,

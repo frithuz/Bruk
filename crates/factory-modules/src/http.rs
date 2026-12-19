@@ -67,8 +67,8 @@ pub(crate) struct UreqTransport {
 }
 
 impl UreqTransport {
-    pub(crate) fn new(app_version: &str) -> Self {
-        let agent = ureq::Agent::config_builder()
+    pub(crate) fn agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -79,9 +79,12 @@ impl UreqTransport {
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .build()
-            .into();
+            .into()
+    }
+
+    pub(crate) fn new(app_version: &str) -> Self {
         Self {
-            agent,
+            agent: Self::agent(),
             user_agent: format!("Bruk/{app_version}"),
         }
     }

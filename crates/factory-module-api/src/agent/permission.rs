@@ -91,6 +91,10 @@ pub struct PermissionRequest {
     /// [`PermissionRequest::is_for_mcp_server`].
     #[serde(default)]
     pub mcp_server: Option<String>,
+    /// Complete arguments of this pending MCP call, for review before a change.
+    /// Leave absent if the provider cannot supply them. Never infer them from a title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_arguments: Option<Value>,
     /// The request is to call an MCP tool, but neither it nor the tool call before it says which
     /// server's, so the module can't fill in [`mcp_server`](Self::mcp_server) (since API 0.3). The
     /// host refuses it in every mode, saying so in the transcript: it can't check the call against
@@ -115,6 +119,7 @@ impl PermissionRequest {
             escapes_sandbox: false,
             tool_name: None,
             mcp_server: None,
+            mcp_arguments: None,
             mcp_server_unknown: false,
             options: Vec::new(),
         }
@@ -160,6 +165,7 @@ setters!(PermissionRequest {
     with_escapes_sandbox(escapes_sandbox): exact bool;
     with_tool_name(tool_name): some String;
     with_mcp_server(mcp_server): some String;
+    with_mcp_arguments(mcp_arguments): some_exact Value;
     with_mcp_server_unknown(mcp_server_unknown): exact bool;
     with_option(options): push PermissionOption;
 });
