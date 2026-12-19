@@ -133,3 +133,8 @@ The lookup leaves the database untouched and works while the app is open.
 | [Costs](man/costs/README.md) | Tokens, the costs agents report, and the Dashboard |
 | [Modules](man/modules/README.md) | Managing modules, and writing your own |
 | [Working on Bruk](docs/README.md) | Architecture and building from source |
+
+## When is stable?
+
+We’ll tag Bruk 1.0 as stable once we’ve built a full project from start to finish using
+the software factory.
