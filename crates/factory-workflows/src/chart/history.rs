@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
-use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -77,62 +76,16 @@ impl Document {
         if !self.metadata.draft {
             self.validate()?;
         }
-        let problem = |error: io::Error| {
-            self.diagnostic("", format!("could not save {}: {error}", path.display()))
-        };
-        let conflict = || {
-            self.diagnostic(
-                "",
+        crate::source::write_checked(path, expected_source, self.source()).map_err(|error| {
+            let message = if error.kind() == io::ErrorKind::AlreadyExists {
                 format!(
                     "{} changed outside the editor. Your edits are still open.",
                     path.display()
-                ),
-            )
-        };
-        let verify = || match fs::read_to_string(path) {
-            Ok(current) if expected_source == Some(current.as_str()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && expected_source.is_none() => Ok(()),
-            Ok(_) => Err(conflict()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(conflict()),
-            Err(e) => Err(problem(e)),
-        };
-        verify()?;
-        if expected_source == Some(self.source()) {
-            return Ok(());
-        }
-        let tmp = path.with_file_name(format!(".bruk-{}.tmp", uuid::Uuid::new_v4()));
-        let mut options = fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp).map_err(problem)?;
-        let result = (|| {
-            file.write_all(self.source.as_bytes()).map_err(problem)?;
-            if expected_source.is_some() {
-                file.set_permissions(fs::metadata(path).map_err(problem)?.permissions())
-                    .map_err(problem)?;
-            }
-            file.sync_all().map_err(problem)?;
-            drop(file);
-            verify()?;
-            if expected_source.is_some() {
-                fs::rename(&tmp, path).map_err(problem)
+                )
             } else {
-                fs::hard_link(&tmp, path).map_err(|e| {
-                    if e.kind() == io::ErrorKind::AlreadyExists {
-                        conflict()
-                    } else {
-                        problem(e)
-                    }
-                })
-            }
-        })();
-        if result.is_err() || expected_source.is_none() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
+                format!("could not save {}: {error}", path.display())
+            };
+            self.diagnostic("", message)
+        })
     }
 }

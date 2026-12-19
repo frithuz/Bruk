@@ -82,8 +82,10 @@ that provider, including subagents, use the same account. A conditional step may
 
 The Workflows page lists each workflow's inputs, and its inspector says whether it starts from
 intake or only from Run…; the **Picks up issues** filter shows the workflows an issue can run.
-A workflow switched off in Project Settings › Workflows starts no run from anywhere, and the
-Workflows page marks it **Off**. Runs already going finish. A workflow
+A workflow switched off individually in **Project Settings › Workflows** starts no run from
+anywhere, and the Workflows page marks it **Off**. To remove all of Bruk's workflows from
+the project's lists and pickers, turn off [Built-in workflows](../projects/definitions.md#brukyaml)
+on the same tab. Runs already going finish. A workflow
 file that doesn't load isn't listed: the Workflows page's **Didn't load** banner names it and says
 why (see [Definitions](../projects/definitions.md)).
 
@@ -136,7 +138,7 @@ automatically, routing the reviewer's completion directly to `post` removes that
 
 A project's Workspace page (see [A project's Workspace](../projects/README.md#a-projects-workspace))
 lists its workflows and its runs. The workflows are its catalog, as the Workflows page lists it:
-its own, Bruk's built-in ones and those of the modules that are on, each saying where it comes from.
+its own, Bruk's built-in ones if enabled, and those of the modules that are on, each saying where it comes from.
 One switched off is marked **Off**, and one held back from new runs (see
 [Held-back workflows](held-runs.md#held-back-workflows)) says why; neither starts a run. The
 workflow you pick is kept for each project, and **Run…** opens its form, as on the Workflows page.

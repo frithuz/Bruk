@@ -352,3 +352,54 @@ fn duplicate_preserves_read_only_sources_references_and_existing_overrides() {
         CALL
     );
 }
+
+#[test]
+fn disabling_builtin_workflows_blocks_standalone_launches_but_keeps_project_overrides() {
+    use crate::BrukCatalog;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join(BRUK_CONFIG_DIR);
+    let workflows = dir.join("workflows");
+    fs::create_dir_all(&workflows).unwrap();
+    let before = BrukCatalog::load_for_project(root);
+    let builtin = before.resolve_workflow("builtin/fix-issue").unwrap();
+    fs::write(dir.join("bruk.yaml"), "modules: []\n").unwrap();
+    let load = || Catalog::load(Some(root), &builtins(), &[], Registry::default());
+    assert!(load().freeze("fix-issue").is_ok());
+
+    BrukManifest::set_builtin_workflows(root, false).unwrap();
+    let disabled = load();
+    assert!(disabled.diagnostics.is_empty());
+    assert_eq!(disabled.all_workflows().count(), 0);
+    assert!(disabled.freeze("fix-issue").is_err());
+    assert!(disabled.freeze("builtin/fix-issue").is_err());
+    assert!(disabled.freeze_document(builtin).is_err());
+
+    // Unqualified and qualified lookups still find a project override.
+    fs::write(
+        workflows.join("custom.yaml"),
+        "id: fix-issue\ninitial: done\nstates: {done: {type: final}}",
+    )
+    .unwrap();
+    let project = BrukCatalog::load_for_project(root);
+    assert_eq!(project.effective_workflows().len(), 1);
+    assert!(
+        project
+            .resolve_workflow_by_id_or_name("Fix issue")
+            .is_none()
+    );
+    assert!(project.resolve_workflow("builtin/fix-issue").is_none());
+    assert!(!project.disabled_builtin_workflow("fix-issue"));
+    assert!(project.disabled_builtin_workflow("builtin/fix-issue"));
+    assert!(project.disabled_builtin_workflow("Fix issue"));
+    assert!(!project.disabled_builtin_workflow("missing"));
+    let frozen = project.charts.freeze("fix-issue").unwrap();
+    assert_eq!(frozen.workflow.canonical_id, "project/fix-issue");
+    assert_eq!(project.charts.freeze("project/fix-issue").unwrap(), frozen);
+
+    BrukManifest::set_builtin_workflows(root, true).unwrap();
+    let restored = load();
+    assert!(restored.freeze("builtin/fix-issue").is_ok());
+    assert_eq!(restored.freeze("fix-issue").unwrap(), frozen);
+}

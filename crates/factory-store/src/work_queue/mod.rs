@@ -140,25 +140,30 @@ impl Queues {
     }
 }
 
+/// Old queue snapshots can carry workflow names into the sidebar and the
+/// reassignment picker. Leave the saved assignments and run history alone.
+fn displayed_queue(core: &Core, project: &str) -> ProjectWorkQueue {
+    let mut queue = queues().with(|queues| queues.queue_for_name(core, project));
+    if !queue.workflows.is_empty() {
+        workflows().with(|w| {
+            if let Some(catalog) = w.catalogs.get(project) {
+                queue
+                    .workflows
+                    .retain(|wf| !catalog.disabled_builtin_workflow(&wf.name));
+            }
+        });
+    }
+    queue
+}
+
 pub fn active_work_queue() -> ProjectWorkQueue {
-    core().with(|core| {
-        queues().with(|queues| {
-            let name = core.selected_project_name();
-            queues.queue_for_name(core, &name)
-        })
-    })
+    core().with(|core| displayed_queue(core, &core.selected_project_name()))
 }
 
 pub fn work_queue_for_project(id: ProjectId) -> ProjectWorkQueue {
     core().with(|core| {
-        queues().with(|queues| {
-            let name = core
-                .factory
-                .project(id)
-                .map(|p| p.name.clone())
-                .unwrap_or_default();
-            queues.queue_for_name(core, &name)
-        })
+        let name = core.factory.project(id).map_or("", |p| p.name.as_str());
+        displayed_queue(core, name)
     })
 }
 

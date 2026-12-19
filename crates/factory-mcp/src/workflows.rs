@@ -73,7 +73,7 @@ impl Definitions {
             (kind, origin, c.yaml.as_str())
         });
         Self {
-            catalog: Catalog::from_sources(&[], registry(), layers),
+            catalog: Catalog::from_sources(&sources.manifest, &[], registry(), layers),
             skipped: sources.issues,
         }
     }
@@ -194,4 +194,47 @@ fn supplied_sources_match_directory_precedence() {
     let ids = |c: &Catalog| c.workflows().map(|w| w.canonical_id()).collect::<Vec<_>>();
     assert_eq!(ids(&expected), ids(&actual));
     assert!(actual.workflow("team/fix-issue").is_some());
+}
+
+#[test]
+fn checkout_lists_and_exports_only_enabled_workflow_sources() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let checkout = Checkout::open(root.into()).unwrap();
+    let project = root.join(".agents/bruk");
+    fs::create_dir_all(root.join("team/workflows")).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        root.join("team/workflows/ship.yaml"),
+        "id: ship\ninitial: end\nstates: {end: {type: final}}",
+    )
+    .unwrap();
+    fs::write(
+        project.join("bruk.yaml"),
+        "builtin_workflows: false\nmodules: [{name: team, source: {path: team}}]",
+    )
+    .unwrap();
+    let page = list(&checkout, List { offset: None }).unwrap();
+    let rows = page["workflows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["canonical_id"], "team/ship");
+    let builtin = || {
+        export(
+            &checkout,
+            Export {
+                id: "builtin/fix-issue".into(),
+                full: false,
+            },
+        )
+    };
+    assert!(builtin().is_err());
+    assert!(
+        Definitions::load(&checkout)
+            .catalog
+            .composite("builtin/review-local-change")
+            .is_some()
+    );
+    factory_workflows::BrukManifest::set_builtin_workflows(root, true).unwrap();
+    assert!(builtin().is_ok());
 }

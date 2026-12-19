@@ -338,6 +338,126 @@ fn importing_without_metadata_reports_missing_agents_and_keeps_the_draft() {
 }
 
 #[test]
+fn builtin_workflows_follow_the_checkout_across_projects_clones_and_pulls() {
+    let temp = TempDir::new().unwrap();
+    let (path, dir) = project(temp.path(), "author");
+    let root = temp.path().join("author");
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let clone = |name: &str| {
+        git(temp.path(), &["clone", "author", name]);
+        let checkout = temp.path().join(name);
+        ProjectDatabase::open(&path)
+            .unwrap()
+            .register_project(name, &checkout, "trunk", "")
+            .unwrap();
+        checkout
+    };
+    let existing = clone("existing");
+    fs::write(
+        dir.join("triage.yaml"),
+        TRIAGE.replace("required: true", "required: false"),
+    )
+    .unwrap();
+    let manifest = dir.parent().unwrap().join("bruk.yaml");
+    let switch = "id:ps-builtin-workflows";
+    let settings = |app: &mut App| {
+        app.press_key("mod+shift+,").unwrap();
+        app.press("id:ps-tab-workflows").unwrap();
+        app.wait_for(switch).unwrap();
+    };
+    {
+        let mut app = overview(&path);
+        app.wait_for("id:wfo-row-fix-issue").unwrap();
+        settings(&mut app);
+        assert_eq!(
+            app.screen().accessibility_state(switch).unwrap().checked,
+            Some(nsh_core::Checked::True)
+        );
+        // A save must immediately replace the catalog even with the watcher off.
+        app.press("id:ps-auto-reload-workflows").unwrap();
+        app.press(switch).unwrap();
+        app.wait_for_gone("id:ps-workflow-switch-fix-issue", RUN_WAIT)
+            .unwrap();
+        assert!(
+            app.screen()
+                .matches("id:ps-workflow-switch-review-work")
+                .unwrap()
+        );
+        assert!(
+            fs::read_to_string(&manifest)
+                .unwrap()
+                .contains("builtin_workflows: false")
+        );
+        app.press("id:sidebar-workflows-1").unwrap();
+        app.wait_for("id:wfo-row-triage").unwrap();
+        for id in ["fix-issue", "review-pr", "local-feature"] {
+            assert!(!app.screen().matches(&format!("id:wfo-row-{id}")).unwrap());
+            assert!(
+                !app.screen()
+                    .matches(&format!("id:wfo-template-{id}"))
+                    .unwrap()
+            );
+        }
+        assert!(app.screen().matches("id:wfo-template-blank").unwrap());
+        app.press("id:sidebar-project-1").unwrap();
+        app.wait_for("id:workspace-workflow-triage").unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:workspace-workflow-fix-issue")
+                .unwrap()
+        );
+        app.press("id:sidebar-project-2").unwrap();
+        app.wait_for("id:workspace-workflow-fix-issue").unwrap();
+        assert!(!existing.join(".agents/bruk/bruk.yaml").exists());
+    }
+
+    git(&root, &["add", ".agents/bruk"]);
+    git(&root, &["commit", "-m", "Use project workflows"]);
+    git(&existing, &["pull", "--ff-only"]);
+    clone("fresh");
+    let mut app = overview(&path);
+    for id in 1..=3 {
+        app.press(&format!("id:sidebar-project-{id}")).unwrap();
+        app.wait_for("id:workspace-workflow-triage").unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:workspace-workflow-fix-issue")
+                .unwrap()
+        );
+    }
+    app.press("id:workspace-run").unwrap();
+    app.press("id:workspace-run-start").unwrap();
+    app.wait_for_within("text:/Completed 'Review work'/", RUN_WAIT)
+        .unwrap();
+    settings(&mut app);
+    assert_eq!(
+        app.screen().accessibility_state(switch).unwrap().checked,
+        Some(nsh_core::Checked::False)
+    );
+    app.press(switch).unwrap();
+    app.wait_for("id:ps-workflow-switch-fix-issue").unwrap();
+    app.press("id:sidebar-workflows-3").unwrap();
+    app.wait_for("id:wfo-row-fix-issue").unwrap();
+    assert!(app.screen().matches("id:wfo-template-fix-issue").unwrap());
+    assert!(
+        fs::read_to_string(manifest)
+            .unwrap()
+            .contains("builtin_workflows: false")
+    );
+}
+
+#[test]
 fn automatic_reload_follows_each_projects_switch_and_manual_reload_always_works() {
     let temp = TempDir::new().unwrap();
     let (path, first) = project(temp.path(), "one");
@@ -630,23 +750,21 @@ fn overview_uses_the_saved_revision_and_keeps_the_pending_override() {
     assert!(read(&dir.join("fix-issue.yaml")).metadata().draft);
 }
 
-#[test]
-fn queued_work_respects_drafts_renames_intake_validation_and_the_project_switch() {
+fn waiting_project(temp: &Path, workflow: &str) -> (PathBuf, PathBuf, ProjectDatabase) {
     use factory_github::ProjectWorkQueue;
     use factory_module_api::issues::{Issue, IssueList};
     use factory_types::{ProjectIntake, ProjectSourceId, WorkKind};
 
-    let temp = TempDir::new().unwrap();
-    let (db_path, dir) = project(temp.path(), "waiting");
+    let (db_path, dir) = project(temp, "waiting");
     let file = dir.join("not-the-id.yml");
     fs::write(&file, TRIAGE).unwrap();
     let db = ProjectDatabase::open(&db_path).unwrap();
     let source = ProjectSourceId::new("github");
     let mut row = ProjectIntake::new("Incoming", source.clone(), WorkKind::Issue);
-    row.workflow_name = Some("Review work".into());
+    row.workflow_name = Some(workflow.into());
     let mut settings = factory_config::ProjectSettings::empty(
         "waiting",
-        &temp.path().join("waiting").to_string_lossy(),
+        &temp.join("waiting").to_string_lossy(),
         "trunk",
     );
     settings.intakes.add(row).unwrap();
@@ -664,6 +782,45 @@ fn queued_work_respects_drafts_renames_intake_validation_and_the_project_switch(
     assert_eq!(queue.items.len(), 1);
     db.save_project_settings_and_queue(1, &settings, &queue)
         .unwrap();
+    (db_path, file, db)
+}
+
+#[test]
+fn saved_builtin_assignments_wait_and_the_picker_offers_project_workflows() {
+    let temp = TempDir::new().unwrap();
+    let (db_path, file, db) = waiting_project(temp.path(), "Fix issue");
+    let mut queue = db.load_project_work_queue(1).unwrap().unwrap();
+    queue
+        .workflows
+        .push(factory_github::ProjectWorkflowSummary {
+            name: "Fix issue".into(),
+            has_failed_run: false,
+        });
+    db.save_project_work_queue(1, &queue).unwrap();
+    let manifest = file.parent().unwrap().parent().unwrap().join("bruk.yaml");
+    fs::write(&manifest, "builtin_workflows: false\n").unwrap();
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-github-issue-13-waits").unwrap();
+    app.press("id:wq-card-github-issue-13").unwrap();
+    app.wait_for("text:/Built-in workflows are off/").unwrap();
+    assert!(!app.screen().enabled("id:wq-inspector-start-now").unwrap());
+    app.press("id:wq-inspector-use-another-workflow").unwrap();
+    app.wait_for("role:option[Review work]").unwrap();
+    assert!(!app.screen().matches("role:option[Fix issue]").unwrap());
+    app.press_key("escape").unwrap();
+    fs::write(&manifest, "builtin_workflows: true\n").unwrap();
+    app.wait_for_gone("text:/Built-in workflows are off/", RUN_WAIT)
+        .unwrap();
+    app.press("id:wq-inspector-use-another-workflow").unwrap();
+    app.wait_for("role:option[Fix issue]").unwrap();
+    assert!(db.list_all_workflow_runs().unwrap().is_empty());
+}
+
+#[test]
+fn queued_work_respects_drafts_renames_intake_validation_and_the_project_switch() {
+    let temp = TempDir::new().unwrap();
+    let (db_path, file, db) = waiting_project(temp.path(), "Review work");
     {
         let mut app = overview(&db_path);
         app.press("id:wfo-row-triage").unwrap();

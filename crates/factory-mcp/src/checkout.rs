@@ -25,6 +25,7 @@ pub struct Chart {
 
 #[derive(Default)]
 pub struct Sources {
+    pub manifest: BrukManifest,
     pub charts: Vec<Chart>,
     pub issues: std::collections::BTreeSet<&'static str>,
     bytes: usize,
@@ -91,8 +92,8 @@ impl Checkout {
                 out.issues
                     .insert("Only the first 16 definition packs were checked.");
             }
-            for pack in m.modules.into_iter().take(16) {
-                let ModuleSource::Path { path } = pack.source;
+            for pack in m.modules.iter().take(16) {
+                let ModuleSource::Path { path } = &pack.source;
                 let path = Path::new(path.trim());
                 let relative = path.strip_prefix(&self.path).unwrap_or(path);
                 if validate_identifier(&pack.name).is_ok()
@@ -100,12 +101,13 @@ impl Checkout {
                     && !relative.as_os_str().is_empty()
                     && let Ok(dir) = directory(&self.root, relative)
                 {
-                    out.layer(&dir, Some(pack.name));
+                    out.layer(&dir, Some(pack.name.clone()));
                 } else {
                     out.issues
                         .insert("Skipped an unsafe or unavailable definition pack.");
                 }
             }
+            out.manifest = m;
         } else {
             out.issues.insert("Invalid or unreadable bruk.yaml.");
         }

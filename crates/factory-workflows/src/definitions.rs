@@ -237,21 +237,18 @@ impl DefinitionRef {
     }
 }
 
-fn default_schema_version() -> u32 {
-    DEFAULT_MANIFEST_SCHEMA_VERSION
-}
-
 fn default_input_type() -> String {
     "string".to_owned()
 }
 
 /// Project or definition pack manifest loaded from `<project>/.agents/bruk/bruk.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BrukManifest {
-    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    /// Include Bruk's standalone workflows. Shared agents, skills and composites always load.
+    pub builtin_workflows: bool,
     /// Definition packs, read from the `modules:` key (named so for backward compatibility).
-    #[serde(default)]
     pub modules: Vec<ModuleDecl>,
 }
 
@@ -259,10 +256,13 @@ impl Default for BrukManifest {
     fn default() -> Self {
         Self {
             schema_version: DEFAULT_MANIFEST_SCHEMA_VERSION,
+            builtin_workflows: true,
             modules: Vec::new(),
         }
     }
 }
+
+mod manifest;
 
 impl BrukManifest {
     pub(crate) fn pack_namespaces(&self) -> impl Iterator<Item = &str> {
@@ -1598,29 +1598,25 @@ impl BrukCatalog {
 
         let project_config_dir = project_root.join(BRUK_CONFIG_DIR);
         let manifest_path = project_config_dir.join(BRUK_MANIFEST_FILE);
-        if manifest_path.is_file() {
-            match fs::read_to_string(&manifest_path) {
-                Ok(raw) => match serde_saphyr::from_str::<BrukManifest>(&raw) {
-                    Ok(manifest) => {
-                        catalog.manifest = manifest;
-                    }
-                    Err(err) => {
-                        catalog.load_diagnostics.push(CatalogDiagnostic {
-                            severity: DiagnosticSeverity::Error,
-                            subject: manifest_path.display().to_string(),
-                            message: format!("Invalid bruk.yaml manifest: {err}"),
-                        });
-                        catalog.push_unloaded_manifest(parser_reason(&err.to_string()));
-                    }
-                },
-                Err(err) => {
-                    catalog.load_diagnostics.push(CatalogDiagnostic {
-                        severity: DiagnosticSeverity::Error,
-                        subject: manifest_path.display().to_string(),
-                        message: format!("Could not read bruk.yaml: {err}"),
-                    });
-                    catalog.push_unloaded_manifest(format!("It can't be read: {err}"));
-                }
+        match BrukManifest::read(&manifest_path) {
+            Ok((manifest, _)) => catalog.manifest = manifest,
+            Err(err) => {
+                let (message, reason) = match &err {
+                    CatalogError::YamlParse { message, .. } => (
+                        format!("Invalid bruk.yaml manifest: {message}"),
+                        parser_reason(message),
+                    ),
+                    _ => (
+                        format!("Could not read bruk.yaml: {err}"),
+                        format!("It can't be read: {err}"),
+                    ),
+                };
+                catalog.load_diagnostics.push(CatalogDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    subject: manifest_path.display().to_string(),
+                    message,
+                });
+                catalog.push_unloaded_manifest(reason);
             }
         }
 
@@ -1750,11 +1746,13 @@ impl BrukCatalog {
         modules: &[ModuleDefinitions],
         registry: crate::registry::Registry,
     ) {
-        self.charts = crate::catalog::Catalog::load(
+        self.charts = crate::catalog::Catalog::load_layers(
             self.project_root.as_deref(),
+            &self.manifest,
             &crate::catalog::builtins(),
             modules,
             registry,
+            std::iter::empty(),
         );
         // Pack and manifest errors were already reported by the shared
         // agent and skill loader.
@@ -2197,6 +2195,16 @@ impl BrukCatalog {
         self.effective_workflows()
             .into_iter()
             .find(|wf| wf.name.to_ascii_lowercase() == needle)
+    }
+
+    /// A saved intake or queue item may still refer to a hidden workflow.
+    /// Check the project first so a same-named override stays runnable.
+    pub fn disabled_builtin_workflow(&self, query: &str) -> bool {
+        static BUILTINS: std::sync::LazyLock<BrukCatalog> =
+            std::sync::LazyLock::new(BrukCatalog::builtin_only);
+        !self.manifest.builtin_workflows
+            && self.resolve_workflow_by_id_or_name(query).is_none()
+            && BUILTINS.resolve_workflow_by_id_or_name(query).is_some()
     }
 
     /// Resolves an agent and applies its strictly additive `extends` inheritance chain.

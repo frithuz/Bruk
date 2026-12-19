@@ -1537,8 +1537,17 @@ fn workflows_tab() -> impl IntoElement {
                     }
                 }
 
-                let defaults_card = grouped_card("Execution defaults")
+                let builtin_workflows = store::project_builtin_workflows_enabled();
+                let sources_card = grouped_card("Workflow sources")
                     .child(card_divider())
+                    .child((!store::demo_mode()).then(|| toggle_row_with_id(
+                        Some("ps-builtin-workflows".into()),
+                        "Built-in workflows",
+                        "Show and run Bruk's workflows. Shared agents and composites stay available. Commit .agents/bruk/bruk.yaml to share this setting.",
+                        builtin_workflows,
+                        move || store::set_project_builtin_workflows(!builtin_workflows),
+                    )))
+                    .child((!store::demo_mode()).then(card_divider))
                     .child(static_row(
                         "Workflows folder",
                         settings.workflows_dir.clone(),
@@ -1557,10 +1566,11 @@ fn workflows_tab() -> impl IntoElement {
                     .gap(px(18.0))
                     .child(section_heading(
                         "Workflows",
-                        "Workflow definitions loaded from this repository. One switched off starts no run, by Run… or through intake; runs already going finish. A file that doesn't load is listed as Not loaded, with why.",
+                        "Switch off individual workflows on this Mac to prevent new runs from Run… or intake. Runs already in progress can finish.",
                     ))
+                    .child(sources_card)
+                    .child(settings_messages_strip())
                     .child(list_card)
-                    .child(defaults_card)
             })),
     )
 }

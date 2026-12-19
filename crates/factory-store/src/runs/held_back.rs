@@ -190,6 +190,7 @@ impl BranchHold {
 /// can't run its workflow, or its workflow is held back (BRUK-106).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueueWait {
+    BuiltinWorkflowsOff,
     /// Its workflow is switched off in Project Settings › Workflows.
     SwitchedOff {
         workflow: String,
@@ -216,7 +217,7 @@ impl QueueWait {
     /// (`"Frozen"`, `"Needs sign-in"`).
     pub fn label(&self) -> &'static str {
         match self {
-            Self::SwitchedOff { .. } => "Off",
+            Self::SwitchedOff { .. } | Self::BuiltinWorkflowsOff => "Off",
             Self::Draft { .. } => "Draft",
             Self::Incompatible {
                 kind: WorkKind::Issue,
@@ -234,6 +235,7 @@ impl QueueWait {
     /// Why its issue waits, as its inspector and the status line say it.
     pub fn message(&self) -> String {
         match self {
+            Self::BuiltinWorkflowsOff => "Built-in workflows are off for this project. Choose another workflow or turn them on in Project Settings › Workflows.".to_owned(),
             Self::Draft { workflow } => super::spawn::draft_message(workflow),
             Self::SwitchedOff { workflow } => switched_off_message(workflow),
             Self::Incompatible {
@@ -550,7 +552,11 @@ fn project_queue_wait(
         && project.is_some_and(ProjectSettings::starts_matching_work_automatically)
         && intake.is_some_and(|row| row.enabled && !row.suspended);
     let catalog = workflows.catalogs.get(project_name)?;
-    let workflow = catalog.resolve_workflow_by_id_or_name(&item.workflow_name)?;
+    let Some(workflow) = catalog.resolve_workflow_by_id_or_name(&item.workflow_name) else {
+        return catalog
+            .disabled_builtin_workflow(&item.workflow_name)
+            .then_some(QueueWait::BuiltinWorkflowsOff);
+    };
     if workflow_switched_off(project, workflow) {
         return Some(if workflow.draft {
             QueueWait::Draft {

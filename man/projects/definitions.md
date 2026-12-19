@@ -9,7 +9,7 @@ and `<namespace>/<id>` reaches another one's (`builtin/reviewer`).
 
 ```text
 .agents/bruk/
-├── bruk.yaml             Definition packs
+├── bruk.yaml             Built-in workflow setting and definition packs
 ├── agents/<id>.md        Agents: Markdown with YAML frontmatter
 ├── skills/<id>.md        Skills, or skills/<id>/SKILL.md
 ├── workflows/<id>.yaml   Workflows (.yaml or .yml)
@@ -22,8 +22,8 @@ skill can take its ID from its filename or skill folder. Bruk derives a readable
 
 ## Reloading definitions
 
-By default Bruk watches each project's `.agents/bruk/` folder for changes to workflows,
-composites, agents and skills, including when you switch branches. To turn this off for a
+By default Bruk watches each project's `.agents/bruk/` folder for changes to `bruk.yaml`,
+workflows, composites, agents and skills, including when you switch branches. To turn this off for a
 project, open **Project Settings › Workflows** and switch off **Reload project definitions
 automatically**. You can always press **Reload** on the Workflows page.
 
@@ -224,11 +224,23 @@ declare a suitable default in the child. Repeat the mapping at each nested call.
 
 ## bruk.yaml
 
-`bruk.yaml` brings in definition packs: folders laid out as `.agents/bruk/` is, each with a name
-that becomes its namespace. A pack's name follows the rule for ids, and can't be `builtin` or
-`project`. A relative `path` is from the project's root; a `git:` source isn't supported.
+In **Project Settings › Workflows**, turn off **Built-in workflows** to remove Bruk's
+workflows from this project's lists, templates and pickers. Existing runs keep going. Queued
+work assigned to a built-in workflow waits until you choose another workflow or turn built-in
+workflows back on. Project workflows can still use built-in
+agents, skills and composites such as `builtin/planner` and `composite/builtin/review-local-change`.
+
+Bruk saves `builtin_workflows: false` in `.agents/bruk/bruk.yaml` at the repository root,
+creating the file if needed. Commit and push it to share the setting. Teammates get it when
+they clone the repository or pull and reopen the project. Turn the switch back on to restore
+the workflows. They are on by default when the file or key is absent.
+
+The same file can bring in definition packs. Each pack is a folder laid out like `.agents/bruk/`.
+Its name becomes its namespace and follows the rule for IDs. The names `builtin` and `project`
+are reserved. A relative `path` starts at the repository root. Bruk only loads packs from disk.
 
 ```yaml
+builtin_workflows: false
 modules:
   - name: acme
     source:

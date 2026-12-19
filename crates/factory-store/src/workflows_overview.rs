@@ -11,7 +11,7 @@ use factory_modules::HOST_START_LIMIT;
 
 use factory_types::ProjectId;
 use factory_workflows::{
-    AgentDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, CompositeDef, DefinitionOrigin,
+    AgentDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, BrukManifest, CompositeDef, DefinitionOrigin,
     ProjectWorkflowsOverview, SkillDef, UnloadedDefinition, WorkflowDef, WorkflowTemplateKind,
     WorkflowsFilter, WorkflowsSort,
     catalog::Entry,
@@ -384,6 +384,34 @@ pub fn open_run_form() {
     if let Some(id) = selected {
         open_workflows_run_form(&id);
     }
+}
+
+/// This switch belongs to the checkout. The per-workflow switches in
+/// ProjectSettings stay local and survive a workflow leaving the catalog.
+pub fn project_builtin_workflows_enabled() -> bool {
+    core().with(|core| {
+        workflows().with(|w| {
+            w.catalogs
+                .get(&core.selected_project_name())
+                .is_none_or(|catalog| catalog.manifest.builtin_workflows)
+        })
+    })
+}
+
+pub fn set_project_builtin_workflows(enabled: bool) {
+    let Some((_, root)) = selected_project() else {
+        return;
+    };
+    batch(|| {
+        crate::project_settings::clear_project_settings_messages();
+        match BrukManifest::set_builtin_workflows(&root, enabled) {
+            Ok(()) => reload_active_project_catalog(),
+            Err(err) => project_settings().update(|settings| {
+                settings.project_settings_error =
+                    Some(format!("Could not save built-in workflows: {err}"));
+            }),
+        }
+    });
 }
 
 pub fn reload_active_project_catalog() {

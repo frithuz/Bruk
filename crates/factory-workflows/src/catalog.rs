@@ -122,6 +122,7 @@ impl Layered {
 
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
+    builtin_workflows_disabled: bool,
     workflows: Layered,
     composites: Layered,
     pub registry: Registry,
@@ -157,17 +158,40 @@ impl Catalog {
         modules: &[ModuleDefinitions],
         registry: Registry,
     ) -> Self {
-        Self::load_layers(root, builtins, modules, registry, std::iter::empty())
+        let mut diagnostic = None;
+        let manifest = root
+            .map(|root| {
+                let path = root.join(BRUK_CONFIG_DIR).join(BRUK_MANIFEST_FILE);
+                match BrukManifest::read(&path) {
+                    Ok((manifest, _)) => manifest,
+                    Err(err) => {
+                        diagnostic = Some(problem(path.display().to_string(), err.to_string()));
+                        BrukManifest::default()
+                    }
+                }
+            })
+            .unwrap_or_default();
+        let mut catalog = Self::load_layers(
+            root,
+            &manifest,
+            builtins,
+            modules,
+            registry,
+            std::iter::empty(),
+        );
+        catalog.diagnostics.extend(diagnostic);
+        catalog
     }
 
     /// Load already-authorized sources from lower to higher precedence.
     /// Never use their provenance paths to open files.
     pub fn from_sources<'a>(
+        manifest: &BrukManifest,
         modules: &[ModuleDefinitions],
         registry: Registry,
         sources: impl IntoIterator<Item = (DefinitionKind, DefinitionOrigin, &'a str)>,
     ) -> Self {
-        Self::load_layers(None, &builtins(), modules, registry, sources)
+        Self::load_layers(None, manifest, &builtins(), modules, registry, sources)
     }
 
     pub fn all_workflows(&self) -> impl Iterator<Item = &Entry> {
@@ -177,18 +201,23 @@ impl Catalog {
         &self.unloaded
     }
 
-    fn load_layers<'a>(
+    pub(crate) fn load_layers<'a>(
         root: Option<&Path>,
+        manifest: &BrukManifest,
         builtins: &DefinitionBundle,
         modules: &[ModuleDefinitions],
         registry: Registry,
         sources: impl IntoIterator<Item = (DefinitionKind, DefinitionOrigin, &'a str)>,
     ) -> Self {
         let mut catalog = Self {
+            builtin_workflows_disabled: !manifest.builtin_workflows,
             registry,
             ..Default::default()
         };
         for kind in [DefinitionKind::Workflow, DefinitionKind::Composite] {
+            if kind == DefinitionKind::Workflow && !manifest.builtin_workflows {
+                continue;
+            }
             for source in builtins.of_kind(kind) {
                 catalog.bundle_item(
                     kind,
@@ -199,25 +228,6 @@ impl Catalog {
             }
         }
         let dir = root.map(|p| p.join(BRUK_CONFIG_DIR));
-        let manifest = dir
-            .as_deref()
-            .map(|d| d.join(BRUK_MANIFEST_FILE))
-            .filter(|p| p.is_file())
-            .and_then(|p| {
-                let read = fs::read_to_string(&p)
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw| {
-                        serde_saphyr::from_str::<BrukManifest>(&raw).map_err(|e| e.to_string())
-                    });
-                match read {
-                    Ok(m) => Some(m),
-                    Err(e) => {
-                        catalog.problem(p.display().to_string(), e);
-                        None
-                    }
-                }
-            })
-            .unwrap_or_default();
         let mut namespaces: BTreeSet<_> = manifest
             .pack_namespaces()
             .chain([crate::PROJECT_NAMESPACE, crate::BUILTIN_NAMESPACE])
@@ -771,6 +781,9 @@ impl Catalog {
         &self,
         workflow: &crate::WorkflowDef,
     ) -> Result<crate::frozen::Frozen, String> {
+        if self.builtin_workflows_disabled && workflow.origin == DefinitionOrigin::BuiltIn {
+            return Err("Built-in workflows are disabled for this project".into());
+        }
         let document = workflow.document()?;
         validate_parameters(&document)?;
         if document.id() != workflow.id {

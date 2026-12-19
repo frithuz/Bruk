@@ -1899,10 +1899,20 @@ fn starts_row(intake: Option<factory_types::IntakeId>) -> impl IntoElement {
 fn workflow_picker(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl IntoElement + use<> {
     let key = item.work_key.clone();
     let current = item.workflow_name.clone();
-    let options = queue
-        .workflows
-        .iter()
-        .map(|workflow| SelectItem::new(workflow.name.clone(), workflow.name.clone()))
+    let mut names: Vec<_> = queue.workflows.iter().map(|wf| wf.name.clone()).collect();
+    if !store::demo_mode() {
+        for entry in store::active_workflows_overview().workflows {
+            if !entry.is_draft
+                && factory_workflows::intake_problem(&entry.inputs, item.work_key.kind).is_none()
+                && !names.contains(&entry.name)
+            {
+                names.push(entry.name);
+            }
+        }
+    }
+    let options = names
+        .into_iter()
+        .map(|name| SelectItem::new(name.clone(), name))
         .collect::<Vec<_>>();
     select()
         .test_id("wq-inspector-use-another-workflow")

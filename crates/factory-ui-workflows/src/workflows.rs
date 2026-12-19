@@ -792,6 +792,8 @@ fn empty_table_state(no_workflows_yet: bool) -> impl IntoElement {
             .child(
                 text(if store::demo_mode() {
                     "Create a workflow from scratch or start from a template below."
+                } else if !store::project_builtin_workflows_enabled() {
+                    "Create a workflow from scratch or import a JSON definition."
                 } else {
                     "Create a workflow from scratch, import a JSON definition, or start from a template below."
                 })
@@ -1098,9 +1100,15 @@ fn templates_section() -> impl IntoElement {
                 .flex_row()
                 .gap(px(10.0))
                 .child(template_card(WorkflowTemplateKind::Blank))
-                .child(template_card(WorkflowTemplateKind::FixAnIssue))
-                .child(template_card(WorkflowTemplateKind::ReviewPullRequest))
-                .child(template_card(WorkflowTemplateKind::LocalFeature))
+                .child(when(store::project_builtin_workflows_enabled, || {
+                    template_card(WorkflowTemplateKind::FixAnIssue)
+                }))
+                .child(when(store::project_builtin_workflows_enabled, || {
+                    template_card(WorkflowTemplateKind::ReviewPullRequest)
+                }))
+                .child(when(store::project_builtin_workflows_enabled, || {
+                    template_card(WorkflowTemplateKind::LocalFeature)
+                }))
                 .child(when(|| !store::demo_mode(), import_template_card)),
         )
 }
