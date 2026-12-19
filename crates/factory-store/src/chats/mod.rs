@@ -17,9 +17,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use factory_chat::{
-    ChatContextUsage, ChatEntry, ChatGitStatus, ChatNoticeTone, ChatSession, ChatSessionStatus,
-    ChatSessionSummary, ChatTokenBreakdown, ChatTurnControl, ChatUsageDelta, ChatWorkspace,
-    ChatWorktree, chat::remove_worktree_for_chat, worktree_has_submodules,
+    ChatContextUsage, ChatEntry, ChatGitStatus, ChatMcpStatus, ChatNoticeTone, ChatSession,
+    ChatSessionStatus, ChatSessionSummary, ChatTokenBreakdown, ChatTurnControl, ChatUsageDelta,
+    ChatWorkspace, ChatWorktree, chat::remove_worktree_for_chat, worktree_has_submodules,
 };
 use factory_modules::{PermissionAnswer, PermissionPrompt};
 use factory_secrets::ChatSecretsCache;
@@ -245,6 +245,7 @@ pub struct ActiveChatContext {
     pub chat_id: String,
     pub provider: AgentProviderId,
     pub usage: Option<ChatContextUsage>,
+    pub mcp_servers: Option<BTreeMap<String, ChatMcpStatus>>,
     /// The agent has a session (a turn has run).
     pub has_session: bool,
     pub running: bool,
@@ -1048,6 +1049,7 @@ pub fn active_chat_context() -> Option<ActiveChatContext> {
                 chat_id: chat.id.clone(),
                 provider: chat.provider.clone(),
                 usage: chat.context.clone(),
+                mcp_servers: chat.mcp_servers.clone(),
                 has_session: chat.provider_session_id.is_some(),
                 running: chat.is_running(),
                 tokens: chat.token_use(),

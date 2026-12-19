@@ -48,6 +48,7 @@ pub use session::{
 pub use tools::{
     COMMAND_TOOLS, EDIT_TOOLS, ToolCheck, ToolPolicy, ToolRule, claude_mcp_server_name,
     claude_tools_for, is_mcp_tool, is_mcp_tool_of, mcp_server_name_reads_as, mcp_tool_name,
+    mcp_tool_server,
 };
 
 use crate::{

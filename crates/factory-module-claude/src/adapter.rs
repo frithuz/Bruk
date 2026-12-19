@@ -304,6 +304,16 @@ impl McpStatus {
 }
 
 impl EventFilter for McpStatus {
+    fn mcp_tool_server(&self, update: &Value) -> Option<String> {
+        let meta = claude_meta(update)?;
+        if let Some(name) = meta.get("mcpServer").and_then(|s| s["name"].as_str()) {
+            return Some(name.to_owned());
+        }
+        let tool = meta.get("toolName")?.as_str()?;
+        factory_module_api::agent::mcp_tool_server(tool, self.servers.iter().map(String::as_str))
+            .map(str::to_owned)
+    }
+
     fn filter(&mut self, update: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent> {
         match self.status(update) {
             Some(status) => events

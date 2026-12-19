@@ -1217,7 +1217,7 @@ impl McpFailureTracker {
         Some((server.def.name.clone(), server.origin))
     }
 
-    /// The servers of `set` that no failure was recorded for: they reached the agent.
+    /// Servers with no outstanding failure, including those the agent never reported on.
     pub fn healthy(&self, set: &ResolvedMcpSet) -> Vec<(String, McpOrigin)> {
         set.servers
             .iter()

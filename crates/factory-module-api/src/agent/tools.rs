@@ -84,6 +84,31 @@ pub fn is_mcp_tool_of(tool: &str, server: &str) -> bool {
         .any(|prefix| tool.starts_with(prefix.as_str()))
 }
 
+/// Resolve a fully qualified MCP tool identifier against the servers offered to the agent.
+/// A server name can itself contain `__`, so never guess between two possible splits.
+pub fn mcp_tool_server<'a>(
+    tool: &str,
+    servers: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let (rest, separator) = if let Some(rest) = tool.strip_prefix(MCP_PREFIX) {
+        (rest, "__")
+    } else {
+        (tool.strip_prefix("mcp.")?, ".")
+    };
+    let mut matches = servers.into_iter().filter(|name| {
+        rest.strip_prefix(*name)
+            .and_then(|rest| rest.strip_prefix(separator))
+            .is_some_and(|short| {
+                !short.is_empty()
+                    && short
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            })
+    });
+    let server = matches.next()?;
+    matches.next().is_none().then_some(server)
+}
+
 /// One rule from a tool list. See [`ToolPolicy`] for how rules are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRule {

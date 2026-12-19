@@ -389,11 +389,27 @@ impl SessionCore {
             .then(|| filter.tool_evidence(raw))
             .flatten()
         });
-        for event in events {
-            if let AgentEvent::ToolCallUpdated(call) = &event
-                && let Some(detail) = evidence.take()
-            {
-                self.callbacks.on_tool_evidence(&call.id, detail);
+        // A filter can also release earlier events. Attach metadata only to its own call.
+        let mcp_server = |id: &str| {
+            if raw["toolCallId"].as_str() != Some(id) {
+                return None;
+            }
+            state
+                .filter
+                .as_ref()
+                .and_then(|f| f.mcp_tool_server(raw))
+                .or_else(|| state.events.mcp_tools.get(id).cloned())
+        };
+        for mut event in events {
+            match &mut event {
+                AgentEvent::ToolCallStarted(call) => call.mcp_server = mcp_server(&call.id),
+                AgentEvent::ToolCallUpdated(call) => {
+                    call.mcp_server = mcp_server(&call.id);
+                    if let Some(detail) = evidence.take() {
+                        self.callbacks.on_tool_evidence(&call.id, detail);
+                    }
+                }
+                _ => {}
             }
             self.callbacks.on_event(event);
         }
@@ -498,6 +514,17 @@ impl SessionCore {
         if self.require_mcp_approval {
             adapter.refine_mcp_approval(&params, &mut request);
         }
+        let mcp_server = request.tool_name.as_deref().and_then(|tool| {
+            let name = factory_module_api::agent::mcp_tool_server(
+                tool,
+                self.mcp_servers.iter().map(String::as_str),
+            )?;
+            (!request.mcp_server_unknown && request.is_for_mcp_server(name))
+                .then(|| name.to_owned())
+        });
+        if let Some(server) = &mcp_server {
+            state.events.mcp_tools.insert(id.clone(), server.clone());
+        }
         if known.is_none() {
             // A call the agent first mentions in its permission request: announce it.
             let info = ToolInfo {
@@ -509,6 +536,7 @@ impl SessionCore {
             if state.events.remember_tool(&id, info.clone()) {
                 let mut announced = state.events.close_streams();
                 let mut call = factory_module_api::agent::ToolCall::new(&id, info.title, info.kind);
+                call.mcp_server = mcp_server;
                 if let Some(raw) = info.raw_input {
                     call = call.with_raw_input(raw);
                 }

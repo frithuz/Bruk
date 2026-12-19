@@ -90,6 +90,10 @@ const QUIET_POLL_MAX: Duration = Duration::from_secs(1);
 /// and don't call back into the [`HostSession`] from it; hand the event to another thread for
 /// anything more.
 pub trait SessionEventSink: Send + Sync {
+    /// Project servers handed to the module, after all host-side exclusions. This says
+    /// nothing about whether the agent connected to them.
+    fn on_mcp_servers(&self, _names: &[String]) {}
+
     fn on_event(&self, event: AgentEvent);
 }
 
@@ -2860,6 +2864,9 @@ impl ModuleHost {
         if let Some(check) = &request.access_check {
             check.run()?;
         }
+        callbacks
+            .sink
+            .on_mcp_servers(callbacks.policy.mcp_servers());
         let opened = guard("starting a session", || {
             agent.provider.open_session(
                 &session_ctx,

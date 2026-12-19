@@ -23,6 +23,11 @@ session sends `AgentEvent`s:
 - `ToolCallStarted` and `ToolCallUpdated`, with the files they touch and their diffs;
 - `PlanUpdated`, `Usage`, `ModeChanged`, `ConfigOptionsUpdated`, `McpServerStatus` and `Warning`.
 
+When the agent identifies a tool's MCP server, set `mcp_server` on the `ToolCall` or its
+`ToolCallUpdate`. Use the server name from the session request. In a chat, Bruk counts
+access as confirmed when the call reaches `Completed` or the agent explicitly reports
+`McpServerState::Ready`. A permission decision alone leaves access unconfirmed.
+
 **Send a boundary when a block is complete, and not otherwise.** Bruk redacts secrets from the
 message and thought streams as they arrive, and has to hold back the end of each stream in case a
 secret continues in the next chunk. It only flushes a stream at its boundary (and when the turn

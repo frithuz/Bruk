@@ -10,8 +10,9 @@
 use std::collections::BTreeSet;
 
 use factory_chat::{
-    ChatAttachment, ChatContextKind, ChatContextUsage, ChatEntry, ChatGitStatus, ChatNoticeTone,
-    ChatSessionSummary, ChatSubagentRun, ChatToolStatus, ChatWorkspace, ChatWorktree, format_bytes,
+    ChatAttachment, ChatContextKind, ChatContextUsage, ChatEntry, ChatGitStatus, ChatMcpStatus,
+    ChatNoticeTone, ChatSessionSummary, ChatSubagentRun, ChatToolStatus, ChatWorkspace,
+    ChatWorktree, format_bytes,
 };
 use factory_storage::format_tokens;
 use factory_types::{
@@ -106,13 +107,39 @@ pub fn chat_view() -> impl IntoElement {
                     // The Model picker's list is open: the composer opens it too, to pick
                     // another model for one the agent doesn't offer (BRUK-266).
                     let picking_model = signal(false);
-                    view()
+                    let stacked = signal(false);
+                    let setup = view()
                         .flex_1()
+                        .min_w(px(0.0))
                         .min_h(px(0.0))
-                        .child(new_chat_intro(picking_model))
+                        .child(when(
+                            || store::selected_project_id().is_some(),
+                            || {
+                                view()
+                                    .flex_row()
+                                    .justify_end()
+                                    .px(px(22.0))
+                                    .pt(px(10.0))
+                                    .child(context_button(computed(store::active_chat_meta)))
+                            },
+                        ))
+                        .child(
+                            // Keep setup reachable above the composer when Context stacks below it.
+                            view().flex_1().min_h(px(0.0)).justify_center().child(
+                                scroll()
+                                    .flex_shrink(1.0)
+                                    .child(new_chat_intro(picking_model)),
+                            ),
+                        )
                         .child(when(
                             || store::selected_project_id().is_some(),
                             move || chat_composer(draft, true, move || picking_model.set(true)),
+                        ));
+                    conversation_panes(stacked)
+                        .child(setup)
+                        .child(when(
+                            || store::selected_project_id().is_some() && store::chat_context_open(),
+                            move || context_panel(stacked),
                         ))
                         .into_element()
                 }
@@ -574,10 +601,7 @@ fn relative_time_at(at: i64, now: i64) -> String {
 
 fn new_chat_intro(picking_model: Signal<bool>) -> impl IntoElement {
     view()
-        .flex_1()
-        .min_h(px(0.0))
         .items_center()
-        .justify_center()
         .px(px(28.0))
         .py(px(16.0))
         .gap(px(10.0))
@@ -1309,21 +1333,7 @@ fn chat_conversation(draft: Signal<String>, browsing: Stored<bool>) -> impl Into
         .min_h(px(0.0))
         .child(chat_header(meta, lock))
         .child(
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                // Keep at least 220 points of transcript beside Changes.
-                // Switching axis preserves focus, draft and scroll positions.
-                .on_layout(move |b: &nsh_core::geometry::Bounds<Points>| {
-                    stacked.set(b.size.width.0 < CHANGES_PANEL_WIDTH + 220.0);
-                })
-                .style_with(move |s| {
-                    if stacked.get() {
-                        s.flex_col()
-                    } else {
-                        s.flex_row()
-                    }
-                })
+            conversation_panes(stacked)
                 // The composer sits under the transcript, so it stays centered on it when the
                 // context panel is open.
                 .child(
@@ -1381,6 +1391,24 @@ fn chat_conversation(draft: Signal<String>, browsing: Stored<bool>) -> impl Into
                     changes_panel(stacked)
                 })),
         )
+}
+
+fn conversation_panes(stacked: Signal<bool>) -> View {
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        // Keep at least 220 points of transcript beside Changes.
+        // Switching axis preserves focus, draft and scroll positions.
+        .on_layout(move |b: &nsh_core::geometry::Bounds<Points>| {
+            stacked.set(b.size.width.0 < CHANGES_PANEL_WIDTH + 220.0);
+        })
+        .style_with(move |s| {
+            if stacked.get() {
+                s.flex_col()
+            } else {
+                s.flex_row()
+            }
+        })
 }
 
 fn conversation_panel(stacked: Signal<bool>, width: f32) -> View {
@@ -2221,21 +2249,29 @@ fn context_panel(stacked: Signal<bool>) -> impl IntoElement {
                     .px(px(14.0))
                     .pb(px(16.0))
                     .gap(px(14.0))
-                    .child(dynamic(move || match context.get() {
-                        Some(context) => context_body(context).into_element(),
-                        None => view().into_element(),
+                    .child(dynamic(move || context.with(|c| context_body(c.as_ref()))))
+                    .child(dynamic(move || {
+                        context.with(|c| match c {
+                            Some(context) => token_use_section(context),
+                            None => view().into_element(),
+                        })
                     }))
-                    .child(dynamic(move || match context.get() {
-                        Some(context) => token_use_section(&context),
-                        None => view().into_element(),
+                    .child(dynamic(move || {
+                        context.with(|c| mcp_servers_section(c.as_ref()))
                     })),
             ),
         )
 }
 
-fn context_body(context: ActiveChatContext) -> AnyElement {
-    let Some(usage) = context.usage.clone() else {
-        let message = if !context.has_session || context.running {
+fn context_body(context: Option<&ActiveChatContext>) -> AnyElement {
+    let Some(ActiveChatContext {
+        usage: Some(usage),
+        provider,
+        running,
+        ..
+    }) = context
+    else {
+        let message = if context.is_none_or(|c| !c.has_session || c.running) {
             "Send a message to see how the agent's context window fills up."
         } else {
             "The agent hasn't said how full its context window is yet."
@@ -2248,7 +2284,7 @@ fn context_body(context: ActiveChatContext) -> AnyElement {
             .into_element();
     };
 
-    let table = context_table(&usage);
+    let table = context_table(usage);
 
     let deferred: Vec<String> = usage
         .categories
@@ -2259,7 +2295,7 @@ fn context_body(context: ActiveChatContext) -> AnyElement {
 
     let mut body = view()
         .gap(px(14.0))
-        .child(context_summary(&usage, context.running))
+        .child(context_summary(usage, *running))
         .child(table);
     if !deferred.is_empty() {
         body = body.child(
@@ -2278,7 +2314,7 @@ fn context_body(context: ActiveChatContext) -> AnyElement {
     if !usage.has_breakdown {
         notes.push(format!(
             "{} reports how full the window is, not what fills it.",
-            store::agent_label(&context.provider)
+            store::agent_label(provider)
         ));
     }
     if let Some(at) = usage.autocompact_at {
@@ -2689,6 +2725,84 @@ fn token_use_section(context: &ActiveChatContext) -> AnyElement {
         ))
         .child(
             text(notes.join(" "))
+                .text_size(px(11.5))
+                .text_color(palette::text_subdued()),
+        )
+        .into_element()
+}
+
+/// The main session's evidence, independent of whether the agent reports usage.
+fn mcp_servers_section(context: Option<&ActiveChatContext>) -> AnyElement {
+    let servers = context.and_then(|c| c.mcp_servers.as_ref());
+    let mut rows: Vec<_> = servers.into_iter().flatten().collect();
+    // Stable within each group, keeping the map's alphabetical order.
+    rows.sort_by_key(|(_, status)| !status.confirmed());
+    let confirmed = rows.iter().filter(|(_, status)| status.confirmed()).count();
+    let mut header = view().flex_row().items_center().gap(px(6.0)).child(
+        text(format!("MCP servers · {confirmed} confirmed"))
+            .test_id("chat-mcp-count")
+            .role(AccessibilityRole::Header)
+            .flex_1()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette::text_primary()),
+    );
+    if let Some(chat) = context {
+        header = header.child(
+            text(if chat.running {
+                "This turn"
+            } else {
+                "Last turn"
+            })
+            .test_id("chat-mcp-scope")
+            .text_size(px(11.5))
+            .text_color(palette::text_subdued()),
+        );
+    }
+    let mut section = view()
+        .test_id("chat-mcp-servers")
+        .gap(px(8.0))
+        .child(header);
+    let note = match context {
+        None => "Send a message to see which MCP servers the agent gets.",
+        Some(chat) if servers.is_none() && chat.running => "Preparing the server list.",
+        Some(_) if servers.is_none() => "No server information was recorded for this turn.",
+        Some(_) if rows.is_empty() => "No MCP servers were offered to the agent.",
+        Some(_) if confirmed == 0 => "The agent hasn't confirmed access to any server.",
+        Some(_) => "Individual tools may still require permission.",
+    };
+    for (name, status) in rows {
+        let (label, color) = match status {
+            ChatMcpStatus::Unconfirmed => ("Unconfirmed", palette::text_subdued()),
+            ChatMcpStatus::ReportedReady => ("Reported ready", palette::success_text()),
+            ChatMcpStatus::ToolSucceeded => ("Tool succeeded", palette::success_text()),
+            ChatMcpStatus::Failed => ("Failed to start", palette::warning_text()),
+        };
+        let mut row = view()
+            .test_id(&format!("chat-mcp-server-{name}"))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                text(name.clone())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(palette::text_secondary()),
+            );
+        if status.confirmed() {
+            row = row.child(
+                view()
+                    .accessibility_elements_hidden(true)
+                    .child(icons::check(color)),
+            );
+        }
+        section = section.child(row.child(text(label).text_size(px(11.5)).text_color(color)));
+    }
+    section
+        .child(
+            text(note)
                 .text_size(px(11.5))
                 .text_color(palette::text_subdued()),
         )

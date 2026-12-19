@@ -180,6 +180,11 @@ pub trait EventFilter: Send {
     /// crate made of it. Return the events to report instead.
     fn filter(&mut self, update: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent>;
 
+    /// Explicit MCP identity in a tool call or update, independent of its display title.
+    fn mcp_tool_server(&self, _update: &Value) -> Option<String> {
+        None
+    }
+
     /// Tool metadata for the host only. Do not copy terminal fragments
     /// into the chat or treat them as individually redactable results.
     fn tool_evidence<'a>(&self, _update: &'a Value) -> Option<ToolEvidence<'a>> {

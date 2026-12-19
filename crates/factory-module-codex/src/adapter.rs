@@ -150,6 +150,17 @@ struct SessionReports {
 }
 
 impl EventFilter for SessionReports {
+    fn mcp_tool_server(&self, update: &Value) -> Option<String> {
+        if update["_meta"]["is_mcp_tool_call"] != true {
+            return None;
+        }
+        let input = &update["rawInput"];
+        input["server"]
+            .as_str()
+            .or_else(|| input["serverName"].as_str())
+            .map(str::to_owned)
+    }
+
     fn tool_evidence<'a>(&self, update: &'a Value) -> Option<ToolEvidence<'a>> {
         let meta = &update["_meta"];
         if meta["is_mcp_tool_call"] == true {

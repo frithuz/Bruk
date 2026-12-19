@@ -33,10 +33,10 @@ use factory_types::ProjectSandboxMode;
 use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
 
 use crate::{
-    ChatAttachment, ChatAttachmentUpload, ChatEntry, ChatEvent, ChatNoticeTone, ChatSession,
-    ChatSessionStatus, ChatTokenBreakdown, ChatToolStatus, ChatTurnControl, ChatTurnRequest,
-    ChatWorktree, ChatWorktreeSetup, execute_chat_turn_blocking, remove_chat_worktree,
-    spawn_chat_turn,
+    ChatAttachment, ChatAttachmentUpload, ChatEntry, ChatEvent, ChatMcpStatus, ChatNoticeTone,
+    ChatSession, ChatSessionStatus, ChatTokenBreakdown, ChatToolStatus, ChatTurnControl,
+    ChatTurnRequest, ChatWorktree, ChatWorktreeSetup, execute_chat_turn_blocking,
+    remove_chat_worktree, spawn_chat_turn,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1881,6 +1881,169 @@ fn server_names(start: &SessionStartRequest) -> Vec<String> {
 fn write_mcp(req: &ChatTurnRequest, json: &str) {
     fs::create_dir_all(req.working_dir.join(".agents")).unwrap();
     fs::write(req.working_dir.join(".agents/mcp_config.json"), json).unwrap();
+}
+
+#[test]
+fn mcp_silence_clears_old_errors_but_never_confirms_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|_| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    req.mcp_left_out.push("skipped".into());
+    write_mcp(
+        &req,
+        r#"{"mcpServers":{
+        "docs":{"command":"sh","env":{"KEY":"private-value"}},
+        "skipped":{"command":"sh"},"bruk":{"command":"sh"},
+        "old":{"type":"sse","url":"https://example.com/sse"}
+    }}"#,
+    );
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle);
+    assert_eq!(server_names(&rec.start()), ["docs"]);
+    assert!(
+        events.iter().any(
+            |e| matches!(e, ChatEvent::McpServersReady(s) if s.len() == 1 && s[0].0 == "docs")
+        )
+    );
+    let mut chat = session();
+    apply(&mut chat, &events);
+    assert_eq!(
+        chat.mcp_servers,
+        Some(BTreeMap::from([(
+            "docs".into(),
+            ChatMcpStatus::Unconfirmed
+        )]))
+    );
+    assert!(chat.context.is_none());
+    assert!(!chat.to_saved_json().unwrap().contains("private-value"));
+}
+
+#[test]
+fn mcp_access_follows_explicit_evidence_and_failures_in_order() {
+    use ChatMcpStatus::*;
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn| {
+        let report = |state| {
+            turn.send(AgentEvent::McpServerStatus {
+                server_name: "docs".into(),
+                state,
+                message: None,
+            })
+        };
+        report(McpServerState::Starting);
+        report(McpServerState::Ready);
+        report(McpServerState::Failed);
+        turn.send(AgentEvent::ToolCallStarted(ToolCall::new(
+            "1",
+            "mcp__docs__read",
+            ToolKind::Other,
+        )));
+        turn.send(AgentEvent::ToolCallStarted(ToolCall::new(
+            "2",
+            "mcp.search.find",
+            ToolKind::Other,
+        )));
+        turn.send(AgentEvent::ToolCallUpdated(
+            ToolCallUpdate::new("2").with_status(ToolCallStatus::Failed),
+        ));
+        turn.send(AgentEvent::ToolCallUpdated(
+            ToolCallUpdate::new("1").with_status(ToolCallStatus::Completed),
+        ));
+        report(McpServerState::Ready);
+        report(McpServerState::Failed);
+        turn.send(AgentEvent::ToolCallStarted(
+            ToolCall::new("3", "Read", ToolKind::Other)
+                .with_mcp_server("docs")
+                .with_status(ToolCallStatus::Completed),
+        ));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, _) = fake_host(temp.path(), caps(), script);
+    let req = request(temp.path(), modules(&host));
+    write_mcp(
+        &req,
+        r#"{"mcpServers":{"docs":{"command":"sh"},"search":{"command":"sh"}}}"#,
+    );
+    let (_, events) = run(&req);
+    let mut chat = session();
+    let mut statuses = Vec::new();
+    for event in &events {
+        chat.apply_event(event, 200);
+        if let Some(servers) = &chat.mcp_servers {
+            assert_eq!(servers["search"], Unconfirmed);
+            statuses.push(servers["docs"]);
+        }
+    }
+    statuses.dedup();
+    assert_eq!(
+        statuses,
+        [
+            Unconfirmed,
+            ReportedReady,
+            Failed,
+            ToolSucceeded,
+            Failed,
+            ToolSucceeded
+        ]
+    );
+    let mut loaded = ChatSession::from_saved_json(&chat.to_saved_json().unwrap()).unwrap();
+    assert_eq!(loaded.mcp_servers, chat.mcp_servers);
+    loaded.apply_event(&ChatEvent::TurnStarted, 201);
+    assert!(loaded.mcp_servers.is_none());
+    loaded.apply_event(&ChatEvent::McpServersOffered(vec!["docs".into()]), 202);
+    assert_eq!(loaded.mcp_servers.unwrap()["docs"], Unconfirmed);
+}
+
+#[test]
+fn mcp_ignores_ambiguous_unrelated_and_unfinished_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn| {
+        for (id, title) in [
+            ("1", "mcp__docs__dev__read"),
+            ("2", "echo mcp__docs__read"),
+            ("3", "mcp__docs__"),
+            ("4", "mcp.docs.read file"),
+            ("5", "mcp__unknown__read"),
+            ("6", "Read"),
+            ("7", "mcp__docs__startup"),
+        ] {
+            turn.send(AgentEvent::ToolCallStarted(
+                ToolCall::new(id, title, ToolKind::Other)
+                    .with_raw_input(serde_json::json!({"server":"docs","tool":"read"}))
+                    .with_status(ToolCallStatus::Completed),
+            ));
+        }
+        turn.send(AgentEvent::ToolCallStarted(
+            ToolCall::new("conflict", "mcp.docs.read", ToolKind::Other)
+                .with_mcp_server("docs__dev")
+                .with_status(ToolCallStatus::Completed),
+        ));
+        turn.send(AgentEvent::ToolCallStarted(ToolCall::new(
+            "open",
+            "mcp__docs__read",
+            ToolKind::Other,
+        )));
+        turn.send(AgentEvent::McpServerStatus {
+            server_name: "unknown".into(),
+            state: McpServerState::Ready,
+            message: None,
+        });
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, _) = fake_host(temp.path(), caps(), script);
+    let req = request(temp.path(), modules(&host));
+    write_mcp(
+        &req,
+        r#"{"mcpServers":{"docs":{"command":"sh"},"docs__dev":{"command":"sh"}}}"#,
+    );
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle);
+    let mut chat = session();
+    apply(&mut chat, &events);
+    let servers = chat.mcp_servers.unwrap();
+    assert_eq!(servers.len(), 2);
+    assert!(servers.values().all(|s| *s == ChatMcpStatus::Unconfirmed));
 }
 
 #[test]

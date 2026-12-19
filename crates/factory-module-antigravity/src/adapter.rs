@@ -487,6 +487,10 @@ impl ReplyReports {
 }
 
 impl EventFilter for ReplyReports {
+    fn mcp_tool_server(&self, update: &Value) -> Option<String> {
+        sandbox::mcp_server(update)
+    }
+
     fn filter(&mut self, update: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent> {
         let kind = update
             .get("sessionUpdate")

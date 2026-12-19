@@ -36,6 +36,9 @@ pub(crate) struct EventState {
     open: Option<Stream>,
     message_id: Option<String>,
     tools: HashMap<String, ToolInfo>,
+    /// Some agents identify the MCP tool only when asking permission. Associate the name
+    /// with the call, so it can accompany the result even if the title was generic.
+    pub(super) mcp_tools: HashMap<String, String>,
 }
 
 impl EventState {

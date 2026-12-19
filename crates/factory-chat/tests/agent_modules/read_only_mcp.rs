@@ -140,6 +140,17 @@ fn read_and_review_each_change_before_execution() {
             "{agent} {events:?}"
         );
         assert_eq!(ids.len(), 3);
+        // The agent asked for permission but never reported a completed call.
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::McpServersOffered(names) if names == &["tracker"]))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::McpServerStatus { .. }))
+        );
         assert!(notices(&events).iter().any(|n| n.contains("mystery")));
         assert!(!format!("{events:?}").contains("sensitive-test-value"));
         assert_eq!(
@@ -150,6 +161,31 @@ fn read_and_review_each_change_before_execution() {
         assert_eq!(start.sandbox_mode, SandboxMode::ReadOnly);
         assert!(start.require_mcp_approval);
         assert_eq!(start.mcp_servers.len(), 1);
+    }
+}
+
+#[test]
+fn mcp_permission_can_identify_an_announced_call_when_its_result_arrives() {
+    for agent in [BuiltinAgent::Claude, BuiltinAgent::Antigravity] {
+        let fake = agent.fake().starting_mcp_servers().on_prompt(move |turn| {
+            turn.tool_call(json!({"toolCallId":"read", "title":"Find issue", "kind":"other"}));
+            let answer = call(agent, turn, "read", "get_issue", json!({"id":12}));
+            turn.message(&answer);
+            turn.tool_call_update(json!({"toolCallId":"read", "status":"completed"}));
+            FakeTurnEnd::end_turn()
+        });
+        let f = fixture(agent, fake);
+        let (req, _) = mixed(&f);
+        let events = turn(req);
+        assert_eq!(reply(&events), "allow", "{agent} {events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::McpServerStatus {
+            server, status: ChatMcpStatus::ToolSucceeded
+        } if server == "tracker")),
+            "{agent} {events:?}"
+        );
     }
 }
 

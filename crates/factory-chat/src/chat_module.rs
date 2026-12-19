@@ -67,7 +67,7 @@ use factory_module_api::{
     agent::{
         AgentDescriptor, AgentError, AgentEvent, FileDiff, McpServerState, PromptCapabilities,
         PromptContent, PromptRequest, SandboxMode, StopReason, ToolCallStatus, ToolKind,
-        ToolPolicy, UsageReport, UsageScope,
+        ToolPolicy, UsageReport, UsageScope, mcp_tool_server,
     },
 };
 use factory_modules::telemetry::{Operation, Outcome, Source, Span};
@@ -90,7 +90,7 @@ use serde_json::Value;
 
 use crate::{
     chat::{
-        ChatContextUsage, ChatEntry, ChatEvent, ChatNoticeTone, ChatSessionStatus,
+        ChatContextUsage, ChatEntry, ChatEvent, ChatMcpStatus, ChatNoticeTone, ChatSessionStatus,
         ChatTokenBreakdown, ChatToolStatus, ChatTurnControl, ChatTurnError, ChatTurnRequest,
         ERROR_MAX_CHARS, TokenScope, UsageCount, compile_chat_context, format_tool_input,
         report_mcp_failure, report_preflight, resolve_chat_secrets, truncate_chars,
@@ -144,6 +144,7 @@ impl PermissionPrompter for ChatPrompter {
 
 /// What the turn thread hears while the agent works.
 enum Signal {
+    McpServers(Vec<String>),
     Event(AgentEvent),
     Done(Result<TurnOutcome, TurnError>),
     /// One of the chat's subagents' questions, or that a question doesn't wait any more. It goes
@@ -162,6 +163,19 @@ enum Signal {
     WentQuiet,
     /// One of the chat's subagents found the agent signed out (BRUK-126).
     ChildSignedOut,
+}
+
+/// Only the main session uses this sink. Children have their own sessions and tool ids.
+struct ChatEvents(mpsc::Sender<Signal>);
+
+impl SessionEventSink for ChatEvents {
+    fn on_mcp_servers(&self, names: &[String]) {
+        let _ = self.0.send(Signal::McpServers(names.to_owned()));
+    }
+
+    fn on_event(&self, event: AgentEvent) {
+        let _ = self.0.send(Signal::Event(event));
+    }
 }
 
 /// Puts a subagent's permission questions in the chat, as the chat's own are, naming the
@@ -538,9 +552,38 @@ fn diff_summary(diffs: &[FileDiff]) -> String {
         .join("\n")
 }
 
+/// Keep the call's identity until the agent reports its outcome. A generic title, a
+/// mention in prose or arbitrary tool arguments don't identify an MCP server.
+#[derive(Default)]
+enum ToolServer {
+    #[default]
+    Unknown,
+    Named(String),
+    Conflicting,
+}
+
+impl ToolServer {
+    fn note(&mut self, mcp: &ResolvedMcpSet, server: Option<&str>, title: Option<&str>) {
+        // Codex also uses a tool-shaped title for a startup notification.
+        let qualified = title
+            .filter(|title| !title.ends_with("__startup"))
+            .and_then(|title| {
+                mcp_tool_server(title, mcp.servers.iter().map(|s| s.def.name.as_str()))
+            });
+        for name in server.into_iter().chain(qualified) {
+            match self {
+                Self::Unknown => *self = Self::Named(name.to_owned()),
+                Self::Named(previous) if previous != name => *self = Self::Conflicting,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// A tool call the transcript shows as running.
 struct RunningTool {
     id: String,
+    server: ToolServer,
     status: ToolCallStatus,
     output: Option<String>,
     diffs: Vec<FileDiff>,
@@ -655,6 +698,7 @@ impl ChildChatLog {
                     input,
                     tool: RunningTool {
                         id: call.id,
+                        server: ToolServer::Unknown,
                         status: call.status,
                         output: None,
                         diffs: call.diffs,
@@ -815,6 +859,12 @@ impl<'a> TurnTranscript<'a> {
     /// Takes in one signal from the agent or its subagents (a turn's `Done` is the caller's).
     fn hear(&mut self, signal: Signal) {
         match signal {
+            Signal::McpServers(names) => {
+                self.mcp
+                    .servers
+                    .retain(|server| names.contains(&server.def.name));
+                self.send(ChatEvent::McpServersOffered(names));
+            }
             Signal::Event(event) => self.on_event(event),
             Signal::Child(event) => self.on_child(event),
             Signal::Subagent(signal) => self.on_subagent(signal),
@@ -1009,6 +1059,8 @@ impl<'a> TurnTranscript<'a> {
                 if is_subagent_tool_call(&call) {
                     return;
                 }
+                let mut server = ToolServer::Unknown;
+                server.note(&self.mcp, call.mcp_server.as_deref(), Some(&call.title));
                 let input = call
                     .raw_input
                     .as_ref()
@@ -1024,6 +1076,7 @@ impl<'a> TurnTranscript<'a> {
                 self.tools.retain(|tool| tool.id != call.id);
                 self.tools.push(RunningTool {
                     id: call.id,
+                    server,
                     status: call.status,
                     output: None,
                     diffs: call.diffs,
@@ -1034,6 +1087,11 @@ impl<'a> TurnTranscript<'a> {
                 let Some(index) = self.tools.iter().position(|tool| tool.id == update.id) else {
                     return;
                 };
+                self.tools[index].server.note(
+                    &self.mcp,
+                    update.mcp_server.as_deref(),
+                    update.title.as_deref(),
+                );
                 self.tools[index].update(update);
                 self.finish_if_done(index);
             }
@@ -1050,10 +1108,7 @@ impl<'a> TurnTranscript<'a> {
                 state: McpServerState::Ready,
                 ..
             } => {
-                // Its last error clears now rather than once the reply is over.
-                if let Some(server) = self.mcp_failures.ready(&self.mcp, &server_name) {
-                    self.send(ChatEvent::McpServersReady(vec![server]));
-                }
+                self.confirm_mcp(&server_name, ChatMcpStatus::ReportedReady);
             }
             AgentEvent::Warning { message } => {
                 self.close_blocks();
@@ -1085,6 +1140,11 @@ impl<'a> TurnTranscript<'a> {
             return;
         }
         let tool = self.tools.remove(index);
+        if tool.status == ToolCallStatus::Completed
+            && let ToolServer::Named(server) = &tool.server
+        {
+            self.confirm_mcp(server, ChatMcpStatus::ToolSucceeded);
+        }
         let (detail, output) = tool.result();
         self.send(ChatEvent::ToolFinished {
             tool_id: Some(tool.id),
@@ -1092,6 +1152,20 @@ impl<'a> TurnTranscript<'a> {
             detail,
             output,
         });
+    }
+
+    fn confirm_mcp(&mut self, name: &str, status: ChatMcpStatus) {
+        // Check membership and re-arm failure reporting if this server recovered.
+        if let Some(server) = self.mcp_failures.ready(&self.mcp, name) {
+            self.send(ChatEvent::McpServerStatus {
+                server: server.0.clone(),
+                status,
+            });
+            // Only an explicit ready report clears startup notifications immediately.
+            if status == ChatMcpStatus::ReportedReady {
+                self.send(ChatEvent::McpServersReady(vec![server]));
+            }
+        }
     }
 
     /// The context window as a usage report gives it, when it does.
@@ -1483,10 +1557,7 @@ pub(crate) fn run_module_turn(
     let session_request = session_request.on_quiet(move || {
         let _ = went_quiet.send(Signal::WentQuiet);
     });
-    let events = signals.clone();
-    let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
-        let _ = events.send(Signal::Event(event));
-    });
+    let sink = Arc::new(ChatEvents(signals.clone()));
     log::info!(
         target: "bruk::chat", "chat.turn.agent_module chat_id={chat_id} provider={} module={} sandbox={:?} resume={} mcp={} attachments={} subagents={}",
         provider.as_str(),

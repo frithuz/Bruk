@@ -191,6 +191,21 @@ shows the window with what fills it when the agent says, and what the chat has u
 Every token and cent a chat uses is recorded per turn and counted on the Dashboard (see
 [Costs](../costs/README.md)).
 
+### MCP servers
+
+Open **Context** and scroll to **MCP servers** to see which servers Bruk offered the chat
+agent. **This turn** updates while the agent works. **Last turn** shows what happened in
+the previous reply. Opening the panel makes no calls to the servers.
+
+Confirmed servers appear first. **Reported ready** means the agent said the server was ready.
+**Tool succeeded** means the agent successfully used a tool on that server. Other tools may
+still require permission. **Unconfirmed** means the agent hasn't provided either kind of
+evidence. Some agents report only failures, so an unconfirmed server may be working.
+
+**Failed to start** removes the server from the count until the agent reports it ready or
+uses a tool successfully. See [server problems and recovery](../agents/mcp-servers.md#when-a-server-doesnt-work).
+The count excludes subagent calls and resets at the start of every turn.
+
 ## Frozen chats
 
 Check the account named in the chat. If it needs sign-in, open that account in

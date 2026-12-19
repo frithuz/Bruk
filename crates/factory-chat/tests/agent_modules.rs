@@ -27,8 +27,8 @@ use factory_acp::{
     testing::{FakeAcpAgent, FakeTurn, FakeTurnEnd},
 };
 use factory_chat::{
-    ChatAttachment, ChatAttachmentUpload, ChatEvent, ChatSessionStatus, ChatTurnControl,
-    ChatTurnRequest, ChatWorktreeSetup, UsageCount, spawn_chat_turn,
+    ChatAttachment, ChatAttachmentUpload, ChatEvent, ChatMcpStatus, ChatSessionStatus,
+    ChatTurnControl, ChatTurnRequest, ChatWorktreeSetup, UsageCount, spawn_chat_turn,
 };
 use factory_config::SandboxNetworkPolicy;
 use factory_module_api::agent::{SandboxMode, ToolPolicy};
@@ -861,6 +861,36 @@ fn a_reopened_chat_keeps_its_model_effort_and_mode_on_each_agent() {
 #[path = "agent_modules/read_only_mcp.rs"]
 mod read_only_mcp;
 
+#[test]
+fn mcp_calls_with_generic_titles_use_each_agents_tool_metadata() {
+    for agent in BuiltinAgent::ALL {
+        let fake = agent.fake().on_prompt(move |turn| {
+            let meta = match agent {
+                BuiltinAgent::Claude => json!({"claudeCode":{"toolName":"mcp__docs__find"}}),
+                BuiltinAgent::Codex => json!({"is_mcp_tool_call":true}),
+                BuiltinAgent::Antigravity => json!({"mcp":{"server":"docs","tool":"find"}}),
+            };
+            turn.tool_call(json!({
+                "toolCallId":"find", "kind":"other", "title":"Find",
+                "rawInput":{"server":"docs","tool":"find","arguments":{"query":"private"}},
+                "_meta":meta, "status":"in_progress"
+            }));
+            turn.tool_call_update(json!({"toolCallId":"find","status":"completed"}));
+            FakeTurnEnd::end_turn()
+        });
+        let f = fixture(agent, fake);
+        let events = turn(f.request(ProjectSandboxMode::WorkspaceWrite));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::McpServerStatus {
+            server, status: ChatMcpStatus::ToolSucceeded
+        } if server == "docs")),
+            "{agent} {events:#?}"
+        );
+    }
+}
+
 /// How `agent` tells Bruk the project's `docs` server failed to start, on a session's first
 /// turn: Claude with a notice, Codex with a failed `mcp__docs__startup` tool call, and Antigravity
 /// with a reply of its own, its turn ending as usual. Returns whether the turn waits to be stopped.
@@ -968,6 +998,11 @@ fn each_agents_chat_hands_work_to_its_subagent() {
                 "inputTokens": 70*n, "cachedReadTokens": 30*n, "outputTokens": 20*n, "totalTokens": 120*n
             });
             if turn.prompt_text() != PROMPT {
+                // Even when the child reports success on a server offered to the parent,
+                // the parent's access remains unconfirmed.
+                turn.tool_call(json!({
+                    "toolCallId":"child", "title":"mcp__docs__read", "status":"completed"
+                }));
                 turn.message(&format!("done: {}", turn.prompt_text()));
                 return FakeTurnEnd::end_turn().with_usage(responses(1));
             }
@@ -1004,6 +1039,16 @@ fn each_agents_chat_hands_work_to_its_subagent() {
             panic!("{agent}: {} sessions", starts.len());
         };
         assert!(chat.bruk_mcp_server.is_some(), "{agent}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::McpServersOffered(names) if names == &["docs"]))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::McpServerStatus { .. }))
+        );
         let chat_prompt = chat.system_instructions.as_deref().unwrap();
         let child_prompt = child.system_instructions.as_deref().unwrap();
         assert!(chat_prompt.contains("Review the change."));

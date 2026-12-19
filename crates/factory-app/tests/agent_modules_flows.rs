@@ -3114,6 +3114,123 @@ fn a_server_the_agent_fails_to_start_in_a_chat_shows_on_the_mcp_view() {
 }
 
 #[test]
+fn chat_context_shows_mcp_access_before_usage_and_resets_it_between_chats_and_turns() {
+    use nsh_core::prelude::{Size, px};
+
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        if turn.text == "First chat" {
+            for (name, state) in [
+                ("docs", McpServerState::Ready),
+                ("git", McpServerState::Ready),
+                ("broken_search", McpServerState::Failed),
+            ] {
+                turn.emit(AgentEvent::McpServerStatus {
+                    server_name: name.into(),
+                    state,
+                    message: None,
+                });
+            }
+            turn.emit(AgentEvent::ToolCallStarted(
+                ToolCall::new("1", "mcp__git__list", ToolKind::Other)
+                    .with_raw_input(json!({"query":"private-input"}))
+                    .with_status(ToolCallStatus::Completed),
+            ));
+            turn.hold();
+            turn.usage(
+                used(42, 1)
+                    .with_context_used_tokens(42)
+                    .with_context_window_tokens(1000),
+            );
+        }
+        turn.reply("Finished.");
+        done()
+    });
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("access");
+    std::fs::create_dir_all(repo.join(".agents")).unwrap();
+    let config = repo.join(".agents/mcp_config.json");
+    std::fs::write(&config, r#"{"mcpServers":{
+        "api":{"command":"api-server"},"broken_search":{"command":"search-server"},
+        "docs":{"command":"docs-server"},"git":{"command":"git-server","env":{"TOKEN":"private-token"}}
+    }}"#).unwrap();
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    open_chats_for(&mut app, "access", &repo);
+    app.press("id:chat-context-btn").unwrap();
+    let new_chat = "Send a message to see which MCP servers the agent gets.";
+    app.wait_for(new_chat).unwrap();
+    assert!(fake.state().sessions.is_empty());
+    assert!(!app.screen().matches("id:chat-mcp-scope").unwrap());
+    app.set_viewport(Size::new(px(960.), px(700.))).unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_inside("id:chat-context-panel", "id:chat-drop-zone");
+    assert!(
+        layout.edges("id:chat-composer-input").bottom <= layout.edges("id:chat-context-panel").top
+    );
+    app.set_viewport(Size::new(px(1440.), px(920.))).unwrap();
+
+    app.type_text("id:chat-composer-input", "First chat")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("id:chat-mcp-server-git >> text:Tool succeeded", WAIT)
+        .unwrap();
+    for selector in [
+        "MCP servers · 2 confirmed",
+        "This turn",
+        "id:chat-mcp-server-docs >> text:Reported ready",
+        "id:chat-mcp-server-api >> text:Unconfirmed",
+        "id:chat-mcp-server-broken_search >> text:Failed to start",
+    ] {
+        assert!(app.screen().matches(selector).unwrap(), "{selector}");
+    }
+    assert!(!app.screen().matches("id:chat-tokens-table").unwrap());
+    assert!(!app.screen().texts().iter().any(|t| t.contains("private-")));
+    let layout = Layout::of(app.screen());
+    layout.assert_one_line("id:chat-mcp-count");
+    assert!(
+        layout.edges("id:chat-context-status").bottom <= layout.edges("id:chat-mcp-servers").top
+    );
+    assert!(
+        layout.edges("id:chat-mcp-server-git").bottom <= layout.edges("id:chat-mcp-server-api").top
+    );
+    fake.state().release_turn = true;
+    app.wait_for_within("Last turn", WAIT).unwrap();
+    app.wait_for("id:chat-tokens-table").unwrap();
+    let layout = Layout::of(app.screen());
+    assert!(
+        layout.edges("id:chat-context-table").bottom <= layout.edges("id:chat-tokens-table").top
+    );
+    assert!(layout.edges("id:chat-tokens-table").bottom <= layout.edges("id:chat-mcp-servers").top);
+    assert!(app.screen().shows("MCP servers · 2 confirmed"));
+
+    app.press("id:chat-new-btn").unwrap();
+    app.wait_for(new_chat).unwrap();
+    assert!(!app.screen().shows("Tool succeeded"));
+    app.type_text("id:chat-composer-input", "Silent chat")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("Last turn", WAIT).unwrap();
+    assert!(app.screen().shows("MCP servers · 0 confirmed"));
+    assert!(
+        app.screen()
+            .matches("id:chat-mcp-server-git >> text:Unconfirmed")
+            .unwrap()
+    );
+    app.press("role:tab[First chat]").unwrap();
+    app.wait_for("MCP servers · 2 confirmed").unwrap();
+    assert_eq!(fake.state().prompts.len(), 2);
+
+    std::fs::remove_file(config).unwrap();
+    app.type_text("id:chat-composer-input", "Next turn")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("No MCP servers were offered to the agent.", WAIT)
+        .unwrap();
+    assert!(!app.screen().matches("id:chat-mcp-server-git").unwrap());
+}
+
+#[test]
 fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
     let fake = Fake::ready();
     fake.script(|turn| {

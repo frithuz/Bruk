@@ -126,12 +126,14 @@ impl EventRedactor {
             }
             AgentEvent::ToolCallStarted(mut call) => {
                 call.title = self.text(&call.title);
+                call.mcp_server = call.mcp_server.map(|name| self.text(&name));
                 self.json(&mut call.raw_input);
                 self.locations(&mut call.locations);
                 self.diffs(&mut call.diffs);
                 vec![AgentEvent::ToolCallStarted(call)]
             }
             AgentEvent::ToolCallUpdated(mut update) => {
+                update.mcp_server = update.mcp_server.map(|name| self.text(&name));
                 if let Some(title) = &mut update.title {
                     *title = self.redactor.redact(title);
                 }

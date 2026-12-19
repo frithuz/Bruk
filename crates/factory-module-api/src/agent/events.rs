@@ -111,6 +111,10 @@ pub struct ToolCall {
     pub id: String,
     /// For people (`"Read src/main.rs"`, `"cargo test"`).
     pub title: String,
+    /// The server this tool belongs to, when identified by the agent. Only a completed
+    /// call demonstrates access. This field has no effect on permission decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<String>,
     #[serde(default)]
     pub kind: ToolKind,
     #[serde(default)]
@@ -129,6 +133,7 @@ impl ToolCall {
         Self {
             id: id.into(),
             title: title.into(),
+            mcp_server: None,
             kind,
             status: ToolCallStatus::Pending,
             raw_input: None,
@@ -139,6 +144,7 @@ impl ToolCall {
 }
 
 setters!(ToolCall {
+    with_mcp_server(mcp_server): some String;
     with_status(status): exact ToolCallStatus;
     with_raw_input(raw_input): some_exact Value;
     with_location(locations): push FileLocation;
@@ -155,6 +161,9 @@ pub struct ToolCallUpdate {
     pub status: Option<ToolCallStatus>,
     #[serde(default)]
     pub title: Option<String>,
+    /// The server of a call whose identity became known after it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<String>,
     /// What the tool gave back, as text for the transcript.
     #[serde(default)]
     pub output_text: Option<String>,
@@ -172,6 +181,7 @@ impl ToolCallUpdate {
             id: id.into(),
             status: None,
             title: None,
+            mcp_server: None,
             output_text: None,
             raw_output: None,
             locations: Vec::new(),
@@ -181,6 +191,7 @@ impl ToolCallUpdate {
 }
 
 setters!(ToolCallUpdate {
+    with_mcp_server(mcp_server): some String;
     with_status(status): some_exact ToolCallStatus;
     with_title(title): some String;
     with_output_text(output_text): some String;

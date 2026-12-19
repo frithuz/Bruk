@@ -194,6 +194,10 @@ states:
   done: {type: final}
 ```
 
+To check which servers the chat agent has reached, open **Context** in the chat and scroll
+to [MCP servers](../chats/README.md#mcp-servers). That list reflects the servers offered to
+the main agent for the turn, which can differ from the list in Project Settings.
+
 ## When a server doesn't work
 
 Bruk says so before the agent starts if it can tell (an invalid
@@ -201,8 +205,12 @@ file or entry, a `${VAR}` that isn't set, a server a step names that the file do
 turns off), and afterwards from what the agent reports. Either way the step or chat shows a
 banner, red when the server stopped the work and amber when the agent went on without it, the
 Inbox gets a **Setup** item with **Set Variable…** or **Open MCP Servers…** and **Dismiss**, and
-macOS shows a notification. The item clears once the server starts. A server an agent or step
-names stops the work when it fails; otherwise the agent carries on without it.
+macOS shows a notification. A server an agent or step names stops the work when it fails.
+Otherwise the agent carries on without it.
+
+An earlier error can clear when a later turn ends without a report of another failure.
+If the agent said nothing about the server and didn't use a tool on it, **Context** still
+shows **Unconfirmed**.
 
 **When the agent reports it.** No agent waits for its servers before it opens a session: each
 starts them alongside, and says which failed in its own way once the session is open. Claude says

@@ -479,6 +479,22 @@ pub struct UnreadableProvider {
     value: Value,
 }
 
+/// What the main agent has demonstrated about one server in a single turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMcpStatus {
+    Unconfirmed,
+    ReportedReady,
+    ToolSucceeded,
+    Failed,
+}
+
+impl ChatMcpStatus {
+    pub fn confirmed(self) -> bool {
+        matches!(self, Self::ReportedReady | Self::ToolSucceeded)
+    }
+}
+
 /// A conversation with one agent in one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSession {
@@ -558,6 +574,10 @@ pub struct ChatSession {
     /// The context window after the latest turn, when known.
     #[serde(default)]
     pub context: Option<ChatContextUsage>,
+    /// Only names and evidence for this turn (the last turn between replies). An empty
+    /// map means the agent got no servers. Older chats have no reading at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<BTreeMap<String, ChatMcpStatus>>,
     /// Tokens of the chat's finished turns, by kind (turns from before Bruk recorded kinds
     /// are left out).
     #[serde(default)]
@@ -668,6 +688,7 @@ impl ChatSession {
             workspace: ChatWorkspace::Checkout,
             worktree: None,
             context: None,
+            mcp_servers: None,
             token_breakdown: ChatTokenBreakdown::default(),
             turn_tokens: ChatTokenBreakdown::default(),
             turn_session_total: None,
@@ -917,6 +938,7 @@ impl ChatSession {
             ChatEvent::TurnStarted => {
                 self.status = ChatSessionStatus::Running;
                 self.turn_start = self.entries.len();
+                self.mcp_servers = None;
             }
             ChatEvent::ProviderSessionStarted {
                 session_id,
@@ -983,7 +1005,34 @@ impl ChatSession {
                     start_failure: false,
                 });
             }
+            ChatEvent::McpServersOffered(names) => {
+                self.mcp_servers = Some(
+                    names
+                        .iter()
+                        .cloned()
+                        .map(|name| (name, ChatMcpStatus::Unconfirmed))
+                        .collect(),
+                );
+                return delta;
+            }
+            ChatEvent::McpServerStatus { server, status } => {
+                if let Some(previous) = self.mcp_servers.as_mut().and_then(|s| s.get_mut(server)) {
+                    // A later ready report doesn't erase the stronger evidence of a call.
+                    if !matches!(
+                        (*previous, *status),
+                        (ChatMcpStatus::ToolSucceeded, ChatMcpStatus::ReportedReady)
+                    ) {
+                        *previous = *status;
+                    }
+                }
+                return delta;
+            }
             ChatEvent::McpServerFailed(problem) => {
+                if let Some(server) = &problem.server
+                    && let Some(status) = self.mcp_servers.as_mut().and_then(|s| s.get_mut(server))
+                {
+                    *status = ChatMcpStatus::Failed;
+                }
                 self.entries.push(ChatEntry::McpProblem {
                     problem: problem.clone(),
                     start_failure: true,
@@ -1419,7 +1468,15 @@ pub enum ChatEvent {
     /// The agent couldn't start an MCP server it was given: the problem for the transcript and
     /// the Inbox (its reason redacted), and the server's last error in the project's MCP view.
     McpServerFailed(McpProblem),
-    /// MCP servers that started for this turn, so earlier notifications about them can clear.
+    /// The main agent's actual server list, before any reports about those servers.
+    McpServersOffered(Vec<String>),
+    /// Direct evidence from the main agent, independent of token usage and error cleanup.
+    McpServerStatus {
+        server: String,
+        status: ChatMcpStatus,
+    },
+    /// Clear earlier notifications. At turn end this includes servers the agent never
+    /// mentioned, so it cannot confirm access.
     McpServersReady(Vec<(String, McpOrigin)>),
     /// The agent didn't open the turn's session in time, whatever its MCP servers were doing: an
     /// error after which the chat can send the message again (Try Again).
