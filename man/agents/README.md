@@ -146,13 +146,17 @@ the page saves as you change it. Pick a level the list offers to replace it.
 - **The repository's own settings.** Every session treats its project as trusted, so the agent
   loads the repository's own settings, hooks and instructions as it would in your own checkout:
   Claude its `.claude` settings, hooks, skills, commands and `CLAUDE.md`; Codex its `.codex`
-  config, rules and `AGENTS.md`; Antigravity its hooks, `AGENTS.md` and `GEMINI.md`. Bruk
-  adds no instructions of its own from the repository, so none appear twice. A Bruk agent with
+  config, rules and `AGENTS.md`; Antigravity its hooks, `AGENTS.md` and `GEMINI.md`. A Bruk agent with
   `include_repo_instructions: false` (see [Definitions](../projects/definitions.md#agents)) keeps
   all of that out on Claude. On Codex it keeps out `AGENTS.md` and hooks, but not the `.codex`
   config and rules, which Codex's adapter loads in every session, read-only ones included (see
   [Codex](openai-codex.md#sessions)). Antigravity applies the repository-instructions setting to the CLI process,
   including its access to hook files, `AGENTS.md` and `GEMINI.md`.
+- **Repository skills.** Bruk lists [skills checked into `.agents/skills/`](../projects/definitions.md#skills)
+  from the active checkout or worktree, even in a chat with no named agent. It asks the agent
+  to read a skill when you name it or the task matches its description. The list excludes
+  personal skills and skills bundled with a provider. Each agent, including a subagent, can
+  opt out with `include_repo_instructions: false`. Skills grant no additional permissions.
 - **Bruk's rules still win.** The step's or chat's sandbox mode, tool lists, network policy, model
   and effort, and the MCP servers Bruk gives the session, hold whatever the repository's settings
   say: a Claude allow rule in the repository still asks Bruk first, and a Codex `sandbox_mode`,

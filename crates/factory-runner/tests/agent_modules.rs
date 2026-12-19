@@ -1020,6 +1020,15 @@ fn each_agents_step_hands_work_to_its_subagent() {
             FakeTurnEnd::end_turn().with_usage(usage())
         });
         let f = fixture(agent, fake);
+        let skill = f.repo.join(".agents/skills/review/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(
+            &skill,
+            "---\nname: review\ndescription: Review the change.\n---\nCheck the diff.",
+        )
+        .unwrap();
+        git(&f.repo, &["add", ".agents/skills"]);
+        git(&f.repo, &["commit", "--quiet", "-m", "Add review skill"]);
         let events = run(f.request_with(ProjectSandboxMode::WorkspaceWrite, "lead"));
         let (status, error) = run_status(&events);
         assert_eq!(status, RunExecutionState::Succeeded, "{agent} {error:?}");
@@ -1035,6 +1044,15 @@ fn each_agents_step_hands_work_to_its_subagent() {
         };
         assert_eq!(step.sandbox_mode, SandboxMode::WorkspaceWrite, "{agent}");
         assert!(step.bruk_mcp_server.is_some(), "{agent}");
+        for session in [step, child] {
+            let prompt = session.system_instructions.as_deref().unwrap();
+            assert_eq!(
+                prompt.matches(".agents/skills/review/SKILL.md").count(),
+                1,
+                "{agent} {prompt}"
+            );
+            assert!(prompt.contains("Review the change.") && !prompt.contains("Check the diff."));
+        }
         assert_eq!(child.sandbox_mode, SandboxMode::ReadOnly, "{agent}");
         assert!(child.bruk_mcp_server.is_none(), "{agent}");
         assert_eq!(step_finished(&events).tokens, 2 * TOKENS, "{agent}");

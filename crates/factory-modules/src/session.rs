@@ -2750,6 +2750,13 @@ impl ModuleHost {
             }),
         });
 
+        if request.include_repo_instructions {
+            workspace::append_repository_skills(
+                &request.working_dir,
+                &mut request.system_instructions,
+                &mut warnings,
+            );
+        }
         for warning in warnings {
             callbacks.emit(AgentEvent::warning(warning));
         }
@@ -2768,7 +2775,7 @@ impl ModuleHost {
         start.additional_dirs = request.additional_dirs.clone();
         start.is_isolated_worktree = request.is_isolated_worktree;
         start.is_throwaway_copy = copy.is_some();
-        start.system_instructions = request.system_instructions.clone();
+        start.system_instructions = request.system_instructions;
         start.include_repo_instructions = request.include_repo_instructions;
         start.model = request.model.clone();
         start.reasoning_effort = request.reasoning_effort.clone();

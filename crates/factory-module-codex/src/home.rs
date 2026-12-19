@@ -590,6 +590,8 @@ impl LockedHome {
             exclude.push("CODEX_CONFIG".into());
         }
         let spec = crate::native::protect(spec, native, &mut exclude);
+        // The host lists the checkout's skills. Native discovery would also advertise
+        // ~/.agents/skills even with a private CODEX_HOME.
         let mut config = json!({
             "developer_instructions": "",
             "skills": {"include_instructions": false, "bundled": {"enabled": false}},

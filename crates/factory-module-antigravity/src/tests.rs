@@ -722,6 +722,9 @@ fn overlapping_sessions_keep_their_own_hook_policy_without_changing_checkout_tru
     let checkout = tempfile::tempdir().unwrap();
     let attachments = tempfile::tempdir().unwrap();
     let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let skill = f.workspace.path().join(".agents/skills/review/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, "Review the change.").unwrap();
     let mut hooks = Vec::new();
     for dir in [f.workspace.path(), attachments.path()] {
         let file = dir.join(".agents/hooks.json");
@@ -764,7 +767,10 @@ fn overlapping_sessions_keep_their_own_hook_policy_without_changing_checkout_tru
     .into_iter()
     .enumerate()
     {
+        let include = req.include_repo_instructions;
         let restricted = f.open(req, &callbacks);
+        assert!(can_read(&f.server_spec(0), &skill));
+        assert_eq!(can_read(&f.server_spec(idx + 1), &skill), include);
         for file in &hooks {
             assert!(can_read(&f.server_spec(0), file));
             assert!(!can_read(&f.server_spec(idx + 1), file));

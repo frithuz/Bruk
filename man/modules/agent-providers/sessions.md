@@ -401,6 +401,13 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
 
 ## The repository's own settings and instructions
 
+When `include_repo_instructions` is on, the host adds a list of tracked
+`.agents/skills/<name>/SKILL.md` files from `working_dir` to `SessionStartRequest::system_instructions`.
+Pass the instructions through on every open, including when the chat has no named agent.
+Keep personal and bundled skill discovery off. The agent reads a matching skill with its
+ordinary tools under the session's existing permission policy. A session that opts out
+still gets the full text of explicitly declared Bruk skills.
+
 Every session treats its project as trusted: when it includes the repository's own settings, hooks
 and instructions (`SessionStartRequest::include_repo_instructions`, on by default), the agent loads
 them itself, `CLAUDE.md` and `AGENTS.md` included, and when it doesn't, the module keeps all of

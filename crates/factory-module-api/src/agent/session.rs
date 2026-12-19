@@ -175,7 +175,8 @@ pub struct SessionStartRequest {
     #[serde(default)]
     pub is_throwaway_copy: bool,
     pub sandbox_mode: SandboxMode,
-    /// The Bruk agent's instructions, sent ahead of the first prompt.
+    /// The Bruk agent's instructions and declared skills, plus the host's list of repository
+    /// skills when enabled. Send these ahead of the first prompt, including on reopen.
     #[serde(default)]
     pub system_instructions: Option<String>,
     /// Let the agent load the repository's own settings, hooks and instructions (`AGENTS.md`,

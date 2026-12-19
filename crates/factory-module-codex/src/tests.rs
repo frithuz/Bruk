@@ -356,6 +356,7 @@ fn new_resume_and_load_apply_the_session_policy() {
         json!({ "apps": false, "plugins": false, "hooks": false, "multi_agent_v2": false })
     );
     assert_eq!(load["project_doc_max_bytes"], 0);
+    assert_eq!(load["skills"], config["skills"]);
     let events = callbacks.events();
     assert!(events.iter().any(|e| matches!(e, AgentEvent::McpServerStatus{server_name,state:McpServerState::Failed,message} if server_name=="docs" && message.as_deref()==Some("The docs server timed out"))));
     assert!(!events.iter().any(|e| matches!(

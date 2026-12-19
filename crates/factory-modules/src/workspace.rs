@@ -30,6 +30,9 @@ use crate::worktrees::{
     GIT_TIMEOUT, add_detached_worktree_then, entry_common_dir, with_worktree_lock,
 };
 
+mod skills;
+pub(crate) use skills::append_repository_skills;
+
 /// Files up to this size are kept in memory when a read-only step starts, so the host can put
 /// back what the agent changed even in files that already had uncommitted changes.
 const KEPT_CONTENT_LIMIT: usize = 1024 * 1024;
@@ -1965,6 +1968,93 @@ mod tests {
             status_paths(output),
             ["a.txt", "new.txt", "old.txt", "dir/file"]
         );
+    }
+
+    #[test]
+    fn repository_skills_list_only_tracked_direct_children_and_ignore_invalid_headers() {
+        let dir = repo();
+        let skills = dir.path().join(".agents/skills");
+        for (folder, text) in [
+            (
+                "first",
+                "\u{feff}---\r\nname: Alpha\r\ndescription: First skill.\r\nallowed-tools: Bash\r\n---\r\nPrivate body.",
+            ),
+            ("broken", "---\nname: [\n---\nBroken body."),
+            ("nested/child", "---\nname: nested\n---\nBody."),
+            ("last", "# No frontmatter\nPrivate body."),
+        ] {
+            let path = skills.join(folder);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("SKILL.md"), text).unwrap();
+        }
+        run(dir.path(), &["add", ".agents/skills"]);
+        fs::create_dir(skills.join("local")).unwrap();
+        fs::write(skills.join("local/SKILL.md"), "Untracked").unwrap();
+        let mut prompt = Some("Declared skill.".to_owned());
+        append_repository_skills(dir.path(), &mut prompt, &mut Vec::new());
+        let prompt = prompt.unwrap();
+        assert!(prompt.starts_with("Declared skill.\n\n"));
+        assert!(prompt.contains("Alpha") && prompt.contains("First skill."));
+        assert!(prompt.contains(".agents/skills/last/SKILL.md"));
+        assert_eq!(prompt.matches("/SKILL.md").count(), 2);
+        for excluded in ["Bash", "Private body", "broken", "nested", "local"] {
+            assert!(!prompt.contains(excluded), "{prompt}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_skills_never_follow_links_to_personal_skills() {
+        use std::os::unix::fs::symlink;
+
+        let dir = repo();
+        let home = tempfile::tempdir().unwrap();
+        let skill = ".agents/skills/review/SKILL.md";
+        for root in [dir.path(), home.path()] {
+            fs::create_dir_all(root.join(".agents/skills/review")).unwrap();
+            fs::write(root.join(skill), "---\nname: personal\n---\nPrivate.").unwrap();
+        }
+        run(dir.path(), &["add", skill]);
+        for path in [skill, ".agents/skills/review", ".agents/skills", ".agents"] {
+            let target = dir.path().join(path);
+            if target.is_dir() {
+                fs::remove_dir(&target).unwrap();
+            } else {
+                fs::remove_file(&target).unwrap();
+            }
+            symlink(home.path().join(path), &target).unwrap();
+            let mut prompt = None;
+            append_repository_skills(dir.path(), &mut prompt, &mut Vec::new());
+            assert_eq!(prompt, None, "{path}");
+            fs::remove_file(&target).unwrap();
+        }
+    }
+
+    #[test]
+    fn repository_skills_bound_the_header_and_list_without_cutting_an_entry() {
+        let dir = repo();
+        for (name, bytes) in [
+            ("oversize", 33 * 1024),
+            ("review", 16 * 1024),
+            ("test", 16 * 1024),
+        ] {
+            let folder = dir.path().join(".agents/skills").join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let header = format!(
+                "---\nname: {name}\ndescription: {}\n---\nBody.",
+                "x".repeat(bytes)
+            );
+            fs::write(folder.join("SKILL.md"), header).unwrap();
+        }
+        run(dir.path(), &["add", ".agents/skills"]);
+        let mut prompt = None;
+        let mut warnings = Vec::new();
+        append_repository_skills(dir.path(), &mut prompt, &mut warnings);
+        let prompt = prompt.unwrap();
+        assert!(prompt.ends_with("(`.agents/skills/review/SKILL.md`)"));
+        assert!(!prompt.contains("oversize"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("32 KiB"));
     }
 
     const SKILL: &str = "skills/system/run-workflow/SKILL.md";

@@ -69,7 +69,7 @@ Review the change. Report what's wrong, most serious first.
 | `tools.allow`, `tools.deny` | The tools it may and may not use, in Claude's names and rule syntax (`Bash(git log:*)`, `mcp__linear`), meaning what they do to Claude: `Edit` covers `Write` and `NotebookEdit` too (see [Tool lists](../agents/README.md#tool-lists)). |
 | `skills` | The skills whose instructions it gets after its own. |
 | `subagents` | The agents it can hand work to (see [Subagents](../agents/subagents.md)). |
-| `include_repo_instructions` | `false` leaves out the repository's own settings, hooks and instructions, which its sessions load otherwise: on Claude the `.claude` settings, hooks, skills, commands and `CLAUDE.md`; on Codex the `.codex` config's hooks and `AGENTS.override.md` (else `AGENTS.md`), though the rest of that config and its rules still load; on Antigravity the hooks, customization folders, `AGENTS.md` and `GEMINI.md` (see [What an agent sees](../agents/README.md#what-an-agent-sees)). |
+| `include_repo_instructions` | On by default. Set to `false` to skip [repository skills](#skills) and leave out the repository's settings, hooks and instruction files where the provider supports it. See [What an agent sees](../agents/README.md#what-an-agent-sees) for each provider's behavior. |
 | `mcp` | The MCP servers it needs; it then gets only those (see [MCP servers](../agents/mcp-servers.md)). |
 
 `extends` only adds to the agent it names: its instructions come after the base's, and its lists
@@ -82,11 +82,21 @@ agent that extends its own id builds on the one it overrides, so a project's `re
 
 ## Skills
 
-A skill is instructions an agent or step gets on top of its own: a Markdown file with `id`, `name`
-and `description` in its frontmatter and the instructions after it. Only the skills an agent's or a
-step's `skills:` names reach it, after the agent's own instructions. A step whose agent or own
-`skills:` names a skill no definition has fails, and so does one whose agent declares a subagent
-whose `skills:` does (Validate reports one the step or one of its agent's subagents names).
+**Repository skills** are available to chats, workflow steps and subagents by default.
+Check in `.agents/skills/<name>/SKILL.md` with a `name` and `description` in its YAML
+frontmatter and instructions below. For example, a `commit` skill can describe when to use
+the project's commit procedure. Bruk lists each skill's name, description and path when a
+session opens or reopens. The agent reads the file in its working directory when the skill
+applies. You don't need a `skills:` entry or a separate copy for each provider.
+Bruk skips symbolic links and malformed frontmatter. Keep the frontmatter under 32 KiB.
+Bruk warns if the skill list reaches its 32 KiB limit and leaves out the remaining entries.
+
+**Bruk skills** in `.agents/bruk/skills/` and other definition sources use Markdown with
+`id`, `name` and `description` in the frontmatter. Bruk adds the full instructions of the
+skills named in an agent's or step's `skills:` list after the agent's own instructions,
+even with `include_repo_instructions: false`. A missing Bruk skill on a step, its agent
+or one of its declared subagents prevents the step from starting. **Validate** flags
+missing skills named by a step or its agent's subagents.
 
 ## Workflows
 

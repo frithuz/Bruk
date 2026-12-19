@@ -28,7 +28,7 @@ use factory_acp::{
 };
 use factory_chat::{
     ChatAttachment, ChatAttachmentUpload, ChatEvent, ChatSessionStatus, ChatTurnControl,
-    ChatTurnRequest, UsageCount, spawn_chat_turn,
+    ChatTurnRequest, ChatWorktreeSetup, UsageCount, spawn_chat_turn,
 };
 use factory_config::SandboxNetworkPolicy;
 use factory_module_api::agent::{SandboxMode, ToolPolicy};
@@ -78,11 +78,11 @@ fn git(dir: &Path, args: &[&str]) {
 const AGENT_FILES: [(&str, &str); 3] = [
     (
         "lead",
-        "---\nname: Lead\ndescription: Leads.\nsubagents: [helper]\n---\nYou lead.\n",
+        "---\nname: Lead\ndescription: Leads.\nsubagents: [helper]\nskills: [minimal-diffs]\n---\nYou lead.\n",
     ),
     (
         "helper",
-        "---\nname: Helper\ndescription: Helps.\nsandbox: read_only\n---\nYou help.\n",
+        "---\nname: Helper\ndescription: Helps.\nsandbox: read_only\ninclude_repo_instructions: false\nskills: [minimal-diffs]\n---\nYou help.\n",
     ),
     (
         "lister",
@@ -360,6 +360,155 @@ impl Flag {
             .wait_timeout_while(lock(&self.set), Duration::from_secs(20), |set| !*set)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *set
+    }
+}
+
+// ---- Repository skills -----------------------------------------------------------------------
+
+fn system_prompt(agent: BuiltinAgent, open: &Value) -> &str {
+    let text = match agent {
+        BuiltinAgent::Antigravity => &open["_meta"]["antigravity"]["systemPrompt"]["append"],
+        _ => &open["systemPrompt"]["content"][0]["text"],
+    };
+    text.as_str().unwrap_or_default()
+}
+
+const COMMIT_SKILL: &str = ".agents/skills/commit/SKILL.md";
+
+fn write_skill(dir: &Path, name: &str, description: &str) {
+    let dir = dir.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let text = format!(
+        "---\nname: {name}\ndescription: {description}\n---\nCheck the diff. Use <area>: <summary>."
+    );
+    fs::write(dir.join("SKILL.md"), text).unwrap();
+}
+
+fn commit_fixture(agent: BuiltinAgent) -> Fixture {
+    let f = fixture(
+        agent,
+        agent.fake().on_prompt(|turn| {
+            turn.message("Ready.");
+            FakeTurnEnd::end_turn()
+        }),
+    );
+    write_skill(
+        &f.repo.join(".agents/skills"),
+        "commit",
+        ">-\n  Create a local commit\n  or draft a message.",
+    );
+    git(&f.repo, &["add", COMMIT_SKILL]);
+    git(&f.repo, &["commit", "--quiet", "-m", "Add commit skill"]);
+    f
+}
+
+#[test]
+fn each_agent_gets_only_the_chats_repository_skills_when_enabled() {
+    for agent in BuiltinAgent::ALL {
+        let f = commit_fixture(agent);
+        let home = f._home.path();
+        write_skill(
+            &home.join(".agents/skills"),
+            "personal",
+            "Private procedure.",
+        );
+        write_skill(
+            &f.repo.join("skills/system"),
+            "bundled",
+            "Provider procedure.",
+        );
+        fs::write(f.repo.join("README.md"), "# Project\n").unwrap();
+
+        for named in [None, Some("lead"), Some("helper")] {
+            let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+            req.agent = named.map(str::to_owned);
+            req.prompt = "Commit that to the main branch.".to_owned();
+            req.project_env
+                .insert("HOME".into(), home.display().to_string());
+            let events = turn(req);
+            assert_eq!(
+                finished(&events).0,
+                ChatSessionStatus::Idle,
+                "{agent} {events:#?}"
+            );
+            let open = f.fake().received("session/new").pop().unwrap();
+            let prompt = system_prompt(agent, &open);
+            assert!(
+                !prompt.contains("personal") && !prompt.contains("bundled"),
+                "{agent} {prompt}"
+            );
+            assert!(!prompt.contains("Check the diff."));
+            assert_eq!(prompt.contains("## Skill: Minimal Diffs"), named.is_some());
+            if named == Some("helper") {
+                assert!(prompt.contains("You help."));
+                assert!(
+                    !prompt.contains(COMMIT_SKILL) && !prompt.contains("Create a local commit")
+                );
+            } else {
+                assert_eq!(prompt.matches(COMMIT_SKILL).count(), 1, "{agent} {prompt}");
+                assert!(prompt.contains("Create a local commit or draft a message."));
+                assert!(prompt.contains("first read its SKILL.md"));
+                let cwd = Path::new(open["cwd"].as_str().unwrap());
+                assert!(
+                    fs::read_to_string(cwd.join(COMMIT_SKILL))
+                        .unwrap()
+                        .contains("<area>: <summary>")
+                );
+                if named.is_some() {
+                    assert!(prompt.contains("You lead."));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn each_agent_refreshes_skills_from_the_chats_worktree_when_reopened() {
+    for agent in BuiltinAgent::ALL {
+        let f = commit_fixture(agent);
+
+        let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+        req.working_dir = req.runtime_dir.join("worktree");
+        req.worktree = Some(ChatWorktreeSetup {
+            project_root: f.repo.clone(),
+            path: req.working_dir.clone(),
+            branch: "agent/chat".to_owned(),
+        });
+        let events = turn(req.clone());
+        assert_eq!(
+            finished(&events).0,
+            ChatSessionStatus::Idle,
+            "{agent} {events:#?}"
+        );
+        assert!(
+            system_prompt(agent, &f.fake().received("session/new")[0])
+                .contains("Create a local commit")
+        );
+
+        write_skill(
+            &req.working_dir.join(".agents/skills"),
+            "commit",
+            "Worktree changes.",
+        );
+        req.resume_session_id = Some(provider_session(&events));
+        req.resume_via_module = true;
+        let events = turn(req);
+        assert_eq!(
+            finished(&events).0,
+            ChatSessionStatus::Idle,
+            "{agent} {events:#?}"
+        );
+        let opened = f
+            .fake()
+            .received("session/resume")
+            .pop()
+            .or_else(|| f.fake().received("session/load").pop())
+            .unwrap();
+        let prompt = system_prompt(agent, &opened);
+        assert!(
+            prompt.contains("Worktree changes.") && !prompt.contains("Create a local commit"),
+            "{agent} {prompt}"
+        );
     }
 }
 
@@ -827,6 +976,13 @@ fn each_agents_chat_hands_work_to_its_subagent() {
             FakeTurnEnd::end_turn().with_usage(responses(3))
         });
         let f = fixture(agent, fake);
+        write_skill(
+            &f.repo.join(".agents/skills"),
+            "review",
+            "Review the change.",
+        );
+        git(&f.repo, &["add", ".agents/skills"]);
+        git(&f.repo, &["commit", "--quiet", "-m", "Add review skill"]);
         let sink = f.host.telemetry.record("accounting");
         let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
         req.agent = Some("lead".to_owned());
@@ -844,6 +1000,11 @@ fn each_agents_chat_hands_work_to_its_subagent() {
             panic!("{agent}: {} sessions", starts.len());
         };
         assert!(chat.bruk_mcp_server.is_some(), "{agent}");
+        let chat_prompt = chat.system_instructions.as_deref().unwrap();
+        let child_prompt = child.system_instructions.as_deref().unwrap();
+        assert!(chat_prompt.contains("Review the change."));
+        assert!(!child_prompt.contains("Review the change."));
+        assert!(child_prompt.contains("## Skill: Minimal Diffs"));
         assert_eq!(child.sandbox_mode, SandboxMode::ReadOnly, "{agent}");
         assert!(child.bruk_mcp_server.is_none(), "{agent}");
         // Dashboard events include the helper. Only the two independent
