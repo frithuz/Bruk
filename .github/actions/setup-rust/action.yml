@@ -56,7 +56,8 @@ runs:
       run: |
         # pnpm installs the toolchain rust-toolchain.toml names, the crates Cargo.lock locks and
         # the tools package.json lists, and fails rather than change either lockfile.
-        pnpm install --frozen-lockfile
+        # The postinstall script configures Git hooks for local development.
+        pnpm install --frozen-lockfile --ignore-scripts
 
         # Later steps run pnpm's copies rather than the runner's rustup: cargo, rustc, rustfmt
         # and clippy from the toolchain pnpm links into .pnpm/rust, and cargo-nextest, sccache,

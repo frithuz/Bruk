@@ -1,0 +1,10 @@
+# vim: set ft=gitconfig :
+
+[hook "clippy-fix"]
+	event = pre-commit
+	command = pnpm lint:fix --staged
+
+[hook "zizmor"]
+	event = pre-push
+	# Keep Git's remote name and URL out of zizmor's input paths.
+	command = sh -c 'pnpm zizmor' --

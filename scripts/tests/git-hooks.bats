@@ -1,0 +1,107 @@
+#!/usr/bin/env bats
+
+setup() {
+  root="$BATS_TEST_DIRNAME/../.."
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+  cd "$BATS_TEST_TMPDIR"
+  git init -q
+  mkdir -p scripts crates/one/src crates/two/src
+  cp -R "$root/etc" .
+  cp "$root/scripts/lint-fix.sh" scripts/
+  jq '{private, packageManager, scripts}' "$root/package.json" > package.json
+  export PATH="$PWD:$PATH"
+  cat > cargo <<'SH'
+#!/bin/sh
+echo "$CARGO_BUILD_JOBS $*" >> calls
+if [ "$1" = clippy ]; then
+  if [ -n "$FIX" ]; then echo fixed > crates/one/src/lib.rs; fi
+  exit "${CLIPPY_EXIT:-0}"
+fi
+SH
+  chmod +x cargo
+}
+
+@test "postinstall includes only one copy of the hooks and keeps other includes" {
+  git config --local --add include.path ../other
+  sh etc/git/install.sh
+  sh etc/git/install.sh
+  [ "$(git config --local --get-all include.path)" = $'../other\n../etc/git/config' ]
+  [ "$(git config --get hook.clippy-fix.event)" = pre-commit ]
+  [ "$(git config --get hook.zizmor.event)" = pre-push ]
+}
+
+@test "pre-push audits the checkout without passing remote arguments and propagates failures" {
+  sh etc/git/install.sh
+  cat > zizmor <<'SH'
+#!/bin/sh
+echo "$*" > audit
+exit "${ZIZMOR_EXIT:-0}"
+SH
+  chmod +x zizmor
+  git hook run pre-push -- origin 'https://example.invalid/repo.git'
+  [ "$(cat audit)" = '--strict-collection --persona=auditor -- .' ]
+  export ZIZMOR_EXIT=1
+  run git hook run pre-push -- origin 'https://example.invalid/repo.git'
+  [ "$status" -ne 0 ]
+}
+
+@test "the hook skips non-Rust commits" {
+  git add package.json
+  pnpm lint:fix --staged
+  [ ! -e calls ]
+}
+
+@test "the system Bash handles multiple crates and newlines in source paths" {
+  touch $'crates/one/src/line\nbreak.rs' crates/two/Cargo.toml
+  git add crates
+  /bin/bash scripts/lint-fix.sh --staged
+  grep -qx '2 clippy --fix --locked --allow-dirty --all-targets -p one -p two' calls
+  grep -qx '2 fmt -p one -p two' calls
+}
+
+@test "manual lint:fix runs on the whole workspace" {
+  pnpm lint:fix
+  grep -qx '2 clippy --fix --locked --allow-dirty --all-targets --workspace' calls
+  grep -qx '2 fmt --all' calls
+}
+
+@test "fixes and formats each staged crate once and leaves edits for review" {
+  echo original > crates/one/src/lib.rs
+  touch "crates/one/src/with spaces.rs"
+  git add crates/one
+  touch crates/two/src/unrelated.rs
+  export FIX=1
+  run pnpm lint:fix --staged
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Review the diff"* ]]
+  [ "$(git show :crates/one/src/lib.rs)" = original ]
+  [ "$(cat crates/one/src/lib.rs)" = fixed ]
+  [ "$(wc -l < calls)" -eq 2 ]
+  grep -qx '2 clippy --fix --locked --allow-dirty --all-targets -p one' calls
+  grep -qx '2 fmt -p one' calls
+
+  git add crates/one
+  pnpm lint:fix --staged
+}
+
+@test "the hook protects partially staged files before running either tool" {
+  echo staged > crates/one/src/lib.rs
+  git add crates/one
+  echo unstaged >> crates/one/src/lib.rs
+  run pnpm lint:fix --staged
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"unstaged Rust changes"* ]]
+  [[ "$output" == *"crates/one/src/lib.rs"* ]]
+  [ ! -e calls ]
+}
+
+@test "a Clippy failure stops the hook before formatting" {
+  touch crates/one/Cargo.toml
+  git add crates/one
+  export CLIPPY_EXIT=1
+  run pnpm lint:fix --staged
+  [ "$status" -ne 0 ]
+  [ "$(wc -l < calls)" -eq 1 ]
+  grep -q 'clippy' calls
+}

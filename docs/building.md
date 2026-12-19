@@ -93,6 +93,20 @@ Cargo runs the same way through `pnpm exec`, as in `pnpm exec cargo build --work
 that skips `pnpm install` still builds with rustup, which fetches the crates from crates.io itself,
 but without pnpm's checks.
 
+In the main checkout, `pnpm install` also includes [the project's Git hooks](../etc/git/config)
+in the local Git configuration. With a Git that supports configuration-based hooks,
+`git hook list pre-commit` lists `clippy-fix` and `git hook list pre-push` lists `zizmor`.
+Existing checkouts can run `pnpm run postinstall` if pnpm skips an up-to-date install.
+
+Before a commit, Clippy applies automatic fixes and rustfmt formats the workspace crates with
+staged Rust sources or crate manifests. Both tools can edit a whole crate, so the hook stops
+before touching a crate with unstaged Rust changes. If it makes edits, review and stage them
+before retrying the commit. The hook leaves the index alone. `pnpm lint:fix` applies both tools
+to the whole workspace, including unstaged changes.
+
+Before each push, `pnpm zizmor` audits GitHub Actions workflows and composite actions in
+the current checkout. A failed audit blocks the push.
+
 `pnpm pipeline` runs what CI runs, the pipeline in `pnpm-workspace.yaml`: after a frozen install, it
 runs every check at once and reports each failure rather than stopping at the first. It runs them
 when anything differs from `origin/main`, and `pnpm pipeline --full` runs them regardless. pnpm

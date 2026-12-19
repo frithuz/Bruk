@@ -496,17 +496,16 @@ pub fn toggle_pause_workflow_run() {
                 let (project, workflow) = views.active_workflow_run_key.clone();
                 let active = views.active_run();
                 let run = views.ensure_workflow_run_mut(&project, &workflow);
-                if let Some(active) = active {
-                    if run.execution_state.can_pause() && run.toggle_pause() {
-                        let number = run.run_number;
-                        if let Some(id) =
-                            views.workflow_run_slots.get(&views.active_workflow_run_key)
-                        {
-                            audit::record_in(core.db.as_ref(), id, audit::request("pause", "run"));
-                        }
-                        active.control.pause();
-                        set_status_message(format!("Pausing run #{number} ({workflow})"));
+                if let Some(active) = active
+                    && run.execution_state.can_pause()
+                    && run.toggle_pause()
+                {
+                    let number = run.run_number;
+                    if let Some(id) = views.workflow_run_slots.get(&views.active_workflow_run_key) {
+                        audit::record_in(core.db.as_ref(), id, audit::request("pause", "run"));
                     }
+                    active.control.pause();
+                    set_status_message(format!("Pausing run #{number} ({workflow})"));
                 }
             })
         })
