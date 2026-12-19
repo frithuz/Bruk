@@ -40,6 +40,7 @@ pub struct ProjectRun {
     pub summary: String,
     pub account_summary: Option<String>,
     pub state: RunExecutionState,
+    pub waiting_for_answers: bool,
     pub kind: ProjectRunKind,
     pub work_key: Option<WorkKey>,
     pub branch_name: String,
@@ -62,6 +63,7 @@ impl ProjectRun {
             summary: run.summary.clone(),
             account_summary: run.account_summary.clone(),
             state: run.status,
+            waiting_for_answers: false,
             kind,
             work_key: run.work_key.clone(),
             branch_name: run.branch_name.clone(),
@@ -89,6 +91,7 @@ impl ProjectRun {
             summary: view.map_or_else(String::new, |view| view.subtitle.trim().to_owned()),
             account_summary: view.and_then(|v| v.accounts.as_ref()?.summary()),
             state: view.map_or(RunExecutionState::Running, |view| view.execution_state),
+            waiting_for_answers: view.is_some_and(WorkflowRunViewData::waiting_for_answers),
             kind: ProjectRunKind::Live,
             work_key: record.work_key.clone(),
             branch_name: view.map_or_else(String::new, |view| view.branch_name.clone()),
@@ -124,6 +127,9 @@ impl ProjectRun {
     pub fn status_label(&self) -> &'static str {
         match self.state {
             RunExecutionState::Succeeded => "Done",
+            RunExecutionState::WaitingForSetup if self.waiting_for_answers => {
+                RunStepStatus::WaitingForAnswers.label()
+            }
             state => state.label(),
         }
     }
@@ -182,7 +188,7 @@ impl SavedRuns {
     /// there, and a project whose runs can't be read has none, which the log says.
     pub(crate) fn load(core: &Core, project_id: Option<ProjectId>) -> Self {
         let runs = project_id
-            .filter(|_| !core.using_sample_projects)
+            .filter(|_| !core.demo_mode && !core.using_sample_projects)
             .and_then(|id| {
                 let db = core.db.as_ref()?.lock().ok()?;
                 match db.list_workflow_run_summaries_for_project(id, RECENT_SAVED_RUNS, 0) {
@@ -213,8 +219,7 @@ impl SavedRuns {
 /// Project `project_id`'s runs, each once, newest first (`started_at`, then `run_number`): those
 /// of this Bruk still going, as their views in `views` say; those `held` before a step, as what
 /// holds them now says; and `saved`, its latest runs SQLite has saved. SQLite has a held run too,
-/// and one that went on from where it was held: each is listed as it is now. Demo Mode's sample
-/// projects have no runs.
+/// and one that went on from where it was held: each is listed as it is now.
 pub(crate) fn project_runs(
     core: &Core,
     views: &RunViews,
@@ -222,7 +227,7 @@ pub(crate) fn project_runs(
     saved: &[WorkflowRunSummary],
     project_id: ProjectId,
 ) -> Vec<ProjectRun> {
-    if core.using_sample_projects {
+    if core.using_sample_projects && views.demo_runs.is_empty() {
         return Vec::new();
     }
     let mut runs = live_and_held_runs(core, views, held, project_id);
@@ -248,7 +253,7 @@ fn sort_newest_first(runs: &mut [ProjectRun]) {
 /// Project `project_id`'s runs that aren't as SQLite last saved them, each once, newest first:
 /// those of this Bruk still going, as their views in `views` say, and those `held` before a step,
 /// as what holds them now says (BRUK-218). A run that went on from where it was held is listed as
-/// it goes. Demo Mode's sample projects have none.
+/// it goes.
 pub(crate) fn live_and_held_runs(
     core: &Core,
     views: &RunViews,
@@ -265,8 +270,17 @@ pub(crate) fn try_live_and_held_runs(
     held: &HeldRuns,
     project_id: ProjectId,
 ) -> Result<Vec<ProjectRun>, String> {
-    if core.using_sample_projects {
-        return Ok(Vec::new());
+    if core.demo_mode || core.using_sample_projects {
+        return Ok(views
+            .demo_runs
+            .iter()
+            .filter(|r| r.project_id == project_id && !r.status.is_terminal())
+            .map(|r| ProjectRun {
+                waiting_for_answers: r.status == RunExecutionState::WaitingForSetup,
+                duration_ms: None,
+                ..ProjectRun::saved(r, ProjectRunKind::Live)
+            })
+            .collect());
     }
     let mut runs: Vec<ProjectRun> = runner_registry()
         .lock()
@@ -430,7 +444,7 @@ impl SavedRunSteps {
     /// Run `run_id`'s steps, once SQLite has saved it. Demo Mode's sample projects have none
     /// there, and a run whose record can't be read has none, which the log says.
     pub(crate) fn load(core: &Core, run_id: &str) -> Option<Self> {
-        if core.using_sample_projects {
+        if core.demo_mode || core.using_sample_projects {
             return None;
         }
         let db = core.db.as_ref()?.lock().ok()?;
@@ -479,6 +493,21 @@ pub(crate) fn inspect_run(
             .collect()
     };
     let (steps, active_step, waiting_gates) = match run.kind {
+        _ if core.demo_mode => {
+            let key = (project_name.to_owned(), run.workflow_name.clone());
+            views
+                .live_view(&key, &run.id)
+                .map(|view| {
+                    let steps = steps_of(view);
+                    let gates = if run.state == RunExecutionState::NeedsApproval {
+                        waiting(&steps)
+                    } else {
+                        Vec::new()
+                    };
+                    (steps, view.active_step_index, gates)
+                })
+                .unwrap_or_default()
+        }
         ProjectRunKind::Live => runner_registry()
             .lock()
             .ok()

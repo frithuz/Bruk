@@ -358,7 +358,7 @@ fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_ste
             .unwrap()
     );
     // It reads the selected step's output through the workspace service.
-    let demo = factory_workflows::WorkflowRunViewData::for_workflow("api-gateway", "Release prep");
+    let demo = factory_workflows::WorkflowRunViewData::sample_release_prep();
     assert!(app.screen().shows(&format!(
         "{} output entries read",
         demo.steps[2].transcript.len()

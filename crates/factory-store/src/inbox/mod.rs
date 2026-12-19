@@ -397,6 +397,13 @@ fn answer_inbox_permission(id: &str, answer: PermissionAnswer) {
     }
 }
 
+fn close_answered_request(id: Option<String>) {
+    if let Some(id) = id {
+        crate::demo::runs::answered(&id, false);
+        crate::identity::close_notification(id);
+    }
+}
+
 pub fn inbox_quick_allow(id: &str) {
     if live_permission(id) {
         answer_inbox_permission(id, PermissionAnswer::AllowOnce);
@@ -416,9 +423,7 @@ pub fn inbox_quick_allow(id: &str) {
             })
         })
     });
-    if let Some(id) = closed_id {
-        crate::identity::close_notification(id);
-    }
+    close_answered_request(closed_id);
 }
 
 pub fn inbox_quick_deny(id: &str) {
@@ -440,9 +445,7 @@ pub fn inbox_quick_deny(id: &str) {
             })
         })
     });
-    if let Some(id) = closed_id {
-        crate::identity::close_notification(id);
-    }
+    close_answered_request(closed_id);
 }
 
 pub fn inbox_allow_once() {
@@ -477,9 +480,7 @@ pub fn inbox_allow_once() {
             })
         })
     });
-    if let Some(id) = closed_id {
-        crate::identity::close_notification(id);
-    }
+    close_answered_request(closed_id);
 }
 
 pub fn inbox_allow_for_run() {
@@ -514,9 +515,7 @@ pub fn inbox_allow_for_run() {
             })
         })
     });
-    if let Some(id) = closed_id {
-        crate::identity::close_notification(id);
-    }
+    close_answered_request(closed_id);
 }
 
 pub fn inbox_always_allow(scope: AlwaysAllowScope) {
@@ -540,9 +539,7 @@ pub fn inbox_always_allow(scope: AlwaysAllowScope) {
             })
         })
     });
-    if let Some(id) = closed_id {
-        crate::identity::close_notification(id);
-    }
+    close_answered_request(closed_id);
 }
 
 pub fn inbox_deny_selected() {
@@ -569,9 +566,7 @@ pub fn inbox_deny_selected() {
             })
         })
     });
-    if let Some(id) = closed_id {
-        crate::identity::close_notification(id);
-    }
+    close_answered_request(closed_id);
 }
 
 pub fn inbox_answer_question() {
@@ -602,9 +597,7 @@ pub fn inbox_answer_question() {
             })
         })
     });
-    if let Some(id) = closed_id {
-        crate::identity::close_notification(id);
-    }
+    close_answered_request(closed_id);
 }
 
 pub fn inbox_let_agent_decide() {
@@ -629,9 +622,7 @@ pub fn inbox_let_agent_decide() {
             })
         })
     });
-    if let Some(id) = closed_id {
-        crate::identity::close_notification(id);
-    }
+    close_answered_request(closed_id);
 }
 
 pub enum ReviewAction<'a> {
@@ -682,6 +673,20 @@ pub fn inbox_answer_review(id: &str, action: ReviewAction<'_>) {
         }
     });
     let Some(decision) = decision else { return };
+    if crate::demo_mode()
+        && let Some(req) = inbox_selected_pending()
+        && let Some(run_id) = crate::demo::runs::run_id(&req.project_name, req.run_number)
+    {
+        let note = inbox_note_draft();
+        crate::demo::runs::review(
+            &run_id,
+            None,
+            Some(id),
+            matches!(action, ReviewAction::Approve),
+            Some(&note),
+        );
+        return;
+    }
     if !resolve_runner_gate_by_id(id, decision) && id.contains(":gate:") {
         crate::artifacts::refresh();
         inbox().update(|s| s.inbox_feedback = Some(crate::artifacts::REJECTED.into()));
@@ -736,9 +741,7 @@ pub fn inbox_grant_more_attempts() {
             })
         })
     });
-    if let Some(id) = closed_id {
-        crate::identity::close_notification(id);
-    }
+    close_answered_request(closed_id);
 }
 
 pub fn inbox_stop_exhausted_run() {
@@ -763,6 +766,7 @@ pub fn inbox_stop_exhausted_run() {
         // Stop Run on an approval gate's item stops the run waiting there, rather than leaving
         // it waiting with nothing in the Inbox to decide it.
         resolve_runner_gate_by_id(&id, GateDecision::Stop);
+        crate::demo::runs::answered(&id, true);
         crate::identity::close_notification(id);
     }
 }
@@ -803,16 +807,28 @@ pub fn inbox_open_selected_run() {
     let target = inbox().with(|s| {
         let id = s.inbox_selected_id.as_deref()?;
         if let Some(req) = s.inbox.pending_by_id(id) {
-            Some((req.project_name.clone(), req.workflow_name.clone()))
+            Some((
+                req.project_name.clone(),
+                req.workflow_name.clone(),
+                req.run_number,
+            ))
         } else {
-            s.inbox
-                .answered_by_id(id)
-                .map(|ans| (ans.project_name.clone(), ans.workflow_name.clone()))
+            s.inbox.answered_by_id(id).map(|ans| {
+                (
+                    ans.project_name.clone(),
+                    ans.workflow_name.clone(),
+                    ans.run_number,
+                )
+            })
         }
     });
-    let Some((project_name, workflow_name)) = target else {
+    let Some((project_name, workflow_name, run_number)) = target else {
         return;
     };
+    if crate::demo::runs::open_run(&project_name, run_number) {
+        main_window().focus();
+        return;
+    }
     if crate::projects::redirect_archived_project(&project_name) {
         return;
     }
@@ -830,7 +846,7 @@ pub fn inbox_open_selected_run() {
                         shell.expanded_projects.insert(project.id);
                     }
                     let step_index = run_views
-                        .ensure_workflow_run_mut(core, &project_name, &workflow_name)
+                        .ensure_workflow_run_mut(&project_name, &workflow_name)
                         .active_step_index;
                     run_views.active_workflow_run_key = (project_name, workflow_name);
                     run_views.workflow_run_selected_step = step_index;

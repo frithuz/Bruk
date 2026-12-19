@@ -1313,7 +1313,7 @@ fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) 
         .child(
             text(format!(
                 "Always Allow adds this rule to the {} workflow",
-                detail.always_allow_workflow
+                req.workflow_name
             ))
             .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)

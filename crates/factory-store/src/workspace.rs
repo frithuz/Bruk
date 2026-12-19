@@ -87,13 +87,20 @@ impl Workspace {
         let Some(project_id) = core.selected_project else {
             return Vec::new();
         };
-        project_runs(
-            core,
-            views,
-            held,
-            self.saved_runs.of(project_id),
-            project_id,
-        )
+        let demo;
+        let saved = if core.demo_mode {
+            demo = views
+                .demo_runs
+                .iter()
+                .filter(|r| r.project_id == project_id && r.status.is_terminal())
+                .take(crate::runs::project_runs::RECENT_SAVED_RUNS)
+                .cloned()
+                .collect::<Vec<_>>();
+            &demo[..]
+        } else {
+            self.saved_runs.of(project_id)
+        };
+        project_runs(core, views, held, saved, project_id)
     }
 
     /// Reads the selected project's latest saved runs again, as its Workspace page opens. The run
@@ -502,6 +509,7 @@ pub fn approve_selected_workspace_run_step() {
 pub struct WorkspaceRunCounts {
     pub running: usize,
     pub needs_approval: usize,
+    pub waiting: usize,
     pub held: usize,
 }
 
@@ -516,6 +524,9 @@ impl WorkspaceRunCounts {
                 ProjectRunKind::Live if run.state == RunExecutionState::NeedsApproval => {
                     counts.needs_approval += 1;
                 }
+                ProjectRunKind::Live if run.state == RunExecutionState::WaitingForSetup => {
+                    counts.waiting += 1
+                }
                 ProjectRunKind::Live if run.state.is_held() => counts.held += 1,
                 ProjectRunKind::Live if !run.state.is_terminal() => counts.running += 1,
                 ProjectRunKind::Live | ProjectRunKind::Saved => {}
@@ -526,7 +537,7 @@ impl WorkspaceRunCounts {
 
     /// How many need watching in all.
     pub fn total(&self) -> usize {
-        self.running + self.needs_approval + self.held
+        self.running + self.needs_approval + self.waiting + self.held
     }
 
     /// What they are: `2 running · 1 needs approval · 1 held`, leaving out what there's none of;
@@ -538,6 +549,7 @@ impl WorkspaceRunCounts {
         [
             (self.running, "running"),
             (self.needs_approval, "needs approval"),
+            (self.waiting, "waiting"),
             (self.held, "held"),
         ]
         .into_iter()
@@ -937,11 +949,7 @@ pub fn workspace_queue() -> WorkspaceQueue {
 pub fn workspace_usage() -> WorkspaceUsage {
     core().with(|core| {
         dashboard().with(|dashboard| {
-            let tracked: &[Project] = if core.using_sample_projects {
-                &[]
-            } else {
-                core.factory.projects()
-            };
+            let tracked = core.factory.projects();
             WorkspaceUsage::of(
                 &dashboard.dashboard_dataset,
                 tracked,

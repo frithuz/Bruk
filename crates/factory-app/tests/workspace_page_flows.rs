@@ -871,21 +871,181 @@ fn the_projects_latest_chats_open_from_the_workspace() {
     assert!(app.screen().shows("Where is auth handled"));
 }
 
+/// Follow one occurrence through the UI even while a newer run of the
+/// same workflow exists. The saved profile has its own project #1 and run #41.
+#[test]
+fn demo_review_and_history_open_the_same_run_and_preserve_the_real_profile() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let db = factory_core::ProjectDatabase::open(&path).unwrap();
+    let project = db
+        .register_project("payments", temp.path(), "main", "")
+        .unwrap();
+    save_ended_runs(&path, &project, 41..=41);
+    let mut prefs = factory_core::AppPreferences::empty();
+    prefs.appearance.compact_sidebar = true;
+    db.save_preferences(&prefs).unwrap();
+    // The headless shell drives context menus only. Invoke the Bruk menu's
+    // handler on the window thread for both mode switches.
+    let mut app = start_window(
+        factory_app::root_with_db_path_and_path_env(path, Default::default()),
+        || {
+            nsh_core::prelude::effect(|| {
+                nsh_core::element::on_host_event("toggle-demo", |_| {
+                    factory_store::toggle_demo_mode()
+                })
+            });
+        },
+    );
+    app.wait_for("payments").unwrap();
+    let saved = db.list_all_workflow_runs().unwrap();
+    app.send_host_event("toggle-demo", true.into()).unwrap();
+    app.wait_for("id:sidebar-run-history-1 >> text:45").unwrap();
+    app.wait_for("id:dashboard-live-request-req-71d0").unwrap();
+    assert!(!app.screen().shows("payments"));
+    app.press("id:dashboard-live-request-req-71d0").unwrap();
+    let branch = "fix/issue-318-auth-503-retry";
+    let tests = "48 passed · 0 failed · 0 skipped (1.8s)";
+    let files = ["src/auth/retry.ts", "src/auth/retry.test.ts"];
+    app.wait_for("api-gateway › Fix issue #318 › run #41 · This Mac")
+        .unwrap();
+    let effect = "Approving opens the pull request and completes the run. Request changes to send the fix back to Codex.";
+    assert!(app.screen().shows(effect));
+    assert!(app.screen().shows("Review gate · step 4 of 5"));
+    assert!(app.screen().shows(&format!("{branch} → main")));
+    assert!(app.screen().shows(tests));
+    for file in files {
+        assert!(app.screen().shows(file));
+    }
+    app.press("id:inbox-open-run").unwrap();
+    app.wait_for("api-gateway · Run #41").unwrap();
+    assert!(app.screen().shows("Needs approval · step 4 of 5"));
+    assert!(app.screen().shows(&format!(
+        "Issue #318 · Retry transient 503 responses from the auth service · Branch {branch}"
+    )));
+    assert!(
+        app.screen()
+            .matches(&format!("id:wf-inspector-panel >> text:{branch}"))
+            .unwrap()
+    );
+    assert!(app.screen().shows(tests));
+    assert!(app.screen().shows(effect));
+    assert!(!app.screen().shows("release/2.8"));
+    app.press("id:wf-tab-diff").unwrap();
+    app.wait_for("2 files changed in worktree run-41").unwrap();
+    for file in files {
+        assert!(app.screen().shows(file));
+    }
+
+    app.press("id:sidebar-project-1").unwrap();
+    app.press("id:workspace-run-row-41").unwrap();
+    app.wait_for("Step 4 of 5 · Review gate · Needs approval")
+        .unwrap();
+    assert!(app.screen().shows(&format!("Issue #318 · Branch {branch}")));
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("Showing 1–20 of 45").unwrap();
+    app.press("id:runs-page-3").unwrap();
+    app.wait_for("Showing 41–45 of 45").unwrap();
+    app.press("id:runs-page-1").unwrap();
+    app.press("id:runs-row-45").unwrap();
+    app.wait_for("api-gateway · Run #45").unwrap();
+    app.press_key("mod+i").unwrap();
+    app.press("id:inbox-row-req-vitest").unwrap();
+    app.wait_for("Always Allow adds this rule to the Dependency upgrade workflow")
+        .unwrap();
+    app.press("id:inbox-open-run").unwrap();
+    app.wait_for("api-gateway · Run #44").unwrap();
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.type_text("id:runs-search", "#318").unwrap();
+    app.press("id:runs-filter-active").unwrap();
+    app.wait_for("Showing 1–1 of 1").unwrap();
+    assert!(
+        app.screen()
+            .shows(&format!("Fix issue · Issue #318 · Branch {branch}"))
+    );
+    app.press("id:runs-row-41").unwrap();
+    app.wait_for("api-gateway · Run #41").unwrap();
+    app.press("id:wf-approve-gate-btn").unwrap();
+    app.wait_for("Succeeded · 5 of 5").unwrap();
+    assert!(
+        app.screen()
+            .shows(&format!("Opened a pull request from {branch} into main."))
+    );
+    app.press_key("mod+y").unwrap();
+    app.wait_for("id:runs-no-match").unwrap();
+    app.press("id:runs-filter-done").unwrap();
+    app.wait_for("id:runs-row-41-status >> text:Done").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press("id:wq-card-github-issue-318").unwrap();
+    app.wait_for("Run #41 succeeded").unwrap();
+    app.press_key("mod+i").unwrap();
+    assert!(!app.screen().matches("id:inbox-row-req-71d0").unwrap());
+    app.press("id:inbox-answered-toggle").unwrap();
+    app.press("id:inbox-answered-row-req-71d0").unwrap();
+    app.press("id:inbox-open-run").unwrap();
+    app.wait_for("api-gateway · Run #41").unwrap();
+    assert!(app.screen().shows("Succeeded · 5 of 5"));
+
+    app.send_host_event("toggle-demo", true.into()).unwrap();
+    app.wait_for("payments").unwrap();
+    assert!(!app.screen().shows("api-gateway"));
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("payments · 1 run").unwrap();
+    assert!(app.screen().shows("Fixed thing 41"));
+    assert_eq!(db.list_projects().unwrap(), [project]);
+    assert_eq!(db.list_all_workflow_runs().unwrap(), saved);
+    assert_eq!(db.load_preferences().unwrap(), Some(prefs));
+    assert!(db.load_project_work_queue(1).unwrap().is_none());
+}
+
+#[test]
+fn demo_request_changes_restarts_only_the_reviewed_run() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("id:dashboard-live-request-req-71d0").unwrap();
+    app.press("id:inbox-request-changes").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("Codex · addressing review feedback").unwrap();
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.type_text("id:runs-search", "issue-318-auth").unwrap();
+    app.wait_for("Showing 1–1 of 1").unwrap();
+    app.press("id:runs-row-41").unwrap();
+    app.wait_for("api-gateway · Run #41").unwrap();
+    assert!(app.screen().shows("Addressing review feedback"));
+    assert!(!app.screen().matches("id:wf-approve-gate-btn").unwrap());
+    app.press_key("mod+i").unwrap();
+    assert!(app.screen().matches("id:inbox-row-req-8f2c").unwrap());
+    assert!(!app.screen().matches("id:inbox-row-req-71d0").unwrap());
+}
+
 /// In Demo Mode the Workspace page sums up the sample project: its Inbox items, which open in the
 /// Inbox, its work queue and issue source, and what it used this week as the Dashboard counts it,
 /// with nothing held back (BRUK-223).
 #[test]
 fn demo_mode_sums_up_the_sample_project_on_its_workspace() {
-    use factory_storage::{DashboardDataset, DashboardGranularity, DashboardQuery, format_tokens};
-
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    let tokens = (0..3)
+        .find_map(|i| {
+            let label = app
+                .screen()
+                .accessibility(Some(&format!("id:dashboard-tokens-legend-{i}")))
+                .unwrap()?
+                .name;
+            label
+                .strip_prefix("api-gateway, ")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap();
 
     app.press("id:sidebar-project-1").unwrap();
     app.wait_for("id:workspace-runs-summary").unwrap();
     assert!(
         app.screen()
-            .matches("id:workspace-runs-summary >> text:Nothing running, waiting or held")
+            .matches("id:workspace-runs-summary >> text:2 running · 1 needs approval · 2 waiting")
             .unwrap()
     );
     assert!(
@@ -905,24 +1065,12 @@ fn demo_mode_sums_up_the_sample_project_on_its_workspace() {
             .unwrap()
     );
 
-    // This week's usage is the sample's, filtered to the project as the Dashboard filters it.
-    let sample = DashboardDataset::sample();
-    let (_, this_week) = sample.period_offsets(DashboardGranularity::Week);
-    let week = sample.snapshot(
-        &DashboardQuery {
-            granularity: DashboardGranularity::Week,
-            period_offset: this_week,
-            project_filter: Some("api-gateway".to_owned()),
-        },
-        &[],
-    );
-    assert!(week.total_tokens > 0);
-    assert!(app.screen().shows("Usage \u{b7} This week"));
+    assert!(app.screen().shows("Usage · This week"));
     assert!(
         app.screen()
             .matches(&format!(
                 "id:workspace-usage-summary >> text:{} tokens",
-                format_tokens(week.total_tokens)
+                factory_storage::format_tokens(tokens)
             ))
             .unwrap()
     );
@@ -982,12 +1130,16 @@ fn the_workspace_starts_a_sample_workflow_from_its_inputs() {
     app.press_key("enter").unwrap();
     assert!(app.screen().enabled("id:workspace-run-start").unwrap());
     app.press("id:workspace-run-start").unwrap();
-    app.wait_for("Started run #45 (Fix issue)").unwrap();
+    app.wait_for("Started run #46 (Fix issue)").unwrap();
     assert!(!app.screen().matches("id:workspace-run-card").unwrap());
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("Showing 1–20 of 46").unwrap();
+    app.press("id:runs-row-46").unwrap();
+    app.wait_for("api-gateway · Run #46").unwrap();
 }
 
 /// In Demo Mode, a project click opens its Workspace page, and its Run history row and Run › Run
-/// History (⌘Y) its Run history, where the sample project has no runs SQLite saved. The command
+/// History (⌘Y) its Run history, including the simulated runs. The command
 /// palette offers Run History, and Preferences the Workspace as the landing view.
 #[test]
 fn projects_open_on_the_workspace_and_preferences_offer_it_as_the_landing_view() {
@@ -997,17 +1149,14 @@ fn projects_open_on_the_workspace_and_preferences_offer_it_as_the_landing_view()
     app.press("id:sidebar-project-1").unwrap();
     app.wait_for("Run inspector").unwrap();
     app.press("id:sidebar-run-history-1").unwrap();
-    app.wait_for("id:runs-empty").unwrap();
-    assert!(
-        app.screen()
-            .shows("No runs yet. Runs of this project's workflows show here as they start.")
-    );
+    app.wait_for("api-gateway · 45 runs").unwrap();
+    assert!(app.screen().matches("id:runs-row-41").unwrap());
     assert!(!app.screen().matches("Run inspector").unwrap());
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("api-gateway · GitHub · acme/api-gateway")
         .unwrap();
     app.press_key("mod+y").unwrap();
-    app.wait_for("id:runs-empty").unwrap();
+    app.wait_for("Showing 1–20 of 45").unwrap();
 
     // The command palette offers Run History.
     app.press_key("mod+k").unwrap();

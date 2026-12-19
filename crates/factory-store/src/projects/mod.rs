@@ -296,6 +296,12 @@ impl AppStateMut<'_> {
                     for sample in &sample_names {
                         self.forget_project_state(sample);
                     }
+                    self.run_views.demo_runs.clear();
+                    self.run_views.background_run_views.clear();
+                    self.run_views.active_workflow_run_key = Default::default();
+                    *self.inbox = Default::default();
+                    *self.dashboard = Default::default();
+                    *self.runs_overview = Default::default();
                     self.core.factory = FactoryState::with_projects(vec![project]);
                     self.core.using_sample_projects = false;
                     self.settings.demo_mcp = crate::ProjectMcpView::for_demo(self.core);
@@ -329,15 +335,11 @@ impl AppStateMut<'_> {
                         "db.save_project_settings_failed project_id={id} project={saved_name:?} err={err}"
                     );
                 }
-                let initial_queue = if demo {
-                    ProjectWorkQueue::for_project(&saved_name)
-                } else {
-                    let mut q = ProjectWorkQueue::empty(&saved_name);
-                    if !initial_settings.github_repo.trim().is_empty() {
-                        apply_project_settings_to_queue(&initial_settings, &mut q);
-                    }
-                    q
-                };
+                // Only the sample projects have simulated work and a run history.
+                let mut initial_queue = ProjectWorkQueue::empty(&saved_name);
+                if !demo && !initial_settings.github_repo.trim().is_empty() {
+                    apply_project_settings_to_queue(&initial_settings, &mut initial_queue);
+                }
                 if !demo
                     && !initial_queue.repo_slug.trim().is_empty()
                     && let Some(db_arc) = self.core.db.as_ref()
@@ -364,6 +366,7 @@ impl AppStateMut<'_> {
                         saved_name.clone(),
                         ProjectWorkflowsOverview::for_project(&saved_name),
                     );
+                    self.refresh_demo_runs();
                 }
                 self.settings
                     .project_settings

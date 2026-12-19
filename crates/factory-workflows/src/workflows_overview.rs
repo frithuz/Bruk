@@ -234,8 +234,7 @@ pub struct WorkflowCasePreview {
 /// One recent run card displayed at the bottom of the workflow inspector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowRecentRun {
-    /// The run's id, which opens that run (BRUK-218); empty for Demo Mode's sample runs, which
-    /// have none.
+    /// The run's id, which opens that run (BRUK-218).
     #[serde(default)]
     pub run_id: String,
     pub run_number: u32,
@@ -420,7 +419,7 @@ impl WorkflowOverviewEntry {
         }
     }
 
-    fn refresh_now_label(&mut self) {
+    pub fn refresh_now_label(&mut self) {
         if self.is_draft && self.active_runs == 0 && self.needs_you_runs == 0 {
             self.now_label = "Draft".to_owned();
             self.now_tone = WorkflowNowTone::Muted;
@@ -562,11 +561,6 @@ impl ProjectWorkflowsOverview {
                             name: "Open pull request".to_owned(),
                             actor: "Claude".to_owned(),
                         }),
-                        WorkflowStepGroup::Single(WorkflowStepPreview {
-                            number: 6,
-                            name: "Comment on issue".to_owned(),
-                            actor: "Issue source".to_owned(),
-                        }),
                     ],
                     recent_runs: vec![
                         WorkflowRecentRun {
@@ -626,6 +620,11 @@ impl ProjectWorkflowsOverview {
                         WorkflowStepGroup::Single(WorkflowStepPreview {
                             number: 3,
                             name: "Apply labels & size".to_owned(),
+                            actor: "Issue source".to_owned(),
+                        }),
+                        WorkflowStepGroup::Single(WorkflowStepPreview {
+                            number: 4,
+                            name: "Comment on issue".to_owned(),
                             actor: "Issue source".to_owned(),
                         }),
                     ],

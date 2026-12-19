@@ -289,6 +289,9 @@ pub fn toggle_machines_settings_open() {
 }
 
 pub fn open_machine_session(project_name: &str, workflow_name: &str, run_number: u32) {
+    if crate::demo::runs::open_run(project_name, run_number) {
+        return;
+    }
     let project = project_name.to_owned();
     let workflow = workflow_name.to_owned();
     batch(|| {
@@ -305,7 +308,7 @@ pub fn open_machine_session(project_name: &str, workflow_name: &str, run_number:
                         core.selected_project = Some(pid);
                         shell.expanded_projects.insert(pid);
                     }
-                    let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
+                    let run = run_views.ensure_workflow_run_mut(&project, &workflow);
                     run.run_number = run_number;
                     let step_index = run.active_step_index;
                     run_views.active_workflow_run_key = (project, workflow);

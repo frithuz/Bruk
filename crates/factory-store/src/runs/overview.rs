@@ -271,12 +271,11 @@ struct SavedRunsPage {
 }
 
 impl SavedRunsPage {
-    /// None, for `key`: Demo Mode's sample projects have no saved runs, nor does a project whose
-    /// runs can't be read.
+    /// No results from SQLite. There may still be several pages in memory.
     fn none(key: &SavedRunsKey) -> Self {
         Self {
             key: key.clone(),
-            page: 0,
+            page: key.page.min(page_count(key.kept, key.page_size) - 1),
             runs: Vec::new(),
             total: 0,
             project_total: 0,
@@ -287,7 +286,7 @@ impl SavedRunsPage {
     /// The saved runs for `key`, from SQLite. A page past the last reads the last instead.
     /// Runs that can't be read are none, which the log says.
     fn read(core: &Core, key: &SavedRunsKey) -> Self {
-        if core.using_sample_projects {
+        if core.demo_mode || core.using_sample_projects {
             return Self::none(key);
         }
         let Some(db) = core.db.as_ref().and_then(|db| db.lock().ok()) else {
@@ -403,7 +402,18 @@ impl RunsOverview {
             RunsFilters::default()
         };
         let page_size = self.page_size();
-        let going = live_and_held_runs(core, views, held, project_id);
+        let mut going = live_and_held_runs(core, views, held, project_id);
+        // The simulated history is already in memory. Apply the same filters
+        // and pagination as for live runs, with active runs first.
+        if core.demo_mode {
+            going.extend(
+                views
+                    .demo_runs
+                    .iter()
+                    .filter(|r| r.project_id == project_id && r.status.is_terminal())
+                    .map(|r| ProjectRun::saved(r, ProjectRunKind::Saved)),
+            );
+        }
         let mut listed: Vec<String> = going.iter().map(|run| run.id.clone()).collect();
         listed.sort();
         let kept: Vec<&ProjectRun> = going.iter().filter(|run| filters.keeps(run)).collect();

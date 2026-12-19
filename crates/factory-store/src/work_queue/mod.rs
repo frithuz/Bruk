@@ -299,6 +299,7 @@ fn start_selected_issue(key: &WorkKey, next: bool, accounts: AccountChoices) {
         return;
     }
     let action = if next { "start_next" } else { "start_now" };
+    let mut demo_run = None;
     let mut real_run = None;
     batch(|| {
         core().with_untracked(|core| {
@@ -340,6 +341,13 @@ fn start_selected_issue(key: &WorkKey, next: bool, accounts: AccountChoices) {
                     match result {
                         Ok(run_number) => {
                             let issue = queue.work_reference(key);
+                            if demo && let Some(item) = queue.work_item(key) {
+                                demo_run = Some((
+                                    run_number,
+                                    item.workflow_name.clone(),
+                                    item.title.clone(),
+                                ));
+                            }
                             queues.work_queue_selected_issue = Some(key.clone());
                             let action = if next {
                                 shell.active_view = ActiveView::WorkQueue;
@@ -362,6 +370,9 @@ fn start_selected_issue(key: &WorkKey, next: bool, accounts: AccountChoices) {
             })
         })
     });
+    if let Some((number, workflow, title)) = demo_run {
+        crate::demo::runs::start(number, &workflow, Some(key.clone()), &title);
+    }
     if let Some(project_name) = real_run {
         start_queue_item_run(&project_name, key, QueueStart::Manual(accounts));
     }
@@ -653,6 +664,9 @@ pub fn skip_work_queue_issue(key: &WorkKey) {
 }
 
 pub fn approve_work_queue_review(key: &WorkKey) {
+    if crate::demo::runs::queue_review(key, true) {
+        return;
+    }
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
@@ -678,6 +692,9 @@ pub fn approve_work_queue_review(key: &WorkKey) {
 }
 
 pub fn request_changes_work_queue_review(key: &WorkKey) {
+    if crate::demo::runs::queue_review(key, false) {
+        return;
+    }
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
@@ -732,6 +749,16 @@ pub fn stop_work_queue_issue(key: &WorkKey) {
     let Some(project_name) = stopped else {
         return;
     };
+    if crate::demo_mode() {
+        if let Some(number) = active_work_queue()
+            .work_item(key)
+            .and_then(|item| item.run_number)
+            && let Some(id) = crate::demo::runs::run_id(&project_name, number)
+        {
+            crate::demo::runs::stop(&id);
+        }
+        return;
+    }
     // Keep the link for label cleanup when the run ends. A subsequent start
     // replaces the link, so this run cannot finish its replacement.
     let db = core().with_untracked(|core| core.db.clone());

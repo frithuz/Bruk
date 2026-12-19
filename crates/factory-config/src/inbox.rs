@@ -93,7 +93,6 @@ pub struct PermissionDetail {
     /// Low-risk commands show quick inline `Allow` / `Deny` buttons in the menu bar popover.
     /// Risky commands (network access, package install, destructive ops) only show `Review...`.
     pub is_low_risk: bool,
-    pub always_allow_workflow: String,
     pub always_allow_pattern: String,
     pub always_allow_note: String,
     /// The host the agent's sandbox asks to reach, for a network request.
@@ -437,6 +436,11 @@ impl AnsweredInboxItem {
     }
 }
 
+/// The start of the local calendar day containing `at`, in Unix seconds.
+pub fn start_of_local_day(at: i64) -> i64 {
+    start_of_day_in(at, &Local)
+}
+
 /// When the day `at` falls on in `tz` began, in Unix seconds: its midnight, the first one on a
 /// day whose clocks went back over it. On a day whose midnight the clocks skipped, the earliest
 /// time there is, however long the gap and whether it began before midnight, so that nothing
@@ -611,7 +615,7 @@ impl InboxState {
                     status_pill: "Review gate · step 4 of 5".to_owned(),
                     why_text: "Implemented jittered exponential backoff for transient 503 responses from the auth upstream and verified all 48 unit tests pass.".to_owned(),
                     deadline_badge: None,
-                    timeout_footer: "Review gates wait indefinitely until you approve or request changes.".to_owned(),
+                    timeout_footer: "Approving opens the pull request and completes the run. Request changes to send the fix back to Codex.".to_owned(),
                     note_placeholder: "e.g. Cap max backoff jitter at 250ms before opening the PR".to_owned(),
                     body: AttentionRequestBody::Review(ReviewDetail {
                         summary: "Adds bounded retry with full jitter on HTTP 503 auth service responses and emits structured retry-attempt metrics without delaying non-idempotent requests.".to_owned(),
@@ -683,7 +687,7 @@ impl InboxState {
                     kind: AttentionRequestKind::Permission,
                     agent: AgentProviderId::from_static("codex"),
                     project_name: "api-gateway".to_owned(),
-                    workflow_name: "Fix issue".to_owned(),
+                    workflow_name: "Dependency upgrade".to_owned(),
                     context_label: "Dependency upgrade".to_owned(),
                     run_number: 44,
                     machine_name: "build-box-01".to_owned(),
@@ -720,7 +724,6 @@ impl InboxState {
                             },
                         ],
                         is_low_risk: false,
-                        always_allow_workflow: "Fix issue".to_owned(),
                         always_allow_pattern: "npm install --save-dev @vitest/*".to_owned(),
                         always_allow_note: "You can narrow it before saving. Rules never cover network access to new hosts.".to_owned(),
                         network_host: None,
@@ -734,13 +737,13 @@ impl InboxState {
                     agent: AgentProviderId::from_static("codex"),
                     project_name: "api-gateway".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
-                    context_label: "Fix issue #331".to_owned(),
+                    context_label: "Fix issue #332".to_owned(),
                     run_number: 45,
                     machine_name: "This Mac".to_owned(),
                     inbox_title: "Codex wants to run a command".to_owned(),
                     inbox_subtitle: "npm run lint -- --fix".to_owned(),
                     menubar_title: "Run npm run lint -- --fix".to_owned(),
-                    menubar_subtitle: "Codex · api-gateway › Fix issue #331".to_owned(),
+                    menubar_subtitle: "Codex · api-gateway › Fix issue #332".to_owned(),
                     waiting_minutes: 0,
                     past_reminder_threshold: false,
                     status_pill: "Step 3 paused · attempt 1 of 3".to_owned(),
@@ -765,7 +768,6 @@ impl InboxState {
                             },
                         ],
                         is_low_risk: true,
-                        always_allow_workflow: "Fix issue".to_owned(),
                         always_allow_pattern: "npm run lint*".to_owned(),
                         always_allow_note: "Safe workspace formatter rule for this workflow. Rules never cover network access.".to_owned(),
                         network_host: None,
@@ -797,8 +799,8 @@ impl InboxState {
                     agent: AgentProviderId::from_static("claude"),
                     project_name: "api-gateway".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
-                    context_label: "Fix issue #329".to_owned(),
-                    run_number: 39,
+                    context_label: "Fix issue #310".to_owned(),
+                    run_number: 38,
                     machine_name: "This Mac".to_owned(),
                     title: "Review before the pull request".to_owned(),
                     subtitle: "Return 429 instead of 500 on burst · 3 files".to_owned(),
@@ -844,8 +846,8 @@ impl InboxState {
                     kind: AttentionRequestKind::Permission,
                     agent: AgentProviderId::from_static("codex"),
                     project_name: "api-gateway".to_owned(),
-                    workflow_name: "Security audit".to_owned(),
-                    context_label: "Security audit".to_owned(),
+                    workflow_name: "Dependency upgrade".to_owned(),
+                    context_label: "Dependency upgrade".to_owned(),
                     run_number: 9,
                     machine_name: "build-box-01".to_owned(),
                     title: "Codex wants to run a command".to_owned(),
@@ -861,8 +863,8 @@ impl InboxState {
                     agent: AgentProviderId::from_static("claude"),
                     project_name: "api-gateway".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
-                    context_label: "Fix issue #324".to_owned(),
-                    run_number: 36,
+                    context_label: "Fix issue #307".to_owned(),
+                    run_number: 35,
                     machine_name: "This Mac".to_owned(),
                     title: "Review before the pull request".to_owned(),
                     subtitle: "Typo in auth error message · 1 file".to_owned(),
@@ -1249,7 +1251,7 @@ impl InboxState {
     /// Drops the requests answered before today, by the local calendar: the Inbox lists only
     /// today's, and Bruk left open for days would otherwise keep every one.
     pub fn forget_answered_before_today(&mut self) {
-        self.forget_answered_before(start_of_day_in(current_unix_seconds(), &Local));
+        self.forget_answered_before(start_of_local_day(current_unix_seconds()));
     }
 }
 

@@ -630,20 +630,6 @@ impl WorkflowRunViewData {
         self.run_number == 0 && self.steps.is_empty()
     }
 
-    /// Builds a mocked detailed run for `(project_name, workflow_name)`.
-    ///
-    /// `("api-gateway", "Release prep")` matches the `02 Main.png` reference mockup verbatim.
-    pub fn for_workflow(project_name: &str, workflow_name: &str) -> Self {
-        match (project_name, workflow_name) {
-            ("api-gateway", "Release prep") => Self::sample_release_prep(),
-            ("api-gateway", "Fix issue") => Self::sample_fix_issue(),
-            ("api-gateway", "Triage new issues") => Self::sample_triage_issues(),
-            ("api-gateway", "Dependency upgrade") => Self::sample_dependency_upgrade(),
-            ("api-gateway", "Docs refresh") => Self::sample_docs_refresh(),
-            _ => Self::sample_generic(project_name, workflow_name),
-        }
-    }
-
     /// Reference fixture for `api-gateway` · `Release prep` · `Run #42` matching `02 Main.png`.
     pub fn sample_release_prep() -> Self {
         let git = StepGitInfo {
@@ -928,7 +914,7 @@ impl WorkflowRunViewData {
                 node_path: NodePath::new().child("review-gate"),
                 step_kind: "approval_gate".to_owned(),
                 title: "Review gate".to_owned(),
-                status: RunStepStatus::NeedsApproval,
+                status: RunStepStatus::Queued,
                 duration: None,
                 loop_badge: None,
                 actor_badge: "You".to_owned(),
@@ -1136,8 +1122,7 @@ impl WorkflowRunViewData {
                     },
                     DiffLine {
                         kind: DiffLineKind::Added,
-                        text: "+- Stabilize concurrent session refresh integration test (#318)"
-                            .to_owned(),
+                        text: "+- Retry transient auth service errors (#318)".to_owned(),
                     },
                 ],
             },
@@ -1170,105 +1155,6 @@ impl WorkflowRunViewData {
                 ..RunUsage::default()
             },
         }
-    }
-
-    fn sample_fix_issue() -> Self {
-        let mut run = Self {
-            execution_state: RunExecutionState::NeedsApproval,
-            ..Self::sample_release_prep()
-        };
-        run.workflow_name = "Fix issue".to_owned();
-        run.run_number = 41;
-        run.active_step_index = 3;
-        run.subtitle = "Started 14 min ago · Issue #318 Flaky session refresh test · Branch fix/session-refresh".to_owned();
-        run.worktree_name = "run-41".to_owned();
-        run.branch_name = "fix/session-refresh".to_owned();
-        run.active_provider_name = "Claude".to_owned();
-        run.attempt_summary = Some("review gate".to_owned());
-        run.total_elapsed = "5:18".to_owned();
-        run.usage.spent_micros = 1_120_000;
-        if let Some(step3) = run.steps.get_mut(2) {
-            step3.status = RunStepStatus::Done;
-            step3.duration = Some("2:44".to_owned());
-        }
-        run
-    }
-
-    fn sample_triage_issues() -> Self {
-        let mut run = Self::sample_release_prep();
-        run.workflow_name = "Triage new issues".to_owned();
-        run.run_number = 43;
-        run.active_step_index = 1;
-        run.subtitle = "Started 2 min ago · Issue #322 Expose rate-limit headers · Branch feat/rate-limit-headers".to_owned();
-        run.worktree_name = "run-43".to_owned();
-        run.branch_name = "feat/rate-limit-headers".to_owned();
-        run.active_provider_name = "Claude".to_owned();
-        run.attempt_summary = Some("step 2 of 5".to_owned());
-        run.total_elapsed = "1:54".to_owned();
-        run.usage.spent_micros = 460_000;
-        if let Some(step2) = run.steps.get_mut(1) {
-            step2.status = RunStepStatus::Running;
-        }
-        if let Some(step3) = run.steps.get_mut(2) {
-            step3.status = RunStepStatus::Queued;
-            step3.duration = None;
-        }
-        run
-    }
-
-    fn sample_dependency_upgrade() -> Self {
-        let mut run = Self::sample_release_prep();
-        run.workflow_name = "Dependency upgrade".to_owned();
-        run.run_number = 44;
-        run.active_step_index = 2;
-        run.subtitle =
-            "Started 6 min ago · Issue #325 Move CI to Node 24 · Branch chore/node-24".to_owned();
-        run.worktree_name = "run-44".to_owned();
-        run.branch_name = "chore/node-24".to_owned();
-        run.active_provider_name = "Codex".to_owned();
-        run.attempt_summary = Some("attempt 1 of 3".to_owned());
-        run.total_elapsed = "3:19".to_owned();
-        run.usage.spent_micros = 680_000;
-        run
-    }
-
-    fn sample_docs_refresh() -> Self {
-        let mut run = Self {
-            execution_state: RunExecutionState::Failed,
-            ..Self::sample_release_prep()
-        };
-        run.workflow_name = "Docs refresh".to_owned();
-        run.run_number = 39;
-        run.active_step_index = 2;
-        run.subtitle =
-            "Ran 38 min ago · Scheduled docs sync · Branch docs/openapi-refresh".to_owned();
-        run.worktree_name = "run-39".to_owned();
-        run.branch_name = "docs/openapi-refresh".to_owned();
-        run.active_provider_name = "Codex".to_owned();
-        run.attempt_summary = Some("failed on step 3".to_owned());
-        run.total_elapsed = "3:07".to_owned();
-        run.usage.spent_micros = 950_000;
-        if let Some(step3) = run.steps.get_mut(2) {
-            step3.status = RunStepStatus::Failed;
-            step3.loop_badge = Some("Failed · 2 broken links".to_owned());
-        }
-        run
-    }
-
-    fn sample_generic(project_name: &str, workflow_name: &str) -> Self {
-        let mut run = Self::sample_release_prep();
-        run.project_name = project_name.to_owned();
-        run.workflow_name = workflow_name.to_owned();
-        run.run_number = 12;
-        run.subtitle =
-            format!("Started 3 min ago by you on This Mac · Run on {project_name} · Branch main");
-        run.worktree_name = "run-12".to_owned();
-        run.branch_name = "main".to_owned();
-        for step in &mut run.steps {
-            step.git.branch = "main".to_owned();
-            step.git.checkout = format!("Worktree of ~/Code/{project_name}");
-        }
-        run
     }
 
     /// Pill text shown beside `Run #42`.
@@ -1670,7 +1556,7 @@ mod tests {
     /// or in its worktree, and can be stopped but not steered or approved (BRUK-105).
     #[test]
     fn a_held_run_says_where_it_stopped_and_can_only_be_stopped() {
-        let mut run = WorkflowRunViewData::for_workflow("api-gateway", "Release prep");
+        let mut run = WorkflowRunViewData::sample_release_prep();
         run.execution_state = RunExecutionState::Frozen;
         run.active_step_index = 2;
         assert_eq!(run.status_pill_label(), "Frozen · before step 3 of 5");
@@ -1787,7 +1673,7 @@ mod tests {
 
     #[test]
     fn sample_release_prep_matches_reference_mockup() {
-        let run = WorkflowRunViewData::for_workflow("api-gateway", "Release prep");
+        let run = WorkflowRunViewData::sample_release_prep();
 
         assert_eq!(run.project_name, "api-gateway");
         assert_eq!(run.workflow_name, "Release prep");
@@ -1988,7 +1874,7 @@ mod tests {
 
     #[test]
     fn pause_resume_steer_and_stop_update_run_state() {
-        let mut run = WorkflowRunViewData::for_workflow("api-gateway", "Release prep");
+        let mut run = WorkflowRunViewData::sample_release_prep();
 
         assert!(run.toggle_pause());
         assert_eq!(run.execution_state, RunExecutionState::Pausing);
@@ -2023,7 +1909,11 @@ mod tests {
     /// they were.
     #[test]
     fn the_run_views_controls_refuse_what_makes_no_sense() {
-        let mut run = WorkflowRunViewData::for_workflow("api-gateway", "Fix issue");
+        let mut run = WorkflowRunViewData::sample_release_prep();
+        run.steps[2].status = RunStepStatus::Done;
+        run.steps[3].status = RunStepStatus::NeedsApproval;
+        run.active_step_index = 3;
+        run.settle_status();
         assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
         assert!(run.toggle_pause());
         assert_eq!(run.execution_state, RunExecutionState::Pausing);
@@ -2037,7 +1927,9 @@ mod tests {
         assert_eq!(run.execution_state, RunExecutionState::Stopped);
         assert_eq!(run.steps[3].status, RunStepStatus::Done);
 
-        let mut failed = WorkflowRunViewData::for_workflow("api-gateway", "Docs refresh");
+        let mut failed = WorkflowRunViewData::sample_release_prep();
+        failed.steps[2].status = RunStepStatus::Failed;
+        failed.change_status(RunStatusEvent::Failed).unwrap();
         assert_eq!(failed.execution_state, RunExecutionState::Failed);
         assert!(!failed.stop());
         assert!(!failed.toggle_pause());
@@ -2055,7 +1947,7 @@ mod tests {
 
     #[test]
     fn approve_review_gate_completes_all_steps() {
-        let mut run = WorkflowRunViewData::for_workflow("api-gateway", "Release prep");
+        let mut run = WorkflowRunViewData::sample_release_prep();
         assert!(run.approve_review_gate());
         assert_eq!(run.execution_state, RunExecutionState::Succeeded);
         assert_eq!(run.status_pill_label(), "Succeeded · 5 of 5");

@@ -313,10 +313,9 @@ pub fn start_run_from_form(workflow_id: &str) -> bool {
     )
 }
 
-/// Demo Mode's Run…, which starts no real run: the workflow's overview counts one, titled after
-/// its issue, when it could start.
+/// Validate the form before creating the in-memory run shared with the queue and history.
 fn start_demo_run(workflow_id: &str, values: &BTreeMap<String, RunValue>) -> bool {
-    let mut started = false;
+    let mut started = None;
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
@@ -343,7 +342,7 @@ fn start_demo_run(workflow_id: &str, values: &BTreeMap<String, RunValue>) -> boo
                         shell.status_message = Some(not_started.message());
                         return;
                     }
-                    let issue_title = entry
+                    let issue = entry
                         .inputs
                         .iter()
                         .find(|input| input.work_kind.is_some())
@@ -356,22 +355,26 @@ fn start_demo_run(workflow_id: &str, values: &BTreeMap<String, RunValue>) -> boo
                                 queues
                                     .queue_for_name(core, &project)
                                     .known_issue(key)
-                                    .map(|issue| issue.title)
+                                    .map(|issue| (key.clone(), issue.title))
                             })
                         });
-                    match overview.start_run(workflow_id, issue_title.as_deref().unwrap_or("")) {
-                        Ok(run_number) => {
-                            shell.status_message =
-                                Some(format!("Started run #{run_number} ({})", entry.name));
-                            started = true;
-                        }
-                        Err(err) => shell.status_message = Some(err.to_string()),
-                    }
+                    let (key, title) = issue.map_or_else(
+                        || (None, entry.name.clone()),
+                        |(key, title)| (Some(key), title),
+                    );
+                    let run_number = overview.next_run_number;
+                    shell.status_message =
+                        Some(format!("Started run #{run_number} ({})", entry.name));
+                    started = Some((run_number, entry.name, key, title));
                 })
             })
         })
     });
-    started
+    if let Some((number, name, key, title)) = started {
+        crate::demo::runs::start(number, &name, key, &title);
+        return true;
+    }
+    false
 }
 
 /// Closes Run… wherever it's open.

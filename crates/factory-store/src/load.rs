@@ -21,7 +21,7 @@ use factory_storage::{
 use factory_types::{Project, default_provider};
 use factory_workflows::{
     BrukCatalog, FactoryState, ProjectWorkflowsOverview, RecentRunStatus, RunDetailTab,
-    RunOutcomeDot, WorkflowRecentRun, WorkflowRunViewData, WorkflowsFilter, WorkflowsSort,
+    RunOutcomeDot, WorkflowRecentRun, WorkflowsFilter, WorkflowsSort,
     sync_project_workflows_from_catalog,
 };
 
@@ -380,7 +380,7 @@ impl AppState {
         let selected_provider_id = default_selected_provider_id(&preferences);
         let mut active_view = landing_to_active_view(preferences.general.default_landing_view);
 
-        let using_sample_projects = demo_mode && persisted_projects.is_empty();
+        let using_sample_projects = demo_mode;
         let projects = if using_sample_projects {
             DashboardDataset::sample_projects()
         } else {
@@ -602,20 +602,12 @@ impl AppState {
             workflow_run_selected_step,
             active_workflow_editor_key,
         ) = if demo_mode {
-            let mut runs_detail = BTreeMap::new();
-            let default_run = WorkflowRunViewData::sample_release_prep();
-            let default_step = default_run.active_step_index;
-            runs_detail.insert(
-                ("api-gateway".to_owned(), "Release prep".to_owned()),
-                default_run,
-            );
-            dashboard.dashboard_dataset = DashboardDataset::sample();
             (
                 InboxState::sample(),
                 MachinesFleet::sample(),
-                runs_detail,
-                ("api-gateway".to_owned(), "Release prep".to_owned()),
-                default_step,
+                BTreeMap::new(),
+                Default::default(),
+                0,
                 ("api-gateway".to_owned(), "fix-issue".to_owned()),
             )
         } else {
@@ -756,6 +748,7 @@ impl AppState {
             workspace: Workspace::default(),
             runs_overview: RunsOverview::default(),
             run_views: RunViews {
+                demo_runs: Vec::new(),
                 workflow_runs_detail,
                 active_workflow_run_key,
                 workflow_run_slots,
@@ -875,6 +868,9 @@ impl AppState {
             },
             held,
         };
+        if demo_mode {
+            app.as_mut().load_demo_runs();
+        }
         app.settings.demo_mcp = crate::ProjectMcpView::for_demo(&app.core);
         app.inbox.file_agents_moved_notice(&app.core);
         file_held_run_items(

@@ -36,13 +36,22 @@ fn projects_and_statuses() -> Projects {
                 .child(TreeItem::new(format!("{id}/queue"), "Work queue"))
                 .child(TreeItem::new(format!("{id}/workflows"), "Workflows"));
             let queue = store::work_queue_for_project(id);
+            let demo = store::demo_mode().then(|| store::workflows_overview_for_project(id));
             for wf in &queue.workflows {
                 // Use the full name, since distinct names can share a test-id slug.
                 let key = SharedString::from(format!("{id}/workflow/{}", wf.name));
                 data.statuses.insert(
                     key.clone(),
                     WorkflowStatus {
-                        running: queue.running_count_for_workflow(&wf.name),
+                        running: demo
+                            .as_ref()
+                            .and_then(|overview| {
+                                overview.workflows.iter().find(|w| w.name == wf.name)
+                            })
+                            .map_or_else(
+                                || queue.running_count_for_workflow(&wf.name),
+                                |w| w.active_runs as usize,
+                            ),
                         failed: wf.has_failed_run,
                     },
                 );
@@ -334,7 +343,7 @@ fn badges(id: ProjectId, path: &str, active: Memo<bool>, test_id: &str) -> View 
         })),
         "history" => badges.child(dynamic(move || {
             let counts = store::run_counts_for_project(id);
-            if counts.running + counts.needs_approval > 0 {
+            if counts.running + counts.needs_approval + counts.waiting > 0 && !store::demo_mode() {
                 view()
                     .test_id(&format!("sidebar-run-history-{id}-running"))
                     .child(icons::status_running(ink(active, palette::link_blue())).in_sidebar())
@@ -407,7 +416,12 @@ fn workflow(link: View, id: ProjectId, entry: &TreeEntry, data: Memo<Projects>) 
                 })
                 .into_element()
         } else if running > 0 {
-            text(format!("{running} running"))
+            let label = if store::demo_mode() {
+                "active"
+            } else {
+                "running"
+            };
+            text(format!("{running} {label}"))
                 .shrink_and_truncate()
                 .text_size(sidebar::label(11.5))
                 .tabular_nums()

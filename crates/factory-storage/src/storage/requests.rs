@@ -21,6 +21,55 @@ pub struct RequestHistory {
     pub(crate) runs: BTreeMap<(ProjectId, String), RunRequests>,
 }
 
+impl RequestHistory {
+    /// The simulated runs have no event log. Count the same questions and
+    /// decisions as the Inbox, scoped by project and run like real events.
+    pub fn simulated(
+        runs: &[super::WorkflowRunSummary],
+        inbox: &factory_config::InboxState,
+    ) -> Self {
+        use factory_config::AttentionRequestKind as Kind;
+        let kind = |k| match k {
+            Kind::Permission => InboxRequestKind::Permission,
+            Kind::Review => InboxRequestKind::Review,
+            _ => InboxRequestKind::Question,
+        };
+        let mut history = Self::default();
+        let now = factory_types::current_unix_seconds();
+        for run in runs {
+            let mut requests = RunRequests {
+                started: true,
+                finished: run.status.is_terminal(),
+                ..Default::default()
+            };
+            let belongs = |name: &str, number| name == run.project_name && number == run.run_number;
+
+            for item in inbox
+                .pending
+                .iter()
+                .filter(|item| belongs(&item.project_name, item.run_number))
+            {
+                let asked = (now - i64::from(item.waiting_minutes) * 60).max(run.started_at);
+                requests.ask(kind(item.kind), &item.id, asked * 1000);
+            }
+            for item in inbox
+                .answered_today
+                .iter()
+                .filter(|item| belongs(&item.project_name, item.run_number))
+            {
+                let asked = (run.started_at + 180).min(now) * 1000;
+                requests.ask(kind(item.kind), &item.id, asked);
+                let answered = item.answered_at.map_or(asked + 60_000, |at| at * 1000);
+                requests.resolve(kind(item.kind), &item.id, Resolution::Answered, answered);
+            }
+            history
+                .runs
+                .insert((run.project_id, run.id.clone()), requests);
+        }
+        history
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RunRequests {
     pub(crate) requests: BTreeMap<(InboxRequestKind, String), Request>,

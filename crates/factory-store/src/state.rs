@@ -131,7 +131,6 @@ pub(crate) struct AppState {
 
 impl AppState {
     /// Every domain's state, borrowed to change together.
-    #[cfg(test)]
     pub(crate) fn as_mut(&mut self) -> AppStateMut<'_> {
         AppStateMut {
             core: &mut self.core,

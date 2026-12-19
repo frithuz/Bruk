@@ -7,13 +7,14 @@ use factory_module_api::commands::SelectedStep;
 use factory_runner_api::{
     GateDecision, RunnerEvent, apply_runner_event_to_view_data, approval_gate_id,
 };
-use factory_storage::PersistedWorkflowRun;
+use factory_storage::{PersistedWorkflowRun, WorkflowRunSummary};
 use factory_types::{AgentProviderId, ProjectId};
 use factory_workflows::{
     RunDetailTab, RunExecutionState, RunHold, RunStatusEvent, RunStepStatus, WorkflowRunViewData,
 };
 use nsh_core::prelude::*;
 
+use crate::demo::runs as demo;
 use crate::inbox::inbox;
 use crate::runs::audit;
 use crate::runs::hold::{held_runs, open_held_run, stop_held_run};
@@ -26,11 +27,13 @@ use crate::state::{Core, core};
 /// the run view's controls.
 #[derive(Clone, Default)]
 pub(crate) struct RunViews {
+    /// In-memory history, newest first. Real profiles keep this in SQLite.
+    pub(crate) demo_runs: Vec<WorkflowRunSummary>,
     pub(crate) workflow_runs_detail: BTreeMap<(String, String), WorkflowRunViewData>,
     pub(crate) active_workflow_run_key: (String, String),
     /// The run each workflow's run view shows (its latest), by (project name, workflow name).
     pub(crate) workflow_run_slots: BTreeMap<(String, String), String>,
-    /// Views of runs still going whose workflow's run view a newer run of it took over, by run id.
+    /// Unshown live views and simulated history, by run ID.
     pub(crate) background_run_views: BTreeMap<String, WorkflowRunViewData>,
     pub(crate) workflow_run_selected_step: usize,
     pub(crate) workflow_run_tab: RunDetailTab,
@@ -103,19 +106,13 @@ impl RunViews {
 
     pub(crate) fn ensure_workflow_run_mut(
         &mut self,
-        core: &Core,
         project_name: &str,
         workflow_name: &str,
     ) -> &mut WorkflowRunViewData {
         let key = (project_name.to_owned(), workflow_name.to_owned());
-        let demo = core.demo_mode;
-        self.workflow_runs_detail.entry(key).or_insert_with(|| {
-            if demo {
-                WorkflowRunViewData::for_workflow(project_name, workflow_name)
-            } else {
-                WorkflowRunViewData::empty(project_name, workflow_name)
-            }
-        })
+        self.workflow_runs_detail
+            .entry(key)
+            .or_insert_with(|| WorkflowRunViewData::empty(project_name, workflow_name))
     }
 
     /// The control handle of the run the active run view shows, while that run is still going.
@@ -157,9 +154,10 @@ impl RunViews {
             .insert(key.clone(), run_id.to_owned())
             && shown_id != run_id
             && let Some(shown) = self.workflow_runs_detail.remove(key)
-            && runner_registry()
-                .lock()
-                .is_ok_and(|reg| reg.active_runs.contains_key(&shown_id))
+            && (!self.demo_runs.is_empty()
+                || runner_registry()
+                    .lock()
+                    .is_ok_and(|reg| reg.active_runs.contains_key(&shown_id)))
         {
             self.background_run_views.insert(shown_id, shown);
         }
@@ -204,13 +202,7 @@ impl RunViews {
             .workflow_runs_detail
             .get(&self.active_workflow_run_key)
             .cloned()
-            .unwrap_or_else(|| {
-                if core.demo_mode {
-                    WorkflowRunViewData::for_workflow(project, workflow)
-                } else {
-                    WorkflowRunViewData::empty(project, workflow)
-                }
-            });
+            .unwrap_or_else(|| WorkflowRunViewData::empty(project, workflow));
         // Held as what holds it now says, which is worked out each time the view is read rather
         // than kept, so it isn't logged as a change.
         if let Some(hold) = self.live_held_state_of_shown(core).and_then(RunHold::of)
@@ -236,15 +228,11 @@ impl RunViews {
 
     /// The state of the run [`Self::active_workflow_run_clone`] gives, without copying its view.
     pub(crate) fn active_workflow_run_state(&self, core: &Core) -> RunExecutionState {
-        let (ref project, ref workflow) = self.active_workflow_run_key;
         if let Some(state) = self.live_held_state_of_shown(core) {
             return state;
         }
         match self.workflow_runs_detail.get(&self.active_workflow_run_key) {
             Some(view) => view.execution_state,
-            None if core.demo_mode => {
-                WorkflowRunViewData::for_workflow(project, workflow).execution_state
-            }
             // What an empty view has.
             None => RunExecutionState::Stopped,
         }
@@ -252,7 +240,7 @@ impl RunViews {
 
     /// The step selected in the run view, as modules learn of it, without copying the run's view;
     /// `None` while the run view has no run.
-    pub(crate) fn selected_run_step(&self, core: &Core) -> Option<SelectedStep> {
+    pub(crate) fn selected_run_step(&self) -> Option<SelectedStep> {
         let pick = |run: &WorkflowRunViewData| {
             if run.is_empty() {
                 return None;
@@ -268,30 +256,21 @@ impl RunViews {
                 None => selected,
             })
         };
-        let (ref project, ref workflow) = self.active_workflow_run_key;
-        if project.is_empty() {
-            return None;
-        }
-        match self.workflow_runs_detail.get(&self.active_workflow_run_key) {
-            Some(view) => pick(view),
-            None if core.demo_mode => pick(&WorkflowRunViewData::for_workflow(project, workflow)),
-            None => None,
-        }
+        self.workflow_runs_detail
+            .get(&self.active_workflow_run_key)
+            .and_then(pick)
     }
 
     /// The state of the run the run view shows, or `None` while it has no run yet, without
     /// copying its view.
     pub(crate) fn active_workflow_run_open_state(&self, core: &Core) -> Option<RunExecutionState> {
-        let (ref project, ref workflow) = self.active_workflow_run_key;
         if let Some(state) = self.live_held_state_of_shown(core) {
             return Some(state);
         }
         let shown = |view: &WorkflowRunViewData| (!view.is_empty()).then_some(view.execution_state);
-        match self.workflow_runs_detail.get(&self.active_workflow_run_key) {
-            Some(view) => shown(view),
-            None if core.demo_mode => shown(&WorkflowRunViewData::for_workflow(project, workflow)),
-            None => None,
-        }
+        self.workflow_runs_detail
+            .get(&self.active_workflow_run_key)
+            .and_then(shown)
     }
 }
 
@@ -313,7 +292,7 @@ pub(crate) fn active_workflow_run_open_state() -> Option<RunExecutionState> {
 
 /// The step selected in the run view, as modules learn of it; `None` while it has no run.
 pub(crate) fn selected_run_step() -> Option<SelectedStep> {
-    core().with(|core| run_views().with(|run_views| run_views.selected_run_step(core)))
+    run_views().with(RunViews::selected_run_step)
 }
 
 /// What [`open_workflow_run_by_id`] opens.
@@ -407,6 +386,16 @@ pub fn open_workflow_run_by_id(run_id: &str) {
 /// Bruk, as tests do), else as SQLite saved it.
 fn run_to_open(run_id: &str) -> Option<RunToOpen> {
     core().with_untracked(|core| {
+        if core.demo_mode {
+            return run_views().with_untracked(|views| {
+                let run = views.demo_runs.iter().find(|run| run.id == run_id)?;
+                Some(RunToOpen::Live {
+                    project_id: run.project_id,
+                    key: (run.project_name.clone(), run.workflow_name.clone()),
+                    run_number: run.run_number,
+                })
+            });
+        }
         let live = runner_registry().lock().ok().and_then(|reg| {
             let record = &reg
                 .active_runs
@@ -486,6 +475,9 @@ pub fn toggle_workflow_run_inspector() {
 /// A real pause ends the runner segment. Resume uses the same held-run
 /// path here and on the first launch after a restart.
 pub fn toggle_pause_workflow_run() {
+    if let Some(id) = demo::shown_id() {
+        return demo::pause(&id);
+    }
     let paused = run_views().with_untracked(|views| {
         held_runs().with_untracked(|held| {
             views
@@ -503,7 +495,7 @@ pub fn toggle_pause_workflow_run() {
             run_views().update(|views| {
                 let (project, workflow) = views.active_workflow_run_key.clone();
                 let active = views.active_run();
-                let run = views.ensure_workflow_run_mut(core, &project, &workflow);
+                let run = views.ensure_workflow_run_mut(&project, &workflow);
                 if let Some(active) = active {
                     if run.execution_state.can_pause() && run.toggle_pause() {
                         let number = run.run_number;
@@ -515,14 +507,6 @@ pub fn toggle_pause_workflow_run() {
                         active.control.pause();
                         set_status_message(format!("Pausing run #{number} ({workflow})"));
                     }
-                } else if core.demo_mode && run.toggle_pause() {
-                    let event = if run.execution_state == RunExecutionState::Pausing {
-                        RunStatusEvent::Held(RunHold::Operator)
-                    } else {
-                        RunStatusEvent::Resumed
-                    };
-                    let _ = run.change_status(event);
-                    run.settle_status();
                 }
             })
         })
@@ -534,6 +518,9 @@ pub fn toggle_pause_workflow_run() {
 /// stops through its runner, its view saying so at once, whether its workflow's run view shows it
 /// or it goes on in the background. Returns whether there was such a run to stop.
 pub fn stop_workflow_run_by_id(run_id: &str) -> bool {
+    if crate::demo_mode() {
+        return demo::stop(run_id);
+    }
     if stop_held_run(run_id) {
         return true;
     }
@@ -576,6 +563,10 @@ pub fn stop_workflow_run_by_id(run_id: &str) -> bool {
 }
 
 pub fn stop_workflow_run() {
+    if let Some(id) = demo::shown_id() {
+        demo::stop(&id);
+        return;
+    }
     if let Some(run) = super::recovery::actions::active_recovery_banner() {
         stop_held_run(&run.run_id);
         return;
@@ -591,26 +582,24 @@ pub fn stop_workflow_run() {
     }
     let mut control = None;
     batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                run_views().update(|run_views| {
-                    let run_id = run_views
-                        .workflow_run_slots
-                        .get(&run_views.active_workflow_run_key)
-                        .cloned();
-                    control = run_id.clone().zip(run_views.active_run());
-                    let (project, workflow) = run_views.active_workflow_run_key.clone();
-                    let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
-                    if run.stop() {
-                        let run_no = run.run_number;
-                        log::info!(
-                            target: "bruk::workflow",
-                            "workflow.run.stop_requested run_id={} run_number={run_no}",
-                            run_id.as_deref().unwrap_or("demo")
-                        );
-                        shell.status_message = Some(format!("Stopped run #{run_no} ({workflow})"));
-                    }
-                })
+        shell().update(|shell| {
+            run_views().update(|run_views| {
+                let run_id = run_views
+                    .workflow_run_slots
+                    .get(&run_views.active_workflow_run_key)
+                    .cloned();
+                control = run_id.clone().zip(run_views.active_run());
+                let (project, workflow) = run_views.active_workflow_run_key.clone();
+                let run = run_views.ensure_workflow_run_mut(&project, &workflow);
+                if run.stop() {
+                    let run_no = run.run_number;
+                    log::info!(
+                        target: "bruk::workflow",
+                        "workflow.run.stop_requested run_id={} run_number={run_no}",
+                        run_id.as_deref().unwrap_or("demo")
+                    );
+                    shell.status_message = Some(format!("Stopped run #{run_no} ({workflow})"));
+                }
             })
         })
     });
@@ -627,51 +616,49 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
     let mut control = None;
     let mut to_step = None;
     batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                run_views().update(|run_views| {
-                    let active_control = run_views
-                        .workflow_run_slots
-                        .get(&run_views.active_workflow_run_key)
-                        .cloned()
-                        .zip(run_views.active_run().map(|run| run.control));
-                    let step_index = run_views.workflow_run_selected_step;
-                    let (project, workflow) = run_views.active_workflow_run_key.clone();
-                    let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
-                    let running = run.running_steps();
-                    if running > 1 {
-                        let selected_runs = run
-                            .steps
-                            .get(step_index)
-                            .is_some_and(|step| step.status == RunStepStatus::Running);
-                        if !selected_runs {
-                            shell.status_message = Some(format!(
-                                "{running} steps are running: pick the one to steer"
-                            ));
-                            return;
-                        }
-                        to_step = Some(step_index);
+        shell().update(|shell| {
+            run_views().update(|run_views| {
+                let active_control = run_views
+                    .workflow_run_slots
+                    .get(&run_views.active_workflow_run_key)
+                    .cloned()
+                    .zip(run_views.active_run().map(|run| run.control));
+                let step_index = run_views.workflow_run_selected_step;
+                let (project, workflow) = run_views.active_workflow_run_key.clone();
+                let run = run_views.ensure_workflow_run_mut(&project, &workflow);
+                let running = run.running_steps();
+                if running > 1 {
+                    let selected_runs = run
+                        .steps
+                        .get(step_index)
+                        .is_some_and(|step| step.status == RunStepStatus::Running);
+                    if !selected_runs {
+                        shell.status_message = Some(format!(
+                            "{running} steps are running: pick the one to steer"
+                        ));
+                        return;
                     }
-                    match run.steer_step(step_index, instruction) {
-                        Ok(()) => {
-                            let target = to_step.or_else(|| {
-                                run.steps
-                                    .iter()
-                                    .position(|step| step.status == RunStepStatus::Running)
-                            });
-                            control = active_control.map(|(id, handle)| (id, handle, target));
-                            run_views.workflow_run_tab = RunDetailTab::Output;
-                            shell.status_message = Some(format!(
-                                "Sent steering instruction to step {}",
-                                step_index + 1
-                            ));
-                            sent = true;
-                        }
-                        Err(err) => {
-                            shell.status_message = Some(err.to_string());
-                        }
+                    to_step = Some(step_index);
+                }
+                match run.steer_step(step_index, instruction) {
+                    Ok(()) => {
+                        let target = to_step.or_else(|| {
+                            run.steps
+                                .iter()
+                                .position(|step| step.status == RunStepStatus::Running)
+                        });
+                        control = active_control.map(|(id, handle)| (id, handle, target));
+                        run_views.workflow_run_tab = RunDetailTab::Output;
+                        shell.status_message = Some(format!(
+                            "Sent steering instruction to step {}",
+                            step_index + 1
+                        ));
+                        sent = true;
                     }
-                })
+                    Err(err) => {
+                        shell.status_message = Some(err.to_string());
+                    }
+                }
             })
         })
     });
@@ -694,14 +681,8 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
 pub fn workflow_run_waiting_review_steps() -> Vec<usize> {
     run_views().with(|views| {
         let key = &views.active_workflow_run_key;
-        let demo;
-        let run = match views.workflow_runs_detail.get(key) {
-            Some(run) => run,
-            None if core().with(|core| core.demo_mode) => {
-                demo = WorkflowRunViewData::for_workflow(&key.0, &key.1);
-                &demo
-            }
-            None => return Vec::new(),
+        let Some(run) = views.workflow_runs_detail.get(key) else {
+            return Vec::new();
         };
         let waiting = run
             .steps
@@ -725,7 +706,9 @@ pub fn workflow_run_waiting_review_steps() -> Vec<usize> {
                     .collect()
             });
         }
-        if let Some(id) = views.workflow_run_slots.get(key) {
+        if views.demo_runs.is_empty()
+            && let Some(id) = views.workflow_run_slots.get(key)
+        {
             let Ok(registry) = runner_registry().lock() else {
                 return Vec::new();
             };
@@ -764,56 +747,58 @@ pub fn decide_workflow_run_review_gate(
     presented: Option<&str>,
     choice: Option<&str>,
 ) {
+    if let Some(id) = demo::shown_id() {
+        if choice.is_none() {
+            demo::review(&id, Some(step_index), presented, true, None);
+        }
+        return;
+    }
     batch(|| {
-        core().with_untracked(|core| {
-            run_views().update(|views| {
-                let key = views.active_workflow_run_key.clone();
-                let run_id = views.workflow_run_slots.get(&key).cloned().or_else(|| {
-                    held_runs().with_untracked(|held| {
-                        views.shown_held_run(held).map(|run| run.saved.id.clone())
-                    })
-                });
-                let (project, workflow) = key;
-                let run = views.ensure_workflow_run_mut(core, &project, &workflow);
-                let Some(step) = run.steps.get(step_index) else {
-                    return;
-                };
-                if run.execution_state.is_terminal() || step.status != RunStepStatus::NeedsApproval || presented.is_some_and(|id| step.gate_id.as_deref()!=Some(id)) {
+        run_views().update(|views| {
+            let key = views.active_workflow_run_key.clone();
+            let run_id = views.workflow_run_slots.get(&key).cloned().or_else(|| {
+                held_runs().with_untracked(|held| {
+                    views.shown_held_run(held).map(|run| run.saved.id.clone())
+                })
+            });
+            let (project, workflow) = key;
+            let run = views.ensure_workflow_run_mut(&project, &workflow);
+            let Some(step) = run.steps.get(step_index) else {
+                return;
+            };
+            if run.execution_state.is_terminal() || step.status != RunStepStatus::NeedsApproval || presented.is_some_and(|id| step.gate_id.as_deref()!=Some(id)) {
+                return;
+            }
+            let run_no = run.run_number;
+            let label = match choice {
+                Some(choice) => {
+                    let Some(offered) = step.gate_choices.iter().find(|c| c.id == choice) else {
+                        return;
+                    };
+                    Some(offered.label.clone())
+                }
+                None if step.gate_choices.is_empty() => None,
+                None => {
+                    set_status_message(format!(
+                        "Run #{run_no}'s review gate offers its own choices: pick one of them"
+                    ));
                     return;
                 }
-                let run_no = run.run_number;
-                let label = match choice {
-                    Some(choice) => {
-                        let Some(offered) = step.gate_choices.iter().find(|c| c.id == choice) else {
-                            return;
-                        };
-                        Some(offered.label.clone())
-                    }
-                    None if step.gate_choices.is_empty() => None,
-                    None => {
-                        set_status_message(format!(
-                            "Run #{run_no}'s review gate offers its own choices: pick one of them"
-                        ));
-                        return;
-                    }
-                };
-                let kept = run.execution_state.is_held();
-                if let Some(id) = run_id.as_deref() {
-                    if !answer_review_gate(id, step_index, step.gate_id.as_deref(), choice) {
-                        return;
-                    }
-                } else if core.demo_mode && run.approve_review_gate() {
-                    views.workflow_run_selected_step = run.active_step_index;
-                } else {
+            };
+            let kept = run.execution_state.is_held();
+            if let Some(id) = run_id.as_deref() {
+                if !answer_review_gate(id, step_index, step.gate_id.as_deref(), choice) {
                     return;
                 }
-                log::info!(
-                    target: "bruk::workflow",
-                    "workflow.run.approve_gate run_id={} run_number={run_no} step_index={step_index} custom={}",
-                    run_id.as_deref().unwrap_or("demo"), choice.is_some()
-                );
-                set_status_message(review_gate_answered(run_no, label.as_deref(), kept));
-            })
+            } else {
+                return;
+            }
+            log::info!(
+                target: "bruk::workflow",
+                "workflow.run.approve_gate run_id={} run_number={run_no} step_index={step_index} custom={}",
+                run_id.as_deref().unwrap_or("demo"), choice.is_some()
+            );
+            set_status_message(review_gate_answered(run_no, label.as_deref(), kept));
         })
     });
 }
@@ -887,6 +872,9 @@ pub(crate) fn approve_run_review_gate(
     offers_choices: bool,
     kept: bool,
 ) {
+    if crate::demo_mode() {
+        return demo::review(run_id, Some(step_index), None, true, None);
+    }
     if offers_choices {
         set_status_message(format!(
             "Run #{run_no}'s review gate offers its own choices: pick one of them"

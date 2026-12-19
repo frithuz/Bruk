@@ -164,7 +164,7 @@ pub fn dashboard_work() -> Vec<DashboardWork> {
                     }
                 }
             }
-            // Setup notices can outlive a run. Demo requests have no backing run.
+            // Setup notices can outlive a run.
             for requests in pending.into_values() {
                 let first = requests
                     .iter()
@@ -262,7 +262,7 @@ fn run_work(
     }
     let blocked = run.state.is_held()
         || run.state == State::Interrupted
-        || (run.state == State::WaitingForSetup && actions.is_empty());
+        || (run.state == State::WaitingForSetup && actions.is_empty() && requests.is_empty());
     let status = if blocked
         || !actions.is_empty()
         || requests

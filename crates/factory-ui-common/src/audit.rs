@@ -13,7 +13,13 @@ pub fn panel(
     selected: impl Fn() -> Option<String> + 'static,
     phase: impl Fn() -> Option<RunExecutionState> + 'static,
 ) -> impl IntoElement {
-    let id = computed(selected);
+    let id = computed(move || {
+        if factory_store::demo_mode() {
+            None
+        } else {
+            selected()
+        }
+    });
     let phase = computed(phase);
     dynamic(move || id.get().map(|id| run(id, phase)))
 }

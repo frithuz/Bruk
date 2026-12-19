@@ -96,7 +96,6 @@ pub(crate) fn permission_attention_request(
             command: target,
             risk_tags,
             is_low_risk: false,
-            always_allow_workflow: String::new(),
             always_allow_pattern: String::new(),
             always_allow_note: String::new(),
             network_host: prompt.network_host.clone(),

@@ -167,7 +167,7 @@ fn sidebar_size_updates_open_windows_and_keeps_compact_navigation_usable() {
         layout.assert_one_line("id:sidebar-work-queue-1 >> text:Work queue");
         layout.assert_inside("id:sidebar-work-queue-1-badge", "id:sidebar-work-queue-1");
         let workflow = "id:sidebar-workflow-1-dependency-upgrade";
-        let running = format!("{workflow} >> text:1 running");
+        let running = format!("{workflow} >> text:1 active");
         layout.assert_one_line(&running);
         layout.assert_inside(&running, workflow);
     }
@@ -182,11 +182,11 @@ fn the_project_tree_is_one_tab_stop_between_register_and_the_dashboard() {
     app.press("role:treeitem[api-gateway]").unwrap();
     app.press_key("right").unwrap();
     app.wait_for("role:treeitem[Work queue]").unwrap();
-    let first = "id:dashboard-live-request-req-vitest";
+    let first = "id:dashboard-live-request-req-8f2c";
     app.assert_focus_after("tab", first);
     app.press_key("space").unwrap();
     app.wait_for("id:inbox-allow-once").unwrap();
-    assert!(app.screen().selected("id:inbox-row-req-vitest").unwrap());
+    assert!(app.screen().selected("id:inbox-row-req-8f2c").unwrap());
     app.press_key("mod+shift+d").unwrap();
     app.wait_for(first).unwrap();
 
@@ -288,17 +288,22 @@ fn the_welcome_page_opens_demo_mode_with_accessible_chart_and_table_data() {
             .value
             .unwrap()
     };
-    assert!(value(&app).contains("18400000 tokens"));
+    let total = value(&app);
+    let tokens: u64 = total.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(tokens > 0);
+    assert!(app.screen().shows(&factory_storage::format_tokens(tokens)));
     app.tab_to(chart);
     app.press_key("home").unwrap();
-    assert_eq!(
-        value(&app),
-        "Mon, 2850000 tokens, api-gateway 1900000, marketing-site 550000, mobile-app 400000"
-    );
+    let monday = value(&app);
+    assert!(monday.starts_with("Mon, "));
+    let api_tokens = monday
+        .split(", ")
+        .find_map(|part| part.strip_prefix("api-gateway "))
+        .unwrap_or("0");
     app.press_key("right").unwrap();
     assert!(value(&app).starts_with("Tue, "));
     app.press_key("escape").unwrap();
-    assert!(value(&app).contains("18400000 tokens"));
+    assert_eq!(value(&app), total);
     let toggle = "role:button[Token usage table]";
     let pressed = |app: &App| app.screen().accessibility_state(toggle).unwrap().pressed;
     assert_eq!(pressed(&app), Some(nsh_core::Checked::False));
@@ -324,7 +329,7 @@ fn the_welcome_page_opens_demo_mode_with_accessible_chart_and_table_data() {
     assert!(
         app.screen()
             .matches(&format!(
-                "{table} >> label:Mon, api-gateway, 1900000 tokens"
+                "{table} >> label:Mon, api-gateway, {api_tokens} tokens"
             ))
             .unwrap()
     );
@@ -344,14 +349,10 @@ fn the_dashboard_stacks_cards_in_a_narrow_window_and_unstacks_when_resized() {
     })
     .unwrap();
     app.set_viewport(Size::new(px(960.0), px(640.0))).unwrap();
+    assert!(app.screen().shows("Claude"));
     assert!(
         app.screen()
-            .matches("label:Claude, 9100000 tokens")
-            .unwrap()
-    );
-    assert!(
-        app.screen()
-            .matches("label:api-gateway, 11400000 tokens, 62%")
+            .matches("id:dashboard-tokens-legend-0")
             .unwrap()
     );
     let layout = Layout::of(app.screen());
@@ -374,11 +375,7 @@ fn the_dashboard_stacks_cards_in_a_narrow_window_and_unstacks_when_resized() {
     })
     .unwrap();
     app.set_viewport(Size::new(px(1440.0), px(920.0))).unwrap();
-    assert!(
-        app.screen()
-            .matches("label:Claude, 9100000 tokens")
-            .unwrap()
-    );
+    assert!(app.screen().shows("Claude"));
     let layout = Layout::of(app.screen());
     let activity = layout.edges("id:dashboard-activity");
     let usage = layout.edges("id:dashboard-usage");
@@ -409,7 +406,14 @@ fn dashboard_project_grid_retains_keyboard_selection_when_filtered_and_restored(
         7
     );
     let project = "marketing-site";
-    let dates = "Mon Nov 9 – Sun Nov 15, 2026";
+    let dates = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("All projects · "))
+        .unwrap()
+        .to_owned();
+    assert!(dates.starts_with("Mon "));
     let all = format!("All projects · {dates}");
     let other = format!("{grid} >> role:cell[api-gateway · GitHub]");
     app.tab_to(grid);
@@ -434,34 +438,39 @@ fn dashboard_landing_page_renders_reference_metrics_and_interactive_controls() {
 
     let mut app = start_with_demo_db(db_path);
 
-    // Header and top-level KPI cards.
+    // The usage card and the per-project legend count the same runs this week.
     assert!(app.screen().shows("Dashboard"));
-    assert!(
-        app.screen()
-            .shows("All projects · Mon Nov 9 – Sun Nov 15, 2026")
-    );
-    assert!(app.screen().shows("14"));
-    assert!(app.screen().shows("4 more than the week before"));
-    assert!(app.screen().shows("11"));
-    assert!(app.screen().shows("52"));
-    assert!(app.screen().shows("46 succeeded · 6 failed"));
-    assert!(app.screen().shows("18.4M"));
-    assert!(app.screen().shows("$63.20"));
-    assert!(app.screen().shows("31.5 h"));
+    assert!(app.screen().shows("This week"));
+    let total: u64 = (0..3)
+        .map(|i| {
+            let label = app
+                .screen()
+                .accessibility(Some(&format!("id:dashboard-tokens-legend-{i}")))
+                .unwrap()
+                .unwrap()
+                .name;
+            label
+                .split_once(", ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        })
+        .sum();
+    assert!(total > 0);
+    assert!(app.screen().shows(&factory_storage::format_tokens(total)));
 
     // Main sections and sample rows.
     assert!(app.screen().shows("Tokens per day"));
     assert!(app.screen().shows("Tokens by project"));
     assert!(app.screen().shows("Projects worked on"));
     assert!(app.screen().shows("Highest token runs & chats"));
-    assert!(app.screen().shows("Dependency upgrade · run #6"));
+    assert!(app.screen().shows("Fix issue #45"));
     assert!(app.screen().shows("Time agents waited on you"));
-    assert!(app.screen().shows("2 h 10 m"));
     assert!(app.screen().shows("Worth a look"));
-    assert!(
-        app.screen()
-            .shows("Docs refresh failed 2 of its last 3 runs")
-    );
 
     // Toggle Tokens per day between chart and table views.
     app.press("role:button[Token usage table]").unwrap();
@@ -472,11 +481,8 @@ fn dashboard_landing_page_renders_reference_metrics_and_interactive_controls() {
 
     // Step backward a week and switch granularity to Month.
     app.press("role:button[Previous period]").unwrap();
-    app.wait_for("2 weeks ago").unwrap();
-    assert!(
-        app.screen()
-            .shows("All projects · Mon Nov 2 – Sun Nov 8, 2026")
-    );
+    app.wait_for("Last week").unwrap();
+    assert!(!app.screen().shows("Fix issue #45"));
 
     let pressed = |app: &App, label: &str| {
         app.screen()
@@ -486,21 +492,28 @@ fn dashboard_landing_page_renders_reference_metrics_and_interactive_controls() {
     };
     assert_eq!(pressed(&app, "Week"), Some(nsh_core::Checked::True));
     app.press("role:button[Month]").unwrap();
-    app.wait_for("November 2026").unwrap();
+    app.wait_for(&chrono::Local::now().format("%B %Y").to_string())
+        .unwrap();
     assert_eq!(pressed(&app, "Month"), Some(nsh_core::Checked::True));
     assert_eq!(pressed(&app, "Week"), Some(nsh_core::Checked::False));
-    assert!(
-        app.screen()
-            .shows("All projects · Sun Nov 1 – Mon Nov 30, 2026")
-    );
 
     // Filter dashboard by clicking a project row in "Projects worked on".
     app.press("role:button[Week]").unwrap();
-    app.wait_for("Last week").unwrap();
+    app.wait_for("This week").unwrap();
     app.press("role:grid[Projects worked on] >> text:api-gateway")
         .unwrap();
-    app.wait_for("api-gateway · Mon Nov 9 – Sun Nov 15, 2026")
-        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:grid[Projects worked on] >> text:marketing-site")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("api-gateway · Mon "))
+    );
+    assert!(app.screen().shows("Fix issue #45"));
 }
 
 /// Outside Demo Mode the period buttons step back through the weeks Bruk recorded runs in, as
@@ -595,7 +608,7 @@ fn inbox_view_updates_sidebar_badges() {
         .unwrap();
     assert!(app.window_state("inbox").unwrap().is_none());
     app.press("id:inbox-allow-once").unwrap();
-    app.wait_for("4 agents waiting · oldest 25 min · 3 still working")
+    app.wait_for("4 agents waiting · oldest 25 min · 4 still working")
         .unwrap();
 }
 
@@ -1344,7 +1357,7 @@ fn menubar_popover_handles_quick_answers_and_opens_inbox_in_primary_window() {
     // Clicking "Answer..." on the Claude question closes the popover and switches
     // the primary window to Inbox focused directly on that request.
     app.press("id:menubar-action-req-5a19").unwrap();
-    app.wait_for("4 agents waiting · oldest 25 min · 3 still working")
+    app.wait_for("4 agents waiting · oldest 25 min · 4 still working")
         .unwrap();
     assert!(app.window_state("menubar-popover").unwrap().is_none());
     assert!(app.window_state("inbox").unwrap().is_none());
@@ -1406,7 +1419,7 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Deny"));
     assert!(
         app.screen()
-            .shows("Always Allow adds this rule to the Fix issue workflow")
+            .shows("Always Allow adds this rule to the Dependency upgrade workflow")
     );
     assert!(app.screen().shows("npm install --save-dev @vitest/*"));
     assert!(app.screen().shows("Note to the agent"));
@@ -1440,7 +1453,7 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
     app.press("id:inbox-always-allow-btn").unwrap();
     app.wait_for("id:inbox-save-rule-workflow").unwrap();
     app.press("id:inbox-save-rule-workflow").unwrap();
-    app.wait_for("4 agents waiting · oldest 25 min · 3 still working")
+    app.wait_for("4 agents waiting · oldest 25 min · 4 still working")
         .unwrap();
     assert!(app.screen().shows("Answered today · 7"));
 
@@ -1450,7 +1463,7 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
         .unwrap();
     app.press("id:inbox-question-opt-enterprise").unwrap();
     app.press("id:inbox-send-answer").unwrap();
-    app.wait_for("3 agents waiting · oldest 25 min · 3 still working")
+    app.wait_for("3 agents waiting · oldest 25 min · 5 still working")
         .unwrap();
 
     // Switch back to All, approve the Review gate, and inspect Answered today.
@@ -1459,7 +1472,7 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
     app.wait_for("role:button[Approve]").unwrap();
     assert!(app.screen().shows("src/auth/retry.ts"));
     app.press("id:inbox-approve-review").unwrap();
-    app.wait_for("2 agents waiting · oldest 25 min · 3 still working")
+    app.wait_for("2 agents waiting · oldest 25 min · 5 still working")
         .unwrap();
 
     // Expand Answered today and inspect a completed item.
@@ -1478,7 +1491,8 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
 
     // Open the underlying run in the primary window, then return to Inbox via ⌘I.
     app.press("id:inbox-open-run").unwrap();
-    app.wait_for("Edit Workflow").unwrap();
+    app.wait_for("api-gateway · Run #41").unwrap();
+    assert!(app.screen().shows("Succeeded · 5 of 5"));
     app.press_key("mod+i").unwrap();
     app.wait_for("Blocking a run · oldest first").unwrap();
 }
@@ -1770,14 +1784,22 @@ fn long_workflow_and_tracker_names_are_cut_inside_the_sidebars_rows() {
         let workflow = "id:sidebar-workflow-1-dependency-upgrade";
         let (name, running) = (
             format!("{workflow} >> text:Dependency upgrade"),
-            format!("{workflow} >> text:1 running"),
+            format!("{workflow} >> text:1 active"),
         );
         layout.assert_truncated(&name, EllipsizeMode::Tail);
         layout.assert_one_line(&running);
         assert!(layout.edges(&name).right <= layout.edges(&running).left);
         layout.assert_inside(&running, workflow);
         layout.assert_inside(workflow, "id:sidebar");
-        layout.assert_one_line("id:sidebar-workflow-1-release-prep >> text:Release prep");
+        // Release prep now has run #42's badge too.
+        let release = "id:sidebar-workflow-1-release-prep";
+        let label = format!("{release} >> text:Release prep");
+        if compact {
+            layout.assert_truncated(&label, EllipsizeMode::Tail);
+        } else {
+            layout.assert_one_line(&label);
+        }
+        layout.assert_one_line(&format!("{release} >> text:1 active"));
 
         let (row, badge) = ("id:sidebar-work-queue-1", "id:sidebar-work-queue-1-badge");
         assert!(
@@ -2066,7 +2088,7 @@ fn the_wait_figures_shrink_inside_their_card_in_a_narrow_window() {
 
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
-    app.set_viewport(Size::new(px(1000.0), px(920.0))).unwrap();
+    app.set_viewport(Size::new(px(900.0), px(920.0))).unwrap();
     let layout = Layout::of(app.screen());
 
     let card = "id:dashboard-wait-time";

@@ -911,7 +911,7 @@ fn work_queue_list_actions_apply_only_to_their_own_work_items() {
     app.wait_for("id:wq-inspector-approve").unwrap();
 
     press_action(&mut app, "ReadyForAgents", "Start Now #334");
-    app.wait_for("Started issue #334 as run #45").unwrap();
+    app.wait_for("Started issue #334 as run #46").unwrap();
     app.wait_for("id:wq-table-InProgress >> id:wq-list-row-github-issue-334")
         .unwrap();
     app.wait_for("id:wq-table-ReadyForAgents >> id:wq-list-row-github-issue-331")
@@ -941,16 +941,16 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     assert!(app.screen().shows("Needs you"));
     assert!(app.screen().shows("Done"));
     assert!(app.screen().shows("Add request ID to error responses"));
-    assert!(
-        app.screen()
-            .shows("Retry once on 503 from the auth service")
-    );
+    assert!(app.screen().shows("Handle expired sessions on refresh"));
     assert!(app.screen().shows("Document the rate-limit headers"));
     assert!(app.screen().shows("Move CI to Node 24"));
     assert!(app.screen().shows("Codex · loop attempt 1 of 3"));
     assert!(app.screen().shows("Expose rate-limit headers"));
     assert!(app.screen().shows("Claude · step 2 of 4"));
-    assert!(app.screen().shows("Flaky session refresh test"));
+    assert!(
+        app.screen()
+            .shows("Retry transient 503 responses from the auth service")
+    );
     assert!(app.screen().shows("Review gate"));
     assert!(app.screen().shows("Return 429 instead of 500 on burst"));
     assert!(app.screen().shows("Typo in auth error message"));
@@ -1000,7 +1000,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
 
     // Start #331 immediately from the inspector.
     app.press("id:wq-inspector-start-now").unwrap();
-    app.wait_for("Started issue #331 as run #45").unwrap();
+    app.wait_for("Started issue #331 as run #46").unwrap();
     assert!(app.screen().shows("3 of 2 busy · 2 waiting"));
 
     // Select #318 via Review button and approve its review gate.
@@ -1008,6 +1008,10 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     app.wait_for("acme/api-gateway #318").unwrap();
     app.press("id:wq-inspector-approve").unwrap();
     app.wait_for("Approved review gate for #318").unwrap();
+    app.wait_for("Run #41 succeeded").unwrap();
+    app.press_key("mod+i").unwrap();
+    assert!(!app.screen().matches("id:inbox-row-req-71d0").unwrap());
+    app.press("id:sidebar-work-queue-1").unwrap();
 
     // Toggle to List view and back to Board view.
     app.press("role:button[List]").unwrap();
@@ -3162,7 +3166,7 @@ fn workflow_filter_arrows_and_menu_navigation_leave_actions_pending_until_activa
     app.press_key("end").unwrap();
     assert!(app.has_focus_ring(last), "End should reach {last}");
     assert_eq!(pressed(&app, all), Some(nsh_core::Checked::True));
-    assert!(app.screen().shows("Last run 3 min ago"));
+    assert!(app.screen().shows("Run #45"));
     app.assert_focus_after("home", first);
     app.focus_to("Workflow filters", "right", drafts, filters.len())
         .unwrap();
@@ -3171,7 +3175,7 @@ fn workflow_filter_arrows_and_menu_navigation_leave_actions_pending_until_activa
     app.press_key("space").unwrap();
     assert_eq!(pressed(&app, drafts), Some(nsh_core::Checked::True));
     assert!(app.screen().matches("id:wfo-row-security-audit").unwrap());
-    assert!(!app.screen().shows("Last run 3 min ago"));
+    assert!(!app.screen().shows("Run #45"));
 
     // Return from Sort to the active segment, then choose All by identity.
     app.assert_focus_after("tab", "id:wfo-sort-select");
@@ -3181,7 +3185,7 @@ fn workflow_filter_arrows_and_menu_navigation_leave_actions_pending_until_activa
         .unwrap();
     app.press_key("space").unwrap();
     assert_eq!(pressed(&app, all), Some(nsh_core::Checked::True));
-    app.wait_for("Last run 3 min ago").unwrap();
+    app.wait_for("Run #45").unwrap();
 
     app.press("id:wfo-row-fix-issue").unwrap();
     app.tab_to("id:wfo-inspector-edit");
@@ -3231,36 +3235,36 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     // Each workflow lists its inputs: one that takes an issue can run for one.
     assert!(app.screen().shows("issue · issue · required"));
     assert!(!app.screen().shows("Work queue · bug"));
-    assert!(app.screen().shows("Last run 3 min ago"));
-    assert!(app.screen().shows("2 active · 1 needs you"));
+    assert!(app.screen().shows("Run #45"));
+    assert!(app.screen().shows("2 active · 2 needs you"));
 
     assert!(app.screen().shows("Triage new issues"));
     assert!(
         app.screen()
             .shows("Labels, asks for repro steps, sizes the work")
     );
-    assert!(app.screen().shows("Last run 6 min ago"));
+    assert!(app.screen().shows("Run #43"));
 
     assert!(app.screen().shows("Dependency upgrade"));
     assert!(
         app.screen()
             .shows("Upgrades one dependency and fixes fallout")
     );
-    assert!(app.screen().shows("Last run 22 min ago"));
+    assert!(app.screen().shows("Run #44"));
 
     assert!(app.screen().shows("Docs refresh"));
     assert!(
         app.screen()
             .shows("Updates docs pages affected by recent changes")
     );
-    assert!(app.screen().shows("Failed yesterday"));
+    assert!(app.screen().shows("Run #39"));
     assert!(app.screen().shows("Idle"));
 
     assert!(app.screen().shows("Release prep"));
     assert!(app.screen().shows("Changelog, version bump, release PR"));
     assert!(app.screen().shows("version · required"));
     assert!(!app.screen().shows("Ad-hoc only"));
-    assert!(app.screen().shows("Last run 4 min ago"));
+    assert!(app.screen().shows("Run #42"));
 
     assert!(app.screen().shows("Security audit"));
     assert!(
@@ -3317,17 +3321,29 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     assert!(app.screen().shows("Run tests"));
     assert!(app.screen().shows("Review gate"));
     assert!(app.screen().shows("Open pull request"));
-    assert!(app.screen().shows("Comment on issue"));
+    assert!(!app.screen().shows("Comment on issue"));
     assert!(app.screen().shows("Starts from"));
     assert!(app.screen().shows("Intake or Run…"));
     assert!(app.screen().shows("14 min"));
     assert!(app.screen().shows("$1.12"));
     assert!(app.screen().shows("Today by you"));
     assert!(app.screen().shows("Recent runs"));
-    assert!(app.screen().shows("Issue #325 · Move CI to Node 24"));
-    assert!(app.screen().shows("Issue #318 · Flaky session test"));
-    assert!(app.screen().shows("Issue #310 · 429 on burst"));
-    assert!(app.screen().shows("Issue #301 · Header casing"));
+    assert!(
+        app.screen()
+            .shows("Issue #332 · Format request ID middleware")
+    );
+    assert!(
+        app.screen()
+            .shows("Issue #318 · Retry transient 503 responses from the auth service")
+    );
+    assert!(
+        app.screen()
+            .shows("Issue #310 · Return 429 instead of 500 on burst")
+    );
+    assert!(
+        app.screen()
+            .shows("Issue #307 · Typo in auth error message")
+    );
 
     // The grid remains focused as the inspector follows the boundaries of Last run.
     app.wait_for("role:grid[Workflows]").unwrap();
@@ -3364,17 +3380,17 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
 
     // Filter with Drafts and search input, then return to All.
     app.press("id:wfo-filter-drafts").unwrap();
-    assert!(!app.screen().shows("Last run 3 min ago"));
+    assert!(!app.screen().shows("Run #45"));
     assert!(app.screen().shows("Never run"));
 
     app.press("id:wfo-filter-all").unwrap();
-    app.wait_for("Last run 3 min ago").unwrap();
+    app.wait_for("Run #45").unwrap();
 
     app.type_text("id:wfo-header-filter", "changelog").unwrap();
     assert!(app.screen().shows("Changelog, version bump, release PR"));
-    assert!(!app.screen().shows("Last run 3 min ago"));
+    assert!(!app.screen().shows("Run #45"));
     app.clear("id:wfo-header-filter").unwrap();
-    app.wait_for("Last run 3 min ago").unwrap();
+    app.wait_for("Run #45").unwrap();
 
     // Run… for Fix issue asks for its required issue: Start waits until one is picked, and the
     // run takes its title.
@@ -3404,8 +3420,11 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     app.press_key("enter").unwrap();
     assert!(app.screen().enabled("id:wfo-run-start").unwrap());
     app.press("id:wfo-run-start").unwrap();
-    app.wait_for("Started run #45 (Fix issue)").unwrap();
-    assert!(app.screen().shows("Add request ID to error responses"));
+    app.wait_for("Started run #46 (Fix issue)").unwrap();
+    assert!(
+        app.screen()
+            .shows("Issue #331 · Add request ID to error responses")
+    );
     assert!(app.screen().shows("api-gateway · 6 workflows · 3 running"));
     assert!(!app.screen().matches("id:wfo-run-card").unwrap());
 
@@ -3459,8 +3478,9 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     )
     .unwrap();
     app.press("id:wfo-row-fix-issue").unwrap();
-    app.wait_for("id:wfo-recent-run-44").unwrap();
-    app.press("id:wfo-recent-run-44").unwrap();
+    app.wait_for("id:wfo-recent-run-41").unwrap();
+    app.press("id:wfo-recent-run-41").unwrap();
+    app.wait_for("api-gateway · Run #41").unwrap();
     app.wait_for("Edit Workflow").unwrap();
 }
 
@@ -3653,8 +3673,9 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     app.wait_for("api-gateway · 6 workflows · 2 running")
         .unwrap();
     app.press("id:wfo-row-fix-issue").unwrap();
-    app.wait_for("id:wfo-recent-run-44").unwrap();
-    app.press("id:wfo-recent-run-44").unwrap();
+    app.wait_for("id:wfo-recent-run-41").unwrap();
+    app.press("id:wfo-recent-run-41").unwrap();
+    app.wait_for("api-gateway · Run #41").unwrap();
     app.wait_for("id:wf-header-edit").unwrap();
     app.press("id:wf-header-edit").unwrap();
     app.wait_for("id:wfe-state-review").unwrap();

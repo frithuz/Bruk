@@ -116,9 +116,7 @@ pub(crate) fn refresh_dashboard_if_out_of_date() {
 // Even an empty week needs period controls when the only project's
 // activity is in a previous week and it has since been archived.
 fn dashboard_projects(core: &Core) -> Cow<'_, [Project]> {
-    if core.using_sample_projects {
-        Cow::Borrowed(&[])
-    } else if core.archived_projects.is_empty() {
+    if core.archived_projects.is_empty() {
         Cow::Borrowed(core.factory.projects())
     } else {
         Cow::Owned(core.registered_projects().cloned().collect())
@@ -133,9 +131,19 @@ pub fn dashboard_snapshot() -> DashboardSnapshot {
                 period_offset: dashboard.dashboard_period_offset,
                 project_filter: dashboard.dashboard_project_filter.clone(),
             };
-            dashboard
+            let mut snapshot = dashboard
                 .dashboard_dataset
-                .snapshot(&query, &dashboard_projects(core))
+                .snapshot(&query, &dashboard_projects(core));
+            if core.demo_mode {
+                crate::work_queue::queues().with(|queues| {
+                    for row in &mut snapshot.project_rows {
+                        if let Some(queue) = queues.work_queues.get(&row.project_name) {
+                            row.source.clone_from(&queue.tracker_name);
+                        }
+                    }
+                });
+            }
+            snapshot
         })
     })
 }

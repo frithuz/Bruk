@@ -583,7 +583,8 @@ fn demo_mcp_examples_leave_registered_projects_and_their_files_alone() {
     {
         let mut app = start_with_demo_db(db_path.clone());
         app.press_key("mod+shift+,").unwrap();
-        app.wait_for("widget · Issues & intake").unwrap();
+        app.wait_for("api-gateway · Issues & intake").unwrap();
+        assert!(!app.screen().shows("widget"));
         app.press("id:ps-tab-mcp-servers").unwrap();
         app.wait_for("id:ps-mcp-revoke-issues").unwrap();
         app.press("id:ps-mcp-revoke-issues").unwrap();
@@ -598,7 +599,11 @@ fn demo_mcp_examples_leave_registered_projects_and_their_files_alone() {
         r#"{"mcpServers":{"wiki":{"url":"https://wiki.example/mcp"}}}"#,
     )
     .unwrap();
-    let mut app = start_with_demo_db(db_path);
+    // The repository's file only applies to the real project.
+    let mut prefs = db.load_preferences().unwrap().unwrap();
+    prefs.demo_mode = false;
+    db.save_preferences(&prefs).unwrap();
+    let mut app = start_with_db(db_path);
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("widget · Issues & intake").unwrap();
     app.press("id:ps-tab-mcp-servers").unwrap();

@@ -293,7 +293,7 @@ fn a_status_bar_item_opens_its_view_drawn_with_bruks_controls() {
     app.press("id:sidebar-workflow-1-release-prep").unwrap();
     app.wait_for("api-gateway · Run #42").unwrap();
     open_coverage(&mut app);
-    let demo = WorkflowRunViewData::for_workflow("api-gateway", "Release prep");
+    let demo = WorkflowRunViewData::sample_release_prep();
     app.wait_for("Run #42 of Release prep").unwrap();
     assert!(app.screen().matches(CARD).unwrap());
     // The card names its module with Bruk's module badge.

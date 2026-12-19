@@ -1,6 +1,8 @@
 //! Demo Mode: switching between the sample projects and the real ones, once nothing of this Bruk is
 //! still running.
 
+pub(crate) mod runs;
+
 use std::sync::Arc;
 
 use factory_config::AppPreferences;
@@ -138,7 +140,6 @@ pub fn set_demo_mode(enabled: bool) {
                 .unwrap_or_else(AppPreferences::empty);
             real.general = s.core.preferences.general.clone();
             real.appearance = s.core.preferences.appearance.clone();
-            real.secrets = s.core.preferences.secrets.clone();
             real.demo_mode = false;
             real
         };

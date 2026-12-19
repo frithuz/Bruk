@@ -289,7 +289,7 @@ pub fn open_project_workflow(project_id: ProjectId, workflow_name: &str) {
                         .map(|p| p.name.clone())
                         .unwrap_or_default();
                     let step_index = run_views
-                        .ensure_workflow_run_mut(core, &project_name, &target)
+                        .ensure_workflow_run_mut(&project_name, &target)
                         .active_step_index;
                     run_views.active_workflow_run_key = (project_name, target);
                     run_views.workflow_run_selected_step = step_index;

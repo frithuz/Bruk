@@ -756,6 +756,7 @@ fn the_workspace_counts_the_runs_that_need_watching() {
         workflow_name: "Fix".to_owned(),
         summary: String::new(),
         state,
+        waiting_for_answers: false,
         kind,
         work_key: None,
         branch_name: String::new(),
@@ -778,6 +779,7 @@ fn the_workspace_counts_the_runs_that_need_watching() {
         WorkspaceRunCounts {
             running: 2,
             needs_approval: 1,
+            waiting: 0,
             held: 2,
         }
     );
@@ -835,7 +837,7 @@ fn the_workspace_lists_the_projects_items_waiting_in_the_inbox() {
                 "req-8f2c",
                 "Permission",
                 "Codex wants to run a command",
-                "Fix issue #331 \u{203a} run #45",
+                "Fix issue #332 \u{203a} run #45",
                 "now"
             ),
         ]
@@ -4603,6 +4605,98 @@ fn build_for_mode_toggles_between_empty_and_demo_without_losing_real_projects() 
 }
 
 #[test]
+fn demo_projects_count_the_same_runs_in_history_the_queue_and_each_dashboard_period() {
+    use factory_storage::{DashboardGranularity, DashboardQuery};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let mut prefs = AppPreferences::empty();
+    prefs.demo_mode = true;
+    ProjectDatabase::open(&path)
+        .unwrap()
+        .save_preferences(&prefs)
+        .unwrap();
+    let mut s = state_for(&path);
+    let mut ids = std::collections::BTreeSet::new();
+    let dataset = &s.dashboard.dashboard_dataset;
+    let (oldest, latest) = dataset.period_offsets(DashboardGranularity::Week);
+    s.runs_overview.page_size = 100;
+    for project in s.core.factory.projects() {
+        s.core.selected_project = Some(project.id);
+        s.runs_overview.open_for(project.id);
+        let page = s
+            .runs_overview
+            .page(&s.core, &s.run_views, &s.held, &s.workflows);
+        let queue = &s.queues.work_queues[&project.name];
+        assert_eq!(page.runs.len(), queue.total_run_count() as usize);
+        assert_eq!(page.project_total, page.runs.len());
+        let overview = &s.workflows.workflows_overviews[&project.name];
+        let mut tokens = 0;
+        let mut count = 0;
+        for period_offset in oldest..=latest {
+            let snap = dataset.snapshot(
+                &DashboardQuery {
+                    period_offset,
+                    project_filter: Some(project.name.clone()),
+                    ..Default::default()
+                },
+                s.core.factory.projects(),
+            );
+            tokens += snap.total_tokens;
+            count += snap.total_runs;
+        }
+        assert_eq!(count as usize, page.runs.len());
+        assert_eq!(
+            tokens,
+            page.runs.iter().map(|r| r.usage.tokens).sum::<u64>()
+        );
+        for run in &page.runs {
+            assert!(ids.insert(run.id.clone()));
+            assert_eq!(
+                overview.workflow(&run.workflow_id).unwrap().name,
+                run.workflow_name
+            );
+            let key = (project.name.clone(), run.workflow_name.clone());
+            let view = s.run_views.live_view(&key, &run.id).unwrap();
+            assert_eq!(view.run_number, run.run_number);
+            assert_eq!(view.execution_state, run.state);
+            assert_eq!(view.work_key, run.work_key);
+            assert_eq!(view.branch_name, run.branch_name);
+            assert!(
+                view.steps
+                    .iter()
+                    .all(|step| step.git.branch == run.branch_name)
+            );
+        }
+        let find = |number| page.runs.iter().find(|r| r.run_number == number).unwrap();
+        for item in &queue.items {
+            if let Some(number) = item.run_number {
+                assert_eq!(find(number).work_key.as_ref(), Some(&item.work_key));
+                assert_eq!(find(number).workflow_name, item.workflow_name);
+            }
+        }
+        let inbox = &s.inbox.inbox;
+        for request in inbox
+            .pending
+            .iter()
+            .filter(|r| r.project_name == project.name)
+        {
+            let run = find(request.run_number);
+            assert!(!run.state.is_terminal());
+            assert_eq!(run.workflow_name, request.workflow_name);
+        }
+        for answer in inbox
+            .answered_today
+            .iter()
+            .filter(|r| r.project_name == project.name)
+        {
+            assert_eq!(find(answer.run_number).workflow_name, answer.workflow_name);
+        }
+    }
+    assert_eq!(ids.len(), s.run_views.demo_runs.len());
+}
+
+#[test]
 fn the_first_real_project_takes_nothing_from_a_sample_of_the_same_name() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -4630,6 +4724,16 @@ fn the_first_real_project_takes_nothing_from_a_sample_of_the_same_name() {
             .register_project_with_branch("api-gateway", &real_path, "trunk")
     );
     assert!(!s.core.using_sample_projects);
+    assert!(s.run_views.demo_runs.is_empty());
+    assert!(s.inbox.inbox.pending.is_empty());
+    assert_eq!(s.queues.work_queues["api-gateway"].total_run_count(), 0);
+    assert!(s.queues.work_queues["api-gateway"].items.is_empty());
+    assert!(
+        s.workflows.workflows_overviews["api-gateway"]
+            .workflows
+            .iter()
+            .all(|w| w.recent_runs.is_empty() && w.active_runs == 0)
+    );
     let names = |keys: Vec<&String>| keys.into_iter().cloned().collect::<Vec<_>>();
     assert_eq!(
         names(s.settings.project_settings.keys().collect()),
@@ -5733,7 +5837,7 @@ fn a_projects_runs_are_listed_once_whether_going_held_or_saved() {
         .collect();
     assert_eq!(ids, ["run-list-api-2", "run-list-api"]);
 
-    // Demo Mode's sample projects have no runs.
+    // Sample projects never read runs from the real profile.
     s.core.using_sample_projects = true;
     assert!(project_runs(&s.core, &s.run_views, &s.held, saved.of(web.id), web.id).is_empty());
 }
@@ -7093,7 +7197,7 @@ fn the_run_history_pages_twenty_runs_at_a_time_with_runs_going_and_held_first() 
     assert_eq!(numbers(&one), every);
     assert_eq!(one.range_label(), "Showing 1\u{2013}47 of 47");
 
-    // Demo Mode's sample projects have no runs.
+    // Sample projects never read runs from the real profile.
     s.core.using_sample_projects = true;
     let demo = page(&s);
     assert!(demo.runs.is_empty());
