@@ -83,6 +83,8 @@ pipelines:
     - test:archive
   archive-packaged:
     - test:archive:packaged
+  archive-collector:
+    - test:archive:collector
   verifier:
     - release:verifier
   telemetry:

@@ -82,25 +82,30 @@ for limits, deadlines, grants and retry policy.
 ## Verify both exporters in packaged Bruk Dev
 
 On macOS, follow the [build instructions](../../../docs/building.md).
-The workspace's frozen pnpm install supplies RustFS and OpenTelemetry Collector
-Contrib. Installation starts no services.
-The system curl needs SigV4 support. From the checkout root, package Bruk
-Dev and run the eleven checks that need no Collector.
+Use the system curl with SigV4 support for the bucket checks. The frozen
+install supplies RustFS and OpenTelemetry Collector Contrib and starts no
+services. From the checkout root, run the offline SDK check first.
 
 ```sh
 pnpm install --frozen-lockfile
+pnpm module:archive
+```
+
+The 13 packaged cases use a signed Bruk Dev app. Skip `pnpm package` if
+your app and receipt are current. The checks refuse a stale or changed
+bundle. Run the eleven cases that need no Collector with
+
+```sh
 pnpm package
 pnpm module:archive:packaged
 ```
 
-You can skip packaging if your signed Dev app and receipt are current.
-The checks refuse a stale or changed bundle. The optional **logs** and **capture**
-cases use the same `node_modules/.bin/otelcol-contrib` as the
+Run **logs** and **capture** separately with the same pinned
+`node_modules/.bin/otelcol-contrib` as the
 [workflow event check](../../workflow-events/collector/README.md#run-the-check).
-Start these two cases separately.
 
 ```sh
-python3 -B examples/native-module/archive/exercise.py
+pnpm module:archive:collector
 ```
 
 The test builds the example independently and connects
@@ -114,18 +119,21 @@ second plan and passing report with **Export versions…**.
 For the bucket checks, the exercise enters the endpoint, bucket and prefix
 in **Settings › Modules › Langfuse**, uses the default signing region
 and picks the disposable credential in that pane.
+An independent curl client lists and downloads every object.
 The [offline verifier](../../../man/workflows/exporting-artifacts.md#verify-a-package)
 checks the two selected files. The exercise compares their IDs, byte counts,
 checksums and bytes with the actual SDK requests, restored receipts and
 downloaded objects. It discards the temporary homes, test credentials,
-bucket and captured data on exit. Expect two files verified offline in each case.
+bucket and captured data on exit. Expect two files verified offline in each
+case. Both Collector cases should report 27 Logs. Expect two restored SDK
+file receipts in **logs** and one bucket receipt in **capture**.
 
 | Case | Expected observation |
 | --- | --- |
 | off | Only the offline package. Remote delivery, telemetry and audit delivery stay off. |
 | files, inventory | Langfuse stays off. The SDK receives both selected versions, with two file receipts or no file readers and no receipts. |
 | logs | Both files reach HTTP. An independent Collector receives 27 Logs, including the launch. No telemetry call reaches the artifact handler. |
-| both | Without trace credentials, Langfuse sends only the plan to RustFS. The SDK sends only the report. A separate curl client lists and downloads every object. |
+| both | Without trace credentials, Langfuse sends only the plan to RustFS. The SDK sends only the report. |
 | capture | With reply capture enabled, RustFS receives the approved plan. The SDK receives inventory for that same plan and the report, with no reader or file receipt. The Collector sees the synthetic machine snapshot and no declared replies. Archive manifests contain only the approved fields. |
 | traces | A loopback Langfuse endpoint gets traces. The configured bucket stays empty with publishing off. |
 | disable | Disable Langfuse after RustFS accepts its initial manifest. Coverage stays incomplete. The other exporter finishes the report. |

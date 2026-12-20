@@ -100,3 +100,133 @@ fn an_interrupted_request_releases_the_barrier_and_http_service() {
         }
     }
 }
+
+fn workflow_logs() -> Value {
+    let mut batch: Value = serde_json::from_str(
+        include_str!("../../../../../examples/workflow-events/queries/fixtures/logs.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let logs = batch["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+        .as_array_mut()
+        .unwrap();
+    logs.truncate(27);
+    for log in logs {
+        log["attributes"].as_array_mut().unwrap().retain(|attr| {
+            let key = attr["key"].as_str().unwrap();
+            !key.starts_with("bruk.metadata.system.")
+                && !key.starts_with("bruk.metadata.conditions.")
+                && !key.starts_with("bruk.conditions.")
+        });
+    }
+    batch
+}
+
+#[test]
+fn logs_only_refuses_private_fields_replays_and_other_signals() {
+    use factory_test_support::CollectorCapture;
+    let temp = tempdir().unwrap();
+    fs::write(temp.path().join("receiver.json"), "[]").unwrap();
+    let check = |batch, traces| {
+        events::verify(
+            "logs",
+            KEY,
+            temp.path(),
+            CollectorCapture {
+                logs: vec![batch],
+                traces,
+                ..Default::default()
+            },
+        )
+    };
+    let logs = workflow_logs();
+    assert_eq!(check(logs.clone(), vec![]).unwrap(), 27);
+    assert!(check(logs.clone(), vec![json!({})]).is_err());
+    let refuse = |edit: fn(&mut Value)| {
+        let mut batch = logs.clone();
+        edit(&mut batch["resourceLogs"][0]["scopeLogs"][0]["logRecords"]);
+        assert!(check(batch, vec![]).is_err());
+    };
+    refuse(|rows| rows[2] = rows[1].clone());
+    refuse(|rows| rows[0]["traceId"] = json!("b".repeat(32)));
+    refuse(|rows| rows[1]["body"] = json!({"stringValue":"text"}));
+    refuse(|rows| rows[1]["attributes"][2]["value"] = json!({"intValue":true}));
+    refuse(|rows| {
+        rows[1]["attributes"].as_array_mut().unwrap().push(json!({
+            "key":"bruk.workflow.forbidden","value":{"stringValue":"unexpected"}
+        }))
+    });
+    refuse(|rows| {
+        rows[0]["attributes"].as_array_mut().unwrap().push(json!({
+            "key":"bruk.metadata.system.cpu_model","value":{"stringValue":"Synthetic large"}
+        }))
+    });
+}
+
+#[test]
+fn capture_matches_each_module_event_and_span_without_exposing_machine_data_or_replies() {
+    use factory_test_support::CollectorCapture;
+    let temp = tempdir().unwrap();
+    let mut logs = workflow_logs();
+    let group = &mut logs["resourceLogs"][0]["scopeLogs"][0];
+    group["logRecords"][0]["attributes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "key":"bruk.metadata.system.cpu_model","value":{"stringValue":"Synthetic large"}
+        }));
+    let ids: Vec<_> = group["logRecords"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!({"event_id":crate::workflow::attrs(row).unwrap()["bruk.event_id"]}))
+        .collect();
+    let trace_id = "a".repeat(32);
+    let span_id = "b".repeat(16);
+    let module = json!([
+        {"version":2,"records":ids},
+        {"version":1,"records":[{"signal":"trace","record":{
+            "context":{"trace_id":trace_id,"span_id":span_id}
+        }}]}
+    ]);
+    let spans = json!({"resourceSpans":[{
+        "resource":logs["resourceLogs"][0]["resource"],
+        "scopeSpans":[{"scope":{"name":"dev.bruk","version":"1"},"spans":[{
+            "name":"workflow.run","traceId":trace_id,"spanId":span_id
+        }]}]
+    }]});
+    let metrics: Value = serde_json::from_str(
+        include_str!("../../../../../examples/workflow-events/queries/fixtures/metrics.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let check = |batches: Value| {
+        fs::write(temp.path().join("receiver.json"), batches.to_string()).unwrap();
+        events::verify(
+            "capture",
+            KEY,
+            temp.path(),
+            CollectorCapture {
+                logs: vec![logs.clone()],
+                traces: vec![spans.clone()],
+                metrics: vec![metrics.clone()],
+            },
+        )
+    };
+    assert_eq!(check(module.clone()).unwrap(), 27);
+    let refuse = |edit: fn(&mut Value)| {
+        let mut changed = module.clone();
+        edit(&mut changed);
+        assert!(check(changed).is_err());
+    };
+    refuse(|m| m[0]["records"][1] = m[0]["records"][0].clone());
+    refuse(|m| m[1]["records"][0]["record"]["context"]["span_id"] = json!("c".repeat(16)));
+    refuse(|m| m[1]["records"][0]["record"]["fields"]["content"]["reply"] = json!("text"));
+    refuse(|m| m[0]["records"][0]["cpu_model"] = json!("Synthetic large"));
+    refuse(|m| m[0]["records"][0]["value"] = json!(KEY));
+    refuse(|m| m[1]["records"][0]["value"] = json!("NOTE_CANARY"));
+}

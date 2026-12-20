@@ -28,12 +28,18 @@ offline, use `pnpm module:archive`. It builds the example and tests the
 executable with simulated file reads and HTTP requests. No server is
 required.
 
-With a current Bruk Dev package, run `pnpm module:archive:packaged` to
-compare the SDK exporter and the Langfuse bucket with the same
+Follow the [setup for the 13 packaged cases](../../examples/native-module/archive/README.md#verify-both-exporters-in-packaged-bruk-dev)
+to test with Bruk Dev and disposable loopback services. Run
+`pnpm module:archive:packaged` for eleven cases covering the SDK exporter,
+the Langfuse bucket, restart, cancellation and changes to permissions.
+These cases need no Collector. Compare the deliveries with the same
 [portable manifest](../workflows/exporting-artifacts.md#read-the-manifest).
-The [packaged checks](../../examples/native-module/archive/README.md#verify-both-exporters-in-packaged-bruk-dev)
-use disposable loopback services and test recovery after a restart,
-cancellation and changes to permissions. You can run them without a Collector.
+
+Run `pnpm module:archive:collector` for two more cases. In **logs**, the
+exporter receives both files while workflow events go to the Collector.
+In **capture**, the exporter gets inventory only. Verify that the bucket
+receives only the approved plan and that the inventory excludes machine
+details and agent replies.
 
 ## Register the exporter
 

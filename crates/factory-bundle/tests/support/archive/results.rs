@@ -223,6 +223,11 @@ impl Expected {
             let slot = frame.connection;
             ensure!(slot < 3, "unexpected SDK restart");
             if frame.direction == Direction::FromSdk {
+                ensure!(
+                    method != "callback.artifact_read"
+                        || self.exports.iter().any(|(_, _, read)| *read),
+                    "unapproved SDK file read"
+                );
                 if let Some(contribution) = msg["result"].get("artifact_exporter") {
                     ensure!(
                         contribution == &json!({"version":1,"contents":true})
@@ -301,7 +306,8 @@ pub(super) fn verify(
     };
     let mut bucket = 0;
     if !matches!(mode, "off" | "traces") {
-        if matches!(mode, "both" | "disable") {
+        let inventory = matches!(mode, "inventory" | "capture");
+        if matches!(mode, "both" | "disable" | "capture") {
             let complete = mode != "disable";
             let id = expected.delivery(
                 &plan,
@@ -331,26 +337,21 @@ pub(super) fn verify(
                 );
                 bucket = 1;
             }
-        } else {
+        }
+        if !matches!(mode, "both" | "disable") {
             let progress = if matches!(mode, "change" | "revoke") {
                 "Cancelled"
             } else {
                 "Confirmed"
             };
-            expected.sdk(&plan, port, progress, mode == "inventory", false)?;
+            expected.sdk(&plan, port, progress, inventory, false)?;
         }
         let progress = if matches!(mode, "cancel" | "restart" | "change" | "revoke") {
             "Unknown"
         } else {
             "Confirmed"
         };
-        expected.sdk(
-            &report,
-            port,
-            progress,
-            mode == "inventory",
-            mode == "failure",
-        )?;
+        expected.sdk(&report, port, progress, inventory, mode == "failure")?;
     }
     ensure!(
         objects.is_empty() && expected.remaining.is_empty(),
@@ -401,6 +402,16 @@ fn restarting_with_a_changed_registration_or_crossed_receipt_fails() {
         ..Expected::default()
     };
     expected.verify_sdk(&frames).unwrap();
+    let mut unauthorized = frames.clone();
+    unauthorized.insert(
+        5,
+        incoming(
+            1,
+            Direction::FromSdk,
+            json!({"method":"callback.artifact_read","params":{"handle":7}}),
+        ),
+    );
+    assert!(expected.verify_sdk(&unauthorized).is_err());
     let tamper = |index, frame| {
         let mut changed = frames.clone();
         changed[index] = frame;

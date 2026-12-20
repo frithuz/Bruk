@@ -1,7 +1,9 @@
 mod bucket;
+mod events;
 mod results;
 mod tests;
 
+use crate::workflow::{nonempty, privacy};
 use anyhow::{Context, Result, anyhow, ensure};
 use factory_bundle::{
     process,
@@ -9,7 +11,8 @@ use factory_bundle::{
 };
 use factory_module_api::{CancelToken, telemetry::valid_id};
 use factory_test_support::{
-    Archive, Frame, Receiver, Request, Response, RustFs, SdkBridge, package_example,
+    Archive, Collector, CollectorMode, Frame, Receiver, Request, Response, RustFs, SdkBridge,
+    package_example,
 };
 use serde_json::{Value, json};
 use std::{
@@ -23,7 +26,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const CASES: &[&str] = &[
+pub const CASES: &[&str] = &[
     "off",
     "files",
     "inventory",
@@ -36,6 +39,7 @@ const CASES: &[&str] = &[
     "revoke",
     "restart",
 ];
+pub const COLLECTOR_CASES: &[&str] = &["logs", "capture"];
 const TIMEOUT: Duration = Duration::from_secs(75);
 
 fn tempdir() -> Result<tempfile::TempDir> {
@@ -44,7 +48,7 @@ fn tempdir() -> Result<tempfile::TempDir> {
         .tempdir()?)
 }
 
-pub fn exercise(root: &Path) -> Result<Value> {
+pub fn exercise(root: &Path, cases: &[&'static str]) -> Result<Value> {
     ensure!(
         root.join(".nsh/out/self-host.json").is_file(),
         "run pnpm package for a signed Dev app"
@@ -56,7 +60,7 @@ pub fn exercise(root: &Path) -> Result<Value> {
         .folder
         .join("bin/archive");
     let mut report = json!({});
-    for &mode in CASES {
+    for &mode in cases {
         ensure!(!process::cancelled(), "archive cancelled");
         eprintln!("Checking archive {mode}");
         report[mode] = run_case(&snapshot, &binary, mode)
@@ -116,7 +120,11 @@ fn handler(
 fn run_case(snapshot: &Snapshot, binary: &Path, mode: &'static str) -> Result<Value> {
     let home = tempdir()?;
     let key = Uuid::new_v4().simple().to_string();
-    let bucket = matches!(mode, "both" | "traces" | "disable")
+    let collector = COLLECTOR_CASES
+        .contains(&mode)
+        .then(|| Collector::start(CollectorMode::Export))
+        .transpose()?;
+    let bucket = matches!(mode, "both" | "traces" | "disable" | "capture")
         .then(|| RustFs::for_archive(&key))
         .transpose()?;
     let barrier = TcpListener::bind("127.0.0.1:0")?;
@@ -149,7 +157,9 @@ fn run_case(snapshot: &Snapshot, binary: &Path, mode: &'static str) -> Result<Va
             http: http_port,
             service,
             barrier: barrier_port,
-            logs: other.address.port(),
+            logs: collector
+                .as_ref()
+                .map_or(other.address.port(), |c| c.address.port()),
             key: &key,
         },
         TIMEOUT,
@@ -170,6 +180,11 @@ fn run_case(snapshot: &Snapshot, binary: &Path, mode: &'static str) -> Result<Va
     let traces = other
         .into_requests()
         .context("unexpected secondary delivery")?;
+    let logs = if let Some(endpoint) = collector {
+        events::verify(mode, &key, &run.profile, endpoint.finish()?)?
+    } else {
+        0
+    };
     let objects = bucket
         .as_ref()
         .map(bucket::download)
@@ -192,7 +207,7 @@ fn run_case(snapshot: &Snapshot, binary: &Path, mode: &'static str) -> Result<Va
         &frames,
         objects,
     )?;
-    Ok(json!({"result":"passed","offline":2,"receipts":receipts,"logs":0}))
+    Ok(json!({"result":"passed","offline":2,"receipts":receipts,"logs":logs}))
 }
 
 fn clean(key: &str, text: &str) -> bool {
@@ -292,47 +307,9 @@ fn telemetry(mode: &str, key: &str, requests: &[Arc<Request>]) -> Result<()> {
             String::from_utf8_lossy(&request.body).into_owned(),
             body.to_string(),
         ] {
-            ensure!(
-                clean(key, &text)
-                    && [
-                        "PRIVATE-",
-                        "Prefer underscores",
-                        "Unicode spaces",
-                        "No multiword rule",
-                        r#""Ada""#,
-                        r#""ada""#,
-                        "ada-lovelace",
-                        "transient",
-                        r#"{\"passed\":true,\"slices\":2}"#,
-                        "report.json",
-                        "plan.json",
-                        "/Users/",
-                        "/Library/",
-                        "bruk.audit",
-                        "signature",
-                        "bruk.checkpoint",
-                        "hardware_model",
-                        "serial_number",
-                        "host.name",
-                        "host.id",
-                        "machine_id",
-                        "device_id",
-                        "mac_address",
-                        "ORDINARY_REPLY_CONTROL"
-                    ]
-                    .iter()
-                    .all(|s| !text.contains(s)),
-                "sensitive telemetry data"
-            );
+            ensure!(clean(key, &text), "sensitive telemetry data");
+            privacy(&text, false)?;
         }
     }
     Ok(())
-}
-
-fn nonempty<'a>(row: &'a Value, key: &str) -> Result<&'a [Value]> {
-    row[key]
-        .as_array()
-        .filter(|items| !items.is_empty())
-        .map(Vec::as_slice)
-        .with_context(|| format!("missing or empty {key}"))
 }
