@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
 
@@ -28,8 +27,8 @@ def check(work, step, *extra_checks, flows=()):
 
     run("cargo", "test", "--locked", "-p", "factory-manual", "--lib", "tests::catalog")
     run("cargo", "build", "--locked", "-p", "factory-mcp", "--example", "help")
-    run(sys.executable, "scripts/check-mcp.py", "target/debug/examples/help", "0.0.0",
-        "Protocol.test_resources", "Protocol.test_installed_manual", *extra_checks)
+    run("bash", "scripts/check-mcp.sh", "target/debug/examples/help", "0.0.0",
+        "manual::resources", "manual::installed_manual", *extra_checks)
     run("cargo", "test", "--locked", "-p", "factory-app", "--test", "documentation_flows", "--",
         "--exact", "installed_manual_opens_each_public_page_and_every_repeated_heading", *flows)
 
@@ -53,7 +52,7 @@ def exercise(work):
     for name in (".pnpm", "node_modules"):
         (work / name).symlink_to(ROOT / name, target_is_directory=True)
 
-    examples = ("Protocol.test_list_examples", "Protocol.test_get_example", "Protocol.test_search")
+    examples = ("workflows::list_examples", "workflows::get_example", "manual::search")
     navigation = ("contents_are_one_tab_stop_and_arrows_select_and_disclose_nested_pages",
                   "contents_reach_every_page_once_and_indexes_open_separately",
                   "outline_jumps_and_the_sidebar_fits_at_minimum_size")
@@ -63,7 +62,7 @@ def exercise(work):
     charts = work / "man/workflows/statecharts.md"
     source = charts.read_text()
     charts.write_text(source.replace("id: greeting\n", "id: greeting\ndescription: Try retry-check next.\n", 1))
-    check(work, "earlier example match", *examples, "Protocol.fixture_earlier_example")
+    check(work, "earlier example match", *examples, "manual::fixture_earlier_example")
     charts.write_text(source)
 
     index = work / "man/README.md"
@@ -76,15 +75,15 @@ def exercise(work):
     index.write_text("".join(rows))
     approval = "## Approval and waiting cycles\n"
     charts.write_text(source.replace(approval, "## Outline fixture\n\nAn extra section.\n\n" + approval, 1))
-    check(work, "reordered topics and inserted heading", "Protocol.fixture_editorial_order",
-          "Protocol.test_read_docs", flows=navigation)
+    check(work, "reordered topics and inserted heading", "manual::fixture_editorial_order",
+          "manual::read_docs", flows=navigation)
     index.write_text(contents)
     charts.write_text(source)
 
     project_page = work / "man/projects/README.md"
     projects_source = project_page.read_text()
     project_page.write_text(projects_source + "\n## Retry Step on a failed run\n\nHow do I retry a failed check?\n")
-    check(work, "same heading on two pages", "Protocol.fixture_earlier_page", flows=(search,))
+    check(work, "same heading on two pages", "manual::fixture_earlier_page", flows=(search,))
     project_page.write_text(projects_source)
 
     charts.write_text(source.replace(approval, "## Approval and waiting cycles!\n\nIntroduction.\n\n" + approval, 1))
@@ -99,13 +98,13 @@ def exercise(work):
     topic = about.with_name("fixture.md")
     topic.write_text("# Fixture\n\n## Repeat\n\nFirst.\n\n## Repeat {#other-repeat}\n\nSecond.\n")
     about.write_text(original + f"\n[Fixture]({topic.name})\n")
-    check(work, "addition", "Protocol.fixture_repeated_headings")
+    check(work, "addition", "manual::fixture_repeated_headings")
     topic = topic.rename(about.with_name("renamed.md"))
     about.write_text(original + f"\n[Fixture]({topic.name})\n")
     check(work, "rename")
     topic.unlink()
     about.write_text(original)
-    check(work, "removal and restored manual", "Protocol.test_read_docs", flows=(*navigation, search))
+    check(work, "removal and restored manual", "manual::read_docs", flows=(*navigation, search))
 
 
 if __name__ == "__main__":

@@ -81,7 +81,7 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           cargo build --locked -p factory-mcp --example help
-          python3 scripts/check-mcp.py target/debug/examples/help
+          bash scripts/check-mcp.sh target/debug/examples/help
 
       - name: Test core telemetry without linking the optional exporter
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -92,7 +92,7 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           cargo build --locked -p factory-desktop
-          python3 scripts/check-mcp.py target/debug/factory-desktop
+          bash scripts/check-mcp.sh target/debug/factory-desktop
           bash scripts/bundle.sh startup dev target/debug/factory-desktop "$(jq -r .version nsh.json)"
 
       - name: Wait for script and module tests

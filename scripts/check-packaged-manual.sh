@@ -12,7 +12,7 @@ BRUK_TEST_EXE="$(bash "$root/scripts/bundle.sh" verify dev "$scratch/$bundle")"
 export BRUK_TEST_EXE
 cd "$scratch"
 scratch="$(pwd -P)"
-mkdir desktop client
+mkdir desktop
 app="$BRUK_TEST_EXE"
 export BRUK_TEST_ROOT="$root"
 # Deny IPv4 and IPv6, including loopback, but keep local macOS IPC.
@@ -28,9 +28,7 @@ env -u BRUK_HOME HOME="$scratch/desktop" CFFIXED_USER_HOME="$scratch/desktop" \
 # test needs the disposable home and network denial.
 cat > offline <<'SH'
 #!/bin/sh
-dir="$(dirname "$0")"
-exec env HOME="$dir/client" CFFIXED_USER_HOME="$dir/client" \
-    sandbox-exec -D "CHECKOUT=$BRUK_TEST_ROOT" -p "$BRUK_TEST_PROFILE" "$BRUK_TEST_EXE" "$@"
+exec sandbox-exec -D "CHECKOUT=$BRUK_TEST_ROOT" -p "$BRUK_TEST_PROFILE" "$BRUK_TEST_EXE" "$@"
 SH
 chmod +x offline
-python3 "$root/scripts/check-mcp.py" "$scratch/offline" "${1:-0.0.0}"
+bash "$root/scripts/check-mcp.sh" "$scratch/offline" "${1:-0.0.0}"

@@ -303,7 +303,7 @@ type SchemaMigration = fn(&ProjectDatabase) -> Result<(), StorageError>;
 
 /// The schema's history, oldest first. Add new steps at the end; never change or reorder the
 /// ones databases may already have had. When adding a step, update `PRAGMA user_version` in
-/// `scripts/check-mcp.py` too. The read-only help server requires the current schema.
+/// `crates/factory-mcp/tests/help/installation.rs` too. Read-only help needs the current schema.
 const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::create_base_schema,
     ProjectDatabase::index_workflow_runs,
