@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Inspect the rolling draft with the tools available on ubuntu-slim.
+# Inspect or synchronize the rolling draft with the tools available on ubuntu-slim.
 # Usage: sync-github-release.sh check-draft --repo OWNER/REPO --expected-tag vX.Y.Z \
 #          --expected-version X.Y.Z [--head REF] [--repo-dir DIR] [--github-output PATH]
+#        sync-github-release.sh sync --repo OWNER/REPO --tag vX.Y.Z --target SHA \
+#          --mode draft|publish-rolling [--notes-file PATH] --asset PATH ...
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$script_dir/release-api.sh"
 version_re='[0-9]+\.[0-9]+\.[0-9]+'
 stable_re="^v${version_re}$"
 prerelease_re="^v${version_re}-[0-9A-Za-z.-]+$"
@@ -41,12 +44,12 @@ versioned_asset() {
 # Capture each complete paginated response before acting on it. A failure on a
 # later page must fail the operation, not turn into an apparently empty result.
 list_releases() {
-  gh api "repos/$1/releases?per_page=100" --paginate --jq '
+  api GET "repos/$1/releases?per_page=100" --paginate --jq '
     .[] | [.id, .draft, .prerelease, .tag_name, .target_commitish] | @tsv'
 }
 
 list_assets() {
-  gh api "repos/$1/releases/$2/assets?per_page=100" --paginate --jq '
+  api GET "repos/$1/releases/$2/assets?per_page=100" --paginate --jq '
     .[] | (if .state == "uploaded" and (.size | type) == "number" and .size > 0
            then "uploaded" else "incomplete" end) as $state |
     [.id, $state, .name] | @tsv'
@@ -178,7 +181,204 @@ check_draft() {
   fi
 }
 
+# Validate the complete payload before touching a rolling draft. Do not follow
+# filenames from checksum files. Each checksum must name its own sibling.
+validate_payload() {
+  local required path name seen= checksum data digest
+  required="$(required_assets "$1")"
+  shift
+  for path in "$@"; do
+    name=${path##*/}
+    [[ -f "$path" && ! -L "$path" && -r "$path" && -s "$path" ]] || fail "missing or empty asset: $path"
+    [[ "$name" =~ ^[A-Za-z0-9_.-]+$ ]] && has_line "$required" "$name" || fail "unexpected asset: $name"
+    if has_line "$seen" "$name"; then fail "duplicate asset: $name"; fi
+    seen+="$name"$'\n'
+  done
+  while IFS= read -r name; do
+    has_line "$seen" "$name" || fail "missing required asset: $name"
+  done <<< "$required"
+  for checksum in "$@"; do
+    [[ "$checksum" == *.sha256 ]] || continue
+    name=${checksum##*/}
+    name=${name%.sha256}
+    for data in "$@"; do
+      [[ "${data##*/}" == "$name" ]] || continue
+      if command -v sha256sum >/dev/null; then
+        digest="$(sha256sum < "$data")"
+      else
+        digest="$(shasum -a 256 < "$data")"
+      fi
+      cmp -s "$checksum" - <<< "${digest%% *}  $name" || fail "checksum mismatch: $name"
+    done
+  done
+}
+
+# The updater follows releases/latest. Compare complete numeric versions and
+# exclude drafts, prereleases and unrelated tags from the ordering.
+make_latest() {
+  local tag=$1 releases=$2 id draft pre name target highest
+  if [[ ! "$tag" =~ $stable_re ]]; then
+    echo false
+    return
+  fi
+  highest="$(
+    {
+      echo "$tag"
+      while IFS=$'\t' read -r id draft pre name target; do
+        if [[ "$draft" == false && "$pre" == false && "$name" =~ $stable_re ]]; then
+          echo "$name"
+        fi
+      done <<< "$releases"
+    } | LC_ALL=C sort -V | tail -n 1
+  )" || return 1
+  if [[ "$highest" == "$tag" ]]; then echo true; else echo false; fi
+}
+
+remove_assets() {
+  local repo=$1 release_id=$2 only=${3:-} only_state=${4:-} assets id state name
+  assets="$(list_assets "$repo" "$release_id")"
+  while IFS=$'\t' read -r id state name; do
+    [[ -n "$id" ]] || continue
+    [[ -z "$only" || "$name" == "$only" ]] || continue
+    [[ -z "$only_state" || "$state" == "$only_state" ]] || continue
+    [[ "$id" =~ ^[1-9][0-9]*$ ]] || fail "invalid release asset id"
+    echo "Deleting stale asset $name (id=$id) from release $release_id..."
+    api DELETE "repos/$repo/releases/assets/$id" >/dev/null
+  done <<< "$assets"
+}
+
+upload_asset() {
+  local repo=$1 release_id=$2 upload_url=$3 path=$4
+  local name=${path##*/} mime size attempt response http_status retry_after
+  case "$name" in
+    *.json) mime=application/json ;;
+    *.sha256|*.sig) mime='text/plain; charset=utf-8' ;;
+    *) mime=application/octet-stream ;;
+  esac
+  size="$(wc -c < "$path")"
+  size=${size//[[:space:]]/}
+  echo "Uploading $name ($size bytes)..."
+  for attempt in 1 2 3; do
+    if gh_request POST "$upload_url?name=$name" --input "$path" --header "Content-Type: $mime" \
+        --jq '[.name, .state, .size] | @tsv'; then
+      if [[ "$response" == "$name"$'\t'uploaded$'\t'"$size" ]]; then
+        return
+      fi
+      echo "Incomplete upload of $name" >&2
+      retry_after=
+    elif ! retryable && [[ "$http_status" != 422 || "$response" != *already_exists* ]]; then
+      remove_assets "$repo" "$release_id" "$name" incomplete
+      fail "could not upload $name"
+    fi
+    # A failed upload can leave a 'starter' or even a complete asset if the
+    # connection dropped after the server committed. Clean just that name.
+    remove_assets "$repo" "$release_id" "$name"
+    retry_delay "$attempt"
+  done
+}
+
+# GitHub may return canonical owner and repository capitalization. Limit
+# case-insensitive matching to this check and keep the host and path fixed.
+valid_upload_url() (
+  shopt -s nocasematch
+  [[ "$1" == "https://uploads.github.com/repos/$2/releases/$3/assets" ]]
+)
+
+read_draft() {
+  local repo=$1 expected_id=$2 tag=$3 target=$4 prerelease=$5 draft pre name sha
+  IFS=$'\t' read -r id draft pre name sha upload_url <<< "$6"
+  [[ "$id" =~ ^[1-9][0-9]*$ && ( "$expected_id" == 0 || "$id" == "$expected_id" ) &&
+     "$draft" == true && "$pre" == "$prerelease" && "$name" == "$tag" && "$sha" == "$target" ]] ||
+    fail "unexpected draft response"
+  upload_url=${upload_url%%\{*}
+  valid_upload_url "$upload_url" "$repo" "$id" || fail "missing or unexpected upload_url"
+}
+
+sync_release() {
+  local repo= tag= target= mode= notes= prerelease=false path
+  local -a paths=() fields=()
+  while (($#)); do
+    (($# >= 2)) || fail "missing value for $1"
+    case "$1" in
+      --repo) repo=$2 ;;
+      --tag) tag=$2 ;;
+      --target) target=$2 ;;
+      --mode) mode=$2 ;;
+      --notes-file) notes=$2 ;;
+      --asset) paths+=("$2") ;;
+      *) fail "unknown option $1" ;;
+    esac
+    shift 2
+  done
+  [[ "$mode" == draft || "$mode" == publish-rolling ]] || fail "invalid --mode"
+  [[ "${GH_TOKEN:-}" =~ [^[:space:]] ]] || fail "GH_TOKEN (RELEASE_TOKEN) is required to synchronize GitHub Releases"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "--repo must be OWNER/REPO"
+  [[ "$target" =~ ^[0-9a-f]{40}$ ]] || fail "--target must be a pinned commit SHA"
+  if [[ "$tag" =~ $prerelease_re ]]; then
+    prerelease=true
+  else
+    [[ "$tag" =~ $stable_re ]] || fail "invalid --tag"
+  fi
+  ((${#paths[@]})) || fail "missing release assets"
+  validate_payload "$tag" "${paths[@]}"
+  fields=(-f "tag_name=$tag" -f "target_commitish=$target" -f "name=$tag" -F draft=true -F "prerelease=$prerelease")
+  if [[ -f "$notes" ]] && grep -q '[^[:space:]]' "$notes"; then
+    fields+=(-F "body=@$notes")
+  else
+    notes=
+  fi
+
+  local endpoint="repos/$repo/releases" releases draft_id draft_tag draft_target
+  local response http_status retry_after attempt id upload_url
+  local filter='[.id, .draft, .prerelease, .tag_name, .target_commitish, .upload_url] | @tsv'
+  for attempt in 1 2 3; do
+    releases="$(list_releases "$repo")"
+    find_rolling_draft "$releases" "$tag"
+    if ((draft_id)); then
+      echo "Moving draft $draft_id ($draft_tag) to $tag at ${target:0:7}..."
+      # Do not retarget a complete old inventory. If listing or deleting assets
+      # fails, check-draft must still see the old commit or an incomplete draft.
+      response="$(api GET "$endpoint/$draft_id" --jq "$filter")"
+      read_draft "$repo" "$draft_id" "$draft_tag" "$draft_target" "$prerelease" "$response"
+      remove_assets "$repo" "$id"
+      response="$(api PATCH "$endpoint/$draft_id" "${fields[@]}" --jq "$filter")"
+      break
+    fi
+    # Re-list on a failed POST before creating another draft. The first might
+    # already exist even if the client never received its response.
+    echo "Creating draft $tag at ${target:0:7}..."
+    local -a create=("${fields[@]}")
+    if [[ -z "$notes" ]]; then create+=(-F generate_release_notes=true); fi
+    if gh_request POST "$endpoint" "${create[@]}" --jq "$filter"; then break; fi
+    retryable || fail "could not create draft"
+    retry_delay "$attempt"
+  done
+
+  read_draft "$repo" "$draft_id" "$tag" "$target" "$prerelease" "$response"
+  for path in "${paths[@]}"; do
+    upload_asset "$repo" "$id" "$upload_url" "$path"
+  done
+
+  local assets missing stale latest
+  assets="$(list_assets "$repo" "$id")"
+  check_assets "$tag" "$assets"
+  [[ -z "$missing" && -z "$stale" ]] || fail "incomplete release $tag (missing: $missing, stale: $stale)"
+  if [[ "$mode" == publish-rolling ]]; then
+    releases="$(list_releases "$repo")"
+    find_rolling_draft "$releases" "$tag"
+    [[ "$draft_id" == "$id" && "$draft_tag" == "$tag" && "$draft_target" == "$target" ]] ||
+      fail "rolling draft changed during upload"
+    latest="$(make_latest "$tag" "$releases")"
+    response="$(api PATCH "$endpoint/$id" -F draft=false -f "make_latest=$latest" --jq '[.id, .draft] | @tsv')"
+    [[ "$response" == "$id"$'\t'false ]] || fail "unexpected publish response"
+    echo "Published release $tag."
+  else
+    echo "Draft release $tag ready for human approval."
+  fi
+}
+
 case "${1:-}" in
   check-draft) shift; check_draft "$@" ;;
-  *) fail "expected check-draft" ;;
+  sync) shift; sync_release "$@" ;;
+  *) fail "expected check-draft or sync" ;;
 esac

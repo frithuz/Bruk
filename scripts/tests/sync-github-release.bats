@@ -137,3 +137,165 @@ JSON
     [ ! -e output-file ]
   done
 }
+
+payload() {
+  mkdir -p 'release files'
+  sync_args=(sync --repo frithuz/Bruk --tag "$tag" --target "$target")
+  while IFS= read -r name; do
+    path="release files/$name"
+    if [[ "$name" == *.sha256 ]]; then
+      (cd 'release files' && shasum -a 256 "${name%.sha256}" > "$name")
+    else
+      printf 'payload: %s\n' "$name" > "$path"
+    fi
+    sync_args+=(--asset "$path")
+  done < names
+  printf '#!/bin/sh\necho "$1" >> "$GH_FIXTURE/delays"\n' > sleep
+  chmod +x sleep
+}
+
+@test "sync validates mode, token, target, required names, content and checksums before GitHub" {
+  payload
+  run bash "$script" "${sync_args[@]}" --mode publish
+  [ "$status" -ne 0 ]
+  run env -u GH_TOKEN bash "$script" "${sync_args[@]}" --mode draft
+  [ "$status" -ne 0 ]
+  run bash "$script" "${sync_args[@]}" --mode draft --target main
+  [ "$status" -ne 0 ]
+  run bash "$script" "${sync_args[@]}" --mode draft --asset "release files/latest.json"
+  [ "$status" -ne 0 ]
+  run bash "$script" "${sync_args[@]:0:33}" --mode draft
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'missing required asset: latest.json.sig'* ]]
+  run bash "$script" "${sync_args[@]}" --mode draft --asset names
+  [ "$status" -ne 0 ]
+  checksum="release files/bruk-verify-$tag-linux-arm64.sha256"
+  sed 's/linux-arm64/linux-x86_64/' "$checksum" > wrong
+  mv wrong "$checksum"
+  run bash "$script" "${sync_args[@]}" --mode draft
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'checksum mismatch'* ]]
+  payload
+  echo tampered >> "release files/Bruk-$tag-macos-arm64.cdx.json"
+  run bash "$script" "${sync_args[@]}" --mode draft
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'checksum mismatch'* ]]
+  : > "release files/latest.json.sig"
+  run bash "$script" "${sync_args[@]}" --mode draft
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'missing or empty asset'* ]]
+  [ ! -e requests ]
+}
+
+@test "creating a draft generates notes and uploads all files with the correct types" {
+  payload
+  export UPLOAD_REPO=Frithuz/bruk
+  echo '[]' > releases
+  bash "$script" "${sync_args[@]}" --mode draft
+  "$TEST_JQ" -e --arg tag "$tag" --arg sha "$target" '
+    . == {draft:true,prerelease:false,name:$tag,tag_name:$tag,target_commitish:$sha,generate_release_notes:true}
+  ' payloads
+  [ "$(wc -l < payloads)" -eq 1 ]
+  [ "$(wc -l < uploads)" -eq 14 ]
+  grep -Fx 'latest.json Content-Type: application/json' uploads
+  grep -Fx 'latest.json.sig Content-Type: text/plain; charset=utf-8' uploads
+  grep -Fx "bruk-verify-$tag-linux-arm64 Content-Type: application/octet-stream" uploads
+  check_draft false skipping
+}
+
+@test "a mismatched upload URL cannot delete or upload anything" {
+  payload
+  run env UPLOAD_REPO=another/repo bash "$script" "${sync_args[@]}" --mode draft
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'unexpected upload_url'* ]]
+  ! grep -q '^DELETE ' requests
+  [ ! -e uploads ]
+}
+
+@test "failure before the first replacement keeps a same-tag refresh eligible" {
+  git -C "$repo" commit -qm $'more changes\n\nVersion-Bump: Minor' --allow-empty
+  target="$(git -C "$repo" rev-parse HEAD)"
+  payload
+  for fault in FAIL_PAGE=assets FAIL_DELETE=true; do
+    echo "$fault"
+    run env "$fault" bash "$script" "${sync_args[@]}" --mode draft
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'page failed'* || "$output" == *'delete failed'* ]]
+    [ ! -e payloads ]
+    [ ! -e uploads ]
+    check_draft true 'New Version-Bump commit(s)'
+  done
+}
+
+@test "publish moves the draft, replaces stale assets and preserves exact curated notes" {
+  payload
+  printf '## Fixes\n\nA note with "quotes"\n' > 'notes file'
+  printf '[{"id":10,"draft":true,"prerelease":false,"tag_name":"v0.1.1","target_commitish":"%s"}]\n' "$previous" > releases
+  echo '[{"id":11,"draft":false,"prerelease":false,"tag_name":"v0.1.9"}]' >> releases
+  echo '[{"id":41,"state":"starter","name":"unfinished"},{"id":42,"name":"obsolete"}]' > assets
+  bash "$script" "${sync_args[@]}" --mode publish-rolling --notes-file 'notes file'
+  "$TEST_JQ" -se --rawfile notes 'notes file' --arg sha "$target" '
+    .[0].draft and .[0].body == $notes and .[0].target_commitish == $sha and
+    .[0].tag_name == "v0.2.0" and .[1] == {draft:false, make_latest:"true"}
+  ' payloads
+  [ "$(grep -c '^DELETE ' requests)" -eq 2 ]
+  [ "$(tail -n1 requests)" = 'PATCH repos/frithuz/Bruk/releases/10' ]
+  [ "$(wc -l < uploads)" -eq 14 ]
+}
+
+@test "an interrupted upload cleans only its starter and retries with the advertised delay" {
+  payload
+  echo '[]' > assets
+  export FAIL_UPLOAD=latest.json RETRY_AFTER=7
+  bash "$script" "${sync_args[@]}" --mode publish-rolling
+  [ "$(cat delays)" = 7 ]
+  [ "$(grep -c '^DELETE ' requests)" -eq 1 ]
+  [ "$(grep -c '^latest.json ' uploads)" -eq 2 ]
+  "$TEST_JQ" -e 'length == 14 and all(.state == "uploaded")' assets
+}
+
+@test "a persistent upload failure is bounded and never publishes" {
+  payload
+  echo '[]' > assets
+  export FAIL_UPLOAD="Bruk-$tag-macos-arm64.dmg" PERMANENT=true
+  run bash "$script" "${sync_args[@]}" --mode publish-rolling
+  [ "$status" -ne 0 ]
+  [ "$(wc -l < uploads)" -eq 3 ]
+  [ "$(cat delays)" = $'2\n4' ]
+  [ "$(cat assets)" = '[]' ]
+  [ "$(wc -l < payloads)" -eq 1 ]
+}
+
+@test "a permanent upload error removes the stranded starter without retrying or publishing" {
+  payload
+  echo '[]' > assets
+  export FAIL_UPLOAD="Bruk-$tag-macos-arm64.dmg.sha256" FAIL_STATUS=403
+  run bash "$script" "${sync_args[@]}" --mode publish-rolling
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'could not upload'* ]]
+  [ ! -e delays ]
+  [ "$(wc -l < uploads)" -eq 2 ]
+  [ "$(wc -l < payloads)" -eq 1 ]
+  "$TEST_JQ" -e --arg name "Bruk-$tag-macos-arm64.dmg" 'length == 1 and .[0].name == $name' assets
+}
+
+@test "publication requires a complete remote inventory even after successful uploads" {
+  payload
+  echo '[]' > assets
+  export LOSE_UPLOAD=latest.json.sig
+  run bash "$script" "${sync_args[@]}" --mode publish-rolling
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'incomplete release'* ]]
+  [ "$(wc -l < payloads)" -eq 1 ]
+}
+
+@test "older stable releases and prereleases never become latest" {
+  for version in v0.2.0 v1.0.0-rc.1; do
+    echo "publishing $version"
+    draft "$version" false "$target"
+    payload
+    echo '[{"id":11,"draft":false,"prerelease":false,"tag_name":"v0.10.1"}]' > releases
+    bash "$script" "${sync_args[@]}" --mode publish-rolling
+    "$TEST_JQ" -se '.[-1] == {draft:false,make_latest:"false"}' payloads
+  done
+}

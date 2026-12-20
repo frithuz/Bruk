@@ -1,17 +1,106 @@
 #!/usr/bin/env bash
-# Offline stand-in for the release helper's gh api calls. Use the test suite's
-# pinned jq to evaluate gh's built-in filter once per page (one array per page).
+# Offline release API. Use the test suite's pinned jq to apply gh's filters.
 set -euo pipefail
 : "${GH_FIXTURE:?}"
-[[ "${GH_TOKEN:-}" == test-token && $1 == api && $3 == --paginate && $4 == --jq && $# == 5 ]]
-echo "$2" >> "$GH_FIXTURE/requests"
-case "$2" in
-  'repos/frithuz/Bruk/releases?per_page=100') pages=releases ;;
-  'repos/frithuz/Bruk/releases/10/assets?per_page=100') pages=assets ;;
-  *) echo "unexpected request $2" >&2; exit 1 ;;
-esac
-"$TEST_JQ" -r "$5" "$GH_FIXTURE/$pages"
-if [[ "${FAIL_PAGE:-}" == "$pages" ]]; then
-  echo 'gh: page failed (HTTP 401)' >&2
+[[ "${GH_TOKEN:-}" == test-token && $1 == api && $3 == --method && $5 == --include ]]
+endpoint=$2
+method=$4
+shift 5
+base=repos/frithuz/Bruk/releases
+url="https://uploads.github.com/repos/${UPLOAD_REPO:-frithuz/Bruk}/releases/10/assets{?name,label}"
+echo "$method $endpoint" >> "$GH_FIXTURE/requests"
+
+header() {
+  printf 'HTTP/2.0 %s\nContent-Type: application/json\r\n' "$1"
+  if [[ -n "${RETRY_AFTER:-}" ]]; then printf 'Retry-After: %s\r\n' "$RETRY_AFTER"; fi
+  printf '\r\n'
+}
+
+failure() {
+  header "$1"
+  echo "{\"message\":\"$2\"}"
+  echo "gh: $2 (HTTP $1)" >&2
   exit 1
-fi
+}
+
+pages=
+filter=
+input=
+mime=
+fields=()
+while (($#)); do
+  case "$1" in
+    --paginate) pages=true; shift; continue ;;
+    --jq) filter=$2 ;;
+    --input) input=$2 ;;
+    --header) mime=$2 ;;
+    -f) fields+=(--arg "${2%%=*}" "${2#*=}") ;;
+    -F)
+      case "$2" in
+        body=@*) fields+=(--rawfile body "${2#body=@}") ;;
+        *) fields+=(--argjson "${2%%=*}" "${2#*=}") ;;
+      esac ;;
+    *) echo "unexpected gh option $1" >&2; exit 1 ;;
+  esac
+  shift 2
+done
+
+case "$method $endpoint" in
+  "GET $base?per_page=100"|"GET $base/10/assets?per_page=100")
+    [[ "$pages" == true && -n "$filter" ]]
+    source=releases
+    if [[ "$endpoint" == */assets* ]]; then source=assets; fi
+    header 200
+    "$TEST_JQ" -r "$filter" "$GH_FIXTURE/$source"
+    if [[ "${FAIL_PAGE:-}" == "$source" ]]; then failure 401 'page failed'; fi
+    ;;
+  "GET $base/10")
+    header 200
+    "$TEST_JQ" -r --arg url "$url" ".[] | select(.id == 10) | .upload_url = \$url | $filter" "$GH_FIXTURE/releases"
+    ;;
+  "POST $base"|"PATCH $base/10")
+    payload="$("$TEST_JQ" -cn "${fields[@]}" '$ARGS.named')"
+    echo "$payload" >> "$GH_FIXTURE/payloads"
+    if [[ "$method" == POST ]]; then echo '[]' > "$GH_FIXTURE/assets"; fi
+    "$TEST_JQ" -sc --argjson fields "$payload" --arg url "$url" '
+      add | (map(select(.id == 10))[0] // {id:10}) as $before |
+      map(select(.id != 10)) + [$before + $fields + {upload_url:$url}]
+    ' "$GH_FIXTURE/releases" > "$GH_FIXTURE/updated"
+    mv "$GH_FIXTURE/updated" "$GH_FIXTURE/releases"
+    header 200
+    "$TEST_JQ" -r ".[-1] | $filter" "$GH_FIXTURE/releases"
+    ;;
+  "DELETE $base/assets/"*)
+    if [[ -n "${FAIL_DELETE:-}" ]]; then failure 403 'delete failed'; fi
+    "$TEST_JQ" -cs --argjson id "${endpoint##*/}" 'add | map(select(.id != $id))' \
+      "$GH_FIXTURE/assets" > "$GH_FIXTURE/updated"
+    mv "$GH_FIXTURE/updated" "$GH_FIXTURE/assets"
+    header 204
+    ;;
+  "POST https://uploads.github.com/repos/${UPLOAD_REPO:-frithuz/Bruk}/releases/10/assets?name="*)
+    name=${endpoint#*name=}
+    [[ "$name" == "${input##*/}" && -f "$input" && -n "$mime" ]]
+    echo "$name $mime" >> "$GH_FIXTURE/uploads"
+    size="$(wc -c < "$input")"
+    state=uploaded
+    if [[ "$name" == "${FAIL_UPLOAD:-}" && ( ! -e "$GH_FIXTURE/failed" || "${PERMANENT:-}" == true ) ]]; then
+      state=starter
+      touch "$GH_FIXTURE/failed"
+    fi
+    "$TEST_JQ" -cs --arg name "$name" --arg state "$state" --argjson size "$size" '
+      add | . + [{id:(length + 50),name:$name,state:$state,size:$size}]
+    ' "$GH_FIXTURE/assets" > "$GH_FIXTURE/updated"
+    mv "$GH_FIXTURE/updated" "$GH_FIXTURE/assets"
+    if [[ "$state" == starter ]]; then
+      case "${FAIL_STATUS:-503}" in
+        201) ;;
+        422) failure 422 already_exists ;;
+        *) failure "${FAIL_STATUS:-503}" 'broken upload' ;;
+      esac
+    fi
+    header 201
+    "$TEST_JQ" -r ".[-1] | $filter" "$GH_FIXTURE/assets"
+    if [[ "$name" == "${LOSE_UPLOAD:-}" ]]; then echo '[]' > "$GH_FIXTURE/assets"; fi
+    ;;
+  *) echo "unexpected request $method $endpoint" >&2; exit 1 ;;
+esac
