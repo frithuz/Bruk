@@ -448,37 +448,41 @@ impl SessionCore {
         )))
     }
 
-    /// A notice: failing MCP servers it names (Claude's "MCP server "x" failed to start", or "2 MCP
-    /// servers failed to start" naming both) become those servers' statuses, anything else a
-    /// warning.
+    /// Report unavailable session servers as failed. Keep other notices as warnings.
     fn notice(&self, notice: &acp::Notice) -> Vec<AgentEvent> {
         let text = match notice.description.as_deref().filter(|d| !d.is_empty()) {
             Some(description) => format!("{}: {description}", notice.title),
             None => notice.title.clone(),
         };
+        // Claude reports missing MCP credentials at info severity. Match the quoted name
+        // only, since words in the description (such as "tools") can also be server names.
+        let needs_auth = notice
+            .title
+            .trim()
+            .strip_prefix("MCP server \"")
+            .and_then(|title| title.strip_suffix("\" needs authentication"));
         let lower = text.to_lowercase();
-        let failed = lower.contains("fail")
-            || lower.contains("error")
-            || matches!(notice.severity, acp::NoticeSeverity::Error);
-        let named: Vec<&String> = if lower.contains("mcp") && failed {
-            self.mcp_servers
-                .iter()
-                .filter(|server| mentions(&lower, server))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if named.is_empty() {
-            return vec![AgentEvent::warning(text)];
-        }
-        named
-            .into_iter()
+        let failed = lower.contains("mcp")
+            && (lower.contains("fail")
+                || lower.contains("error")
+                || matches!(notice.severity, acp::NoticeSeverity::Error));
+        let mut events: Vec<_> = self
+            .mcp_servers
+            .iter()
+            .filter(|server| match needs_auth {
+                Some(name) => server.as_str() == name,
+                None => failed && mentions(&lower, server),
+            })
             .map(|server| AgentEvent::McpServerStatus {
                 server_name: server.clone(),
                 state: McpServerState::Failed,
                 message: Some(text.clone()),
             })
-            .collect()
+            .collect();
+        if events.is_empty() {
+            events.push(AgentEvent::warning(text));
+        }
+        events
     }
 
     pub(crate) fn on_permission(&self, params: Value, responder: v1::Responder<Value>) {

@@ -758,6 +758,58 @@ fn the_server_a_steps_agent_names_reaches_each_agent() {
     }
 }
 
+#[test]
+fn claude_pauses_the_step_when_a_required_mcp_server_needs_authentication() {
+    let agent = BuiltinAgent::Claude;
+    let fake = agent.fake().on_prompt(|turn| {
+        turn.update(json!({
+            "sessionUpdate": "notice", "severity": "info",
+            "title": "MCP server \"docs\" needs authentication",
+            "description": "Its tools are unavailable until the server is authenticated."
+        }));
+        turn.message("NEEDS_REVIEW");
+        FakeTurnEnd::end_turn()
+    });
+    let f = fixture(agent, fake);
+    fs::write(
+        f.repo.join(".agents/mcp_config.json"),
+        json!({"mcpServers": {"docs": {
+            "type": "http", "url": "https://example.com/mcp",
+            "headers": {"Authorization": "Bearer ${DOCS_KEY}"}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut req = f.request_with(ProjectSandboxMode::ReadOnly, "lister");
+    req.project_env.insert("DOCS_KEY".into(), "test-key".into());
+    let mut blocked = Vec::new();
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::McpServersBlocked {
+            gate_id, servers, ..
+        } = event
+        {
+            blocked.push(servers.clone());
+            assert!(control.resolve_gate(gate_id, GateDecision::RequestChanges { note: None }));
+        }
+    });
+    let new = f.fake().received("session/new").pop().unwrap();
+    assert_eq!(
+        new["mcpServers"][0]["headers"],
+        json!([{"name": "Authorization", "value": "Bearer test-key"}])
+    );
+    assert_eq!(blocked, [vec!["docs"]]);
+    assert!(events.iter().any(|event| matches!(
+        event, RunnerEvent::McpProblem { problem, .. }
+            if problem.blocking && problem.reason.contains("needs authentication")
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RunnerEvent::McpServersReady { .. }))
+    );
+    assert_eq!(run_status(&events).0, RunExecutionState::Failed);
+}
+
 /// How `agent` tells Bruk the project's `docs` server failed to start, on a session's first turn:
 /// Claude with a notice, Codex with a failed `mcp__docs__startup` tool call, and Antigravity with a
 /// reply of its own, its turn ending as usual. Returns whether the turn waits to be stopped.

@@ -160,13 +160,13 @@ impl AcpAdapter for ClaudeAdapter {
 
 /// Claude's reports about the session's MCP servers. `claude-agent-acp` 0.114.0 connects them in
 /// the background after it answers `session/new`, and reports only those that failed or need
-/// signing in, on the first turn that starts once it knows. A client that takes
-/// `session.notices` (Bruk) gets a `notice` with no `_meta`, only a title and a description:
-/// `MCP server "x" failed to start`, or `2 MCP servers failed to start` with the servers named in
-/// the description, which the client turns into the failed servers' statuses itself. One that
-/// doesn't gets the report in the reply: a quoted `agent_message_chunk` with
-/// `_meta.claudeCode.kind: "mcpServerStatus"`, naming the servers (`server`, or `servers` for
-/// several) with their `status`, which becomes the servers' status instead of part of the reply.
+/// signing in, on the first turn that starts once it knows. With `session.notices`, Bruk's
+/// ACP client handles `MCP server "x" needs authentication`, `MCP server "x" failed to start`
+/// and grouped failures naming the servers in the description.
+///
+/// Without notices, Claude sends a quoted `agent_message_chunk` with
+/// `_meta.claudeCode.kind: "mcpServerStatus"`. Use its `server` or `servers` and `status`
+/// to report the result and keep the chunk out of the reply.
 ///
 /// A server reported `connected` is ready, which clears the last error Bruk shows for it. Claude
 /// doesn't report those today; this takes them as they come, should it start to, in `_meta` or as
@@ -283,7 +283,9 @@ impl McpStatus {
             return Some(servers.iter().map(|server| ready(server)).collect());
         }
         let failed = match state.as_deref() {
-            Some(state) => state.contains("fail") || state.contains("error"),
+            Some(state) => {
+                state == "needs-auth" || state.contains("fail") || state.contains("error")
+            }
             None => lower.contains("fail") || lower.contains("error"),
         };
         let message = (!text.is_empty()).then(|| text.clone());
@@ -405,6 +407,23 @@ mod tests {
             })
             .collect();
         assert_eq!(failed, ["linear", "playwright"]);
+    }
+
+    #[test]
+    fn legacy_needs_auth_is_a_server_failure() {
+        let text = "MCP server \"linear\" needs authentication";
+        let update = chunk(
+            text,
+            json!({ "claudeCode": { "kind": "mcpServerStatus", "server": "linear", "status": "needs-auth" } }),
+        );
+        assert_eq!(
+            filter().filter(&update, vec![AgentEvent::message(text)]),
+            [AgentEvent::McpServerStatus {
+                server_name: "linear".into(),
+                state: McpServerState::Failed,
+                message: Some(text.into()),
+            }]
+        );
     }
 
     #[test]

@@ -6,7 +6,10 @@
     },
     "planner": {
       "type": "http",
-      "url": "https://plan.frithuz.dev/api/mcp"
+      "url": "https://plan.frithuz.dev/api/mcp",
+      "headers": {
+        "Authorization": "Bearer ${PLANNER_API_KEY}"
+      }
     }
   }
 }

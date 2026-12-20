@@ -934,6 +934,39 @@ fn a_notice_about_a_session_server_is_its_status() {
 }
 
 #[test]
+fn an_mcp_auth_notice_only_fails_the_server_named_in_the_title() {
+    let agent = FakeAcpAgent::new().on_prompt(|turn| {
+        turn.update(json!({
+            "sessionUpdate": "notice", "severity": "info",
+            "title": "MCP server \"planner\" needs authentication",
+            "description": "Its tools are unavailable until the server is authenticated."
+        }));
+        turn.notice("info", "MCP server \"other\" needs authentication");
+        FakeTurnEnd::end_turn()
+    });
+    let connection = connect(&agent);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = request(SandboxMode::ReadOnly)
+        .with_mcp_server(stdio_server("planner"))
+        .with_mcp_server(stdio_server("tools"));
+    let session = open(&connection, &request, &callbacks);
+    session
+        .prompt(PromptRequest::text("hi"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(
+        callbacks.events(),
+        [
+            AgentEvent::McpServerStatus {
+                server_name: "planner".into(),
+                state: McpServerState::Failed,
+                message: Some("MCP server \"planner\" needs authentication: Its tools are unavailable until the server is authenticated.".into()),
+            },
+            AgentEvent::warning("MCP server \"other\" needs authentication"),
+        ]
+    );
+}
+
+#[test]
 fn adapters_can_turn_events_into_others() {
     /// Codex reports a server that failed to start as a failed `mcp__<name>__startup` tool call.
     struct CodexLike;
