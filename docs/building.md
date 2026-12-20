@@ -31,13 +31,24 @@ The [manual](../man/about/bruk-dev.md) covers profiles, folder ownership and acc
 
 ## Testing Bruk from a workflow
 
-Use `pnpm test:self-host` from a shell step or fake agent in a prepared checkout. It builds
-on first use. Pass `--build` after changing sources or if a previous package is stale.
-A receipt ties the signed Dev bundle to this checkout and its inputs. Each launch runs a
+Use `pnpm test:self-host` from a shell step or fake agent in a prepared checkout.
+On first use the Rust launcher builds an ad hoc signed Dev package. The build and
+snapshot share a lock. A receipt ties the bundle to this checkout and its inputs.
+A missing receipt, stale sources or changed bundle stops launch. Pass `--build` to
+replace an old Dev package. The launcher discards build output to keep local
+paths and credentials out of workflow logs. For build diagnostics, run
+`pnpm package` in a local terminal. Each launch runs a
 private copy against a temporary home, a separate Git repository, fake providers and in-memory
 secrets. The child mounts the desktop on a headless engine, starts a workflow and checks
 its saved result and history. The final JSON line reports the channel, temporary profile,
 PID and result. The path is diagnostic and goes away after shutdown.
+
+Use `--feature` for offline feature development or `--artifacts` for the
+[two-slice artifact cycle](../examples/artifacts/README.md). Both block IP networking.
+Use `--telemetry` for the [fourteen loopback routes and failure cases](../scripts/telemetry/README.md).
+It prints one JSON object keyed by case after all cases pass. Each of these three
+options requires its own run. For workflow and chat trace actions without contacting
+a viewer, use `--trace-links` alone or with `--modules`.
 
 Pass `--modules` to check all thirteen native contribution points in the packaged Dev
 process. The launcher requests fixed offline fixtures over the private acknowledgement
@@ -50,7 +61,8 @@ launcher checks that the recorded processes disappear after the desktop exits. T
 matched in-process and SDK tests in `native_services` and `native_sessions` cover real
 provider adapters with fake upstreams.
 
-Use `--timeout 120` to change the default 90-second launch-through-exit limit. Packaging has
+Use `--timeout 120` to change the default 90-second launch-through-exit limit per
+desktop. Positive fractional seconds are accepted. Packaging has
 a separate 30-minute limit. Stop the step to cancel it. For an interactive launch use
 `pnpm package:run`. A fresh session isolates cooperating copies. Use a disposable macOS user
 or VM for untrusted code and for testing Release. Quit older builds before opening any of their

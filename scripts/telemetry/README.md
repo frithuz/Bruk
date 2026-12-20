@@ -19,9 +19,11 @@ cargo test --locked -p factory-store --test telemetry_usage
 The first command builds or replaces the local Dev output. The launcher
 checks its receipt and signature, copies the app, clears the environment
 and creates a fresh Dev session with memory credentials for each case.
-Use `--telemetry` alone to reuse an up-to-date package. No external
-provider or Langfuse service is needed. The trace-link command separately
-uses local acknowledgements and intercepts URL opens in the test window.
+Use `--telemetry` alone to reuse an up-to-date package. Pass `--timeout`
+with a positive number of seconds to change the 90-second deadline for
+each desktop. No external provider or Langfuse service is needed.
+The trace-link command separately uses local acknowledgements and intercepts
+URL opens in the test window. It can run alongside `--modules`.
 
 ## What each check establishes
 
@@ -39,13 +41,19 @@ loopback stdio bridge to that process. Bruk never executes a path read
 from the launcher. The separate `live_native` suite installs the real
 ZIP and checks trust withdrawal and reinstallation.
 
-`check_telemetry.py` compares trace IDs, parent IDs, operation names,
+The [Rust checks](../../crates/factory-bundle/src/telemetry.rs)
+compare trace IDs, parent IDs, operation names,
 outcomes and token totals across receivers. It checks that only the trace
 endpoint receives the synthetic header and that keys, prompts, output
 and vendor fields stay out of both payloads. The slow, offline, HTTP 401
 and HTTP 429 cases check run completion and a bounded quit. A slow
 destination can lose queued records at quit. Stopping an exporter cannot
 recall an HTTP request already in transit.
+
+The last JSON line contains all fourteen case names. The six active routing
+cases report direct and relay span counts and a token total. Disabled routes,
+outages, cancellation, reset and key rotation report request counts. A failed
+case names the scenario and exits with an error before printing the summary.
 
 The runner test exercises recovery separately. It interrupts at a gate,
 saves an approved checkpoint to disk, starts a fresh host and restores

@@ -560,3 +560,198 @@ fn launches_a_receipted_dev_bundle() {
     drop(run);
     assert!(!profile.exists());
 }
+
+// Use a real child and the public command, including the first-use build,
+// signature checks and handshake. The fixture records the exact dynamic
+// values outside its private home so the test can compare the final report.
+const DESKTOP: &str = r#"
+# BRUK-CHANNEL:dev!
+[[ $1 == --self-host && $# -le 3 ]]
+profile="$HOME/Library/Application Support/Bruk Dev/Sessions/11111111-2222-4333-8444-555555555555"
+modules='"fixture.offline","bruk.keychain"'
+if [[ ${3-} == --trace-links ]]; then
+    modules='"fixture.offline","bruk.langfuse","bruk.keychain"'
+fi
+mkdir -p "$profile"
+touch "$profile/bruk.db"
+event() {
+    printf '{"event":"%s","channel":"dev","profile":"%s","db":"%s/bruk.db","pid":%s,"token":"%s","secrets":"memory","modules":[%s]}\n' \
+        "$1" "$profile" "$profile" "$$" "$token" "$modules"
+}
+token=$2
+event ready
+IFS= read -r ack
+if [[ "$ack" == "$token modules" ]]; then
+    mkdir "$profile/modules"
+    echo "start $$" > "$profile/modules/parity.log"
+    echo "helper $$ 6" > "$profile/modules/lifecycle.log"
+else
+    [[ "$ack" == "$token" ]]
+fi
+printf '%s\n' "$profile" "$$" "${3-}" "${ack#"$token"}" > "$HOME/../seen"
+event complete
+"#;
+
+#[test]
+fn command_reports_exact_fields_for_each_desktop_mode_and_cleans_its_home() {
+    let f = Fixture::new();
+    program(&f.root.join(TEMPLATE).join(IMAGE), DESKTOP);
+    let attempts: &[(&[&str], &str, &str, Value)] = &[
+        (&[], "", "", json!({})),
+        (
+            &["--feature", "--timeout=7.5"],
+            "--feature",
+            "",
+            json!({"feature":"passed"}),
+        ),
+        (
+            &["--artifacts"],
+            "--artifacts",
+            "",
+            json!({"artifacts":"passed"}),
+        ),
+        (
+            &["--modules"],
+            "",
+            " modules",
+            json!({"module_checks":"passed"}),
+        ),
+        (
+            &["--trace-links"],
+            "--trace-links",
+            "",
+            json!({"trace_links":"passed"}),
+        ),
+        (
+            &["--timeout", "9.5", "--trace-links", "--build", "--modules"],
+            "--trace-links",
+            " modules",
+            json!({"trace_links":"passed","module_checks":"passed"}),
+        ),
+    ];
+    for (args, flag, options, extra) in attempts {
+        let output = f
+            .command(env!("CARGO_BIN_EXE_factory-bundle"))
+            .env("TMPDIR", &f.root)
+            .arg("self-host")
+            .args(args.iter().copied())
+            .run()
+            .unwrap();
+        assert!(output.success(), "{args:?}: {output:?}");
+        let seen = fs::read_to_string(f.root.join("seen")).unwrap();
+        fs::remove_file(f.root.join("seen")).unwrap();
+        let mut fields = seen.lines();
+        let profile = Path::new(fields.next().unwrap());
+        assert!(profile.starts_with(&f.root) && !profile.exists());
+        let pid = fields.next().unwrap().parse::<u32>().unwrap();
+        assert!(pid > 1);
+        assert_eq!(fields.next(), Some(*flag));
+        assert_eq!(fields.next(), Some(*options));
+        let mut expected =
+            json!({"profile":profile,"pid":pid,"channel":"dev","result":"succeeded"});
+        expected
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(output.stdout_text().lines().count(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
+        );
+    }
+    assert_eq!(fs::read_to_string(f.root.join("builds")).unwrap(), "-\n-\n");
+}
+
+#[test]
+fn command_rejects_conflicts_and_bad_timeouts_before_building() {
+    let f = Fixture::new();
+    let refuse = |args: &[&str], expected: &str| {
+        let output = f.run(&[&["self-host", "--build"], args].concat());
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            output.stderr_text().contains(expected),
+            "{args:?}: {output:?}"
+        );
+        assert!(!output.stderr_text().contains("PRIVATE"));
+    };
+    for timeout in [
+        "0", "-1", "NaN", "+inf", "-inf", "infinity", "1e888", "1e-100", "1e30", "", "PRIVATE",
+    ] {
+        refuse(&["--timeout", timeout], "positive number");
+        refuse(&[&format!("--timeout={timeout}")], "positive number");
+    }
+    refuse(&["--timeout"], "requires a value");
+    refuse(&["--PRIVATE"], "unsupported");
+    let cases = [
+        "--feature",
+        "--artifacts",
+        "--telemetry",
+        "--modules",
+        "--trace-links",
+    ];
+    for (i, mode) in cases[..3].iter().enumerate() {
+        for other in &cases[i + 1..] {
+            refuse(&[other, mode], "requires its own");
+        }
+    }
+    assert!(!f.root.join("builds").exists());
+    assert!(!f.root.join(".nsh").exists());
+}
+
+#[test]
+fn command_never_prints_a_success_report_on_stale_failed_or_timed_out_launch() {
+    let f = Fixture::new();
+    let refuse = |args: &[&str], reason: &str| {
+        let output = f.run(&[&["self-host"], args].concat());
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        let diagnostic = output.stderr_text();
+        assert!(diagnostic.contains(reason), "{diagnostic}");
+        assert!(!diagnostic.contains("PRIVATE") && !diagnostic.contains("Dev checkout"));
+    };
+    let launcher = f.root.join(TEMPLATE).join(IMAGE);
+    program(&launcher, "# BRUK-CHANNEL:dev!\necho PRIVATE >&2\nexit 11");
+    refuse(&[], "ready");
+    fs::write(f.root.join("scripts/new-input"), "changed").unwrap();
+    refuse(&["--telemetry"], "stale");
+    program(&launcher, "# BRUK-CHANNEL:dev!\necho PRIVATE >&2\nsleep 30");
+    refuse(&["--build", "--timeout=.1"], "timed out");
+    assert_eq!(fs::read_to_string(f.root.join("builds")).unwrap(), "-\n-\n");
+}
+
+#[test]
+fn failed_self_host_builds_drain_private_output_without_forwarding_it() {
+    let f = Fixture::new();
+    program(
+        &f.root.join("scripts/build-dev-bundle.sh"),
+        r#"
+echo "PRIVATE_STDOUT $PWD"
+echo "PRIVATE_STDERR $PWD" >&2
+# Exceed the pipe capacity on both streams, including during first use.
+if [[ $BRUK_DEV_SIGN_IDENTITY == - ]]; then
+    printf '%262144s' 'PRIVATE_END'
+    printf '%262144s' 'PRIVATE_END' >&2
+fi
+echo attempted >> builds
+exit 19
+"#,
+    );
+    for args in [&["self-host"][..], &["self-host", "--build"]] {
+        let output = f.run(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let error = output.stderr_text();
+        assert!(error.contains("Dev bundle preparation failed") && error.contains("pnpm package"));
+        assert!(!error.contains("PRIVATE") && !error.contains("Dev checkout"));
+        assert!(!f.root.join(RECEIPT).exists());
+    }
+    assert_eq!(
+        fs::read_to_string(f.root.join("builds")).unwrap(),
+        "attempted\nattempted\n"
+    );
+    let explicit = f.run(&["package-dev"]);
+    assert_eq!(explicit.status.code(), Some(1));
+    assert!(explicit.stderr_text().contains("PRIVATE_STDOUT"));
+    assert!(explicit.stderr_text().contains("PRIVATE_STDERR"));
+}

@@ -79,6 +79,8 @@ pipelines:
     - test:scripts:rust
   manual:
     - test:manual
+  self-host:
+    - test:self-host
   archive:
     - test:archive
   archive-packaged:

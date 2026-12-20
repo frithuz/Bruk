@@ -1,5 +1,6 @@
 mod licenses;
 mod probe;
+mod self_host_cli;
 
 use std::path::Path;
 
@@ -18,6 +19,7 @@ fn main() -> Result<()> {
         args => (root.as_path(), args),
     };
     let path = match args {
+        ["self-host", args @ ..] => return self_host_cli::run(&root, args),
         ["inputs"] => {
             println!("{}", self_host::inputs(&root)?);
             return Ok(());
@@ -78,7 +80,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         _ => bail!(
-            "usage: factory-bundle executable PATH | verify[-image|-unsigned] CHANNEL PATH | startup CHANNEL IMAGE VERSION [SECONDS] | relay|licenses [IMAGE [SECONDS]] | inputs | receipt DIGEST | package-dev [OPTIONS] | snapshot DEST [--build] | check-copy DEST DIGEST"
+            "usage: factory-bundle executable PATH | verify[-image|-unsigned] CHANNEL PATH | startup CHANNEL IMAGE VERSION [SECONDS] | relay|licenses [IMAGE [SECONDS]] | inputs | receipt DIGEST | package-dev [OPTIONS] | self-host [OPTIONS] | snapshot DEST [--build] | check-copy DEST DIGEST"
         ),
     };
     println!("{}", path.display());

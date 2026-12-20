@@ -11,14 +11,24 @@ use factory_types::{ChildCommand, ChildOutput, kill_process_tree};
 
 pub use factory_test_support::interrupt::{cancelled, listen_for_cancellation};
 
-fn drain(mut stream: impl Read + Send + 'static, log: bool) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+#[derive(Clone, Copy)]
+enum Output {
+    Capture,
+    Progress,
+    Discard,
+}
+
+fn drain(
+    mut stream: impl Read + Send + 'static,
+    output: Output,
+) -> mpsc::Receiver<io::Result<Vec<u8>>> {
     let (send, recv) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let result = if log {
-            io::copy(&mut stream, &mut io::stderr())
-        } else {
-            io::copy(&mut stream, &mut bytes)
+        let result = match output {
+            Output::Capture => io::copy(&mut stream, &mut bytes),
+            Output::Progress => io::copy(&mut stream, &mut io::stderr()),
+            Output::Discard => io::copy(&mut stream, &mut io::sink()),
         }
         .map(|_| bytes);
         let _ = send.send(result);
@@ -26,9 +36,15 @@ fn drain(mut stream: impl Read + Send + 'static, log: bool) -> mpsc::Receiver<io
     recv
 }
 
-pub(crate) fn build(command: ChildCommand, timeout: Duration) -> Result<()> {
-    // Reserve stdout for a snapshot's digest. Forward both build streams live.
-    let result = supervise(command, timeout, true, &cancelled, |_, _| Ok(()))?;
+pub(crate) fn build(command: ChildCommand, timeout: Duration, quiet: bool) -> Result<()> {
+    // Self-host runs may be recorded by a workflow. Discard both streams
+    // as they arrive and expose compiler output only for explicit packaging.
+    let output = if quiet {
+        Output::Discard
+    } else {
+        Output::Progress
+    };
+    let result = supervise(command, timeout, output, &cancelled, |_, _| Ok(()))?;
     ensure!(result.success(), "Dev build failed ({})", result.status);
     Ok(())
 }
@@ -38,13 +54,13 @@ pub fn capture(
     timeout: Duration,
     initialize: impl FnOnce(u32, &mut dyn Write) -> Result<()>,
 ) -> Result<ChildOutput> {
-    supervise(command, timeout, false, &cancelled, initialize)
+    supervise(command, timeout, Output::Capture, &cancelled, initialize)
 }
 
 fn supervise(
     command: ChildCommand,
     timeout: Duration,
-    log: bool,
+    output: Output,
     cancelled: &dyn Fn() -> bool,
     initialize: impl FnOnce(u32, &mut dyn Write) -> Result<()>,
 ) -> Result<ChildOutput> {
@@ -53,8 +69,8 @@ fn supervise(
         .timeout(timeout)
         .grace(Duration::ZERO)
         .spawn_piped()?;
-    let stdout = drain(child.stdout.take().unwrap(), log);
-    let stderr = drain(child.stderr.take().unwrap(), log);
+    let stdout = drain(child.stdout.take().unwrap(), output);
+    let stderr = drain(child.stderr.take().unwrap(), output);
     let outcome = (|| -> Result<_> {
         let mut stdin = child.stdin.take().unwrap();
         initialize(child.pid(), &mut stdin)?;
@@ -93,7 +109,7 @@ pub(crate) fn run(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ChildOutput> {
     let program = command.program().display().to_string();
-    supervise(command, timeout, false, cancelled, |_, _| Ok(()))
+    supervise(command, timeout, Output::Capture, cancelled, |_, _| Ok(()))
         .with_context(|| format!("running {program}"))
 }
 
@@ -123,7 +139,7 @@ bash -c '
 wait
 "#,
         ]);
-        let error = build(shell, Duration::from_secs(1)).unwrap_err();
+        let error = build(shell, Duration::from_secs(1), true).unwrap_err();
         assert!(error.to_string().contains("still running"), "{error:?}");
         let deadline = Instant::now() + Duration::from_secs(5);
         for name in ["shell", "cargo", "codesign"] {

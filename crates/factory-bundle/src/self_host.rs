@@ -14,6 +14,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use factory_types::{Channel, ChildCommand};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
@@ -236,7 +237,7 @@ impl Build {
         Ok(())
     }
 
-    fn package(&self, args: &[&str], ad_hoc: bool) -> Result<()> {
+    fn package(&self, args: &[&str], self_host: bool) -> Result<()> {
         // Never let an interrupted build leave a receipt authorizing old bytes.
         let path = self.output.join(RECEIPT);
         if exists(&path)? {
@@ -253,10 +254,10 @@ impl Build {
             .arg("scripts/build-dev-bundle.sh")
             .arg(scratch.path())
             .args(args.iter().copied());
-        if ad_hoc {
+        if self_host {
             command = command.env("BRUK_DEV_SIGN_IDENTITY", "-");
         }
-        process::build(command, BUILD)?;
+        process::build(command, BUILD, self_host)?;
         let staged = scratch.path().join(self.bundle.file_name().unwrap());
         verify(&self.root, "dev", &staged)?;
         ensure!(
@@ -325,7 +326,84 @@ pub struct Snapshot {
     digest: String,
 }
 
+/// The public self-host command only runs built-in scenarios. Port and
+/// credential selection belongs to the individual loopback checks.
+pub enum Check {
+    Workflow { modules: bool, trace_links: bool },
+    Feature,
+    Artifacts,
+    Telemetry,
+}
+
+/// Return the final report only when every requested check has passed and
+/// the desktop and private copy have been cleaned up.
+pub fn exercise(root: &Path, check: Check, rebuild: bool, timeout: Duration) -> Result<Value> {
+    ensure!(
+        !timeout.is_zero() && Instant::now().checked_add(timeout).is_some(),
+        "invalid timeout"
+    );
+    let temp = tempfile::Builder::new()
+        .prefix("bruk-self-host-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|_| LaunchError::Home)?;
+    let bundle = temp.path().join(format!("{}.app", Channel::Dev.name()));
+    let private = snapshot(root, &bundle, rebuild).map_err(|_| {
+        if process::cancelled() {
+            anyhow::anyhow!(LaunchError::Cancelled)
+        } else if rebuild {
+            anyhow::anyhow!("Dev bundle preparation failed, run pnpm package for build diagnostics")
+        } else {
+            anyhow::anyhow!(
+                "Dev bundle preparation failed, check for stale inputs or run pnpm package for build diagnostics"
+            )
+        }
+    })?;
+    let result = match check {
+        Check::Telemetry => crate::telemetry::exercise(&private, timeout)?,
+        Check::Workflow {
+            modules,
+            trace_links,
+        } => private.report(
+            Mode::Run {
+                modules,
+                trace_links,
+            },
+            timeout,
+        )?,
+        Check::Feature => private.report(Mode::Feature, timeout)?,
+        Check::Artifacts => private.report(Mode::Artifacts, timeout)?,
+    };
+    temp.close()
+        .map_err(|_| anyhow::anyhow!("could not remove private Dev copy"))?;
+    ensure!(!process::cancelled(), "self-host cancelled");
+    Ok(result)
+}
+
 impl Snapshot {
+    fn report(&self, mode: Mode<'_>, timeout: Duration) -> Result<Value> {
+        let run = self.launch(mode, timeout)?;
+        let mut result =
+            json!({"channel":"dev","profile":run.profile,"pid":run.pid,"result":"succeeded"});
+        match mode {
+            Mode::Run {
+                modules,
+                trace_links,
+            } => {
+                if trace_links {
+                    result["trace_links"] = json!("passed");
+                }
+                if modules {
+                    result["module_checks"] = json!("passed");
+                }
+            }
+            Mode::Artifacts => result["artifacts"] = json!("passed"),
+            Mode::Feature => result["feature"] = json!("passed"),
+            _ => unreachable!("loopback scenarios have separate reports"),
+        }
+        Ok(result)
+    }
+
     pub fn digest(&self) -> &str {
         &self.digest
     }

@@ -400,8 +400,7 @@ fn reset_must_cut_off_both_roots_and_chat_usage() {
     assert!(delivery::verify("reset", &late_metrics).is_err());
 }
 
-#[test]
-fn rotation_requires_the_original_key_followed_by_the_replacement_only() {
+fn rotation() -> Vec<Arc<Request>> {
     let mut requests = capture("direct");
     let mut traces: Value = serde_json::from_slice(&requests[0].body).unwrap();
     let spans = traces["resourceSpans"][0]["scopeSpans"][0]["spans"]
@@ -411,12 +410,18 @@ fn rotation_requires_the_original_key_followed_by_the_replacement_only() {
     let original = early_requests().remove(0);
     let mut rotated = request("/v1/traces", traces);
     Arc::get_mut(&mut rotated).unwrap().headers[1].1 = "Bearer ROTATED_CANARY".into();
-    requests[0] = original.clone();
+    requests[0] = original;
+    requests.push(rotated);
+    requests
+}
+
+#[test]
+fn rotation_requires_the_original_key_followed_by_the_replacement_only() {
+    let mut requests = rotation();
     assert!(
-        delivery::verify("rotate", &requests).is_err(),
+        delivery::verify("rotate", &requests[..2]).is_err(),
         "rotation never happened"
     );
-    requests.push(rotated);
     assert_eq!(
         delivery::verify("rotate", &requests).unwrap(),
         json!({"requests":3})
@@ -426,7 +431,7 @@ fn rotation_requires_the_original_key_followed_by_the_replacement_only() {
         delivery::verify("rotate", &requests[1..]).is_err(),
         "missing original key"
     );
-    requests.push(original);
+    requests.push(requests[0].clone());
     assert!(
         delivery::verify("rotate", &requests).is_err(),
         "reverted key"
@@ -437,18 +442,23 @@ fn rotation_requires_the_original_key_followed_by_the_replacement_only() {
     );
 }
 
-#[test]
-fn stop_requires_a_cancelled_workflow_and_complete_chats() {
+fn cancelled() -> Vec<Arc<Request>> {
     let mut requests = capture("direct");
-    assert!(
-        delivery::verify("cancel", &requests).is_err(),
-        "workflow succeeded"
-    );
     let mut body: Value = serde_json::from_slice(&requests[0].body).unwrap();
     let root = &mut body["resourceSpans"][0]["scopeSpans"][0]["spans"][1];
     assert_eq!(root["name"], "workflow.run");
     root["attributes"][0] = attr("bruk.outcome", json!("cancelled"));
     requests[0] = request("/v1/traces", body);
+    requests
+}
+
+#[test]
+fn stop_requires_a_cancelled_workflow_and_complete_chats() {
+    let mut requests = cancelled();
+    assert!(
+        delivery::verify("cancel", &capture("direct")).is_err(),
+        "workflow succeeded"
+    );
     assert_eq!(
         delivery::verify("cancel", &requests).unwrap(),
         json!({"requests":2})
@@ -457,6 +467,45 @@ fn stop_requires_a_cancelled_workflow_and_complete_chats() {
     assert!(
         delivery::verify("cancel", &requests).is_err(),
         "chat usage missing"
+    );
+}
+
+#[test]
+fn self_host_telemetry_returns_only_the_fourteen_case_reports() {
+    let result = exercise_cases(|case| {
+        let traffic = match case {
+            "off" | "offline" => vec![],
+            "denied" | "slow" | "reset" => early_requests(),
+            "busy" => {
+                let mut requests = early_requests();
+                requests.extend_from_within(..);
+                requests
+            }
+            "rotate" => rotation(),
+            "cancel" => cancelled(),
+            _ => capture(case),
+        };
+        delivery::verify(case, &traffic)
+    })
+    .unwrap();
+    assert_eq!(
+        result,
+        json!({
+            "off":{"requests":0},
+            "direct":{"direct":10,"relay":0,"tokens":240},
+            "relay":{"direct":0,"relay":10,"tokens":240},
+            "both":{"direct":10,"relay":10,"tokens":240},
+            "split":{"direct":10,"relay":6,"tokens":240},
+            "stop-relay":{"direct":10,"relay":1,"tokens":240},
+            "stop-direct":{"direct":1,"relay":10,"tokens":240},
+            "denied":{"requests":2},
+            "busy":{"requests":4},
+            "slow":{"requests":2},
+            "offline":{"requests":0},
+            "cancel":{"requests":2},
+            "reset":{"requests":2},
+            "rotate":{"requests":3}
+        })
     );
 }
 

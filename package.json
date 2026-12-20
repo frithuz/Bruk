@@ -16,7 +16,7 @@
     "test:core": "bash scripts/core.sh test",
     "test:ui": "bash scripts/nextest.sh -p factory-app --tests",
     "test:manual": "bats scripts/check-manual-rebuild.bats",
-    "test:self-host": "python3 scripts/self-host.py",
+    "test:self-host": "cargo run --quiet --offline --locked -p factory-bundle -- self-host",
     "test:stress": "bash scripts/stress.sh",
     "test:scripts": "pnpm pipeline scripts --full --no-cache --ignore-scripts --workspace-concurrency 1",
     "test:scripts:bats": "bats --print-output-on-failure ${VERBOSE:+--timing} ${DEBUG:+--show-output-of-passing-tests} scripts/tests",
