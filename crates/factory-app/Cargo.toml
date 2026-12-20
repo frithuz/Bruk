@@ -59,6 +59,7 @@ objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSUse
 [dev-dependencies]
 chrono.workspace = true
 factory-test-peer.workspace = true
+factory-test-support.workspace = true
 factory-core.workspace = true
 factory-flags = { workspace = true, features = ["test-override"] }
 # It's a Plan's issue source, whose words the trusted authors flow checks Bruk shows.

@@ -34,3 +34,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 factory-modules.workspace = true
+factory-test-support.workspace = true

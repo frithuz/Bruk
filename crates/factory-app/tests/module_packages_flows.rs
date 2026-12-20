@@ -7,13 +7,14 @@ mod common;
 #[path = "module_packages_flows/verification.rs"]
 mod verification;
 
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
 
 use common::*;
 use factory_config::profile::Launch;
 use factory_module_api::{Capability, ModuleId, services::SettingsScope};
 use factory_modules::{SettingsBackend, SqliteSettings, packages::ExternalState};
 use factory_test_peer::Peer;
+use factory_test_support::package_example;
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -78,27 +79,13 @@ fn release(root: &Path) -> Launch {
     Launch::isolated_release(environment).unwrap()
 }
 
-fn package_example(out: &Path, example: &str) {
-    assert!(
-        Command::new("python3")
-            .args(["-I", "../../examples/native-module/package.py"])
-            .arg(out)
-            .args(["--example", example])
-            .env("CARGO_NET_OFFLINE", "true")
-            .status()
-            .unwrap()
-            .success()
-    );
-}
-
 #[test]
 fn packaged_themes_require_approval_and_fall_back_to_macos_on_removal() {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("packages");
-    package_example(&out, "themes");
+    let package = package_example("themes", &out).unwrap();
     let mut app = modules(temp.path());
-    app.on_pick_paths(vec![out.join("acme.themes.zip")])
-        .unwrap();
+    app.on_pick_paths(vec![package.zip]).unwrap();
     app.press(INSTALL).unwrap();
     let approve = "id:prefs-module-acme-themes-approve";
     app.wait_for_within(approve, WAIT).unwrap();
@@ -129,7 +116,7 @@ fn packaged_themes_require_approval_and_fall_back_to_macos_on_removal() {
 fn packaged_greeting_uses_the_name_saved_in_each_profile() {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("packages");
-    package_example(&out, "greeting");
+    let greeting = package_example("greeting", &out).unwrap();
     let base = temp.path().join("Bruk Dev");
     let named = || Launch::isolated_dev(&base, Some("Review")).unwrap();
     let fresh = || Launch::isolated_dev(&base, None).unwrap();
@@ -148,18 +135,26 @@ fn packaged_greeting_uses_the_name_saved_in_each_profile() {
             .unwrap();
     };
     for (launch, package, name) in [
-        (release(temp.path()), "acme.greeting.zip", "Ada"),
-        (named(), "acme.greeting", "Lin"),
-        (fresh(), "acme.greeting", "Sam"),
+        (release(temp.path()), &greeting.zip, "Ada"),
+        (named(), &greeting.folder, "Lin"),
+        (fresh(), &greeting.folder, "Sam"),
     ] {
         let home = launch.profile().unwrap().home().clone();
         let installed = home.modules_dir().join("external/acme.greeting");
         let mut app = open_modules(start_with_launch(launch));
         assert!(!installed.exists());
-        app.on_pick_paths(vec![out.join(package)]).unwrap();
+        app.on_pick_paths(vec![package.clone()]).unwrap();
         app.press(INSTALL).unwrap();
         app.wait_for_within(approve, WAIT).unwrap();
-        assert!(installed.join("bin/greeting").is_file());
+        let binary = installed.join("bin/greeting");
+        assert!(binary.is_file());
+        assert_ne!(binary.metadata().unwrap().permissions().mode() & 0o111, 0);
+        let resource = installed.join("resources/greeting.txt");
+        assert_eq!(resource.metadata().unwrap().permissions().mode() & 0o111, 0);
+        assert_eq!(
+            fs::read(resource).unwrap(),
+            include_bytes!("../../../examples/native-module/greeting/resources/greeting.txt")
+        );
         assert!(app.shows("Keep settings"));
         assert!(!app.screen().matches(input).unwrap());
         app.press(approve).unwrap();
@@ -259,6 +254,51 @@ fn reviewing_a_local_package_and_declining_it_never_starts_the_executable() {
     assert!(!home.join("modules/launches").exists());
 }
 
+// Also exercise installation from a ZIP with a single enclosing directory.
+fn archive_notes(source: &Path, archive: &Path) {
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    let mut zip = ZipWriter::new(fs::File::create_new(archive).unwrap());
+    zip.add_directory("download/", SimpleFileOptions::default())
+        .unwrap();
+    for name in ["module.json", Peer::Approval.name()] {
+        let mut file = fs::File::open(source.join(name)).unwrap();
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .unix_permissions(file.metadata().unwrap().permissions().mode());
+        zip.start_file(format!("download/{name}"), options).unwrap();
+        std::io::copy(&mut file, &mut zip).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn a_zip_with_a_non_executable_entrypoint_is_rejected_before_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let source = home.join("download");
+    notes(&source, "1.2.0", &["notes.example.org"]);
+    fs::set_permissions(
+        source.join(Peer::Approval.name()),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let archive = home.join("invalid notes.zip");
+    archive_notes(&source, &archive);
+    let mut app = modules(home);
+    app.on_pick_paths(vec![archive]).unwrap();
+    app.press(INSTALL).unwrap();
+    app.wait_for_within(ERROR, WAIT).unwrap();
+    let messages = app.screen().texts().join(" ");
+    assert!(
+        messages.contains("The entrypoint `start` is not executable"),
+        "{messages}"
+    );
+    assert!(!app.screen().matches(ROW).unwrap());
+    assert!(!home.join("modules/external/acme.notes").exists());
+    assert!(!home.join("modules/launches").exists());
+}
+
 #[test]
 fn failed_update_preserves_the_live_pane_and_broader_access_preserves_the_off_choice() {
     let shortcut = "id:prefs-tab-module-acme-notes";
@@ -294,15 +334,7 @@ fn failed_update_preserves_the_live_pane_and_broader_access_preserves_the_off_ch
     assert!(!app.screen().matches(NOTE).unwrap());
     notes(&source, "2.0.0", &["notes.example.org", "sync.example.org"]);
     let archive = home.join("notes.zip");
-    assert!(
-        Command::new("python3")
-            .args(["-I", "-m", "zipfile", "-c"])
-            .arg(&archive)
-            .arg(&source)
-            .status()
-            .unwrap()
-            .success()
-    );
+    archive_notes(&source, &archive);
     app.on_pick_paths(vec![archive]).unwrap();
     app.press(REPLACE).unwrap();
     app.wait_for_within(APPROVE, WAIT).unwrap();
@@ -1272,9 +1304,9 @@ fn a_local_provider_follows_the_live_package_in_settings_projects_and_chats() {
 
 fn install_vault(home: &Path) -> App {
     let out = home.join("packages");
-    package_example(&out, "vault");
+    let package = package_example("vault", &out).unwrap();
     let mut app = modules(home);
-    app.on_pick_paths(vec![out.join("acme.vault.zip")]).unwrap();
+    app.on_pick_paths(vec![package.zip]).unwrap();
     app.press(INSTALL).unwrap();
     app.wait_for_within("id:prefs-module-acme-vault-approve", WAIT)
         .unwrap();

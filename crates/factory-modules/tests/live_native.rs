@@ -678,23 +678,12 @@ fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
         secret::SecretString,
     };
     use factory_modules::telemetry::{DIRECT_METRICS, DIRECT_TRACES, Operation, Outcome};
-    use std::process::Command;
+    use factory_test_support::package_example;
     const ID: &str = "acme.relay";
     let package = tempdir().unwrap();
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/native-module");
-    assert!(
-        Command::new("python3")
-            .arg(example.join("package.py"))
-            .args(["--example", "relay"])
-            .arg(package.path())
-            .env("CARGO_NET_OFFLINE", "true")
-            .status()
-            .unwrap()
-            .success()
-    );
+    let source = package_example("relay", package.path()).unwrap().zip;
     let root = tempdir().unwrap();
     let host = empty_host(&root);
-    let source = package.path().join("acme.relay.zip");
     let relay = install(&host, &source);
     let id = relay.id();
     rescan(&host, 0);

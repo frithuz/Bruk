@@ -13,11 +13,11 @@ use factory_secrets::{
     SecretRecord, SecretResolver, Sharing,
 };
 use factory_storage::{ProjectDatabase, TwoStoreSecrets};
+use factory_test_support::package_example;
 use secrecy::{ExposeSecret, SecretString};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, mpsc},
     time::Duration,
 };
@@ -192,20 +192,8 @@ fn native_and_builtin_with_one_profile_across_disconnects_and_restarts() {
             .is_none()
     );
 
-    let build = Command::new("python3")
-        .arg("-I")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../examples/native-module/package.py"
-        ))
-        .args(["--example", "vault"])
-        .arg(root)
-        .env("CARGO_NET_OFFLINE", "true")
-        .status()
-        .unwrap();
-    assert!(build.success());
-    let package = root.join("acme.vault.zip");
-    let installed = app.host.install_package(&package, &cancel).unwrap();
+    let package = package_example("vault", root).unwrap();
+    let installed = app.host.install_package(&package.zip, &cancel).unwrap();
     assert!(app.host.secret_providers().provider(MODULE).is_none());
     app.host
         .approve_package(&app.host.review_package(installed.id()).unwrap())
