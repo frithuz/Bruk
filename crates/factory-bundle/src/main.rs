@@ -4,10 +4,12 @@ mod probe;
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use factory_bundle::{executable, verify, verify_image, verify_unsigned};
-use probe::{Probe, listen_for_cancellation, timeout};
+use factory_bundle::process::listen_for_cancellation;
+use factory_bundle::{executable, self_host, verify, verify_image, verify_unsigned};
+use probe::{Probe, timeout};
 
 fn main() -> Result<()> {
+    listen_for_cancellation()?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     let root = std::env::current_dir()?;
@@ -16,6 +18,24 @@ fn main() -> Result<()> {
         args => (root.as_path(), args),
     };
     let path = match args {
+        ["inputs"] => {
+            println!("{}", self_host::inputs(&root)?);
+            return Ok(());
+        }
+        ["receipt", inputs] => return self_host::write_receipt(&root, inputs),
+        ["package-dev", args @ ..] => {
+            if !self_host::valid_package_args(args) {
+                eprintln!("usage: pnpm package [--verbose] [--arch <arch>]");
+                std::process::exit(2);
+            }
+            return self_host::package(&root, args);
+        }
+        ["snapshot", dest, rest @ ..] if matches!(rest, [] | ["--build"]) => {
+            let copy = self_host::snapshot(&root, &from.join(dest), !rest.is_empty())?;
+            println!("{}", copy.digest());
+            return Ok(());
+        }
+        ["check-copy", dest, digest] => self_host::check_copy(&root, &from.join(dest), digest)?,
         ["executable", bundle] => executable(&from.join(bundle))?,
         ["verify-image", channel, image] => return verify_image(channel, &from.join(image)),
         ["verify-unsigned", channel, bundle] => {
@@ -23,14 +43,12 @@ fn main() -> Result<()> {
         }
         ["verify", channel, bundle] => verify(&root, channel, &from.join(bundle))?,
         ["startup", channel, image, version, rest @ ..] if rest.len() <= 1 => {
-            listen_for_cancellation()?;
             let wait = timeout(rest.first().unwrap_or(&"20"))?;
             Probe::new(&from.join(image), wait)?.startup(channel, version)?;
             println!("{channel} helpers passed with absent and occupied profiles");
             return Ok(());
         }
         [operation @ ("relay" | "licenses"), rest @ ..] if rest.len() <= 2 => {
-            listen_for_cancellation()?;
             let image = match rest.first() {
                 Some(image) => from.join(image),
                 None => verify(
@@ -60,7 +78,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         _ => bail!(
-            "usage: factory-bundle executable PATH | verify[-image|-unsigned] CHANNEL PATH | startup CHANNEL IMAGE VERSION [SECONDS] | relay|licenses [IMAGE [SECONDS]]"
+            "usage: factory-bundle executable PATH | verify[-image|-unsigned] CHANNEL PATH | startup CHANNEL IMAGE VERSION [SECONDS] | relay|licenses [IMAGE [SECONDS]] | inputs | receipt DIGEST | package-dev [OPTIONS] | snapshot DEST [--build] | check-copy DEST DIGEST"
         ),
     };
     println!("{}", path.display());

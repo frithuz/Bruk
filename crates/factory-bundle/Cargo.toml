@@ -11,10 +11,12 @@ doctest = false
 aho-corasick.workspace = true
 anyhow.workspace = true
 factory-types.workspace = true
+hex.workspace = true
 libc.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

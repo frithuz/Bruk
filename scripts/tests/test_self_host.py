@@ -1,6 +1,5 @@
 """Run launcher supervision against synthetic executables only."""
 
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -8,7 +7,7 @@ import sys
 from unittest import skipUnless
 from unittest.mock import patch
 
-from support import SCRIPTS_DIR, TempDirTestCase, copy_channel, load_script
+from support import SCRIPTS_DIR, TempDirTestCase, load_script
 
 with patch.object(sys, "path", [str(SCRIPTS_DIR), *sys.path]):
     launcher = load_script("self-host.py")
@@ -136,38 +135,3 @@ send("complete")
                                         stdin=subprocess.PIPE) as child:
                 launcher.stop(None, None)
         self.assertIsNotNone(child.returncode)
-
-    def test_receipt_binds_checkout_inputs_and_entire_bundle_before_execution(self):
-        (self.tmp / "scripts").mkdir()
-        copy_channel(self.tmp)
-        out = self.tmp / ".nsh/out"
-        bundle = out / "Bruk Dev.app"
-        bundle.mkdir(parents=True)
-        image = bundle / "fixture"
-        image.write_text("one")
-        receipt = out / "self-host.json"
-        with patch.multiple(launcher, ROOT=self.tmp, OUTPUT=out, BUNDLE=bundle, RECEIPT=receipt), \
-             patch.object(launcher, "verify", side_effect=lambda app: app / "fixture"), \
-             patch.object(launcher, "source_digest", return_value="a") as source:
-            dest = self.tmp / "launch"
-            with self.assertRaisesRegex(ValueError, "missing build receipt"):
-                launcher.snapshot(dest, False)
-            launcher.write_receipt("a")
-            for key in ("checkout", "sources", "bundle"):
-                saved = json.loads(receipt.read_text())
-                receipt.write_text(json.dumps(dict(saved, **{key: "foreign"})))
-                with self.assertRaisesRegex(ValueError, "stale or foreign"):
-                    launcher.snapshot(dest, False)
-                receipt.write_text(json.dumps(saved))
-            source.return_value = "b"
-            with self.assertRaisesRegex(ValueError, "stale or foreign"):
-                launcher.snapshot(dest, False)
-            source.return_value = "a"
-            image.write_text("two")
-            with self.assertRaisesRegex(ValueError, "stale or foreign"):
-                launcher.snapshot(dest, False)
-            self.assertFalse(dest.exists())
-            image.write_text("one")
-            snapshot = launcher.snapshot(dest, False)
-            image.write_text("replaced")
-            self.assertEqual(snapshot.read_text(), "one")

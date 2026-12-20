@@ -1,41 +1,16 @@
 //! Dynamic checks only. Each probe runs inside a disposable home, outside the checkout.
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use factory_types::{Channel, ChildCommand, ChildOutput, kill_process_tree};
+use factory_bundle::process::{cancelled, capture};
+use factory_types::{Channel, ChildCommand, ChildOutput};
 use serde_json::Value;
 use tempfile::TempDir;
-
-static CANCELLED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn stop(_: libc::c_int) {
-    CANCELLED.store(true, Ordering::Relaxed);
-}
-
-pub fn listen_for_cancellation() -> Result<()> {
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler has C signal ABI and only stores to a static atomic.
-        let previous = unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) };
-        if previous == libc::SIG_ERR {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
-    Ok(())
-}
-
-pub fn cancelled() -> bool {
-    CANCELLED.load(Ordering::Relaxed)
-}
 
 pub fn timeout(seconds: &str) -> Result<Duration> {
     let value = seconds
@@ -47,16 +22,6 @@ pub fn timeout(seconds: &str) -> Result<Duration> {
         "invalid timeout"
     );
     Ok(delay)
-}
-
-fn drain(mut stream: impl Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
-    let (send, recv) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stream.read_to_end(&mut bytes).map(|_| bytes);
-        let _ = send.send(result);
-    });
-    recv
 }
 
 pub struct Probe {
@@ -80,8 +45,7 @@ impl Probe {
     }
 
     pub fn run(&self, args: &[&str]) -> Result<ChildOutput> {
-        ensure!(!cancelled(), "cancelled");
-        let mut child = ChildCommand::new(&self.image)
+        let cmd = ChildCommand::new(&self.image)
             .args(args.iter().copied())
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -90,49 +54,16 @@ impl Probe {
             .env("BRUK_HOME", self.home.join("Data"))
             .env("BRUK_MCP_TOKEN", "fixture")
             .current_dir(&self.home)
-            .new_session()
-            .timeout(self.timeout)
-            .grace(Duration::ZERO)
-            .spawn_piped()?;
-        let stdout = drain(child.stdout.take().unwrap());
-        let stderr = drain(child.stderr.take().unwrap());
-        let outcome = (|| -> Result<_> {
-            let mut stdin = child.stdin.take().unwrap();
+            .new_session();
+        capture(cmd, self.timeout, |pid, stdin| {
             if args == ["mcp"] {
-                self.identify_mcp(child.pid(), &mut stdin)?;
+                self.identify_mcp(pid, stdin)?;
             }
-            drop(stdin);
-            loop {
-                ensure!(!cancelled(), "cancelled");
-                ensure!(!child.timed_out(), "child timed out");
-                if let Some(status) = child.wait_timeout(Duration::from_millis(20))? {
-                    return Ok(status);
-                }
-            }
-        })();
-        // The handle keeps the leader unreaped. Finish its entire group before the
-        // verifier exits, even if a helper ignored TERM or the leader exited first.
-        kill_process_tree(child.pid());
-        child
-            .wait_timeout(Duration::from_secs(2))?
-            .context("could not stop child")?;
-        ensure!(!cancelled(), "cancelled");
-        ensure!(
-            !child.timed_out(),
-            "{} {} was still running after {}s",
-            self.image.display(),
-            args.first().unwrap_or(&"desktop"),
-            self.timeout.as_secs_f64()
-        );
-        Ok(ChildOutput {
-            status: outcome?,
-            stdout: stdout.recv_timeout(Duration::from_secs(1))??,
-            stderr: stderr.recv_timeout(Duration::from_secs(1))??,
-            output_incomplete: false,
+            Ok(())
         })
     }
 
-    fn identify_mcp(&self, pid: u32, stdin: &mut impl Write) -> Result<()> {
+    fn identify_mcp(&self, pid: u32, stdin: &mut dyn Write) -> Result<()> {
         // MCP is still waiting for initialization. Confirm which executable is answering.
         let ps = ChildCommand::new("/bin/ps")
             .args(["-ww", "-p", &pid.to_string(), "-o", "comm="])

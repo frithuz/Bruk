@@ -1,18 +1,67 @@
 //! Development checks for the checkout's executable and macOS app bundle.
 //! Static inspection must never launch the app, even when checking its signature.
 
+pub mod process;
+pub mod self_host;
+
 use std::{
-    fs::File,
-    io::ErrorKind,
-    os::unix::fs::MetadataExt,
+    fs::{File, OpenOptions},
+    io::{self, BufReader, ErrorKind, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::Command,
+    time::{Duration, Instant},
 };
 
 use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result, bail, ensure};
+use factory_types::{ChildCommand, ChildOutput};
 use rustix::fs::{Access, access};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+const INSPECT: Duration = Duration::from_secs(90);
+
+fn check(deadline: Instant) -> io::Result<()> {
+    if process::cancelled() {
+        // Interrupted is retried automatically by many readers.
+        return Err(io::Error::other("cancelled"));
+    }
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(ErrorKind::TimedOut, "operation timed out"));
+    }
+    Ok(())
+}
+
+struct InspectionFile {
+    file: File,
+    deadline: Instant,
+}
+
+impl InspectionFile {
+    fn open(path: &Path, deadline: Instant) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "invalid file at {}",
+            path.display()
+        );
+        Ok(Self { file, deadline })
+    }
+}
+
+impl Read for InspectionFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        check(self.deadline)?;
+        self.file.read(buffer)
+    }
+}
+
+fn inspect_with(command: ChildCommand) -> Result<ChildOutput> {
+    process::run(command, Duration::from_secs(30))
+}
 
 fn regular(path: &Path) -> Result<()> {
     let metadata = path
@@ -37,9 +86,10 @@ fn directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn json(path: &Path) -> Result<Value> {
+fn json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     regular(path)?;
-    serde_json::from_reader(File::open(path)?).with_context(|| path.display().to_string())
+    let input = InspectionFile::open(path, Instant::now() + INSPECT)?;
+    serde_json::from_reader(BufReader::new(input)).with_context(|| path.display().to_string())
 }
 
 pub fn check_executable(path: &Path) -> Result<()> {
@@ -63,7 +113,8 @@ pub fn verify_image(channel: &str, image: &Path) -> Result<()> {
     };
     let markers = AhoCorasick::new(["BRUK-CHANNEL:dev!", "BRUK-CHANNEL:release!"])?;
     let mut found = false;
-    for marker in markers.stream_find_iter(File::open(image)?) {
+    let input = InspectionFile::open(image, Instant::now() + INSPECT)?;
+    for marker in markers.stream_find_iter(input) {
         ensure!(
             marker?.pattern().as_usize() == expected,
             "unexpected embedded identity (expected {channel})"
@@ -81,10 +132,11 @@ fn inspect(bundle: &Path) -> Result<(PathBuf, Value)> {
     let plist = contents.join("Info.plist");
     regular(&plist)?;
     // Apple's reader accepts binary as well as XML plists.
-    let output = Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-", "--"])
-        .arg(&plist)
-        .output()?;
+    let output = inspect_with(
+        ChildCommand::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-", "--"])
+            .arg(&plist),
+    )?;
     ensure!(
         output.status.success(),
         "invalid Info.plist at {}",
@@ -148,7 +200,7 @@ fn check_resources(resources: &Path, info: &Value, config: &Value) -> Result<()>
     }
     let nsh = resources.join("nsh");
     directory(&nsh)?;
-    let app = json(&nsh.join("app.json"))?;
+    let app: Value = json(&nsh.join("app.json"))?;
     for key in ["name", "id", "version"] {
         ensure!(app[key] == config[key], "unexpected packaged {key}");
     }
@@ -171,7 +223,7 @@ fn check_resources(resources: &Path, info: &Value, config: &Value) -> Result<()>
     }
     let updater = assets.join("nsh-updater.json");
     if let Some(updater_config) = config.get("updater") {
-        let shipped = json(&updater)?;
+        let shipped: Value = json(&updater)?;
         // Only the stamped GitHub feed is part of Bruk's policy. A second source
         // can invalidate the updater or redirect updates to an unrelated feed.
         let mut expected = serde_json::json!({
@@ -195,13 +247,23 @@ fn check_resources(resources: &Path, info: &Value, config: &Value) -> Result<()>
     Ok(())
 }
 
+fn check_channel(root: &Path, channel: &str) -> Result<()> {
+    let output = inspect_with(ChildCommand::new("bash").current_dir(root).args([
+        "scripts/channel.sh",
+        "validate",
+        channel,
+    ]))?;
+    ensure!(
+        output.success(),
+        "invalid {channel} configuration: {}",
+        output.stderr_text()
+    );
+    Ok(())
+}
+
 fn checked_identity(root: &Path, channel: &str, bundle: &Path) -> Result<(PathBuf, String)> {
-    let status = Command::new("bash")
-        .current_dir(root)
-        .args(["scripts/channel.sh", "validate", channel])
-        .status()?;
-    ensure!(status.success(), "invalid {channel} configuration");
-    let config = json(&root.join("nsh.json"))?;
+    check_channel(root, channel)?;
+    let config: Value = json(&root.join("nsh.json"))?;
     let (image, info) = inspect(bundle)?;
     check_resources(&bundle.join("Contents/Resources"), &info, &config)?;
     verify_image(channel, &image)?;
@@ -220,19 +282,21 @@ pub fn verify_unsigned(root: &Path, channel: &str, bundle: &Path) -> Result<Path
 pub fn verify(root: &Path, channel: &str, bundle: &Path) -> Result<PathBuf> {
     let bundle = std::path::absolute(bundle)?;
     let (image, id) = checked_identity(root, channel, &bundle)?;
-    let signature = Command::new("codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(&bundle)
-        .output()?;
+    let signature = inspect_with(
+        ChildCommand::new("codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&bundle),
+    )?;
     ensure!(
         signature.status.success(),
         "invalid code signature: {}",
         String::from_utf8_lossy(&signature.stderr)
     );
-    let display = Command::new("codesign")
-        .args(["--display", "--verbose=2"])
-        .arg(&bundle)
-        .output()?;
+    let display = inspect_with(
+        ChildCommand::new("codesign")
+            .args(["--display", "--verbose=2"])
+            .arg(&bundle),
+    )?;
     let expected = format!("Identifier={id}");
     ensure!(
         display.status.success()
@@ -242,4 +306,24 @@ pub fn verify(root: &Path, channel: &str, bundle: &Path) -> Result<PathBuf> {
         "unexpected signing identifier"
     );
     Ok(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspection_checks_the_deadline_on_every_read() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), b"{}").unwrap();
+        let mut input = InspectionFile::open(temp.path(), Instant::now() + INSPECT).unwrap();
+        let mut byte = [0];
+        input.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'{']);
+        input.deadline = Instant::now();
+        assert_eq!(
+            input.read(&mut byte).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+    }
 }

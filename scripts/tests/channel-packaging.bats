@@ -15,23 +15,13 @@ setup() {
   root="$BATS_TEST_DIRNAME/../.."
   export VERIFIER="$(cat "$BATS_FILE_TMPDIR/verifier")"
   [[ -x $VERIFIER ]]
-  cp "$root"/{package.json,Cargo.lock} .
-  cp "$root"/scripts/{strip-macos-app,apply-macos-icon,add-internet-access-policy,run-signed-dev,sign-dev,bundle}.sh scripts/
+  cp "$root"/{package.json,Cargo.toml,Cargo.lock,rust-toolchain.toml,pnpm-lock.yaml,pnpm-workspace.yaml} .
+  mkdir -p .cargo crates man protocol examples
+  cp "$root/.cargo/config.toml" .cargo/
+  cp "$root"/scripts/{strip-macos-app,apply-macos-icon,add-internet-access-policy,run-signed-dev,sign-dev,bundle,build-dev-bundle,package-app}.sh scripts/
   mkdir -p assets/BrukDev.icon
   cp "$root/assets/InternetAccessPolicy.plist" assets/
   ln -s "$root/node_modules/.bin/jq" tools/jq
-
-  # Bridge just the two self-host calls until the receipt tool is migrated.
-  sed 's|python3 scripts/self-host.py|bash scripts/receipt-fixture.sh|g' \
-    "$root/scripts/package-app.sh" > scripts/package-app.sh
-  [[ "$(grep -c 'bash scripts/receipt-fixture.sh' scripts/package-app.sh)" == 2 ]]
-  cat > scripts/receipt-fixture.sh <<'SH'
-case "$*" in
-  inputs) echo hash ;;
-  "receipt hash") echo receipt >> "$CALLS" ;;
-  *) exit 44 ;;
-esac
-SH
 
   export CALLS="$PWD/calls" CARGO_TARGET_DIR=target
   export SIGNED_ID=dev.frithuz.bruk.dev BRUK_DEV_SIGN_IDENTITY=-
@@ -56,6 +46,7 @@ if [[ $1 == --version ]]; then
 fi
 [[ "$1 $2 $3 $4 $5 $6" == "package --target macos --sign - --out" ]]
 cp -R "$BUNDLE" "$7/"
+if [[ -n ${EDIT_INPUT:-} ]]; then echo changed > "$EDIT_INPUT"; fi
 SH
   cat > tools/codesign <<'SH'
 #!/bin/bash
@@ -136,6 +127,9 @@ make_bundle() {
   echo release > .nsh/out/Bruk.app/keep
   run bash scripts/package-app.sh
   [[ $status == 0 && $output == *"keeping AppIcon.icns"* ]]
+  local receipt=.nsh/out/self-host.json
+  jq -e --arg expected "$(bash scripts/bundle.sh inputs)" '.sources == $expected and (.bundle | length == 64)' "$receipt"
+  echo changed > crates/input
   export BRUK_DEV_SIGN_IDENTITY="Bruk Local Dev"
   bash scripts/package-app.sh --open
   run bash scripts/package-app.sh --name Bruk
@@ -144,8 +138,18 @@ make_bundle() {
   grep -F -- '--sign - --identifier dev.frithuz.bruk.dev ' calls
   grep -F -- '--sign Bruk Local Dev --identifier dev.frithuz.bruk.dev ' calls
   grep -Fx 'open -n .nsh/out/Bruk Dev.app' calls
-  [[ "$(grep -c '^receipt$' calls)" == 2 ]]
+  jq -e --arg expected "$(bash scripts/bundle.sh inputs)" '.sources == $expected' "$receipt"
   [[ "$(cat calls)" != *"--identifier dev.frithuz.bruk "* ]]
+}
+
+@test "a direct rebuild invalidates the old receipt when inputs change during packaging" {
+  make_bundle dev
+  bash scripts/package-app.sh --arch arm64 -v
+  [[ -f .nsh/out/self-host.json ]]
+  export EDIT_INPUT=crates/fixture
+  run bash scripts/package-app.sh --open
+  [[ $status == 1 && $output == *"sources changed during packaging"* ]]
+  [[ ! -e .nsh/out/self-host.json && "$(cat calls)" != *"open -n"* ]]
 }
 
 @test "packaging leaves a renamed Release bundle or a link in the Dev output untouched" {
@@ -161,7 +165,7 @@ make_bundle() {
   ln -s Bruk.app "$dev"
   run bash scripts/package-app.sh
   [[ $status == 1 && $output == *"move the unrelated bundle"* && -L $dev ]]
-  [[ "$(cat "$release/keep")" == release && "$(cat calls)" != *receipt* ]]
+  [[ "$(cat "$release/keep")" == release && ! -e .nsh/out/self-host.json ]]
 }
 
 @test "the Dev profile stays quoted and optional features keep the Dev signature" {

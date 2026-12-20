@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-import fcntl
-import hashlib
 import json
 import math
 import os
@@ -25,61 +23,6 @@ ROOT = Path(__file__).resolve().parents[1]
 DEV_NAME = json.loads((ROOT / "channels.json").read_text())["dev"]["name"]
 OUTPUT = ROOT / ".nsh/out"
 BUNDLE = OUTPUT / (DEV_NAME + ".app")
-RECEIPT = OUTPUT / "self-host.json"
-
-
-def verify(bundle):
-    return Path(subprocess.check_output(
-        ["bash", ROOT / "scripts/bundle.sh", "verify", "dev", bundle], text=True,
-    ).rstrip("\n"))
-
-
-def digest(paths, root):
-    """Include file names, boundaries and contents, even for uncommitted changes."""
-    result = hashlib.sha256()
-    for path in sorted(paths):
-        if path.is_symlink():
-            raise ValueError("unexpected link in build inputs or bundle")
-        if path.is_dir() or path.name == ".DS_Store":
-            continue
-        if not path.is_file():
-            raise ValueError("missing build input")
-        result.update(os.fsencode(path.relative_to(root)) + b"\0")
-        file_hash = hashlib.sha256()
-        with path.open("rb") as source:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                file_hash.update(block)
-        result.update(file_hash.digest())
-    return result.hexdigest()
-
-
-def source_digest():
-    inputs = [ROOT / name for name in ("examples/native-module/relay/module.json",
-              "examples/native-module/archive/module.json", "build-channel", "channels.json", "nsh.json",
-              "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml",
-              "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml")]
-    for folder in ("crates", "assets", "man", "examples/artifacts"):
-        inputs.extend((ROOT / folder).rglob("*"))
-    inputs.extend((ROOT / "scripts").glob("*.sh"))
-    inputs.extend((ROOT / "scripts").glob("*.py"))
-    events = ROOT / "examples/workflow-events"
-    inputs.extend(events / name for name in ("development.json", "document.yaml", "collector/overlay.json"))
-    return digest(inputs, ROOT)
-
-
-def receipt(bundle):
-    return {"checkout": str(ROOT), "sources": source_digest(),
-            "bundle": digest(bundle.rglob("*"), bundle)}
-
-
-def write_receipt(inputs):
-    verify(BUNDLE)
-    build = receipt(BUNDLE)
-    if inputs != build["sources"]:
-        raise ValueError("sources changed during packaging, rebuild before launching")
-    with tempfile.NamedTemporaryFile(mode="w", dir=OUTPUT, delete=False) as out:
-        json.dump(build, out)
-    os.replace(out.name, RECEIPT)
 
 
 @contextmanager
@@ -117,32 +60,30 @@ def owned_process(command, **kwargs):
                 pipe.close()
 
 
+def bundle_tool(*args):
+    with owned_process(["bash", ROOT / "scripts/bundle.sh", *args], cwd=ROOT,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            output, _ = child.communicate(timeout=1900)
+        except BaseException:
+            # Allow the packager to stop its own tool groups before escalation.
+            child.terminate()
+            child.wait(timeout=5)
+            raise
+        if child.returncode:
+            raise ValueError("Dev bundle preparation failed")
+        return output.rstrip("\n")
+
+
+class Snapshot:
+    def __init__(self, bundle, digest):
+        self.bundle = bundle
+        self.digest = digest
+
+
 def snapshot(dest, build):
-    subprocess.run(["bash", ROOT / "scripts/channel.sh", "validate", "dev"], check=True)
-    if OUTPUT.is_symlink() or OUTPUT.parent.is_symlink():
-        raise ValueError("checkout output directory is a link")
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    # First use may be simultaneous in two workflow steps. Hold the lock only for
-    # the build and copy. The snapshots can run concurrently across rebuilds.
-    with (OUTPUT / ".self-host-build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if build or (not BUNDLE.exists() and not RECEIPT.exists()):
-            before = source_digest()
-            with owned_process(["bash", "scripts/package-app.sh"], cwd=ROOT,
-                               env=dict(os.environ, BRUK_DEV_SIGN_IDENTITY="-"),
-                               stdin=subprocess.DEVNULL, stdout=sys.stderr) as package:
-                if package.wait(timeout=1800) or before != source_digest():
-                    raise ValueError("Dev build failed or its inputs changed")
-        if RECEIPT.is_symlink() or not RECEIPT.is_file():
-            raise ValueError("missing build receipt, run pnpm package")
-        expected = json.loads(RECEIPT.read_text())
-        verify(BUNDLE)
-        if expected != receipt(BUNDLE):
-            raise ValueError("stale or foreign Dev bundle, run pnpm package")
-        shutil.copytree(BUNDLE, dest, symlinks=True)
-        if digest(dest.rglob("*"), dest) != expected["bundle"]:
-            raise ValueError("Dev bundle changed while preparing the launch")
-    return verify(dest)
+    digest = bundle_tool("snapshot", dest, *(["--build"] if build else []))
+    return Snapshot(dest, digest)
 
 
 def event(child, deadline, token, name, home, links=False, receiver=False):
@@ -210,6 +151,8 @@ def launch(exe, home, timeout, modules=False, links=False, probe=None, artifacts
     env = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(work), PATH="/usr/bin:/bin:/usr/sbin:/sbin",
                GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
                GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    if isinstance(exe, Snapshot):
+        exe = bundle_tool("check-copy", exe.bundle, exe.digest)
     deadline = time.monotonic() + timeout
     args = [str(exe), "--self-host", token] + (["--trace-links"] if links else [])
     if artifacts or feature:
@@ -255,12 +198,6 @@ def stop(signum, frame):
 
 
 def main():
-    if sys.argv[1:] == ["inputs"]:
-        print(source_digest())
-        return
-    if len(sys.argv) == 3 and sys.argv[1] == "receipt":
-        write_receipt(sys.argv[2])
-        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", action="store_true", help="rebuild the Dev bundle first")
     parser.add_argument("--artifacts", action="store_true", help="run the offline two-slice artifact cycle")

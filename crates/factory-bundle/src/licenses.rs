@@ -7,7 +7,8 @@ use serde::{
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
 
-use crate::probe::{Probe, cancelled};
+use crate::probe::Probe;
+use factory_bundle::process::cancelled;
 
 const RUNNER: &str = "nsh-macos-app";
 const FONTS: &str =
