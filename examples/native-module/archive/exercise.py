@@ -107,15 +107,11 @@ def exercise(exe, binary, folder, module, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--collector", default="otelcol-contrib")
     parser.add_argument("--build", action="store_true")
     args = parser.parse_args()
-    path = shutil.which(args.collector)
-    if path is None:
-        parser.error("Install otelcol-contrib or supply --collector")
+    binary = collector.installed_collector(parser)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, launcher.stop)
-    binary = Path(path).resolve()
     with tempfile.TemporaryDirectory(prefix="bruk-archive-") as td:
         root = Path(td).resolve()
         subprocess.run([sys.executable, ROOT / "examples/native-module/package.py",

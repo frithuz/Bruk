@@ -12,6 +12,16 @@ supportedArchitectures:
 
 # What pnpm can't pick from a gh-release: tool's assets on its own.
 ghReleaseTools:
+  # The Contrib distribution includes the OTLP receiver and JSON file exporter.
+  open-telemetry/opentelemetry-collector-releases:
+    asset: otelcol-contrib_{{.SemVer}}_{{.OS}}_{{.Arch}}.tar.gz
+    files:
+      - name: otelcol-contrib
+        src: otelcol-contrib
+    supported_envs:
+      - darwin/arm64
+      - linux/amd64
+      - linux/arm64
   # RustFS publishes both versioned and latest archives for each platform.
   rustfs/rustfs:
     asset: rustfs-linux-{{.Arch}}-gnu-v{{.SemVer}}.zip

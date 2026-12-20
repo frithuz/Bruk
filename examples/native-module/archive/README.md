@@ -82,25 +82,27 @@ for limits, deadlines, grants and retry policy.
 ## Verify both exporters in packaged Bruk Dev
 
 On macOS, follow the [build instructions](../../../docs/building.md).
-The workspace's frozen pnpm install supplies the native RustFS executable.
+The workspace's frozen pnpm install supplies RustFS and OpenTelemetry Collector
+Contrib. Installation starts no services.
 The system curl needs SigV4 support. From the checkout root, package Bruk
 Dev and run the eleven checks that need no Collector.
 
 ```sh
+pnpm install --frozen-lockfile
 pnpm package
 pnpm module:archive:packaged
 ```
 
 You can skip packaging if your signed Dev app and receipt are current.
-The checks refuse a stale or changed bundle. To run **logs** and
-**capture** as well, [install Collector Contrib](../../workflow-events/collector/README.md#run-the-check)
-and run
+The checks refuse a stale or changed bundle. The optional **logs** and **capture**
+cases use the same `node_modules/.bin/otelcol-contrib` as the
+[workflow event check](../../workflow-events/collector/README.md#run-the-check).
+Start these two cases separately.
 
 ```sh
-python3 -B examples/native-module/archive/exercise.py --collector "$tools/otelcol-contrib"
+python3 -B examples/native-module/archive/exercise.py
 ```
 
-Omit `--collector` if the executable is on PATH.
 The test builds the example independently and connects
 its standard streams to a fixed loopback bridge in the temporary package.
 Each case runs the [shared plan and test cycle](../../artifacts/README.md)

@@ -27,6 +27,13 @@ SIGNALS = ("logs", "traces", "metrics")
 MODES = ("large", "small", "logs", "document", "off", "revoke", "interrupt", "partial")
 
 
+def installed_collector(parser):
+    binary = ROOT / "node_modules/.bin/otelcol-contrib"
+    if shutil.which(str(binary)) is None:
+        parser.error("Collector Contrib is missing. Run pnpm install --frozen-lockfile")
+    return binary
+
+
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
@@ -149,15 +156,11 @@ def exercise(exe, binary, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--collector", default="otelcol-contrib", help="Collector Contrib executable")
     parser.add_argument("--build", action="store_true", help="rebuild the ad-hoc Dev bundle first")
     args = parser.parse_args()
-    path = shutil.which(args.collector)
-    if path is None:
-        parser.error("Install otelcol-contrib or supply --collector")
+    binary = installed_collector(parser)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, launcher.stop)
-    binary = Path(path).resolve()
     with tempfile.TemporaryDirectory(prefix="bruk-collector-") as td:
         root = Path(td).resolve()
         exe = launcher.snapshot(root / launcher.BUNDLE.name, args.build)

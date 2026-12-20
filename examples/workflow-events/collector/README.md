@@ -1,27 +1,24 @@
 # Verify workflow events with a local Collector
 
 Run this from the repository root on macOS with the [Bruk build prerequisites](../../../README.md),
-Python 3.9+ with SQLite 3.30+, and OpenTelemetry Collector Contrib. No hosted
-account, Git remote, real agent, cloud credentials or audit enrollment is needed.
+Python 3.9+ and the [SQLite CLI](../queries/README.md). No hosted account, Git
+remote, real agent, cloud credentials or audit enrollment is needed.
 
 ## Run the check
 
-The following commands install the tested Apple silicon binary in a temporary
-directory. For another architecture, obtain the matching archive and checksum
-from the [upstream release](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.138.0).
+The workspace pins OpenTelemetry Collector Contrib 0.138.0. The frozen pnpm
+install verifies the archive for your platform and supplies
+`node_modules/.bin/otelcol-contrib` for both this check and the
+[Archive example](../../native-module/archive/README.md). Installation starts
+no services. Run the check explicitly to start a temporary Collector.
 
 ```sh
-set -e
-tools=$(mktemp -d)
-archive=otelcol-contrib_0.138.0_darwin_arm64.tar.gz
-curl -fsSL "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.138.0/$archive" -o "$tools/$archive"
-echo "7aa1270c6c8914f87d7e93499f10fd360ef583f2164e0a49f270171b16bb274c  $tools/$archive" | shasum -a 256 --check
-tar -xzf "$tools/$archive" -C "$tools" otelcol-contrib
-python3 -B examples/workflow-events/collector/verify.py --collector "$tools/otelcol-contrib" --build
+pnpm install --frozen-lockfile
+python3 -B examples/workflow-events/collector/verify.py --build
 ```
 
-Omit `--build` to reuse a current, verified Bruk Dev package. Omit `--collector`
-if `otelcol-contrib` is on PATH. The build uses ad hoc signing. The test copies the
+Omit `--build` to reuse a current, verified Bruk Dev package.
+The build uses ad hoc signing. The test copies the
 Dev image to a temporary directory, starts a fresh headless desktop with an
 isolated home for every case, and accepts only the embedded examples. It starts
 the Collector on an ephemeral IPv4 loopback port with separate OTLP JSON file
@@ -32,7 +29,7 @@ The script checks real payloads and a separately approved in-memory exporter
 module's callbacks. It removes each home and capture directory before running the
 [SQLite examples](../queries/README.md) on received batches in memory. A successful
 run prints 51 development attempts across three complete captures and six timing
-groups for `tests.baseline`. Delete the temporary tools directory when done.
+groups for `tests.baseline`.
 
 ## Cases and expected observations
 
