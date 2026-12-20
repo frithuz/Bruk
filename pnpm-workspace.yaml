@@ -69,6 +69,8 @@ pipelines:
     - test:scripts:rust
   manual:
     - test:manual
+  verifier:
+    - release:verifier
 
 minimumReleaseAgeExclude:
     - xstate@6.0.0-beta.13

@@ -123,6 +123,55 @@ fn reference_and_integrity_failures_never_print_a_report() {
 }
 
 #[test]
+fn missing_linked_and_unexpected_files_are_rejected() {
+    let fixture = Fixture::new();
+    let folder = fixture.0.path().join(FOLDER);
+    let name = format!("{VERSION}.bin");
+    let file = folder.join(&name);
+    let outside = fixture.0.path().join("outside");
+    fs::rename(&file, &outside).unwrap();
+    assert_eq!(
+        fixture.run(&[FOLDER], 1).stderr_text(),
+        format!("Verification failed. missing or unreadable {name}\n")
+    );
+    std::os::unix::fs::symlink(&outside, &file).unwrap();
+    assert_eq!(
+        fixture.run(&[FOLDER], 1).stderr_text(),
+        "Verification failed. package contains a link or non-regular file\n"
+    );
+    fs::remove_file(&file).unwrap();
+    fs::rename(outside, file).unwrap();
+    fs::write(folder.join("unexpected"), []).unwrap();
+    assert_eq!(
+        fixture.run(&[FOLDER], 1).stderr_text(),
+        "Verification failed. unexpected file in package\n"
+    );
+}
+
+#[test]
+fn interrupted_and_modified_manifests_are_rejected() {
+    let fixture = Fixture::new();
+    let folder = fixture.0.path().join(FOLDER);
+    let incomplete = folder.join("INCOMPLETE");
+    fs::write(&incomplete, []).unwrap();
+    let message = "Verification failed. incomplete package\n";
+    assert_eq!(fixture.run(&[FOLDER], 1).stderr_text(), message);
+    fs::remove_file(incomplete).unwrap();
+    let manifest = folder.join("manifest.jsonl");
+    fs::write(
+        &manifest,
+        format!(" {}", fs::read_to_string(&manifest).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.run(&[FOLDER], 1).stderr_text(),
+        "Verification failed. manifest digest mismatch\n"
+    );
+    fs::remove_file(folder.join("COMPLETE")).unwrap();
+    assert_eq!(fixture.run(&[FOLDER], 1).stderr_text(), message);
+}
+
+#[test]
 fn unsupported_invocations_fail_with_usage() {
     let fixture = Fixture::new();
     let help = fixture.run(&["--help"], 0).stdout;

@@ -68,7 +68,7 @@ including the initial `v`.
 | Linux on x86-64 | `bruk-verify-v1.2.3-linux-x86_64` |
 | Linux on ARM64 | `bruk-verify-v1.2.3-linux-arm64` |
 
-Transfer both files to a separate, trusted tools folder on the offline computer.
+Transfer both files to a separate, trusted tools folder on the receiving computer.
 Keep their original names. From that tools folder, check the downloaded program.
 For example, on macOS run
 
@@ -80,10 +80,16 @@ shasum -a 256 -c "$tool.sha256"
 On Linux, set `tool` to the Linux filename and run `sha256sum -c "$tool.sha256"`.
 Proceed only if the check reports `OK` for that exact filename. This checks
 the transfer. Anyone who can replace both files can supply a matching
-checksum. Stay in the tools folder and run
+checksum. Stay in the tools folder and make the verified file executable.
 
 ```sh
 chmod u+x "$tool"
+```
+
+On a Mac, run `./"$tool" --help` on that Mac **before disconnecting** so
+macOS can retrieve the notarization ticket. Once offline, check the export.
+
+```sh
 ./"$tool" "/path/to/bruk-artifacts-example"
 ```
 

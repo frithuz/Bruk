@@ -34,6 +34,7 @@
     "lint:licenses": "cargo deny --frozen check licenses",
     "zizmor": "zizmor --strict-collection --persona=auditor -- .",
     "release:preview": "bash scripts/release-preview.sh",
+    "release:verifier": "bash scripts/stage-verifier.sh",
     "macos:setup-dev-cert": "bash scripts/setup-dev-cert.sh",
     "db:path": "bash scripts/db-path.sh",
     "workflow:graph": "node scripts/xstate-graph.mjs",

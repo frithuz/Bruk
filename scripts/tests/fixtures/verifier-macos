@@ -1,0 +1,98 @@
+#!/bin/bash
+# Synthetic build and Apple signing tools for verifier-macos.bats. Never
+# access a real keychain, network or certificate.
+set -euo pipefail
+
+step() {
+  echo "$1" >> "$CALLS"
+  if [[ "${FAIL:-}" == "$1" ]]; then exit 17; fi
+}
+
+case "${0##*/}" in
+  uname)
+    case "$1" in
+      -s) echo Darwin ;;
+      -m) echo arm64 ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  cargo)
+    case "$1" in
+      build)
+        step build
+        [[ "$*" == "build --locked --offline --release --target aarch64-apple-darwin -p factory-verify --bin bruk-verify --message-format=json-render-diagnostics" ]]
+        mkdir -p "custom target"
+        printf 'raw' > "custom target/bruk-verify"
+        chmod +x "custom target/bruk-verify"
+        jq -cn --arg exe "$PWD/custom target/bruk-verify" \
+          '{reason:"compiler-artifact",target:{name:"bruk-verify"},executable:$exe}'
+        echo '{"reason":"build-finished","success":true}'
+        ;;
+      test)
+        step tests
+        [[ "$*" == "test --locked --offline -p factory-verify --test command -- --test-threads=1" ]]
+        [[ "$BRUK_VERIFY_BIN" == */"$NAME" && -x "$BRUK_VERIFY_BIN" ]]
+        [[ "$(cat "$BRUK_VERIFY_BIN")" == "raw-stripped-signed" ]]
+        case "${FAIL:-}" in
+          change) printf 'changed' >> "$BRUK_VERIFY_BIN" ;;
+          late-binary) echo prior > "$VERIFIER_DIST/$NAME" ;;
+          late-directory) mkdir "$VERIFIER_DIST/$NAME.sha256" ;;
+        esac
+        ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  lipo)
+    step arch
+    [[ "$1" == -archs && "$2" == */"$NAME" ]]
+    echo "${ARCHS:-arm64}"
+    ;;
+  otool)
+    step links
+    echo "$2:"
+    echo "  ${LIB:-/usr/lib/libSystem.B.dylib} (version)"
+    ;;
+  xcrun)
+    case "$1" in
+      strip)
+        step strip
+        [[ "$2" == -S && "$3" == */"$NAME" ]]
+        printf '%s' -stripped >> "$3"
+        ;;
+      notarytool)
+        step submit
+        [[ "$2" == submit && "$3" == */notary.zip && "$4" == --key && "$5" == "$RUNNER_TEMP/AuthKey.p8" ]]
+        [[ "${*:6}" == "--key-id $API_KEY_ID --issuer $API_ISSUER_ID --wait --timeout 20m --output-format json" ]]
+        [[ "$(unzip -Z1 "$3")" == "$NAME" && "$(unzip -p "$3" "$NAME")" == "raw-stripped-signed" ]]
+        case "${FAIL:-}" in
+          reject) echo '{"id":"123","status":"Invalid"}' ;;
+          no-id) echo '{"status":"Accepted"}' ;;
+          malformed) echo 'no result' ;;
+          *) echo '{"id":"123","status":"Accepted"}' ;;
+        esac
+        ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  codesign)
+    binary="${!#}"
+    [[ "$binary" == */"$NAME" ]]
+    requirement="-R=identifier \"dev.frithuz.bruk.verify\" and ($CODE_REQUIREMENT)"
+    if [[ "$1" == --force ]]; then
+      step sign
+      [[ "$2 $3 $4 $5 $6" == "--options runtime --timestamp --identifier dev.frithuz.bruk.verify" ]]
+      [[ "$7" == --sign && "$8" == "$SIGNING_IDENTITY" && "$9" == --keychain && "${10}" == "$RUNNER_TEMP/signing.keychain-db" ]]
+      printf '%s' -signed >> "$binary"
+    else
+      [[ "$1 $2 $3" == "--verify --strict --verbose=2" ]]
+      if [[ "$4" == --check-notarization ]]; then
+        step ticket
+        [[ "$5" == "$requirement and notarized" ]]
+      else
+        step identity
+        [[ "$4" == "$requirement" ]]
+      fi
+    fi
+    ;;
+  *) exit 2 ;;
+esac
