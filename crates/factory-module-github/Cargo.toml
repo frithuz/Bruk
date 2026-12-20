@@ -9,7 +9,7 @@ description = "Bruk's GitHub module: a repository's issues and pull requests as 
 doctest = false
 
 # A module crate: it depends on factory-module-api alone, as a module from outside Bruk would
-# (scripts/check-module-boundaries.py checks this).
+# (`pnpm lint:modules` checks this).
 [dependencies]
 chrono.workspace = true
 factory-module-api.workspace = true

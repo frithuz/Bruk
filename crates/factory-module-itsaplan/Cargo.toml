@@ -9,7 +9,7 @@ description = "Bruk's It's a Plan module: an It's a Plan project's issues as a p
 doctest = false
 
 # A module crate: it depends on factory-module-api alone, as a module from outside Bruk would
-# (scripts/check-module-boundaries.py checks this).
+# (`pnpm lint:modules` checks this).
 [dependencies]
 factory-module-api.workspace = true
 serde.workspace = true

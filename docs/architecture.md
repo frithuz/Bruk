@@ -382,9 +382,9 @@ event from the moment the app starts ([Building](building.md#tests)).
   and journals, storage commits journals, and the store reads them for startup and recovery.
   Those dependencies still carry runtime changes through the store to its views.
 - `factory-module-api` depends on no other `factory-*` crate.
-- `factory-acp` and the module crates (`factory-module-*`) depend only on `factory-module-api` (and
-  `factory-acp`), as a module from outside Bruk would.
-- `scripts/check-module-boundaries.py` enforces the module dependency rules in CI.
+- Among Bruk crates, `factory-acp` and `factory-module-protocol` can depend only on the API.
+  The SDK can use the API and protocol. Built-in modules can use the API and `factory-acp`.
+  CI enforces these boundaries with `pnpm lint:modules` across all targets and dependency kinds.
 
 ## Data
 

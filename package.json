@@ -23,7 +23,7 @@
     "fmt:check": "cargo fmt --all -- --check",
     "lint": "cargo clippy --workspace --all-targets -- -D warnings",
     "lint:fix": "bash scripts/lint-fix.sh",
-    "lint:modules": "python3 scripts/check-module-boundaries.py",
+    "lint:modules": "bash scripts/check-module-boundaries.sh",
     "module:check": "node scripts/module-conformance.mjs",
     "lint:protocol": "node scripts/check-module-protocol.mjs",
     "lint:commits": "bash scripts/lint-commit-trailers.sh",

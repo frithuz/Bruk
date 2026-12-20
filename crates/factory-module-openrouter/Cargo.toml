@@ -9,7 +9,7 @@ description = "Bruk's OpenRouter module: one prompt to a model as a workflow ste
 doctest = false
 
 # A module crate: it depends on factory-module-api alone, as a module from outside Bruk would
-# (scripts/check-module-boundaries.py checks this).
+# (`pnpm lint:modules` checks this).
 [dependencies]
 factory-module-api.workspace = true
 serde_json.workspace = true

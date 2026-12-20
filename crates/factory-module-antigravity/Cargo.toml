@@ -9,7 +9,7 @@ description = "Bruk's Antigravity provider runs Google's CLI over ACP with a pri
 doctest = false
 
 # A module crate: it depends on factory-module-api and the shared ACP library alone, as a module
-# from outside Bruk would (scripts/check-module-boundaries.py checks this).
+# from outside Bruk would (`pnpm lint:modules` checks this).
 [dependencies]
 factory-acp.workspace = true
 factory-module-api.workspace = true
