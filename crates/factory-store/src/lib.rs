@@ -188,6 +188,7 @@ pub use module_pages::{
     install_module_package, load_modules_page, modules_page, pickable_secrets,
     remove_failed_package, rescan_native_modules, restart_module, run_module_setting_action,
     select_module, set_module_enabled, set_module_setting, uninstall_module_package,
+    with_module_packages,
 };
 pub use module_picker::choose_module_package;
 pub use module_views::{

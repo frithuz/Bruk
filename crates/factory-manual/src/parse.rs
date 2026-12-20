@@ -2,9 +2,9 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 #[derive(Debug)]
-pub struct Heading {
-    pub text: String,
-    pub id: String,
+pub struct Heading<T = String> {
+    pub text: T,
+    pub id: T,
     pub attribute: Option<Range<usize>>,
     pub level: u8,
     pub own: Range<usize>,

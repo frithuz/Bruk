@@ -18,11 +18,13 @@ use crate::BUILTIN_MODULE_IDS;
 mod access;
 mod copy;
 mod install;
+mod manual;
 #[cfg(test)]
 mod tests;
 mod themes;
 
 pub use access::{AccessError, ExternalState, PackageReview};
+pub use manual::manual_catalog;
 pub use themes::parse_theme_config;
 
 /// Under the active profile's `modules` directory, alongside per-module writable storage.

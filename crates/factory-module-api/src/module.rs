@@ -39,6 +39,13 @@ use crate::{
 pub trait Module: Send + Sync {
     fn manifest(&self) -> ModuleManifest;
 
+    /// Embedded Markdown for a built-in module's declared manual page.
+    /// Like the manifest, this must work before init and without I/O.
+    /// For standalone modules Bruk reads the files from the package itself.
+    fn manual_markdown(&self, _path: &str) -> Option<&'static str> {
+        None
+    }
+
     /// Since API 0.11. Must match the reviewed secret provider declaration.
     fn secret_provider(&self) -> Option<Arc<dyn crate::secret_provider::SecretProvider>> {
         None

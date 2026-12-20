@@ -233,7 +233,7 @@ fn selected_title(app: &App) -> Option<String> {
 }
 
 fn selected_topic(app: &App, id: &str) -> bool {
-    selected_title(app).as_deref() == Some(factory_manual::page(id).unwrap().title)
+    selected_title(app).as_deref() == Some(factory_manual::page(id).unwrap().title.as_str())
 }
 
 fn reader(tmp: &TempDir) -> App {
@@ -257,7 +257,7 @@ fn contents_are_one_tab_stop_and_arrows_select_and_disclose_nested_pages() {
     app.move_to(
         "Contents",
         "down",
-        page.title,
+        page.title.as_str(),
         factory_manual::PAGES.len(),
         selected_title,
     )
@@ -273,14 +273,14 @@ fn contents_are_one_tab_stop_and_arrows_select_and_disclose_nested_pages() {
         app.screen().accessibility_state(projects).unwrap().expanded,
         Some(true)
     );
-    assert!(selected_topic(&app, page.id));
+    assert!(selected_topic(&app, &page.id));
     app.press_key("right").unwrap();
     let first = page.children().next().unwrap();
-    assert!(selected_topic(&app, first.id));
+    assert!(selected_topic(&app, &first.id));
     Layout::of(app.screen())
         .assert_inside(&format!("id:docs-topic-{}", first.id), "id:docs-contents");
     app.press_key("left").unwrap();
-    assert!(selected_topic(&app, page.id));
+    assert!(selected_topic(&app, &page.id));
     assert_eq!(
         app.screen().accessibility_state(projects).unwrap().expanded,
         Some(true)
@@ -316,7 +316,7 @@ fn contents_reach_every_page_once_and_indexes_open_separately() {
     });
     let expected: Vec<_> = std::iter::once(index)
         .chain(topics)
-        .map(|p| p.title)
+        .map(|p| p.title.as_str())
         .collect();
     let tree = app
         .screen()
@@ -342,7 +342,7 @@ fn contents_reach_every_page_once_and_indexes_open_separately() {
             px(200. + 40. * factory_manual::PAGES.len() as f32),
         ),
     );
-    for p in factory_manual::PAGES {
+    for p in factory_manual::PAGES.iter() {
         if p.parent.is_some() && p.children().next().is_some() {
             app.press(&format!("id:docs-toggle-{}", p.id)).unwrap();
         }
@@ -352,7 +352,10 @@ fn contents_reach_every_page_once_and_indexes_open_separately() {
         .iter()
         .filter_map(|n| n.test_id.as_deref()?.strip_prefix("docs-topic-"))
         .collect();
-    let mut expected: Vec<_> = factory_manual::PAGES.iter().map(|p| p.id).collect();
+    let mut expected: Vec<_> = factory_manual::PAGES
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect();
     actual.sort();
     expected.sort();
     assert_eq!(actual, expected);
@@ -621,7 +624,7 @@ fn check_destination(app: &mut App, uri: &str) -> &'static factory_manual::Page 
     };
     if let Some(h) = heading {
         let article = Layout::of(app.screen()).edges("id:docs-article");
-        let top = heading_top(app, h.id);
+        let top = heading_top(app, &h.id);
         assert!(
             (article.top..article.bottom).contains(&top),
             "{uri} at {top}"
@@ -632,9 +635,107 @@ fn check_destination(app: &mut App, uri: &str) -> &'static factory_manual::Page 
 
 fn check_reference(app: &mut App, uri: &str) {
     let page = check_destination(app, uri);
-    assert!(selected_topic(app, page.id));
+    assert!(selected_topic(app, &page.id));
     Layout::of(app.screen())
         .assert_inside(&format!("id:docs-topic-{}", page.id), "id:docs-contents");
+}
+
+#[cfg(unix)]
+#[cfg(unix)]
+#[test]
+fn installed_guides_share_search_references_and_history_with_the_manual() {
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let tmp = TempDir::new().unwrap();
+    let package = tmp.path().join("modules/external/acme.notes");
+    fs::create_dir_all(&package).unwrap();
+    let run = package.join("run");
+    fs::write(&run, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        package.join("module.json"),
+        json!({
+            "entrypoint":"run",
+            "protocol":{"major":1, "minor":0},
+            "features":[], "required_features":[],
+            "manifest":{
+                "id":"acme.notes","name":"Field Notes","version":"1.0.0",
+                "api_version":factory_module_api::API_VERSION, "capabilities":[],
+                "contributions":{"manual":{"pages":[
+                    {"id":"start","path":"start.md"},
+                    {"id":"setup","path":"setup.md"}
+                ]}}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        package.join("start.md"),
+        "# First steps\n\n[Configure](setup.md#token)\n",
+    )
+    .unwrap();
+    fs::write(package.join("setup.md"), "# Configure notes\n\n## Token\n\nEnter a quillstone key.\n\n[Manual](bruk://manual/index)\n").unwrap();
+
+    let mut app = start_with_db(tmp.path().join("manual.db"));
+    wait_for_event(&mut app, |event| {
+        matches!(event, AppEvent::ModuleHostStarted)
+    });
+    // Isolated profiles skip the automatic scan on launch.
+    const ROW: &str = "id:prefs-module-row-acme-notes";
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-module-rescan").unwrap();
+    app.wait_for(ROW).unwrap();
+    app.press_window_close("preferences").unwrap();
+    palette(&mut app, "docs", "documentation");
+    app.wait_for("id:docs-heading-using-bruk").unwrap();
+    let uri = "bruk://module-manual/acme.notes/setup#token";
+    app.press("id:docs-topic-module:acme.notes/start").unwrap();
+    app.wait_for("id:docs-heading-first-steps").unwrap();
+    assert!(app.shows("From the Field Notes module"));
+    app.press("id:docs-article >> text:Configure").unwrap();
+    app.wait_for("id:docs-heading-token").unwrap();
+    app.press("id:docs-copy").unwrap();
+    assert_eq!(app.screen().clipboard(), Some(uri));
+    app.press("id:docs-article >> text:Manual").unwrap();
+    app.wait_for("id:docs-heading-using-bruk").unwrap();
+    app.press("id:docs-back").unwrap();
+    app.wait_for("id:docs-heading-token").unwrap();
+    app.press("id:docs-forward").unwrap();
+    app.wait_for("id:docs-heading-using-bruk").unwrap();
+    query(&mut app, "quillstone");
+    app.wait_for("id:docs-hit-module:acme.notes/setup#token")
+        .unwrap();
+    assert!(app.shows("Configure notes · Field Notes"));
+    app.press_key("enter").unwrap();
+    app.wait_for("id:docs-heading-token").unwrap();
+    app.press("id:docs-clear").unwrap();
+    paste_reference(&mut app, uri);
+    app.press("id:docs-copy").unwrap();
+    assert_eq!(app.screen().clipboard(), Some(uri));
+
+    // Reopening a window keeps its history. A rescan must invalidate the
+    // article as well as old search results.
+    app.press_window_close("documentation").unwrap();
+    fs::remove_dir_all(package).unwrap();
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-module-rescan").unwrap();
+    app.wait_for_gone(ROW, std::time::Duration::from_secs(5))
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    palette(&mut app, "docs", "documentation");
+    app.wait_for("id:docs-unavailable").unwrap();
+    app.press("id:docs-return").unwrap();
+    app.wait_for("id:docs-heading-using-bruk").unwrap();
+    app.press("id:docs-back").unwrap();
+    app.wait_for("id:docs-unavailable").unwrap();
+    query(&mut app, "quillstone");
+    app.wait_for("text:/No matches/").unwrap();
 }
 
 #[test]
@@ -736,13 +837,13 @@ fn help_shortcuts_reuse_the_reader_and_preserve_search_and_history() {
 fn installed_manual_opens_each_public_page_and_every_repeated_heading() {
     let tmp = TempDir::new().unwrap();
     let mut app = reader(&tmp);
-    for p in factory_manual::PAGES {
+    for p in factory_manual::PAGES.iter() {
         assert_eq!(
             std::fs::read_to_string(format!("../../man/{}", p.source)).unwrap(),
             p.markdown
         );
-        paste_reference(&mut app, p.uri);
-        assert!(selected_topic(&app, p.id));
+        paste_reference(&mut app, &p.uri);
+        assert!(selected_topic(&app, &p.id));
         let nodes = app.screen().layout_nodes();
         let groups = nodes
             .iter()
@@ -750,14 +851,14 @@ fn installed_manual_opens_each_public_page_and_every_repeated_heading() {
             .collect::<Vec<_>>();
         assert_eq!(
             groups,
-            p.headings.iter().map(|h| h.id).collect::<Vec<_>>(),
+            p.headings.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
             "{}",
             p.id
         );
         let mut titles = std::collections::HashSet::new();
-        for h in p.headings {
-            if !titles.insert(h.text) {
-                let uri = p.reference(Some(h.id)).unwrap();
+        for h in &p.headings {
+            if !titles.insert(&h.text) {
+                let uri = p.reference(Some(&h.id)).unwrap();
                 paste_reference(&mut app, &uri);
                 check_reference(&mut app, &uri);
             }

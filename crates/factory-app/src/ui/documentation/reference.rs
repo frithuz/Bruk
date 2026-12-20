@@ -1,4 +1,4 @@
-use factory_manual::{Link, citation, page};
+use factory_manual::Link;
 use factory_ui_common::controls::button;
 use nsh_core::{
     element::{ClipboardWrite, set_clipboard_text, set_timeout},
@@ -24,11 +24,12 @@ pub(super) fn is_address(value: &str) -> bool {
         })
 }
 
+/// A bundled or module guide reference, as Copy Reference writes it.
 pub(super) fn resolve(value: &str) -> Option<Location> {
-    match citation(value.trim())? {
+    match super::guides::catalog().citation(value.trim())? {
         Link::Manual(p, h) => Some(Location {
-            page: p.id,
-            section: h.map(|h| h.id),
+            page: p.id.clone(),
+            section: h.map(|h| h.id.clone()),
         }),
         _ => None,
     }
@@ -41,7 +42,10 @@ pub(super) fn copy_button(target: Memo<Location>) -> impl IntoElement {
         .accessibility_label("Copy Reference")
         .on_press(move || {
             let target = target.get_untracked();
-            let Some(uri) = page(target.page).and_then(|p| p.reference(target.section)) else {
+            let Some(uri) = super::guides::catalog()
+                .page(&target.page)
+                .and_then(|p| p.reference(target.section.as_deref()))
+            else {
                 return;
             };
             let write = set_clipboard_text(uri);

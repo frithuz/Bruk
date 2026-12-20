@@ -2,6 +2,8 @@
 //! headless example, desktop executable or sandboxed package and its version.
 mod checkout;
 mod client;
+#[cfg(unix)]
+mod guides;
 mod installation;
 mod manual;
 mod validation;

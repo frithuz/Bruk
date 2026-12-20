@@ -45,10 +45,10 @@ impl Example {
 }
 static EXAMPLES: LazyLock<Vec<Example>> = LazyLock::new(|| {
     let mut all = vec![];
-    for p in factory_manual::PAGES {
-        for (lang, range) in p.fences {
+    for p in factory_manual::PAGES.iter() {
+        for (lang, range) in &p.fences {
             let yaml = &p.markdown[range.clone()];
-            if *lang != "yaml" || !yaml.starts_with("id: ") || !yaml.contains("\nstates:") {
+            if lang != "yaml" || !yaml.starts_with("id: ") || !yaml.contains("\nstates:") {
                 continue;
             }
             let doc = Document::parse(yaml).expect("valid manual example");
@@ -56,7 +56,7 @@ static EXAMPLES: LazyLock<Vec<Example>> = LazyLock::new(|| {
             all.push(Example {
                 id: format!("manual/{}/{}", p.id, doc.id()),
                 kind: "manual",
-                topic: h.text.into(),
+                topic: h.text.clone(),
                 source: json!({"page_id": p.id, "section_id": h.id, "uri": p.uri}),
                 doc,
             });

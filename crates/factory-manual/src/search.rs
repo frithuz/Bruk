@@ -1,36 +1,56 @@
 use super::{Heading, PAGES, Page};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-struct Entry {
-    page: &'static Page,
-    heading: &'static Heading,
-    title: String,
+pub(crate) struct Entry {
+    page: usize,
+    heading: usize,
+    title: Arc<str>,
     label: String,
     body: String,
 }
-static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
-    PAGES
-        .iter()
-        .flat_map(|page| {
-            page.headings.iter().map(move |h| Entry {
-                page,
-                heading: h,
-                title: page.title.to_lowercase(),
-                label: h.text.to_lowercase(),
-                body: page.display_markdown(h).to_lowercase(),
-            })
-        })
-        .collect()
-});
 
-pub struct Hit {
-    pub page: &'static Page,
-    pub heading: &'static Heading,
+/// One entry per heading, in directory order.
+pub(crate) fn entries((index, page): (usize, &Page)) -> impl Iterator<Item = Entry> {
+    let title: Arc<str> = page.title.to_lowercase().into();
+    page.headings
+        .iter()
+        .enumerate()
+        .map(move |(heading, h)| Entry {
+            page: index,
+            heading,
+            title: title.clone(),
+            label: h.text.to_lowercase(),
+            body: page.display_markdown(h).to_lowercase(),
+        })
+}
+
+pub(crate) static INDEX: LazyLock<Vec<Entry>> =
+    LazyLock::new(|| PAGES.iter().enumerate().flat_map(entries).collect());
+
+pub(crate) fn indexed<'a>(
+    pages: &'a [Page],
+    index: &'a [Entry],
+) -> impl Iterator<Item = (&'a Page, &'a Entry)> {
+    index.iter().map(|entry| (&pages[entry.page], entry))
+}
+
+pub struct Hit<'a> {
+    pub page: &'a Page,
+    pub heading: &'a Heading,
     pub excerpt: String,
 }
 
+/// Search the bundled manual. Use [`crate::Catalog::search`] to include module guides.
+pub fn search(query: &str, limit: usize) -> Vec<Hit<'static>> {
+    rank(indexed(&PAGES, &INDEX), query, limit)
+}
+
 /// Rank each passage once, leaving equal scores in directory order.
-pub fn search(query: &str, limit: usize) -> Vec<Hit> {
+pub(crate) fn rank<'a>(
+    index: impl Iterator<Item = (&'a Page, &'a Entry)>,
+    query: &str,
+    limit: usize,
+) -> Vec<Hit<'a>> {
     let query = query.to_lowercase();
     let terms: Vec<_> = query
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
@@ -42,7 +62,8 @@ pub fn search(query: &str, limit: usize) -> Vec<Hit> {
         })
         .collect();
     let mut hits = Vec::new();
-    for entry in INDEX.iter() {
+    for (page, entry) in index {
+        let heading = &page.headings[entry.heading];
         let mut score = 0;
         let mut offset = None;
         for word in &terms {
@@ -52,7 +73,7 @@ pub fn search(query: &str, limit: usize) -> Vec<Hit> {
                 .unwrap_or(word);
             if entry.label.contains(stem) {
                 score += 12;
-            } else if entry.heading.level == 1 && entry.title.contains(stem) {
+            } else if heading.level == 1 && entry.title.contains(stem) {
                 score += 8;
             }
             if let Some(i) = entry.body.find(stem) {
@@ -65,18 +86,18 @@ pub fn search(query: &str, limit: usize) -> Vec<Hit> {
             }
         }
         if let Some(i) = offset {
-            hits.push((std::cmp::Reverse(score), entry, i));
+            hits.push((std::cmp::Reverse(score), page, heading, entry, i));
         }
     }
     hits.sort_by_key(|r| r.0);
     hits.into_iter()
         .take(limit)
-        .map(|(_, e, i)| {
-            let source = e.page.display_markdown(e.heading);
+        .map(|(_, page, heading, e, i)| {
+            let source = page.display_markdown(heading);
             let start = e.body[..i].chars().count().saturating_sub(64);
             Hit {
-                page: e.page,
-                heading: e.heading,
+                page,
+                heading,
                 excerpt: source.chars().skip(start).take(200).collect(),
             }
         })
@@ -88,7 +109,7 @@ fn ranked_sections() {
     let ids = |q| {
         search(q, 5)
             .into_iter()
-            .map(|h| h.heading.id)
+            .map(|h| h.heading.id.as_str())
             .collect::<Vec<_>>()
     };
     let retry = ids("How do I retry a failed check?");

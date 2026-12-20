@@ -7,6 +7,7 @@ mod docs;
 mod draft;
 mod examples;
 mod expressions;
+mod guides;
 mod intake;
 mod operations;
 mod projects;
@@ -47,6 +48,9 @@ pub fn run_if_asked(version: impl FnOnce() -> String) -> Option<i32> {
         }
     }
     let saved = app_data.then(factory_storage::storage::inspection::Saved::system);
+    // Installed module guides are part of the manual with no flag. Reading them never
+    // creates the Bruk folder or starts a module.
+    let modules = factory_config::profile::existing_release_modules().ok();
     // Even a panic in a parser must not log an argument or an excerpt.
     std::panic::set_hook(Box::new(|_| eprintln!("Bruk mcp: internal error")));
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -60,7 +64,7 @@ pub fn run_if_asked(version: impl FnOnce() -> String) -> Option<i32> {
         let (input, output) = stdio();
         let transport =
             AsyncRwTransport::new_server(input, output).with_max_line_length(256 * 1024);
-        let Ok(service) = server::Help::new(version(), saved, checkout)
+        let Ok(service) = server::Help::new(version(), saved, checkout, modules)
             .serve(transport)
             .await
         else {

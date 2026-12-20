@@ -135,6 +135,11 @@ pub fn modules_page() -> ModulesPage {
     page_signal().with(|pages| pages.page.clone())
 }
 
+/// Track the package inventory without cloning every module, pane and setting.
+pub fn with_module_packages<T>(read: impl FnOnce(&[PackageStatus]) -> T) -> T {
+    page_signal().with(|state| read(&state.page.packages))
+}
+
 /// Invalidate destination actions on enable, disable or settings changes.
 pub(crate) fn observe_module_changes() {
     page_signal().with(|_| ());

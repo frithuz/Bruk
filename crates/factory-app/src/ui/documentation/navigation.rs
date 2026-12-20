@@ -52,15 +52,18 @@ pub(super) fn navigate(location: Location) {
     });
 }
 
-pub(super) fn follow(source: &'static Page, url: &str) {
-    let notice = match source.resolve(url) {
+pub(super) fn follow(source: &Page, url: &str) {
+    let notice = match super::guides::catalog().resolve(source, url) {
         Link::Manual(page, heading) => {
             return navigate(Location {
-                page: page.id,
-                section: heading.map(|h| h.id),
+                page: page.id.clone(),
+                section: heading.map(|h| h.id.clone()),
             });
         }
         Link::Web | Link::Repository => "This link goes outside the offline manual.",
+        Link::Broken if source.module.is_some() => {
+            "This page or section is unavailable in the installed module."
+        }
         Link::Broken => "This page or section is unavailable in this version of Bruk.",
     };
     state().update(|s| s.notice = Some(notice));

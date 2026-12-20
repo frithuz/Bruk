@@ -32,6 +32,7 @@ Pick the ones your module needs.
 | A destination for approved file versions and manifests | [Artifact exporters](artifact-exporters.md) |
 | A destination for approved traces or metrics | [OpenTelemetry exporters](exporters.md) |
 | A theme in Settings › Appearance | [Color themes](themes.md) |
+| Help pages under Modules in Documentation and bruk-help | [Help pages](manual.md) |
 | A page in Settings › Modules | [Settings panes](settings-panes.md) |
 | Agents, composites, workflows or skills for every project's catalog | [Definitions](definitions.md) |
 | A tracker for issues or pull requests | [Issue sources](issue-sources.md) |

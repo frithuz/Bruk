@@ -277,6 +277,13 @@ impl ModuleManifest {
         self
     }
 
+    /// Adds help to Bruk's manual: one Markdown page, or a landing page and its child pages.
+    #[must_use]
+    pub fn with_manual(mut self, manual: crate::manual::ManualContribution) -> Self {
+        self.contributions.manual = Some(manual);
+        self
+    }
+
     /// Offers a color theme in Settings › Appearance.
     #[must_use]
     pub fn with_theme(mut self, theme: crate::themes::ThemeContribution) -> Self {
@@ -505,6 +512,18 @@ impl ModuleManifest {
                 reason: reason.to_owned(),
             });
         }
+        if let Some((page, reason)) = self
+            .contributions
+            .manual
+            .as_ref()
+            .and_then(crate::manual::ManualContribution::problem)
+        {
+            return Err(ManifestError::InvalidManual {
+                module: self.id.clone(),
+                page,
+                reason,
+            });
+        }
         crate::commands::validate(&self.id, &self.contributions)?;
         crate::views::validate(&self.id, &self.contributions)?;
         Capability::validate_all(&self.id, &self.capabilities)
@@ -573,6 +592,10 @@ pub struct ContributionManifest {
     /// Color themes (`theme`) for Settings › Appearance. Since API 0.10.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub themes: Vec<crate::themes::ThemeContribution>,
+    /// Bundled Markdown help (`manual`) under *Modules* in Help › Documentation, which bruk-help
+    /// also serves. Bruk reads it from the package without launching the module.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual: Option<crate::manual::ManualContribution>,
     /// The module's commands (`command`), which the command palette lists and the
     /// [`CommandHandler`](crate::commands::CommandHandler) that
     /// [`Module::command_handler`](crate::Module::command_handler) returns runs. See
@@ -631,6 +654,7 @@ impl ContributionManifest {
             && self.issue_sources.is_empty()
             && self.step_types.is_empty()
             && self.themes.is_empty()
+            && self.manual.is_none()
             && !self.has_chrome()
             && self.views.is_empty()
             && !self.has_view_places()
@@ -671,6 +695,7 @@ setters!(ContributionManifest {
     with_issue_source(issue_sources): push IssueSourceId;
     with_step_type(step_types): push StepTypeId;
     with_theme(themes): push crate::themes::ThemeContribution;
+    with_manual(manual): some crate::manual::ManualContribution;
     with_command(commands): push CommandContribution;
     with_menu_item(menu_items): push MenuItemContribution;
     with_toolbar_item(toolbar_items): push ToolbarItemContribution;
@@ -692,6 +717,13 @@ pub enum ManifestError {
     InvalidTheme {
         module: ModuleId,
         theme: crate::ThemeId,
+        reason: String,
+    },
+    /// A `manual` contribution the host refuses. `page` is empty when the problem isn't one page's.
+    #[error("module `{module}` manual {reason}")]
+    InvalidManual {
+        module: ModuleId,
+        page: String,
         reason: String,
     },
     #[error("module `{module}` has an invalid artifact exporter declaration")]

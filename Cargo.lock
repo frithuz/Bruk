@@ -1783,6 +1783,7 @@ dependencies = [
  "factory-acp",
  "factory-config",
  "factory-logging",
+ "factory-manual",
  "factory-module-antigravity",
  "factory-module-api",
  "factory-module-claude",

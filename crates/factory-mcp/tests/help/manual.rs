@@ -164,22 +164,22 @@ fn installed_manual() {
     let resources = c.request("resources/list", json!({}));
     assert_eq!(
         column(&resources["resources"], "uri"),
-        PAGES.iter().map(|p| p.uri).collect::<Vec<_>>()
+        PAGES.iter().map(|p| p.uri.as_str()).collect::<Vec<_>>()
     );
-    for page in PAGES {
-        assert_eq!(resource(&c, page.uri), page.markdown, "{}", page.id);
+    for page in PAGES.iter() {
+        assert_eq!(resource(&c, &page.uri), page.markdown, "{}", page.id);
         let expected = page
             .children()
-            .map(|child| ("page".into(), child.id.into()))
+            .map(|child| ("page".into(), child.id.clone()))
             .chain(
                 page.headings
                     .iter()
-                    .map(|h| ("heading".into(), h.id.into())),
+                    .map(|h| ("heading".into(), h.id.clone())),
             )
             .collect::<Vec<_>>();
-        assert_eq!(directory(&c, page.id), expected, "{}", page.id);
-        for heading in page.headings {
-            let part = read(&c, page.id, Some(heading.id));
+        assert_eq!(directory(&c, &page.id), expected, "{}", page.id);
+        for heading in &page.headings {
+            let part = read(&c, &page.id, Some(&heading.id));
             assert_eq!(
                 part,
                 page.markdown[heading.section.clone()],
