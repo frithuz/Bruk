@@ -1,7 +1,7 @@
 # Verify workflow events with a local Collector
 
-Run this from the repository root on macOS with the [Bruk build prerequisites](../../../README.md),
-Python 3.9+ and the [SQLite CLI](../queries/README.md). No hosted account, Git
+Run this from the repository root on macOS with the [Bruk build prerequisites](../../../docs/building.md),
+Bash and the [SQLite CLI](../queries/README.md). No hosted account, Git
 remote, real agent, cloud credentials or audit enrollment is needed.
 
 ## Run the check
@@ -14,22 +14,28 @@ no services. Run the check explicitly to start a temporary Collector.
 
 ```sh
 pnpm install --frozen-lockfile
-python3 -B examples/workflow-events/collector/verify.py --build
+pnpm package
+pnpm workflow:collector
 ```
 
-Omit `--build` to reuse a current, verified Bruk Dev package.
-The build uses ad hoc signing. The test copies the
+Skip `pnpm package` to reuse a current, signed Bruk Dev package. The
+[test](../../../crates/factory-bundle/tests/workflow_events/main.rs) verifies
+the build receipt and copies the
 Dev image to a temporary directory, starts a fresh headless desktop with an
 isolated home for every case, and accepts only the embedded examples. It starts
 the Collector on an ephemeral IPv4 loopback port with separate OTLP JSON file
-exporters for Logs, traces and metrics. See [verify.py](verify.py) for the full
-configuration. Internal Collector metrics are off.
+exporters for Logs, traces and metrics. The
+[Collector configuration](../../../crates/factory-test-support/src/collector.rs)
+disables internal Collector metrics.
 
-The script checks real payloads and a separately approved in-memory exporter
-module's callbacks. It removes each home and capture directory before running the
-[SQLite examples](../queries/README.md) on received batches in memory. A successful
-run prints 51 development attempts across three complete captures and six timing
-groups for `tests.baseline`.
+The [receiver checks](../../../crates/factory-bundle/tests/workflow_events/raw.rs)
+compare real payloads with a separately approved in-memory exporter module's
+callbacks. The test removes each home and Collector directory before passing
+the captured batches to [run.sh](../queries/run.sh) in temporary JSON Lines
+files. Each invocation opens a fresh in-memory SQLite database. A successful
+run prints 51 development attempts across three complete captures and six
+timing groups for `tests.baseline`. Failures name the scenario and failed
+check. Control-C stops the processes and removes temporary data.
 
 ## Cases and expected observations
 
@@ -42,7 +48,8 @@ groups for `tests.baseline`.
   Timing falls back to the observed Log duration. Costs stay unknown.
 - **document** checks citations with no files produced. Absent references lead to
   revision and `publishing.quality_checked` with boolean `passed = false`.
-  An ordinary agent reply reaches both trace recipients. The scripted agent
+  An ordinary agent reply reaches both trace recipients on the prompt and
+  turn spans. The scripted agent
   confirms it received the synthetic credential marker. The development run
   checks the private gate answer for its review note. Both markers, the
   declared plan replies, the findings and the test bytes must stay private.
@@ -79,7 +86,8 @@ Each of the six answers follows from the scripted turns and the chosen routes.
 | Rework | One coverage omission reopens slice two. The failed check adds one retry. |
 | Plan comparisons | Two matches and one deviation. The first pass on slice two omits the separator criterion. |
 
-[checks.py](checks.py) also replays Log and span batches, then separately removes
+The [report checks](../../../crates/factory-bundle/tests/workflow_events/reports.rs)
+also replay Log and span batches, then separately remove
 observations to verify coverage labels. Delta metrics are never replayed. Measured
 elapsed times vary. Synthetic hardware labels on one computer test grouping and
 cannot establish a performance advantage. The comparisons are scripted workflow
@@ -87,7 +95,7 @@ assertions. A changed answer or digest alone cannot establish test edits or drif
 
 ## Troubleshooting and schema changes
 
-- For a stale package, rebuild from this checkout. For a Collector startup failure,
+- For a stale package, rerun `pnpm package` from this checkout. For a Collector startup failure,
   check the architecture, OTLP HTTP receiver and JSON file exporter support.
   For a memory mismatch retry on a quiet host.
 - For missing data, check [the capture and destination grants](../../../man/workflows/events.md#choose-a-recipient-and-review-its-fields)

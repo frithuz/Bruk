@@ -51,6 +51,8 @@
     "macos:setup-dev-cert": "bash scripts/setup-dev-cert.sh",
     "db:path": "bash scripts/db-path.sh",
     "workflow:graph": "node scripts/xstate-graph.mjs",
+    "workflow:collector": "pnpm pipeline workflow-collector --full --offline --no-cache --ignore-scripts --workspace-concurrency 1",
+    "test:workflow:collector": "cargo test --offline --locked -p factory-bundle --test workflow_events -- --ignored --exact packaged_workflow_events --nocapture --test-threads=1",
     "clean": "cargo clean && rm -rf .nsh"
   },
   "devDependencies": {

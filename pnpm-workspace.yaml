@@ -85,6 +85,8 @@ pipelines:
     - test:archive:packaged
   archive-collector:
     - test:archive:collector
+  workflow-collector:
+    - test:workflow:collector
   verifier:
     - release:verifier
   telemetry:
