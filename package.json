@@ -1,6 +1,13 @@
 {
   "private": true,
   "packageManager": "pnpm@12.29.0",
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "24.24.0",
+      "onFail": "download"
+    }
+  },
   "scripts": {
     "postinstall": "sh etc/git/install.sh",
     "dev": "bash scripts/run-signed-dev.sh",

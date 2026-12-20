@@ -1,5 +1,5 @@
 name: Set up Rust and sccache
-description: Install the pinned pnpm, then the Rust toolchain, crates and tools it pins (cargo-nextest, sccache, git-cliff, jq, nsh and zizmor) from a cache of pnpm's store, and configure pnpr sccache WebDAV caching.
+description: Install the pinned pnpm, then Node.js, the Rust toolchain, crates and tools from pnpm's cached store, and configure pnpr sccache WebDAV caching.
 
 inputs:
   pnpr-token:
@@ -25,8 +25,8 @@ runs:
     - name: Install pnpm
       uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
       with:
-        # The version comes from packageManager in package.json. The repository needs no
-        # JavaScript runtime, and the install runs below, after the store is restored.
+        # packageManager pins pnpm. The install below downloads the Node.js
+        # runtime pinned by devEngines.runtime after restoring the store.
         node-version-file: "false"
         install: "false"
 
@@ -51,7 +51,7 @@ runs:
         path: ${{ steps.store.outputs.path }}
         key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml', 'rust-toolchain.toml') }}
 
-    - name: Install the Rust toolchain, crates and tools
+    - name: Install Node.js, the Rust toolchain, crates and tools
       shell: bash
       run: |
         # pnpm installs the toolchain rust-toolchain.toml names, the crates Cargo.lock locks and
@@ -59,9 +59,8 @@ runs:
         # The postinstall script configures Git hooks for local development.
         pnpm install --frozen-lockfile --ignore-scripts
 
-        # Later steps run pnpm's copies rather than the runner's rustup: cargo, rustc, rustfmt
-        # and clippy from the toolchain pnpm links into .pnpm/rust, and cargo-nextest, sccache,
-        # git-cliff, jq, nsh and zizmor from node_modules/.bin.
+        # Later steps and their subprocesses find pnpm's Rust toolchain in
+        # .pnpm/rust/bin and Node.js and the other tools in node_modules/.bin.
         {
           echo "${GITHUB_WORKSPACE}/.pnpm/rust/bin"
           echo "${GITHUB_WORKSPACE}/node_modules/.bin"

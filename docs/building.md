@@ -75,8 +75,11 @@ Developer ID, notarization and the configured updater keys.
 ## Tools
 
 - Xcode Command Line Tools.
-- [pnpm](https://pnpm.io), at the version `packageManager` in `package.json` pins; another pnpm 12
-  switches to it on its own. `pnpm install` is the one setup step. It installs Rust at the version
+- [pnpm](https://pnpm.io) 12 switches to the version pinned by `packageManager` in `package.json`.
+  Run `pnpm install` for setup. It downloads the Node.js version pinned by
+  `devEngines.runtime` and checks the platform archive against the checksum in
+  `pnpm-lock.yaml`. You don't need a separate Node.js installation.
+  It also installs Rust at the version
   `rust-toolchain.toml` pins, with rustfmt, clippy and the standard library for Apple silicon, so
   rustup isn't needed. It checks the crates `Cargo.lock` locks against their checksums and links
   them where Cargo builds them from offline. And it installs the tools
@@ -106,6 +109,13 @@ Developer ID, notarization and the configured updater keys.
   rewrites that crate from it. Run `pnpm install` again to vendor any changes. The sync script's
   `--check` option compares the generated dependencies with the runner manifest.
 - Python 3, for the other CI and release scripts and their tests.
+
+`pnpm run`, `pnpm exec` and pnpm pipelines put the managed `node` on `PATH`.
+Subprocesses inherit it, including the tools that Rust tests launch. The CI
+setup action also puts `node_modules/.bin` on `PATH` for later steps.
+A standalone JavaScript protocol example launched directly with
+`#!/usr/bin/env node` needs `node` on the caller's `PATH`. Use `pnpm exec` in a
+prepared checkout or provide Node.js on the machine running a copied example.
 
 The project's tasks are the scripts in `package.json`, which pnpm runs with the toolchain and the
 tools on `PATH`: `pnpm <name>`, as in `pnpm test`, and `pnpm run` lists them. Arguments after the
