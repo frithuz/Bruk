@@ -14,7 +14,7 @@ import threading
 import time
 from urllib.parse import urlencode
 
-from replay import client
+from verify_module import client, fixture
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -211,11 +211,7 @@ def check_viewer(api, port, expected):
 
 def check_managed(api, port):
     # A replay of recorded IDs from managed launches. No real provider runs.
-    output = subprocess.check_output([
-        "cargo", "test", "--locked", "--quiet", "-p", "factory-module-langfuse",
-        "--lib", "managed_ancestry_replay", "--", "--nocapture",
-    ], cwd=ROOT, text=True)
-    body = json.loads(next(line[5:] for line in output.splitlines() if line.startswith("OTLP ")))
+    body, = fixture("managed")
     expected = {s["spanId"]: s for s in spans(body)}
     scope = body["resourceSpans"][0]["scopeSpans"][0]
     # Delay titles until after the roots. The ACP summary must still count once.

@@ -8,11 +8,42 @@ the receiver independently of Bruk, provider installations and real billing.
 
 ## Repeat the check
 
-Run `python3 replay.py` to print the OTLP/HTTP JSON requests, one per line.
+From the repository root, run `pnpm telemetry` for the offline checks.
+The [Rust fixtures](../../../crates/factory-module-langfuse/tests/support)
+build independent synthetic observations and exercise the shipped exporter
+with in-memory settings and HTTP responses. The tests compare accounting,
+parent links and prices, including duplicate requests, late delivery and
+partial rejections. No provider, Langfuse project or credential is needed.
+
+Run `pnpm pipeline telemetry-print --full --offline --ignore-scripts` to
+preview all four payload sets. For plain OTLP/HTTP JSON, one request body
+per line, select an example mode.
+
+```sh
+pnpm --silent telemetry:print replay
+pnpm --silent telemetry:print module
+pnpm --silent telemetry:print chat
+pnpm --silent telemetry:print managed
+```
+
+The same executable runs directly with
+`cargo run --quiet --locked --offline -p factory-module-langfuse --example langfuse -- replay`.
+Use `all` for all four sets in the order above.
+
+| Mode | Offline output |
+| --- | --- |
+| `replay` | 12 independent batches with 40 observations, including one repeated ID |
+| `module` | 31 observations from the metadata-only exporter fixture |
+| `chat` | Six observations for two synthetic questions and answers |
+| `managed` | 42 observations preserving the [recorded ancestry](managed.json) |
+
+### Optional local project
+
 For live verification, start an empty loopback-only Langfuse project with
 ID `bruk554`. To test automatic pricing, give the project a token model named
 `bruk-synthetic` with pattern `^bruk-synthetic$`, $0.0001 per input token
-and $0.0002 per output token. Run `python3 replay.py --port 34554` with
+and $0.0002 per output token. From this directory,
+run `python3 verify_module.py --replay --port 34554` with
 your local web port and enter the disposable secret. The script checks the
 project, posts delayed batches, prints viewer links and compares the latest
 100 observations with the submitted spans. Discard the project afterwards.
@@ -95,9 +126,8 @@ in the module, independent of host accounting and other destinations.
 
 ## Production mapping
 
-Run `python3 verify_module.py` to compile the exporter and print the
-serialized metadata-only fixture. Add `--port 34554` for the same
-disposable project as above. The test sends children before roots and
+From this directory, run `python3 verify_module.py --port 34554` for the
+same disposable project as above. The test sends children before roots and
 checks IDs, parents, levels, observation types, total tokens and prices
 through the observations API. The fixture uses synthetic clock offsets,
 models and IDs. No agent or model request runs.
@@ -106,7 +136,8 @@ Run `python3 verify_module.py --chat --port 34554` to check two synthetic
 Claude turns with prompt and reply text enabled. The replay sends the
 attempts and agent turns first, then the completed roots. It checks the
 stored input and output, session and trace IDs, token totals and estimate
-metadata. Omit `--port` to print the payload without sending it.
+metadata. To print this payload offline, use `pnpm --silent telemetry:print chat`
+from the repository root.
 
 On 16 December 2026 the Langfuse 4.98.0 viewer showed each question and
 answer on the `chat.turn` Preview tab. The session grouped two distinct

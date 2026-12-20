@@ -71,6 +71,10 @@ pipelines:
     - test:manual
   verifier:
     - release:verifier
+  telemetry:
+    - telemetry:offline
+  telemetry-print:
+    - telemetry:print
 
 minimumReleaseAgeExclude:
     - xstate@6.0.0-beta.13

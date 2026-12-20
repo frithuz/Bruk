@@ -1,24 +1,109 @@
 #!/usr/bin/env python3
-"""Check the production encoder against the local disposable Langfuse project."""
+"""Compare Rust example payloads with a disposable loopback Langfuse project."""
 import argparse
 from datetime import datetime
+import getpass
+import http.client
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 from urllib.parse import urlencode
 
-from replay import client
+
+def fixture(mode):
+    output = subprocess.check_output([
+        "cargo", "run", "--quiet", "--offline", "--locked", "-p", "factory-module-langfuse",
+        "--example", "langfuse", "--", mode,
+    ], cwd=Path(__file__).resolve().parents[3], text=True)
+    return [json.loads(line) for line in output.splitlines()]
 
 
-def fixture(chat):
-    result = subprocess.run([
-        "cargo", "test", "--locked", "--quiet", "-p", "factory-module-langfuse",
-        "--lib", "print_module_replay", "--", "--ignored", "--nocapture",
-    ], cwd=Path(__file__).resolve().parents[3], check=True, text=True, stdout=subprocess.PIPE)
-    prefix = "CHAT " if chat else "OTLP "
-    return json.loads(next(line[len(prefix):] for line in result.stdout.splitlines()
-                           if line.startswith(prefix)))
+def client(port):
+    # Never inherit a developer's Langfuse settings, follow redirects or use an HTTP proxy.
+    secret = getpass.getpass("Disposable bruk554 project secret: ")
+    headers = {
+        "Authorization": "Bearer " + secret, "Content-Type": "application/json",
+        "langfuse-project-id": "bruk554", "x-langfuse-ingestion-version": "4",
+    }
+
+    def api(path, payload=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        try:
+            conn.request("GET" if payload is None else "POST", "/api/public/" + path,
+                         None if payload is None else json.dumps(payload), headers)
+            response = conn.getresponse()
+            if response.status != 200:
+                sys.exit(f"{path} returned HTTP {response.status}")
+            return json.loads(response.read())
+        finally:
+            conn.close()
+
+    if [p["id"] for p in api("projects")["data"]] != ["bruk554"]:
+        sys.exit("Expected a key scoped to the disposable bruk554 project")
+    return api
+
+
+def replay(port, payloads):
+    traces = {}
+    conversation = None
+    api = client(port)
+    for index, body in enumerate(payloads):
+        if index in (1, 4, 5):
+            time.sleep(3)
+        if api("otel/v1/traces", body).get("partialSuccess", {}).get("rejectedSpans"):
+            sys.exit("The receiver rejected spans")
+        for span in body["resourceSpans"][0]["scopeSpans"][0]["spans"]:
+            attrs = {a["key"]: a["value"]["stringValue"] for a in span["attributes"]}
+            conversation = attrs.get("langfuse.session.id", conversation)
+            traces.setdefault(attrs["langfuse.trace.name"], {})[span["spanId"]] = span
+    traces = {name: list(items.values()) for name, items in traces.items()}
+    base = f"http://127.0.0.1:{port}/project/bruk554"
+    for name, spans in traces.items():
+        print(name, base + "/traces/" + spans[0]["traceId"])
+    print("chat", base + "/sessions/" + conversation)
+    check_observations(api, traces)
+
+
+def check_observations(api, traces):
+    # events_only deployments expose the observation API, not the old trace API.
+    expected = {span["spanId"]: span for group in traces.values() for span in group}
+    query = "v2/observations?limit=100&fields=core,usage,model,metadata,basic,time"
+    deadline = time.monotonic() + 45
+    while True:
+        rows = [r for r in api(query)["data"] if r["id"] in expected]
+        unique = {r["id"]: r for r in rows}
+        if unique.keys() == expected.keys():
+            break
+        if time.monotonic() >= deadline:
+            sys.exit("Missing observations. Replay into an empty test project.")
+        time.sleep(1)
+    print(f"{len(rows)} rows, {len(unique)} distinct observations")
+    for sid, row in unique.items():
+        span = expected[sid]
+        attrs = {item["key"]: item["value"]["stringValue"] for item in span["attributes"]}
+        assert row["traceId"] == span["traceId"]
+        assert row["parentObservationId"] == span.get("parentSpanId")
+        assert row["type"] == attrs["langfuse.observation.type"].upper()
+        assert row["level"] == attrs["langfuse.observation.level"]
+        assert row["sessionId"] == attrs.get("langfuse.session.id", "")
+        for key in ("workflow", "provider"):
+            assert row["metadata"][key] == attrs["langfuse.trace.metadata." + key]
+    for name, tokens in (("workflow", 240), ("delegation", 480), ("transcript", 352)):
+        group = [unique[span["spanId"]] for span in traces[name]]
+        if name == "transcript":
+            assert all(r["type"] != "GENERATION" for r in group)
+            measured = sum(int(r["metadata"]["tokens"]) for r in group if r["type"] == "EVENT")
+        else:
+            measured = sum(r["usageDetails"].get("total", 0) for r in group)
+        assert measured == tokens, (name, measured)
+    condition = dict(type="string", column="model", operator="=", value="bruk-synthetic")
+    matches = api(query + "&" + urlencode({"filter": json.dumps([condition])}))["data"]
+    assert {r["name"] for r in matches if r["id"] in expected} == {"reported", "inferred"}
+    costs = {r["name"]: r["totalCost"] for r in unique.values()}
+    assert costs["unknown"] is None and costs["reported"] == 0.012345
+    print("Inferred USD for pricing control", costs["inferred"])
 
 
 def verify(port, payload, chat):
@@ -110,11 +195,14 @@ def check_chat(rows):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, help="loopback port of a disposable Langfuse project")
-    parser.add_argument("--chat", action="store_true", help="replay two turns with synthetic text")
+    parser.add_argument("--port", type=int, required=True,
+                        help="loopback port of a disposable Langfuse project")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--chat", action="store_true", help="two turns with synthetic text")
+    modes.add_argument("--replay", action="store_true", help="independent pricing controls")
     args = parser.parse_args()
-    payload = fixture(args.chat)
-    if args.port:
-        verify(args.port, payload, args.chat)
+    if args.replay:
+        replay(args.port, fixture("replay"))
     else:
-        print(json.dumps(payload))
+        payload, = fixture("chat" if args.chat else "module")
+        verify(args.port, payload, args.chat)
