@@ -73,6 +73,7 @@ pipelines:
     - release:verifier
   telemetry:
     - telemetry:offline
+    - telemetry:client
   telemetry-print:
     - telemetry:print
   # Opt-in macOS check against a signed Dev bundle.

@@ -22,5 +22,14 @@ tempfile.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+chrono.workspace = true
+factory-module-api.workspace = true
+factory-module-langfuse.workspace = true
+form_urlencoded = "1"
+rustix = { workspace = true, features = ["event", "stdio", "termios"] }
+ureq.workspace = true
+zeroize.workspace = true
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 base64.workspace = true

@@ -23,6 +23,14 @@ pub struct Report {
     pub approved: Vec<Value>,
 }
 
+pub fn from_checkout(root: &Path, rebuild: bool) -> Result<Report> {
+    let temp = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
+    let snapshot = crate::self_host::snapshot(root, &temp.path().join("Private Dev.app"), rebuild)?;
+    exercise(&snapshot, Duration::from_secs(95))
+}
+
 pub fn exercise(snapshot: &Snapshot, timeout: Duration) -> Result<Report> {
     with_relay(timeout, |binary, root| {
         let requests = observe(snapshot, "viewer", binary, &root.join("relay"), timeout)?;

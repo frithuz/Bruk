@@ -39,14 +39,40 @@ Use `all` for all four sets in the order above.
 
 ### Optional local project
 
-For live verification, start an empty loopback-only Langfuse project with
-ID `bruk554`. To test automatic pricing, give the project a token model named
-`bruk-synthetic` with pattern `^bruk-synthetic$`, $0.0001 per input token
-and $0.0002 per output token. From this directory,
-run `python3 verify_module.py --replay --port 34554` with
-your local web port and enter the disposable secret. The script checks the
-project, posts delayed batches, prints viewer links and compares the latest
-100 observations with the submitted spans. Discard the project afterwards.
+The offline pipeline includes the client tests. Run `pnpm telemetry:client`
+to select them alone.
+The synthetic server tests wrong project scope, redirects, delayed indexing,
+partial rejection, changed observations and missing results.
+
+For an actual ingestion check, bind a disposable Langfuse v4 instance to
+`127.0.0.1` and start an empty project with ID `bruk554`. Create a temporary
+key scoped to that project alone. To test automatic pricing, give the
+project a token model named `bruk-synthetic` with pattern `^bruk-synthetic$`,
+$0.0001 per input token and $0.0002 per output token.
+
+Choose one command from the repository root and substitute the local web port.
+
+```sh
+pnpm telemetry:live replay --port 34554
+pnpm telemetry:live module --port 34554
+pnpm telemetry:live chat --port 34554
+pnpm telemetry:live managed --port 34554
+pnpm telemetry:live routes --port 34554 --build
+```
+
+Enter the disposable secret at the hidden prompt. For automation, add
+`--secret-stdin` and supply one line on standard input from a private source.
+Keep the secret out of command arguments, environment variables and logs.
+The client ignores proxy and credential settings, rejects redirects, and
+checks project access before submitting traces. It polls the latest 100
+observations, compares them with the submitted spans and prints totals and
+local viewer links. The client timeout defaults to 120 seconds. Use
+`--timeout SECONDS` to select a limit from 1 to 300 seconds. The packaged
+check in `routes` runs separately before this timeout starts.
+
+Revoke the temporary key, discard the project and stop the instance after
+the check. Start fresh before repeating a managed replay, including
+`routes`, since the recorded graphs use fixed IDs.
 
 ## Results
 
@@ -126,13 +152,13 @@ in the module, independent of host accounting and other destinations.
 
 ## Production mapping
 
-From this directory, run `python3 verify_module.py --port 34554` for the
+Run `pnpm telemetry:live module --port 34554` from the repository root for the
 same disposable project as above. The test sends children before roots and
 checks IDs, parents, levels, observation types, total tokens and prices
 through the observations API. The fixture uses synthetic clock offsets,
 models and IDs. No agent or model request runs.
 
-Run `python3 verify_module.py --chat --port 34554` to check two synthetic
+Run `pnpm telemetry:live chat --port 34554` to check two synthetic
 Claude turns with prompt and reply text enabled. The replay sends the
 attempts and agent turns first, then the completed roots. It checks the
 stored input and output, session and trace IDs, token totals and estimate
@@ -207,11 +233,12 @@ SDK relay. All traffic stays on loopback. No Langfuse server or credential
 is needed. The result lists span counts and the common token total.
 
 For optional ingestion, use a **fresh** local project as in
-[Optional local project](#optional-local-project). From this directory run
-`python3 verify_module.py --routes --port 34554`. The packaged check uses
+[Optional local project](#optional-local-project). From the repository root run
+`pnpm telemetry:live routes --port 34554` on macOS. Add `--build` to rebuild
+the Dev app. The packaged check uses
 only synthetic credentials. It verifies each route's headers and the
-project switch before the script prompts for the disposable credential.
-The script checks project access, submits only accepted original-project
+project switch before the client prompts for the disposable credential.
+The client checks project access, submits only accepted original-project
 traces, and separately replays the managed graphs. It prints five local URLs
 for signed-in inspection. Discard the project afterwards. The recorded
 graphs use fixed IDs.
@@ -237,7 +264,7 @@ graphs use fixed IDs.
   The Codex rows are the model, title and tool paths from the
   [Codex launch](../codex/README.md). The production encoder replays each
   graph with its turn counters, illustrative durations and delayed titles.
-  The script follows all six request and title paths back to the original
+  The client follows all six request and title paths back to the original
   turn in Langfuse. These are separate replays of managed ancestry. No
   live model accounts, subscription prices or enterprise deployments
   were tested.

@@ -1466,8 +1466,12 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "base64 0.23.1",
+ "chrono",
+ "factory-module-api",
+ "factory-module-langfuse",
  "factory-test-support",
  "factory-types",
+ "form_urlencoded",
  "hex",
  "libc",
  "rustix",
@@ -1476,7 +1480,9 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
+ "ureq",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
