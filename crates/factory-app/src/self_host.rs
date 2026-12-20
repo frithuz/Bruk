@@ -11,9 +11,11 @@ mod trace_links;
 mod workflow_events;
 
 use std::{
+    env,
     ffi::OsStr,
     fs,
     io::{self, BufRead, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     process,
     sync::{Arc, mpsc},
@@ -51,6 +53,65 @@ use nsh_testing::Headless;
 use serde_json::json;
 
 const LIMIT: Duration = Duration::from_secs(20);
+
+/// Capture the verified snapshot's peer before announcing readiness. Never
+/// reopen a mutable bundle path when the launcher requests a module install.
+struct ModuleFixture(Vec<u8>);
+
+impl ModuleFixture {
+    fn load(image: &Path) -> io::Result<Self> {
+        let contents = image
+            .parent()
+            .filter(|dir| dir.ends_with("Contents/MacOS"))
+            .and_then(Path::parent)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let source = contents.join(factory_types::self_host::MODULE_FIXTURE);
+        let helper = source.symlink_metadata()?;
+        if !contents.join("Helpers").symlink_metadata()?.is_dir()
+            || !helper.is_file()
+            || helper.nlink() != 1
+            || helper.permissions().mode() & 0o111 == 0
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        fs::read(source).map(Self)
+    }
+
+    fn install(&self, destination: &Path) -> Result<(), &'static str> {
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o700)
+            .open(destination)
+            .and_then(|mut file| file.write_all(&self.0))
+            .map_err(|_| "copy packaged module fixture")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replacing_the_helper_after_ready_cannot_change_the_installed_peer() {
+    let root = tempfile::tempdir().unwrap();
+    let contents = root.path().join("Contents");
+    let helper = contents.join(factory_types::self_host::MODULE_FIXTURE);
+    fs::create_dir_all(contents.join("Helpers")).unwrap();
+    fs::write(&helper, b"signed bytes").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let peer = ModuleFixture::load(&contents.join("MacOS/Bruk Dev")).unwrap();
+    fs::write(&helper, b"edited").unwrap();
+    fs::rename(&helper, contents.join("moved")).unwrap();
+    fs::write(&helper, b"replacement").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let installed = root.path().join("peer");
+    peer.install(&installed).unwrap();
+    assert_eq!(fs::read(&installed).unwrap(), b"signed bytes");
+    assert_ne!(
+        installed.metadata().unwrap().permissions().mode() & 0o100,
+        0
+    );
+    assert!(peer.install(&installed).is_err());
+}
+
 const FLOW: &str = r#"id: self-host
 meta: {bruk: {name: Self host}}
 initial: verify
@@ -289,6 +350,11 @@ fn mount(
 }
 
 fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
+    // Only the private acknowledgement selects module checks. Bare Dev
+    // executables can still exercise the other modes without a bundled peer.
+    let module_fixture = env::current_exe()
+        .and_then(|image| ModuleFixture::load(&image))
+        .map_err(|_| "missing or invalid packaged module fixture");
     let links = option == Some(OsStr::new("--trace-links"));
     let viewer = option == Some(OsStr::new("--telemetry-viewer"));
     let otel = viewer || option == Some(OsStr::new("--telemetry"));
@@ -429,8 +495,10 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
         probe.chat(&mut app, &host, root, &repo, project.id)?;
     }
     if check_modules {
-        contributions::verify(&mut app, &host, root)?;
+        let peer = module_fixture?;
+        contributions::verify(&mut app, &host, root, &peer)?;
         lifecycle::verify(&mut app, &host, root)?;
+        contributions::check_effects(root)?;
     }
     drop(host);
     drop(mounted.modules);

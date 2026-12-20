@@ -309,6 +309,24 @@ fn checked_identity(
         inspection,
     )?;
     scan_image(channel, &image, inspection)?;
+    let contents = bundle.join("Contents");
+    let helpers = contents.join("Helpers");
+    let fixture = contents.join(factory_types::self_host::MODULE_FIXTURE);
+    match helpers.symlink_metadata() {
+        Ok(metadata) => ensure!(metadata.is_dir(), "invalid bundled Helpers directory"),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    match fixture.symlink_metadata() {
+        Ok(_) => {
+            ensure!(channel == "dev", "unexpected Dev fixture in Release");
+            regular(&fixture)?;
+            check_executable(&fixture)?;
+        }
+        // An unsigned staging bundle has no fixture yet.
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     Ok((
         image,
         config["id"].as_str().context("missing identifier")?.into(),
@@ -349,19 +367,26 @@ fn verify_with(
         "invalid code signature: {}",
         String::from_utf8_lossy(&signature.stderr)
     );
-    let display = inspection.run(
-        ChildCommand::new("codesign")
-            .args(["--display", "--verbose=2"])
-            .arg(&bundle),
-    )?;
-    let expected = format!("Identifier={id}");
-    ensure!(
-        display.status.success()
-            && String::from_utf8_lossy(&display.stderr)
-                .lines()
-                .any(|line| line == expected),
-        "unexpected signing identifier"
-    );
+    let check_identifier = |path: &Path, expected: String| -> Result<()> {
+        let display = inspection.run(
+            ChildCommand::new("codesign")
+                .args(["--display", "--verbose=2"])
+                .arg(path),
+        )?;
+        ensure!(
+            display.status.success() && display.stderr_text().lines().any(|line| line == expected),
+            "unexpected signing identifier"
+        );
+        Ok(())
+    };
+    check_identifier(&bundle, format!("Identifier={id}"))?;
+    if channel == "dev" {
+        let fixture = bundle
+            .join("Contents")
+            .join(factory_types::self_host::MODULE_FIXTURE);
+        regular(&fixture)?;
+        check_identifier(&fixture, format!("Identifier={id}.fixture"))?;
+    }
     Ok(image)
 }
 

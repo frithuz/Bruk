@@ -19,6 +19,7 @@ const BUNDLE: &str = ".nsh/out/Bruk Dev.app";
 const RECEIPT: &str = ".nsh/out/self-host.json";
 const COPY: &str = "Private app.app";
 const IMAGE: &str = "Contents/MacOS/Dev Fixture";
+const PEER: &str = "Contents/Helpers/bruk-dev-fixture";
 const RESOURCE: &str = "Contents/Resources/data";
 
 struct Fixture {
@@ -38,6 +39,7 @@ impl Fixture {
             "scripts",
             "tools",
             "crates/launcher/src",
+            "crates/factory-fixture/src",
             ".cargo",
             "assets",
             "man",
@@ -64,6 +66,7 @@ impl Fixture {
             "pnpm-lock.yaml",
             "pnpm-workspace.yaml",
             "crates/launcher/src/main.rs",
+            "crates/factory-fixture/src/main.rs",
             "examples/native-module/examples/relay.rs",
             "examples/workflow-events/document.yaml",
         ] {
@@ -75,6 +78,9 @@ impl Fixture {
         let app = root.join(TEMPLATE);
         fs::create_dir_all(app.join("Contents/Resources/nsh")).unwrap();
         fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app.join("Contents/Helpers")).unwrap();
+        fs::write(app.join(PEER), "original").unwrap();
+        fs::set_permissions(app.join(PEER), fs::Permissions::from_mode(0o755)).unwrap();
         let plist = app.join("Contents/Info.plist");
         let info = json!({
             "CFBundleName":config["name"], "CFBundleDisplayName":config["name"],
@@ -122,6 +128,8 @@ case $1 in
         test ! -f bad-signature ;;
     --display)
         if [ -f bad-identifier ]; then echo 'Identifier=foreign' >&2
+        elif [[ $3 == */Helpers/bruk-dev-fixture && -f bad-helper-id ]]; then echo 'Identifier=foreign' >&2
+        elif [[ $3 == */Helpers/bruk-dev-fixture ]]; then echo 'Identifier=dev.frithuz.bruk.dev.fixture' >&2
         else echo 'Identifier=dev.frithuz.bruk.dev' >&2; fi
         if [ -f alter-copy ] && [[ "$3" == *"Private app.app" ]]; then
             echo changed > "$3/Contents/Resources/data"
@@ -203,9 +211,11 @@ fn receipt_binds_checkout_inputs_and_entire_bundle_before_execution() {
     fs::write(&receipt, saved.to_string()).unwrap();
     for path in [
         root.join("crates/launcher/src/main.rs"),
+        root.join("crates/factory-fixture/src/main.rs"),
         root.join("examples/native-module/examples/relay.rs"),
         root.join("examples/workflow-events/document.yaml"),
         app.join(RESOURCE),
+        app.join(PEER),
     ] {
         fs::write(&path, "changed").unwrap();
         f.fails(&snapshot, "stale or foreign");
@@ -256,10 +266,11 @@ fn changed_private_copies_never_reach_exec_even_with_a_valid_dev_signature() {
     let f = Fixture::new();
     let hash = f.ok(&["snapshot", COPY]);
     let private = f.root.join(COPY);
-    let image = private.join(IMAGE);
-    let original = fs::read(&image).unwrap();
-    for path in [&image, &private.join(RESOURCE)] {
-        program(path, "# BRUK-CHANNEL:dev!\ntouch started\nexit 42");
+    for path in [IMAGE, PEER, RESOURCE] {
+        program(
+            &private.join(path),
+            "# BRUK-CHANNEL:dev!\ntouch started\nexit 42",
+        );
         let output = f
             .command("/bin/bash")
             .args([
@@ -275,7 +286,7 @@ fn changed_private_copies_never_reach_exec_even_with_a_valid_dev_signature() {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stderr_text().contains("changed while preparing"));
         assert!(!f.root.join("started").exists());
-        fs::write(&image, &original).unwrap();
+        fs::copy(f.root.join(BUNDLE).join(path), private.join(path)).unwrap();
     }
 }
 
@@ -287,6 +298,7 @@ fn signatures_and_links_are_checked_on_each_copy() {
     for (file, message) in [
         ("bad-signature", "invalid code signature"),
         ("bad-identifier", "unexpected signing identifier"),
+        ("bad-helper-id", "unexpected signing identifier"),
     ] {
         fs::write(f.root.join(file), "").unwrap();
         f.fails(&["snapshot", "next.app"], message);

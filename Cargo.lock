@@ -1546,6 +1546,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-fixture"
+version = "0.0.0"
+dependencies = [
+ "factory-types",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "factory-flags"
 version = "0.0.0"
 

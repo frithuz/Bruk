@@ -1,12 +1,12 @@
 //! One approved process contributes to the actual Dev window and its module host.
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, path::Path};
 
 use factory_module_api::{API_VERSION, CancelToken, steps::StepExecOutcome};
 use factory_modules::{ModuleHost, StepRunRequest};
 use nsh_testing::Headless;
 use serde_json::json;
 
-use super::LIMIT;
+use super::{LIMIT, ModuleFixture};
 
 const ID: &str = "fixture.parity";
 
@@ -21,7 +21,7 @@ fn press(app: &mut Headless, selector: &'static str) -> Check {
     app.press(selector).map_err(|_| selector)
 }
 
-fn install(app: &mut Headless, root: &Path) -> Check {
+fn install(app: &mut Headless, root: &Path, peer: &ModuleFixture) -> Check {
     let package = json!({
         "entrypoint": "peer",
         "protocol": {"major": 1, "minor": 0}, "features": [], "required_features": [],
@@ -48,12 +48,10 @@ fn install(app: &mut Headless, root: &Path) -> Check {
         }
     });
     let source = root.join(ID);
-    let peer = source.join("peer");
     fs::create_dir(&source)
         .and_then(|()| fs::write(source.join("module.json"), package.to_string()))
-        .and_then(|()| fs::write(&peer, include_str!("contributions.py")))
-        .and_then(|()| fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)))
         .map_err(|_| "create contribution fixture")?;
+    peer.install(&source.join("peer"))?;
 
     app.press_key("mod+,").map_err(|_| "open Settings")?;
     press(app, "id:prefs-tab-modules")?;
@@ -156,8 +154,13 @@ fn issues(app: &mut Headless) -> Check {
     wait(app, "id:wq-card-board-issue-7 >> text:Write report")
 }
 
-pub(super) fn verify(app: &mut Headless, host: &ModuleHost, root: &Path) -> Check {
-    install(app, root)?;
+pub(super) fn verify(
+    app: &mut Headless,
+    host: &ModuleHost,
+    root: &Path,
+    peer: &ModuleFixture,
+) -> Check {
+    install(app, root, peer)?;
     window(app)?;
     catalog(app)?;
     issues(app)?;
@@ -180,4 +183,53 @@ pub(super) fn verify(app: &mut Headless, host: &ModuleHost, root: &Path) -> Chec
         return Err("module step outcome");
     }
     Ok(())
+}
+
+/// Each deliberate action must reach the same peer exactly once. Quit can
+/// also send SIGTERM, so a final shutdown acknowledgement is optional.
+pub(super) fn check_effects(root: &Path) -> Check {
+    let trace = fs::read_to_string(root.join("modules/parity.log"))
+        .map_err(|_| "read contribution history")?;
+    let mut events = trace.lines().map(|line| line.split_once(' '));
+    let Some(Some(("start", pid))) = events.next() else {
+        return Err("missing contribution start");
+    };
+    if !pid.parse::<u32>().is_ok_and(|id| id > 0) {
+        return Err("invalid contribution pid");
+    }
+    for event in ["init", "menu", "toolbar", "status_bar", "palette", "step"] {
+        if events.next() != Some(Some((event, pid))) {
+            return Err("unexpected contribution starts or effects");
+        }
+    }
+    if let Some(next) = events.next()
+        && (next != Some(("stop", pid)) || events.next().is_some())
+    {
+        return Err("repeated contribution effect");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn one_registered_peer_must_receive_each_effect_exactly_once() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("modules")).unwrap();
+    let log = root.path().join("modules/parity.log");
+    let valid = "start 42\ninit 42\nmenu 42\ntoolbar 42\nstatus_bar 42\npalette 42\nstep 42\n";
+    for stop in ["", "stop 42\n"] {
+        fs::write(&log, format!("{valid}{stop}")).unwrap();
+        check_effects(root.path()).unwrap();
+    }
+    for invalid in [
+        format!("start 42\n{valid}"),
+        valid.replace("42", "0"),
+        valid.replace("menu 42", "menu 42\nmenu 42"),
+        valid.replace("toolbar 42\n", ""),
+        valid.replace("palette 42", "palette 43"),
+        format!("{valid}step 42\n"),
+    ] {
+        fs::write(&log, &invalid).unwrap();
+        assert!(check_effects(root.path()).is_err(), "{invalid}");
+    }
 }

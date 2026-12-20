@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/factory-types",
     "crates/factory-test-support",
+    "crates/factory-fixture",
     "crates/factory-bundle",
     "crates/factory-verify",
     "crates/factory-mcp",

@@ -6,6 +6,9 @@ use std::{
     sync::OnceLock,
 };
 
+/// Relative to the verified Dev app's Contents directory.
+pub const MODULE_FIXTURE: &str = "Helpers/bruk-dev-fixture";
+
 static FIXTURE: OnceLock<OnceLock<PathBuf>> = OnceLock::new();
 
 /// Deny all access during profile selection. Bind exactly once to the selected session.

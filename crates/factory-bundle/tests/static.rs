@@ -61,6 +61,11 @@ mod mac {
             let assets = resources.join("nsh/assets");
             fs::create_dir_all(&assets).unwrap();
             fs::create_dir(contents.join("MacOS")).unwrap();
+            fs::create_dir(contents.join("Helpers")).unwrap();
+            let fixture = contents.join("Helpers/bruk-dev-fixture");
+            if channel == "dev" {
+                program(&fixture, "#!/bin/sh\ntouch \"$SENTINEL\"");
+            }
             let image = contents.join("MacOS/App With Spaces");
             program(
                 &image,
@@ -104,7 +109,10 @@ mod mac {
                 &root.join("codesign"),
                 "#!/bin/sh\ncase $1 in
 --verify) test \"$2 $3\" = '--deep --strict' ;;
---display) echo \"Identifier=$SIGNED_ID\" >&2 ;;
+--display) case $3 in
+    */Helpers/bruk-dev-fixture) echo \"Identifier=$SIGNED_ID.fixture\" >&2 ;;
+    *) echo \"Identifier=$SIGNED_ID\" >&2 ;;
+  esac ;;
 *) exit 2 ;;
 esac\n",
             );
@@ -130,6 +138,18 @@ esac\n",
             };
             let id = config["id"].as_str().unwrap();
             check(id, true);
+            if channel == "release" {
+                program(&fixture, "#!/bin/sh\ntouch \"$SENTINEL\"");
+                check(id, false);
+                fs::remove_file(&fixture).unwrap();
+            } else {
+                fs::remove_file(&fixture).unwrap();
+                check(id, false);
+                symlink(&image, &fixture).unwrap();
+                check(id, false);
+                fs::remove_file(&fixture).unwrap();
+                program(&fixture, "#!/bin/sh\ntouch \"$SENTINEL\"");
+            }
             let other = if channel == "dev" { "release" } else { "dev" };
             check(channels[other]["id"].as_str().unwrap(), false);
             for (path, bad) in [
@@ -157,6 +177,7 @@ esac\n",
                 &plist,
                 &app,
                 &resources.join("Assets.car"),
+                &contents.join("Helpers"),
                 &contents.join("MacOS"),
                 &image,
             ] {

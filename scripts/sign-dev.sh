@@ -17,4 +17,8 @@ if [[ -z "$identity" ]]; then
   echo 'note: signing Bruk Dev ad hoc. Run pnpm macos:setup-dev-cert for a stable local signature.' >&2
   identity=-
 fi
+if [[ -d "$1" ]]; then
+  codesign --force --sign "$identity" --identifier "$identifier.fixture" --timestamp=none \
+    "$1/Contents/Helpers/bruk-dev-fixture"
+fi
 codesign --force --sign "$identity" --identifier "$identifier" --timestamp=none "$1"

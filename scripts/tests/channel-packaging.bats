@@ -29,7 +29,14 @@ setup() {
   cat > tools/cargo <<'SH'
 #!/bin/bash
 case "$1" in
-  build) echo "cargo $*" >> "$CALLS" ;;
+  build)
+    echo "cargo $*" >> "$CALLS"
+    if [[ "$*" == *" -p factory-fixture --bin bruk-dev-fixture "* ]]; then
+      [[ "$2 $3 $4 $5" == "--locked --offline --release --target" ]] || exit 1
+      printf '%s\n' "$6" > "target peer $6"
+      chmod +x "target peer $6"
+      jq -nc --arg exe "$PWD/target peer $6" '{reason:"compiler-artifact",target:{name:"bruk-dev-fixture"},executable:$exe}'
+    fi ;;
   run)
     [[ "$1 $2 $3 $4 $5 $6 $7" == "run --quiet --offline --locked -p factory-bundle --" ]] || exit 9
     shift 7
@@ -51,7 +58,23 @@ SH
   cat > tools/codesign <<'SH'
 #!/bin/bash
 echo "codesign $*" >> "$CALLS"
-if [[ $1 == --display ]]; then echo "Identifier=$SIGNED_ID" >&2; fi
+if [[ $1 == --display ]]; then
+  case "$3" in
+    */Helpers/bruk-dev-fixture) echo "Identifier=$SIGNED_ID.fixture" >&2 ;;
+    *) echo "Identifier=$SIGNED_ID" >&2 ;;
+  esac
+fi
+SH
+  cat > tools/lipo <<'SH'
+#!/bin/bash
+case $1 in
+  -archs) echo "${SLICES:-arm64}" ;;
+  -create)
+    [[ "$4" == -output ]] || exit 1
+    cat "$2" "$3" > "$5"
+    chmod +x "$5" ;;
+  *) exit 1 ;;
+esac
 SH
   cat > tools/xcrun <<'SH'
 #!/bin/bash
@@ -66,7 +89,7 @@ SH
 [[ $# == 2 ]] || exit 2
 echo "open $*" >> "$CALLS"
 SH
-  chmod +x tools/{cargo,codesign,xcrun,open} node_modules/.bin/nsh
+  chmod +x tools/{cargo,codesign,xcrun,lipo,open} node_modules/.bin/nsh
 }
 
 make_bundle() {
@@ -102,6 +125,8 @@ make_bundle() {
   make_bundle dev
   local dev=$BUNDLE
   [[ $dev == */"Bruk Dev.app" ]]
+  mkdir "$dev/Contents/Helpers"
+  cp "$dev/Contents/MacOS/App With Spaces" "$dev/Contents/Helpers/bruk-dev-fixture"
   bash scripts/bundle.sh verify dev "$dev"
   bash scripts/channel.sh stamp-release
   run bash scripts/channel.sh validate dev
@@ -114,6 +139,10 @@ make_bundle() {
   [[ $BUNDLE == */Bruk.app ]]
   export SIGNED_ID=dev.frithuz.bruk
   bash scripts/bundle.sh verify release "$BUNDLE"
+  cp -R "$dev/Contents/Helpers" "$BUNDLE/Contents/"
+  run bash scripts/bundle.sh verify release "$BUNDLE"
+  [[ $status == 1 && "$output" == *"unexpected Dev fixture in Release"* ]]
+  rm "$BUNDLE/Contents/Helpers/bruk-dev-fixture"
   run bash scripts/bundle.sh verify release "$dev"
   [[ $status == 1 ]]
   rm "$BUNDLE/Contents/Resources/nsh/assets/nsh-updater.json"
@@ -127,6 +156,9 @@ make_bundle() {
   echo release > .nsh/out/Bruk.app/keep
   run bash scripts/package-app.sh
   [[ $status == 0 && $output == *"keeping AppIcon.icns"* ]]
+  local helper=".nsh/out/Bruk Dev.app/Contents/Helpers/bruk-dev-fixture"
+  [[ -x "$helper" && "$(cat "$helper")" == aarch64-apple-darwin ]]
+  grep -F -- '--sign - --identifier dev.frithuz.bruk.dev.fixture ' calls
   local receipt=.nsh/out/self-host.json
   jq -e --arg expected "$(bash scripts/bundle.sh inputs)" '.sources == $expected and (.bundle | length == 64)' "$receipt"
   echo changed > crates/input
@@ -137,9 +169,22 @@ make_bundle() {
   [[ "$(cat .nsh/out/Bruk.app/keep)" == release ]]
   grep -F -- '--sign - --identifier dev.frithuz.bruk.dev ' calls
   grep -F -- '--sign Bruk Local Dev --identifier dev.frithuz.bruk.dev ' calls
+  grep -F -- '--sign Bruk Local Dev --identifier dev.frithuz.bruk.dev.fixture ' calls
   grep -Fx 'open -n .nsh/out/Bruk Dev.app' calls
   jq -e --arg expected "$(bash scripts/bundle.sh inputs)" '.sources == $expected' "$receipt"
   [[ "$(cat calls)" != *"--identifier dev.frithuz.bruk "* ]]
+}
+
+@test "the packaged fixture matches both slices of a universal Dev bundle" {
+  make_bundle dev
+  export SLICES='x86_64 arm64'
+  bash scripts/package-app.sh --arch universal
+  local helper=".nsh/out/Bruk Dev.app/Contents/Helpers/bruk-dev-fixture"
+  [[ -x "$helper" && "$(cat "$helper")" == $'x86_64-apple-darwin\naarch64-apple-darwin' ]]
+  export SLICES=unknown
+  run bash scripts/package-app.sh --arch universal
+  [[ $status == 1 && $output == *"unsupported app architecture"* ]]
+  [[ ! -e .nsh/out/self-host.json ]]
 }
 
 @test "a direct rebuild invalidates the old receipt when inputs change during packaging" {
