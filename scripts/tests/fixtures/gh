@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Offline release API. Use the test suite's pinned jq to apply gh's filters.
+# Offline release API. gh owns HTTP authorization, default API headers, Link
+# handling and encoding. Check its inputs, including the synthetic token and
+# --paginate, and run the actual filters using the test suite's pinned jq.
 set -euo pipefail
 : "${GH_FIXTURE:?}"
 [[ "${GH_TOKEN:-}" == test-token && $1 == api && $3 == --method && $5 == --include ]]
@@ -8,6 +10,7 @@ method=$4
 shift 5
 base=repos/frithuz/Bruk/releases
 url="https://uploads.github.com/repos/${UPLOAD_REPO:-frithuz/Bruk}/releases/10/assets{?name,label}"
+if [[ -n "${MISSING_UPLOAD_URL:-}" ]]; then url=; fi
 echo "$method $endpoint" >> "$GH_FIXTURE/requests"
 
 header() {
@@ -17,6 +20,10 @@ header() {
 }
 
 failure() {
+  if [[ "$1" == network ]]; then
+    echo 'gh: connection refused' >&2
+    exit 1
+  fi
   header "$1"
   echo "{\"message\":\"$2\"}"
   echo "gh: $2 (HTTP $1)" >&2
@@ -50,8 +57,19 @@ case "$method $endpoint" in
     [[ "$pages" == true && -n "$filter" ]]
     source=releases
     if [[ "$endpoint" == */assets* ]]; then source=assets; fi
-    header 200
-    "$TEST_JQ" -r "$filter" "$GH_FIXTURE/$source"
+    if [[ "$source" == releases && -n "${FAIL_READ:-}" ]]; then
+      echo attempted >> "$GH_FIXTURE/reads"
+      if [[ "$(wc -l < "$GH_FIXTURE/reads")" -le "${READ_FAILURES:-1}" ]]; then
+        failure "$FAIL_READ" "reading releases failed"
+      fi
+    fi
+    # With --include, gh prints a header block for every page even if it
+    # contains zero rows.
+    "$TEST_JQ" -c . "$GH_FIXTURE/$source" | while IFS= read -r page; do
+      header 200
+      "$TEST_JQ" -r "$filter" <<< "$page"
+      echo
+    done
     if [[ "${FAIL_PAGE:-}" == "$source" ]]; then failure 401 'page failed'; fi
     ;;
   "GET $base/10")
@@ -67,6 +85,7 @@ case "$method $endpoint" in
       map(select(.id != 10)) + [$before + $fields + {upload_url:$url}]
     ' "$GH_FIXTURE/releases" > "$GH_FIXTURE/updated"
     mv "$GH_FIXTURE/updated" "$GH_FIXTURE/releases"
+    if [[ "$method" == POST && -n "${LOSE_CREATE_RESPONSE:-}" ]]; then failure network; fi
     header 200
     "$TEST_JQ" -r ".[-1] | $filter" "$GH_FIXTURE/releases"
     ;;
@@ -80,27 +99,39 @@ case "$method $endpoint" in
   "POST https://uploads.github.com/repos/${UPLOAD_REPO:-frithuz/Bruk}/releases/10/assets?name="*)
     name=${endpoint#*name=}
     [[ "$name" == "${input##*/}" && -f "$input" && -n "$mime" ]]
+    cmp "$input" "$GH_FIXTURE/expected uploads/$name"
     echo "$name $mime" >> "$GH_FIXTURE/uploads"
     size="$(wc -c < "$input")"
     state=uploaded
+    fault=
     if [[ "$name" == "${FAIL_UPLOAD:-}" && ( ! -e "$GH_FIXTURE/failed" || "${PERMANENT:-}" == true ) ]]; then
-      state=starter
+      fault=${FAIL_STATUS:-503}
+      if [[ "$fault" == 422 ]]; then
+        # An earlier upload already owns this name. It is complete, but its
+        # contents differ from the attempted replacement.
+        size=1
+      else
+        state=starter
+      fi
       touch "$GH_FIXTURE/failed"
     fi
     "$TEST_JQ" -cs --arg name "$name" --arg state "$state" --argjson size "$size" '
       add | . + [{id:(length + 50),name:$name,state:$state,size:$size}]
     ' "$GH_FIXTURE/assets" > "$GH_FIXTURE/updated"
     mv "$GH_FIXTURE/updated" "$GH_FIXTURE/assets"
-    if [[ "$state" == starter ]]; then
-      case "${FAIL_STATUS:-503}" in
-        201) ;;
-        422) failure 422 already_exists ;;
-        *) failure "${FAIL_STATUS:-503}" 'broken upload' ;;
-      esac
-    fi
+    case "$fault" in
+      ''|201) ;;
+      422) failure 422 already_exists ;;
+      *) failure "$fault" 'broken upload' ;;
+    esac
     header 201
     "$TEST_JQ" -r ".[-1] | $filter" "$GH_FIXTURE/assets"
     if [[ "$name" == "${LOSE_UPLOAD:-}" ]]; then echo '[]' > "$GH_FIXTURE/assets"; fi
+    if [[ "$name" == "${MOVE_DRAFT:-}" ]]; then
+      "$TEST_JQ" 'map(if .id == 10 then .target_commitish = "main" else . end)' \
+        "$GH_FIXTURE/releases" > "$GH_FIXTURE/updated"
+      mv "$GH_FIXTURE/updated" "$GH_FIXTURE/releases"
+    fi
     ;;
   *) echo "unexpected request $method $endpoint" >&2; exit 1 ;;
 esac

@@ -1,8 +1,15 @@
 #!/usr/bin/env bats
+# Exercise the production CLI with fixtures/gh ahead of any installed gh.
+BATS_TEST_TIMEOUT="${BATS_TEST_TIMEOUT:-60}"
 
 setup() {
   script="$BATS_TEST_DIRNAME/../sync-github-release.sh"
-  export GH_FIXTURE="$BATS_TEST_TMPDIR" GH_TOKEN=test-token
+  unset GH_HOST GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  unset FAIL_PAGE FAIL_READ READ_FAILURES FAIL_DELETE FAIL_UPLOAD FAIL_STATUS PERMANENT
+  unset UPLOAD_REPO MISSING_UPLOAD_URL RETRY_AFTER LOSE_CREATE_RESPONSE LOSE_UPLOAD MOVE_DRAFT
+  export GH_FIXTURE="$BATS_TEST_TMPDIR/release test" GH_TOKEN=test-token
+  export GH_CONFIG_DIR="$GH_FIXTURE/gh-config"
+  mkdir -p "$GH_FIXTURE"
   export TEST_JQ="$BATS_TEST_DIRNAME/../../node_modules/.bin/jq"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com
@@ -11,7 +18,8 @@ setup() {
   cd "$GH_FIXTURE"
   # Any direct jq invocation from the production command must fail.
   printf '#!/bin/sh\nexit 99\n' > jq
-  chmod +x jq
+  printf '#!/bin/sh\necho "$1" >> "$GH_FIXTURE/delays"\n' > sleep
+  chmod +x jq sleep
   export PATH="$PWD:$BATS_TEST_DIRNAME/fixtures:$PATH"
   [[ "$(command -v gh)" == "$BATS_TEST_DIRNAME/fixtures/gh" ]]
   repo="$PWD/test repo"
@@ -53,6 +61,8 @@ check_draft() {
   echo '[{"id":20,"name":"notes.txt","state":"uploaded","size":123}]' >> assets
   git -C "$repo" tag v0.2.0-rc.1 HEAD
   check_draft false skipping
+  draft "$tag" false "$first"
+  check_draft true 'predates latest tag v0.1.0'
 }
 
 @test "selection considers all pages, both flags and the tag class, and warns about duplicate drafts" {
@@ -70,6 +80,8 @@ JSON
   "$TEST_JQ" '.[:6], .[6:]' assets > pages
   mv pages assets
   check_draft false "::warning::Found 2 matching draft releases"
+  tag=v0.3.0
+  check_draft true 'will move from v0.2.0 to v0.3.0'
   draft v0.3.0-rc.1 true "$target"
   echo '[{"id":11,"draft":true,"prerelease":false,"tag_name":"v0.2.0"}]' >> releases
   check_draft false skipping
@@ -138,28 +150,76 @@ JSON
   done
 }
 
+@test "transient reads restart with bounded Retry-After or exponential backoff" {
+  export READ_FAILURES=2
+  for row in '503 7 7 7' '429 0 1 1' '500 600 60 60' '504 soon 2 4'; do
+    echo "$row"
+    read -r FAIL_READ RETRY_AFTER first_delay second_delay <<< "$row"
+    export FAIL_READ RETRY_AFTER
+    : > reads
+    : > delays
+    check_draft false skipping
+    [ "$(wc -l < reads)" -eq 3 ]
+    [ "$(cat delays)" = "$first_delay"$'\n'"$second_delay" ]
+  done
+}
+
+@test "auth errors fail immediately while gateway and network failures stop after three attempts" {
+  for fault in 401 502 network; do
+    echo "$fault"
+    : > reads
+    : > delays
+    run env FAIL_READ="$fault" READ_FAILURES=5 bash "$script" check-draft --repo frithuz/Bruk \
+      --expected-tag "$tag" --expected-version "${tag#v}" --github-output output-file
+    [ "$status" -ne 0 ]
+    [ ! -e output-file ]
+    if [[ "$fault" == 401 ]]; then
+      [ "$(wc -l < reads)" -eq 1 ]
+      [ ! -s delays ]
+      [[ "$output" == *'HTTP 401'* ]]
+    else
+      [ "$(wc -l < reads)" -eq 3 ]
+      [ "$(cat delays)" = $'2\n4' ]
+      [[ "$output" == *'after 3 attempts'* ]]
+      if [[ "$fault" == network ]]; then
+        [[ "$output" == *'connection refused'* ]]
+      else
+        [[ "$output" == *'HTTP 502'* ]]
+      fi
+    fi
+  done
+}
+
 payload() {
-  mkdir -p 'release files'
+  mkdir -p 'release files' 'expected uploads'
   sync_args=(sync --repo frithuz/Bruk --tag "$tag" --target "$target")
   while IFS= read -r name; do
     path="release files/$name"
     if [[ "$name" == *.sha256 ]]; then
-      (cd 'release files' && shasum -a 256 "${name%.sha256}" > "$name")
+      if command -v sha256sum >/dev/null; then
+        (cd 'release files' && sha256sum "${name%.sha256}" > "$name")
+      else
+        (cd 'release files' && shasum -a 256 "${name%.sha256}" > "$name")
+      fi
     else
       printf 'payload: %s\n' "$name" > "$path"
     fi
+    cp "$path" "expected uploads/$name"
     sync_args+=(--asset "$path")
   done < names
-  printf '#!/bin/sh\necho "$1" >> "$GH_FIXTURE/delays"\n' > sleep
-  chmod +x sleep
 }
 
 @test "sync validates mode, token, target, required names, content and checksums before GitHub" {
   payload
   run bash "$script" "${sync_args[@]}" --mode publish
   [ "$status" -ne 0 ]
+  [[ "$output" == *'invalid --mode'* ]]
   run env -u GH_TOKEN bash "$script" "${sync_args[@]}" --mode draft
   [ "$status" -ne 0 ]
+  [[ "$output" == *'GH_TOKEN (RELEASE_TOKEN) is required'* ]]
+  run bash "$script" "${sync_args[@]}" --mode draft --tag 1.2.3-rc.1
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'invalid --tag'* ]]
   run bash "$script" "${sync_args[@]}" --mode draft --target main
   [ "$status" -ne 0 ]
   run bash "$script" "${sync_args[@]}" --mode draft --asset "release files/latest.json"
@@ -184,6 +244,10 @@ payload() {
   run bash "$script" "${sync_args[@]}" --mode draft
   [ "$status" -ne 0 ]
   [[ "$output" == *'missing or empty asset'* ]]
+  rm "release files/Bruk-${tag#v}-macos-aarch64.tar.gz"
+  run bash "$script" "${sync_args[@]}" --mode draft
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'missing or empty asset:'*tar.gz* ]]
   [ ! -e requests ]
 }
 
@@ -197,19 +261,74 @@ payload() {
   ' payloads
   [ "$(wc -l < payloads)" -eq 1 ]
   [ "$(wc -l < uploads)" -eq 14 ]
+  cut -d ' ' -f1 uploads | diff -u names -
   grep -Fx 'latest.json Content-Type: application/json' uploads
   grep -Fx 'latest.json.sig Content-Type: text/plain; charset=utf-8' uploads
   grep -Fx "bruk-verify-$tag-linux-arm64 Content-Type: application/octet-stream" uploads
+  grep -Fx "Bruk-${tag#v}-macos-aarch64.tar.gz Content-Type: application/octet-stream" uploads
+  grep -Fx "Bruk-$tag-macos-arm64.dmg.sha256 Content-Type: text/plain; charset=utf-8" uploads
   check_draft false skipping
 }
 
-@test "a mismatched upload URL cannot delete or upload anything" {
+@test "new drafts generate notes for a blank or absent file and preserve curated Markdown" {
   payload
-  run env UPLOAD_REPO=another/repo bash "$script" "${sync_args[@]}" --mode draft
-  [ "$status" -ne 0 ]
-  [[ "$output" == *'unexpected upload_url'* ]]
-  ! grep -q '^DELETE ' requests
-  [ ! -e uploads ]
+  printf '  \n\t\n' > blank
+  printf '## Fixes\n\nUse {owner} and "quotes".\n' > curated
+  for notes in absent blank curated; do
+    echo "$notes"
+    echo '[]' > releases
+    : > payloads
+    bash "$script" "${sync_args[@]}" --mode draft --notes-file "$notes"
+    [ "$(wc -l < payloads)" -eq 1 ]
+    if [[ "$notes" == curated ]]; then
+      "$TEST_JQ" -e --rawfile body curated '.body == $body and (has("generate_release_notes") | not)' payloads
+    else
+      "$TEST_JQ" -e '.generate_release_notes and (has("body") | not)' payloads
+    fi
+  done
+}
+
+@test "losing the create response reconciles the existing draft instead of creating a duplicate" {
+  payload
+  echo '[]' > releases
+  export LOSE_CREATE_RESPONSE=true
+  bash "$script" "${sync_args[@]}" --mode draft
+  [ "$(grep -cx 'POST repos/frithuz/Bruk/releases' requests)" -eq 1 ]
+  [ "$(grep -cx 'PATCH repos/frithuz/Bruk/releases/10' requests)" -eq 1 ]
+  "$TEST_JQ" -e 'length == 1 and .[0].draft' releases
+}
+
+@test "updating a prerelease uses its own draft and retains its existing notes" {
+  draft v2.0.0-rc.2 true "$target"
+  payload
+  cat > releases <<JSON
+[
+  {"id":11,"draft":true,"prerelease":false,"tag_name":"v1.1.0","target_commitish":"$target"},
+  {"id":10,"draft":true,"prerelease":true,"tag_name":"v2.0.0-rc.1","target_commitish":"$previous","body":"curated"}
+]
+JSON
+  echo '[]' > assets
+  printf '\n ' > blank
+  bash "$script" "${sync_args[@]}" --mode draft --notes-file blank
+  [ "$(wc -l < payloads)" -eq 1 ]
+  "$TEST_JQ" -e --arg tag "$tag" --arg sha "$target" '
+    . == {tag_name:$tag,name:$tag,draft:true,prerelease:true,target_commitish:$sha}
+  ' payloads
+  "$TEST_JQ" -e '
+    any(.id == 10 and .body == "curated") and any(.id == 11 and .tag_name == "v1.1.0")
+  ' releases
+}
+
+@test "a missing or mismatched upload URL cannot delete or upload anything" {
+  payload
+  for fault in UPLOAD_REPO=another/repo MISSING_UPLOAD_URL=true; do
+    echo "$fault"
+    run env "$fault" bash "$script" "${sync_args[@]}" --mode draft
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'unexpected upload_url'* ]]
+    [ "$(grep -c '^DELETE ' requests)" -eq 0 ]
+    [ ! -e uploads ]
+  done
 }
 
 @test "failure before the first replacement keeps a same-tag refresh eligible" {
@@ -232,15 +351,29 @@ payload() {
   printf '## Fixes\n\nA note with "quotes"\n' > 'notes file'
   printf '[{"id":10,"draft":true,"prerelease":false,"tag_name":"v0.1.1","target_commitish":"%s"}]\n' "$previous" > releases
   echo '[{"id":11,"draft":false,"prerelease":false,"tag_name":"v0.1.9"}]' >> releases
-  echo '[{"id":41,"state":"starter","name":"unfinished"},{"id":42,"name":"obsolete"}]' > assets
+  echo '[{"id":41,"state":"starter","name":"unfinished"}]' > assets
+  echo '[{"id":42,"name":"obsolete"}]' >> assets
   bash "$script" "${sync_args[@]}" --mode publish-rolling --notes-file 'notes file'
   "$TEST_JQ" -se --rawfile notes 'notes file' --arg sha "$target" '
     .[0].draft and .[0].body == $notes and .[0].target_commitish == $sha and
     .[0].tag_name == "v0.2.0" and .[1] == {draft:false, make_latest:"true"}
   ' payloads
-  [ "$(grep -c '^DELETE ' requests)" -eq 2 ]
-  [ "$(tail -n1 requests)" = 'PATCH repos/frithuz/Bruk/releases/10' ]
-  [ "$(wc -l < uploads)" -eq 14 ]
+  base=repos/frithuz/Bruk/releases
+  {
+    echo "GET $base?per_page=100"
+    echo "GET $base/10"
+    echo "GET $base/10/assets?per_page=100"
+    echo "DELETE $base/assets/41"
+    echo "DELETE $base/assets/42"
+    echo "PATCH $base/10"
+    while IFS= read -r name; do
+      echo "POST https://uploads.github.com/$base/10/assets?name=$name"
+    done < names
+    echo "GET $base/10/assets?per_page=100"
+    echo "GET $base?per_page=100"
+    echo "PATCH $base/10"
+  } > expected
+  diff -u expected requests
 }
 
 @test "an interrupted upload cleans only its starter and retries with the advertised delay" {
@@ -252,6 +385,26 @@ payload() {
   [ "$(grep -c '^DELETE ' requests)" -eq 1 ]
   [ "$(grep -c '^latest.json ' uploads)" -eq 2 ]
   "$TEST_JQ" -e 'length == 14 and all(.state == "uploaded")' assets
+}
+
+@test "an already_exists error, dropped connection or starter response retries only that file" {
+  payload
+  export FAIL_UPLOAD=latest.json
+  for fault in 422 network 201; do
+    echo "upload failure $fault"
+    echo '[]' > assets
+    : > uploads
+    : > requests
+    rm -f failed
+    FAIL_STATUS="$fault" bash "$script" "${sync_args[@]}" --mode draft
+    [ "$(grep -c '^DELETE ' requests)" -eq 1 ]
+    grep -Fx 'DELETE repos/frithuz/Bruk/releases/assets/62' requests
+    awk '{print} $0 == "latest.json" {print}' names > expected
+    cut -d ' ' -f1 uploads | diff -u expected -
+    "$TEST_JQ" -e --argjson expected "$(wc -c < 'expected uploads/latest.json')" '
+      length == 14 and all(.state == "uploaded") and any(.name == "latest.json" and .size == $expected)
+    ' assets
+  done
 }
 
 @test "a persistent upload failure is bounded and never publishes" {
@@ -289,13 +442,48 @@ payload() {
   [ "$(wc -l < payloads)" -eq 1 ]
 }
 
-@test "older stable releases and prereleases never become latest" {
-  for version in v0.2.0 v1.0.0-rc.1; do
-    echo "publishing $version"
-    draft "$version" false "$target"
-    payload
-    echo '[{"id":11,"draft":false,"prerelease":false,"tag_name":"v0.10.1"}]' > releases
-    bash "$script" "${sync_args[@]}" --mode publish-rolling
-    "$TEST_JQ" -se '.[-1] == {draft:false,make_latest:"false"}' payloads
-  done
+@test "publication stops when another process changes the draft during uploads" {
+  payload
+  echo '[]' > assets
+  run env MOVE_DRAFT=latest.json.sig bash "$script" "${sync_args[@]}" --mode publish-rolling
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'rolling draft changed'* ]]
+  [ "$(wc -l < payloads)" -eq 1 ]
+  "$TEST_JQ" -e '.[0].draft' releases
+}
+
+check_latest() {
+  echo "Publishing $1, expecting make_latest=$2"
+  draft "$1" false "$target"
+  payload
+  if [[ "$3" == existing ]]; then
+    cat published >> releases
+    echo '[]' > assets
+  else
+    cp published releases
+  fi
+  : > payloads
+  bash "$script" "${sync_args[@]}" --mode publish-rolling
+  "$TEST_JQ" -se --arg latest "$2" '
+    length == 2 and .[0].draft and .[1] == {draft:false, make_latest:$latest}
+  ' payloads
+}
+
+@test "only stable releases with no newer published stable tag can become latest" {
+  cat > published <<'JSON'
+[
+  {"id":9,"draft":true,"prerelease":false,"tag_name":"v2.5.0"},
+  {"id":11,"draft":false,"prerelease":false,"tag_name":"v1.2.0"},
+  {"id":12,"draft":false,"prerelease":true,"tag_name":"v3.0.0-rc.1"},
+  {"id":13,"draft":true,"prerelease":false,"tag_name":"nightly"},
+  {"id":14,"draft":false,"prerelease":false,"tag_name":"build"}
+]
+JSON
+  check_latest v1.10.0 true existing
+  check_latest v1.2.0 true existing
+  check_latest v1.1.9 false existing
+  check_latest v3.0.0-rc.2 false new
+  echo '[]' > published
+  check_latest v0.1.0 true new
+  check_latest v0.1.0-rc.1 false new
 }
