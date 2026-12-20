@@ -1,0 +1,20 @@
+[package]
+name = "factory-verify"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Offline verification of Bruk artifact exports"
+
+[lib]
+doctest = false
+
+[dependencies]
+hex.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

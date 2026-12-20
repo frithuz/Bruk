@@ -4,6 +4,7 @@ members = [
     "crates/factory-types",
     "crates/factory-test-support",
     "crates/factory-bundle",
+    "crates/factory-verify",
     "crates/factory-mcp",
     "crates/factory-manual",
     "crates/factory-flags",

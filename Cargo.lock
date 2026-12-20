@@ -2109,6 +2109,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-verify"
+version = "0.0.0"
+dependencies = [
+ "hex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "factory-workflow-runtime"
 version = "0.0.0"
 dependencies = [
