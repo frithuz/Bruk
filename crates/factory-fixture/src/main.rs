@@ -1,6 +1,7 @@
 //! Fixed offline peers installed from the signed Dev bundle. The host starts
 //! the approved entry point in its package directory, without arguments.
 mod contributions;
+mod lifecycle;
 
 use std::{
     env, fs,
@@ -20,18 +21,27 @@ fn main() -> process::ExitCode {
 
 fn run() -> io::Result<()> {
     let dir = env::current_dir()?;
-    if include_str!("../../../build-channel").trim() != "dev"
-        || env::args_os().len() != 1
-        || !dir.ends_with("modules/external/fixture.parity")
-        || env::current_exe()?.canonicalize()? != dir.join("peer")
-    {
+    if include_str!("../../../build-channel").trim() != "dev" || env::args_os().len() != 1 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (id, entrypoint) = if dir.ends_with("modules/external/fixture.parity") {
+        ("fixture.parity", "peer")
+    } else if dir.ends_with("modules/external/fixture.lifecycle") {
+        ("fixture.lifecycle", "check")
+    } else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    if env::current_exe()?.canonicalize()? != dir.join(entrypoint) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut hello: Value = serde_json::from_slice(&fs::read("module.json")?)?;
-    if hello["manifest"]["id"] != "fixture.parity" || hello["entrypoint"] != "peer" {
+    if hello["manifest"]["id"] != id || hello["entrypoint"] != entrypoint {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     hello.as_object_mut().unwrap().remove("entrypoint");
+    if id == "fixture.lifecycle" {
+        return lifecycle::run(hello);
+    }
     let mut log = fs::OpenOptions::new()
         .append(true)
         .create(true)

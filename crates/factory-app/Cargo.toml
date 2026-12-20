@@ -15,6 +15,8 @@ unreleased = ["factory-flags/unreleased"]
 [dependencies]
 log.workspace = true
 serde_json.workspace = true
+# The Dev self-host builds a ZIP with the same crate the module installer uses.
+zip.workspace = true
 nsh-testing.workspace = true
 nsh-engine.workspace = true
 factory-mcp.workspace = true

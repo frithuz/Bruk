@@ -30,9 +30,12 @@ fn only_a_fixed_installed_peer_can_start() {
     ] {
         assert_eq!(command.run().unwrap().status.code(), Some(1));
     }
-    let other = install(&valid, "another.module");
+    // Avoid rewriting a previously executed, signed inode on macOS.
+    let invalid = temp.path().join("other/modules/external/fixture.parity");
+    let other = install(&invalid, "another.module");
     assert_eq!(other.run().unwrap().status.code(), Some(1));
     assert!(!temp.path().join("modules/parity.log").exists());
+    assert!(!temp.path().join("other/modules/parity.log").exists());
 }
 
 #[test]

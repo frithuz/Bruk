@@ -497,7 +497,7 @@ fn exercise(token: &str, option: Option<&OsStr>) -> Result<(), &'static str> {
     if check_modules {
         let peer = module_fixture?;
         contributions::verify(&mut app, &host, root, &peer)?;
-        lifecycle::verify(&mut app, &host, root)?;
+        lifecycle::verify(&mut app, &host, root, &peer)?;
         contributions::check_effects(root)?;
     }
     drop(host);

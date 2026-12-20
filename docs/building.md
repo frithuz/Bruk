@@ -41,11 +41,11 @@ PID and result. The path is diagnostic and goes away after shutdown.
 
 Pass `--modules` to check all thirteen native contribution points in the packaged Dev
 process. The launcher requests fixed offline fixtures over the private acknowledgement
-pipe. It accepts no package or executable from the caller. The first package uses the
-signed peer in the private app's `Contents/Helpers` directory. Its log checks one
-registration and one effect per command and step. Release omits the peer. A second
-package exercises ZIP installation, inherited and expanded
-access, failed registration, bounded restarts and quit with a hung process group. The
+pipe. It accepts no package or executable from the caller. Both packages use the same
+signed peer from the private app's `Contents/Helpers` directory. Release omits the peer.
+The first checks one registration and one effect per command and step. The second
+exercises ZIP installation, inherited and expanded access, failed registration,
+bounded restarts and quit with a hung process group. The
 launcher checks that the recorded processes disappear after the desktop exits. The
 matched in-process and SDK tests in `native_services` and `native_sessions` cover real
 provider adapters with fake upstreams.
