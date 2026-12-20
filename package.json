@@ -15,6 +15,7 @@
     "test:audit": "bash scripts/test-audit.sh",
     "test:core": "bash scripts/core.sh test",
     "test:ui": "bash scripts/nextest.sh -p factory-app --tests",
+    "test:manual": "bats scripts/check-manual-rebuild.bats",
     "test:self-host": "python3 scripts/self-host.py",
     "test:stress": "bash scripts/stress.sh",
     "test:scripts": "bats scripts/tests && python3 -m unittest discover -s scripts/tests -t scripts/tests $([ -n \"${VERBOSE:-}${DEBUG:-}\" ] && echo -v || echo -q)",

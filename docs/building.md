@@ -226,9 +226,12 @@ needs a git setting sets it in its own repository. Headless tests don't start th
 run from a terminal with `RUST_LOG` set, the app also echoes matching log records to stderr.
 
 The Documentation flows exercise the reader against the installed catalog. The stdio checks
-compare the executable's responses with that same Rust API. `scripts/check-manual-rebuild.py`
-also rebuilds both consumers with a changing manual in a disposable workspace. Native checks
-still need a Mac with a display. `scripts/check-packaged-manual.sh` starts an isolated copy
+compare the executable's responses with the Rust catalog and the Markdown sources. On macOS,
+the opt-in `pnpm pipeline manual` reuses one disposable Cargo target as the manual changes.
+This catches stale pages, headings and search results in both consumers. Use
+`pnpm pipeline manual --full` when the checkout matches `origin/main`.
+
+Native checks still need a Mac with a display. `scripts/check-packaged-manual.sh` starts an isolated copy
 with network and checkout access denied for checking focus, scrolling and the clipboard,
 then checks the same executable over stdio after the desktop quits.
 

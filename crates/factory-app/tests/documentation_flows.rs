@@ -712,7 +712,7 @@ fn help_shortcuts_reuse_the_reader_and_preserve_search_and_history() {
     }
 }
 
-/// Also run against the temporary manual in scripts/check-manual-rebuild.py.
+/// Also run against the temporary manual in scripts/check-manual-rebuild.bats.
 /// Compare against the source independently so a stale build of the catalog
 /// cannot agree with a stale reader.
 #[test]
