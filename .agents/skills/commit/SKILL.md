@@ -61,7 +61,10 @@ After a blank line, group all trailers in the final paragraph. Match the
 key and value casing exactly. Write each `Changelog:` entry on one unwrapped
 line for end users. Use separate entries for distinct changes. For Major,
 include what breaks and how to migrate. Put any issue references in the
-same block using `Fixes: #123` or `Updates: #123`.
+same block using `Fixes: #123`, `Ref: #123`, `Updates: #123`.
+
+All trailers should be one entry per value. If multiple issues are references,
+there should be multiple `Ref` trailers instead of one with comma separated values.
 
 ```text
 workflows: skip pending steps on cancellation

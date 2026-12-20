@@ -1,0 +1,355 @@
+id: implement-feature
+description: Challenge the issue, refine or cancel it as needed, then test, implement, refactor and open a pull request.
+meta:
+  bruk:
+    name: Implement Feature
+    inputs:
+      issue:
+        type: issue
+        required: true
+        description: A Bruk feature request from It's a Plan.
+    outputs:
+      pr_url: {type: string}
+context:
+  refinements: 0
+  major_approval: ""
+  pr_url: ""
+initial: challenge
+states:
+  challenge:
+    meta: {bruk: {name: Challenge the issue}}
+    invoke:
+      id: challenge
+      src: bruk.agent
+      input:
+        agent: issue-challenger
+        conversation: true
+        prompt: |
+          Fetch the latest version of {{ inputs.issue.key }} from planner on
+          every pass, including after refinement. Leave implementation for later.
+          Read the discussion and inspect the code before using ask_questions
+          to clarify requirements or narrow outdated scope. Skip questions when
+          the issue is already clear and current or nothing remains to implement.
+
+          Include the issue key, internal id and updatedAt in your assessment.
+          After the findings, record each relevant ask_questions exchange on
+          lines beginning with "Q. " and "A. ". Use only operator answers from
+          this pass and explain which acceptance criteria those decisions change.
+
+          End the report with exactly one verdict on a line by itself.
+          READY means the issue already describes a clear, testable gap.
+          REFINE means work remains and the operator's answers resolve changes
+          needed in the issue description. All blocking questions must be settled.
+          NO_CHANGE means every requested outcome is already met or no longer
+          applies. Explain why in the findings with evidence the issue author
+          can understand. This verdict triggers a comment and cancellation.
+          NEEDS_REVIEW means the issue could not be verified or the intent
+          or current behavior remains uncertain.
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                ends_with(trim(event.output.output ?? ''), '\nREFINE') &&
+                contains(event.output.output, '\nQ. ') &&
+                contains(event.output.output, '\nA. ')
+          target: check_limit
+        - guard:
+            type: bruk.when
+            params:
+              expr: ends_with(trim(event.output.output ?? ''), '\nREADY')
+          target: red
+        - guard:
+            type: bruk.when
+            params:
+              expr: ends_with(trim(event.output.output ?? ''), '\nNO_CHANGE')
+          target: record_no_change
+        - target: needs_review
+  check_limit:
+    always:
+      - guard: {type: bruk.attempts_left, params: {field: refinements, limit: 3}}
+        target: refine
+      - target: exhausted
+  refine:
+    meta: {bruk: {name: Refine the issue}}
+    entry: {type: bruk.increment, params: {field: refinements}}
+    invoke:
+      id: refine
+      src: bruk.agent
+      input:
+        agent: issue-updater
+        prompt: |
+          Refine only {{ inputs.issue.key }} using the operator's answers in
+          the challenge report. Summarize the result, then end with READY
+          on its own line only after verifying the saved issue reflects those
+          answers. Otherwise explain the blocker and end with NEEDS_REVIEW.
+
+          Challenge report
+          {{ steps.challenge.output }}
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: ends_with(trim(event.output.output ?? ''), '\nREADY')
+          target: challenge
+        - target: needs_review
+  record_no_change:
+    meta: {bruk: {name: Explain and cancel the issue}}
+    invoke:
+      id: record_no_change
+      src: bruk.agent
+      input:
+        agent: issue-closer
+        prompt: |
+          Record the no-change decision for {{ inputs.issue.key }} in Planner.
+          Use the challenger's reasoning below. Summarize what you verified
+          and end with CANCELED {{ inputs.issue.key }} on its own line only
+          after confirming the comment, label and cancellation. Otherwise
+          describe what succeeded and what blocked you, then end with INCOMPLETE.
+
+          Challenge report
+          {{ steps.challenge.output }}
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: ends_with(trim(event.output.output ?? ''), '\nCANCELED ' + inputs.issue.key)
+          target: no_change
+        - target: cancellation_failed
+  cancellation_failed:
+    invoke:
+      id: cancellation_failed
+      src: bruk.fail
+      input:
+        message: >-
+          Could not confirm the no-change comment, label and cancellation for
+          {{ inputs.issue.key }}. Check the issue activity before retrying.
+          {{ steps.record_no_change.output ?? '' }}
+  exhausted:
+    invoke:
+      id: refinement_limit
+      src: bruk.fail
+      input:
+        message: >-
+          The challenger requested another update to {{ inputs.issue.key }}
+          after {{ context.refinements }} refinements. Review the latest assessment.
+  red:
+    meta: {bruk: {name: Write failing tests}}
+    invoke:
+      id: red
+      src: bruk.agent
+      input:
+        agent: red
+        prompt: |
+          Fetch {{ inputs.issue.key }} from Planner. Write and run failing tests
+          for the ticket's remaining acceptance criteria. Use the latest
+          challenge report below to identify the gap.
+
+          End your evidence with RED on its own line only when the new tests
+          fail for the intended behavior. Otherwise explain the blocker and
+          end with BLOCKED.
+
+          Challenge report
+          {{ steps.challenge.output }}
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: ends_with(trim(event.output.output ?? ''), '\nRED')
+          target: green
+        - target: red_failed
+  red_failed:
+    invoke:
+      id: red_failed
+      src: bruk.fail
+      input:
+        message: >-
+          Could not demonstrate the missing behavior in {{ inputs.issue.key }}
+          with failing tests. {{ steps.red.output ?? '' }}
+  green:
+    meta: {bruk: {name: Implement the feature and run the full test suite}}
+    invoke:
+      id: green
+      src: bruk.agent
+      input:
+        agent: green
+        prompt: |
+          Implement {{ inputs.issue.key }} in the checkout containing Red's tests.
+          Verify the solution against the ticket and the failures below.
+
+          Once Red's tests pass, run the full workspace suite with pnpm test.
+          If either check still fails or is incomplete, explain why and end with BLOCKED.
+          Only after both pass on the final changes, end your report with
+          these two lines exactly.
+          pnpm test exited 0
+          GREEN
+
+          Latest challenge report
+          {{ steps.challenge.output }}
+
+          Red's test results
+          {{ steps.red.output }}
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                ends_with(trim(event.output.output ?? ''), '\npnpm test exited 0\nGREEN') ||
+                ends_with(trim(event.output.output ?? ''), '\npnpm test exited 0\r\nGREEN')
+          target: refactor
+        - target: green_failed
+  green_failed:
+    invoke:
+      id: green_failed
+      src: bruk.fail
+      input:
+        message: >-
+          Could not verify the implementation for {{ inputs.issue.key }}.
+          {{ steps.green.output ?? '' }}
+  refactor:
+    meta: {bruk: {name: Simplify and optimize the implementation}}
+    invoke:
+      id: refactor
+      src: bruk.agent
+      input:
+        agent: refactor
+        prompt: |
+          Review Green's implementation of {{ inputs.issue.key }} in the same
+          checkout. Simplify it or reduce unnecessary work where worthwhile.
+
+          If no improvement is warranted and you made no edits, explain why
+          and end with UNCHANGED on its own line. If you cannot verify the
+          work or any checks remain incomplete or failing, explain the blocker
+          and end with BLOCKED. After edits, only when Red's tests and the
+          full suite pass on the final code, end with these two lines exactly.
+          pnpm test exited 0
+          REFACTORED
+
+          Latest challenge report
+          {{ steps.challenge.output }}
+
+          Red's test results
+          {{ steps.red.output }}
+
+          Green's implementation and test results
+          {{ steps.green.output }}
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                ends_with(trim(event.output.output ?? ''), '\nUNCHANGED') ||
+                ends_with(trim(event.output.output ?? ''), '\npnpm test exited 0\nREFACTORED') ||
+                ends_with(trim(event.output.output ?? ''), '\npnpm test exited 0\r\nREFACTORED')
+          target: pull_request
+        - target: refactor_failed
+  refactor_failed:
+    invoke:
+      id: refactor_failed
+      src: bruk.fail
+      input:
+        message: >-
+          Could not verify the refactor for {{ inputs.issue.key }}.
+          {{ steps.refactor.output ?? '' }}
+  pull_request:
+    meta: {bruk: {name: Review the diff and submit the pull request}}
+    invoke:
+      id: pull_request
+      src: bruk.agent
+      input:
+        agent: pull-request
+        prompt: |
+          Open the pull request for {{ inputs.issue.key }}. If blocked, explain
+          why and end with BLOCKED. Otherwise reply in plain text without fences.
+          Start with OPEN_PR on its own line. List every changed repository path
+          to include, one per line, including both paths for renames. Leave one
+          blank line before the title, then one blank line before the body.
+          End the trailer block with Fixes: {{ inputs.issue.key }}
+
+          Latest challenge report
+          {{ steps.challenge.output }}
+
+          Red's test results
+          {{ steps.red.output }}
+
+          Green's implementation and test results
+          {{ steps.green.output }}
+
+          Refactor's final assessment
+          {{ steps.refactor.output }}
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                (starts_with(trim(event.output.output ?? ''), 'OPEN_PR\n') ||
+                 starts_with(trim(event.output.output ?? ''), 'OPEN_PR\r\n')) &&
+                ends_with(trim(event.output.output), '\nFixes: ' + inputs.issue.key)
+          target: check_bump
+        - target: request_failed
+  request_failed:
+    invoke:
+      id: request_failed
+      src: bruk.fail
+      input:
+        message: "Could not prepare a pull request for {{ inputs.issue.key }}. {{ steps.pull_request.output ?? '' }}"
+  check_bump:
+    always:
+      - guard:
+          type: bruk.when
+          params:
+            expr: >-
+              contains(steps.pull_request.output, '\nVersion-Bump: Major')
+        target: approve_major
+      - target: publish
+  approve_major:
+    meta: {bruk: {name: Approve the breaking change}}
+    invoke:
+      id: approve_major
+      src: bruk.gate
+      input:
+        prompt: |
+          The commit skill requires approval for a Major version bump.
+          Review the breaking change, migration and proposed trailers before publishing.
+
+          {{ steps.pull_request.output }}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+          actions: [{type: bruk.assign, params: {field: major_approval, value: approve}}]
+          target: publish
+        - target: major_declined
+  major_declined:
+    invoke:
+      id: major_declined
+      src: bruk.fail
+      input: {message: "Major version bump declined. {{ steps.approve_major.note ?? '' }}"}
+  publish:
+    meta: {bruk: {name: Commit, push and verify the open pull request}}
+    invoke:
+      id: publish
+      src: bruk.shell
+      input:
+        env:
+          PR_REQUEST: "{{ steps.pull_request.output }}"
+          MAJOR_APPROVAL: "{{ context.major_approval }}"
+        command: bash .agents/bruk/scripts/open-pull-request.sh
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                event.output.exit_code == 0 &&
+                starts_with(trim(event.output.stdout ?? ''), 'https://github.com/frithuz/Bruk/pull/')
+          actions: [{type: bruk.assign, params: {field: pr_url, value: "{{ trim(event.output.stdout) }}"}}]
+          target: pr_opened
+        - target: publish_failed
+  publish_failed:
+    invoke:
+      id: publish_failed
+      src: bruk.fail
+      input:
+        message: "Could not verify the pull request for {{ inputs.issue.key }}. {{ steps.publish.stderr ?? '' }}"
+  pr_opened: {type: final}
+  no_change: {type: final}
+  needs_review: {type: final}
+output: {pr_url: "{{ context.pr_url }}"}
