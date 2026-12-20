@@ -50,7 +50,7 @@ jobs:
       - name: Exercise the standalone Rust module over stdio
         id: native-sdk
         background: true
-        run: python3 scripts/test-native-sdk.py
+        run: pnpm test:native-sdk
 
       - name: Check external modules offline with Python and the Rust SDK
         id: module-conformance

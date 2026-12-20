@@ -1,12 +1,13 @@
 use std::{env, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use factory_test_support::package_example;
+use factory_test_support::{interrupt, package_example};
 
 const USAGE: &str =
     "usage: pnpm module:package OUTPUT [--example greeting|relay|archive|themes|vault]";
 
 fn main() -> Result<()> {
+    interrupt::listen_for_cancellation()?;
     let mut args = env::args_os().skip(1);
     let mut output = None;
     let mut example = None;

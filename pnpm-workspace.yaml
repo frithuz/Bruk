@@ -54,6 +54,15 @@ ghReleaseTools:
       - darwin
       - linux
 
+# Prepare one set of SDK programs per pipeline run. A build failure blocks
+# every consumer. A failed check leaves the other checks free to run.
+tasks:
+  test:native-sdk:host: { dependsOn: [build:native-modules] }
+  test:native-sdk:relay: { dependsOn: [build:native-modules] }
+  test:native-sdk:vault: { dependsOn: [build:native-modules] }
+  test:native-sdk:archive: { dependsOn: [build:native-modules] }
+  test:native-sdk:delivery: { dependsOn: [build:native-modules] }
+
 # `pnpm pipeline` runs the checks CI runs, these scripts from package.json, all at once, and reports
 # every failure rather than stopping at the first. To pnpm the repository is one project, so it runs
 # them all when anything differs from origin/main (a commit, a change or a new file) and none when
@@ -79,6 +88,12 @@ pipelines:
     - test:scripts:rust
   manual:
     - test:manual
+  native-sdk:
+    - test:native-sdk:host
+    - test:native-sdk:relay
+    - test:native-sdk:vault
+    - test:native-sdk:archive
+    - test:native-sdk:delivery
   self-host:
     - test:self-host
   archive:

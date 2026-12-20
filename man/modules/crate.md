@@ -29,9 +29,11 @@ protocol features such as [operation verification](verification.md#offering-a-ve
 use `run_with_features` and match both feature lists in `module.json`.
 
 See the [Notes example](../../examples/native-module/src/main.rs) and its
-[package manifest](../../examples/native-module/module.json). With the example's Cargo
-dependencies cached, run `python3 scripts/test-native-sdk.py` in the Bruk checkout to build
-and test it offline. Use the [conformance checks](testing.md#check-a-standalone-program)
+[package manifest](../../examples/native-module/module.json). After `pnpm install`, run
+`pnpm test:native-sdk` in the Bruk checkout to build and test the examples offline. An
+independent host compares Notes' replies with the published protocol, then checks what
+happens on shutdown and disconnection. The suite also exercises Relay, Vault and Archive
+with fake services. Use the [conformance checks](testing.md#check-a-standalone-program)
 on your own package.
 
 ## Built-in module library
