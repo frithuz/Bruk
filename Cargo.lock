@@ -1434,6 +1434,7 @@ dependencies = [
  "factory-runner",
  "factory-storage",
  "factory-store",
+ "factory-test-peer",
  "factory-types",
  "factory-ui-chat",
  "factory-ui-common",
@@ -1974,6 +1975,15 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "factory-test-peer"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

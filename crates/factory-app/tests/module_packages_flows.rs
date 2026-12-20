@@ -1,16 +1,19 @@
 //! Settings › Modules and the window with a local executable and an isolated Bruk folder.
 #![cfg(unix)]
 
+#[path = "module_packages_flows/approval.rs"]
+mod approval;
 mod common;
 #[path = "module_packages_flows/verification.rs"]
 mod verification;
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
+use std::{fs, path::Path, process::Command, time::Duration};
 
 use common::*;
 use factory_config::profile::Launch;
 use factory_module_api::{Capability, ModuleId, services::SettingsScope};
 use factory_modules::{SettingsBackend, SqliteSettings, packages::ExternalState};
+use factory_test_peer::Peer;
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -47,30 +50,19 @@ fn notes_package() -> Value {
     .unwrap()
 }
 
-// The protocol example reads its own manifest. Count launches outside the installation
-// so a replacement or uninstall can't erase the evidence of an unexpected start.
+// The approval peer counts launches outside the installation so a replacement
+// or uninstall can't erase the evidence of an unexpected start.
 fn notes(dir: &Path, version: &str, hosts: &[&str]) {
     let mut package = notes_package();
-    package["entrypoint"] = json!("start");
+    package["entrypoint"] = json!(Peer::Approval.name());
     package["manifest"]["version"] = json!(version);
     package["manifest"]["capabilities"] = json!([
         Capability::Settings,
         Capability::network(hosts.iter().copied())
     ]);
-    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("module.json"), package.to_string()).unwrap();
-    fs::copy(
-        "../../protocol/1.0/examples/acme.notes/bin/notes",
-        dir.join("bin/notes"),
-    )
-    .unwrap();
-    let start = dir.join("start");
-    fs::write(
-        &start,
-        "#!/bin/sh\necho start >> ../../launches\nexec ./bin/notes\n",
-    )
-    .unwrap();
-    fs::set_permissions(start, fs::Permissions::from_mode(0o755)).unwrap();
+    Peer::Approval.install(dir).unwrap();
 }
 
 fn state(home: &Path) -> Option<ExternalState> {
@@ -466,11 +458,7 @@ fn install_window_module(home: &Path) -> App {
     let source = home.join("download");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("module.json"), package.to_string()).unwrap();
-    write_fake_cli(
-        &source,
-        "notes",
-        include_str!("module_packages_flows/notes.py"),
-    );
+    Peer::Notes.install(&source).unwrap();
     let mut app = modules(home);
     app.on_pick_paths(vec![source]).unwrap();
     app.press(INSTALL).unwrap();
@@ -856,11 +844,7 @@ states:
         json!(definitions).to_string(),
     )
     .unwrap();
-    write_fake_cli(
-        source,
-        "notes",
-        include_str!("module_packages_flows/notes.py"),
-    );
+    Peer::Notes.install(source).unwrap();
 }
 
 const SUMMARIZE: &str = "id:wfe-add-composite/acme.notes/summarize";
@@ -975,11 +959,7 @@ fn install_tracker(home: &Path, verify: bool) -> App {
     }
     package["manifest"]["contributions"] = json!({"issue_sources":["notes"]});
     fs::write(installed.join("module.json"), package.to_string()).unwrap();
-    write_fake_cli(
-        &installed,
-        "notes",
-        include_str!("module_packages_flows/notes.py"),
-    );
+    Peer::Notes.install(&installed).unwrap();
     app.press(RESCAN).unwrap();
     app.wait_for_within(ROW, WAIT).unwrap();
     app.press(ROW).unwrap();
@@ -1107,11 +1087,7 @@ states:
         .with_writes(false);
     let step = json!({"descriptor":descriptor,"schema":descriptor.default_schema()});
     fs::write(installed.join("step.json"), step.to_string()).unwrap();
-    write_fake_cli(
-        &installed,
-        "notes",
-        include_str!("module_packages_flows/notes.py"),
-    );
+    Peer::Notes.install(&installed).unwrap();
     app.press(RESCAN).unwrap();
     app.wait_for_within(ROW, WAIT).unwrap();
     app.press(ROW).unwrap();
@@ -1203,11 +1179,7 @@ fn scribe(source: &Path, version: &str, name: &str) {
         .with_model(SelectChoice::new("light", format!("{name} Light")));
     let provider = json!({"descriptor":descriptor,"status":status});
     fs::write(source.join("agent.json"), provider.to_string()).unwrap();
-    write_fake_cli(
-        source,
-        "notes",
-        include_str!("module_packages_flows/notes.py"),
-    );
+    Peer::Notes.install(source).unwrap();
 }
 
 #[test]

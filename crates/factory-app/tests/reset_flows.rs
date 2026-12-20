@@ -699,11 +699,7 @@ impl LiveNotes {
         let install = |folder: &str| {
             let dir = modules.join("external").join(folder);
             put(dir.join("module.json"), &package.to_string());
-            write_fake_cli(
-                &dir,
-                "notes",
-                include_str!("module_packages_flows/notes.py"),
-            );
+            factory_test_peer::Peer::Notes.install(&dir).unwrap();
         };
         install("acme.notes");
         if duplicate {

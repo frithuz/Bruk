@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/factory-types",
     "crates/factory-test-support",
+    "crates/factory-test-peer",
     "crates/factory-fixture",
     "crates/factory-bundle",
     "crates/factory-verify",
@@ -90,6 +91,7 @@ factory-storage = { path = "crates/factory-storage" }
 factory-store = { path = "crates/factory-store" }
 factory-types = { path = "crates/factory-types" }
 factory-test-support = { path = "crates/factory-test-support" }
+factory-test-peer = { path = "crates/factory-test-peer" }
 factory-ui-chat = { path = "crates/factory-ui-chat" }
 factory-ui-common = { path = "crates/factory-ui-common" }
 factory-ui-kit = { path = "crates/factory-ui-kit" }
