@@ -248,9 +248,11 @@ impl Probe {
             .map_err(|_| "pending review")?;
         if self.mode == "reset" || self.mode == "rotate" {
             app.wait_until("before settings change", LIMIT, |_| {
-                host.telemetry
-                    .health(DIRECT_TRACES)
-                    .is_some_and(|h| h.last_success_ns.is_some())
+                [DIRECT_TRACES, DIRECT_METRICS].into_iter().all(|id| {
+                    host.telemetry
+                        .health(id)
+                        .is_some_and(|h| h.last_success_ns.is_some())
+                })
             })
             .map_err(|_| "wait for first delivery")?;
             if self.mode == "reset" {

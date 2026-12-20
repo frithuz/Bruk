@@ -29,6 +29,19 @@ struct Route<'a> {
     metrics: HashMap<(&'a str, &'a str, &'a str, Option<&'a str>), f64>,
 }
 
+fn after_approval(operation: &str) -> bool {
+    matches!(
+        operation,
+        "wait.approval"
+            | "workflow.gate"
+            | "workflow.join"
+            | "workflow.cleanup"
+            | "workflow.execute"
+            | "workflow.run"
+    ) || operation.starts_with("chat.")
+        || operation.starts_with("agent.")
+}
+
 impl<'a> Route<'a> {
     fn add_span(&mut self, id: &'a str, span: Span<'a>) -> Result<()> {
         ensure!(self.spans.insert(id, span).is_none(), "duplicate span");
@@ -125,7 +138,7 @@ impl<'a> Route<'a> {
         Ok(())
     }
 
-    fn complete(&self) -> Result<()> {
+    fn complete(&self, workflow_outcome: &str) -> Result<()> {
         let mut roots = HashSet::new();
         let mut workflow = 0;
         let mut chats = 0;
@@ -140,7 +153,7 @@ impl<'a> Route<'a> {
             if span.parent.is_none() {
                 ensure!(roots.insert(span.trace), "duplicate trace root");
                 match (span.operation, span.outcome) {
-                    ("workflow.run", "success") => workflow += 1,
+                    ("workflow.run", outcome) if outcome == workflow_outcome => workflow += 1,
                     ("chat.turn", "success") => chats += 1,
                     _ => bail!("unexpected root or outcome"),
                 }
@@ -232,25 +245,14 @@ impl<'a> Route<'a> {
             );
             pending = span.parent.and_then(|p| active.spans.get_key_value(p));
         }
-        let late = |operation: &str| {
-            matches!(
-                operation,
-                "wait.approval"
-                    | "workflow.gate"
-                    | "workflow.join"
-                    | "workflow.cleanup"
-                    | "workflow.execute"
-                    | "workflow.run"
-            )
-        };
         ensure!(
             !self.spans.is_empty()
                 && self.spans.len() < active.spans.len()
                 && self.spans.iter().all(|(id, span)| span.parent.is_some()
                     && span.trace == workflow
-                    && !late(span.operation)
+                    && !after_approval(span.operation)
                     && active.spans.get(id) == Some(span))
-                && self.metrics.iter().all(|(key, n)| !late(key.2)
+                && self.metrics.iter().all(|(key, n)| !after_approval(key.2)
                     && active
                         .metrics
                         .get(key)
@@ -274,6 +276,10 @@ fn details(spans: &[Value]) -> Result<()> {
             && attribute(s, "bruk.attempt").and_then(Value::as_str) == Some("2")),
         "retry missing"
     );
+    chat_details(spans)
+}
+
+fn chat_details(spans: &[Value]) -> Result<()> {
     let sessions: Vec<_> = spans
         .iter()
         .filter(|s| s["name"] == "chat.turn")
@@ -315,13 +321,53 @@ fn details(spans: &[Value]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn compare(case: &str, delivery: &Delivery) -> Result<Value> {
+pub(super) fn compare(case: &str, delivery: &Delivery, requests: usize) -> Result<Value> {
     let mut direct = Route::default();
     let mut forwarded = Route::default();
     direct.direct(delivery)?;
     forwarded.forwarded(delivery)?;
+    if matches!(
+        case,
+        "denied" | "busy" | "slow" | "cancel" | "reset" | "rotate"
+    ) {
+        ensure!(
+            !direct.spans.is_empty() && !direct.metrics.is_empty(),
+            "outage was not exercised"
+        );
+        match case {
+            "reset" => {
+                ensure!(
+                    direct
+                        .spans
+                        .values()
+                        .all(|s| s.parent.is_some() && !after_approval(s.operation))
+                        && direct.metrics.keys().all(|key| !after_approval(key.2)),
+                    "delivery after reset"
+                );
+                direct.check_metrics(false)?;
+            }
+            "rotate" => {
+                // In-flight parents do not transfer to a replacement grant.
+                // Only the two subsequent chats have complete trace trees.
+                let traces = direct
+                    .spans
+                    .values()
+                    .map(|s| s.trace)
+                    .collect::<HashSet<_>>();
+                ensure!(traces.len() == 3, "missing traces across rotation");
+                chat_details(&delivery.spans)?;
+                direct.check_metrics(true)?;
+            }
+            "cancel" => {
+                direct.complete("cancelled")?;
+                details(&delivery.spans)?;
+            }
+            _ => {}
+        }
+        return Ok(json!({"requests":requests}));
+    }
     if !matches!(case, "relay" | "stop-direct") {
-        direct.complete()?;
+        direct.complete("success")?;
         details(&delivery.spans)?;
     }
     match case {
@@ -353,10 +399,10 @@ pub(super) fn compare(case: &str, delivery: &Delivery) -> Result<Value> {
         }
         "stop-relay" => forwarded.stopped(&direct)?,
         "stop-direct" => {
-            forwarded.complete()?;
+            forwarded.complete("success")?;
             direct.stopped(&forwarded)?;
         }
-        "relay" => forwarded.complete()?,
+        "relay" => forwarded.complete("success")?,
         "direct" => (),
         _ => bail!("unsupported routing case"),
     }

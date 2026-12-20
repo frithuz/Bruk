@@ -30,6 +30,13 @@ const CASES: &[&str] = &[
     "split",
     "stop-relay",
     "stop-direct",
+    "denied",
+    "busy",
+    "slow",
+    "offline",
+    "cancel",
+    "reset",
+    "rotate",
 ];
 
 fn relay(case: &str) -> bool {
@@ -62,6 +69,27 @@ fn exercise_cases(mut check: impl FnMut(&str) -> Result<Value>) -> Result<Value>
     Ok(result)
 }
 
+fn collector(case: &str) -> Result<Receiver> {
+    if case == "offline" {
+        return Receiver::offline();
+    }
+    let status = match case {
+        "denied" => 401,
+        "busy" => 429,
+        _ => 200,
+    };
+    let stall = case == "slow";
+    Receiver::listen(0, 8 * 1024 * 1024, move |_, _| {
+        let mut response = Response::json(status, &json!({}));
+        if stall {
+            // The desktop's own bounded drain must finish without a reply.
+            response.delay = Duration::from_secs(60);
+            response.disconnect = true;
+        }
+        Ok(response)
+    })
+}
+
 fn run(
     snapshot: &Snapshot,
     case: &str,
@@ -70,10 +98,7 @@ fn run(
     timeout: Duration,
 ) -> Result<Value> {
     ensure!(!process::cancelled(), "cancelled");
-    let receiver = Receiver::listen(0, 8 * 1024 * 1024, |_, _| {
-        Ok(Response::json(200, &json!({})))
-    })
-    .context("could not start loopback collector")?;
+    let receiver = collector(case).context("could not start loopback collector")?;
     let collector = receiver.address.port();
     let bridge = if relay(case) {
         fs::create_dir(home).context("could not prepare relay home")?;
@@ -90,6 +115,9 @@ fn run(
         },
         timeout,
     )?;
+    if case == "slow" {
+        receiver.cancel();
+    }
     let requests = receiver.into_requests().context("collector failed")?;
     if let Some(bridge) = bridge {
         let frames = bridge.finish().map_err(sdk_failure)?;

@@ -1,5 +1,5 @@
 //! Inspect every received envelope before comparing across batch boundaries.
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use factory_test_support::Request;
@@ -46,7 +46,10 @@ fn items(data: &Value, resources: &str, scopes: &str, items: &str) -> Result<Vec
     Ok(rows)
 }
 
-fn inspect(request: &Request) -> Result<Value> {
+const ORIGINAL: &str = "Bearer KEY_CANARY";
+const ROTATED: &str = "Bearer ROTATED_CANARY";
+
+fn inspect(request: &Request, rotate: bool) -> Result<Value> {
     ensure!(
         request.method == "POST" && request.header("content-type") == Some("application/json"),
         "expected JSON POST"
@@ -68,7 +71,10 @@ fn inspect(request: &Request) -> Result<Value> {
         }
     }
     if request.path == "/v1/traces" {
-        ensure!(auth == Some("Bearer KEY_CANARY"), "wrong trace key");
+        ensure!(
+            auth == Some(ORIGINAL) || (rotate && auth == Some(ROTATED)),
+            "wrong trace key"
+        );
     } else {
         ensure!(auth.is_none(), "authorization crossed routes");
     }
@@ -90,18 +96,45 @@ fn inspect(request: &Request) -> Result<Value> {
 }
 
 pub(super) fn verify(case: &str, requests: &[Arc<Request>]) -> Result<Value> {
-    if case == "off" {
+    if matches!(case, "off" | "offline") {
         ensure!(requests.is_empty(), "disabled route delivered data");
         return Ok(json!({"requests":0}));
     }
     let mut delivery = Delivery::default();
+    let mut batches = HashSet::new();
+    let mut retried = false;
+    let mut rotated = false;
     for request in requests {
-        let body = inspect(request)?;
+        let body = inspect(request, case == "rotate")?;
+        if matches!(case, "denied" | "busy" | "slow")
+            && !batches.insert((&request.path, &request.body))
+        {
+            // An HTTP retry must repeat an entire request, not duplicate
+            // one span within the original envelope.
+            ensure!(case != "denied", "retried authorization error");
+            retried |= request.path == "/v1/traces";
+            continue;
+        }
         match request.path.as_str() {
             "/v1/traces" if case != "relay" => {
-                delivery
-                    .spans
-                    .extend(items(&body, "resourceSpans", "scopeSpans", "spans")?)
+                let spans = items(&body, "resourceSpans", "scopeSpans", "spans")?;
+                if case == "rotate" {
+                    let new_key = request.header("authorization") == Some(ROTATED);
+                    ensure!(
+                        !new_key || !delivery.spans.is_empty(),
+                        "missing original trace key"
+                    );
+                    ensure!(new_key || !rotated, "trace key reverted");
+                    ensure!(
+                        new_key
+                            || spans
+                                .iter()
+                                .all(|s| s["name"] != "chat.turn" && s["name"] != "agent.turn"),
+                        "chat sent with stale key"
+                    );
+                    rotated = new_key;
+                }
+                delivery.spans.extend(spans);
             }
             "/v1/metrics" if case != "relay" => {
                 delivery
@@ -114,5 +147,10 @@ pub(super) fn verify(case: &str, requests: &[Arc<Request>]) -> Result<Value> {
             _ => bail!("unexpected destination"),
         }
     }
-    routes::compare(case, &delivery)
+    ensure!(
+        case != "rotate" || rotated,
+        "key rotation did not reach receiver"
+    );
+    ensure!(case != "busy" || retried, "no overload retry");
+    routes::compare(case, &delivery, requests.len())
 }

@@ -332,3 +332,164 @@ fn exported_batches_are_matched_to_unmodified_sdk_replies() {
     assert!(check_sdk("both", &frames, &[]).is_err());
     assert!(check_sdk("both", &frames[..1], &[req]).is_err());
 }
+
+fn early_requests() -> Vec<Arc<Request>> {
+    capture("stop-direct")
+        .into_iter()
+        .filter(|r| r.path != "/records")
+        .collect()
+}
+
+#[test]
+fn unavailable_destinations_require_real_traffic_and_distinct_retry_policies() {
+    let mut traffic = early_requests();
+    assert_eq!(
+        delivery::verify("offline", &[]).unwrap(),
+        json!({"requests":0})
+    );
+    assert!(delivery::verify("offline", &traffic).is_err());
+    for case in ["denied", "busy", "slow", "cancel", "reset", "rotate"] {
+        assert!(delivery::verify(case, &[]).is_err(), "{case}");
+        assert!(delivery::verify(case, &traffic[..1]).is_err(), "{case}");
+        assert!(delivery::verify(case, &traffic[1..]).is_err(), "{case}");
+    }
+    for case in ["denied", "slow"] {
+        assert_eq!(
+            delivery::verify(case, &traffic).unwrap(),
+            json!({"requests":2})
+        );
+    }
+    assert!(delivery::verify("busy", &traffic).is_err());
+    traffic.push(traffic[1].clone());
+    assert!(
+        delivery::verify("busy", &traffic).is_err(),
+        "only retried metrics"
+    );
+    assert!(delivery::verify("denied", &traffic).is_err());
+    traffic.push(traffic[0].clone());
+    assert_eq!(
+        delivery::verify("busy", &traffic).unwrap(),
+        json!({"requests":4})
+    );
+    traffic.remove(2);
+    assert!(delivery::verify("denied", &traffic).is_err());
+}
+
+#[test]
+fn reset_must_cut_off_both_roots_and_chat_usage() {
+    let early = early_requests();
+    assert_eq!(
+        delivery::verify("reset", &early).unwrap(),
+        json!({"requests":2})
+    );
+    let complete = capture("direct");
+    let body: Value = serde_json::from_slice(&complete[0].body).unwrap();
+    let spans = body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    for op in ["workflow.run", "chat.turn", "agent.turn", "wait.approval"] {
+        let row = spans.iter().find(|s| s["name"] == op).unwrap();
+        let mut late = early.clone();
+        late.push(request(
+            "/v1/traces",
+            json!({"resourceSpans":[{"scopeSpans":[{"spans":[row]}]}]}),
+        ));
+        assert!(delivery::verify("reset", &late).is_err(), "{op}");
+    }
+    let late_metrics = [early[0].clone(), complete[1].clone()];
+    assert!(delivery::verify("reset", &late_metrics).is_err());
+}
+
+#[test]
+fn rotation_requires_the_original_key_followed_by_the_replacement_only() {
+    let mut requests = capture("direct");
+    let mut traces: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let spans = traces["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array_mut()
+        .unwrap();
+    spans.retain(|s| s["traceId"] != "w");
+    let original = early_requests().remove(0);
+    let mut rotated = request("/v1/traces", traces);
+    Arc::get_mut(&mut rotated).unwrap().headers[1].1 = "Bearer ROTATED_CANARY".into();
+    requests[0] = original.clone();
+    assert!(
+        delivery::verify("rotate", &requests).is_err(),
+        "rotation never happened"
+    );
+    requests.push(rotated);
+    assert_eq!(
+        delivery::verify("rotate", &requests).unwrap(),
+        json!({"requests":3})
+    );
+    assert!(delivery::verify("direct", &requests).is_err());
+    assert!(
+        delivery::verify("rotate", &requests[1..]).is_err(),
+        "missing original key"
+    );
+    requests.push(original);
+    assert!(
+        delivery::verify("rotate", &requests).is_err(),
+        "reverted key"
+    );
+    assert!(
+        delivery::verify("rotate", &capture("direct")).is_err(),
+        "chats used stale key"
+    );
+}
+
+#[test]
+fn stop_requires_a_cancelled_workflow_and_complete_chats() {
+    let mut requests = capture("direct");
+    assert!(
+        delivery::verify("cancel", &requests).is_err(),
+        "workflow succeeded"
+    );
+    let mut body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let root = &mut body["resourceSpans"][0]["scopeSpans"][0]["spans"][1];
+    assert_eq!(root["name"], "workflow.run");
+    root["attributes"][0] = attr("bruk.outcome", json!("cancelled"));
+    requests[0] = request("/v1/traces", body);
+    assert_eq!(
+        delivery::verify("cancel", &requests).unwrap(),
+        json!({"requests":2})
+    );
+    requests[1] = early_requests().remove(1);
+    assert!(
+        delivery::verify("cancel", &requests).is_err(),
+        "chat usage missing"
+    );
+}
+
+#[test]
+fn local_responses_are_controlled_and_cancellation_releases_a_stalled_request() {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        time::Instant,
+    };
+    let limit = Duration::from_secs(3);
+    let offline = collector("offline").unwrap();
+    assert!(TcpStream::connect_timeout(&offline.address, limit).is_err());
+    for case in ["denied", "busy", "slow"] {
+        let receiver = collector(case).unwrap();
+        let mut socket = TcpStream::connect_timeout(&receiver.address, limit).unwrap();
+        socket.set_read_timeout(Some(limit)).unwrap();
+        socket.set_write_timeout(Some(limit)).unwrap();
+        socket
+            .write_all(b"POST /v1/traces HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+            .unwrap();
+        assert_eq!(receiver.request(limit).unwrap().path, "/v1/traces");
+        if case == "slow" {
+            let start = Instant::now();
+            receiver.cancel();
+            receiver.finish();
+            assert!(start.elapsed() < limit);
+        } else {
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).unwrap();
+            let status = if case == "denied" { 401 } else { 429 };
+            assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")));
+            receiver.finish();
+        }
+    }
+}
