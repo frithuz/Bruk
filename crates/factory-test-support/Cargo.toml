@@ -16,10 +16,8 @@ factory-types.workspace = true
 # Select the workspace's Rust backend for zip's deflate-flate2 feature.
 flate2.workspace = true
 httparse = "1.10"
+libc.workspace = true
 serde_json.workspace = true
 socket2 = "0.6"
 tempfile.workspace = true
 zip.workspace = true
-
-[dev-dependencies]
-libc.workspace = true

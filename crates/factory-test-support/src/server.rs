@@ -18,6 +18,14 @@ const MAX_ACTIVE: usize = 32;
 const MAX_CONNECTIONS: usize = 4096;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Limits {
+    Peers(usize),
+    Capture,
+    // A walkthrough retains no traffic and only limits concurrent clients.
+    Walkthrough,
+}
+
 #[derive(Default)]
 pub(crate) struct Budget(AtomicUsize);
 
@@ -50,15 +58,18 @@ impl Server {
     /// An HTTP receiver keeps listening until its owner stops it.
     pub fn listen(
         port: u16,
-        expected: Option<usize>,
+        limits: Limits,
         serve: impl Fn(TcpStream, usize, &CancelToken) -> Result<()> + Send + Sync + 'static,
     ) -> Result<(SocketAddr, Self)> {
-        if let Some(n) = expected {
+        let expected = if let Limits::Peers(n) = limits {
             ensure!(
                 (1..=MAX_CONNECTIONS).contains(&n),
                 "invalid connection count"
             );
-        }
+            Some(n)
+        } else {
+            None
+        };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -98,10 +109,16 @@ impl Server {
                         }
                         Err(e) => return Err(e.into()),
                     };
-                    ensure!(
-                        workers.len() < MAX_ACTIVE && accepted < MAX_CONNECTIONS,
-                        "loopback connection limit exceeded"
-                    );
+                    if matches!(limits, Limits::Walkthrough) {
+                        if workers.len() >= MAX_ACTIVE {
+                            continue;
+                        }
+                    } else {
+                        ensure!(
+                            workers.len() < MAX_ACTIVE && accepted < MAX_CONNECTIONS,
+                            "loopback connection limit exceeded"
+                        );
+                    }
                     // macOS also applies the listener's nonblocking flag to accepted sockets.
                     stream.set_nonblocking(false)?;
                     stream.set_nodelay(true)?;
@@ -155,6 +172,11 @@ impl Server {
     pub fn cancel(&self) {
         self.cancel.cancel();
         self.drain.cancel();
+    }
+
+    pub fn wait_until(&mut self, stopping: impl Fn() -> bool) -> Result<()> {
+        while !stopping() && !self.cancel.wait_timeout(Duration::from_millis(50)) {}
+        self.finish(Duration::ZERO)
     }
 
     pub fn finish(&mut self, grace: Duration) -> Result<()> {

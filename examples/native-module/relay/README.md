@@ -10,11 +10,16 @@ From the checkout root with the workspace dependencies installed, run
 ```sh
 pnpm module:package --example relay target/relay-demo
 pnpm module:check target/relay-demo/acme.relay --scenario examples/native-module/relay/scenario.json
-python3 examples/native-module/relay/receive.py
+pnpm module:receive relay
 ```
 
 Choose a fresh output folder on each build. The offline scenario exercises
 both signals, a settings callback, JSON mapping, flush and shutdown.
+
+The receiver listens at `http://127.0.0.1:4319/records`. To choose another
+port, run `pnpm module:receive relay --port 4321`. It accepts a POST with
+1–64 rows within 256 KiB and allows five seconds to read the request.
+It prints only the accepted rows and discards the headers.
 
 Install the resulting ZIP in **Settings › Modules** and approve the local
 network and settings permissions. Keep port 4319 or set the same port in

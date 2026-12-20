@@ -1,10 +1,7 @@
 //! Bound each external tool and reclaim its entire process group before returning.
 use std::{
     io::{self, Read, Write},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -12,26 +9,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use factory_types::{ChildCommand, ChildOutput, kill_process_tree};
 
-static CANCELLED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn stop(_: libc::c_int) {
-    CANCELLED.store(true, Ordering::Relaxed);
-}
-
-pub fn listen_for_cancellation() -> Result<()> {
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler has C signal ABI and only stores to a static atomic.
-        let previous = unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) };
-        if previous == libc::SIG_ERR {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
-    Ok(())
-}
-
-pub fn cancelled() -> bool {
-    CANCELLED.load(Ordering::Relaxed)
-}
+pub use factory_test_support::interrupt::{cancelled, listen_for_cancellation};
 
 fn drain(mut stream: impl Read + Send + 'static, log: bool) -> mpsc::Receiver<io::Result<Vec<u8>>> {
     let (send, recv) = mpsc::channel();

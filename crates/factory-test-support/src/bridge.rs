@@ -16,7 +16,7 @@ use factory_module_protocol::MAX_FRAME;
 use factory_types::{ChildCommand, kill_process_tree};
 use serde_json::Value;
 
-use crate::server::{Budget, Server};
+use crate::server::{Budget, Limits, Server};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Direction {
@@ -160,9 +160,10 @@ impl SdkBridge {
             budget: Budget::default(),
             frames: tx,
         };
-        let (address, server) = Server::listen(0, Some(connections), move |stream, id, token| {
-            capture.serve(stream, id, token, &binary, &home, timeout)
-        })?;
+        let (address, server) =
+            Server::listen(0, Limits::Peers(connections), move |stream, id, token| {
+                capture.serve(stream, id, token, &binary, &home, timeout)
+            })?;
         Ok(Self {
             address,
             server,

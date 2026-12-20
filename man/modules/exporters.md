@@ -10,19 +10,21 @@ keys and pricing logic in your module.
 The [relay](../../examples/native-module/examples/relay.rs) uses the Rust SDK
 in a standalone Cargo workspace. It maps records to a small JSON payload
 and asks Bruk to send it to a loopback service. It needs no account.
-Start in a Bruk checkout with Rust, Python 3 and the workspace dependencies
+Start in a Bruk checkout with the workspace dependencies
 installed. Use a fresh output folder.
 
 ```sh
 out="$(mktemp -d)"
 pnpm module:package --example relay "$out"
 pnpm module:check "$out/acme.relay" --scenario examples/native-module/relay/scenario.json
-python3 examples/native-module/relay/receive.py
+pnpm module:receive relay
 ```
 
 The [scenario](../../examples/native-module/relay/scenario.json) runs offline
 and checks exact replies for a destination, a mixed batch, flush and shutdown.
-The last command starts the test receiver on port 4319. Keep it running.
+The last command starts the test receiver at `http://127.0.0.1:4319/records`.
+Keep it running. Use synthetic data, since each accepted batch appears in
+your terminal.
 
 1. Open a fresh [Bruk Dev session](../about/bruk-dev.md). In **Settings ›
    Modules**, choose **Install Module…** and select the printed ZIP. Review
@@ -30,7 +32,7 @@ The last command starts the test receiver on port 4319. Keep it running.
    install only code you trust.
 2. In **Settings › Telemetry › Local telemetry relay**, confirm the port.
    If necessary, change it and restart the receiver with the matching
-   `--port` argument.
+   `--port` argument, for example `pnpm module:receive relay --port 4321`.
 3. In **Settings › Telemetry › OpenTelemetry**, choose **Configure…**, allow
    external delivery and approve traces and metrics under the relay. Keep
    both direct send switches off. Choose **Apply**.

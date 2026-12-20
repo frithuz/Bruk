@@ -11,7 +11,7 @@ use factory_module_api::CancelToken;
 use serde_json::Value;
 use socket2::{Domain, Socket, Type};
 
-use crate::server::{Budget, Server};
+use crate::server::{Budget, Limits, Server};
 
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -36,8 +36,13 @@ impl Request {
             .map(|(_, value)| value.as_str())
     }
 
-    fn read(stream: &mut TcpStream, limit: usize, budget: &Budget) -> Result<Option<Self>> {
-        let deadline = Instant::now() + IO_LIMIT;
+    fn read(
+        stream: &mut TcpStream,
+        limit: usize,
+        timeout: Duration,
+        budget: Option<&Budget>,
+    ) -> Result<Option<Self>> {
+        let deadline = Instant::now() + timeout;
         let mut buffer = [0; MAX_HEAD];
         let mut used = 0;
         let next = |stream: &mut TcpStream, buf: &mut [u8]| -> Result<usize> {
@@ -87,7 +92,9 @@ impl Request {
         ensure!(method == "GET" || size.is_some(), "missing Content-Length");
         let size = size.unwrap_or(0);
         ensure!(size <= limit, "HTTP body exceeds {limit} bytes");
-        budget.charge(offset + size)?;
+        if let Some(budget) = budget {
+            budget.charge(offset + size)?;
+        }
         let mut body = buffer[offset..used].to_vec();
         let mut filled = body.len();
         ensure!(filled <= size, "unexpected bytes after HTTP body");
@@ -156,6 +163,46 @@ impl Response {
     }
 }
 
+/// Long-running local examples do not record requests. A malformed request,
+/// read timeout or disconnected client only closes that connection.
+pub struct Listener {
+    pub address: SocketAddr,
+    server: Server,
+}
+
+impl Listener {
+    pub fn bind(
+        port: u16,
+        body_limit: usize,
+        timeout: Duration,
+        reply: impl Fn(&Request, &CancelToken) -> Result<Response> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        ensure!(body_limit <= MAX_BODY, "invalid HTTP body limit");
+        ensure!(
+            !timeout.is_zero() && timeout <= Duration::from_secs(10),
+            "invalid HTTP read timeout"
+        );
+        let (address, server) =
+            Server::listen(port, Limits::Walkthrough, move |mut stream, _, cancel| {
+                let response = match Request::read(&mut stream, body_limit, timeout, None) {
+                    Ok(Some(request)) => reply(&request, cancel)?,
+                    Ok(None) => return Ok(()),
+                    Err(_) => Response::new(400, []),
+                };
+                if !crate::interrupt::cancelled() {
+                    let _ = response.send(stream, cancel);
+                }
+                Ok(())
+            })?;
+        Ok(Self { address, server })
+    }
+
+    /// Stop accepting connections and interrupt outstanding reads at shutdown.
+    pub fn wait_until(mut self, stopping: impl Fn() -> bool) -> Result<()> {
+        self.server.wait_until(stopping)
+    }
+}
+
 pub struct Receiver {
     pub address: SocketAddr,
     server: Option<Server>,
@@ -197,26 +244,28 @@ impl Receiver {
         ensure!(body_limit <= MAX_BODY, "invalid HTTP body limit");
         let (tx, requests) = mpsc::channel();
         let budget = Budget::default();
-        let (address, server) = Server::listen(port, None, move |mut stream, _, cancel| {
-            let request = match Request::read(&mut stream, body_limit, &budget) {
-                Ok(Some(request)) => Arc::new(request),
-                Ok(None) => return Ok(()),
-                Err(_) if cancel.is_cancelled() => return Ok(()),
-                Err(e) => {
-                    let _ = Response::new(400, []).send(stream, cancel);
+        let (address, server) =
+            Server::listen(port, Limits::Capture, move |mut stream, _, cancel| {
+                let request = match Request::read(&mut stream, body_limit, IO_LIMIT, Some(&budget))
+                {
+                    Ok(Some(request)) => Arc::new(request),
+                    Ok(None) => return Ok(()),
+                    Err(_) if cancel.is_cancelled() => return Ok(()),
+                    Err(e) => {
+                        let _ = Response::new(400, []).send(stream, cancel);
+                        return Err(e);
+                    }
+                };
+                tx.send(request.clone())
+                    .map_err(|_| anyhow::anyhow!("receiver closed"))?;
+                let response = reply(&request, cancel)?;
+                if let Err(e) = response.send(stream, cancel)
+                    && !cancel.is_cancelled()
+                {
                     return Err(e);
                 }
-            };
-            tx.send(request.clone())
-                .map_err(|_| anyhow::anyhow!("receiver closed"))?;
-            let response = reply(&request, cancel)?;
-            if let Err(e) = response.send(stream, cancel)
-                && !cancel.is_cancelled()
-            {
-                return Err(e);
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
         Ok(Self {
             address,
             server: Some(server),

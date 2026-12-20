@@ -27,6 +27,7 @@
     "lint:fix": "bash scripts/lint-fix.sh",
     "lint:modules": "bash scripts/check-module-boundaries.sh",
     "module:package": "cargo run --quiet --offline --locked -p factory-test-support --bin module-package --",
+    "module:receive": "cargo run --quiet --offline --locked -p factory-test-support --bin module-receive --",
     "module:check": "node scripts/module-conformance.mjs",
     "telemetry": "pnpm pipeline telemetry --full --offline --no-cache --ignore-scripts --workspace-concurrency 1",
     "telemetry:offline": "cargo test --offline --locked -p factory-module-langfuse",
