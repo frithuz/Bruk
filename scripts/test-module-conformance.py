@@ -88,7 +88,7 @@ class Conformance(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             package = Path(temp) / "acme.notes"
             shutil.copytree(NOTES, package)
-            shutil.copy(EXAMPLES / "broken.py", package / "bin/notes")
+            shutil.copy(EXAMPLES / "broken.mjs", package / "bin/notes")
             for fault in ["malformed", "wrong-id", "oversize", "disagree", "orphan"]:
                 with self.subTest(fault):
                     (package / "fault").write_text(fault)
@@ -107,7 +107,7 @@ class Conformance(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             package = Path(temp) / "acme.notes"
             shutil.copytree(NOTES, package)
-            shutil.copy(EXAMPLES / "broken.py", package / "bin/notes")
+            shutil.copy(EXAMPLES / "broken.mjs", package / "bin/notes")
             (package / "fault").write_text("orphan")
             manifest = json.loads((package / "module.json").read_text())
             for delta in [

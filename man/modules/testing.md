@@ -24,7 +24,7 @@ whether the live manifest and registrations agree with the package. Check the di
 resources and permissions separately when you assemble the package.
 
 A failure names the contract or method to check. For example, try
-`pnpm module:check protocol/1.0/examples/acme.notes --executable protocol/1.0/examples/broken.py`
+`pnpm module:check protocol/1.0/examples/acme.notes --executable protocol/1.0/examples/broken.mjs`
 to see what happens when a program prints a banner on stdout. Keep diagnostics on stderr.
 The checker discards stderr and omits reply contents from its reports.
 
