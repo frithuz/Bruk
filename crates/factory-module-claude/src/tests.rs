@@ -671,7 +671,7 @@ fn read_only_sessions_have_no_writing_tools() {
         json!([])
     );
     let settings = &new["_meta"]["claudeCode"]["options"]["settings"];
-    // The writing tools, and Claude's own subagents, which no session has.
+    // Read-only sessions also deny the writing tools.
     assert_eq!(
         settings["permissions"]["deny"],
         json!([
@@ -682,7 +682,8 @@ fn read_only_sessions_have_no_writing_tools() {
             "Task",
             "Workflow",
             "ListAgents",
-            "SendMessage"
+            "SendMessage",
+            "ScheduleWakeup"
         ])
     );
     assert_eq!(
@@ -1005,6 +1006,13 @@ fn reopened_sessions_resume_and_count_their_first_turn() {
     assert_eq!(
         resume["_meta"]["claudeCode"]["options"]["settingSources"],
         json!(["project", "local"])
+    );
+    let denied = &resume["_meta"]["claudeCode"]["options"]["settings"]["permissions"]["deny"];
+    assert!(
+        denied
+            .as_array()
+            .unwrap()
+            .contains(&json!("ScheduleWakeup"))
     );
     reopened
         .prompt(PromptRequest::text("two"), &CancelToken::new())
@@ -1868,7 +1876,8 @@ fn the_agents_tool_lists_reach_claudes_settings_and_its_requests_name_their_tool
             "Task",
             "Workflow",
             "ListAgents",
-            "SendMessage"
+            "SendMessage",
+            "ScheduleWakeup"
         ])
     );
     assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
@@ -1896,14 +1905,13 @@ fn the_agents_tool_lists_reach_claudes_settings_and_its_requests_name_their_tool
     assert_eq!(requests[0].command.as_deref(), Some("git push"));
     session.close().unwrap();
 
-    // A session without tool lists keeps the mode's settings (with Claude's own subagents off,
-    // as in every session) and says nothing about them.
+    // A session without tool lists keeps the rules that apply to every session.
     let callbacks = Arc::new(RecordingSessionCallbacks::new());
     let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
     let new = &f.fake.received("session/new")[1];
     assert_eq!(
         new["_meta"]["claudeCode"]["options"]["settings"]["permissions"],
-        json!({ "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] })
+        json!({ "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage", "ScheduleWakeup"] })
     );
     assert!(
         callbacks

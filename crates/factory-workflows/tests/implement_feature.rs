@@ -1,0 +1,266 @@
+//! Exercise Bruk's own project workflow without running agents or publishing.
+use factory_types::ProjectSandboxMode;
+use factory_workflows::{
+    definitions::BrukCatalog,
+    machine::{Event, Machine, Run},
+};
+use serde_json::{Value, json};
+use std::{path::Path, sync::LazyLock};
+
+const RED: &str = "assertion failed\nFOCUSED FAIL\nRED";
+const GREEN: &str = "fixed\nFOCUSED PASS\nGREEN";
+const REFACTORED: &str = "simplified\r\nFOCUSED PASS\r\nREFACTORED";
+
+fn project() -> BrukCatalog {
+    BrukCatalog::load_for_project(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
+static MACHINE: LazyLock<Machine> = LazyLock::new(|| {
+    let catalog = project();
+    let chart = catalog
+        .charts
+        .workflow("project/implement-feature")
+        .unwrap();
+    catalog.charts.registry.compile(&chart.document).unwrap()
+});
+
+fn start() -> Run {
+    MACHINE
+        .start("feature", json!({"issue":{"key":"BRUK-42"}}), 0)
+        .unwrap()
+}
+
+fn finish(run: &mut Run, id: &str, output: Value) {
+    let work = &run.pending()[0];
+    assert_eq!(work.invoke_id, id, "{work:?}");
+    run.apply(Event::Completed(work.id.clone(), output))
+        .unwrap();
+}
+
+fn reply(run: &mut Run, id: &str, report: &str) {
+    assert_eq!(run.pending()[0].input["agent"], id);
+    finish(run, id, json!({"output":report}));
+}
+
+fn suite(run: &mut Run, id: &str, code: i32) {
+    let work = &run.pending()[0];
+    assert_eq!(work.src, "bruk.shell");
+    assert_eq!(work.input["command"], "pnpm test");
+    assert_eq!(work.input["env"]["CARGO_BUILD_JOBS"], "2");
+    assert_eq!(work.input["env"]["NEXTEST_TEST_THREADS"], "1");
+    finish(
+        run,
+        id,
+        json!({"exit_code":code,"output":"suite diagnostics"}),
+    );
+}
+
+fn ready() -> Run {
+    let mut run = start();
+    finish(&mut run, "prepare", json!({"exit_code":0}));
+    finish(&mut run, "challenge", json!({"output":"confirmed\nREADY"}));
+    run
+}
+
+fn implemented() -> Run {
+    let mut run = ready();
+    reply(&mut run, "red", RED);
+    reply(&mut run, "green", GREEN);
+    run
+}
+
+fn refactored(report: &str) -> Run {
+    let mut run = implemented();
+    suite(&mut run, "test_green", 0);
+    reply(&mut run, "refactor", report);
+    run
+}
+
+#[test]
+fn focused_agents_remain_sandboxed_and_leave_the_workspace_suite_to_bruk() {
+    let catalog = project();
+    for name in ["red", "green", "refactor"] {
+        let agent = catalog.resolve_agent(name).unwrap();
+        assert_eq!(agent.sandbox, Some(ProjectSandboxMode::WorkspaceWrite));
+        for tool in ["Bash(pnpm test)", "Bash(pnpm run test)"] {
+            assert!(
+                agent.tools.deny.iter().any(|rule| rule == tool),
+                "{name}: {tool}"
+            );
+        }
+    }
+}
+
+#[test]
+fn preparation_precedes_every_agent_and_stops_on_install_failure() {
+    let mut run = start();
+    let work = &run.pending()[0];
+    assert_eq!(work.src, "bruk.shell");
+    assert_eq!(work.input["env"]["CARGO_BUILD_JOBS"], "2");
+    finish(
+        &mut run,
+        "prepare",
+        json!({"exit_code":1,"output":"stale lockfile"}),
+    );
+    let failure = &run.pending()[0];
+    assert_eq!(failure.src, "bruk.fail");
+    assert!(
+        failure.input["message"]
+            .as_str()
+            .unwrap()
+            .contains("stale lockfile")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preparation_runs_the_fixed_install_only_on_the_bruk_run_branch() {
+    use std::{os::unix::fs::symlink, process::Command};
+
+    // Echo the install arguments instead of invoking the package manager.
+    let dir = tempfile::tempdir().unwrap();
+    symlink("/bin/echo", dir.path().join("pnpm")).unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    git(&["init", "-q", "-b", "run"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/fork/Bruk.git",
+    ]);
+    let run = start();
+    let command = run.pending()[0].input["command"].as_str().unwrap();
+    let prepare = |branch: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", command])
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .env("BRUK_RUN_BRANCH", branch)
+            .output()
+            .unwrap()
+    };
+    assert!(!prepare("run").status.success());
+    git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "git@github.com:frithuz/Bruk.git",
+    ]);
+    assert!(!prepare("").status.success());
+    assert!(!prepare("other").status.success());
+    let output = prepare("run");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"install --frozen-lockfile --ignore-scripts\n"
+    );
+}
+
+#[test]
+fn deferred_or_incomplete_replies_never_advance() {
+    let mut run = ready();
+    reply(&mut run, "red", "I'll check later\nRED");
+    assert_eq!(run.pending()[0].src, "bruk.fail");
+    let mut run = ready();
+    reply(&mut run, "red", RED);
+    reply(&mut run, "green", "still running\nGREEN");
+    assert_eq!(run.pending()[0].src, "bruk.fail");
+    let run = refactored("scheduled a wakeup\nUNCHANGED");
+    assert_eq!(run.pending()[0].src, "bruk.fail");
+}
+
+#[test]
+fn shell_launch_errors_and_missing_exit_codes_stop_the_run() {
+    for mut run in [start(), implemented(), refactored(REFACTORED)] {
+        let id = run.pending()[0].id.clone();
+        let mut incomplete = MACHINE.restore(&run.checkpoint()).unwrap();
+        incomplete
+            .apply(Event::Completed(id.clone(), json!({})))
+            .unwrap();
+        assert_eq!(incomplete.pending()[0].src, "bruk.fail");
+        run.apply(Event::Failed(id, json!({"message":"could not launch"})))
+            .unwrap();
+        let failure = &run.pending()[0];
+        assert_eq!(failure.src, "bruk.fail");
+        assert!(
+            failure.input["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not launch")
+        );
+    }
+}
+
+#[test]
+fn both_phases_get_one_repair_with_diagnostics_and_a_fresh_suite() {
+    let mut run = implemented();
+    for (agent, check, code, report) in [
+        ("green", "test_green", 101, GREEN),
+        ("refactor", "test_refactor", 100, REFACTORED),
+    ] {
+        finish(
+            &mut run,
+            check,
+            json!({"exit_code":code,"stdout":"test name","stderr":"suite diagnostics"}),
+        );
+        let prompt = run.pending()[0].input["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains("test name\nsuite diagnostics") && prompt.contains(&code.to_string())
+        );
+        reply(&mut run, agent, report);
+        suite(&mut run, check, 0);
+        if agent == "green" {
+            reply(&mut run, "refactor", REFACTORED);
+        }
+    }
+    assert_eq!(run.pending()[0].invoke_id, "pull_request");
+}
+
+#[test]
+fn repeated_failure_or_incomplete_verification_stops_before_publication() {
+    for (mut run, agent, check, report) in [
+        (implemented(), "green", "test_green", GREEN),
+        (
+            refactored(REFACTORED),
+            "refactor",
+            "test_refactor",
+            REFACTORED,
+        ),
+    ] {
+        for code in [1, 4, 96, 106, 126, 127, -1] {
+            let mut stopped = MACHINE.restore(&run.checkpoint()).unwrap();
+            suite(&mut stopped, check, code);
+            assert_eq!(stopped.pending()[0].src, "bruk.fail");
+        }
+        suite(&mut run, check, 100);
+        reply(&mut run, agent, report);
+        suite(&mut run, check, 101);
+        assert_eq!(run.pending()[0].src, "bruk.fail");
+    }
+}
+
+#[test]
+fn even_unchanged_code_needs_a_second_suite_and_major_approval() {
+    let mut run = refactored("already simple\nREVIEW COMPLETE\nUNCHANGED");
+    suite(&mut run, "test_refactor", 0);
+    let request = "OPEN_PR\nlib.rs\n\napi: change\n\nVersion-Bump: Major\nFixes: BRUK-42";
+    finish(&mut run, "pull_request", json!({"output":request}));
+    let mut declined = MACHINE.restore(&run.checkpoint()).unwrap();
+    finish(&mut declined, "approve_major", json!({"choice":"reject"}));
+    assert_eq!(declined.pending()[0].src, "bruk.fail");
+    finish(&mut run, "approve_major", json!({"choice":"approve"}));
+    let publish = &run.pending()[0];
+    assert_eq!(publish.invoke_id, "publish");
+    assert_eq!(publish.input["env"]["PR_REQUEST"], request);
+    assert_eq!(publish.input["env"]["MAJOR_APPROVAL"], "approve");
+    let url = "https://github.com/frithuz/Bruk/pull/1";
+    finish(&mut run, "publish", json!({"exit_code":0,"stdout":url}));
+    assert_eq!(run.output().unwrap()["pr_url"], url);
+}

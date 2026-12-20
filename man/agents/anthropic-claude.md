@@ -122,6 +122,10 @@ command sandbox off. The command sandbox asks before a command first reaches a h
 it creates `~/.config/anthropic`, `/tmp/claude-host-<uid>` and `/tmp/cc-daemon-<uid>`, which stay
 empty.
 
+Bruk disables `ScheduleWakeup` in every Claude session, including chats, workflow steps and
+subagents. A workflow step can end as soon as Claude replies, so Claude needs to finish its
+checks in the current turn or report what blocked them.
+
 Claude can be steered: a message sent while it replies reaches the running turn.
 
 ## Cost

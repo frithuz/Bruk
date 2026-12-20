@@ -394,7 +394,8 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
   only that file turns off `auto` (a classifier approves actions) and `bypassPermissions`, and
   makes sessions start in `default`. `ClaudeSandbox::session_meta` adds the session's command
   sandbox, the tools its mode and tool lists deny, and `allowDangerouslySkipPermissions: false` to
-  `_meta.claudeCode.options`. When the tool lists allow only some commands, sandboxed commands ask
+  `_meta.claudeCode.options`. It denies `ScheduleWakeup` in every session, even if the agent's
+  tool list allows it. When the tool lists allow only some commands, sandboxed commands ask
   first too, so Bruk can check each one. `ClaudeSandbox::session_mode` takes the session's tool
   lists, and picks `default` over `acceptEdits` when they keep Claude from any command
   (`factory_acp::tools::claude::commands_restricted`): `acceptEdits` runs `mkdir`, `rm` and the

@@ -425,7 +425,7 @@ fn claude_sessions_carry_the_sandbox_and_tools_of_their_mode() {
     for options in &options {
         assert_eq!(options["allowDangerouslySkipPermissions"], false);
     }
-    // The writing tools in read-only, and Claude's own subagents in every mode.
+    // Read-only sessions also deny the writing tools.
     assert_eq!(
         read_only["settings"]["permissions"]["deny"],
         json!([
@@ -436,7 +436,8 @@ fn claude_sessions_carry_the_sandbox_and_tools_of_their_mode() {
             "Task",
             "Workflow",
             "ListAgents",
-            "SendMessage"
+            "SendMessage",
+            "ScheduleWakeup"
         ])
     );
     assert_eq!(read_only["settings"]["sandbox"]["enabled"], true);
@@ -452,7 +453,7 @@ fn claude_sessions_carry_the_sandbox_and_tools_of_their_mode() {
         write["settings"]["sandbox"]["allowUnsandboxedCommands"],
         false
     );
-    let own = json!({ "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] });
+    let own = json!({ "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage", "ScheduleWakeup"] });
     assert_eq!(write["settings"]["permissions"], own);
     assert_eq!(full["settings"]["permissions"], own);
     assert_eq!(full["settings"]["sandbox"]["enabled"], false);

@@ -16,8 +16,18 @@ tools:
     - Bash
     - mcp__planner__get_issue_by_number
     - mcp__planner__list_issue_activity
-  deny: ["Bash(git add:*)", "Bash(git commit:*)", "Bash(git push:*)"]
+  deny:
+    - Bash(pnpm test)
+    - Bash(pnpm run test)
+    - Bash(git add:*)
+    - Bash(git commit:*)
+    - Bash(git push:*)
 ---
+
+Run only focused tests in the sandbox. Run Cargo commands one at a time
+with `CARGO_BUILD_JOBS=2`. Bruk runs the full suite. Wait for every command
+in this turn. Never defer work or schedule a wakeup. If a check cannot
+finish, explain why and end with BLOCKED.
 
 Use `get_issue_by_number` with `projectKey` set to `garbee.BRUK` and the numeric
 suffix of the intake key as `sequenceNumber`. Check the identifier, internal ID

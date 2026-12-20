@@ -1400,7 +1400,14 @@ fn the_agents_own_subagents_are_off_in_every_session() {
                         new["_meta"]["claudeCode"]["options"]["settings"]["permissions"]["deny"]
                             .as_array()
                             .unwrap();
-                    for tool in ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] {
+                    for tool in [
+                        "Agent",
+                        "Task",
+                        "Workflow",
+                        "ListAgents",
+                        "SendMessage",
+                        "ScheduleWakeup",
+                    ] {
                         assert!(denied.contains(&json!(tool)), "{tool} {new}");
                     }
                 }

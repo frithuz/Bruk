@@ -586,10 +586,10 @@ impl ClaudeSandbox {
     /// is where Claude honours `allowUnsandboxedCommands`, and which wins over the repository's
     /// settings) the command sandbox, the denied tools and the tools that must ask. Denied are the
     /// file-writing ones in read-only sessions, what the session's tool lists rule out
-    /// ([`tools::claude::denied_tools`]), and in every session the tools of Claude's own subagents
-    /// ([`OWN_SUBAGENT_TOOLS`]). Asking are the tools the repository's own allow rules would let
-    /// run without asking, in a session that loads them ([`ProjectSettings::ask_rules`]): Claude's
-    /// ask rules win over its allow rules, so the host still decides each one. The sandbox:
+    /// ([`tools::claude::denied_tools`]), and in every session `ScheduleWakeup` and the tools of
+    /// Claude's own subagents ([`OWN_SUBAGENT_TOOLS`]). Tools the repository's allow rules cover
+    /// must still ask in sessions that load those rules ([`ProjectSettings::ask_rules`]).
+    /// Claude's ask rules win over its allow rules, so the host decides each call. The sandbox:
     ///
     /// - read-only: the sandbox on with every folder of the session write-protected, and commands
     ///   still asking first;
@@ -631,6 +631,8 @@ impl ClaudeSandbox {
         for rule in tools::claude::denied_tools(&request.tool_policy)
             .into_iter()
             .chain(own_subagents)
+            // Bruk can close the session at the end of the turn, before a wakeup fires.
+            .chain(["ScheduleWakeup".to_owned()])
         {
             let about_bruk = || {
                 ToolRule::parse(&rule).is_some_and(|rule| rule.touches_mcp_server(BRUK_MCP_SERVER))
@@ -852,7 +854,7 @@ mod tests {
                     "disableAllHooks": true,
                     "permissions": { "deny": [
                         "Edit", "Write", "NotebookEdit",
-                        "Agent", "Task", "Workflow", "ListAgents", "SendMessage",
+                        "Agent", "Task", "Workflow", "ListAgents", "SendMessage", "ScheduleWakeup",
                     ] },
                     "sandbox": {
                         "enabled": true,
@@ -875,7 +877,7 @@ mod tests {
             json!({
                 "allowDangerouslySkipPermissions": false,
                 "settings": {
-                    "permissions": { "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] },
+                    "permissions": { "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage", "ScheduleWakeup"] },
                     "sandbox": {
                         "enabled": true,
                         "allowUnsandboxedCommands": false,
@@ -961,7 +963,8 @@ mod tests {
                 "Task",
                 "Workflow",
                 "ListAgents",
-                "SendMessage"
+                "SendMessage",
+                "ScheduleWakeup"
             ])
         );
 
@@ -1033,7 +1036,8 @@ mod tests {
                 "Task",
                 "Workflow",
                 "ListAgents",
-                "SendMessage"
+                "SendMessage",
+                "ScheduleWakeup"
             ])
         );
     }
@@ -1077,7 +1081,8 @@ mod tests {
                 "Task",
                 "Workflow",
                 "ListAgents",
-                "SendMessage"
+                "SendMessage",
+                "ScheduleWakeup"
             ])
         );
         assert_eq!(
@@ -1092,12 +1097,15 @@ mod tests {
     }
 
     #[test]
-    fn no_session_has_claudes_own_subagents_whatever_its_tool_lists_say() {
+    fn no_session_can_use_claudes_own_subagents_or_schedule_wakeups() {
         // Their tool under both its names: `Task` up to Claude Code 2.1.62, `Agent` after.
         for tool in ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] {
             assert!(OWN_SUBAGENT_TOOLS.contains(&tool), "{tool}");
         }
-        let allowing = ToolPolicy::new(["Read", "Agent", "Task"], Vec::<String>::new());
+        let allowing = ToolPolicy::new(
+            ["Read", "Agent", "Task", "ScheduleWakeup"],
+            Vec::<String>::new(),
+        );
         for mode in [
             SandboxMode::ReadOnly,
             SandboxMode::WorkspaceWrite,
@@ -1107,6 +1115,10 @@ mod tests {
                 for request in [
                     request(mode),
                     request(mode).with_tool_policy(allowing.clone()),
+                    request(mode).with_tool_policy(ToolPolicy::new(
+                        Vec::<String>::new(),
+                        ["ScheduleWakeup"],
+                    )),
                 ] {
                     let options = sandbox.session_options(&request);
                     let denied = options["settings"]["permissions"]["deny"]
@@ -1115,6 +1127,14 @@ mod tests {
                     for tool in OWN_SUBAGENT_TOOLS {
                         assert!(denied.contains(&json!(tool)), "{mode:?} {tool}");
                     }
+                    assert_eq!(
+                        denied
+                            .iter()
+                            .filter(|tool| *tool == "ScheduleWakeup")
+                            .count(),
+                        1,
+                        "{mode:?} {denied:?}"
+                    );
                 }
             }
         }
@@ -1122,7 +1142,7 @@ mod tests {
 
     #[test]
     fn full_access_and_machines_without_the_sandbox_turn_it_off() {
-        let own = json!({ "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] });
+        let own = json!({ "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage", "ScheduleWakeup"] });
         let full = ClaudeSandbox::new(true).session_options(&request(SandboxMode::FullAccess));
         assert_eq!(
             full["settings"],
@@ -1148,7 +1168,8 @@ mod tests {
                 "Task",
                 "Workflow",
                 "ListAgents",
-                "SendMessage"
+                "SendMessage",
+                "ScheduleWakeup"
             ])
         );
     }

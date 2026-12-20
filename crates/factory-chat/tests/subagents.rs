@@ -862,6 +862,20 @@ fn a_chat_hands_work_to_its_subagents_and_their_usage_counts_toward_the_turn_and
         // tools.
         let starts = f.starts();
         assert_eq!(starts.len(), 3, "{agent:?}");
+        if agent == Agent::Claude {
+            let sessions = f.fake.received("session/new");
+            assert_eq!(sessions.len(), starts.len());
+            for session in sessions {
+                let denied =
+                    &session["_meta"]["claudeCode"]["options"]["settings"]["permissions"]["deny"];
+                assert!(
+                    denied
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("ScheduleWakeup"))
+                );
+            }
+        }
         let parent = &starts[0];
         assert!(parent.bruk_mcp_server.is_some(), "{agent:?}");
         assert_eq!(parent.sandbox_mode, SandboxMode::WorkspaceWrite);

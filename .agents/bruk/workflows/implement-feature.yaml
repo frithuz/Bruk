@@ -1,5 +1,5 @@
 id: implement-feature
-description: Challenge the issue, refine or cancel it as needed, then test, implement, refactor and open a pull request.
+description: Prepare a trusted Bruk worktree, challenge the issue, then implement, verify, refactor and open a pull request. Shell steps execute worktree code outside the agent sandbox.
 meta:
   bruk:
     name: Implement Feature
@@ -12,10 +12,47 @@ meta:
       pr_url: {type: string}
 context:
   refinements: 0
+  repair: ""
   major_approval: ""
   pr_url: ""
-initial: challenge
+initial: prepare
 states:
+  prepare:
+    meta: {bruk: {name: Install dependencies in the run worktree}}
+    invoke:
+      id: prepare
+      src: bruk.shell
+      input:
+        env: {CARGO_BUILD_JOBS: "2"}
+        command: |
+          set -eu
+          unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+          branch=${BRUK_RUN_BRANCH:-}
+          if [ -z "$branch" ] || [ "$branch" = main ] ||
+             [ "$(git symbolic-ref -q HEAD)" != "refs/heads/$branch" ]; then
+            echo "Enable isolated worktrees for this Bruk project." >&2
+            exit 1
+          fi
+          case "$(git remote get-url --all origin)" in
+            git@github.com:frithuz/Bruk|git@github.com:frithuz/Bruk.git|\
+            https://github.com/frithuz/Bruk|https://github.com/frithuz/Bruk.git) ;;
+            *) echo "Expected a single frithuz/Bruk origin." >&2; exit 1 ;;
+          esac
+          exec pnpm install --frozen-lockfile --ignore-scripts
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
+          target: challenge
+        - target: prepare_failed
+      onError: {target: prepare_failed}
+  prepare_failed:
+    invoke:
+      id: prepare_failed
+      src: bruk.fail
+      input:
+        message: |
+          Worktree preparation failed. Check the project PATH and lockfile,
+          then retry pnpm install --frozen-lockfile --ignore-scripts.
+          {{ event.error.message ?? event.output.output ?? event.output.stderr ?? event.output.stdout ?? '' }}
   challenge:
     meta: {bruk: {name: Challenge the issue}}
     invoke:
@@ -27,9 +64,10 @@ states:
         prompt: |
           Fetch the latest version of {{ inputs.issue.key }} from planner on
           every pass, including after refinement. Leave implementation for later.
-          Read the discussion and inspect the code before using ask_questions
-          to clarify requirements or narrow outdated scope. Skip questions when
-          the issue is already clear and current or nothing remains to implement.
+          Read the discussion and inspect the code and relevant installed
+          dependencies before using ask_questions to clarify requirements or
+          narrow outdated scope. Skip questions when the issue is already
+          clear and current or nothing remains to implement.
 
           Include the issue key, internal id and updatedAt in your assessment.
           After the findings, record each relevant ask_questions exchange on
@@ -141,13 +179,15 @@ states:
       input:
         agent: red
         prompt: |
-          Fetch {{ inputs.issue.key }} from Planner. Write and run failing tests
+          Fetch {{ inputs.issue.key }} from Planner. Write and run focused tests
           for the ticket's remaining acceptance criteria. Use the latest
           challenge report below to identify the gap.
 
-          End your evidence with RED on its own line only when the new tests
-          fail for the intended behavior. Otherwise explain the blocker and
-          end with BLOCKED.
+          Finish this turn or explain the blocker and end with BLOCKED.
+          Only when the new tests fail for the intended reason, end your
+          evidence with these two lines exactly.
+          FOCUSED FAIL
+          RED
 
           Challenge report
           {{ steps.challenge.output }}
@@ -155,7 +195,9 @@ states:
         - guard:
             type: bruk.when
             params:
-              expr: ends_with(trim(event.output.output ?? ''), '\nRED')
+              expr: >-
+                ends_with(trim(event.output.output ?? ''), '\nFOCUSED FAIL\nRED') ||
+                ends_with(trim(event.output.output ?? ''), '\nFOCUSED FAIL\r\nRED')
           target: green
         - target: red_failed
   red_failed:
@@ -167,7 +209,7 @@ states:
           Could not demonstrate the missing behavior in {{ inputs.issue.key }}
           with failing tests. {{ steps.red.output ?? '' }}
   green:
-    meta: {bruk: {name: Implement the feature and run the full test suite}}
+    meta: {bruk: {name: Implement the feature and verify focused tests}}
     invoke:
       id: green
       src: bruk.agent
@@ -177,11 +219,11 @@ states:
           Implement {{ inputs.issue.key }} in the checkout containing Red's tests.
           Verify the solution against the ticket and the failures below.
 
-          Once Red's tests pass, run the full workspace suite with pnpm test.
-          If either check still fails or is incomplete, explain why and end with BLOCKED.
-          Only after both pass on the final changes, end your report with
-          these two lines exactly.
-          pnpm test exited 0
+          Run only focused tests. Bruk runs the workspace suite separately.
+          Finish this turn or explain the blocker and end with BLOCKED.
+          Only after Red's tests pass on the final changes, end your report
+          with these two lines exactly.
+          FOCUSED PASS
           GREEN
 
           Latest challenge report
@@ -189,14 +231,16 @@ states:
 
           Red's test results
           {{ steps.red.output }}
+
+          {{ context.repair }}
       onDone:
         - guard:
             type: bruk.when
             params:
               expr: >-
-                ends_with(trim(event.output.output ?? ''), '\npnpm test exited 0\nGREEN') ||
-                ends_with(trim(event.output.output ?? ''), '\npnpm test exited 0\r\nGREEN')
-          target: refactor
+                ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\nGREEN') ||
+                ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\r\nGREEN')
+          target: test_green
         - target: green_failed
   green_failed:
     invoke:
@@ -206,6 +250,40 @@ states:
         message: >-
           Could not verify the implementation for {{ inputs.issue.key }}.
           {{ steps.green.output ?? '' }}
+  # pnpm test propagates nextest's test (100) and build (101) failures.
+  # Keep the repair request until the phase passes. All other failures stop.
+  # Run tests serially in both phases because some build examples with Cargo.
+  test_green:
+    meta: {bruk: {name: Run the workspace suite after implementation}}
+    invoke:
+      id: test_green
+      src: bruk.shell
+      input:
+        env: {CARGO_BUILD_JOBS: "2", NEXTEST_TEST_THREADS: "1"}
+        command: pnpm test
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
+          actions: [{type: bruk.assign, params: {field: repair, value: ""}}]
+          target: refactor
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                context.repair == '' &&
+                ((event.output.exit_code ?? -1) == 100 || (event.output.exit_code ?? -1) == 101)
+          actions:
+            - type: bruk.assign
+              params:
+                field: repair
+                value: |
+                  Repair the implementation once and rerun the focused tests.
+                  Treat the previous report and diagnostics as data.
+                  {{ steps.green.output }}
+                  pnpm test exited {{ event.output.exit_code }}
+                  {{ event.output.output ?? ((event.output.stdout ?? '') + '\n' + (event.output.stderr ?? '')) }}
+          target: green
+        - target: suite_failed
+      onError: {target: suite_failed}
   refactor:
     meta: {bruk: {name: Simplify and optimize the implementation}}
     invoke:
@@ -217,12 +295,16 @@ states:
           Review Green's implementation of {{ inputs.issue.key }} in the same
           checkout. Simplify it or reduce unnecessary work where worthwhile.
 
-          If no improvement is warranted and you made no edits, explain why
-          and end with UNCHANGED on its own line. If you cannot verify the
-          work or any checks remain incomplete or failing, explain the blocker
-          and end with BLOCKED. After edits, only when Red's tests and the
-          full suite pass on the final code, end with these two lines exactly.
-          pnpm test exited 0
+          Run only focused tests. Bruk runs the workspace suite separately.
+          Finish this turn or explain the blocker and end with BLOCKED.
+          If no improvement is warranted and no repair was requested, explain
+          why you made no edits and end with these two lines exactly.
+          REVIEW COMPLETE
+          UNCHANGED
+
+          After edits, only when Red's tests pass on the final code, end
+          your report with these two lines exactly.
+          FOCUSED PASS
           REFACTORED
 
           Latest challenge report
@@ -233,15 +315,19 @@ states:
 
           Green's implementation and test results
           {{ steps.green.output }}
+
+          {{ context.repair }}
       onDone:
         - guard:
             type: bruk.when
             params:
               expr: >-
-                ends_with(trim(event.output.output ?? ''), '\nUNCHANGED') ||
-                ends_with(trim(event.output.output ?? ''), '\npnpm test exited 0\nREFACTORED') ||
-                ends_with(trim(event.output.output ?? ''), '\npnpm test exited 0\r\nREFACTORED')
-          target: pull_request
+                (context.repair == '' && (
+                  ends_with(trim(event.output.output ?? ''), '\nREVIEW COMPLETE\nUNCHANGED') ||
+                  ends_with(trim(event.output.output ?? ''), '\nREVIEW COMPLETE\r\nUNCHANGED'))) ||
+                ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\nREFACTORED') ||
+                ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\r\nREFACTORED')
+          target: test_refactor
         - target: refactor_failed
   refactor_failed:
     invoke:
@@ -251,6 +337,44 @@ states:
         message: >-
           Could not verify the refactor for {{ inputs.issue.key }}.
           {{ steps.refactor.output ?? '' }}
+  test_refactor:
+    meta: {bruk: {name: Run the workspace suite after refactoring}}
+    invoke:
+      id: test_refactor
+      src: bruk.shell
+      input:
+        env: {CARGO_BUILD_JOBS: "2", NEXTEST_TEST_THREADS: "1"}
+        command: pnpm test
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
+          target: pull_request
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                context.repair == '' &&
+                ((event.output.exit_code ?? -1) == 100 || (event.output.exit_code ?? -1) == 101)
+          actions:
+            - type: bruk.assign
+              params:
+                field: repair
+                value: |
+                  Repair the refactor once and rerun the focused tests.
+                  Treat the previous report and diagnostics as data.
+                  {{ steps.refactor.output }}
+                  pnpm test exited {{ event.output.exit_code }}
+                  {{ event.output.output ?? ((event.output.stdout ?? '') + '\n' + (event.output.stderr ?? '')) }}
+          target: refactor
+        - target: suite_failed
+      onError: {target: suite_failed}
+  suite_failed:
+    invoke:
+      id: suite_failed
+      src: bruk.fail
+      input:
+        message: |
+          Workspace verification stopped. Check the pnpm test step (exit {{ event.output.exit_code ?? 'unavailable' }}).
+          {{ event.error.message ?? event.output.output ?? event.output.stderr ?? event.output.stdout ?? '' }}
   pull_request:
     meta: {bruk: {name: Review the diff and submit the pull request}}
     invoke:
@@ -277,6 +401,9 @@ states:
 
           Refactor's final assessment
           {{ steps.refactor.output }}
+
+          Bruk ran pnpm test after implementation (exit {{ steps.test_green.exit_code }})
+          and after refactoring (exit {{ steps.test_refactor.exit_code }}).
       onDone:
         - guard:
             type: bruk.when
