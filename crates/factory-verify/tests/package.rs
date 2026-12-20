@@ -73,7 +73,12 @@ fn omission(version: &str, state: &str) -> Value {
 
 #[test]
 fn only_the_referenced_original_matches() {
-    let package = Package::approved();
+    let package = Package::new();
+    let mut original = package.include(VERSION, APPROVED);
+    for optional in ["review_refs", "media_type", "schema_version"] {
+        original.as_object_mut().unwrap().remove(optional);
+    }
+    package.save(&[original]);
     let folder = &package.folder;
     let report = verify(folder, Some(REFERENCE)).unwrap();
     assert_eq!(report.matched.as_deref(), Some(VERSION));

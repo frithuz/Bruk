@@ -14,7 +14,7 @@ set -eu
 [[ $PWD == "$HOME" && $HOME == "$CFFIXED_USER_HOME" && $TMPDIR == "$HOME/tmp" && -d $TMPDIR ]]
 [[ $GIT_CONFIG_GLOBAL == /dev/null && $GIT_CONFIG_NOSYSTEM == 1 && $GIT_TERMINAL_PROMPT == 0 ]]
 [[ $PATH == /usr/bin:/bin:/usr/sbin:/sbin && $LC_ALL == C ]]
-[[ -z ${BRUK_HOME:-}${NSH_APP_DIR:-}${CODEX_HOME:-}${GIT_DIR:-}${CARGO_MANIFEST_DIR:-} ]]
+[[ -z ${BRUK_HOME+x}${NSH_APP_DIR+x}${CODEX_HOME+x}${GIT_DIR+x}${CARGO_MANIFEST_DIR+x} ]]
 token=$2
 pid=$$
 channel=dev
@@ -61,18 +61,42 @@ impl Fixture {
 
 #[test]
 fn ready_ack_completion_exit_and_private_home_are_required() {
+    // Supply real conflicting values without changing any other test's process.
+    if std::env::var_os("BRUK_TEST_PARENT").is_none() {
+        let test =
+            "self_host::launch::tests::ready_ack_completion_exit_and_private_home_are_required";
+        let result = ChildCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("BRUK_TEST_PARENT", "1")
+            .env("BRUK_HOME", "other")
+            .env("CODEX_HOME", "private")
+            .env("NSH_APP_DIR", "other")
+            .timeout(Duration::from_secs(15))
+            .run()
+            .unwrap();
+        assert!(
+            result.success() && result.stdout_text().contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
     let f = Fixture::new("ready; send complete");
-    let first = f.run(RUN).unwrap();
+    let Run {
+        _temp: first,
+        profile,
+        pid,
+    } = f.run(RUN).unwrap();
+    assert!(profile.starts_with(first.path().canonicalize().unwrap()));
+    assert_gone(pid.try_into().unwrap());
     let second = f.run(RUN).unwrap();
-    assert_ne!(first.profile, second.profile);
+    assert_ne!(profile, second.profile);
     assert_eq!(
-        first._temp.path().metadata().unwrap().permissions().mode() & 0o077,
+        first.path().metadata().unwrap().permissions().mode() & 0o077,
         0
     );
-    assert!(first.profile.join("bruk.db").is_file());
-    let old = first.profile.clone();
+    assert!(profile.join("bruk.db").is_file());
     drop(first);
-    assert!(!old.exists());
+    assert!(!profile.exists());
     assert!(second.profile.exists());
 }
 
@@ -89,12 +113,13 @@ fn wrong_identity_missing_messages_and_shutdown_failures_are_rejected() {
         "channel=release; send ready",
         "pid=1; send ready",
         "ready; exit 0",
+        "ready; exit 9",
         "ready; send ready",
         "ready; echo bad",
         "ready; token=wrong; send complete",
         "ready; send complete; send complete",
         "ready; send complete; echo garbage",
-        "ready; send complete; exit 19",
+        "ready; send complete; exit 1",
     ] {
         assert!(Fixture::new(body).run(RUN).is_err(), "accepted {body}");
     }
@@ -219,6 +244,17 @@ send complete
 #[cfg(target_os = "macos")]
 #[test]
 fn offline_sandbox_blocks_even_loopback_connections() {
+    // The fixture invokes this test binary inside its sandbox to check bind
+    // permissions directly, including the error returned by the OS.
+    if std::env::var_os("BRUK_TEST_BIND").is_some() {
+        let error = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap_err();
+        assert!(matches!(
+            error.raw_os_error(),
+            Some(libc::EACCES | libc::EPERM)
+        ));
+        println!("loopback bind denied");
+        return;
+    }
     let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = server.local_addr().unwrap().port();
     let connect = format!("/usr/bin/nc -z 127.0.0.1 {port}");
@@ -230,12 +266,16 @@ fn offline_sandbox_blocks_even_loopback_connections() {
         (Mode::Feature, "--feature"),
     ] {
         let body = format!(
-            r#"[[ $3 == {flag} ]]
+            r#"[[ $# == 3 && $3 == {flag} ]]
 if {connect}; then exit 91; fi
+result=$(BRUK_TEST_BIND=1 "$0.bind" --exact self_host::launch::tests::offline_sandbox_blocks_even_loopback_connections --nocapture)
+[[ $result == *"loopback bind denied"* ]]
 ready
 send complete"#
         );
-        Fixture::new(&body).run(mode).unwrap();
+        let fixture = Fixture::new(&body);
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), fixture.file("bind")).unwrap();
+        fixture.run(mode).unwrap();
     }
 }
 
@@ -257,29 +297,40 @@ fn assert_gone(pid: i32) {
 fn the_deadline_includes_waiting_for_ready_and_waiting_for_exit() {
     for prefix in ["", "ready; send complete"] {
         let f = Fixture::new(&format!("{prefix}\nread -r line"));
-        let result = launch(&f.image, RUN, Duration::from_millis(500), &|| false);
+        let timeout = if prefix.is_empty() { 100 } else { 500 };
+        let result = launch(&f.image, RUN, Duration::from_millis(timeout), &|| false);
         assert_eq!(result.err(), Some(LaunchError::Timeout), "{prefix}");
     }
 }
 
-#[test]
-fn timeout_or_cancellation_closes_stdin_then_stops_only_the_owned_group() {
-    let other = ChildCommand::new("/bin/sleep")
-        .arg("30")
+fn waiting_worker() -> PipedChild {
+    ChildCommand::new("/bin/sh")
+        .args(["-c", r#"read -r line && test "$line" = done"#])
         .timeout(Duration::from_secs(30))
         .spawn_piped()
-        .unwrap();
-    for cancel in [false, true] {
-        let f = Fixture::new(
+        .unwrap()
+}
+
+fn finish_worker(mut worker: PipedChild) {
+    assert!(worker.try_wait().unwrap().is_none());
+    worker.stdin.take().unwrap().write_all(b"done\n").unwrap();
+    assert!(worker.wait_timeout(WAIT).unwrap().unwrap().success());
+}
+
+#[test]
+fn timeout_or_cancellation_closes_stdin_then_stops_only_the_owned_group() {
+    let other = waiting_worker();
+    for (phase, cancel) in [("", false), ("ready", false), ("ready", true)] {
+        let f = Fixture::new(&format!(
             r#"
-ready
+{phase}
 trap '' TERM
 sleep 30 &
 echo "$$ $!" > "$0.pids"
 if ! read -r line; then touch "$0.eof"; fi
 wait
 "#,
-        );
+        ));
         let timeout = if cancel { WAIT } else { Duration::from_secs(1) };
         let result = launch(&f.image, RUN, timeout, &|| {
             cancel && f.file("pids").exists()
@@ -301,8 +352,54 @@ wait
             assert_gone(pid.parse().unwrap());
         }
     }
-    other.terminate();
-    other.wait_timeout(WAIT).unwrap().unwrap();
+    finish_worker(other);
+}
+
+#[test]
+fn modules_alone_wait_for_the_module_and_then_its_helper() {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    let module = waiting_worker();
+    let helper = waiting_worker();
+    let f = Fixture::new(&format!(
+        r#"
+[[ $# == 2 ]]
+ready " modules"
+mkdir "$profile/modules"
+cd "$profile/modules"
+echo "start $$" > parity.log
+printf 'start %s\nhelper %s\n' {} {} > lifecycle.log
+touch "$0.logged"
+send complete
+"#,
+        module.pid(),
+        helper.pid()
+    ));
+    let mode = Mode::Run {
+        modules: true,
+        trace_links: false,
+    };
+    let (logged, ready) = sync_channel(1);
+    let (finish, completed) = sync_channel(1);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = launch(&f.image, mode, WAIT, &|| {
+                if f.file("logged").exists() {
+                    let _ = logged.try_send(());
+                }
+                false
+            });
+            finish.send(result).unwrap();
+        });
+        ready.recv_timeout(WAIT).unwrap();
+        for worker in [module, helper] {
+            assert!(matches!(
+                completed.recv_timeout(Duration::from_millis(150)),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            finish_worker(worker);
+        }
+        completed.recv_timeout(WAIT).unwrap().unwrap();
+    });
 }
 
 #[test]
