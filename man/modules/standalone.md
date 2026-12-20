@@ -68,16 +68,24 @@ the binary with `cargo build`. Give it your own module ID and update both declar
 
 ## Use another language
 
-The [Python Notes example](../../protocol/1.0/examples/acme.notes/bin/notes) implements a
-settings pane using the standard library. To try a short exchange without the SDK, run the
-following from the checkout. Each input line is a separate request.
+The [JavaScript Notes example](../../protocol/1.0/examples/acme.notes/bin/notes) implements
+a settings pane directly over stdin and stdout. [Probe](../../protocol/1.0/examples/acme.probe/bin/probe)
+shows how a command can ask the host for HTTP and handle cancellation while waiting.
+
+Both programs use only Node.js built-ins. You can copy either whole package folder
+outside the checkout and run its executable directly with Node.js 22 or later on
+`PATH`. Keep `module.json` beside the `bin` folder and preserve the executable bit.
+There is no build or dependency install for either package.
+
+To try a short exchange in a prepared Bruk checkout, use `pnpm exec` to supply Node.js.
+Each input line is a separate request.
 
 ```sh
 p=protocol/1.0/examples
 {
   cat "$p/hello.json" "$p/init.json"
   printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"module.shutdown","params":{}}'
-} | "$p/acme.notes/bin/notes"
+} | pnpm exec "$p/acme.notes/bin/notes"
 ```
 
 Expect a live declaration with ID 1, `{"settings_pane":true}` as the result for ID 2 and

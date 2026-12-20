@@ -1,67 +1,103 @@
-#!/usr/bin/env python3
-"""A small settings pane with no callbacks or long-running work."""
-import json
-from pathlib import Path
-import sys
+#!/usr/bin/env node
+// A settings pane with no callbacks or long-running operations.
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const validId = (id) => Number.isSafeInteger(id) && id > 0;
+const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const cancel = "$/cancelRequest";
 
-package = Path(__file__).resolve().parents[1]
-hello = json.loads((package / "module.json").read_text(encoding="utf8"))
-del hello["entrypoint"]
-phase = "hello"
-last_id = 0
-limit = 8 * 1024 * 1024
-while line := sys.stdin.buffer.readline(limit + 1):
-    if not line.endswith(b"\n"):
-        sys.exit(1)
-    try:
-        request = json.loads(line.decode("utf8"))
-    except ValueError:
-        sys.exit(1)
-    if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
-            or not isinstance(request.get("params"), dict)
-            or not isinstance(request.get("method"), str)
-            or request.keys() - {"jsonrpc", "method", "params", "id"}):
-        sys.exit(1)
-    method = request["method"]
-    params = request["params"]
-    if method == "$/cancelRequest":
-        if "id" in request or type(params.get("id")) is not int or not 1 <= params["id"] < 2**53:
-            sys.exit(1)
-        continue
-    if type(request.get("id")) is not int or not last_id < request["id"] < 2**53:
-        sys.exit(1)
-    last_id = request["id"]
-    reply = {"jsonrpc": "2.0", "id": request["id"]}
-    if method == "module.hello" and phase == "hello":
-        api = params["api_version"]
-        required = hello["manifest"]["api_version"]
-        if (params["protocol"]["major"] != hello["protocol"]["major"]
-                or api["major"] != required["major"] or api["minor"] < required["minor"]):
-            reply["error"] = {"code": -32602, "message": "Incompatible protocol or module API"}
-        else:
-            reply["result"] = hello
-            host_api = api
-            phase = "init"
-    elif method == "module.init" and phase == "init":
-        if (params["protocol"] != hello["protocol"] or params["features"]
-                or params["host"]["api_version"] != host_api
-                or params["api_version"] != hello["manifest"]["api_version"]):
-            reply["error"] = {"code": -32602, "message": "Unexpected selection"}
-        else:
-            phase = "ready"
-            reply["result"] = {"settings_pane": True}
-    elif method in ("module.hello", "module.init"):
-        reply["error"] = {"code": -32602, "message": "Out of order handshake"}
-    elif method == "settings.settings_schema" and phase == "ready":
-        field = {"item": "field", "id": "note", "label": "Note",
-                 "kind": {"type": "text", "multiline": True}}
-        reply["result"] = {"sections": [{"id": "notes", "title": "Notes", "items": [field]}]}
-    elif method == "settings.validate_settings" and phase == "ready":
-        reply["result"] = []
-    elif method == "module.shutdown":
-        reply["result"] = None
-    else:
-        reply["error"] = {"code": -32601, "message": "Method unavailable"}
-    print(json.dumps(reply), flush=True)
-    if method == "module.shutdown":
-        break
+// Check the byte limit before decoding, including when LF arrives separately.
+async function* frames() {
+  const { once } = await import("node:events");
+  const buffer = Buffer.alloc(8 * 1024 * 1024);
+  let used = 0;
+  for await (const chunk of process.stdin) {
+    for (let start = 0; start < chunk.length;) {
+      const lf = chunk.indexOf(10, start);
+      const end = lf < 0 ? chunk.length : lf;
+      if (end - start > buffer.length - used) throw new Error("Frame too large");
+      used += chunk.copy(buffer, used, start, end);
+      if (lf < 0) break;
+      const frame = JSON.parse(decoder.decode(buffer.subarray(0, used)));
+      if (!object(frame) || frame.jsonrpc !== "2.0") throw new Error("Invalid frame");
+      yield frame;
+      if (process.stdout.writableNeedDrain) await once(process.stdout, "drain");
+      used = 0;
+      start = lf + 1;
+    }
+  }
+  if (used) throw new Error("Missing LF");
+}
+
+function send(fields) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...fields }) + "\n");
+}
+
+function fail(id, code, message, data) {
+  send({ id, error: { code, message, data } });
+}
+
+async function serve() {
+  // An enclosing project may select either CommonJS or ES modules.
+  const { readFileSync, realpathSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { isDeepStrictEqual: equal } = await import("node:util");
+  const bin = dirname(realpathSync(process.argv[1]));
+  const hello = JSON.parse(decoder.decode(readFileSync(join(bin, "../module.json"))));
+  delete hello.entrypoint;
+  const api = hello.manifest.api_version;
+  let phase = "hello";
+  let hostApi;
+  let lastId = 0;
+
+  for await (const frame of frames()) {
+    const { id, method, params } = frame;
+    if (typeof method !== "string" || !object(params) ||
+        Object.keys(frame).some((key) => !["jsonrpc", "id", "method", "params"].includes(key))) {
+      throw new Error("Invalid request");
+    }
+    if (method === cancel) {
+      if ("id" in frame || !validId(params.id)) throw new Error("Invalid cancellation");
+      continue; // Every operation has already replied.
+    }
+    if (!validId(id) || id <= lastId) throw new Error("Invalid request ID");
+    lastId = id;
+
+    if (method === "module.hello" && phase === "hello") {
+      const offered = params.api_version;
+      if (params.protocol?.major !== hello.protocol.major || offered?.major !== api.major ||
+          !Number.isSafeInteger(offered.minor) || offered.minor < api.minor) {
+        fail(id, -32602, "Incompatible protocol or module API");
+        continue;
+      }
+      hostApi = offered;
+      send({ id, result: hello });
+      phase = "init";
+    } else if (method === "module.init" && phase === "init") {
+      if (!equal(params.protocol, hello.protocol) || !equal(params.features, []) ||
+          !equal(params.host?.api_version, hostApi) || !equal(params.api_version, api)) {
+        fail(id, -32602, "Unexpected selection");
+        continue;
+      }
+      send({ id, result: { settings_pane: true } });
+      phase = "ready";
+    } else if (method === "module.hello" || method === "module.init") {
+      fail(id, -32602, "Out of order handshake");
+    } else if (method === "settings.settings_schema" && phase === "ready") {
+      const field = {
+        item: "field", id: "note", label: "Note", kind: { type: "text", multiline: true },
+      };
+      send({ id, result: { sections: [{ id: "notes", title: "Notes", items: [field] }] } });
+    } else if (method === "settings.validate_settings" && phase === "ready") {
+      send({ id, result: [] });
+    } else if (method === "module.shutdown") {
+      send({ id, result: null });
+      return;
+    } else {
+      fail(id, -32601, "Method unavailable");
+    }
+  }
+}
+
+// Malformed input closes the connection without echoing any of its contents.
+process.stdout.on("error", () => process.exit(1));
+serve().catch(() => { process.exitCode = 1; });

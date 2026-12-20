@@ -1,103 +1,157 @@
-#!/usr/bin/env python3
-"""A single command that delegates HTTP to the host. No threads or SDK."""
-import json
-from pathlib import Path
-import sys
+#!/usr/bin/env node
+// A single command. Delegate HTTP to the host and keep reading while it runs.
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const validId = (id) => Number.isSafeInteger(id) && id > 0;
+const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const cancel = "$/cancelRequest";
 
-hello = json.loads((Path(__file__).resolve().parents[1] / "module.json").read_text("utf8"))
-del hello["entrypoint"]
-api = hello["manifest"]["api_version"]
-url = "https://probe.invalid/"
-cancel = "$/cancelRequest"
+// Check the byte limit before decoding, including when LF arrives separately.
+async function* frames() {
+  const { once } = await import("node:events");
+  const buffer = Buffer.alloc(8 * 1024 * 1024);
+  let used = 0;
+  for await (const chunk of process.stdin) {
+    for (let start = 0; start < chunk.length;) {
+      const lf = chunk.indexOf(10, start);
+      const end = lf < 0 ? chunk.length : lf;
+      if (end - start > buffer.length - used) throw new Error("Frame too large");
+      used += chunk.copy(buffer, used, start, end);
+      if (lf < 0) break;
+      const frame = JSON.parse(decoder.decode(buffer.subarray(0, used)));
+      if (!object(frame) || frame.jsonrpc !== "2.0") throw new Error("Invalid frame");
+      yield frame;
+      if (process.stdout.writableNeedDrain) await once(process.stdout, "drain");
+      used = 0;
+      start = lf + 1;
+    }
+  }
+  if (used) throw new Error("Missing LF");
+}
 
+function send(fields) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...fields }) + "\n");
+}
 
-def send(**fields):
-    print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
+function fail(id, code, message, data) {
+  send({ id, error: { code, message, data } });
+}
 
+const url = "https://probe.invalid/";
 
-def fail(request_id, code, message, **details):
-    send(id=request_id, error={"code": code, "message": message, **details})
+function httpError(id, code) {
+  let error = { kind: "io", message: "HTTP request failed" };
+  if (code === -32002) error = { kind: "timed_out", url };
+  if (code === -32800) error = { kind: "cancelled" };
+  fail(id, -32000, "Module operation failed", { kind: "http", error });
+}
 
+async function serve() {
+  // An enclosing project may select either CommonJS or ES modules.
+  const { readFileSync, realpathSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { isDeepStrictEqual: equal } = await import("node:util");
+  const bin = dirname(realpathSync(process.argv[1]));
+  const hello = JSON.parse(decoder.decode(readFileSync(join(bin, "../module.json"))));
+  delete hello.entrypoint;
+  const api = hello.manifest.api_version;
+  let phase = "hello";
+  let hostApi;
+  let lastId = 0;
+  let selected;
+  let callback = 0;
+  let pending;
 
-def serve():
-    phase = "hello"
-    last_id = callback = 0
-    command = None
-    while line := sys.stdin.buffer.readline(8 * 1024 * 1024 + 1):
-        if not line.endswith(b"\n"):
-            sys.exit(1)
-        frame = json.loads(line.decode("utf8"))
-        method = frame.get("method")
-        params = frame.get("params", {})
-        ident = params["id"] if method == cancel else frame["id"]
-        if (frame["jsonrpc"] != "2.0" or type(ident) is not int
-                or not 1 <= ident < 2**53):
-            sys.exit(1)
+  function stop() {
+    clearTimeout(pending.timer);
+    send({ method: cancel, params: { id: callback } });
+    pending = undefined;
+  }
 
-        # Leave the reader free to cancel a command while awaiting HTTP.
-        if method == cancel:
-            if ident == command:
-                send(method=cancel, params={"id": callback})
-                fail(command, -32800, "Cancelled")
-                command = None
-            continue
-        if method is None:
-            if command is not None and ident == callback:
-                if "error" in frame:
-                    code = frame["error"]["code"]
-                    error = {"kind": "io", "message": "HTTP request failed"}
-                    if code == -32002:
-                        error = {"kind": "timed_out", "url": url}
-                    elif code == -32800:
-                        error = {"kind": "cancelled"}
-                    fail(command, -32000, "Module operation failed",
-                         data={"kind": "http", "error": error})
-                else:
-                    send(id=command, result={"message": f"HTTP {frame['result']['status']}"})
-                command = None
-            continue  # Ignore late replies to cancelled requests.
+  function cancelPending() {
+    if (!pending) return;
+    const { id } = pending;
+    stop();
+    fail(id, -32800, "Cancelled");
+  }
 
-        if ident <= last_id:
-            sys.exit(1)
-        last_id = ident
-        if method == "module.hello" and phase == "hello":
-            offered = params["api_version"]
-            if (params["protocol"]["major"] != hello["protocol"]["major"]
-                    or offered["major"] != api["major"] or offered["minor"] < api["minor"]):
-                fail(ident, -32602, "Incompatible versions")
-                return
-            selected = [f for f in params["features"] if f in hello.get("features", [])]
-            if not set(hello.get("required_features", [])).issubset(selected):
-                fail(ident, -32602, "Missing required feature")
-                return
-            send(id=ident, result=hello)
-            phase = "init"
-        elif method == "module.init" and phase == "init":
-            if (params["protocol"] != hello["protocol"] or params["api_version"] != api
-                    or params["features"] != selected or params["host"]["api_version"] != offered):
-                fail(ident, -32602, "Unexpected selection")
-                return
-            send(id=ident, result={"commands": True})
-            phase = "ready"
-        elif method == "module.shutdown":
-            send(id=ident, result=None)
-            return
-        elif phase != "ready" or method in ("module.hello", "module.init"):
-            fail(ident, -32602, "Unexpected lifecycle call")
-        elif method == "command.run_command" and params["request"]["command"] == "probe":
-            if command is not None:
-                fail(ident, -32003, "Busy")
-                continue
-            command = ident
-            callback += 1
-            request = {"url": url, "method": "GET", "headers": {}, "body": None,
-                       "max_bytes": None, "timeout_secs": None}
-            send(id=callback, method="host.http.get", params={"request": request})
-        else:
-            fail(ident, -32601, "Unknown method")
+  for await (const frame of frames()) {
+    const { id, method, params } = frame;
+    if (!("method" in frame)) {
+      if (!validId(id) || ("result" in frame) === ("error" in frame) ||
+          Object.keys(frame).length !== 3) throw new Error("Invalid reply");
+      // Callback IDs increase independently of host request IDs. A late
+      // reply to a cancelled command cannot settle its successor.
+      if (!pending || id !== callback) continue;
+      clearTimeout(pending.timer);
+      if ("error" in frame) {
+        if (!Number.isInteger(frame.error?.code) || typeof frame.error.message !== "string") {
+          throw new Error("Invalid callback error");
+        }
+        httpError(pending.id, frame.error.code);
+      } else {
+        const status = frame.result?.status;
+        if (!Number.isInteger(status)) throw new Error("Missing HTTP status");
+        send({ id: pending.id, result: { message: `HTTP ${status}` } });
+      }
+      pending = undefined;
+      continue;
+    }
+    if (typeof method !== "string" || !object(params) ||
+        Object.keys(frame).some((key) => !["jsonrpc", "id", "method", "params"].includes(key))) {
+      throw new Error("Invalid request");
+    }
+    if (method === cancel) {
+      if ("id" in frame || !validId(params.id)) throw new Error("Invalid cancellation");
+      if (params.id === pending?.id) cancelPending();
+      continue;
+    }
+    if (!validId(id) || id <= lastId) throw new Error("Invalid request ID");
+    lastId = id;
 
+    if (method === "module.hello" && phase === "hello") {
+      hostApi = params.api_version;
+      if (params.protocol?.major !== hello.protocol.major || hostApi?.major !== api.major ||
+          !Number.isSafeInteger(hostApi.minor) || hostApi.minor < api.minor) {
+        return fail(id, -32602, "Incompatible versions");
+      }
+      selected = params.features.filter((feature) => hello.features?.includes(feature));
+      if (hello.required_features?.some((feature) => !selected.includes(feature))) {
+        return fail(id, -32602, "Missing required feature");
+      }
+      send({ id, result: hello });
+      phase = "init";
+    } else if (method === "module.init" && phase === "init") {
+      if (!equal(params.protocol, hello.protocol) || !equal(params.api_version, api) ||
+          !equal(params.features, selected) || !equal(params.host?.api_version, hostApi)) {
+        return fail(id, -32602, "Unexpected selection");
+      }
+      send({ id, result: { commands: true } });
+      phase = "ready";
+    } else if (method === "module.shutdown") {
+      cancelPending();
+      send({ id, result: null });
+      return;
+    } else if (phase !== "ready" || method === "module.hello" || method === "module.init") {
+      fail(id, -32602, "Unexpected lifecycle call");
+    } else if (method === "command.run_command" && params.request?.command === "probe") {
+      if (pending) {
+        fail(id, -32003, "Busy");
+        continue;
+      }
+      const timer = setTimeout(() => {
+        stop();
+        httpError(id, -32002);
+      }, 30_000).unref();
+      pending = { id, timer };
+      const request = { url, method: "GET", headers: {}, body: null, max_bytes: null, timeout_secs: null };
+      send({ id: ++callback, method: "host.http.get", params: { request } });
+    } else {
+      fail(id, -32601, "Unknown method");
+    }
+  }
+  cancelPending(); // EOF without module.shutdown.
+}
 
-try:
-    serve()
-except (AttributeError, KeyError, TypeError, ValueError):
-    sys.exit(1)
+// Malformed input closes the connection without echoing any of its contents.
+process.stdout.on("error", () => process.exit(1));
+serve().catch(() => { process.exitCode = 1; });

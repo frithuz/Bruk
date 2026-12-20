@@ -45,7 +45,7 @@ Put `module.json` at the package root. The [package schema](../../protocol/1.0/p
 adds an `entrypoint` to the declaration returned by [`module.hello`](protocol.md#before-registration).
 Keep the protocol, feature lists and manifest in sync. Compare the
 [Rust Greeting package](../../examples/native-module/greeting/module.json) and the
-[Python Notes package](../../protocol/1.0/examples/acme.notes/module.json).
+[JavaScript Notes package](../../protocol/1.0/examples/acme.notes/module.json).
 
 Use a relative path such as `bin/greeting` with forward slashes. Give the file permission to
 run. Include supporting files inside the package. Use only regular files and directories.

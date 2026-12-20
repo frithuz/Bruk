@@ -2,8 +2,8 @@
 
 ## Check a standalone program
 
-Run these commands in a Bruk checkout with Node.js 22 or later and the checkout's JavaScript
-dependencies installed. The checks work offline. The first command only checks the published schemas and
+Run these commands in a Bruk checkout after `pnpm install`, which supplies Node.js and
+the checker dependencies. The checks work offline. The first command only checks the published schemas and
 examples. The others **execute the program** several times. Use trusted builds and fake data.
 A fresh temporary home directory keeps normal profile writes separate, but the executable
 still has your file and network privileges.
@@ -15,8 +15,9 @@ pnpm module:check protocol/1.0/examples/acme.probe --scenario protocol/1.0/examp
 ```
 
 The [Notes](../../protocol/1.0/examples/acme.notes/bin/notes) and
-[Probe](../../protocol/1.0/examples/acme.probe/bin/probe) programs use Python 3. You can test
-a module written in any language. Supply the directory containing your `module.json`. To check
+[Probe](../../protocol/1.0/examples/acme.probe/bin/probe) programs also
+[run on their own](standalone.md#use-another-language) with Node.js. You can test a module
+written in any language. Supply the directory containing your `module.json`. To check
 a development build before copying it to the declared entrypoint, add
 `--executable /path/to/program`. A pass covers the [protocol](protocol.md) checks, including
 whether the live manifest and registrations agree with the package. Check the directory name,
@@ -43,7 +44,7 @@ declare them.
   The checker supplies the envelope and request IDs.
 - Expect an exact JSON `result` or an integer `error` code. Use `callbacks` for requests your
   module sends while the step runs. List them in order, including their parameters and a fake
-  result or error object. Probe simulates an HTTP response without contacting a server.
+  result or error object. The checker answers Probe's HTTP requests without contacting a server.
 - To test Stop, give the last callback `"cancel": true` and expect `"error": -32800` for
   the step. The checker cancels the step while that callback is waiting. Your module must
   propagate cancellation without waiting for the service to finish.
