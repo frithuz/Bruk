@@ -38,17 +38,23 @@ aren't listed here: each comes under its own terms.
 
 ## Software bill of materials (SBOM)
 
-Choose **Bruk › Licenses…**, click **Download SBOM…** above the list and pick where to save
-`bruk.cdx.json`. You can also type “sbom” in the command palette to find the Licenses window.
+Open **Bruk › Licenses…** or type “sbom” in the command palette. Choose **CycloneDX JSON**
+or **SPDX JSON** above the list, then click **Download SBOM…** and pick where to save the file.
+
+| Format | Suggested filename | Terminal command |
+| --- | --- | --- |
+| CycloneDX 1.6 JSON (default) | `bruk.cdx.json` | `bruk sbom` or `bruk sbom --format cyclonedx` |
+| SPDX 2.3 JSON | `bruk.spdx.json` | `bruk sbom --format spdx` |
 
 The file lists the third-party Rust packages used to build this version of Bruk, including
 packages needed only during the build. It gives each package’s version, licenses and checksum
 and shows which packages depend on one another. It also lists the Rust standard library and
 bundled fonts. Separately installed agents and modules have their own dependencies.
 
-`bruk sbom` prints the same CycloneDX JSON to standard output. To save it from Terminal
-using the app's executable, run
+Both formats work offline. The Terminal commands print the same JSON the window saves for
+that build. To save either file using the app’s executable, run the corresponding command.
 
 ```sh
 /Applications/Bruk.app/Contents/MacOS/Bruk sbom > bruk.cdx.json
+/Applications/Bruk.app/Contents/MacOS/Bruk sbom --format spdx > bruk.spdx.json
 ```

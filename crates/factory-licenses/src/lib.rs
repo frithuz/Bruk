@@ -9,7 +9,7 @@
 //! The build script (`build/`) lists them, and checks they hold everything that has to ship while
 //! it's in the app. The app shows them in Bruk › Licenses…, and the app's binary prints them all
 //! as text when it's started as `<binary> license` ([`run_if_asked`]). The window's download
-//! and `<binary> sbom` both use the same embedded CycloneDX document ([`sbom`]).
+//! and `<binary> sbom` use the same embedded CycloneDX and SPDX documents ([`sbom`]).
 
 use std::{
     ffi::OsString,
@@ -27,9 +27,33 @@ mod generated {
 pub const SUBCOMMAND: &str = "license";
 const SBOM_COMMAND: &str = "sbom";
 
-/// The build's CycloneDX JSON, including its final newline. A development build made
-/// without the inventory returns the reason instead.
-pub fn sbom() -> Result<&'static str, &'static str> {
+/// The JSON formats available from the Licenses window and `sbom --format`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SbomFormat {
+    #[default]
+    CycloneDx,
+    Spdx,
+}
+
+/// Both exports of the build's inventory are available together.
+#[derive(Clone, Copy)]
+pub struct Sbom {
+    cyclonedx: &'static str,
+    spdx: &'static str,
+}
+
+impl Sbom {
+    /// The complete file, including its final newline.
+    pub fn json(self, format: SbomFormat) -> &'static str {
+        match format {
+            SbomFormat::CycloneDx => self.cyclonedx,
+            SbomFormat::Spdx => self.spdx,
+        }
+    }
+}
+
+/// A development build made without the inventory returns the reason instead.
+pub fn sbom() -> Result<Sbom, &'static str> {
     generated::SBOM
 }
 
@@ -311,7 +335,7 @@ fn run(
         ),
         SBOM_COMMAND => (
             SBOM_COMMAND,
-            "Prints Bruk's software bill of materials (SBOM) as CycloneDX JSON.",
+            "Prints Bruk's software bill of materials (SBOM) as CycloneDX 1.6 JSON (default) or SPDX 2.3 JSON.",
             "the SBOM",
         ),
         _ => return None,
@@ -320,20 +344,34 @@ fn run(
         .file_name()
         .map_or_else(|| "bruk".into(), |name| name.to_string_lossy());
     let rest: Vec<OsString> = args.collect();
-    if !rest.is_empty() {
-        let usage = format!("usage: {program} {command}\n\n{description}");
+    let format = match rest.as_slice() {
+        [] => Some(SbomFormat::default()),
+        [flag, value] if command == SBOM_COMMAND && flag == "--format" => match value.to_str() {
+            Some("cyclonedx") => Some(SbomFormat::CycloneDx),
+            Some("spdx") => Some(SbomFormat::Spdx),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(format) = format else {
+        let options = if command == SBOM_COMMAND {
+            " [--format cyclonedx|spdx]"
+        } else {
+            ""
+        };
+        let usage = format!("usage: {program} {command}{options}\n\n{description}");
         if rest.len() == 1 && (rest[0] == "-h" || rest[0] == "--help") {
             let _ = writeln!(out, "{usage}");
             return Some(0);
         }
         let _ = writeln!(err, "{usage}");
         return Some(2);
-    }
+    };
     let mut buffered = io::BufWriter::new(out);
     let written = if command == SBOM_COMMAND {
         sbom()
             .map_err(io::Error::other)
-            .and_then(|json| buffered.write_all(json.as_bytes()))
+            .and_then(|sbom| buffered.write_all(sbom.json(format).as_bytes()))
     } else {
         write_notices(&mut buffered)
     }

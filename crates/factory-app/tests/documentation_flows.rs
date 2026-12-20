@@ -2,6 +2,8 @@
 mod common;
 
 use common::*;
+use factory_licenses::SbomFormat;
+use nsh_core::file_dialog::FileRequest;
 use tempfile::TempDir;
 
 fn palette(app: &mut App, query: &str, command: &str) {
@@ -177,13 +179,15 @@ fn licenses_downloads_the_embedded_sbom_and_keeps_the_selected_notice() {
     let mut app = start_with_db(tmp.path().join("licenses.db"));
     palette(&mut app, "sbom", "licenses");
     let download = "role:button[Download SBOM]";
-    let Ok(json) = factory_licenses::sbom() else {
+    let Ok(sbom) = factory_licenses::sbom() else {
         app.wait_for("id:licenses-sbom-missing").unwrap();
         assert!(!app.screen().matches(download).unwrap());
+        assert!(!app.screen().matches("role:radio[SPDX JSON]").unwrap());
         return;
     };
     let std = "role:tab[Standard library]";
     app.press(std).unwrap();
+    assert!(app.screen().selected("role:radio[CycloneDX JSON]").unwrap());
     app.tab_to(download);
     let path = tmp.path().join("bruk.cdx.json");
     app.on_pick_save_path(None).unwrap();
@@ -196,11 +200,24 @@ fn licenses_downloads_the_embedded_sbom_and_keeps_the_selected_notice() {
         .unwrap();
     app.press(download).unwrap();
     app.wait_for("text:/Couldn’t save the SBOM/").unwrap();
-    app.on_pick_save_path(Some(path.clone())).unwrap();
-    app.press(download).unwrap();
-    app.wait_for("Saved the SBOM as CycloneDX JSON.").unwrap();
-    assert_eq!(std::fs::read_to_string(path).unwrap(), json);
-    assert!(app.screen().selected(std).unwrap());
+    for (format, label, filename) in [
+        (SbomFormat::Spdx, "SPDX JSON", "bruk.spdx.json"),
+        (SbomFormat::CycloneDx, "CycloneDX JSON", "bruk.cdx.json"),
+    ] {
+        app.press(&format!("role:radio[{label}]")).unwrap();
+        app.wait_for(filename).unwrap();
+        let path = tmp.path().join(filename);
+        app.on_pick_save_path(Some(path.clone())).unwrap();
+        app.press(download).unwrap();
+        app.wait_for(&format!("Saved the SBOM as {label}."))
+            .unwrap();
+        let FileRequest::SaveDialog(dialog) = app.screen().file_requests().last().unwrap() else {
+            panic!("expected a save dialog");
+        };
+        assert_eq!(dialog.file_name.as_deref(), Some(filename));
+        assert_eq!(std::fs::read(path).unwrap(), sbom.json(format).as_bytes());
+        assert!(app.screen().selected(std).unwrap());
+    }
 }
 
 fn selected_title(app: &App) -> Option<String> {

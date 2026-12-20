@@ -797,7 +797,8 @@ fn the_notices_and_sbom_match_the_build_target() {
         ("aarch64", "macos") => "aarch64-apple-darwin",
         _ => return,
     };
-    let bom: serde_json::Value = serde_json::from_str(sbom().unwrap()).unwrap();
+    let bom: serde_json::Value =
+        serde_json::from_str(sbom().unwrap().json(SbomFormat::CycloneDx)).unwrap();
     let properties = bom["metadata"]["properties"].as_array().unwrap();
     assert!(
         properties
@@ -822,20 +823,54 @@ fn the_notices_and_sbom_match_the_build_target() {
 
 #[test]
 fn sbom_prints_only_the_embedded_json_or_fails_on_stderr() {
-    let (code, out, err) = run_with(&["sbom"]);
+    let cyclonedx = sbom().map(|documents| documents.cyclonedx);
+    let spdx = sbom().map(|documents| documents.spdx);
+    for (args, expected) in [
+        (vec!["sbom"], cyclonedx),
+        (vec!["sbom", "--format", "cyclonedx"], cyclonedx),
+        (vec!["sbom", "--format", "spdx"], spdx),
+    ] {
+        let (code, out, err) = run_with(&args);
+        match expected {
+            Ok(json) => {
+                assert_eq!(code, Some(0), "{err}");
+                assert!(err.is_empty());
+                assert_eq!(out, json);
+                assert!(out.ends_with('\n'));
+                assert!(!out.contains(env!("CARGO_MANIFEST_DIR")));
+                assert!(!out.contains("file://"));
+            }
+            Err(reason) => {
+                assert_eq!(code, Some(1));
+                assert!(out.is_empty());
+                assert!(err.contains(reason));
+            }
+        }
+    }
+}
+
+#[test]
+fn spdx_matches_the_schema_and_the_cyclonedx_inventory() {
     if missing_crates().is_some() || std_library().is_err() {
-        assert_eq!(code, Some(1));
-        assert!(out.is_empty());
-        assert!(err.contains(sbom().unwrap_err()));
         return;
     }
-    assert_eq!(code, Some(0), "{err}");
-    assert!(err.is_empty());
-    assert_eq!(out, sbom().unwrap());
-    assert!(out.ends_with('\n'));
-    assert!(!out.contains(env!("CARGO_MANIFEST_DIR")));
-    assert!(!out.contains("file://"));
-    let bom: serde_json::Value = serde_json::from_str(&out).unwrap();
+    // The same Ajv installation as the protocol tests, with a local copy of the schema.
+    let status = std::process::Command::new("node")
+        .arg("tests/sbom.mjs")
+        .arg(concat!(env!("OUT_DIR"), "/bruk.cdx.json"))
+        .arg(concat!(env!("OUT_DIR"), "/bruk.spdx.json"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn cyclonedx_lists_the_app_crates_and_dependencies() {
+    if missing_crates().is_some() || std_library().is_err() {
+        return;
+    }
+    let bom: serde_json::Value =
+        serde_json::from_str(sbom().unwrap().json(SbomFormat::CycloneDx)).unwrap();
     assert_eq!(bom["bomFormat"], "CycloneDX");
     assert_eq!(bom["specVersion"], "1.6");
     let app = &bom["metadata"]["component"];
@@ -892,27 +927,39 @@ fn sbom_prints_only_the_embedded_json_or_fails_on_stderr() {
 
 #[test]
 fn sbom_handles_help_invalid_arguments_and_closed_pipes() {
+    let usage = "usage: Bruk sbom [--format cyclonedx|spdx]\n";
     for flag in ["-h", "--help"] {
         let (code, out, err) = run_with(&["sbom", flag]);
         assert_eq!(code, Some(0));
-        assert!(out.starts_with("usage: Bruk sbom\n"));
-        assert!(out.contains("CycloneDX JSON"));
+        assert!(out.starts_with(usage));
+        assert!(out.contains("CycloneDX 1.6 JSON (default)"));
+        assert!(out.contains("SPDX 2.3 JSON"));
         assert!(err.is_empty());
     }
-    let (code, out, err) = run_with(&["sbom", "extra"]);
-    assert_eq!(code, Some(2));
-    assert!(out.is_empty());
-    assert!(err.starts_with("usage: Bruk sbom\n"));
+    for args in [
+        vec!["sbom", "extra"],
+        vec!["sbom", "--format"],
+        vec!["sbom", "--format", "other"],
+        vec!["sbom", "--format", "spdx", "extra"],
+        vec!["sbom", "--format", "spdx", "--format", "cyclonedx"],
+    ] {
+        let (code, out, err) = run_with(&args);
+        assert_eq!(code, Some(2));
+        assert!(out.is_empty());
+        assert!(err.starts_with(usage));
+    }
     if sbom().is_ok() {
-        let mut err = Vec::new();
-        let code = run(
-            &OsString::from("Bruk"),
-            os(&["sbom"]),
-            &mut Failing(io::ErrorKind::BrokenPipe),
-            &mut err,
-        );
-        assert_eq!(code, Some(0));
-        assert!(err.is_empty());
+        for format in ["cyclonedx", "spdx"] {
+            let mut err = Vec::new();
+            let code = run(
+                &OsString::from("Bruk"),
+                os(&["sbom", "--format", format]),
+                &mut Failing(io::ErrorKind::BrokenPipe),
+                &mut err,
+            );
+            assert_eq!(code, Some(0));
+            assert!(err.is_empty());
+        }
     }
 }
 
@@ -933,6 +980,7 @@ fn license_with_more_arguments_prints_its_usage() {
     assert!(out.starts_with("usage: Bruk license\n"), "{out}");
     assert_eq!(err, "");
 
+    assert_eq!(run_with(&["license", "--format", "spdx"]).0, Some(2));
     let (code, out, err) = run_with(&["license", "serde"]);
     assert_eq!(code, Some(2));
     assert_eq!(out, "");

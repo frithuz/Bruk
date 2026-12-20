@@ -218,11 +218,16 @@ built with and their licenses, reads the standard library's notices from the too
 the licenses of what the crates embed. It takes pnpm's cargo-about from `node_modules/.bin` even
 outside `pnpm`, so rust-analyzer's builds have it too.
 
-The same build script embeds a CycloneDX 1.6 SBOM for the Licenses window and `<binary> sbom`.
+The same build script embeds one inventory as CycloneDX 1.6 and SPDX 2.3 JSON for the
+Licenses window and `<binary> sbom`.
 It matches the licensed crates to the app's frozen Cargo tree (normal and build dependencies,
 all features for the target) and takes archive checksums from that workspace's lockfile. This
 keeps other runners and test dependencies out of the inventory. The version comes from
 `nsh.json`, which the release stamps even when the runner's own version stays at 0.0.0.
+The SPDX document records the licenses Bruk uses as `licenseConcluded`. Its creation time
+and unique namespace are set once during the build. The license tests validate it offline
+against the [SPDX 2.3.1 schema](https://github.com/spdx/spdx-spec/blob/v2.3.1/schemas/spdx-schema.json)
+and compare the two inventories and dependency graphs.
 
 Release and CI builds fail if the SBOM cannot be generated or the notices are incomplete.
 The checks catch missing tools and license files, including when a crate ships its own license

@@ -13,9 +13,12 @@
 //! it was made without the crates' list or the standard library's notices.
 
 use factory_licenses::{
-    Embedded, FONTS, LicenseGroup, LicenseText, Notice, STANDARD_TEXT_NOTE, STD_TITLE,
+    Embedded, FONTS, LicenseGroup, LicenseText, Notice, STANDARD_TEXT_NOTE, STD_TITLE, Sbom,
+    SbomFormat,
 };
-use factory_ui_common::controls::{button, detail_tab, detail_tabs, focus_ring};
+use factory_ui_common::controls::{
+    button, detail_tab, detail_tabs, focus_ring, radio_option, radio_row,
+};
 use factory_ui_kit::long_text::{paragraphs, wrapping_mono_block};
 use factory_ui_kit::sidebar;
 use nsh_core::{
@@ -46,6 +49,7 @@ struct LicensesWindow {
     open: bool,
     focused: bool,
     entry: Entry,
+    format: SbomFormat,
     download_notice: Option<String>,
 }
 
@@ -184,6 +188,13 @@ fn licenses_surface() -> impl IntoElement {
         )
 }
 
+fn sbom_file(format: SbomFormat) -> (&'static str, &'static str) {
+    match format {
+        SbomFormat::CycloneDx => ("CycloneDX JSON", "bruk.cdx.json"),
+        SbomFormat::Spdx => ("SPDX JSON", "bruk.spdx.json"),
+    }
+}
+
 fn sbom_download() -> impl IntoElement {
     let panel = view()
         .flex_shrink_0()
@@ -197,7 +208,7 @@ fn sbom_download() -> impl IntoElement {
                 .text_size(sidebar::label(13.0))
                 .font_weight(FontWeight::MEDIUM),
         );
-    let Ok(json) = factory_licenses::sbom() else {
+    let Ok(sbom) = factory_licenses::sbom() else {
         return panel.child(
             text("Unavailable in this development build.")
                 .test_id("licenses-sbom-missing")
@@ -205,12 +216,28 @@ fn sbom_download() -> impl IntoElement {
                 .text_color(palette::text_muted()),
         );
     };
+    let mut formats = radio_row("SBOM format")
+        .max_w(relative(1.0))
+        .justify_center();
+    for format in [SbomFormat::CycloneDx, SbomFormat::Spdx] {
+        formats = formats.child(radio_option(
+            sbom_file(format).0,
+            move || state().with(|s| s.format == format),
+            move || {
+                state().update(|s| {
+                    s.format = format;
+                    s.download_notice = None;
+                })
+            },
+        ));
+    }
     panel
+        .child(formats)
         .child(
             button()
                 .test_id("licenses-download-sbom")
                 .accessibility_label("Download SBOM")
-                .on_press(move || download_sbom(json))
+                .on_press(move || download_sbom(sbom))
                 .flex_row()
                 .justify_center()
                 .items_center()
@@ -231,7 +258,7 @@ fn sbom_download() -> impl IntoElement {
                 state().with(|s| {
                     s.download_notice
                         .clone()
-                        .unwrap_or_else(|| "CycloneDX JSON".to_owned())
+                        .unwrap_or_else(|| sbom_file(s.format).1.to_owned())
                 })
             })
             .text_size(sidebar::label(11.5))
@@ -239,18 +266,20 @@ fn sbom_download() -> impl IntoElement {
         )
 }
 
-fn download_sbom(json: &'static str) {
+fn download_sbom(sbom: Sbom) {
     use std::io::Write;
 
+    let format = state().with(|s| s.format);
+    let (label, filename) = sbom_file(format);
     state().update(|s| s.download_notice = None);
     store::export_json_file(
         "Download SBOM",
-        "bruk.cdx.json".to_owned(),
-        move |file| file.write_all(json.as_bytes()),
-        |result| {
+        filename.to_owned(),
+        move |file| file.write_all(sbom.json(format).as_bytes()),
+        move |result| {
             state().update(|s| {
                 s.download_notice = Some(match result {
-                    Ok(()) => "Saved the SBOM as CycloneDX JSON.".to_owned(),
+                    Ok(()) => format!("Saved the SBOM as {label}."),
                     Err(err) => format!("Couldn’t save the SBOM. {err}"),
                 });
             });

@@ -10,6 +10,9 @@ build = "build/main.rs"
 doctest = false
 
 [build-dependencies]
+# SPDX document creation time and unique namespace.
+chrono.workspace = true
+uuid.workspace = true
 # Reads the licenses two-face keeps of the syntax definitions and themes it embeds, a zlib stream.
 flate2.workspace = true
 serde.workspace = true

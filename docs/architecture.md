@@ -59,7 +59,7 @@ whole item across this profile's bindings.
 - and what those crates embed from elsewhere under licenses of its own: the syntax definitions and
   themes of two-face, whose licenses it keeps in `generated/acknowledgements_full.bin`.
 
-Bruk › Licenses… shows the notices and offers the build's embedded CycloneDX SBOM for download.
+Bruk › Licenses… shows the notices and offers the build's SBOM as CycloneDX or SPDX JSON.
 Both entry points handle `<binary> license` and `<binary> sbom` before opening a profile or
 checking the relay's flag (see below).
 

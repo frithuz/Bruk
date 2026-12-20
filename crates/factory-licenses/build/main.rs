@@ -178,12 +178,22 @@ fn main() {
         }
     }
     let mut generated = code(&crates, &std, &embedded);
-    generated.push_str("pub(crate) const SBOM: Result<&str, &str> = ");
+    generated.push_str("pub(crate) const SBOM: Result<super::Sbom, &str> = ");
     match sbom {
-        Ok(json) => {
-            fs::write(out_dir.join("bruk.cdx.json"), json).expect("OUT_DIR can be written");
-            generated
-                .push_str("Ok(include_str!(concat!(env!(\"OUT_DIR\"), \"/bruk.cdx.json\")));\n");
+        Ok(documents) => {
+            generated.push_str("Ok(super::Sbom {\n");
+            for (field, file, json) in [
+                ("cyclonedx", "bruk.cdx.json", documents.cyclonedx),
+                ("spdx", "bruk.spdx.json", documents.spdx),
+            ] {
+                fs::write(out_dir.join(file), json).expect("OUT_DIR can be written");
+                writeln!(
+                    generated,
+                    "    {field}: include_str!(concat!(env!(\"OUT_DIR\"), \"/{file}\")),"
+                )
+                .unwrap();
+            }
+            generated.push_str("});\n");
         }
         Err(reason) => writeln!(generated, "Err({reason:?});").unwrap(),
     }

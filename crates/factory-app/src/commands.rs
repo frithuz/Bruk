@@ -104,6 +104,8 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
             &[
                 "acknowledgements",
                 "sbom",
+                "cyclonedx",
+                "spdx",
                 "software bill of materials",
                 "notices",
                 "open source",
