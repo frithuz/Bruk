@@ -2,22 +2,19 @@
 
 import base64
 import json
-from pathlib import Path
 import subprocess
-import sys
 
 import checks
 from verify import require
 
-EXAMPLE = Path(__file__).resolve().parents[2] / "artifacts"
 SDK = "acme.archive"
 LANGFUSE = "bruk.langfuse"
 
 
-def offline(profile):
+def offline(profile, verifier):
     package, = profile.glob("bruk-artifacts-*")
-    subprocess.run([sys.executable, "-I", EXAMPLE / "verify-package.py", package], check=True,
-                   stdout=subprocess.DEVNULL, cwd=package, timeout=10, env={})
+    subprocess.run([verifier, "verify", package], check=True, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, cwd=profile, timeout=10, env={})
     manifest = (package / "manifest.jsonl").read_bytes()
     plan, report = map(json.loads, manifest.splitlines())
     require(plan["sha256"] == checks.EXPECTED["sha256"]["plan2"] and len(plan["review_refs"]) == 1
@@ -30,8 +27,8 @@ def offline(profile):
              (package / row["file"]).read_bytes()) for row in (plan, report)]
 
 
-def archives(mode, profile, calls, archive, objects, frames):
-    (plan, original), (report, passed) = offline(profile)
+def archives(mode, profile, calls, archive, objects, frames, verifier):
+    (plan, original), (report, passed) = offline(profile, verifier)
     rows = json.loads((profile / "deliveries.json").read_bytes())
     items = {(row["module"], row["version"]): row for row in rows}
     require(len(rows) == len(items), "unrequested delivery")

@@ -7,7 +7,6 @@ use std::{
     path::Path,
 };
 
-const VERIFY: &[u8] = include_bytes!("../../../../../examples/artifacts/verify-package.py");
 const CANCELED: &str = "Export canceled.";
 const FAILED: &str = "Cannot write the package. Check the folder and available space.";
 
@@ -61,7 +60,6 @@ impl Preview {
         let result = (|| {
             parent.sync().map_err(problem)?;
             save("INCOMPLETE", b"Interrupted export. Discard this folder.\n")?;
-            save("verify.py", VERIFY)?;
             let mut manifest = Vec::new();
             let mut included = 0;
             for item in &self.items {

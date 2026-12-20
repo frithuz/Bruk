@@ -86,7 +86,7 @@ second plan and passing report with **Export versions…**.
 For the bucket checks, the exercise enters the endpoint, bucket and prefix
 in **Settings › Modules › Langfuse**, uses the default signing region
 and picks the disposable credential in that pane.
-The launcher runs the trusted [offline verifier](../../artifacts/verify-package.py)
+The launcher rechecks the Dev bundle and runs its [verify command](../../../man/workflows/exporting-artifacts.md#verify-a-package)
 in isolation, compares both IDs, byte counts, checksums and selected bytes,
 and checks the actual SDK requests and restored receipts. The temporary homes,
 test credentials, bucket and captured data are discarded. Expect all 13

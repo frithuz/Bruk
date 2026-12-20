@@ -3,10 +3,13 @@ use super::*;
 use factory_config::BrukHome;
 use factory_secrets::HandledSecrets;
 use factory_storage::ProjectDatabase;
+use factory_verify::verify;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
+    os::unix::fs::PermissionsExt,
     sync::{Arc, Mutex},
 };
 use tempfile::{TempDir, tempdir};
@@ -89,6 +92,48 @@ fn fixture() -> (TempDir, Catalog, Connection) {
     (home, catalog, sql)
 }
 
+fn check_contents(folder: &Path, versions: &[&str]) {
+    let files = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            assert_eq!(entry.metadata().unwrap().permissions().mode() & 0o111, 0);
+            entry.file_name().into_string().unwrap()
+        })
+        .collect::<BTreeSet<_>>();
+    let mut expected = BTreeSet::from(["manifest.jsonl".to_owned(), "COMPLETE".to_owned()]);
+    expected.extend(versions.iter().map(|version| format!("{version}.bin")));
+    assert_eq!(files, expected);
+    assert_eq!(verify(folder, None).unwrap().files, versions.len());
+}
+
+#[test]
+fn fresh_and_legacy_packages_match_the_saved_original() {
+    let (_home, catalog, _sql) = fixture();
+    let version = catalog.choices[0].file.version();
+    let expected = format!("original:{version}:sha256:{}", sha256(br#"{"v":1}"#));
+    let out = tempdir().unwrap();
+    catalog
+        .prepare([0].into(), true, HandledSecrets::new())
+        .unwrap()
+        .save(out.path(), &AtomicBool::new(false))
+        .unwrap();
+    let folder = fs::read_dir(out.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    check_contents(&folder, &[version]);
+    let current = verify(&folder, Some(&expected)).unwrap();
+    assert_eq!(current.matched.as_deref(), Some(version));
+
+    // Version 1 packages from earlier releases can also contain an untrusted script.
+    fs::write(folder.join("verify.py"), [0xff, 0, 0xfe]).unwrap();
+    assert_eq!(verify(&folder, Some(&expected)).unwrap(), current);
+}
+
 #[test]
 fn scope_and_disposition_survive_cleanup_between_preview_and_save() {
     let (home, catalog, sql) = fixture();
@@ -148,7 +193,7 @@ fn scope_and_disposition_survive_cleanup_between_preview_and_save() {
             assert_eq!(row["review_refs"], json!([]));
         }
     }
-    assert_eq!(fs::read_dir(package).unwrap().count(), 4);
+    check_contents(&package, &[catalog.choices[0].file.version()]);
 }
 
 #[test]
@@ -208,7 +253,7 @@ fn inventory_never_includes_bytes_even_if_a_source_reappears() {
         .path();
     let manifest = fs::read_to_string(package.join("manifest.jsonl")).unwrap();
     assert!(manifest.contains("unavailable") && manifest.contains("omitted"));
-    assert_eq!(fs::read_dir(package).unwrap().count(), 3);
+    check_contents(&package, &[]);
 }
 
 #[cfg(unix)]
@@ -264,7 +309,7 @@ fn capture_flags_and_credentials_learned_after_preview_both_prevent_export() {
         .unwrap()
         .unwrap()
         .path();
-    assert_eq!(fs::read_dir(&path).unwrap().count(), 3);
+    check_contents(&path, &[]);
     for line in fs::read_to_string(path.join("manifest.jsonl"))
         .unwrap()
         .lines()

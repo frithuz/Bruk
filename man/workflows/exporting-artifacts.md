@@ -33,46 +33,80 @@ were added. Inspect the complete files, including binary data, before sharing.
 
 ## Verify a package
 
-With Python 3 installed, open Terminal in a package you just saved and run
+Treat every export as data. Never run anything from the export folder, including
+the `verify.py` file in older packages. New packages contain only the manifest,
+a completion marker and any included original files.
+
+On a Mac with Bruk installed, open Terminal and run `Bruk verify <folder>`.
+Pass the export folder as an argument. The command works offline and opens no
+window or profile.
 
 ```sh
-python3 -I verify.py .
+/Applications/Bruk.app/Contents/MacOS/Bruk verify "/path/to/bruk-artifacts-example"
 ```
 
-For a package received from someone else, use a trusted copy of the
-[verification script](../../examples/artifacts/verify-package.py) instead of
-running code from that package. Give it the folder to check.
+Both the app and the standalone verifier check `manifest.jsonl` against `COMPLETE`,
+check the size and SHA-256 of every included original and list omissions. A
+missing or changed file, an unexpected file or a link fails verification with a
+nonzero exit status. Discard a folder with `INCOMPLETE` or without a valid
+`COMPLETE` marker. After an interruption or a full disk, select a writable folder
+with sufficient space and export again. Copies you save outside Bruk survive
+project removal and [local cleanup](README.md#keeping-local-artifacts).
+
+### Verify without installing Bruk
+
+The standalone command is `bruk-verify <folder>`. Before going offline, get
+the verifier from a trusted
+[Bruk release](https://github.com/frithuz/Bruk/releases), independently of the
+person sending the export. Choose the executable for your computer and its matching
+`.sha256` file. Replace `v1.2.3` in these examples with the full release tag,
+including the initial `v`.
+
+| Computer | Download |
+| --- | --- |
+| Mac with Apple silicon | `bruk-verify-v1.2.3-macos-arm64` |
+| Linux on x86-64 | `bruk-verify-v1.2.3-linux-x86_64` |
+| Linux on ARM64 | `bruk-verify-v1.2.3-linux-arm64` |
+
+Transfer both files to a separate, trusted tools folder on the offline computer.
+Keep their original names. From that tools folder, check the downloaded program.
+For example, on macOS run
 
 ```sh
-python3 -I verify-package.py "/path/to/bruk-artifacts-example"
+tool=bruk-verify-v1.2.3-macos-arm64
+shasum -a 256 -c "$tool.sha256"
 ```
 
-The script needs no network or Bruk installation. It checks the manifest
-against `COMPLETE`, checks the size and SHA-256 of each included file and lists
-omissions. To try the failure case, duplicate the package and remove a `.bin`
-file from the duplicate. Running the same check there reports the missing file
-and returns a nonzero exit status. Editing a file also fails verification.
+On Linux, set `tool` to the Linux filename and run `sha256sum -c "$tool.sha256"`.
+Proceed only if the check reports `OK` for that exact filename. This checks
+the transfer. Anyone who can replace both files can supply a matching
+checksum. Stay in the tools folder and run
+
+```sh
+chmod u+x "$tool"
+./"$tool" "/path/to/bruk-artifacts-example"
+```
+
+### Match an approved version
 
 To check an approval, first [verify the signed evidence](audit-format.md#verify-coverage-and-signatures)
 with your organization's trusted keys. Find the exact `gate.answer` with
 `decision_kind` set to `approval` and `choice` set to `approve`. Copy one
 [file reference](audit-format.md#match-a-file-to-a-signed-event) such as
-`artifact_review_1` into the following command in place of the example.
+`artifact_review_1` from that evidence. Use its value in place of the example
+below. Add `--reference` to either verification command, as shown here with
+the installed app.
 
 ```sh
-python3 -I verify-package.py "/path/to/bruk-artifacts-example" --reference "original:44cd73af-caa6-46e0-940e-233f15401c17:sha256:3301a407c2dd1665ce10293387c8f609497a7d23deeb8ad1655e930aee57cc43"
+reference="original:44cd73af-caa6-46e0-940e-233f15401c17:sha256:3301a407c2dd1665ce10293387c8f609497a7d23deeb8ad1655e930aee57cc43"
+/Applications/Bruk.app/Contents/MacOS/Bruk verify "/path/to/bruk-artifacts-example" --reference "$reference"
 ```
 
-The script requires an included original with both the expected version
+The verifier requires an included original with both the expected version
 ID and SHA-256 digest. A missing, omitted, expired or transformed copy
 cannot pass this check. A match establishes that the bytes agree with
-the reference. The script cannot authenticate a signature, identify a
+the reference. The verifier cannot authenticate a signature, identify a
 reviewer, or show whether they read the file.
-
-Discard a folder with `INCOMPLETE` or without a valid `COMPLETE` marker.
-After an interruption or a full disk, select a writable folder with sufficient
-space and export again. Copies you save outside Bruk survive project removal
-and [local cleanup](README.md#keeping-local-artifacts).
 
 ## Read the manifest
 

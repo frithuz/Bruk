@@ -1933,6 +1933,7 @@ dependencies = [
  "factory-storage",
  "factory-types",
  "factory-updater",
+ "factory-verify",
  "factory-workflow-runtime",
  "factory-workflows",
  "imara-diff",

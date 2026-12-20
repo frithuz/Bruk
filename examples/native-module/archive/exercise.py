@@ -100,7 +100,8 @@ def exercise(exe, binary, folder, module, mode):
     require(sum(frame.get("method") == "module.init" for frame in frames) == 3,
             "expected a new SDK registration at each restart")
     profile = Path(result["profile"])
-    receipts = results.archives(mode, profile, calls, archive, objects, frames)
+    verifier = launcher.bundle_tool("check-copy", exe.bundle, exe.digest)
+    receipts = results.archives(mode, profile, calls, archive, objects, frames, verifier)
     logs = results.telemetry(mode, folder, profile, other, private)
     return dict(result="passed", offline=2, receipts=receipts, logs=logs)
 
