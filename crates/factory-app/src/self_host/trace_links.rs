@@ -4,7 +4,7 @@
 use super::*;
 use factory_config::ProjectSandboxMode;
 use factory_module_api::{
-    ModuleSettingsHandler,
+    Capability, ModuleSettingsHandler,
     exporter::{Ack, Batch, Destination, Exporter, Link},
 };
 use factory_modules::{
@@ -20,7 +20,14 @@ type Check = Result<(), &'static str>;
 struct Local(Arc<dyn Module>);
 impl Module for Local {
     fn manifest(&self) -> ModuleManifest {
-        self.0.manifest()
+        // This offline fixture only acknowledges traces. It does not install
+        // the shipped S3 publisher, so it cannot advertise artifact exports.
+        let mut manifest = self.0.manifest();
+        manifest.contributions.artifact_exporter = None;
+        manifest
+            .capabilities
+            .retain(|capability| !matches!(capability, Capability::ArtifactExport));
+        manifest
     }
     fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
         self.0.settings_handler()

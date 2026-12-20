@@ -1,9 +1,12 @@
 //! A Dev package belongs to a particular checkout, its inputs and the exact
 //! signed bytes it produced. Only the build and snapshot share the lock.
+mod launch;
+pub use launch::{LaunchError, Mode, Run};
+
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -15,8 +18,8 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::{
-    INSPECT, InspectionFile, check, check_channel, directory, inspect_with, json, process, regular,
-    verify,
+    Inspection, InspectionFile, check_channel, directory, json, process, regular, verify,
+    verify_with,
 };
 
 const BUILD: Duration = Duration::from_secs(1800);
@@ -28,10 +31,10 @@ fn walk(
     root: &Path,
     relative: &Path,
     sources: bool,
-    deadline: Instant,
+    inspection: Inspection<'_>,
     visit: &mut impl FnMut(&Path, &fs::Metadata) -> Result<()>,
 ) -> Result<()> {
-    check(deadline)?;
+    inspection.check()?;
     let path = root.join(relative);
     let info = path
         .symlink_metadata()
@@ -63,14 +66,18 @@ fn walk(
             {
                 continue;
             }
-            walk(root, &child, sources, deadline, visit)?;
+            walk(root, &child, sources, inspection, visit)?;
         }
     }
     Ok(())
 }
 
-fn digest(root: &Path, inputs: &[&str], sources: bool) -> Result<String> {
-    let deadline = Instant::now() + INSPECT;
+fn digest(
+    root: &Path,
+    inputs: &[&str],
+    sources: bool,
+    inspection: Inspection<'_>,
+) -> Result<String> {
     let mut digest = Sha256::new();
     let mut buffer = vec![0; 256 * 1024];
     for input in inputs {
@@ -78,13 +85,13 @@ fn digest(root: &Path, inputs: &[&str], sources: bool) -> Result<String> {
             root,
             Path::new(input),
             sources,
-            deadline,
+            inspection,
             &mut |relative, info| {
                 digest.update(relative.as_os_str().as_encoded_bytes());
                 digest.update([0, u8::from(info.is_dir())]);
                 if info.is_file() {
                     digest.update((info.mode() & 0o111).to_le_bytes());
-                    let mut file = InspectionFile::open(&root.join(relative), deadline)?;
+                    let mut file = InspectionFile::open(&root.join(relative), inspection)?;
                     let mut hash = Sha256::new();
                     loop {
                         let count = file.read(&mut buffer)?;
@@ -125,12 +132,13 @@ pub fn inputs(root: &Path) -> Result<String> {
             "examples",
         ],
         true,
+        Inspection::default(),
     )
 }
 
-fn bundle_digest(bundle: &Path) -> Result<String> {
+fn bundle_digest(bundle: &Path, inspection: Inspection<'_>) -> Result<String> {
     directory(bundle)?;
-    digest(bundle, &[""], false)
+    digest(bundle, &[""], false, inspection)
 }
 
 fn exists(path: &Path) -> Result<bool> {
@@ -161,7 +169,7 @@ struct Build {
 impl Build {
     fn lock(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
-        check_channel(&root, "dev")?;
+        check_channel(&root, "dev", Inspection::default())?;
         let output = root.join(".nsh/out");
         for dir in [root.join(".nsh"), output.clone()] {
             if let Err(e) = fs::create_dir(&dir)
@@ -178,9 +186,12 @@ impl Build {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)?;
         regular(&path)?;
-        let deadline = Instant::now() + BUILD;
+        let wait = Inspection {
+            deadline: Instant::now() + BUILD,
+            cancelled: &process::cancelled,
+        };
         loop {
-            check(deadline).context("waiting for the Dev build lock")?;
+            wait.check().context("waiting for the Dev build lock")?;
             match lock.try_lock() {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) => {
@@ -206,7 +217,7 @@ impl Build {
         verify(&self.root, "dev", bundle)?;
         Ok(Receipt {
             checkout: self.root.clone(),
-            bundle: bundle_digest(bundle)?,
+            bundle: bundle_digest(bundle, Inspection::default())?,
             sources: inputs(&self.root)?,
         })
     }
@@ -235,6 +246,7 @@ impl Build {
         let before = inputs(&self.root)?;
         let scratch = tempfile::Builder::new()
             .prefix(".package-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&self.output)?;
         let mut command = ChildCommand::new("bash")
             .current_dir(&self.root)
@@ -275,7 +287,7 @@ impl Build {
         directory(&self.bundle.join("Contents"))?;
         let plist = self.bundle.join("Contents/Info.plist");
         regular(&plist)?;
-        let output = inspect_with(
+        let output = Inspection::default().run(
             ChildCommand::new("/usr/bin/plutil")
                 .args(["-extract", "CFBundleIdentifier", "raw"])
                 .arg(plist),
@@ -308,6 +320,7 @@ pub fn package(root: &Path, args: &[&str]) -> Result<()> {
 
 /// The expected digest stays with the caller, outside the mutable app bundle.
 pub struct Snapshot {
+    checkout: PathBuf,
     bundle: PathBuf,
     digest: String,
 }
@@ -318,15 +331,24 @@ impl Snapshot {
     }
 
     /// Call for every launch, including repeated launches from one snapshot.
-    pub fn checked_executable(&self, root: &Path) -> Result<PathBuf> {
-        check_copy(root, &self.bundle, &self.digest)
+    pub fn checked_executable(&self) -> Result<PathBuf> {
+        check_copy(&self.checkout, &self.bundle, &self.digest)
     }
 }
 
 pub fn check_copy(root: &Path, bundle: &Path, expected: &str) -> Result<PathBuf> {
-    let image = verify(root, "dev", bundle)?;
+    check_copy_with(root, bundle, expected, Inspection::default())
+}
+
+fn check_copy_with(
+    root: &Path,
+    bundle: &Path,
+    expected: &str,
+    inspection: Inspection<'_>,
+) -> Result<PathBuf> {
+    let image = verify_with(root, "dev", bundle, inspection)?;
     ensure!(
-        bundle_digest(bundle)? == expected,
+        bundle_digest(bundle, inspection)? == expected,
         "Dev bundle changed while preparing the launch"
     );
     Ok(image)
@@ -357,8 +379,8 @@ pub fn snapshot(root: &Path, destination: &Path, rebuild: bool) -> Result<Snapsh
     if rebuild || (!exists(&build.bundle)? && !exists(&receipt)?) {
         build.package(&[], true)?;
     }
-    let expected: Receipt =
-        json(&receipt).context("missing build receipt or invalid content, run pnpm package")?;
+    let expected: Receipt = json(&receipt, Inspection::default())
+        .context("missing build receipt or invalid content, run pnpm package")?;
     ensure!(
         expected == build.inspect(&build.bundle)?,
         "stale or foreign Dev bundle, run pnpm package"
@@ -369,10 +391,12 @@ pub fn snapshot(root: &Path, destination: &Path, rebuild: bool) -> Result<Snapsh
         &build.bundle,
         Path::new(""),
         false,
-        Instant::now() + INSPECT,
+        Inspection::default(),
         &mut |relative, info| {
             let target = destination.join(relative);
-            if info.is_dir() {
+            if relative.as_os_str().is_empty() {
+                fs::DirBuilder::new().mode(0o700).create(target)?;
+            } else if info.is_dir() {
                 fs::create_dir(target)?;
             } else {
                 fs::copy(build.bundle.join(relative), target)?;
@@ -381,9 +405,10 @@ pub fn snapshot(root: &Path, destination: &Path, rebuild: bool) -> Result<Snapsh
         },
     )?;
     let snapshot = Snapshot {
+        checkout: build.root.clone(),
         bundle: destination,
         digest: expected.bundle,
     };
-    snapshot.checked_executable(&build.root)?;
+    snapshot.checked_executable()?;
     Ok(snapshot)
 }

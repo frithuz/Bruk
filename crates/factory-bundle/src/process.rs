@@ -50,7 +50,7 @@ fn drain(mut stream: impl Read + Send + 'static, log: bool) -> mpsc::Receiver<io
 
 pub(crate) fn build(command: ChildCommand, timeout: Duration) -> Result<()> {
     // Reserve stdout for a snapshot's digest. Forward both build streams live.
-    let result = supervise(command, timeout, true, |_, _| Ok(()))?;
+    let result = supervise(command, timeout, true, &cancelled, |_, _| Ok(()))?;
     ensure!(result.success(), "Dev build failed ({})", result.status);
     Ok(())
 }
@@ -60,13 +60,14 @@ pub fn capture(
     timeout: Duration,
     initialize: impl FnOnce(u32, &mut dyn Write) -> Result<()>,
 ) -> Result<ChildOutput> {
-    supervise(command, timeout, false, initialize)
+    supervise(command, timeout, false, &cancelled, initialize)
 }
 
 fn supervise(
     command: ChildCommand,
     timeout: Duration,
     log: bool,
+    cancelled: &dyn Fn() -> bool,
     initialize: impl FnOnce(u32, &mut dyn Write) -> Result<()>,
 ) -> Result<ChildOutput> {
     ensure!(!cancelled(), "cancelled");
@@ -108,9 +109,14 @@ fn supervise(
     })
 }
 
-pub(crate) fn run(command: ChildCommand, timeout: Duration) -> Result<ChildOutput> {
+pub(crate) fn run(
+    command: ChildCommand,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ChildOutput> {
     let program = command.program().display().to_string();
-    capture(command, timeout, |_, _| Ok(())).with_context(|| format!("running {program}"))
+    supervise(command, timeout, false, cancelled, |_, _| Ok(()))
+        .with_context(|| format!("running {program}"))
 }
 
 #[cfg(test)]

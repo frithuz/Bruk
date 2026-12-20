@@ -19,26 +19,53 @@ use rustix::fs::{Access, access};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-const INSPECT: Duration = Duration::from_secs(90);
-
-fn check(deadline: Instant) -> io::Result<()> {
-    if process::cancelled() {
-        // Interrupted is retried automatically by many readers.
-        return Err(io::Error::other("cancelled"));
-    }
-    if Instant::now() >= deadline {
-        return Err(io::Error::new(ErrorKind::TimedOut, "operation timed out"));
-    }
-    Ok(())
-}
-
-struct InspectionFile {
-    file: File,
+/// Share one budget across the static inspection and its subprocesses.
+#[derive(Clone, Copy)]
+struct Inspection<'a> {
     deadline: Instant,
+    cancelled: &'a dyn Fn() -> bool,
 }
 
-impl InspectionFile {
-    fn open(path: &Path, deadline: Instant) -> Result<Self> {
+impl Default for Inspection<'_> {
+    fn default() -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_secs(90),
+            cancelled: &process::cancelled,
+        }
+    }
+}
+
+impl Inspection<'_> {
+    fn check(self) -> io::Result<()> {
+        if (self.cancelled)() {
+            // Interrupted is retried automatically by many readers.
+            return Err(io::Error::other("cancelled"));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(io::Error::new(ErrorKind::TimedOut, "operation timed out"));
+        }
+        Ok(())
+    }
+
+    fn run(self, command: ChildCommand) -> Result<ChildOutput> {
+        self.check()?;
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        process::run(
+            command,
+            remaining.min(Duration::from_secs(30)),
+            self.cancelled,
+        )
+    }
+}
+
+struct InspectionFile<'a> {
+    file: File,
+    inspection: Inspection<'a>,
+}
+
+impl<'a> InspectionFile<'a> {
+    fn open(path: &Path, inspection: Inspection<'a>) -> Result<Self> {
+        inspection.check()?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -48,19 +75,15 @@ impl InspectionFile {
             "invalid file at {}",
             path.display()
         );
-        Ok(Self { file, deadline })
+        Ok(Self { file, inspection })
     }
 }
 
-impl Read for InspectionFile {
+impl Read for InspectionFile<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        check(self.deadline)?;
+        self.inspection.check()?;
         self.file.read(buffer)
     }
-}
-
-fn inspect_with(command: ChildCommand) -> Result<ChildOutput> {
-    process::run(command, Duration::from_secs(30))
 }
 
 fn regular(path: &Path) -> Result<()> {
@@ -86,9 +109,9 @@ fn directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+fn json<T: DeserializeOwned>(path: &Path, inspection: Inspection<'_>) -> Result<T> {
     regular(path)?;
-    let input = InspectionFile::open(path, Instant::now() + INSPECT)?;
+    let input = InspectionFile::open(path, inspection)?;
     serde_json::from_reader(BufReader::new(input)).with_context(|| path.display().to_string())
 }
 
@@ -105,6 +128,10 @@ pub fn check_executable(path: &Path) -> Result<()> {
 
 /// Scan the entire image, including markers split between reads or in another slice.
 pub fn verify_image(channel: &str, image: &Path) -> Result<()> {
+    scan_image(channel, image, Inspection::default())
+}
+
+fn scan_image(channel: &str, image: &Path, inspection: Inspection<'_>) -> Result<()> {
     check_executable(image)?;
     let expected = match channel {
         "dev" => 0,
@@ -113,7 +140,7 @@ pub fn verify_image(channel: &str, image: &Path) -> Result<()> {
     };
     let markers = AhoCorasick::new(["BRUK-CHANNEL:dev!", "BRUK-CHANNEL:release!"])?;
     let mut found = false;
-    let input = InspectionFile::open(image, Instant::now() + INSPECT)?;
+    let input = InspectionFile::open(image, inspection)?;
     for marker in markers.stream_find_iter(input) {
         ensure!(
             marker?.pattern().as_usize() == expected,
@@ -125,14 +152,14 @@ pub fn verify_image(channel: &str, image: &Path) -> Result<()> {
     Ok(())
 }
 
-fn inspect(bundle: &Path) -> Result<(PathBuf, Value)> {
+fn inspect(bundle: &Path, inspection: Inspection<'_>) -> Result<(PathBuf, Value)> {
     directory(bundle)?;
     let contents = bundle.join("Contents");
     directory(&contents)?;
     let plist = contents.join("Info.plist");
     regular(&plist)?;
     // Apple's reader accepts binary as well as XML plists.
-    let output = inspect_with(
+    let output = inspection.run(
         ChildCommand::new("/usr/bin/plutil")
             .args(["-convert", "json", "-o", "-", "--"])
             .arg(&plist),
@@ -161,10 +188,15 @@ fn inspect(bundle: &Path) -> Result<(PathBuf, Value)> {
 
 /// Locate an executable without following links through the bundle.
 pub fn executable(bundle: &Path) -> Result<PathBuf> {
-    Ok(inspect(&std::path::absolute(bundle)?)?.0)
+    Ok(inspect(&std::path::absolute(bundle)?, Inspection::default())?.0)
 }
 
-fn check_resources(resources: &Path, info: &Value, config: &Value) -> Result<()> {
+fn check_resources(
+    resources: &Path,
+    info: &Value,
+    config: &Value,
+    inspection: Inspection<'_>,
+) -> Result<()> {
     directory(resources)?;
     for (property, key) in [
         ("CFBundleIdentifier", "id"),
@@ -200,7 +232,7 @@ fn check_resources(resources: &Path, info: &Value, config: &Value) -> Result<()>
     }
     let nsh = resources.join("nsh");
     directory(&nsh)?;
-    let app: Value = json(&nsh.join("app.json"))?;
+    let app: Value = json(&nsh.join("app.json"), inspection)?;
     for key in ["name", "id", "version"] {
         ensure!(app[key] == config[key], "unexpected packaged {key}");
     }
@@ -223,7 +255,7 @@ fn check_resources(resources: &Path, info: &Value, config: &Value) -> Result<()>
     }
     let updater = assets.join("nsh-updater.json");
     if let Some(updater_config) = config.get("updater") {
-        let shipped: Value = json(&updater)?;
+        let shipped: Value = json(&updater, inspection)?;
         // Only the stamped GitHub feed is part of Bruk's policy. A second source
         // can invalidate the updater or redirect updates to an unrelated feed.
         let mut expected = serde_json::json!({
@@ -247,8 +279,8 @@ fn check_resources(resources: &Path, info: &Value, config: &Value) -> Result<()>
     Ok(())
 }
 
-fn check_channel(root: &Path, channel: &str) -> Result<()> {
-    let output = inspect_with(ChildCommand::new("bash").current_dir(root).args([
+fn check_channel(root: &Path, channel: &str, inspection: Inspection<'_>) -> Result<()> {
+    let output = inspection.run(ChildCommand::new("bash").current_dir(root).args([
         "scripts/channel.sh",
         "validate",
         channel,
@@ -261,12 +293,22 @@ fn check_channel(root: &Path, channel: &str) -> Result<()> {
     Ok(())
 }
 
-fn checked_identity(root: &Path, channel: &str, bundle: &Path) -> Result<(PathBuf, String)> {
-    check_channel(root, channel)?;
-    let config: Value = json(&root.join("nsh.json"))?;
-    let (image, info) = inspect(bundle)?;
-    check_resources(&bundle.join("Contents/Resources"), &info, &config)?;
-    verify_image(channel, &image)?;
+fn checked_identity(
+    root: &Path,
+    channel: &str,
+    bundle: &Path,
+    inspection: Inspection<'_>,
+) -> Result<(PathBuf, String)> {
+    check_channel(root, channel, inspection)?;
+    let config: Value = json(&root.join("nsh.json"), inspection)?;
+    let (image, info) = inspect(bundle, inspection)?;
+    check_resources(
+        &bundle.join("Contents/Resources"),
+        &info,
+        &config,
+        inspection,
+    )?;
+    scan_image(channel, &image, inspection)?;
     Ok((
         image,
         config["id"].as_str().context("missing identifier")?.into(),
@@ -275,14 +317,29 @@ fn checked_identity(root: &Path, channel: &str, bundle: &Path) -> Result<(PathBu
 
 /// Before stripping or signing, all checks except codesign must already pass.
 pub fn verify_unsigned(root: &Path, channel: &str, bundle: &Path) -> Result<PathBuf> {
-    Ok(checked_identity(root, channel, &std::path::absolute(bundle)?)?.0)
+    Ok(checked_identity(
+        root,
+        channel,
+        &std::path::absolute(bundle)?,
+        Inspection::default(),
+    )?
+    .0)
 }
 
 /// Validate the complete signed bundle and return its absolute executable path.
 pub fn verify(root: &Path, channel: &str, bundle: &Path) -> Result<PathBuf> {
+    verify_with(root, channel, bundle, Inspection::default())
+}
+
+fn verify_with(
+    root: &Path,
+    channel: &str,
+    bundle: &Path,
+    inspection: Inspection<'_>,
+) -> Result<PathBuf> {
     let bundle = std::path::absolute(bundle)?;
-    let (image, id) = checked_identity(root, channel, &bundle)?;
-    let signature = inspect_with(
+    let (image, id) = checked_identity(root, channel, &bundle, inspection)?;
+    let signature = inspection.run(
         ChildCommand::new("codesign")
             .args(["--verify", "--deep", "--strict"])
             .arg(&bundle),
@@ -292,7 +349,7 @@ pub fn verify(root: &Path, channel: &str, bundle: &Path) -> Result<PathBuf> {
         "invalid code signature: {}",
         String::from_utf8_lossy(&signature.stderr)
     );
-    let display = inspect_with(
+    let display = inspection.run(
         ChildCommand::new("codesign")
             .args(["--display", "--verbose=2"])
             .arg(&bundle),
@@ -313,14 +370,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inspection_checks_callback_cancellation_on_every_read() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), b"{}").unwrap();
+        let stop = std::cell::Cell::new(false);
+        let cancelled = || stop.get();
+        let inspection = Inspection {
+            cancelled: &cancelled,
+            ..Inspection::default()
+        };
+        let mut input = InspectionFile::open(temp.path(), inspection).unwrap();
+        let mut byte = [0];
+        input.read_exact(&mut byte).unwrap();
+        stop.set(true);
+        assert_eq!(input.read(&mut byte).unwrap_err().to_string(), "cancelled");
+    }
+
+    #[test]
     fn inspection_checks_the_deadline_on_every_read() {
         let temp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(temp.path(), b"{}").unwrap();
-        let mut input = InspectionFile::open(temp.path(), Instant::now() + INSPECT).unwrap();
+        let mut input = InspectionFile::open(temp.path(), Inspection::default()).unwrap();
         let mut byte = [0];
         input.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [b'{']);
-        input.deadline = Instant::now();
+        input.inspection.deadline = Instant::now();
         assert_eq!(
             input.read(&mut byte).unwrap_err().kind(),
             ErrorKind::TimedOut

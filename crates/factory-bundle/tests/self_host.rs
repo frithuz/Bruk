@@ -28,7 +28,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let root = dir.path().canonicalize().unwrap().join("Dev checkout");
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for path in [
@@ -108,7 +111,15 @@ cp -R 'Bruk Dev.app' "$1/"
             &root.join("tools/codesign"),
             r#"
 case $1 in
-    --verify) test ! -f bad-signature ;;
+    --verify)
+        if [[ -f stall-verifier ]]; then
+            trap '' TERM
+            sleep 30 &
+            echo "$$ $!" > verifier.tmp
+            mv verifier.tmp verifier.pids
+            wait
+        fi
+        test ! -f bad-signature ;;
     --display)
         if [ -f bad-identifier ]; then echo 'Identifier=foreign' >&2
         else echo 'Identifier=dev.frithuz.bruk.dev' >&2; fi
@@ -207,6 +218,10 @@ fn receipt_binds_checkout_inputs_and_entire_bundle_before_execution() {
     assert!(!root.join(COPY).exists());
     fs::write(&image, &original).unwrap();
     let hash = f.ok(&snapshot);
+    assert_eq!(
+        root.join(COPY).metadata().unwrap().permissions().mode() & 0o077,
+        0
+    );
     assert_eq!(saved["bundle"], hash);
     fs::write(&image, "replacement").unwrap();
     let checked = f.ok(&["check-copy", COPY, &hash]);
@@ -379,6 +394,65 @@ fn build_failure_or_cancellation_releases_the_lock_without_authorizing_launch() 
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "wait for the OS to reap the verifier helper"
+)]
+fn launch_callback_cancels_a_stalled_signature_check() {
+    // Only set PATH in a fresh test process. The first inspection succeeds,
+    // then codesign stalls when the public launch API rechecks the copy.
+    let test = "launch_callback_cancels_a_stalled_signature_check";
+    if std::env::var_os("BRUK_TEST_SIGNER").is_none() {
+        let f = Fixture::new();
+        f.ok(&["package-dev"]);
+        let output = f
+            .command(std::env::current_exe().unwrap().to_str().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("BRUK_TEST_SIGNER", &f.root)
+            .timeout(Duration::from_secs(10))
+            .run()
+            .unwrap();
+        assert!(output.success(), "{output:?}");
+        assert!(!f.root.join("started").exists());
+        let pids = fs::read_to_string(f.root.join("verifier.pids")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        for pid in pids.split_whitespace() {
+            let pid = pid.parse().unwrap();
+            // SAFETY: signal zero checks process existence without signalling it.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "left verifier running"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
+        return;
+    }
+    let root = std::env::current_dir().unwrap();
+    assert_eq!(
+        root,
+        PathBuf::from(std::env::var_os("BRUK_TEST_SIGNER").unwrap())
+    );
+    assert!(root.join("tools/codesign").is_file() && root.join(RECEIPT).is_file());
+    let snapshot = self_host::snapshot(&root, &root.join(COPY), false).unwrap();
+    fs::write("stall-verifier", "").unwrap();
+    let result = snapshot.launch_cancellable(
+        self_host::Mode::Run {
+            modules: false,
+            trace_links: false,
+        },
+        Duration::from_secs(60),
+        &|| Path::new("verifier.pids").exists(),
+    );
+    assert_eq!(result.err(), Some(self_host::LaunchError::Cancelled));
+}
+
+#[test]
 fn cancellation_interrupts_a_private_image_scan() {
     use std::{io::Read, time::Instant};
     let f = Fixture::new();
@@ -431,4 +505,46 @@ fn cancellation_interrupts_a_private_image_scan() {
         .unwrap();
     assert!(error.contains("cancelled"), "{error}");
     assert!(!f.root.join("started").exists());
+}
+
+#[test]
+#[ignore = "requires BRUK_DEV_CHECKOUT with a packaged and receipted Dev app"]
+fn launches_a_receipted_dev_bundle() {
+    use factory_bundle::self_host::Mode;
+    let root = PathBuf::from(std::env::var_os("BRUK_DEV_CHECKOUT").expect("BRUK_DEV_CHECKOUT"));
+    assert!(
+        root.join(RECEIPT).is_file() && root.join(BUNDLE).is_dir(),
+        "package the disposable checkout first"
+    );
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let snapshot = self_host::snapshot(&root, &temp.path().join(COPY), false).unwrap();
+    let mode = match std::env::var("BRUK_DEV_CASE").unwrap_or_default().as_str() {
+        "" => Mode::Run {
+            modules: false,
+            trace_links: false,
+        },
+        "modules" => Mode::Run {
+            modules: true,
+            trace_links: false,
+        },
+        "trace-links" => Mode::Run {
+            modules: false,
+            trace_links: true,
+        },
+        "modules-links" => Mode::Run {
+            modules: true,
+            trace_links: true,
+        },
+        "artifacts" => Mode::Artifacts,
+        "feature" => Mode::Feature,
+        _ => panic!("expected modules, trace-links, modules-links, artifacts or feature"),
+    };
+    let run = snapshot.launch(mode, Duration::from_secs(90)).unwrap();
+    assert!(run.profile.join("bruk.db").is_file());
+    let profile = run.profile.clone();
+    drop(run);
+    assert!(!profile.exists());
 }
