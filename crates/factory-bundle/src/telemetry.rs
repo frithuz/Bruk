@@ -2,6 +2,7 @@
 //! Only loopback ports cross the private launcher handshake.
 mod delivery;
 mod routes;
+pub mod viewer;
 
 use std::{
     fs::{self, Permissions},
@@ -42,13 +43,22 @@ const CASES: &[&str] = &[
 fn relay(case: &str) -> bool {
     matches!(
         case,
-        "relay" | "both" | "split" | "stop-relay" | "stop-direct"
+        "relay" | "both" | "split" | "stop-relay" | "stop-direct" | "viewer"
     )
 }
 
 /// One JSON object on success. Never print partial results, SDK output, local
 /// paths, environment variables or received credentials on failure.
 pub fn exercise(snapshot: &Snapshot, timeout: Duration) -> Result<Value> {
+    with_relay(timeout, |binary, root| {
+        exercise_cases(|case| {
+            let requests = observe(snapshot, case, binary, &root.join(case), timeout)?;
+            delivery::verify(case, &requests)
+        })
+    })
+}
+
+fn with_relay<T>(timeout: Duration, exercise: impl FnOnce(&Path, &Path) -> Result<T>) -> Result<T> {
     ensure!(!timeout.is_zero(), "invalid telemetry timeout");
     ensure!(!process::cancelled(), "telemetry cancelled");
     let temp = tempfile::Builder::new()
@@ -58,7 +68,7 @@ pub fn exercise(snapshot: &Snapshot, timeout: Duration) -> Result<Value> {
     let package = package_example("relay", temp.path())
         .map_err(|_| anyhow!("could not package telemetry relay"))?;
     let binary = package.folder.join("bin/relay");
-    exercise_cases(|case| run(snapshot, case, &binary, &temp.path().join(case), timeout))
+    exercise(&binary, temp.path())
 }
 
 fn exercise_cases(mut check: impl FnMut(&str) -> Result<Value>) -> Result<Value> {
@@ -70,6 +80,9 @@ fn exercise_cases(mut check: impl FnMut(&str) -> Result<Value>) -> Result<Value>
 }
 
 fn collector(case: &str) -> Result<Receiver> {
+    if case == "viewer" {
+        return Receiver::listen(0, 1_999_999, |request, _| viewer::reply(request));
+    }
     if case == "offline" {
         return Receiver::offline();
     }
@@ -90,13 +103,13 @@ fn collector(case: &str) -> Result<Receiver> {
     })
 }
 
-fn run(
+fn observe(
     snapshot: &Snapshot,
     case: &str,
     binary: &Path,
     home: &Path,
     timeout: Duration,
-) -> Result<Value> {
+) -> Result<Vec<Arc<Request>>> {
     ensure!(!process::cancelled(), "cancelled");
     let receiver = collector(case).context("could not start loopback collector")?;
     let collector = receiver.address.port();
@@ -123,7 +136,7 @@ fn run(
         let frames = bridge.finish().map_err(sdk_failure)?;
         check_sdk(case, &frames, &requests)?;
     }
-    delivery::verify(case, &requests)
+    Ok(requests)
 }
 
 fn sdk_failure(error: anyhow::Error) -> anyhow::Error {

@@ -43,6 +43,18 @@ fn after_approval(operation: &str) -> bool {
 }
 
 impl<'a> Route<'a> {
+    fn same_metrics(&self, other: &Self) -> Result<()> {
+        ensure!(
+            self.metrics.len() == other.metrics.len()
+                && self.metrics.iter().all(|(key, value)| other
+                    .metrics
+                    .get(key)
+                    .is_some_and(|n| (n - value).abs() < 1e-9)),
+            "inconsistent metrics"
+        );
+        Ok(())
+    }
+
     fn add_span(&mut self, id: &'a str, span: Span<'a>) -> Result<()> {
         ensure!(self.spans.insert(id, span).is_none(), "duplicate span");
         Ok(())
@@ -138,10 +150,8 @@ impl<'a> Route<'a> {
         Ok(())
     }
 
-    fn complete(&self, workflow_outcome: &str) -> Result<()> {
+    fn check_tree(&self) -> Result<()> {
         let mut roots = HashSet::new();
-        let mut workflow = 0;
-        let mut chats = 0;
         for (id, span) in &self.spans {
             let mut current = span;
             let mut seen = HashSet::from([*id]);
@@ -152,11 +162,20 @@ impl<'a> Route<'a> {
             }
             if span.parent.is_none() {
                 ensure!(roots.insert(span.trace), "duplicate trace root");
-                match (span.operation, span.outcome) {
-                    ("workflow.run", outcome) if outcome == workflow_outcome => workflow += 1,
-                    ("chat.turn", "success") => chats += 1,
-                    _ => bail!("unexpected root or outcome"),
-                }
+            }
+        }
+        Ok(())
+    }
+
+    fn complete(&self, workflow_outcome: &str) -> Result<()> {
+        self.check_tree()?;
+        let mut workflow = 0;
+        let mut chats = 0;
+        for span in self.spans.values().filter(|s| s.parent.is_none()) {
+            match (span.operation, span.outcome) {
+                ("workflow.run", outcome) if outcome == workflow_outcome => workflow += 1,
+                ("chat.turn", "success") => chats += 1,
+                _ => bail!("unexpected root or outcome"),
             }
         }
         ensure!(
@@ -321,6 +340,27 @@ fn chat_details(spans: &[Value]) -> Result<()> {
     Ok(())
 }
 
+/// The viewer can be revoked mid-trace. The other two destinations should
+/// still observe all roots, including work completed after revocation.
+pub(super) fn independent_routes(delivery: &Delivery, tokens: u64) -> Result<()> {
+    let mut direct = Route::default();
+    let mut forwarded = Route::default();
+    direct.direct(delivery)?;
+    forwarded.forwarded(delivery)?;
+    ensure!(direct.spans == forwarded.spans, "direct and relay differ");
+    direct.same_metrics(&forwarded)?;
+    for route in [&direct, &forwarded] {
+        let total: f64 = route
+            .metrics
+            .iter()
+            .filter(|(key, _)| key.0 == "bruk.usage.tokens")
+            .map(|(_, amount)| *amount)
+            .sum();
+        ensure!(total == tokens as f64, "inconsistent token total");
+    }
+    direct.check_tree()
+}
+
 pub(super) fn compare(case: &str, delivery: &Delivery, requests: usize) -> Result<Value> {
     let mut direct = Route::default();
     let mut forwarded = Route::default();
@@ -384,18 +424,12 @@ pub(super) fn compare(case: &str, delivery: &Delivery, requests: usize) -> Resul
             }
             ensure!(expected == forwarded.spans, "inconsistent fan-out");
             forwarded.check_metrics(case == "both")?;
-            let mut metrics = direct.metrics.clone();
             if case == "split" {
-                metrics.retain(|(_, _, op, _), _| expected.values().any(|s| s.operation == *op));
+                direct
+                    .metrics
+                    .retain(|(_, _, op, _), _| expected.values().any(|s| s.operation == *op));
             }
-            ensure!(
-                metrics.len() == forwarded.metrics.len()
-                    && metrics.iter().all(|(key, value)| forwarded
-                        .metrics
-                        .get(key)
-                        .is_some_and(|n| (n - value).abs() < 1e-9)),
-                "inconsistent metrics"
-            );
+            direct.same_metrics(&forwarded)?;
         }
         "stop-relay" => forwarded.stopped(&direct)?,
         "stop-direct" => {

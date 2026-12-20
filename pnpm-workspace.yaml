@@ -75,6 +75,9 @@ pipelines:
     - telemetry:offline
   telemetry-print:
     - telemetry:print
+  # Opt-in macOS check against a signed Dev bundle.
+  telemetry-routes:
+    - telemetry:routes
 
 minimumReleaseAgeExclude:
     - xstate@6.0.0-beta.13

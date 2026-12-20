@@ -33,6 +33,14 @@ fn packaged_routes() {
 
 #[test]
 #[ignore = "requires BRUK_DEV_CHECKOUT with a signed Dev bundle and its receipt"]
+fn packaged_viewer() {
+    let (_temp, snapshot) = snapshot();
+    let report = telemetry::viewer::exercise(&snapshot, Duration::from_secs(95)).unwrap();
+    println!("{}", report.summary);
+}
+
+#[test]
+#[ignore = "requires BRUK_DEV_CHECKOUT with a signed Dev bundle and its receipt"]
 fn cancelling_while_the_collector_holds_a_request_does_not_wait_for_its_reply() {
     let (_temp, snapshot) = snapshot();
     let started = Arc::new(OnceLock::new());

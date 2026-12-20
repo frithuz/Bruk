@@ -197,22 +197,24 @@ reloading receipts, rejected deliveries and multiple link providers.
 
 ## Combined delivery check
 
-Start with the [independent OpenTelemetry checks](../../check_telemetry.py).
-The optional viewer check adds one built-in module to the same Dev fixture.
-Run `python3 scripts/telemetry/langfuse/verify_routes.py --build` from the
-repository root on macOS. This uses the shipped Settings, secret resolver,
-Langfuse exporter, direct OTLP queues and the standalone example relay.
-Its default receiver is local. All data is synthetic.
+Run `pnpm telemetry:routes --build` from the repository root on macOS to
+package Bruk Dev and check the three destinations together. To reuse a
+current Dev bundle, run `pnpm telemetry:routes` or
+`pnpm pipeline telemetry-routes --full --offline --ignore-scripts`.
+The check runs a verified private copy with an isolated profile, the shipped
+Settings and Langfuse exporter, direct OTLP queues and a separately built
+SDK relay. All traffic stays on loopback. No Langfuse server or credential
+is needed. The result lists span counts and the common token total.
 
-To inspect ingestion, add `--port 34554` with a **fresh** local project
-as in [Repeat the check](#repeat-the-check). The launcher prompts for the
-disposable credential. Only its loopback bridge knows the real secret.
-Bruk stores a canary as an API key credential in an isolated memory store.
-The bridge verifies the canary and project headers, then forwards the
-connection test and approved traces to Langfuse. No metrics go there.
-The alternate project is simulated so the canary can never grant further
-access. The script prints five local URLs for signed-in inspection.
-Discard the project after the run. The recorded graphs use fixed IDs.
+For optional ingestion, use a **fresh** local project as in
+[Optional local project](#optional-local-project). From this directory run
+`python3 verify_module.py --routes --port 34554`. The packaged check uses
+only synthetic credentials. It verifies each route's headers and the
+project switch before the script prompts for the disposable credential.
+The script checks project access, submits only accepted original-project
+traces, and separately replays the managed graphs. It prints five local URLs
+for signed-in inspection. Discard the project afterwards. The recorded
+graphs use fixed IDs.
 
 ### What the check covers
 

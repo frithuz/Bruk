@@ -36,7 +36,12 @@ fn list<'a>(data: &'a Value, key: &str) -> Result<&'a [Value]> {
         .context("empty or invalid telemetry envelope")
 }
 
-fn items(data: &Value, resources: &str, scopes: &str, items: &str) -> Result<Vec<Value>> {
+pub(super) fn items(
+    data: &Value,
+    resources: &str,
+    scopes: &str,
+    items: &str,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     for group in list(data, resources)? {
         for scope in list(group, scopes)? {
@@ -100,6 +105,10 @@ pub(super) fn verify(case: &str, requests: &[Arc<Request>]) -> Result<Value> {
         ensure!(requests.is_empty(), "disabled route delivered data");
         return Ok(json!({"requests":0}));
     }
+    routes::compare(case, &collect(case, requests)?, requests.len())
+}
+
+pub(super) fn collect(case: &str, requests: &[Arc<Request>]) -> Result<Delivery> {
     let mut delivery = Delivery::default();
     let mut batches = HashSet::new();
     let mut retried = false;
@@ -152,5 +161,5 @@ pub(super) fn verify(case: &str, requests: &[Arc<Request>]) -> Result<Value> {
         "key rotation did not reach receiver"
     );
     ensure!(case != "busy" || retried, "no overload retry");
-    routes::compare(case, &delivery, requests.len())
+    Ok(delivery)
 }

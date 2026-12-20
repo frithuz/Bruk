@@ -193,6 +193,114 @@ def check_chat(rows):
         print(root["input"], root["output"], tokens, "tokens")
 
 
+def require(ok, reason):
+    if not ok:
+        sys.exit(reason)
+
+
+def attribute(span, key):
+    return next((a["value"]["stringValue"] for a in span["attributes"] if a["key"] == key), None)
+
+
+def spans(body):
+    return [s for r in body["resourceSpans"] for scope in r["scopeSpans"] for s in scope["spans"]]
+
+
+def observations(api, expected):
+    """Allow asynchronous indexing. Compare viewer precision (milliseconds)."""
+    query = "v2/observations?limit=100&fields=core,usage,model,metadata,basic,time"
+    deadline = time.monotonic() + 60
+    while True:
+        matches = [r for r in api(query)["data"] if r["id"] in expected]
+        rows = {r["id"]: r for r in matches}
+        require(len(rows) == len(matches), "repeated observation, use a fresh disposable project")
+        if rows.keys() == expected.keys():
+            break
+        require(time.monotonic() < deadline, "missing observations in disposable project")
+        time.sleep(1)
+    for sid, row in rows.items():
+        sent = expected[sid]
+        require(row["name"] == sent["name"] and row["traceId"] == sent["traceId"]
+                and row["parentObservationId"] == sent.get("parentSpanId"), "changed ancestry")
+        for prop in ("startTime", "endTime"):
+            stamp = datetime.fromisoformat(row[prop].replace("Z", "+00:00"))
+            require(round(stamp.timestamp() * 1000) == int(sent[prop + "UnixNano"]) // 1_000_000,
+                    "viewer timestamp mismatch")
+        usage = json.loads(attribute(sent, "langfuse.observation.usage_details") or "{}")
+        require(row["usageDetails"].get("total") == usage.get("total"), "viewer token mismatch")
+        cost = json.loads(attribute(sent, "langfuse.observation.cost_details") or "{}")
+        require(row["totalCost"] == cost.get("total"), "viewer price mismatch")
+    return rows
+
+
+def check_viewer(api, port, expected):
+    rows = observations(api, expected)
+    query = "v2/observations?limit=100&fields=core,basic"
+    for column, value, names in [
+            ("level", "ERROR", ["workflow.step", "workflow.step", "workflow.shell"]),
+            ("name", "wait.approval", ["wait.approval"]),
+            ("type", "TOOL", ["agent.tool", "workflow.shell", "workflow.shell", "workflow.shell"]),
+            ("model", "gpt-5.5", ["model.request"]),
+            ("metadata.outcome", "retry", ["http.attempt"]),
+            ("metadata.usage_kind", "turn_summary", ["agent.turn"] * 4)]:
+        field, _, key = column.partition(".")
+        rule = dict(type="string", column=field, operator="=", value=value)
+        if key:
+            rule.update(type="stringObject", key=key)
+        matches = api(query + "&" + urlencode({"filter": json.dumps([rule])}))["data"]
+        require(sorted(r["name"] for r in matches if r["id"] in rows) == sorted(names),
+                f"unexpected {column} filter results")
+    base = f"http://127.0.0.1:{port}/project/bruk554"
+    sessions = [r["sessionId"] for r in rows.values() if r["name"] == "chat.turn"]
+    require(len(sessions) == 2 and sessions[0] and sessions[0] == sessions[1], "session grouping")
+    print("conversation", f"{base}/sessions/{sessions[0]}")
+    for name, label in [("wait.approval", "workflow"), ("workflow.resume", "resumed")]:
+        trace = next(r["traceId"] for r in rows.values() if r["name"] == name)
+        print(label, f"{base}/traces/{trace}")
+
+
+def check_managed(api, port):
+    # A replay of recorded IDs from managed launches. No real provider runs.
+    body, = fixture("managed")
+    expected = {s["spanId"]: s for s in spans(body)}
+    scope = body["resourceSpans"][0]["scopeSpans"][0]
+    # Delay titles until after the roots. The ACP summary must still count once.
+    for titles in (False, True):
+        scope["spans"] = [s for s in expected.values() if (s["name"] == "model.title") == titles]
+        reply = api("otel/v1/traces", body)
+        require(not reply.get("partialSuccess", {}).get("rejectedSpans"), "native replay rejection")
+        if not titles:
+            time.sleep(2)
+    rows = observations(api, expected)
+    for provider in ("claude", "codex"):
+        group = [r for r in rows.values() if r["metadata"]["provider"] == provider]
+        turn, = [r for r in group if r["name"] == "agent.turn"]
+        require(sum(r["usageDetails"].get("total", 0) for r in group) == 240, "managed usage")
+        for model in (r for r in group if r["name"] in ("model.request", "model.title")):
+            while model["id"] != turn["id"]:
+                model = rows[model["parentObservationId"]]
+        print(provider, f"http://127.0.0.1:{port}/project/bruk554/traces/{turn['traceId']}")
+
+
+def routes(port, build):
+    # The packaged run finishes and validates all three routes before this
+    # process prompts for a secret. Only accepted original-project bodies leave it.
+    command = ["cargo", "run", "--quiet", "--locked", "--offline", "-p", "factory-bundle",
+               "--example", "langfuse_routes", "--", "--approved-bodies"]
+    if build:
+        command.append("--build")
+    output = subprocess.check_output(command, cwd=Path(__file__).resolve().parents[3], text=True)
+    bodies = [json.loads(line) for line in output.splitlines()]
+    expected = {s["spanId"]: s for body in bodies for s in spans(body)}
+    require(expected, "no approved spans")
+    api = client(port)
+    for body in bodies:
+        reply = api("otel/v1/traces", body)
+        require(not reply.get("partialSuccess", {}).get("rejectedSpans"), "rejected observations")
+    check_viewer(api, port, expected)
+    check_managed(api, port)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True,
@@ -200,8 +308,14 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--chat", action="store_true", help="two turns with synthetic text")
     modes.add_argument("--replay", action="store_true", help="independent pricing controls")
+    modes.add_argument("--routes", action="store_true", help="approved packaged traces and managed replay")
+    parser.add_argument("--build", action="store_true", help="rebuild the Dev app for --routes")
     args = parser.parse_args()
-    if args.replay:
+    if args.build and not args.routes:
+        parser.error("--build requires --routes")
+    if args.routes:
+        routes(args.port, args.build)
+    elif args.replay:
         replay(args.port, fixture("replay"))
     else:
         payload, = fixture("chat" if args.chat else "module")
