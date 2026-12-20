@@ -28,10 +28,10 @@ SH
   sh etc/git/install.sh
   [ "$(git config --local --get-all include.path)" = $'../other\n../etc/git/config' ]
   [ "$(git config --get hook.clippy-fix.event)" = pre-commit ]
-  [ "$(git config --get hook.zizmor.event)" = pre-push ]
+  [ "$(git config --get hook.zizmor.event)" = pre-commit ]
 }
 
-@test "pre-push audits the checkout without passing remote arguments and propagates failures" {
+@test "pre-commit audits the checkout and propagates zizmor failures" {
   sh etc/git/install.sh
   cat > zizmor <<'SH'
 #!/bin/sh
@@ -39,10 +39,10 @@ echo "$*" > audit
 exit "${ZIZMOR_EXIT:-0}"
 SH
   chmod +x zizmor
-  git hook run pre-push -- origin 'https://example.invalid/repo.git'
+  git hook run pre-commit
   [ "$(cat audit)" = '--strict-collection --persona=auditor -- .' ]
   export ZIZMOR_EXIT=1
-  run git hook run pre-push -- origin 'https://example.invalid/repo.git'
+  run git hook run pre-commit
   [ "$status" -ne 0 ]
 }
 

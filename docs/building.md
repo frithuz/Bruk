@@ -125,7 +125,7 @@ but without pnpm's checks.
 
 In the main checkout, `pnpm install` also includes [the project's Git hooks](../etc/git/config)
 in the local Git configuration. With a Git that supports configuration-based hooks,
-`git hook list pre-commit` lists `clippy-fix` and `git hook list pre-push` lists `zizmor`.
+`git hook list pre-commit` lists both `clippy-fix` and `zizmor`.
 Existing checkouts can run `pnpm run postinstall` if pnpm skips an up-to-date install.
 
 Before a commit, Clippy applies automatic fixes and rustfmt formats the workspace crates with
@@ -134,8 +134,8 @@ before touching a crate with unstaged Rust changes. If it makes edits, review an
 before retrying the commit. The hook leaves the index alone. `pnpm lint:fix` applies both tools
 to the whole workspace, including unstaged changes.
 
-Before each push, `pnpm zizmor` audits GitHub Actions workflows and composite actions in
-the current checkout. A failed audit blocks the push.
+Before each commit, `pnpm zizmor` audits GitHub Actions workflows and composite actions in
+the current checkout. A failed audit blocks the commit.
 
 `pnpm pipeline` runs the default checks in [pnpm-workspace.yaml](../pnpm-workspace.yaml)
 after a frozen install. It selects changes since `origin/main`. Use `pnpm pipeline --full`
