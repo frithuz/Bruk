@@ -537,12 +537,182 @@ func stage(directory: URL, volume: String, appIcon: URL) throws {
     try store.write(to: directory.appendingPathComponent(".DS_Store"), options: .atomic)
 }
 
+// The release runner cannot attach the volume to set Finder's custom-icon flag.
+// Only handle a raw, unjournaled HFS+ volume with the catalog in its inline extents.
+private extension Data {
+    func uint16(_ offset: Int) -> Int {
+        Int(self[offset]) << 8 | Int(self[offset + 1])
+    }
+
+    func uint32(_ offset: Int) -> Int {
+        uint16(offset) << 16 | uint16(offset + 2)
+    }
+}
+
+private struct Catalog {
+    let image: FileHandle
+    let extents: [Range<Int>]
+    let size: Int
+
+    static func read(_ file: FileHandle, at offset: Int, count: Int) throws -> Data {
+        try file.seek(toOffset: UInt64(offset))
+        guard let bytes = try file.read(upToCount: count), bytes.count == count else {
+            throw Failure("the image ends inside its HFS+ volume")
+        }
+        return bytes
+    }
+
+    init(_ file: FileHandle) throws {
+        image = file
+        let length = try file.seekToEnd()
+        let header = try Self.read(file, at: 1024, count: 512)
+        guard header.uint16(0) == 0x482b, header.uint16(2) == 4 else {
+            throw Failure("the image doesn't start with an HFS+ volume")
+        }
+        guard header.uint32(4) & 0x2000 == 0 else { throw Failure("the volume is journaled") }
+        let blockSize = header.uint32(40)
+        let blocks = header.uint32(44)
+        // Both fields are UInt32. A power-of-two block size bounds their product to Int.max.
+        guard blockSize >= 512, blockSize.nonzeroBitCount == 1, blocks > 0,
+              length.isMultiple(of: 512), blocks * blockSize <= length else {
+            throw Failure("invalid or truncated HFS+ volume")
+        }
+
+        // HFSPlusVolumeHeader.catalogFile: logical size, clump size, total blocks and eight extents.
+        let catalogBlocks = header.uint32(284)
+        let logicalSize = UInt64(header.uint32(272)) << 32 | UInt64(header.uint32(276))
+        guard logicalSize >= 4096, logicalSize <= catalogBlocks * blockSize else {
+            throw Failure("invalid catalog size")
+        }
+        size = Int(logicalSize)
+        var spans: [Range<Int>] = []
+        var remaining = catalogBlocks
+        var ended = false
+        for offset in stride(from: 288, to: 352, by: 8) {
+            let start = header.uint32(offset)
+            let count = header.uint32(offset + 4)
+            if count == 0 {
+                guard start == 0 else { throw Failure("invalid empty catalog extent") }
+                ended = true
+                continue
+            }
+            guard !ended, count <= remaining, start + count <= blocks, start * blockSize >= 1536 else {
+                throw Failure("invalid catalog extent")
+            }
+            let span = (start * blockSize)..<((start + count) * blockSize)
+            guard !spans.contains(where: { $0.overlaps(span) }) else {
+                throw Failure("overlapping catalog extents")
+            }
+            spans.append(span)
+            remaining -= count
+        }
+        guard remaining == 0 else { throw Failure("the catalog has more extents than its fork lists") }
+        extents = spans
+    }
+
+    func offset(of node: Int, nodeSize: Int) throws -> Int {
+        var offset = node * nodeSize
+        for span in extents {
+            if offset < span.count {
+                guard offset + nodeSize <= span.count else { throw Failure("catalog node spans two extents") }
+                return span.lowerBound + offset
+            }
+            offset -= span.count
+        }
+        throw Failure("catalog node outside the catalog")
+    }
+
+    func setCustomIcon() throws {
+        let tree = try Self.read(image, at: offset(of: 0, nodeSize: 512), count: 512)
+        let nodeSize = tree.uint16(32)
+        let nodes = tree.uint32(36)
+        guard tree[8] == 1, tree[9] == 0, tree.uint16(10) == 3, tree.uint16(14) > 0,
+              nodeSize >= 4096, nodeSize.nonzeroBitCount == 1, nodes * nodeSize == size,
+              nodes > 1, (1..<nodes).contains(tree.uint32(16)) else {
+            throw Failure("invalid catalog header")
+        }
+        var number = tree.uint32(24)
+        var previous = 0
+        var seen = Set<Int>()
+        var records = 0
+        var root: (offset: Int, flags: UInt8)?
+        // Check the entire leaf chain and its record boundaries before changing any bytes.
+        while number != 0 {
+            guard number < nodes, seen.insert(number).inserted else {
+                throw Failure("invalid catalog leaf link")
+            }
+            let base = try offset(of: number, nodeSize: nodeSize)
+            let node = try Self.read(image, at: base, count: nodeSize)
+            let count = node.uint16(10)
+            let table = nodeSize - 2 * (count + 1)
+            guard node[8] == 0xff, node[9] == 1, node.uint32(4) == previous,
+                  count > 0, table >= 14, node.uint16(nodeSize - 2) == 14 else {
+                throw Failure("invalid catalog leaf")
+            }
+            // Record offsets are stored backwards, followed by the start of free space.
+            for index in 0..<count {
+                let entry = nodeSize - 2 * (index + 1)
+                let start = node.uint16(entry)
+                let end = node.uint16(entry - 2)
+                guard start >= 14, end <= table, start + 10 <= end, start.isMultiple(of: 2) else {
+                    throw Failure("invalid catalog record offset")
+                }
+                let keySize = node.uint16(start)
+                let data = start + 2 + keySize
+                guard keySize <= 516, keySize == 6 + 2 * node.uint16(start + 6), data + 2 <= end else {
+                    throw Failure("invalid catalog key")
+                }
+                switch node.uint16(data) {
+                case 1: // HFSPlusCatalogFolder
+                    guard data + 88 == end else { throw Failure("invalid folder record") }
+                    if node.uint32(data + 8) == 2 {
+                        guard node.uint32(start + 2) == 1, root == nil else {
+                            throw Failure("invalid root folder record")
+                        }
+                        // FolderInfo starts at byte 48. Finder flags are eight bytes into it.
+                        root = (base + data + 56, node[data + 56])
+                    }
+                case 2:
+                    guard data + 248 == end else { throw Failure("invalid file record") }
+                case 3, 4:
+                    guard data + 10 <= end, data + 10 + 2 * node.uint16(data + 8) <= end else {
+                        throw Failure("invalid thread record")
+                    }
+                default:
+                    throw Failure("unknown catalog record")
+                }
+            }
+            records += count
+            previous = number
+            number = node.uint32(0)
+        }
+        guard previous == tree.uint32(28), records == tree.uint32(20) else {
+            throw Failure("incomplete catalog leaf chain")
+        }
+        guard let root else { throw Failure("the catalog has no record of the root folder") }
+        // kHasCustomIcon (0x0400) changes just the high byte of the big-endian Finder flags.
+        if root.flags & 0x04 == 0 {
+            try image.seek(toOffset: UInt64(root.offset))
+            try image.write(contentsOf: Data([root.flags | 0x04]))
+        }
+    }
+}
+
+func setVolumeIconFlag(_ path: URL) throws {
+    let image = try FileHandle(forUpdating: path)
+    defer { try? image.close() }
+    try Catalog(image).setCustomIcon()
+}
+
 do {
     let args = CommandLine.arguments
-    guard args.count == 5, args[1] == "stage" else {
-        throw Failure("usage: dmg stage DIRECTORY VOLUME_NAME APP_ICON")
+    if args.count == 5, args[1] == "stage" {
+        try stage(directory: URL(fileURLWithPath: args[2]), volume: args[3], appIcon: URL(fileURLWithPath: args[4]))
+    } else if args.count == 3, args[1] == "set-icon-flag" {
+        try setVolumeIconFlag(URL(fileURLWithPath: args[2]))
+    } else {
+        throw Failure("usage: dmg stage DIRECTORY VOLUME_NAME APP_ICON | set-icon-flag IMAGE")
     }
-    try stage(directory: URL(fileURLWithPath: args[2]), volume: args[3], appIcon: URL(fileURLWithPath: args[4]))
 } catch {
     fputs("error: \(error)\n", stderr)
     exit(1)

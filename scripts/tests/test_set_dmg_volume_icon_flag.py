@@ -1,4 +1,4 @@
-"""Tests for scripts/set-dmg-volume-icon-flag.py, which sets the custom icon flag of the root
+"""Tests for scripts/dmg.swift, which sets the custom icon flag of the root
 folder in the raw HFS+ image of Bruk's disk image.
 
 The images here are built by hand: a volume header, and a catalog of a header node and leaf nodes
@@ -7,15 +7,14 @@ holding folder, file and thread records, as HFS+ lays them out.
 
 from __future__ import annotations
 
-import io
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
-from support import SCRIPTS_DIR, TempDirTestCase, load_script
-
-flag = load_script("set-dmg-volume-icon-flag.py")
+from support import SCRIPTS_DIR, TempDirTestCase
 
 BLOCK_SIZE = 4096
 NODE_SIZE = 4096
@@ -48,9 +47,9 @@ def thread_record(folder_id: int, parent_id: int, name: str) -> bytes:
     return key(folder_id, "") + data
 
 
-def leaf(records: list[bytes], forward: int) -> bytes:
+def leaf(records: list[bytes], forward: int, previous: int) -> bytes:
     node = bytearray(NODE_SIZE)
-    struct.pack_into(">IIbBH", node, 0, forward, 0, -1, 1, len(records))
+    struct.pack_into(">IIbBH", node, 0, forward, previous, -1, 1, len(records))
     position = 14
     for index, record in enumerate(records):
         node[position : position + len(record)] = record
@@ -64,7 +63,7 @@ def hfs_image(leaves: list[list[bytes]], attributes: int = 0x0100) -> bytearray:
     nodes = 1 + len(leaves)
     image = bytearray(BLOCK_SIZE * (CATALOG_BLOCK + nodes))
     struct.pack_into(">2sHI", image, 1024, b"H+", 4, attributes)
-    struct.pack_into(">I", image, 1024 + 40, BLOCK_SIZE)
+    struct.pack_into(">II", image, 1024 + 40, BLOCK_SIZE, CATALOG_BLOCK + nodes)
     struct.pack_into(">QII", image, 1024 + 272, nodes * NODE_SIZE, NODE_SIZE, nodes)
     struct.pack_into(">II", image, 1024 + 272 + 16, CATALOG_BLOCK, nodes)
 
@@ -72,12 +71,13 @@ def hfs_image(leaves: list[list[bytes]], attributes: int = 0x0100) -> bytearray:
     struct.pack_into(">IIbBH", header, 0, 0, 0, 1, 0, 3)
     leaf_records = sum(len(records) for records in leaves)
     struct.pack_into(">HIIIIH", header, 14, 1, 1, leaf_records, 1, len(leaves), NODE_SIZE)
+    struct.pack_into(">I", header, 36, nodes)
     start = CATALOG_BLOCK * BLOCK_SIZE
     image[start : start + NODE_SIZE] = header
     for index, records in enumerate(leaves):
         forward = index + 2 if index + 1 < len(leaves) else 0
         offset = start + (index + 1) * NODE_SIZE
-        image[offset : offset + NODE_SIZE] = leaf(records, forward)
+        image[offset : offset + NODE_SIZE] = leaf(records, forward, index)
     return image
 
 
@@ -94,11 +94,23 @@ APP = folder_record(2, "Bruk.app", 18, HAS_BEEN_INITED)
 ICON = file_record(2, ".VolumeIcon.icns", 17, 0x4000)
 
 
+@unittest.skipUnless(sys.platform == "darwin", "macOS disk images")
 class SetVolumeIconFlagTests(TempDirTestCase):
+    @classmethod
+    def setUpClass(cls):
+        scratch = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(scratch.cleanup)
+        cls.tool = Path(scratch.name) / "dmg"
+        subprocess.run(["swiftc", SCRIPTS_DIR / "dmg.swift", "-o", cls.tool], check=True)
+
     def set_flag(self, image: bytearray) -> bytes:
-        buffer = io.BytesIO(bytes(image))
-        flag.set_root_custom_icon(buffer)
-        return buffer.getvalue()
+        path = self.tmp / "test.cdr"
+        path.write_bytes(image)
+        proc = subprocess.run([self.tool, "set-icon-flag", path], capture_output=True, text=True)
+        if proc.returncode:
+            self.assertEqual(path.read_bytes(), image)
+            raise SystemExit(proc.stderr)
+        return path.read_bytes()
 
     def test_sets_the_flag_on_the_root_folder_and_keeps_its_other_flags(self) -> None:
         image = hfs_image([[ROOT, thread_record(2, 1, "Bruk"), ICON, APP]])
@@ -106,6 +118,7 @@ class SetVolumeIconFlagTests(TempDirTestCase):
         self.assertEqual(finder_flags(patched, ROOT), HAS_BEEN_INITED | 0x0400)
         changed = [index for index in range(len(image)) if image[index] != patched[index]]
         self.assertEqual(len(changed), 1, changed)
+        self.assertEqual(self.set_flag(bytearray(patched)), patched)
 
     def test_leaves_other_folders_and_files_alone(self) -> None:
         patched = self.set_flag(hfs_image([[APP, ICON, ROOT]]))
@@ -131,11 +144,28 @@ class SetVolumeIconFlagTests(TempDirTestCase):
             self.set_flag(hfs_image([[APP, ICON]]))
         self.assertIn("no record of the root folder", str(raised.exception))
 
+    def test_refuses_truncation_and_bad_catalog_links_or_offsets(self) -> None:
+        image = hfs_image([[ROOT, ICON]])
+        first_leaf = (CATALOG_BLOCK + 1) * BLOCK_SIZE
+        with self.assertRaisesRegex(SystemExit, "truncated"):
+            self.set_flag(image[:-1])
+        for offset, value in [(first_leaf, 1), (first_leaf + NODE_SIZE - 4, 0)]:
+            bad = image.copy()
+            struct.pack_into(">I", bad, offset, value)
+            with self.assertRaisesRegex(SystemExit, "invalid catalog"):
+                self.set_flag(bad)
+
+    def test_refuses_catalog_extents_after_an_empty_descriptor(self) -> None:
+        image = hfs_image([[ROOT]])
+        struct.pack_into(">II", image, 1024 + 304, CATALOG_BLOCK, 1)
+        with self.assertRaisesRegex(SystemExit, "invalid catalog extent"):
+            self.set_flag(image)
+
     def test_edits_the_image_file_in_place(self) -> None:
         path = self.tmp / "Bruk.cdr"
         path.write_bytes(hfs_image([[ROOT, ICON]]))
         proc = subprocess.run(
-            [sys.executable, str(SCRIPTS_DIR / "set-dmg-volume-icon-flag.py"), str(path)],
+            [self.tool, "set-icon-flag", path],
             capture_output=True,
             text=True,
             check=False,

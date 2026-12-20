@@ -174,8 +174,8 @@ the window, so Bruk.app's label and the caption stay clear of it.
 The release runner can't attach a disk image, so the script mounts nothing. `hdiutil create
 -srcfolder` copies the staging folder into a raw HFS+ image, `.DS_Store` included, which `diskutil
 image create from` leaves out. It doesn't copy the folder's own custom icon flag, which the volume
-icon needs, so `scripts/set-dmg-volume-icon-flag.py` sets it on the image's root folder before
-diskutil compresses the image.
+icon needs. The Swift tool's `set-icon-flag` command locates the root folder in the HFS+
+catalog and sets that flag before diskutil compresses the image.
 
 ## Licenses
 

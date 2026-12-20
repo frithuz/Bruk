@@ -34,11 +34,11 @@ swiftc -module-cache-path "$TMP_DIR/swift-module-cache" "$root/scripts/dmg.swift
 "$TMP_DIR/dmg" stage "$stage" "$VOLUME_NAME" "$root/assets/icon.png"
 xcrun SetFile -a V "$stage/.VolumeIcon.icns" "$stage/.background.tiff"
 
-# A raw image (UDTO) of a bare HFS+ volume, with no partition map, which the flag script can edit.
+# A raw image (UDTO) of a bare HFS+ volume, with no partition map, which the Swift tool can edit.
 # hdiutil create is deprecated in favor of diskutil image create, and warns as much.
 raw="$TMP_DIR/Bruk.cdr"
 hdiutil create -quiet -srcfolder "$stage" -volname "$VOLUME_NAME" -fs HFS+ -layout NONE -format UDTO "$raw"
-python3 "$root/scripts/set-dmg-volume-icon-flag.py" "$raw"
+"$TMP_DIR/dmg" set-icon-flag "$raw"
 
 rm -f "$OUTPUT"
 diskutil image create from --format UDZO "$raw" "$OUTPUT"
