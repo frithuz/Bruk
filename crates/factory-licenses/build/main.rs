@@ -203,9 +203,13 @@ fn main() {
 /// The cargo-about pnpm installs, else one on `PATH`.
 fn cargo_about(repo: &Path) -> Option<PathBuf> {
     // The tool runs on the host, even when generating notices for a different target.
-    // On Windows use the executable directly, bypassing pnpm's shell shims.
+    // On Windows use the executable directly. pnpm puts gh-release tools in .pnpm-tools.
     let binary = format!("cargo-about{}", env::consts::EXE_SUFFIX);
-    let dir = if cfg!(windows) { "cargo-about" } else { ".bin" };
+    let dir = if cfg!(windows) {
+        ".pnpm-tools/cargo-about"
+    } else {
+        ".bin"
+    };
     let installed = repo.join("node_modules").join(dir).join(&binary);
     if installed.is_file() {
         return Some(installed);

@@ -97,12 +97,12 @@ runs:
             ;;
         esac
 
-        # RUSTC_WRAPPER names pnpm's sccache itself, not its shim in node_modules/.bin. The shim is a
-        # /bin/sh script, and Ubuntu's sh, dash, drops environment variables whose names aren't shell
-        # names. Among them are the CARGO_BIN_EXE_<name> variables Cargo gives a package's tests for
-        # its binaries with a hyphen in their name, so tests that read
-        # env!("CARGO_BIN_EXE_bruk-mcp-relay") wouldn't compile.
-        sccache_bin="${GITHUB_WORKSPACE}/node_modules/sccache/sccache"
+        # Ask pnpm for the gh-release tool's install path so RUSTC_WRAPPER can run the
+        # binary directly. On Ubuntu the node_modules/.bin shim runs under dash, which
+        # drops Cargo variables with hyphens such as CARGO_BIN_EXE_bruk-mcp-relay.
+        sccache_dir="$(pnpm --workspace-root list sccache --json |
+          jq -er '.[0].devDependencies.sccache.path // error("pnpm did not report an sccache install path")')"
+        sccache_bin="${sccache_dir}/sccache"
         if [ ! -x "$sccache_bin" ]; then
           echo "error: pnpm's sccache isn't at ${sccache_bin}" >&2
           exit 1
