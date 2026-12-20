@@ -33,3 +33,5 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 base64.workspace = true
+factory-verify.workspace = true
+roxmltree = "0.21"

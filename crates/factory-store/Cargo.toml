@@ -56,6 +56,7 @@ objc2-app-kit = { workspace = true, features = [
 objc2-foundation = { workspace = true, features = ["NSData", "NSGeometry"] }
 
 [dev-dependencies]
+factory-test-support.workspace = true
 # Read the completed package with the same verifier recipients use.
 factory-verify.workspace = true
 # Corrupt individual rows and tables to exercise failed startup reads.

@@ -1,7 +1,5 @@
 //! Exercise Bruk's real settings, host grant, HTTP transport, single-use
 //! reader and durable receipt store. No run, usage or workflow log tables.
-#[path = "../tests/support/rustfs.rs"]
-mod rustfs;
 
 use crate::{
     ModuleHost, ModuleHostConfig, PickedSecrets, SqliteSettings,
@@ -16,7 +14,7 @@ use factory_module_api::{
     settings::SettingsMap,
 };
 use factory_module_langfuse::{Langfuse, MODULE_ID as ID};
-use rustfs::RustFs;
+use factory_test_support::RustFs;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

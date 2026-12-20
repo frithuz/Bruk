@@ -25,8 +25,7 @@ from verify import launcher, require
 import check_telemetry
 import results
 
-MODES = ("off", "files", "inventory", "logs", "both", "capture", "traces", "disable",
-         "failure", "cancel", "change", "revoke", "restart")
+MODES = ("logs", "capture")
 
 
 @contextmanager

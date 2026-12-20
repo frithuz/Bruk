@@ -1471,9 +1471,11 @@ dependencies = [
  "factory-module-langfuse",
  "factory-test-support",
  "factory-types",
+ "factory-verify",
  "form_urlencoded",
  "hex",
  "libc",
+ "roxmltree",
  "rustix",
  "serde",
  "serde_json",
@@ -1952,6 +1954,7 @@ dependencies = [
  "factory-runner-api",
  "factory-secrets",
  "factory-storage",
+ "factory-test-support",
  "factory-types",
  "factory-updater",
  "factory-verify",
@@ -1990,6 +1993,7 @@ dependencies = [
  "sha2 0.11.3",
  "socket2",
  "tempfile",
+ "uuid",
  "zip",
 ]
 

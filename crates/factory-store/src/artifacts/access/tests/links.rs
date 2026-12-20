@@ -1,7 +1,5 @@
 //! A real journal and runner, synthetic trace receiver and disposable RustFS.
 //! The reader uses only the received metadata and curl, with a clean profile.
-#[path = "../../../../../factory-modules/tests/support/rustfs.rs"]
-mod rustfs;
 
 use super::*;
 use factory_config::profile;
@@ -11,12 +9,12 @@ use factory_modules::{
 };
 use factory_runner::{GateDecision, RunnerEvent, WorkflowRunRequest, chart};
 use factory_storage::ArtifactVersion;
+use factory_test_support::RustFs;
 use factory_workflow_runtime::audit::sha256;
 use factory_workflows::{
     DefinitionOrigin, RunExecutionState,
     definitions::{BrukCatalog, WorkflowDef},
 };
-use rustfs::RustFs;
 use serde_json::Value;
 use std::{fs, path::Path, process::Command, time::Instant};
 

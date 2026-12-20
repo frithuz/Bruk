@@ -81,17 +81,27 @@ for limits, deadlines, grants and retry policy.
 
 ## Verify both exporters in packaged Bruk Dev
 
-On macOS, follow the [build instructions](../../../docs/building.md) and
-[install Collector Contrib](../../workflow-events/collector/README.md#run-the-check).
+On macOS, follow the [build instructions](../../../docs/building.md).
 The workspace's frozen pnpm install supplies the native RustFS executable.
-The system curl needs SigV4 support. From the checkout root run
+The system curl needs SigV4 support. From the checkout root, package Bruk
+Dev and run the eleven checks that need no Collector.
 
 ```sh
-python3 -B examples/native-module/archive/exercise.py --collector "$tools/otelcol-contrib" --build
+pnpm package
+pnpm module:archive:packaged
 ```
 
-Omit `--collector` if the executable is on PATH. Omit `--build` to use a current
-verified Dev bundle. The test builds the example independently and connects
+You can skip packaging if your signed Dev app and receipt are current.
+The checks refuse a stale or changed bundle. To run **logs** and
+**capture** as well, [install Collector Contrib](../../workflow-events/collector/README.md#run-the-check)
+and run
+
+```sh
+python3 -B examples/native-module/archive/exercise.py --collector "$tools/otelcol-contrib"
+```
+
+Omit `--collector` if the executable is on PATH.
+The test builds the example independently and connects
 its standard streams to a fixed loopback bridge in the temporary package.
 Each case runs the [shared plan and test cycle](../../artifacts/README.md)
 in a fresh temporary home with in-memory credentials and no audit delivery.
@@ -102,11 +112,11 @@ second plan and passing report with **Export versions…**.
 For the bucket checks, the exercise enters the endpoint, bucket and prefix
 in **Settings › Modules › Langfuse**, uses the default signing region
 and picks the disposable credential in that pane.
-The launcher rechecks the Dev bundle and runs its [verify command](../../../man/workflows/exporting-artifacts.md#verify-a-package)
-in isolation, compares both IDs, byte counts, checksums and selected bytes,
-and checks the actual SDK requests and restored receipts. The temporary homes,
-test credentials, bucket and captured data are discarded. Expect all 13
-cases to pass with two files verified offline in each.
+The [offline verifier](../../../man/workflows/exporting-artifacts.md#verify-a-package)
+checks the two selected files. The exercise compares their IDs, byte counts,
+checksums and bytes with the actual SDK requests, restored receipts and
+downloaded objects. It discards the temporary homes, test credentials,
+bucket and captured data on exit. Expect two files verified offline in each case.
 
 | Case | Expected observation |
 | --- | --- |

@@ -210,6 +210,14 @@ pub(super) fn exercise(
     let profile = launch.profile().ok_or("missing profile")?;
     let home = profile.home();
     let open = || ProjectDatabase::open_profile(profile).map_err(|_| "open");
+    // A simulated restart can leave the host alive in background work.
+    // Close each SDK connection with module.shutdown before mounting the next.
+    let shutdown = |desktop: &Desktop| -> Check {
+        if archive.is_some() {
+            desktop.mounted.modules.current().ok_or("host")?.shutdown();
+        }
+        Ok(())
+    };
     let restart = || {
         if let Some(archive) = archive {
             return archive.restart(launch);
@@ -249,6 +257,7 @@ pub(super) fn exercise(
     if let Some(probe) = probe {
         probe.paused(&mut desktop, &home.projects_dir().join("fixture"))?;
     }
+    shutdown(&desktop)?;
     drop(desktop);
     let folder = home.run_dir(&run);
     let worktree = folder.join("worktree");
@@ -339,6 +348,7 @@ pub(super) fn exercise(
     if let Some(archive) = archive {
         archive.publish(&mut desktop, &db, &run)?;
     }
+    shutdown(&desktop)?;
     drop(desktop);
     if worktree.exists() {
         return Err("worktree cleanup");
@@ -352,7 +362,9 @@ pub(super) fn exercise(
     if let Some(archive) = archive {
         archive.recover(&mut history, &db)?;
     }
-    verify(&mut history.app, &db, &run, archive.is_some())
+    let result = verify(&mut history.app, &db, &run, archive.is_some());
+    shutdown(&history)?;
+    result
 }
 
 // Bind the example's short labels to opaque IDs by producer and attempt.

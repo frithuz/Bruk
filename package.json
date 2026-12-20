@@ -29,6 +29,8 @@
     "module:package": "cargo run --quiet --offline --locked -p factory-test-support --bin module-package --",
     "module:receive": "cargo run --quiet --offline --locked -p factory-test-support --bin module-receive --",
     "module:archive": "pnpm pipeline archive --full --offline --no-cache --ignore-scripts --workspace-concurrency 1",
+    "module:archive:packaged": "pnpm pipeline archive-packaged --full --offline --no-cache --ignore-scripts --workspace-concurrency 1",
+    "test:archive:packaged": "cargo test --offline --locked -p factory-bundle --test archive -- --include-ignored --nocapture --test-threads=1",
     "test:archive": "cargo test --offline --locked -p factory-test-support --test archive --test archive_sdk -- --include-ignored --test-threads=1",
     "module:check": "node scripts/module-conformance.mjs",
     "telemetry": "pnpm pipeline telemetry --full --offline --no-cache --ignore-scripts --workspace-concurrency 1",

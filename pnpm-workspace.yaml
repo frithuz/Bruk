@@ -71,6 +71,8 @@ pipelines:
     - test:manual
   archive:
     - test:archive
+  archive-packaged:
+    - test:archive:packaged
   verifier:
     - release:verifier
   telemetry:

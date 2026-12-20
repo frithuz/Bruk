@@ -4,9 +4,11 @@ mod bridge;
 pub mod interrupt;
 mod package;
 mod receiver;
+mod rustfs;
 mod server;
 
 pub use archive::{Archive, Confirmation};
 pub use bridge::{Direction, Frame, SdkBridge};
 pub use package::{Package, package_example};
 pub use receiver::{Listener, Receiver, Request, Response};
+pub use rustfs::RustFs;

@@ -26,8 +26,14 @@ stop the receiver and discard its in-memory copies.
 To run the [archive protocol checks](../../examples/native-module/archive/README.md#try-a-single-version)
 offline, use `pnpm module:archive`. It builds the example and tests the
 executable with simulated file reads and HTTP requests. No server is
-required. Use the packaged exercise to compare both exporters
-against the same [portable manifest](../workflows/exporting-artifacts.md#read-the-manifest).
+required.
+
+With a current Bruk Dev package, run `pnpm module:archive:packaged` to
+compare the SDK exporter and the Langfuse bucket with the same
+[portable manifest](../workflows/exporting-artifacts.md#read-the-manifest).
+The [packaged checks](../../examples/native-module/archive/README.md#verify-both-exporters-in-packaged-bruk-dev)
+use disposable loopback services and test recovery after a restart,
+cancellation and changes to permissions. You can run them without a Collector.
 
 ## Register the exporter
 
