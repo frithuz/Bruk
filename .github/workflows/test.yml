@@ -46,16 +46,6 @@ jobs:
           pnpr-token: ${{ secrets.PNPR_TOKEN }}
           sccache-rw-mode: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'READ_WRITE' || 'READ_ONLY' }}
 
-      - name: Test CI and release scripts
-        id: script-tests
-        background: true
-        run: python3 -m unittest discover -s scripts/tests -t scripts/tests
-
-      - name: Test CI scripts with bats
-        id: bats-tests
-        background: true
-        run: bats scripts/tests
-
       # The standalone module has its own Cargo workspace and can build alongside Bruk.
       - name: Exercise the standalone Rust module over stdio
         id: native-sdk
@@ -75,7 +65,7 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           pnpm exec rustfs --version
-          cargo nextest run --workspace --locked --no-fail-fast
+          cargo nextest run --workspace --exclude factory-bundle --exclude factory-verify --locked --no-fail-fast
 
       - name: Check the headless help server
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -95,8 +85,17 @@ jobs:
           bash scripts/check-mcp.sh target/debug/factory-desktop
           bash scripts/bundle.sh startup dev target/debug/factory-desktop "$(jq -r .version nsh.json)"
 
-      - name: Wait for script and module tests
+      - name: Wait for module tests
         wait-all: true
+
+      # The script suites run their own Cargo builds, including both packages
+      # excluded from the workspace run above.
+      - name: Test CI, packaging and release scripts
+        id: script-tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          VERBOSE: "1"
+        run: pnpm test:scripts
 
       - name: Show sccache stats
         if: always() && env.RUSTC_WRAPPER != ''

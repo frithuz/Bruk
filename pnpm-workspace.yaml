@@ -58,9 +58,15 @@ pipelines:
     - lint:commits
     - lint:nsh
     - lint:licenses
-    - test:scripts
+    # The workspace test below already includes the Rust script tests.
+    - test:scripts:bats
     - test
     - build
+  # Bats also invokes Cargo. The public test:scripts command gives these
+  # independent tasks one slot so both report, even when the first fails.
+  scripts:
+    - test:scripts:bats
+    - test:scripts:rust
   manual:
     - test:manual
 
