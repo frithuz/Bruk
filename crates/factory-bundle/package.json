@@ -1,0 +1,12 @@
+{
+  "name": "@bruk/bundle",
+  "private": true,
+  "scripts": {
+    "test:telemetry": "cargo test --offline --locked --test langfuse_live",
+    "telemetry:routes": "cd ../.. && cargo run --quiet --offline --locked -p factory-bundle --example langfuse_routes --",
+    "telemetry:live": "cd ../.. && cargo run --quiet --offline --locked -p factory-bundle --example langfuse_live --",
+    "test:archive:packaged": "cargo test --offline --locked --test archive -- --include-ignored --skip packaged_archive_collector --nocapture --test-threads=1",
+    "test:archive:collector": "cargo test --offline --locked --test archive -- --ignored --exact packaged_archive_collector --nocapture --test-threads=1",
+    "test:workflow:collector": "cargo test --offline --locked --test workflow_events -- --ignored --exact packaged_workflow_events --nocapture --test-threads=1"
+  }
+}

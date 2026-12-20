@@ -4,7 +4,7 @@
 # crates it's built with, so that version has to be the version of nsh-core in Cargo.lock.
 #
 #   bash scripts/nsh-cli.sh package --target macos   # run it through scripts/nsh.sh
-#   bash scripts/nsh-cli.sh --check                  # only check the two versions (pnpm lint:nsh)
+#   bash scripts/nsh-cli.sh --check                  # only check the two versions (pnpm -C scripts lint:nsh)
 #
 # Anything but --check goes to nsh, once package.json and Cargo.lock are checked to name the same
 # version and the installed CLI to be it.

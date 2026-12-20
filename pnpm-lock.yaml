@@ -189,6 +189,24 @@ importers:
 
   .:
     devDependencies:
+      '@bruk/bundle':
+        specifier: workspace:*
+        version: link:crates/factory-bundle
+      '@bruk/langfuse':
+        specifier: workspace:*
+        version: link:crates/factory-module-langfuse
+      '@bruk/modules':
+        specifier: workspace:*
+        version: link:crates/factory-modules
+      '@bruk/native-module':
+        specifier: workspace:*
+        version: link:examples/native-module
+      '@bruk/scripts':
+        specifier: workspace:*
+        version: link:scripts
+      '@bruk/test-support':
+        specifier: workspace:*
+        version: link:crates/factory-test-support
       '@statelyai/graph':
         specifier: 2.7.1
         version: 2.7.1(xstate@6.0.0-beta.13)
@@ -234,6 +252,18 @@ importers:
       zizmor:
         specifier: gh-release:zizmorcore/zizmor@1.33.1
         version: gh-release:zizmorcore/zizmor@1.33.1
+
+  crates/factory-bundle: {}
+
+  crates/factory-module-langfuse: {}
+
+  crates/factory-modules: {}
+
+  crates/factory-test-support: {}
+
+  examples/native-module: {}
+
+  scripts: {}
 
 packages:
 

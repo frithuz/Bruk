@@ -52,7 +52,7 @@ jobs:
         id: native-build
         run: |
           modules="$(mktemp -d "$RUNNER_TEMP/native-modules.XXXXXXXX")/packages"
-          BRUK_TEST_MODULES="$modules" pnpm build:native-modules
+          BRUK_TEST_MODULES="$modules" pnpm -C examples/native-module build:native-modules
           echo "modules=$modules" >> "$GITHUB_OUTPUT"
 
       - name: Exercise the standalone Rust module over stdio
@@ -61,7 +61,7 @@ jobs:
         background: true
         env:
           BRUK_TEST_MODULES: ${{ steps.native-build.outputs.modules }}
-        run: pnpm test:prepared-sdk
+        run: pnpm -C examples/native-module test:prepared-sdk
 
       - name: Check external modules offline with Node.js and the Rust SDK
         id: module-conformance
@@ -69,7 +69,7 @@ jobs:
         background: true
         env:
           BRUK_TEST_MODULES: ${{ steps.native-build.outputs.modules }}
-        run: pnpm test:module-conformance:checks
+        run: pnpm -C examples/native-module test:module-conformance:checks
 
       - name: Run Clippy
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -78,7 +78,7 @@ jobs:
       # Run each suite even if Clippy or another suite failed.
       - name: Check the installed RustFS
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: pnpm test:rustfs
+        run: pnpm -C scripts test:rustfs
 
       - name: Run automated tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -86,26 +86,24 @@ jobs:
 
       - name: Check the headless help server
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: |
-          pnpm build:headless
-          pnpm test:help:headless
+        run: pnpm --filter @bruk/scripts --fail-if-no-match run test:help:headless
 
       - name: Test core telemetry without linking the optional exporter
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: pnpm test:telemetry:core
+        run: pnpm -C crates/factory-modules test:telemetry:core
 
       - name: Build the Dev executable
         id: desktop-build
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: pnpm build:desktop
+        run: pnpm -C scripts build:desktop
 
       - name: Check the desktop help server
         if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' }}
-        run: pnpm test:help:desktop
+        run: pnpm -C scripts test:help:desktop
 
       - name: Check Dev startup
         if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' }}
-        run: pnpm test:startup:dev
+        run: pnpm -C scripts test:startup:dev
 
       - name: Wait for module tests
         wait-all: true

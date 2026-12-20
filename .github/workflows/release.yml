@@ -395,7 +395,7 @@ jobs:
       - name: Check the packaged help server
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
-        run: pnpm test:help "$BRUK_RELEASE_EXE" "$RELEASE_VERSION"
+        run: pnpm -C scripts test:help "$BRUK_RELEASE_EXE" "$RELEASE_VERSION"
 
       - name: Check the app's licenses and export its SBOM
         # Publish the same CycloneDX document the check reads from the packaged app.

@@ -1,0 +1,9 @@
+{
+  "name": "@bruk/langfuse",
+  "private": true,
+  "scripts": {
+    "test:telemetry": "cargo test --offline --locked",
+    "test:langfuse": "cargo test --frozen --lib",
+    "print": "cargo run --quiet --offline --locked --example langfuse --"
+  }
+}

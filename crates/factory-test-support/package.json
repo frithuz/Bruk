@@ -1,0 +1,9 @@
+{
+  "name": "@bruk/test-support",
+  "private": true,
+  "scripts": {
+    "module:package": "cd ../.. && cargo run --quiet --offline --locked -p factory-test-support --bin module-package --",
+    "build:receiver": "cargo build --quiet --offline --locked --bin module-receive --message-format=json-render-diagnostics",
+    "test:archive": "cargo test --offline --locked --test archive --test archive_sdk -- --include-ignored --test-threads=1"
+  }
+}

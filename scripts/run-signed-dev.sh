@@ -9,14 +9,6 @@ if [[ "${1-}" == --dev-profile && -z "${2-}" ]]; then
   exit 2
 fi
 
-# The optional unreleased features do not select an app identity.
-BRUK_FEATURES="${BRUK_FEATURES-unreleased}"
-if [[ -n "$BRUK_FEATURES" ]]; then
-  cargo build -p factory-desktop --features "$BRUK_FEATURES"
-else
-  cargo build -p factory-desktop
-fi
-
-bin="${CARGO_TARGET_DIR:-target}/debug/factory-desktop"
-bash scripts/sign-dev.sh "$bin"
-exec "$bin" "$@"
+# Only the build and signature need the shared Cargo slot.
+pnpm --silent -C scripts build:signed-dev
+exec "${CARGO_TARGET_DIR:-target}/debug/factory-desktop" "$@"

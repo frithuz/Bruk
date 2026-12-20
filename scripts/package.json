@@ -1,0 +1,30 @@
+{
+  "name": "@bruk/scripts",
+  "private": true,
+  "scripts": {
+    "dev:nsh": "bash nsh-cli.sh run --target macos",
+    "macos:setup-dev-cert": "bash setup-dev-cert.sh",
+    "build:workspace": "cd .. && cargo build --workspace --frozen",
+    "build:signed-dev": "bash build-signed-dev.sh",
+    "build:headless": "cd .. && cargo build --frozen -p factory-mcp --example help",
+    "build:desktop": "cd .. && cargo build --frozen -p factory-desktop",
+    "build:release": "cd .. && cargo build --workspace --release",
+    "test:help": "cd .. && bash scripts/check-mcp.sh",
+    "test:help:headless": "bash check-built-dev.sh headless",
+    "test:help:desktop": "bash check-built-dev.sh desktop",
+    "test:startup:dev": "bash check-built-dev.sh startup",
+    "test:manual": "bats check-manual-rebuild.bats",
+    "test:scripts:bats": "cd .. && bats --print-output-on-failure ${VERBOSE:+--timing} ${DEBUG:+--show-output-of-passing-tests} scripts/tests",
+    "test:scripts:rust": "cd .. && bash scripts/nextest.sh --locked --offline --no-fail-fast --test-threads 1 -p factory-bundle -p factory-verify",
+    "test:licenses": "cd .. && cargo test --frozen -p factory-licenses --lib",
+    "test:rustfs": "rustfs --version",
+    "fmt:check": "cd .. && cargo fmt --all -- --check",
+    "lint:core": "cd .. && bash scripts/core.sh clippy --all-targets --frozen -- -D warnings",
+    "lint:commits": "bash lint-commit-trailers.sh",
+    "lint:nsh": "bash nsh-cli.sh --check",
+    "lint:licenses": "cd .. && cargo deny --frozen check licenses",
+    "lint:workflows": "cd .. && zizmor --strict-collection --persona=auditor --format=github -- .",
+    "release:preview": "bash release-preview.sh",
+    "release:verifier": "bash stage-verifier.sh"
+  }
+}

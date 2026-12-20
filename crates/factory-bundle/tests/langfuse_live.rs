@@ -136,6 +136,14 @@ fn project(fault: &'static str) -> Receiver {
             }
         } else {
             *queries += 1;
+            // After two empty snapshots, hold the next reply until the client
+            // times out and cancels the server. Writing at the deadline races
+            // the client closing its socket.
+            if fault == "never" && *queries == 3 {
+                let mut reply = Response::json(200, &json!({"data":[]}));
+                reply.delay = Duration::from_secs(5);
+                return Ok(reply);
+            }
             if *queries == 1 || fault == "never" {
                 result.clear();
             } else {
@@ -192,6 +200,13 @@ fn exercise(mode: Mode, fault: &'static str) -> anyhow::Result<Vec<Value>> {
         server.cancel();
     }
     let requests = server.into_requests().unwrap();
+    if fault == "never" {
+        let polls = requests
+            .iter()
+            .filter(|r| r.path.starts_with("/api/public/v2/observations?"))
+            .count();
+        assert_eq!(polls, 3, "must retry both empty snapshots");
+    }
     if matches!(fault, "redirect" | "wrong" | "multiple" | "denied") {
         assert_eq!(requests.len(), 1);
     }

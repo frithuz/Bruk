@@ -14,7 +14,7 @@ if [[ -z "$identity" ]] && security find-identity -v -p codesigning 2>/dev/null 
   identity="Bruk Local Dev"
 fi
 if [[ -z "$identity" ]]; then
-  echo 'note: signing Bruk Dev ad hoc. Run pnpm macos:setup-dev-cert for a stable local signature.' >&2
+  echo 'note: signing Bruk Dev ad hoc. Run pnpm -C scripts macos:setup-dev-cert for a stable local signature.' >&2
   identity=-
 fi
 if [[ -d "$1" ]]; then

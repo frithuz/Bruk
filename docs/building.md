@@ -26,7 +26,7 @@ verified executable path. For a bare build use
 `pnpm exec bash scripts/bundle.sh verify-image dev target/debug/factory-desktop`.
 Keep the checked-in Native Shell settings aligned with Dev. Its bundle has no update feed,
 doesn't restore window bounds and uses the Dev identifier for ad hoc signing or the optional
-**Bruk Local Dev** certificate. Use `pnpm macos:setup-dev-cert` for a stable local signature.
+**Bruk Local Dev** certificate. Use `pnpm -C scripts macos:setup-dev-cert` for a stable local signature.
 The [manual](../man/about/bruk-dev.md) covers profiles, folder ownership and account sharing.
 
 ## Testing Bruk from a workflow
@@ -89,12 +89,12 @@ Developer ID, notarization and the configured updater keys.
   [cargo-about](https://github.com/EmbarkStudios/cargo-about), which lists the app's crates and
   their licenses as it's built, [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), which
   checks those licenses, and sccache, git-cliff, zizmor and jq. It also installs the [Native Shell](https://nsh.dev) CLI, which
-  packages the `.app` bundle (`pnpm package`) and runs the app through nsh (`pnpm dev:nsh`), from
+  packages the `.app` bundle (`pnpm package`) and runs the app through nsh (`pnpm -C scripts dev:nsh`), from
   nsh's GitHub release: `ghReleaseTools` in `pnpm-workspace.yaml` names the asset, and pnpm keeps
   the runtimes nsh looks for next to it.
 - The nsh CLI in `package.json` (`gh-release:longbridge/nsh@<version>`) must match the single
   copy of `nsh-core` in `Cargo.lock`. The tasks that run nsh through `scripts/nsh-cli.sh`,
-  `pnpm lint:nsh`, `pnpm pipeline` and CI reject a mismatch or duplicate. To upgrade nsh,
+  `pnpm -C scripts lint:nsh`, `pnpm pipeline` and CI reject a mismatch or duplicate. To upgrade nsh,
   change the crates in `Cargo.toml` and the CLI in `package.json` together. Move the
   versions in `crates/factory-nsh-runners/Cargo.toml` along with them, or it keeps the old nsh
   locked beside the new one. Run `pnpm install`. If `Cargo.lock` still names the old nsh crates, move
@@ -116,12 +116,13 @@ A standalone JavaScript protocol example launched directly with
 `#!/usr/bin/env node` needs `node` on the caller's `PATH`. Use `pnpm exec` in a
 prepared checkout or provide Node.js on the machine running a copied example.
 
-The project's tasks are the scripts in `package.json`, which pnpm runs with the toolchain and the
-tools on `PATH`: `pnpm <name>`, as in `pnpm test`, and `pnpm run` lists them. Arguments after the
-name go on the end of the script's command, with no `--` before them: `pnpm lint:commits main..HEAD`.
-Cargo runs the same way through `pnpm exec`, as in `pnpm exec cargo build --workspace`. A clone
-that skips `pnpm install` still builds with rustup, which fetches the crates from crates.io itself,
-but without pnpm's checks.
+The root [package.json](../package.json) holds everyday commands and the commands in the
+module guide. Private workspace packages own the checks for their crates, the standalone
+SDK examples and [repository tooling](../scripts/package.json). They share the root's
+toolchain and tools. `pnpm run` lists the local scripts and `pnpm -C scripts run` lists
+the tooling scripts. Pass arguments directly, as in `pnpm -C scripts lint:commits main..HEAD`.
+Cargo runs with the same tools through `pnpm exec`. A clone that skips `pnpm install`
+still builds with rustup, which fetches crates directly without pnpm's checks.
 
 In the main checkout, `pnpm install` also includes [the project's Git hooks](../etc/git/config)
 in the local Git configuration. With a Git that supports configuration-based hooks,
@@ -137,11 +138,23 @@ to the whole workspace, including unstaged changes.
 Before each commit, `pnpm zizmor` audits GitHub Actions workflows and composite actions in
 the current checkout. A failed audit blocks the commit.
 
-`pnpm pipeline` runs the default checks in [pnpm-workspace.yaml](../pnpm-workspace.yaml)
-after a frozen install. It selects changes since `origin/main`. Use `pnpm pipeline --full`
-to run the checks even on an unchanged checkout. Independent checks can run in parallel
-and report their own failures. Use `--workspace-concurrency 1` to run them sequentially.
+Each [pipeline](../pnpm-workspace.yaml) runs its tasks in the selected packages that
+define them. For example, `pnpm telemetry` checks both the exporter and the client.
+`pnpm --filter @bruk/langfuse run test:telemetry` selects the exporter alone. Filtered
+runs and pipelines follow `dependsOn`. CI uses direct package scripts when it already
+has the build, so the SDK checks can share one set of executables.
+
+`pnpm pipeline` performs a frozen install and selects projects affected since
+`origin/main`. The root lists the private packages as `workspace:*` development dependencies
+so a change inside any of them triggers the repository checks. Keep that list in sync
+when adding a package. Cargo tracks the Rust dependencies separately. CI uses `--full`
+to cover every package even on an unchanged checkout. Use `--dry-run` to inspect the plan
+without installing or running it. Only the offline protocol check caches its result.
 pnpm marks pipelines experimental.
+
+Tasks that invoke Cargo share one slot across worktrees using the same pnpm state
+directory. Include new Cargo tasks in the `cargo` group, even when a test script starts
+Cargo indirectly. `pnpm tasks status` shows the queue. Direct Cargo invocations bypass it.
 
 The default pipeline targets a macOS development checkout. CI also runs Linux checks,
 selects a commit range and audits workflows with a GitHub token. Checks that need a
@@ -239,7 +252,7 @@ Each message says what to do. A crate whose license files cargo-about can't read
 whose update renamed them, gets them named in `crates/factory-licenses/build/clarify.rs`, by their
 paths in the crate's package (in `.pnpm/crates`).
 
-CI's checks run `pnpm lint:licenses` (`cargo deny check licenses`), which fails on a crate under a
+CI's checks run `pnpm -C scripts lint:licenses` (`cargo deny check licenses`), which fails on a crate under a
 license `deny.toml` doesn't allow. Allowing another is a decision to make on purpose, in
 `deny.toml` and `crates/factory-licenses/about.toml` together. That check sees the workspace's
 crates; the crates nsh adds for the app it packages are checked against the same list as the
@@ -269,7 +282,7 @@ build of the standalone examples between the SDK host and conformance checks.
 
 The Documentation flows exercise the reader against the installed catalog. The stdio checks
 compare the headless and desktop executables' responses with the Rust catalog and Markdown.
-Use `pnpm test:help EXECUTABLE VERSION` to check another build. On macOS,
+Use `pnpm -C scripts test:help EXECUTABLE VERSION` to check another build. On macOS,
 the opt-in `pnpm pipeline manual` reuses one disposable Cargo target as the manual changes.
 This catches stale pages, headings and search results in both consumers. Use
 `pnpm pipeline manual --full` when the checkout matches `origin/main`.

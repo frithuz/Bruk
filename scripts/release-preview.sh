@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Previews the next release version and its git-cliff changelog from the Version-Bump trailers of
-# the commits since the last release (pnpm release:preview).
+# the commits since the last release (pnpm -C scripts release:preview).
 set -euo pipefail
 
 if ! command -v git-cliff >/dev/null 2>&1; then
-  echo "error: git-cliff not found. Run \`pnpm install\`, then \`pnpm release:preview\`." >&2
+  echo "error: git-cliff not found. Run \`pnpm install\`, then \`pnpm -C scripts release:preview\`." >&2
   exit 1
 fi
 

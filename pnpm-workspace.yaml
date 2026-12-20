@@ -3,6 +3,14 @@
 cargo:
   enabled: true
 
+# The root depends on these private packages via workspace:* so changes
+# inside a package also select the repository checks.
+packages:
+  - crates/*
+  - examples/native-module
+  - scripts
+includeWorkspaceRoot: true
+
 # The platforms Bruk is built on: resolving fails if a tool stops publishing for one of them.
 supportedArchitectures:
   required:
@@ -54,26 +62,86 @@ ghReleaseTools:
       - darwin
       - linux
 
-# Prepare one set of SDK programs per pipeline run. A build failure blocks
-# every consumer. A failed check leaves the other checks free to run.
+# Share one Cargo slot across pnpm processes and worktrees. Group the
+# commands that invoke Cargo, including Bats and the SDK metadata check.
+# The suite launchers leave the slot to their children.
+concurrencyGroups:
+  cargo: 1
+
 tasks:
-  test:native-sdk:host: { dependsOn: [build:native-modules] }
+  # Release the slot before launching the desktop or the receiver.
+  build:signed-dev: &cargo { concurrencyGroup: cargo }
+  build:receiver: *cargo
+  dev:nsh: *cargo
+  build:workspace: *cargo
+  build:headless: *cargo
+  build:desktop: *cargo
+  build:release: *cargo
+  check: *cargo
+  package: *cargo
+  package:run: *cargo
+  clean: *cargo
+  db:path: *cargo
+  release:verifier: *cargo
+
+  # Configuring a task clears pnpm's default ^task dependency. Keep it
+  # explicit where the default pipeline reaches another package from root.
+  fmt: *cargo
+  fmt:check: { dependsOn: [^fmt:check], concurrencyGroup: cargo }
+  lint: *cargo
+  lint:core: *cargo
+  lint:fix: *cargo
+  lint:modules: *cargo
+  lint:licenses: { dependsOn: [^lint:licenses], concurrencyGroup: cargo }
+  # This offline validator reads only the checker, schemas and fixtures.
+  lint:protocol:
+    inputs:
+      - scripts/check-module-protocol.mjs
+      - protocol/1.0/**
+      - examples/workflow-events/*.json
+      - examples/native-module/themes/module.json
+    outputs: []
+  test: *cargo
+  test:audit: *cargo
+  test:core: *cargo
+  test:ui: *cargo
+  test:manual: *cargo
+  test:self-host: *cargo
+  test:stress: *cargo
+  test:scripts:bats: { dependsOn: [^test:scripts:bats], concurrencyGroup: cargo }
+  test:scripts:rust: *cargo
+  test:licenses: *cargo
+  test:telemetry: *cargo
+  test:telemetry:core: { dependsOn: [^test:telemetry:core], concurrencyGroup: cargo }
+  test:langfuse: *cargo
+  print: *cargo
+  telemetry:routes: *cargo
+  telemetry:live: *cargo
+  module:package: *cargo
+  test:archive: *cargo
+  test:archive:packaged: *cargo
+  test:archive:collector: *cargo
+  test:workflow:collector: *cargo
+
+  # Prepare the SDK programs once. A failed build blocks every consumer.
+  # A failed check leaves the others free to run.
+  build:native-modules: *cargo
+  test:native-sdk:host: { dependsOn: [build:native-modules], concurrencyGroup: cargo }
   test:native-sdk:relay: { dependsOn: [build:native-modules] }
   test:native-sdk:vault: { dependsOn: [build:native-modules] }
   test:native-sdk:archive: { dependsOn: [build:native-modules] }
   test:native-sdk:delivery: { dependsOn: [build:native-modules] }
   test:module-conformance:checks: { dependsOn: [build:native-modules] }
+
   # The workspace build already produces the Dev executable. The headless
   # example needs a separate build. Neither help check gates Dev startup.
-  test:help:headless: { dependsOn: [build:headless] }
-  test:help:desktop: { dependsOn: [build] }
-  test:startup:dev: { dependsOn: [build] }
+  test:help: *cargo
+  test:help:headless: { dependsOn: [^test:help:headless, build:headless], concurrencyGroup: cargo }
+  test:help:desktop: { dependsOn: [^test:help:desktop, build:workspace], concurrencyGroup: cargo }
+  test:startup:dev: { dependsOn: [^test:startup:dev, build:workspace], concurrencyGroup: cargo }
 
-# `pnpm pipeline` runs the checks CI runs, these scripts from package.json, all at once, and reports
-# every failure rather than stopping at the first. To pnpm the repository is one project, so it runs
-# them all when anything differs from origin/main (a commit, a change or a new file) and none when
-# nothing does; `pnpm pipeline --full` runs them regardless. None declares outputs, so pnpm caches
-# none of their results.
+# CI uses --full because Cargo dependencies cross pnpm project boundaries.
+# Each task name runs in every selected package that implements it.
 pipelines:
   default:
     - fmt:check
@@ -105,9 +173,6 @@ pipelines:
     - test:licenses
     - test:rustfs
     - test:langfuse
-    - test:langfuse:s3
-  # Bats also invokes Cargo. The public test:scripts command gives these
-  # independent tasks one slot so both report, even when the first fails.
   scripts:
     - test:scripts:bats
     - test:scripts:rust
@@ -128,26 +193,10 @@ pipelines:
     - test:native-sdk:archive
     - test:native-sdk:delivery
     - test:module-conformance:checks
-  self-host:
-    - test:self-host
-  archive:
-    - test:archive
-  archive-packaged:
-    - test:archive:packaged
-  archive-collector:
-    - test:archive:collector
-  workflow-collector:
-    - test:workflow:collector
   verifier:
     - release:verifier
   telemetry:
-    - telemetry:offline
-    - telemetry:client
-  telemetry-print:
-    - telemetry:print
-  # Opt-in macOS check against a signed Dev bundle.
-  telemetry-routes:
-    - telemetry:routes
+    - test:telemetry
 
 minimumReleaseAgeExclude:
     - xstate@6.0.0-beta.13

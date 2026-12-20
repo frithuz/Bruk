@@ -1,0 +1,15 @@
+{
+  "name": "@bruk/native-module",
+  "private": true,
+  "scripts": {
+    "test:native-modules:workspace": "bash ../../scripts/test-native-modules.sh workspace",
+    "build:native-modules": "cd ../.. && cargo run --quiet --frozen -p factory-test-support --bin prepare-native-modules",
+    "test:prepared-sdk": "pnpm run --sequential --no-bail '/^test:native-sdk:/'",
+    "test:module-conformance:checks": "node --test --test-isolation=none ../../scripts/module-conformance/peer.test.mjs ../../scripts/module-conformance/cli.test.mjs",
+    "test:native-sdk:host": "node --test --test-isolation=none ../../scripts/native-sdk.test.mjs",
+    "test:native-sdk:relay": "node ../../scripts/module-conformance.mjs \"${BRUK_TEST_MODULES:?}/acme.relay\" --scenario relay/scenario.json",
+    "test:native-sdk:vault": "node ../../scripts/module-conformance.mjs \"${BRUK_TEST_MODULES:?}/acme.vault\" --scenario vault/scenario.json",
+    "test:native-sdk:archive": "node ../../scripts/module-conformance.mjs \"${BRUK_TEST_MODULES:?}/acme.archive\"",
+    "test:native-sdk:delivery": "BRUK_TEST_ARCHIVE=\"${BRUK_TEST_MODULES:?}/acme.archive\" pnpm -C ../../crates/factory-test-support test:archive"
+  }
+}

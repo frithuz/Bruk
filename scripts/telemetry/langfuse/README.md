@@ -15,15 +15,15 @@ with in-memory settings and HTTP responses. The tests compare accounting,
 parent links and prices, including duplicate requests, late delivery and
 partial rejections. No provider, Langfuse project or credential is needed.
 
-Run `pnpm pipeline telemetry-print --full --offline --ignore-scripts` to
+Run `pnpm --filter @bruk/langfuse run print` to
 preview all four payload sets. For plain OTLP/HTTP JSON, one request body
 per line, select an example mode.
 
 ```sh
-pnpm --silent telemetry:print replay
-pnpm --silent telemetry:print module
-pnpm --silent telemetry:print chat
-pnpm --silent telemetry:print managed
+pnpm --silent --filter @bruk/langfuse run print replay
+pnpm --silent --filter @bruk/langfuse run print module
+pnpm --silent --filter @bruk/langfuse run print chat
+pnpm --silent --filter @bruk/langfuse run print managed
 ```
 
 The same executable runs directly with
@@ -39,7 +39,7 @@ Use `all` for all four sets in the order above.
 
 ### Optional local project
 
-The offline pipeline includes the client tests. Run `pnpm telemetry:client`
+The offline pipeline includes the client tests. Run `pnpm --filter @bruk/bundle run test:telemetry`
 to select them alone.
 The synthetic server tests wrong project scope, redirects, delayed indexing,
 partial rejection, changed observations and missing results.
@@ -53,11 +53,11 @@ $0.0001 per input token and $0.0002 per output token.
 Choose one command from the repository root and substitute the local web port.
 
 ```sh
-pnpm telemetry:live replay --port 34554
-pnpm telemetry:live module --port 34554
-pnpm telemetry:live chat --port 34554
-pnpm telemetry:live managed --port 34554
-pnpm telemetry:live routes --port 34554 --build
+pnpm -C crates/factory-bundle telemetry:live replay --port 34554
+pnpm -C crates/factory-bundle telemetry:live module --port 34554
+pnpm -C crates/factory-bundle telemetry:live chat --port 34554
+pnpm -C crates/factory-bundle telemetry:live managed --port 34554
+pnpm -C crates/factory-bundle telemetry:live routes --port 34554 --build
 ```
 
 Enter the disposable secret at the hidden prompt. For automation, add
@@ -152,17 +152,17 @@ in the module, independent of host accounting and other destinations.
 
 ## Production mapping
 
-Run `pnpm telemetry:live module --port 34554` from the repository root for the
+Run `pnpm -C crates/factory-bundle telemetry:live module --port 34554` from the repository root for the
 same disposable project as above. The test sends children before roots and
 checks IDs, parents, levels, observation types, total tokens and prices
 through the observations API. The fixture uses synthetic clock offsets,
 models and IDs. No agent or model request runs.
 
-Run `pnpm telemetry:live chat --port 34554` to check two synthetic
+Run `pnpm -C crates/factory-bundle telemetry:live chat --port 34554` to check two synthetic
 Claude turns with prompt and reply text enabled. The replay sends the
 attempts and agent turns first, then the completed roots. It checks the
 stored input and output, session and trace IDs, token totals and estimate
-metadata. To print this payload offline, use `pnpm --silent telemetry:print chat`
+metadata. To print this payload offline, use `pnpm --silent --filter @bruk/langfuse run print chat`
 from the repository root.
 
 On 16 December 2026 the Langfuse 4.98.0 viewer showed each question and
@@ -223,10 +223,9 @@ reloading receipts, rejected deliveries and multiple link providers.
 
 ## Combined delivery check
 
-Run `pnpm telemetry:routes --build` from the repository root on macOS to
+Run `pnpm -C crates/factory-bundle telemetry:routes --build` from the repository root on macOS to
 package Bruk Dev and check the three destinations together. To reuse a
-current Dev bundle, run `pnpm telemetry:routes` or
-`pnpm pipeline telemetry-routes --full --offline --ignore-scripts`.
+current Dev bundle, omit `--build`.
 The check runs a verified private copy with an isolated profile, the shipped
 Settings and Langfuse exporter, direct OTLP queues and a separately built
 SDK relay. All traffic stays on loopback. No Langfuse server or credential
@@ -234,7 +233,7 @@ is needed. The result lists span counts and the common token total.
 
 For optional ingestion, use a **fresh** local project as in
 [Optional local project](#optional-local-project). From the repository root run
-`pnpm telemetry:live routes --port 34554` on macOS. Add `--build` to rebuild
+`pnpm -C crates/factory-bundle telemetry:live routes --port 34554` on macOS. Add `--build` to rebuild
 the Dev app. The packaged check uses
 only synthetic credentials. It verifies each route's headers and the
 project switch before the client prompts for the disposable credential.

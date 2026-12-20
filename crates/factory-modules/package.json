@@ -1,0 +1,8 @@
+{
+  "name": "@bruk/modules",
+  "private": true,
+  "scripts": {
+    "test:telemetry:core": "cargo test --frozen --no-default-features --lib telemetry::",
+    "test:langfuse": "cargo test --frozen --lib langfuse_s3_tests::"
+  }
+}

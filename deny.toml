@@ -1,4 +1,4 @@
-# cargo-deny's settings. CI runs its license check alone, `pnpm lint:licenses`
+# cargo-deny's settings. CI runs its license check alone, `pnpm -C scripts lint:licenses`
 # (`cargo deny check licenses`), which fails on a crate under a license `licenses.allow` doesn't list.
 
 [graph]

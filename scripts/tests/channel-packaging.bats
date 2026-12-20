@@ -11,6 +11,8 @@ setup_file() {
 }
 
 setup() {
+  local pnpm_bin
+  pnpm_bin="$(command -v pnpm)"
   setup_nsh_checkout
   root="$BATS_TEST_DIRNAME/../.."
   export VERIFIER="$(cat "$BATS_FILE_TMPDIR/verifier")"
@@ -19,6 +21,8 @@ setup() {
   mkdir -p .cargo crates man protocol examples
   cp "$root/.cargo/config.toml" .cargo/
   cp "$root"/scripts/{strip-macos-app,apply-macos-icon,add-internet-access-policy,run-signed-dev,sign-dev,bundle,build-dev-bundle,package-app}.sh scripts/
+  cp "$root"/scripts/{package.json,build-signed-dev.sh} scripts/
+  ln -s "$pnpm_bin" tools/pnpm
   mkdir -p assets/BrukDev.icon
   cp "$root/assets/InternetAccessPolicy.plist" assets/
   ln -s "$root/node_modules/.bin/jq" tools/jq
