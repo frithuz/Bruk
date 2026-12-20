@@ -55,7 +55,6 @@ fn walk(
             let child = relative.join(&name);
             if sources
                 && (name == ".DS_Store"
-                    || name == "__pycache__"
                     || matches!(
                         child.to_str(),
                         Some(
