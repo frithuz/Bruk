@@ -630,7 +630,14 @@ states:
 #[test]
 fn offline_export_selects_two_runs_and_verifies_after_project_removal() {
     use factory_core::RunExecutionState;
-    use std::{fs, process::Command};
+    use factory_types::ChildCommand;
+    use std::{env, fs, os::unix::fs::PermissionsExt, process, time::Duration};
+
+    // Run the standalone verifier's entry point in a fresh, trusted process.
+    const CHILD: &str = "BRUK_TEST_VERIFY_EXPORT";
+    if let Some(folder) = env::var_os(CHILD) {
+        process::exit(factory_verify::run(std::iter::once(folder)));
+    }
     let temp = TempDir::new().unwrap();
     let (mut app, db, first, original) = run_with_report(&temp);
     launch(&mut app, 1);
@@ -690,36 +697,74 @@ fn offline_export_selects_two_runs_and_verifies_after_project_removal() {
     assert!(db.delete_project(1).unwrap());
     assert!(!original.exists());
     drop(db);
-    let check = || {
-        Command::new("python3")
-            .arg("-I")
-            .arg(package.join("verify.py"))
-            .arg(&package)
-            .output()
-            .unwrap()
+    let legacy = package.join("verify.py");
+    assert!(!legacy.exists());
+    assert_eq!(fs::read_dir(&package).unwrap().count(), 4);
+    let marker = folder.join("legacy-script-ran");
+    let check = |error: Option<&str>| {
+        let output = ChildCommand::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "offline_export_selects_two_runs_and_verifies_after_project_removal",
+                "--nocapture",
+            ])
+            .current_dir(folder)
+            .env_clear()
+            .env("PATH", folder)
+            .env(CHILD, &package)
+            .env("BRUK_TEST_SCRIPT_MARKER", &marker)
+            .timeout(Duration::from_secs(10))
+            .run()
+            .unwrap();
+        assert!(!marker.exists(), "executed the package's verifier");
+        assert!(!output.output_incomplete);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(error.is_some())),
+            "{}\n{}",
+            output.stdout_text(),
+            output.stderr_text()
+        );
+        if let Some(reason) = error {
+            assert_eq!(
+                output.stderr_text(),
+                format!("Verification failed. {reason}\n")
+            );
+            assert!(!output.stdout_text().contains("Verified"));
+        } else {
+            assert!(output.stderr.is_empty());
+            assert!(
+                output
+                    .stdout_text()
+                    .ends_with("Verified 2 files · 0 omitted\n")
+            );
+        }
     };
-    let output = check();
-    assert!(output.status.success(), "{output:?}");
-    let copy = package.join(records[0]["file"].as_str().unwrap());
+    check(None);
+    fs::write(&legacy, "#!/bin/sh\n: > \"$BRUK_TEST_SCRIPT_MARKER\"\n").unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o755)).unwrap();
+    check(None);
+    let name = records[0]["file"].as_str().unwrap();
+    let copy = package.join(name);
     fs::remove_file(&copy).unwrap();
-    assert!(!check().status.success());
+    check(Some(&format!("missing or unreadable {name}")));
     #[cfg(unix)]
     {
         let other = package.join(records[1]["file"].as_str().unwrap());
         std::os::unix::fs::symlink(&other, &copy).unwrap();
-        assert!(!check().status.success());
+        check(Some("package contains a link or non-regular file"));
         fs::remove_file(&copy).unwrap();
     }
     fs::write(&copy, b"fail").unwrap();
-    assert!(!check().status.success());
+    check(Some(&format!("modified file {name}")));
     fs::write(&copy, b"pass").unwrap();
-    assert!(check().status.success());
+    check(None);
     let manifest = package.join("manifest.jsonl");
     fs::remove_file(&manifest).unwrap();
     fs::write(&manifest, format!("{}\n", records[0])).unwrap();
-    assert!(!check().status.success());
+    check(Some("manifest digest mismatch"));
     fs::write(&manifest, contents).unwrap();
-    assert!(check().status.success());
+    check(None);
     fs::remove_file(package.join("COMPLETE")).unwrap();
-    assert!(!check().status.success());
+    check(Some("incomplete package"));
 }
