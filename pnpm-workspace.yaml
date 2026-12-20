@@ -82,6 +82,20 @@ pipelines:
     - test:scripts:bats
     - test
     - build
+  # CI supplies a revision range to lint:commits and limits the GitHub
+  # token to lint:workflows. Both run separately from these shared checks.
+  lint-checks:
+    - fmt:check
+    - lint:modules
+    - lint:protocol
+    - lint:nsh
+    - lint:licenses
+  lint-linux:
+    - lint:core
+    - test:licenses
+    - test:rustfs
+    - test:langfuse
+    - test:langfuse:s3
   # Bats also invokes Cargo. The public test:scripts command gives these
   # independent tasks one slot so both report, even when the first fails.
   scripts:
