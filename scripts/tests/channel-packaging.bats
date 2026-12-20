@@ -1,0 +1,185 @@
+#!/usr/bin/env bats
+# Run the checkout's wrappers in a private checkout with a sibling Applications
+# folder. Only the desktop build, Native Shell and macOS tools are substitutes.
+load nsh
+
+setup_file() {
+  cd "$BATS_TEST_DIRNAME/../.."
+  set -o pipefail
+  CARGO_BUILD_JOBS=2 cargo build --offline --locked -p factory-bundle --message-format=json |
+    jq -er 'select(.target.name == "factory-bundle" and .executable) | .executable' > "$BATS_FILE_TMPDIR/verifier"
+}
+
+setup() {
+  setup_nsh_checkout
+  root="$BATS_TEST_DIRNAME/../.."
+  export VERIFIER="$(cat "$BATS_FILE_TMPDIR/verifier")"
+  [[ -x $VERIFIER ]]
+  cp "$root"/{package.json,Cargo.lock} .
+  cp "$root"/scripts/{strip-macos-app,apply-macos-icon,add-internet-access-policy,run-signed-dev,sign-dev,bundle}.sh scripts/
+  mkdir -p assets/BrukDev.icon
+  cp "$root/assets/InternetAccessPolicy.plist" assets/
+  ln -s "$root/node_modules/.bin/jq" tools/jq
+
+  # Bridge just the two self-host calls until the receipt tool is migrated.
+  sed 's|python3 scripts/self-host.py|bash scripts/receipt-fixture.sh|g' \
+    "$root/scripts/package-app.sh" > scripts/package-app.sh
+  [[ "$(grep -c 'bash scripts/receipt-fixture.sh' scripts/package-app.sh)" == 2 ]]
+  cat > scripts/receipt-fixture.sh <<'SH'
+case "$*" in
+  inputs) echo hash ;;
+  "receipt hash") echo receipt >> "$CALLS" ;;
+  *) exit 44 ;;
+esac
+SH
+
+  export CALLS="$PWD/calls" CARGO_TARGET_DIR=target
+  export SIGNED_ID=dev.frithuz.bruk.dev BRUK_DEV_SIGN_IDENTITY=-
+  unset INTERNET_ACCESS_POLICY
+  cat > tools/cargo <<'SH'
+#!/bin/bash
+case "$1" in
+  build) echo "cargo $*" >> "$CALLS" ;;
+  run)
+    [[ "$1 $2 $3 $4 $5 $6 $7" == "run --quiet --offline --locked -p factory-bundle --" ]] || exit 9
+    shift 7
+    exec "$VERIFIER" "$@" ;;
+  *) exit 9 ;;
+esac
+SH
+  cat > node_modules/.bin/nsh <<'SH'
+#!/bin/bash
+set -eu
+if [[ $1 == --version ]]; then
+  jq -r '"nsh " + (.devDependencies.nsh | split("@") | last)' package.json
+  exit
+fi
+[[ "$1 $2 $3 $4 $5 $6" == "package --target macos --sign - --out" ]]
+cp -R "$BUNDLE" "$7/"
+SH
+  cat > tools/codesign <<'SH'
+#!/bin/bash
+echo "codesign $*" >> "$CALLS"
+if [[ $1 == --display ]]; then echo "Identifier=$SIGNED_ID" >&2; fi
+SH
+  cat > tools/xcrun <<'SH'
+#!/bin/bash
+case "$1 $2" in
+  "--find actool") exit 1 ;;
+  "nm -ap"|"strip -S") exit 0 ;;
+  *) exit 9 ;;
+esac
+SH
+  cat > tools/open <<'SH'
+#!/bin/bash
+[[ $# == 2 ]] || exit 2
+echo "open $*" >> "$CALLS"
+SH
+  chmod +x tools/{cargo,codesign,xcrun,open} node_modules/.bin/nsh
+}
+
+make_bundle() {
+  [[ -x /usr/bin/plutil ]] || skip "the unsigned bundle verifier needs Apple's plutil"
+  export BUNDLE="$BATS_TEST_TMPDIR/Applications/$(jq -r .name nsh.json).app"
+  local contents="$BUNDLE/Contents"
+  local nsh="$contents/Resources/nsh"
+  mkdir -p "$nsh/assets" "$contents/MacOS"
+  jq '{
+    CFBundleExecutable: "App With Spaces", CFBundleIconFile: "AppIcon",
+    CFBundleDisplayName: .name, CFBundleName: .name, CFBundleIdentifier: .id,
+    CFBundleShortVersionString: .version, CFBundleVersion: (.build | tostring)
+  }' nsh.json > info.json
+  /usr/bin/plutil -convert xml1 -o "$contents/Info.plist" info.json
+  jq -r .icon nsh.json > "$contents/Resources/AppIcon.icns"
+  jq '{name,id,version,window}' nsh.json > "$nsh/app.json"
+  if [[ $1 == release ]]; then
+    jq '{name,id,version,build} + .updater' nsh.json > "$nsh/assets/nsh-updater.json"
+  fi
+  echo "BRUK-CHANNEL:$1!" > "$contents/MacOS/App With Spaces"
+  chmod +x "$contents/MacOS/App With Spaces"
+}
+
+@test "only stamping switches signed bundles, icon, updater and window policy to Release" {
+  export BRUK_CHANNEL=release UPDATER_PUBLIC_KEY=test GITHUB_ACTIONS=true
+  export GITHUB_WORKSPACE="$PWD" RELEASE_VERSION=0.2.1-rc.2
+  jq -e 'has("updater") == false and .window.restoreBounds == false and .icon == "assets/icon-dev.png"' nsh.json
+  run cmp "$root/assets/icon-dev.png" "$root/assets/icon.png"
+  [[ $status == 1 ]]
+  jq --arg version "$RELEASE_VERSION" '.version = $version' nsh.json > stamped
+  mv stamped nsh.json
+  bash scripts/channel.sh validate dev
+  make_bundle dev
+  local dev=$BUNDLE
+  [[ $dev == */"Bruk Dev.app" ]]
+  bash scripts/bundle.sh verify dev "$dev"
+  bash scripts/channel.sh stamp-release
+  run bash scripts/channel.sh validate dev
+  [[ $status == 1 ]]
+  bash scripts/channel.sh validate release
+  jq -e '.updater == {github:"frithuz/Bruk",publicKey:"test"} and .window.restoreBounds and .icon == "assets/icon.png"' nsh.json
+  run bash scripts/package-app.sh
+  [[ $status == 1 && $output == *"expected dev"* && ! -e .nsh/out ]]
+  make_bundle release
+  [[ $BUNDLE == */Bruk.app ]]
+  export SIGNED_ID=dev.frithuz.bruk
+  bash scripts/bundle.sh verify release "$BUNDLE"
+  run bash scripts/bundle.sh verify release "$dev"
+  [[ $status == 1 ]]
+  rm "$BUNDLE/Contents/Resources/nsh/assets/nsh-updater.json"
+  run bash scripts/bundle.sh verify release "$BUNDLE"
+  [[ $status == 1 ]]
+}
+
+@test "packaging and reopening Dev without actool preserve the Release output" {
+  make_bundle dev
+  mkdir -p .nsh/out/Bruk.app
+  echo release > .nsh/out/Bruk.app/keep
+  run bash scripts/package-app.sh
+  [[ $status == 0 && $output == *"keeping AppIcon.icns"* ]]
+  export BRUK_DEV_SIGN_IDENTITY="Bruk Local Dev"
+  bash scripts/package-app.sh --open
+  run bash scripts/package-app.sh --name Bruk
+  [[ $status == 2 ]]
+  [[ "$(cat .nsh/out/Bruk.app/keep)" == release ]]
+  grep -F -- '--sign - --identifier dev.frithuz.bruk.dev ' calls
+  grep -F -- '--sign Bruk Local Dev --identifier dev.frithuz.bruk.dev ' calls
+  grep -Fx 'open -n .nsh/out/Bruk Dev.app' calls
+  [[ "$(grep -c '^receipt$' calls)" == 2 ]]
+  [[ "$(cat calls)" != *"--identifier dev.frithuz.bruk "* ]]
+}
+
+@test "packaging leaves a renamed Release bundle or a link in the Dev output untouched" {
+  make_bundle dev
+  local dev=".nsh/out/Bruk Dev.app"
+  local release=".nsh/out/Bruk.app"
+  mkdir -p "$dev/Contents"
+  jq '.CFBundleIdentifier = "dev.frithuz.bruk"' info.json > "$dev/Contents/Info.plist"
+  echo release > "$dev/keep"
+  run bash scripts/package-app.sh
+  [[ $status == 1 && $output == *"move the unrelated bundle"* && "$(cat "$dev/keep")" == release ]]
+  mv "$dev" "$release"
+  ln -s Bruk.app "$dev"
+  run bash scripts/package-app.sh
+  [[ $status == 1 && $output == *"move the unrelated bundle"* && -L $dev ]]
+  [[ "$(cat "$release/keep")" == release && "$(cat calls)" != *receipt* ]]
+}
+
+@test "the Dev profile stays quoted and optional features keep the Dev signature" {
+  mkdir -p target/debug
+  cat > target/debug/factory-desktop <<'SH'
+#!/bin/bash
+# BRUK-CHANNEL:dev!
+printf '<%s>' "$@"
+SH
+  chmod +x target/debug/factory-desktop
+  for flags in "" unreleased; do
+    export BRUK_FEATURES="$flags"
+    run bash scripts/run-signed-dev.sh --dev-profile "UI Tests"
+    [[ $status == 0 && $output == '<--dev-profile><UI Tests>' ]]
+  done
+  grep -Fx 'cargo build -p factory-desktop' calls
+  grep -Fx 'cargo build -p factory-desktop --features unreleased' calls
+  [[ "$(grep -Fc -- '--identifier dev.frithuz.bruk.dev ' calls)" == 2 ]]
+  run bash scripts/run-signed-dev.sh --dev-profile
+  [[ $status == 2 ]]
+}

@@ -1,0 +1,24 @@
+Bruk includes the fonts, Rust code and other works below.
+
+====
+Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono
+SIL Open Font License 1.1
+====
+
+Copyright 2020, Braille Institute of America, Inc.
+
+====
+The Rust Standard Library
+Built into Bruk by rustc 1.2.3 (abcdef012 2026-01-01)
+====
+
+The Rust Standard Library is dual-licensed under Apache 2.0 and MIT terms.
+
+====
+MIT License (MIT): 2 crates
+====
+
+Used by serde 4.5.6, nsh-macos-app
+1.2.3
+
+Permission is hereby granted, free of charge,

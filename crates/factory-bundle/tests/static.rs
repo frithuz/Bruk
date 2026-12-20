@@ -130,12 +130,28 @@ esac\n",
             };
             let id = config["id"].as_str().unwrap();
             check(id, true);
-            check("wrong", false);
-            let mut stale = info.clone();
-            stale["CFBundleVersion"] = json!("41");
-            fs::write(&plist, stale.to_string()).unwrap();
-            check(id, false);
-            fs::write(&plist, info.to_string()).unwrap();
+            let other = if channel == "dev" { "release" } else { "dev" };
+            check(channels[other]["id"].as_str().unwrap(), false);
+            for (path, bad) in [
+                (&image, format!("BRUK-CHANNEL:{other}!")),
+                (&image, "BRUK-CHANNEL:dev!BRUK-CHANNEL:release!".into()),
+                (&image, "unknown".into()),
+                (&app, json!({"id":channels[other]["id"]}).to_string()),
+                (
+                    &plist,
+                    json!({"CFBundleExecutable":"../../wrong"}).to_string(),
+                ),
+                (&plist, {
+                    let mut stale = info.clone();
+                    stale["CFBundleVersion"] = json!("41");
+                    stale.to_string()
+                }),
+            ] {
+                let original = fs::read(path).unwrap();
+                fs::write(path, bad).unwrap();
+                check(id, false);
+                fs::write(path, original).unwrap();
+            }
             check(id, true);
             for path in [
                 &plist,

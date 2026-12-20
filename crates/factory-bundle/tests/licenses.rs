@@ -3,31 +3,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 
 use factory_types::{ChildCommand, ChildOutput};
 
-const NOTICES: &str = "Bruk includes the fonts, Rust code and other works below.
-
-====
-Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono
-SIL Open Font License 1.1
-====
-
-Copyright 2020, Braille Institute of America, Inc.
-
-====
-The Rust Standard Library
-Built into Bruk by rustc 1.2.3 (abcdef012 2026-01-01)
-====
-
-The Rust Standard Library is dual-licensed under Apache 2.0 and MIT terms.
-
-====
-MIT License (MIT): 2 crates
-====
-
-Used by serde 4.5.6, nsh-macos-app
-1.2.3
-
-Permission is hereby granted, free of charge,
-";
+const NOTICES: &str = include_str!("fixtures/notices.txt");
 
 const SYNTAXES: &str = "
 ====
@@ -92,6 +68,7 @@ impl Fixture {
             .current_dir(self.temp.path())
             .env("RELEASE_VERSION", "1.2.3")
             .env("BRUK_RELEASE_SBOM", "release.cdx.json")
+            .env("BRUK_HOME", self.temp.path().join("real home"))
             .timeout(Duration::from_secs(10))
             .run()
             .unwrap()
@@ -99,7 +76,11 @@ impl Fixture {
 
     fn rejects(&self, timeout: &str, error: &str) {
         let output = self.run(timeout);
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "expected {error}, got {output:?}"
+        );
         assert!(
             output.stderr_text().contains(error),
             "expected {error}, got {}",
@@ -113,7 +94,11 @@ impl Fixture {
 fn exports_original_bytes_after_both_commands_in_separate_homes() {
     let app = Fixture::new();
     let original = format!("  {BOM}\r\n");
-    app.outputs(NOTICES, &original);
+    let notices = NOTICES.replace(
+        "serde 4.5.6, nsh-macos-app\n1.2.3",
+        "nsh-macos-app 1.2.3, serde 4.5.6",
+    );
+    app.outputs(&notices, &original);
     let output = app.run("2.5");
     assert!(output.success(), "{}", output.stderr_text());
     assert!(
@@ -144,6 +129,21 @@ fn bad_reports_never_reach_the_release_directory() {
         (
             BOM.replacen("1.2.3", "0.0.0", 1),
             "doesn't identify release 1.2.3",
+        ),
+        (
+            BOM.replace("1.2.3", "0.0.0"),
+            "doesn't identify release 1.2.3",
+        ),
+        (
+            BOM.replace("\"version\":\"1.2.3\"}", "\"version\":123}"),
+            "invalid CycloneDX JSON",
+        ),
+        (
+            BOM.replace(
+                "\"components\":[",
+                "\"components\":[{\"name\":\"two-face\"},",
+            ),
+            "missing two-face notices",
         ),
         (
             BOM.replace(
@@ -185,18 +185,28 @@ fn requires_fonts_rust_and_the_packaged_runner() {
     let app = Fixture::new();
     for (bad, diagnostic) in [
         (
+            "Used by nsh-macos-app 1.2.3\n".into(),
+            "doesn't print the Atkinson Hyperlegible fonts' license",
+        ),
+        (
             NOTICES.replace("SIL Open Font License", "Other"),
             "fonts' license",
         ),
         (
             NOTICES.replace(
-                "Built into Bruk by rustc",
-                "was made without the Rust standard library's notices",
+                "Built into Bruk by rustc 1.2.3 (abcdef012 2026-01-01)\n====\n\n\
+                 The Rust Standard Library is dual-licensed under Apache 2.0 and MIT terms.",
+                "====\n\nThis build of Bruk was made without the Rust standard library's notices: \
+                 rustc 1.2.3 has no COPYRIGHT-library.html",
             ),
             "doesn't print the Rust standard library's notices",
         ),
         (
-            NOTICES.replace("Used by", "was made without the list of its Rust crates"),
+            format!(
+                "{}This build of Bruk was made without the list of its Rust crates and their \
+                 licenses: cargo-about isn't installed\n",
+                NOTICES.split_once("====\nMIT").unwrap().0,
+            ),
             "built without the list of its crates",
         ),
         (
@@ -228,7 +238,7 @@ fn embedded_notices_are_required_only_for_the_listed_crate() {
 #[test]
 fn reports_command_errors_and_missing_executables() {
     let app = Fixture::new();
-    app.rejects("soon", "isn't a number of seconds");
+    app.rejects("soon", "'soon' isn't a number of seconds to wait");
     app.script("echo \"unknown argument $1\" >&2; exit 2");
     app.rejects("5", "license exited with 2: unknown argument license");
     app.script(&format!("{PRINT}\nif [ \"$1\" = sbom ]; then exit 7; fi"));
