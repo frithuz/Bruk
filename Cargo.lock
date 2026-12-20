@@ -1499,6 +1499,7 @@ dependencies = [
  "factory-module-api",
  "factory-modules",
  "factory-secrets",
+ "factory-test-peer",
  "factory-types",
  "factory-workflows",
  "log",

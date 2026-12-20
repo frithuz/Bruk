@@ -679,39 +679,20 @@ fn project_mcp_servers_come_from_the_repository_file_without_approval() {
     assert!(!app.screen().matches("id:ps-mcp-save-docs").unwrap());
 }
 
-#[test]
-fn local_mcp_discovery_waits_for_consent_and_saves_only_selected_tools() {
-    use factory_config::mcp::ChatToolEffect;
-    use nsh_core::Checked::{False, True};
-    let temp = TempDir::new().unwrap();
+fn request_tracker_tools(
+    temp: &TempDir,
+    repo: &std::path::Path,
+) -> (App, factory_core::ProjectDatabase, factory_types::Project) {
+    let server = factory_test_peer::Peer::McpDiscovery
+        .install(temp.path())
+        .unwrap();
+    let config = serde_json::json!({"mcpServers":{"tracker":{
+        "command":server, "env":{"TEAM":"${TEAM:-example}"}
+    }}});
+    std::fs::write(repo.join(".mcp.json"), config.to_string()).unwrap();
     let db_path = temp.path().join("factory.db");
-    let repo = temp.path().join("helpdesk");
-    std::fs::create_dir(&repo).unwrap();
-    let agents = repo.join(".agents/bruk/agents");
-    std::fs::create_dir_all(&agents).unwrap();
-    std::fs::write(agents.join("planning.md"), "---\nname: Planning\nsandbox: read_only\ntools:\n  allow: [mcp__tracker__get_issue, mcp__tracker__create_issue]\n---\nPlan the work.").unwrap();
-    std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"tracker":{"command":"/usr/bin/env","args":["python3","server.py"], "env":{"TEAM":"${TEAM:-example}"}}}}"#).unwrap();
-    std::fs::write(repo.join("server.py"),r#"
-import json, os, sys
-log = open('requests', 'a', buffering=1)
-assert os.environ['TEAM'] == 'example'
-for line in sys.stdin:
-    r = json.loads(line)
-    print(r['method'],file=log)
-    if 'id' not in r:
-        continue
-    if r['method'] == 'initialize':
-        result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}}
-    elif r['method'] == 'tools/list' and 'cursor' not in r['params']:
-        result = {'tools': [{'name':'get_issue','annotations':{'readOnlyHint':True}}], 'nextCursor':'second'}
-    elif r['method'] == 'tools/list' and r['params']['cursor'] == 'second':
-        result = {'tools': [{'name':'create_issue','annotations':{'readOnlyHint':False}}, {'name':'mystery'}]}
-    else:
-        raise AssertionError(r['method'])
-    print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
-"#).unwrap();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
-    let project = db.register_project("helpdesk", &repo, "main", "").unwrap();
+    let project = db.register_project("helpdesk", repo, "main", "").unwrap();
     let mut app = start_with_db(db_path);
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("helpdesk · Issues & intake").unwrap();
@@ -719,16 +700,81 @@ for line in sys.stdin:
     app.wait_for("id:ps-mcp-review-tracker").unwrap();
     app.press("id:ps-mcp-review-tracker").unwrap();
     app.wait_for("Start and list tools").unwrap();
+    assert!(!repo.join("starts").exists());
     assert!(!repo.join("requests").exists());
     app.press("id:ps-mcp-list-tracker").unwrap();
-    let read = "id:ps-mcp-reads-tracker-get_issue";
-    let write = "id:ps-mcp-changes-tracker-create_issue";
-    let other = "id:ps-mcp-changes-tracker-mystery";
-    app.wait_for(read).unwrap();
+    (app, db, project)
+}
+
+fn assert_discovery_stopped(app: &mut App, repo: &std::path::Path) {
+    use factory_types::child_process::DEFAULT_GRACE;
+
+    let starts = std::fs::read_to_string(repo.join("starts")).unwrap();
+    let pid = starts.trim().parse::<u32>().expect("exactly one discovery");
+    // The supervisor retains the PID through the process group's kill grace.
+    app.poll_until(
+        &format!("discovery server {pid} to be reaped"),
+        DEFAULT_GRACE + std::time::Duration::from_secs(2),
+        |_| {
+            !std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        },
+    )
+    .unwrap();
     assert_eq!(
         std::fs::read_to_string(repo.join("requests")).unwrap(),
         "initialize\nnotifications/initialized\ntools/list\ntools/list\n"
     );
+}
+
+#[test]
+fn rejected_mcp_discovery_exposes_no_private_diagnostic_or_partial_grant() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("helpdesk");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("reject-page"), []).unwrap();
+    let (mut app, db, project) = request_tracker_tools(&temp, &repo);
+    app.wait_for("The server rejected tool discovery. Check its settings and credentials.")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .texts()
+            .join(" ")
+            .contains("private tracker diagnostic")
+    );
+    assert!(!app.screen().matches("id:ps-mcp-save-tracker").unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:ps-mcp-reads-tracker-get_issue")
+            .unwrap()
+    );
+    assert!(
+        db.load_project_settings(project.id)
+            .unwrap()
+            .is_none_or(|s| s.chat_mcp_trust.is_empty())
+    );
+    assert_discovery_stopped(&mut app, &repo);
+}
+
+#[test]
+fn local_mcp_discovery_waits_for_consent_and_saves_only_selected_tools() {
+    use factory_config::mcp::ChatToolEffect;
+    use nsh_core::Checked::{False, True};
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("helpdesk");
+    std::fs::create_dir(&repo).unwrap();
+    let agents = repo.join(".agents/bruk/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(agents.join("planning.md"), "---\nname: Planning\nsandbox: read_only\ntools:\n  allow: [mcp__tracker__get_issue, mcp__tracker__create_issue]\n---\nPlan the work.").unwrap();
+    let (mut app, db, project) = request_tracker_tools(&temp, &repo);
+    let read = "id:ps-mcp-reads-tracker-get_issue";
+    let write = "id:ps-mcp-changes-tracker-create_issue";
+    let other = "id:ps-mcp-changes-tracker-mystery";
+    app.wait_for(read).unwrap();
     for row in [read, write, other] {
         assert_eq!(
             app.screen().accessibility_state(row).unwrap().checked,
@@ -789,6 +835,7 @@ for line in sys.stdin:
     app.wait_for_gone("Trusted for read-only chats", WAIT)
         .unwrap();
     assert!(saved_trust().is_empty());
+    assert_discovery_stopped(&mut app, &repo);
 }
 
 #[test]

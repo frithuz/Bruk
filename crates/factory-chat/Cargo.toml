@@ -35,4 +35,5 @@ factory-acp.workspace = true
 # Bruk's own agent modules with the fake ACP agent in place of their agents, for the chat turns
 # that run through them (`tests/agent_modules.rs`).
 factory-modules = { workspace = true, features = ["testing"] }
+factory-test-peer.workspace = true
 tempfile.workspace = true

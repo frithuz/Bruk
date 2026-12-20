@@ -26,6 +26,8 @@ fn main() -> Result<()> {
         Peer::CancelCall,
         Peer::Lifecycle,
         Peer::Export,
+        Peer::McpDiscovery,
+        Peer::McpTracker,
     ] {
         if exe.file_name().is_some_and(|name| name == mode.name()) {
             return peer::run(mode);

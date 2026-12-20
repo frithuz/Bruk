@@ -1,4 +1,5 @@
 //! Line-framed JSON-RPC on the installed test peer's real stdio streams.
+mod mcp;
 mod native;
 mod notes;
 
@@ -19,6 +20,8 @@ pub fn run(mode: Peer) -> Result<()> {
         output: io::stdout().lock(),
     };
     match mode {
+        Peer::McpDiscovery => mcp::discovery(&mut rpc),
+        Peer::McpTracker => mcp::tracker(&mut rpc),
         Peer::Notes | Peer::Approval => notes::run(&mut rpc, mode),
         Peer::Lifecycle => native::lifecycle(&mut rpc),
         Peer::Export => native::export(&mut rpc),

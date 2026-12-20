@@ -14,6 +14,8 @@ pub enum Peer {
     CancelCall,
     Lifecycle,
     Export,
+    McpDiscovery,
+    McpTracker,
 }
 
 impl Peer {
@@ -31,6 +33,8 @@ impl Peer {
             Self::CancelCall => "cancel-call",
             Self::Lifecycle => "lifecycle",
             Self::Export => "export",
+            Self::McpDiscovery => "mcp-discovery",
+            Self::McpTracker => "mcp-tracker",
         }
     }
 }
