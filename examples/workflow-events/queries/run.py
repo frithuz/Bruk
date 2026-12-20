@@ -1,4 +1,4 @@
-"""Import compatibility for the Collector checks and query tests."""
+"""Import compatibility for the Collector checks."""
 
 import json
 from pathlib import Path

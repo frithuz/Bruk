@@ -35,9 +35,17 @@ two copies of an earlier 500 micro-USD charge, after later spans have arrived.
 Expect `duplicates = {"logs": 2, "spans": 1}` for the full sample. Logs alone
 yield two duplicate Logs, no duplicate spans and `no_traces` cost coverage.
 
-In a development checkout, `cargo test -p factory-workflows --test workflow_events
-query_fixture_logs` checks the fixture against the event declarations.
-Run `python3 -B test_queries.py` from this directory for the query regression tests.
+### Check the queries offline
+
+Keep [test_queries.sh](test_queries.sh) with both SQL files and the full
+`fixtures/` directory, including [the additional cases](fixtures/cases/).
+Run `bash test_queries.sh` from this directory. The tests use only Bash 3.2+
+and the same SQLite CLI as the runner. Every case starts with an empty in-memory
+database. A failed assertion names the case and exits with a nonzero status.
+
+In a development checkout, the Rust test `query_fixture_logs` also checks the
+sample against the event declarations. Run it from the repository root with
+`cargo test -p factory-workflows --test workflow_events query_fixture_logs`.
 
 ## Use a Collector capture
 
