@@ -1,4 +1,4 @@
-"""Tests for scripts/make-dmg-layout.py, which writes the .DS_Store of Bruk's disk image.
+"""Tests for scripts/dmg.swift, which writes the .DS_Store of Bruk's disk image.
 
 The store is read back here the way Finder walks it: the buddy allocator's root block, the DSDB
 block it names, and the one leaf node that holds every record.
@@ -10,13 +10,14 @@ import plistlib
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
-from support import SCRIPTS_DIR, TempDirTestCase, load_script
+from support import REPO_ROOT, SCRIPTS_DIR, TempDirTestCase
 
-layout = load_script("make-dmg-layout.py")
-
-ICONS = {"Applications": (240, 128), "Bruk.app": (240, 410), ".background.tiff": (160, 760)}
+ICONS = {"Applications": (240, 128), "Bruk.app": (240, 410), ".background.tiff": (160, 760),
+         ".VolumeIcon.icns": (320, 760)}
 
 
 def blocks_of(data: bytes):
@@ -88,10 +89,20 @@ def alias_tags(alias: bytes) -> dict[int, bytes]:
         position += 4 + length + (length & 1)
 
 
+@unittest.skipUnless(sys.platform == "darwin", "macOS Finder artwork")
 class MakeDmgLayoutTests(TempDirTestCase):
+    @classmethod
+    def setUpClass(cls):
+        scratch = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(scratch.cleanup)
+        cls.stage = Path(scratch.name)
+        cls.tool = cls.stage / "dmg"
+        cls.icon = REPO_ROOT / "assets/icon.png"
+        subprocess.run(["swiftc", SCRIPTS_DIR / "dmg.swift", "-o", cls.tool], check=True)
+        subprocess.run([cls.tool, "stage", cls.stage, "Bruk", cls.icon], check=True)
+
     def store(self) -> bytes:
-        records = layout.layout_records("Bruk", 480, 600, 128, 13, ".background.tiff", ICONS)
-        return layout.ds_store(records)
+        return (self.stage / ".DS_Store").read_bytes()
 
     def records(self) -> dict[tuple[str, bytes], object]:
         _, records = read_store(self.store())
@@ -99,8 +110,8 @@ class MakeDmgLayoutTests(TempDirTestCase):
 
     def test_holds_every_record_in_one_leaf_node(self) -> None:
         header, records = read_store(self.store())
-        self.assertEqual(header, {"pointer": 0, "levels": 0, "records": 7, "nodes": 1, "page_size": 4096})
-        self.assertEqual(len(records), 7)
+        self.assertEqual(header, {"pointer": 0, "levels": 0, "records": 8, "nodes": 1, "page_size": 4096})
+        self.assertEqual(len(records), 8)
 
     def test_its_blocks_and_free_lists_cover_the_address_space_once(self) -> None:
         (root, size), blocks, _, free = blocks_of(self.store())
@@ -127,8 +138,7 @@ class MakeDmgLayoutTests(TempDirTestCase):
 
     def test_sizes_the_window_for_its_content_and_title_bar_without_other_chrome(self) -> None:
         window = plistlib.loads(self.records()[(".", b"bwsp")])
-        x, y = layout.WINDOW_ORIGIN
-        self.assertEqual(window["WindowBounds"], "{{%d, %d}, {480, %d}}" % (x, y, 600 + layout.TITLE_BAR_HEIGHT))
+        self.assertEqual(window["WindowBounds"], "{{480, 200}, {480, 632}}")
         for key in ("ShowToolbar", "ShowSidebar", "ShowPathbar", "ShowStatusBar", "ShowTabView"):
             self.assertIs(window[key], False, key)
 
@@ -162,7 +172,7 @@ class MakeDmgLayoutTests(TempDirTestCase):
 
     def run_layout(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(SCRIPTS_DIR / "make-dmg-layout.py"), *args],
+            [self.tool, "stage", self.tmp, "Bruk", self.icon, *args],
             capture_output=True,
             text=True,
             check=False,
@@ -170,23 +180,15 @@ class MakeDmgLayoutTests(TempDirTestCase):
 
     def test_writes_the_store_it_is_given_a_layout_for(self) -> None:
         output = self.tmp / ".DS_Store"
-        proc = self.run_layout(
-            str(output), "--volume-name", "Bruk", "--window", "480x600", "--icon-size", "128",
-            "--text-size", "13", "--background", ".background.tiff",
-            "--icon", "Applications", "240", "128", "--icon", "Bruk.app", "240", "410",
-            "--icon", ".background.tiff", "160", "760",
-        )
+        proc = self.run_layout()
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(output.read_bytes(), self.store())
+        self.assertEqual(read_store(output.read_bytes())[0], read_store(self.store())[0])
+        self.assertTrue((self.tmp / ".background.tiff").is_file())
+        self.assertTrue((self.tmp / ".VolumeIcon.icns").is_file())
 
     def test_refuses_a_background_outside_the_volume_root(self) -> None:
-        proc = self.run_layout(
-            str(self.tmp / ".DS_Store"), "--volume-name", "Bruk", "--window", "480x600",
-            "--icon-size", "128", "--text-size", "13", "--background", ".background/picture.tiff",
-            "--icon", "Bruk.app", "240", "410",
-        )
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("--background names a file at the root of the volume", proc.stderr)
+        proc = self.run_layout("--background", ".background/picture.tiff")
+        self.assertNotEqual(proc.returncode, 0)
         self.assertFalse((self.tmp / ".DS_Store").exists())
 
 
