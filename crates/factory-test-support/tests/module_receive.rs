@@ -8,6 +8,7 @@ use std::{
 
 use factory_types::{ChildCommand, PipedChild};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const BIN: &str = env!("CARGO_BIN_EXE_module-receive");
 const WAIT: Duration = Duration::from_secs(8);
@@ -125,7 +126,7 @@ fn relay_exits_even_if_the_stdout_reader_stalls() {
     assert_eq!(diagnostics, "");
 }
 
-fn check(mut stream: TcpStream, status: u16) {
+fn check(mut stream: TcpStream, status: u16) -> String {
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     assert!(
@@ -133,6 +134,7 @@ fn check(mut stream: TcpStream, status: u16) {
         "{response}"
     );
     assert!(!response.contains(SECRET));
+    response.split_once("\r\n\r\n").unwrap().1.to_owned()
 }
 
 #[test]
@@ -221,4 +223,72 @@ fn invalid_receiver_options_fail_before_listening() {
         assert!(!output.success());
         assert!(output.stderr_text().contains("usage: pnpm module:receive"));
     }
+}
+
+const ARCHIVE: &str = "/archive/40dd267f-20a5-4447-aa39-62c33beeef0b";
+
+#[test]
+fn archive_prints_only_confirmations_and_forgets_contents_at_exit() {
+    let version = "18414684-11e6-4c79-ba21-8bc14489c76c";
+    let digest = hex::encode(Sha256::digest(SECRET));
+    let size = SECRET.len();
+    let record = |contents: bool| {
+        json!({"version":1, "contents":contents, "artifact":{
+            "version_id":version, "sha256":digest, "byte_count":size
+        }})
+        .to_string()
+    };
+    let send = |server: &Walkthrough, contents| {
+        let payload = record(contents);
+        let mut commit = server.connect(&format!(
+            "POST {ARCHIVE} HTTP/1.1\r\nContent-Length: {}",
+            payload.len()
+        ));
+        commit.write_all(payload.as_bytes()).unwrap();
+        assert_eq!(check(commit, 201), digest);
+    };
+    let mut server = Walkthrough::start("archive", "/archive");
+    server.post(ARCHIVE, &record(true), 409);
+    let mut upload = server.connect(&format!(
+        "PUT {ARCHIVE}/0 HTTP/1.1\r\nContent-Length: {size}"
+    ));
+    upload.write_all(SECRET.as_bytes()).unwrap();
+    check(upload, 204);
+    server.post(ARCHIVE, &record(false), 409);
+    send(&server, true);
+    let mut line = String::new();
+    server.output.read_line(&mut line).unwrap();
+    assert_eq!(line, format!("Verified file {version} {size} {digest}\n"));
+    server.finish();
+
+    let mut fresh = Walkthrough::start("archive", "/archive");
+    fresh.post(ARCHIVE, &record(true), 409);
+    send(&fresh, false);
+    line.clear();
+    fresh.output.read_line(&mut line).unwrap();
+    assert_eq!(line, format!("Inventory {version} {size} {digest}\n"));
+    fresh.finish();
+}
+
+#[test]
+fn oversized_and_timed_out_archive_requests_leave_the_receiver_available() {
+    let server = Walkthrough::start("archive", "/archive");
+    for header in ["Content-Length: 65537", "Transfer-Encoding: chunked"] {
+        check(
+            server.connect(&format!("PUT {ARCHIVE}/0 HTTP/1.1\r\n{header}")),
+            400,
+        );
+    }
+    let head = format!("PUT {ARCHIVE}/0 HTTP/1.1\r\nContent-Length: 2");
+    let start = Instant::now();
+    let stalled = server.connect(&head);
+    let limit = Duration::from_secs(14);
+    stalled.set_read_timeout(Some(limit)).unwrap();
+    check(stalled, 400);
+    assert!((Duration::from_secs(9)..limit).contains(&start.elapsed()));
+    let _pending = server.connect(&head);
+    let mut accepted = server.connect(&head);
+    accepted.write_all(b"OK").unwrap();
+    check(accepted, 204);
+    server.finish();
 }

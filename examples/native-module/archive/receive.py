@@ -1,7 +1,5 @@
-#!/usr/bin/env python3
-"""Receive synthetic versions on loopback. All copies disappear at exit."""
+"""Compatibility helpers for the offline check and packaged exercise."""
 
-import argparse
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -85,29 +83,3 @@ def server(accept, port=0):
         do_PUT = do_POST = do_GET = process
 
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=4320)
-    args = parser.parse_args()
-    archive = Archive()
-
-    def accept(method, path, headers, data):
-        status, body = archive.accept(method, path, data)
-        if status == 201:
-            item = archive.committed[path.rsplit("/", 1)[1]]
-            print("Verified file" if item["contents"] else "Inventory", item["artifact"]["version_id"],
-                  item["artifact"]["byte_count"], body.decode(), flush=True)
-        return status, body
-
-    with server(accept, args.port) as http:
-        print(f"Listening on 127.0.0.1:{http.server_port}", flush=True)
-        try:
-            http.serve_forever()
-        except KeyboardInterrupt:
-            pass
-
-
-if __name__ == "__main__":
-    main()

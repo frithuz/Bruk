@@ -15,6 +15,14 @@ Run [Local file archive](../../examples/native-module/archive/README.md)
 with a disposable HTTP receiver. The [Rust example](../../examples/native-module/examples/archive.rs)
 reads its own port setting and streams a version in chunks through the SDK.
 It works with Langfuse off and needs no changes to Bruk or the workflow.
+
+From the checkout root, run `pnpm module:receive archive` to listen on
+`127.0.0.1` port 4320. To use a different port, pass `--port` and set the
+same port in **Local file archive**. Use synthetic data. Look for
+**Inventory** after sending a manifest and **Verified file** after sending
+the original and confirming its length and digest. Press Control-C to
+stop the receiver and discard its in-memory copies.
+
 The [protocol checks](../../examples/native-module/archive/check.py) run
 without a receiver. Use the packaged exercise to compare both exporters
 against the same [portable manifest](../workflows/exporting-artifacts.md#read-the-manifest).

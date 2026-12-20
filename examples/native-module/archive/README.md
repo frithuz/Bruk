@@ -2,9 +2,10 @@
 
 [Local file archive](../examples/archive.rs) is a standalone Rust SDK module.
 It has its own [manifest](module.json) and settings pane, with no telemetry
-contribution or S3 dependency. The [receiver](receive.py) binds to IPv4 loopback
-and keeps up to 16 deliveries in memory. Stop it to erase them. This example
-has no authentication or persistence. Use synthetic files in a test profile.
+contribution or S3 dependency. The [receiver](../../../crates/factory-test-support/src/bin/module-receive/archive.rs)
+binds to IPv4 loopback and keeps up to 16 deliveries in memory.
+Stop it to erase them. This example has no authentication or persistence.
+Use synthetic files in a test profile.
 
 ## Try a single version
 
@@ -14,13 +15,20 @@ installed, choose a fresh output directory and run
 ```sh
 pnpm module:package --example archive target/archive-demo
 python3 examples/native-module/archive/check.py target/archive-demo/acme.archive
-python3 examples/native-module/archive/receive.py --port 4320
+pnpm module:receive archive
 ```
 
 The [protocol check](check.py) uses simulated callbacks without opening a
 socket. It checks negotiation, an unconfigured and a changed destination,
 inventory, a 64 KiB chunk followed by a short chunk, early EOF, typed failures
 and receipt restoration. A changed destination or receipt must fail to restore.
+
+Keep the receiver running at `http://127.0.0.1:4320/archive`. To change
+ports, run `pnpm module:receive archive --port 4321` and set the same port in
+the module. Each request has a 64 KiB body limit and a ten-second read
+deadline. A file can contain up to 8 MiB. The terminal shows confirmed
+versions, byte counts and checksums. Request headers and file contents
+stay out of the output.
 
 1. In **Settings › Modules**, install `target/archive-demo/acme.archive.zip`.
    Review its settings, artifact and loopback permissions. Leave Langfuse,
@@ -44,12 +52,14 @@ Bruk negotiates module API 0.11, protocol 1.0 and the required
 `artifact.export.v1` feature. The module re-reads the port on each call.
 For original files it sends one binary PUT to
 `/archive/<delivery_id>/<byte_offset>` per reader chunk. The receiver accepts
-a repeated chunk only when it agrees with the staged bytes. After checking
-the length and digest, the module POSTs a JSON record to
+a repeated chunk only at the same offset with identical length and bytes.
+After checking the length and digest, the module POSTs a JSON record to
 `/archive/<delivery_id>`. An inventory skips all PUTs.
 
 The record has `version` 1, a `contents` boolean and the approved `artifact`
 manifest. The receiver checks staged data before acknowledging a file.
+Repeating the same commit returns the same digest. Changing the record
+for an accepted delivery results in HTTP 409.
 Only a 201 with the expected digest confirms this commit. A file receipt
 binds the delivery ID, version ID and digest. Restoring it checks the current
 destination and those IDs without repeating a write. Confirmation records a

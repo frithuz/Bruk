@@ -1,4 +1,5 @@
 //! Receivers for local, disposable module walkthroughs.
+mod archive;
 mod output;
 mod relay;
 
@@ -7,7 +8,7 @@ use std::{env, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use factory_test_support::interrupt;
 
-const USAGE: &str = "usage: pnpm module:receive relay [--port PORT]";
+const USAGE: &str = "usage: pnpm module:receive relay|archive [--port PORT]";
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
@@ -39,6 +40,10 @@ fn main() -> Result<()> {
         Some("relay") => (
             relay::listen(port.unwrap_or(4319), output.clone())?,
             "/records",
+        ),
+        Some("archive") => (
+            archive::listen(port.unwrap_or(4320), output.clone())?,
+            "/archive",
         ),
         _ => anyhow::bail!(USAGE),
     };
