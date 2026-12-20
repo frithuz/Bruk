@@ -7,13 +7,43 @@ matched the study. The disposable checkout supplied only the synthetic model
 provider and local OTLP destination. The product generated the context, startup
 configuration and native receiver. No model account or paid calls were involved.
 
-Use the [BRUK-551 replay kit](https://plan.frithuz.dev/api/attachments/c13243e4-a772-4481-9a7f-5985087e686f/raw)
-in a disposable checkout. Keep its installer pin, synthetic provider and local
-server. Omit the study's parent, exporter and Node preload injections. Enable
-native capture on both the host and direct trace grant. Save each direct OTLP
-JSON body under `data` in the collector JSON lines file, alongside the fixture's
-`calls` and competing `otlp` logs. Run `python3 scripts/telemetry/codex/verify.py
-<fixture-directory>`. Never publish the raw inputs.
+## Verify a local capture
+
+From the repository root, run the provider crate's example against the
+[synthetic capture](../../../crates/factory-module-codex/tests/fixtures/codex).
+The verifier reads local files only. It needs no Codex process, model
+account or network connection.
+
+```sh
+cargo run --offline --locked -q -p factory-module-codex --example verify_codex -- crates/factory-module-codex/tests/fixtures/codex
+cargo test --offline --locked -p factory-module-codex --test verify_codex
+```
+
+The example reports 27 spans, 10 primary or follow-up requests, three titles,
+one unfinished path and two disabled controls. The tests also reject incorrect
+parents, token totals, context leaks and canaries in the direct capture.
+
+To check another synthetic or sanitized run, replace the last argument to
+`cargo run` with the directory containing these three files from the
+[BRUK-551 replay kit](https://plan.frithuz.dev/api/attachments/c13243e4-a772-4481-9a7f-5985087e686f/raw).
+
+- `calls` contains one JSON object per line. Give each Responses attempt a
+  `label` and its W3C `traceparent`. Append `_title` for title requests.
+  Disabled controls use labels starting with `repooff` and a null or empty
+  `traceparent`. Rows without a `traceparent` are ignored.
+- `collector` contains one JSON object per line with each direct OTLP trace
+  body under `data`. Preserve span IDs, trace IDs, parent links, names and
+  the turn's `bruk.usage.*_tokens` counters.
+- `otlp` records competing exports. This file must exist and be empty.
+
+In a mixed series, keep the `lead`, `helper`, `tool`, `first`, `resume`, `alpha`
+and `beta` primary calls together. Repository overrides and disabled controls
+can also be checked separately. Incomplete paths count as unfinished. A
+mismatch exits with a nonzero status. Successful output contains counts,
+token totals and the first 12 hex digits of the SHA-256 of each reported
+trace and turn ID. Never publish raw inputs.
+
+## Original mixed series
 
 The verifier walked from each observed model HTTP parent to the exact Bruk turn.
 The mixed series had 448 unique direct spans, 22 verified primary or follow-up
