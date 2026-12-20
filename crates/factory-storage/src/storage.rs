@@ -3044,10 +3044,11 @@ fn map_workflow_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWo
     let id: String = row.get(0)?;
     let status = parse_run_status(&id, &row.get::<_, String>(6)?);
     let view_raw: String = row.get(14)?;
-    let view: WorkflowRunViewData = serde_json::from_str(&view_raw).unwrap_or_else(|err| {
+    let mut view: WorkflowRunViewData = serde_json::from_str(&view_raw).unwrap_or_else(|err| {
         log::warn!("db.workflow_run_view_unreadable run_id={id} err={err}");
         WorkflowRunViewData::default()
     });
+    view.restore_legacy_step_failure();
     Ok(PersistedWorkflowRun {
         id,
         project_id: row.get::<_, i64>(1)? as ProjectId,

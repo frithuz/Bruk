@@ -342,9 +342,11 @@ fn output_entry(entry: &StepTranscriptEntry) -> Option<StepOutputEntry> {
         StepTranscriptEntry::SecretProblem { problem } => StepOutputEntry::Notice {
             message: problem.title(),
         },
-        StepTranscriptEntry::Notice { message } => StepOutputEntry::Notice {
-            message: message.clone(),
-        },
+        StepTranscriptEntry::Notice { message } | StepTranscriptEntry::Failure { message } => {
+            StepOutputEntry::Notice {
+                message: message.clone(),
+            }
+        }
         // A subagent's run reads as a call of it, with its report as what it gave back.
         StepTranscriptEntry::Subagent { run } => StepOutputEntry::ToolCall {
             verb: "Subagent".to_owned(),

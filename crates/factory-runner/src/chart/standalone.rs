@@ -72,6 +72,7 @@ pub(crate) fn standalone(
             let (tx, rx) = mpsc::channel();
             let _ = tx.send(RunnerEvent::RunFinished {
                 workflow_started: false,
+                failed_step_index: None,
                 status: RunExecutionState::Failed,
                 total_duration_ms: 0,
                 total_tokens: 0,

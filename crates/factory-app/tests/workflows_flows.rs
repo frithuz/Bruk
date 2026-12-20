@@ -1469,6 +1469,63 @@ fn open_first_run(app: &mut App) {
     app.press("id:runs-row-1").unwrap();
 }
 
+/// Older runs kept the verification error and the agent's concatenated
+/// progress messages in the subtitle, even with all the messages in Output.
+#[test]
+fn reopening_a_long_failure_keeps_it_in_the_originating_steps_output() {
+    use factory_core::{RunExecutionState, RunStepStatus, StepTranscriptEntry};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut view = run_with_long_text();
+    view.execution_state = RunExecutionState::Failed;
+    view.active_step_index = 1;
+    view.steps[1].status = RunStepStatus::Done;
+    let diagnostic = format!("Failed 'Release': Could not verify the review.\n{LONG_OUTPUT_LINE}");
+    view.subtitle = format!("{diagnostic} ");
+    for i in 0..40 {
+        let body = format!("Reviewing change {i}.");
+        view.subtitle.push_str(&body);
+        view.steps[1]
+            .transcript
+            .push(StepTranscriptEntry::AgentTurn {
+                badge: "Claude".into(),
+                attempt_banner: None,
+                body,
+            });
+    }
+    save_release_run(&db_path, &temp.path().join("payments"), view);
+    let mut app = start_with_db(db_path);
+    for _ in 0..2 {
+        open_first_run(&mut app);
+        app.wait_for("id:wf-step-failure").unwrap();
+        assert_eq!(app.screen().count("id:wf-step-failure").unwrap(), 1);
+        assert!(app.screen().shows(&diagnostic));
+        assert!(!app.screen().matches("id:status-line").unwrap());
+        let layout = Layout::of(app.screen());
+        layout.assert_one_line("id:run-footer-summary-text");
+        let error = "id:wf-step-failure >> text:/Could not verify/";
+        layout.assert_wraps(error);
+        layout.assert_inside(error, "id:wf-step-failure");
+        assert!(
+            layout.edges("id:wf-step-failure").top
+                >= layout.edges("text:Reviewing change 39.").bottom
+        );
+        app.press("id:wf-step-card-1").unwrap();
+        app.wait_for("id:wf-tool-card-0-0").unwrap();
+        assert!(!app.screen().matches("id:wf-step-failure").unwrap());
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|text| text.contains("Could not verify") || text.contains("Reviewing change"))
+        );
+        app.press("id:wf-step-card-2").unwrap();
+        app.wait_for("id:wf-step-failure").unwrap();
+        assert_eq!(app.screen().count("id:wf-step-failure").unwrap(), 1);
+    }
+}
+
 /// A long shell command's or agent's pill keeps inside its step card in the run's diagram, cut
 /// with an ellipsis, on a step the run has been to and one it hasn't. A long tool title keeps
 /// inside its card's header, cut at its end (a command) or in its middle (a path), and the status
@@ -9061,7 +9118,7 @@ states:
 }
 
 /// Runs the workflow `id`, named `name`, of the first project from the Workflows page, and waits
-/// for the status line to say `finished`.
+/// for the completion message or inline failure `finished`.
 fn run_workflow_from_its_page(app: &mut App, id: &str, name: &str, finished: &str) {
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for(name).unwrap();
@@ -9389,6 +9446,14 @@ states:
 
         run_workflow_from_its_page(&mut app, "ship", "Ship", ship_failed);
         app.wait_for("id:wf-failed-retry-step").unwrap();
+        assert!(!app.screen().matches("id:status-line").unwrap());
+        assert_eq!(app.screen().count("id:wf-step-failure").unwrap(), 1);
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|text| text.starts_with("Run #2 failed in worktree"))
+        );
         assert!(app.screen().shows(retry_message));
         assert!(
             app.screen()
@@ -9406,6 +9471,8 @@ states:
     app.wait_for("id:wfo-recent-run-2").unwrap();
     app.press("id:wfo-recent-run-2").unwrap();
     app.wait_for("id:wf-failed-retry-step").unwrap();
+    assert_eq!(app.screen().count("id:wf-step-failure").unwrap(), 1);
+    assert!(app.screen().shows(ship_failed));
     assert!(app.screen().shows(retry_message));
     std::fs::write(&fixed, "").unwrap();
     app.press("id:wf-failed-retry-step").unwrap();

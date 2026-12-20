@@ -557,6 +557,8 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             estimated_cost_micros,
             cost_unreported,
             summary,
+            error,
+            failed_step_index,
             ..
         } => {
             match RunStatusEvent::ended_as(*status) {
@@ -592,6 +594,16 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 cost_unreported: *cost_unreported,
             };
             view.subtitle = summary.clone();
+            if *status == factory_workflows::RunExecutionState::Failed {
+                if let (Some(index), Some(error)) = (failed_step_index, error)
+                    && let Some(step) = view.steps.get_mut(*index)
+                {
+                    step.record_failure(&view.workflow_name, error);
+                    view.active_step_index = *index;
+                } else {
+                    view.restore_legacy_step_failure();
+                }
+            }
         }
     }
 }

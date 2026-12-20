@@ -50,6 +50,7 @@ pub(super) fn spawn_with_control(
                 if !worker.is_interrupted() {
                     let _ = tx.send(RunnerEvent::RunFinished {
                         workflow_started: false,
+                        failed_step_index: None,
                         status: if worker.is_paused() || waiting { RunExecutionState::Interrupted } else { RunExecutionState::Failed },
                         total_duration_ms: 0,
                         total_tokens: 0,
@@ -412,6 +413,7 @@ fn execute(
         held,
         uncertain: false,
         fatal: None,
+        failed_step_index: None,
         limit: request.parallel_steps,
     };
     d.save(Phase::Running)?;
@@ -451,9 +453,16 @@ impl Driver<'_> {
         self.flush_events()?;
         self.snapshot_lanes()?;
         let started = error.is_none() && !self.host.working_dir.as_os_str().is_empty();
+        let failed = |message: &str| {
+            let name = &self.env.request.workflow.name;
+            let summary = match self.failed_step_index {
+                Some(index) => factory_workflows::workflow_run::step_failure_summary(name, index),
+                None => format!("Failed '{name}': {message}"),
+            };
+            (Phase::Failed, RunStatusEvent::Failed, summary)
+        };
         let (phase, event, summary) = if let Some(message) = self.fatal.take() {
-            error = Some(message.clone());
-            (Phase::Failed, RunStatusEvent::Failed, message)
+            failed(error.insert(message))
         } else if stop == Some(RunStop::Operator)
             || self.session.execution.status() == Status::Stopped
         {
@@ -534,11 +543,7 @@ impl Driver<'_> {
                     .unwrap_or_else(|| "Workflow failed".into())
             });
             *msg = self.env.redactor.redact(msg);
-            (
-                Phase::Failed,
-                RunStatusEvent::Failed,
-                format!("Failed '{}': {msg}", self.env.request.workflow.name),
-            )
+            failed(msg)
         };
         self.flush_events()?;
         let usage = &self.host.usage;
@@ -554,6 +559,7 @@ impl Driver<'_> {
         };
         let end = RunnerEvent::RunFinished {
             workflow_started: started,
+            failed_step_index: self.failed_step_index.filter(|_| phase == Phase::Failed),
             status: end_status(self.env.request, event),
             total_duration_ms: self.host.elapsed_ms,
             total_tokens: usage.tokens,

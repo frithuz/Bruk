@@ -1526,6 +1526,7 @@ mod tests {
         };
         let finished = |status, total_duration_ms, summary: &str| RunnerEvent::RunFinished {
             workflow_started: true,
+            failed_step_index: None,
             status,
             total_duration_ms,
             total_tokens: 0,
@@ -1685,6 +1686,7 @@ mod tests {
         };
         let finished = |status| RunnerEvent::RunFinished {
             workflow_started: true,
+            failed_step_index: None,
             status,
             total_duration_ms: 2_000,
             total_tokens: 0,
@@ -4198,6 +4200,7 @@ states:
             &mut view,
             RunnerEvent::RunFinished {
                 workflow_started: true,
+                failed_step_index: None,
                 status: RunExecutionState::Stopped,
                 total_duration_ms: 2_000,
                 total_tokens: 0,

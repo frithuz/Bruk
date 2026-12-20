@@ -2001,6 +2001,61 @@ fn steering_waits_for_the_next_step_when_the_agent_cant_be_steered() {
 }
 
 #[test]
+fn a_verification_failure_keeps_the_agent_conversation_in_order_and_shows_only_new_details() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        for n in 0..40 {
+            turn.send(AgentEvent::message(format!("Checking change {n}.")));
+            turn.send(AgentEvent::MessageBoundary);
+        }
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, _) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![
+            shell("prepare", "green", "echo ready"),
+            agent_step("green", "failed", None, "Implement", &[]),
+            failure(
+                "failed",
+                "Could not verify implementation.\nTest suite incomplete. {{ steps.green.output ?? '' }}",
+            ),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let mut view = WorkflowRunViewData::starting("repo", "Work", 1);
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event)
+    });
+    assert_eq!(view.execution_state, RunExecutionState::Failed);
+    assert_eq!(view.active_step_index, 1);
+    assert_eq!(view.steps[0].transcript, transcript(&events, 0));
+    let (failure, earlier) = view.steps[1].transcript.split_last().unwrap();
+    assert_eq!(earlier, transcript(&events, 1));
+    assert_eq!(earlier.len(), 40);
+    for (n, entry) in earlier.iter().enumerate() {
+        assert!(matches!(entry, StepTranscriptEntry::AgentTurn { body, .. }
+            if body == &format!("Checking change {n}.")));
+    }
+    assert!(
+        matches!(failure, StepTranscriptEntry::Failure { message }
+        if message == "Failed 'Work': Could not verify implementation.\nTest suite incomplete."),
+        "{failure:?}"
+    );
+    assert!(matches!(events.last(), Some(RunnerEvent::RunFinished {
+        failed_step_index: Some(1), summary, error: Some(error), ..
+    }) if !summary.contains("Checking") && error.contains("Checking change 39.")));
+    assert!(!view.subtitle.contains("Could not verify"));
+    assert_eq!(
+        view,
+        factory_runner_api::run_view_from_history("repo", "Work", 1, &events)
+    );
+}
+
+#[test]
 fn a_turn_the_host_fails_fails_the_step_and_says_why() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
@@ -2074,6 +2129,11 @@ fn a_turn_its_agent_ended_with_an_error_fails_the_step_and_the_next_never_runs()
     );
     // The next step never ran on it.
     assert_eq!(rec.prompt_texts(), ["First"]);
+    let view = factory_runner_api::run_view_from_history("repo", "Work", 1, &events);
+    assert!(matches!(view.steps[0].transcript.as_slice(), [
+        StepTranscriptEntry::AgentTurn { body, .. },
+        StepTranscriptEntry::Failure { message },
+    ] if body == "Working on it." && message.matches("model overloaded").count() == 1));
 }
 
 #[test]

@@ -161,6 +161,7 @@ impl Driver<'_> {
             output_preview: message.clone(),
         });
         self.fatal = Some(message);
+        self.failed_step_index = Some(row);
         self.host.buffered.clear();
         // Both unanswered rounds and replies waiting for a worker slot
         // have no worker to report their cancellation.

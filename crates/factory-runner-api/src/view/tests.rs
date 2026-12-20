@@ -295,6 +295,7 @@ fn every_event_reads_back_from_a_runs_history_as_it_came_but_a_diffs_contents() 
         },
         RunnerEvent::RunFinished {
             workflow_started: true,
+            failed_step_index: None,
             status: RunExecutionState::TimedOut,
             total_duration_ms: 901_000,
             total_tokens: 12,
@@ -411,6 +412,42 @@ fn a_run_starting_gives_each_step_its_id_and_kind() {
 }
 
 #[test]
+fn a_terminal_error_belongs_to_the_originating_visit_even_if_another_started_last() {
+    let mut view = WorkflowRunViewData::starting("repo", "Check", 1);
+    view.steps = vec![RunStepDetail::default(); 2];
+    view.active_step_index = 1;
+    view.steps[0]
+        .transcript
+        .push(StepTranscriptEntry::AgentTurn {
+            badge: "Claude".into(),
+            attempt_banner: None,
+            body: "try".into(),
+        });
+    let end = RunnerEvent::RunFinished {
+        workflow_started: true,
+        failed_step_index: Some(0),
+        status: RunExecutionState::Failed,
+        total_duration_ms: 100,
+        total_tokens: 0,
+        total_cost_micros: 0,
+        cost_is_estimate: false,
+        estimated_cost_micros: 0,
+        cost_unreported: false,
+        summary: "Failed 'Check' at step 1".into(),
+        error: Some("Retry limit reached".into()),
+    };
+    let saved = RunnerEvent::from_history_json(&end.to_history_json().unwrap()).unwrap();
+    apply_runner_event_to_view_data(&mut view, &end);
+    apply_runner_event_to_view_data(&mut view, &saved);
+    assert_eq!(view.active_step_index, 0);
+    assert!(view.steps[1].transcript.is_empty());
+    assert!(matches!(view.steps[0].transcript.as_slice(), [
+        StepTranscriptEntry::AgentTurn { .. },
+        StepTranscriptEntry::Failure { message },
+    ] if message == "Failed 'Check': Retry limit reached"));
+}
+
+#[test]
 fn pausing_tracks_both_lanes_until_the_saved_end_and_resume_acknowledgements() {
     use RunExecutionState as State;
     use factory_workflows::RunStepStatus as Step;
@@ -442,6 +479,7 @@ fn pausing_tracks_both_lanes_until_the_saved_end_and_resume_acknowledgements() {
         &mut view,
         &RunnerEvent::RunFinished {
             workflow_started: true,
+            failed_step_index: None,
             status: State::Paused,
             total_duration_ms: 101,
             total_tokens: 12,

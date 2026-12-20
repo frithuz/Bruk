@@ -1699,6 +1699,7 @@ fn end_saved_run(
     let usage = saved.view.usage.clone();
     let end = RunnerEvent::RunFinished {
         workflow_started: false,
+        failed_step_index: None,
         status: RunExecutionState::Stopped,
         total_duration_ms: saved.duration_ms,
         total_tokens: usage.tokens,

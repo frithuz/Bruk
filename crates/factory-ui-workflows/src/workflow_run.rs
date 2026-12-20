@@ -21,7 +21,7 @@ use nsh_core::prelude::*;
 use factory_store as store;
 use factory_ui_kit::{
     icons,
-    long_text::{TextInRow, label_value_row, wrapping_mono_block},
+    long_text::{TextInRow, label_value_row, paragraphs, wrapping_mono_block},
     palette,
 };
 
@@ -1592,6 +1592,23 @@ fn transcript_entry_view(
             )
             .into_element()
         }
+        StepTranscriptEntry::Failure { message } => view()
+            .test_id("wf-step-failure")
+            .p(px(10.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(palette::pill_error_border())
+            .bg(palette::pill_error_bg())
+            .child(wrapping_mono_block(
+                0.0,
+                paragraphs(message).into_iter().map(|part| {
+                    text(part.to_owned())
+                        .selectable(true)
+                        .text_size(px(12.5))
+                        .text_color(palette::pill_error_text())
+                }),
+            ))
+            .into_element(),
         StepTranscriptEntry::Notice { message } => view()
             .test_id("wf-step-notice")
             .p(px(10.0))

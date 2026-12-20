@@ -402,6 +402,10 @@ pub enum RunnerEvent {
         /// The workflow reached execution after checkout and preflight.
         #[serde(default)]
         workflow_started: bool,
+        /// The visit whose result ended the workflow, including a transition to
+        /// `bruk.fail` (which has no row of its own). Absent for setup failures.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_step_index: Option<usize>,
         status: RunExecutionState,
         total_duration_ms: u64,
         total_tokens: u64,

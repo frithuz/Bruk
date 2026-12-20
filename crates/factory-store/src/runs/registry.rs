@@ -133,6 +133,7 @@ impl ActiveRunRecord {
         let spent = view.usage.clone();
         let ended = RunnerEvent::RunFinished {
             workflow_started: false,
+            failed_step_index: None,
             status: RunExecutionState::Stopped,
             total_duration_ms: duration_ms,
             total_tokens: self.tokens,

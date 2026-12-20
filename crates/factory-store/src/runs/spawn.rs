@@ -50,7 +50,7 @@ use crate::runs::registry::{
 use crate::runs::view::{RunStartGate, StartGateReason, run_views};
 use crate::runs::work::{RunWork, run_name};
 use crate::secrets::{Secrets, secrets};
-use crate::shell::shell;
+use crate::shell::{ActiveView, shell};
 use crate::state::{Core, core, update_app_state};
 use crate::work_queue::auto_start::count_run_end;
 use crate::work_queue::source::spawn_working_label_update;
@@ -1731,7 +1731,16 @@ fn start_machine(
                                 s.queues.persist_work_queue_by_name(s.core, &proj_name);
                             }
                         }
-                        s.shell.status_message = Some(summary.clone());
+                        // The open run already shows its state in the footer. A
+                        // background failure needs only a short notification.
+                        s.shell.status_message = if status == RunExecutionState::Failed {
+                            let shown = s.shell.active_view == ActiveView::WorkflowRun
+                                && s.run_views.active_workflow_run_key == run_key
+                                && s.run_views.workflow_run_slots.get(&run_key) == Some(&run_id);
+                            (!shown).then(|| format!("Run #{run_number} ({wf_name}) failed"))
+                        } else {
+                            Some(summary.clone())
+                        };
                         s.run_views.background_run_views.remove(&run_id);
                         // A run Bruk stopped as it quits or resets leaves its worktree: the state
                         // no longer says what its project wants, and a reset deletes no worktree.

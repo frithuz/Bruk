@@ -76,6 +76,7 @@ struct Driver<'a> {
     held: Option<Box<RunHeldAt>>,
     uncertain: bool,
     fatal: Option<String>,
+    failed_step_index: Option<usize>,
     limit: usize,
 }
 
@@ -188,16 +189,18 @@ impl<'a> Driver<'a> {
             })
             .collect::<Vec<_>>();
         let timed = matches!(event, Event::Time(_));
-        let revision =
-            completing.and_then(|id| {
-                self.session.execution.pending().iter().find(|w| {
-                    w.id == *id && w.src == "bruk.gate" && w.input.get("revise").is_some()
-                })?;
-                self.host
-                    .rows
-                    .iter()
-                    .find_map(|(&row, other)| (other == id).then_some(row))
-            });
+        let row = completing.and_then(|id| {
+            self.host
+                .rows
+                .iter()
+                .rev()
+                .find_map(|(&row, other)| (other == id).then_some(row))
+        });
+        let revision = row.filter(|_| {
+            self.session.execution.pending().iter().any(|w| {
+                Some(&w.id) == completing && w.src == "bruk.gate" && w.input.get("revise").is_some()
+            })
+        });
         let emitted = match self.host.transition(&mut self.session, event) {
             Ok(emitted) => emitted,
             Err(message) if let Some(row) = revision => {
@@ -206,6 +209,11 @@ impl<'a> Driver<'a> {
             }
             Err(message) => return Err(message),
         };
+        // A parallel sibling may have started more recently. Remember the
+        // actual completion that took the chart into its terminal error.
+        if self.session.execution.status() == Status::Error {
+            self.failed_step_index = row;
+        }
         if timed {
             self.expire_workers();
         }

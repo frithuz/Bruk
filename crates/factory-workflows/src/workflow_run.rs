@@ -229,6 +229,10 @@ pub enum StepTranscriptEntry {
     Notice {
         message: String,
     },
+    /// The workflow ended at this visit. A retry can add more entries after it.
+    Failure {
+        message: String,
+    },
     /// A subagent the step's agent started (BRUK-113), where its start call was: what it did,
     /// nested, and how it ended, from Bruk's own record of it.
     Subagent {
@@ -343,6 +347,62 @@ pub struct RunStepDetail {
 }
 
 impl RunStepDetail {
+    /// The terminal error follows this visit's output, before any later retry.
+    pub fn record_failure(&mut self, workflow: &str, error: &str) {
+        if matches!(
+            self.transcript.last(),
+            Some(StepTranscriptEntry::Failure { .. })
+        ) {
+            return;
+        }
+        let detail = self.failure_detail(error.trim());
+        let message = if detail.is_empty() {
+            format!("Failed '{workflow}'")
+        } else {
+            format!("Failed '{workflow}': {detail}")
+        };
+        self.transcript
+            .push(StepTranscriptEntry::Failure { message });
+    }
+
+    fn failure_detail(&mut self, error: &str) -> String {
+        // A provider may already have reported the diagnostic as a notice.
+        // Keep its full text even if the runner abbreviated it in the error.
+        if let Some(StepTranscriptEntry::Notice { message }) = self.transcript.last_mut() {
+            let reason = error
+                .strip_prefix(&format!("step '{}' failed: ", self.title))
+                .unwrap_or(error);
+            if reason == message.as_str()
+                || reason
+                    .strip_suffix('…')
+                    .is_some_and(|prefix| message.starts_with(prefix))
+            {
+                let detail = std::mem::take(message);
+                self.transcript.pop();
+                return detail;
+            }
+        }
+        // An agent's output is its message chunks concatenated across tool calls.
+        // Remove only a complete interpolation, never words inside a diagnostic.
+        let output: String = self
+            .transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                StepTranscriptEntry::AgentTurn { body, .. } => Some(body.as_str()),
+                _ => None,
+            })
+            .collect();
+        let output = output.trim();
+        if !output.is_empty()
+            && let Some((before, after)) = error.rsplit_once(output)
+            && (before.is_empty() || before.ends_with(char::is_whitespace))
+            && (after.is_empty() || after.starts_with(char::is_whitespace))
+        {
+            return format!("{before}{after}").trim().to_owned();
+        }
+        error.to_owned()
+    }
+
     /// What kind of step it is, when Bruk knows.
     pub fn kind(&self) -> Option<factory_module_api::steps::StepKind> {
         factory_module_api::steps::StepKind::parse(&self.step_kind).ok()
@@ -587,7 +647,26 @@ impl Default for WorkflowRunViewData {
     }
 }
 
+/// A failed step's diagnostic belongs to its transcript, outside the run summary.
+pub fn step_failure_summary(workflow: &str, index: usize) -> String {
+    format!("Failed '{workflow}' at step {}", index + 1)
+}
+
 impl WorkflowRunViewData {
+    /// Before the runner recorded the originating visit, the saved subtitle
+    /// included the whole error. Keep failures before the first step there.
+    pub fn restore_legacy_step_failure(&mut self) {
+        if self.execution_state == RunExecutionState::Failed
+            && let Some(step) = self.steps.get_mut(self.active_step_index)
+            && let Some(error) = self
+                .subtitle
+                .strip_prefix(&format!("Failed '{}': ", self.workflow_name))
+        {
+            step.record_failure(&self.workflow_name, error);
+            self.subtitle = step_failure_summary(&self.workflow_name, self.active_step_index);
+        }
+    }
+
     /// Clean empty workflow run view state when no run exists yet.
     pub fn empty(project_name: &str, workflow_name: &str) -> Self {
         Self {
