@@ -709,9 +709,6 @@ mod recovery {
     }
 }
 
-#[path = "support/receiver.rs"]
-mod receiver;
-
 #[test]
 fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
     use factory_module_api::{
@@ -743,7 +740,7 @@ fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
     approve(&host, &relay);
     let changes = rescan(&host, 1);
     assert!(status(&host, ID).running, "{:?}", status(&host, ID).error);
-    let receiver = receiver::Receiver::start();
+    let receiver = factory_test_support::Receiver::start();
     let port = receiver.address.port();
     host.save_module_settings(
         ID,
@@ -753,12 +750,13 @@ fn standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes() {
     )
     .unwrap();
     assert!(host.telemetry.route_ids().is_empty());
-    let check = |head: &str, body: &Value| {
+    let check = |request: &factory_test_support::Request, body: &Value| {
         assert!(!body.to_string().contains("CANARY"));
         assert_eq!(
-            head.contains("authorization: bearer canary"),
-            head.starts_with("post /v1/traces ")
+            request.header("authorization"),
+            (request.path == "/v1/traces").then_some("Bearer CANARY")
         );
+        assert_eq!(request.method, "POST");
     };
     let configure = |direct: bool, metrics: bool, chats: bool| {
         let mut page = host.telemetry_page().unwrap();

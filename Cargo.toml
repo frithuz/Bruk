@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/factory-types",
+    "crates/factory-test-support",
     "crates/factory-bundle",
     "crates/factory-mcp",
     "crates/factory-manual",
@@ -86,6 +87,7 @@ factory-secrets = { path = "crates/factory-secrets" }
 factory-storage = { path = "crates/factory-storage" }
 factory-store = { path = "crates/factory-store" }
 factory-types = { path = "crates/factory-types" }
+factory-test-support = { path = "crates/factory-test-support" }
 factory-ui-chat = { path = "crates/factory-ui-chat" }
 factory-ui-common = { path = "crates/factory-ui-common" }
 factory-ui-kit = { path = "crates/factory-ui-kit" }

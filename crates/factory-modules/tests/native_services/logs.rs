@@ -8,10 +8,7 @@ use factory_module_api::{
 use factory_modules::MemorySettings;
 use serde_json::Value;
 
-#[path = "../support/receiver.rs"]
-#[allow(dead_code)]
-mod receiver;
-use receiver::Receiver;
+use factory_test_support::Receiver;
 
 pub(super) const FEATURES: &[&str] = &[exporter::LOGS_FEATURE];
 const ID: &str = "acme.logs";
@@ -69,12 +66,20 @@ impl Exporter for Probe {
 fn received(receiver: &Receiver, count: usize) -> Vec<Value> {
     let mut records = Vec::new();
     while records.len() < count {
-        let (headers, bytes) = receiver.request_bytes();
-        assert!(headers.starts_with("post /v1/logs http/1.1"));
-        assert!(headers.lines().any(|line| line == "user-agent: bruk"));
-        assert!(!headers.contains("bruk/"));
-        assert!(!headers.contains("authorization"));
-        let text = std::str::from_utf8(&bytes).unwrap();
+        let request = receiver
+            .request(std::time::Duration::from_secs(20))
+            .unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/logs");
+        assert_eq!(request.http_minor, 1);
+        assert_eq!(request.header("user-agent"), Some("Bruk"));
+        for (name, value) in &request.headers {
+            let header = format!("{name}: {value}").to_ascii_lowercase();
+            assert!(!header.contains("bruk/"));
+            assert!(!header.contains("authorization"));
+        }
+        assert!(request.header("authorization").is_none());
+        let text = std::str::from_utf8(&request.body).unwrap();
         for marker in [
             "private",
             "credential",
@@ -85,7 +90,7 @@ fn received(receiver: &Receiver, count: usize) -> Vec<Value> {
         ] {
             assert!(!text.contains(marker));
         }
-        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        let wire: Value = serde_json::from_slice(&request.body).unwrap();
         let logs = &wire["resourceLogs"][0]["scopeLogs"][0];
         assert_eq!(logs["scope"], json!({"name":"dev.bruk","version":"1"}));
         records.extend_from_slice(logs["logRecords"].as_array().unwrap());

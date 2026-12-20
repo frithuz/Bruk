@@ -63,6 +63,7 @@ zip.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+factory-test-support.workspace = true
 # The fake ACP agent and each agent's sandbox mapping, for the permission policy's end-to-end tests.
 factory-acp.workspace = true
 factory-module-sdk = { path = "../factory-module-sdk" }
