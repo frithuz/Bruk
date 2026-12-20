@@ -48,6 +48,7 @@ jobs:
     outputs:
       should_release: ${{ steps.plan.outputs.should_release || 'false' }}
       bump: ${{ steps.plan.outputs.bump }}
+      tag: ${{ steps.plan.outputs.tag }}
       release_mode: ${{ steps.plan.outputs.release_mode }}
     steps:
       - name: Check CI for the scheduled commit
@@ -119,6 +120,7 @@ jobs:
             {
               echo "should_release=true"
               echo "bump=${bump}"
+              echo "tag=${release_tag}"
               echo "release_mode=${release_mode}"
             } >> "$GITHUB_OUTPUT"
             exit 0
@@ -142,7 +144,7 @@ jobs:
           draft_status_file="${RUNNER_TEMP}/draft-status.out"
           rm -f "$draft_status_file"
           GH_TOKEN="${RELEASE_TOKEN:-}" \
-            python3 scripts/sync-github-release.py check-draft \
+            bash scripts/sync-github-release.sh check-draft \
               --repo "$GH_REPO" \
               --expected-tag "$release_tag" \
               --expected-version "$release_version" \
@@ -150,16 +152,65 @@ jobs:
               --github-output "$draft_status_file"
 
           needs_update="$(awk -F= '$1 == "needs_update" { print $2; exit }' "$draft_status_file")"
-          if [ "$needs_update" != "true" ]; then
+          if [ "$needs_update" = "false" ]; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             exit 0
+          elif [ "$needs_update" != "true" ]; then
+            echo "error: missing draft decision" >&2
+            exit 1
           fi
 
           {
             echo "should_release=true"
             echo "bump=${bump}"
+            echo "tag=${release_tag}"
             echo "release_mode=draft"
           } >> "$GITHUB_OUTPUT"
+
+  verifier-linux:
+    name: Build and test verifier (${{ matrix.platform }})
+    needs: [check-release]
+    if: >-
+      !cancelled() &&
+      needs.check-release.result == 'success' &&
+      needs.check-release.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cached tools and crates
+        uses: $/.github/actions/setup-rust
+        with:
+          enable-sccache: "false"
+
+      - name: Build and test the native Linux verifier
+        env:
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
+        run: pnpm pipeline verifier --full --offline --no-cache --ignore-scripts
+
+      - name: Upload verifier and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verifier-${{ matrix.platform }}
+          path: |
+            dist/bruk-verify-${{ needs.check-release.outputs.tag }}-${{ matrix.platform }}
+            dist/bruk-verify-${{ needs.check-release.outputs.tag }}-${{ matrix.platform }}.sha256
+          if-no-files-found: error
+          retention-days: 1
 
   build:
     name: Build arm64 app (macOS)
@@ -171,8 +222,8 @@ jobs:
     runs-on: blacksmith-6vcpu-macos-27${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     environment: Mac App Signing
     # nsh packages the app with full link-time optimization, which took the package step 45 minutes
-    # on nsh 0.8.1. Signing and notarizing come after it.
-    timeout-minutes: 90
+    # on nsh 0.8.1. The app and standalone verifier need separate notary submissions.
+    timeout-minutes: 110
     permissions:
       contents: read
     outputs:
@@ -198,6 +249,7 @@ jobs:
           INPUT_BUMP: ${{ inputs.bump }}
           INPUT_CHANGELOG: ${{ inputs.changelog }}
           PLANNED_BUMP: ${{ needs.check-release.outputs.bump }}
+          PLANNED_TAG: ${{ needs.check-release.outputs.tag }}
         run: |
           notes_file="${RUNNER_TEMP}/release-notes.md"
           rm -f "$notes_file"
@@ -245,6 +297,10 @@ jobs:
             git-cliff --unreleased --tag "$release_tag" --output "$notes_file"
           fi
 
+          if [ "$release_tag" != "$PLANNED_TAG" ]; then
+            echo "error: release tag changed since planning ($PLANNED_TAG to $release_tag)" >&2
+            exit 1
+          fi
           release_version="${release_tag#v}"
           echo "Resolved release_tag=${release_tag} release_version=${release_version}"
           bash scripts/stamp-version.sh "$release_version"
@@ -339,7 +395,7 @@ jobs:
       - name: Check the packaged help server
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
-        run: bash scripts/check-mcp.sh "$BRUK_RELEASE_EXE" "$RELEASE_VERSION"
+        run: pnpm test:help "$BRUK_RELEASE_EXE" "$RELEASE_VERSION"
 
       - name: Check the app's licenses and export its SBOM
         # Publish the same CycloneDX document the check reads from the packaged app.
@@ -498,6 +554,15 @@ jobs:
           (cd dist && shasum -a 256 "$(basename "$archive")" > "$(basename "$archive").sha256")
           ls -lh dist
 
+      - name: Sign, notarize and test the macOS verifier
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          SIGNING_IDENTITY: ${{ vars.SIGNING_IDENTITY }}
+          CODE_REQUIREMENT: ${{ steps.sign.outputs.requirement }}
+          API_KEY_ID: ${{ vars.API_KEY_ID }}
+          API_ISSUER_ID: ${{ vars.API_ISSUER_ID }}
+        run: pnpm pipeline verifier --full --offline --no-cache --ignore-scripts
+
       - name: Generate Native Shell update manifest
         env:
           UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
@@ -533,6 +598,7 @@ jobs:
           dmg="dist/Bruk-${RELEASE_TAG}-macos-arm64.dmg"
           sbom="dist/Bruk-${RELEASE_TAG}-macos-arm64.cdx.json"
           archive="dist/Bruk-${RELEASE_VERSION}-macos-aarch64.tar.gz"
+          verifier="dist/bruk-verify-${RELEASE_TAG}-macos-arm64"
           notes_file="${RUNNER_TEMP}/release-notes.md"
 
           rm -rf release-payload
@@ -544,6 +610,8 @@ jobs:
             "${sbom}.sha256" \
             "$archive" \
             "${archive}.sha256" \
+            "$verifier" \
+            "${verifier}.sha256" \
             "dist/latest.json" \
             "dist/latest.json.sig" \
             release-payload/assets/
@@ -564,13 +632,13 @@ jobs:
 
   publish:
     name: Sync GitHub Release (Linux)
-    needs: [check-release, build]
+    needs: [check-release, build, verifier-linux]
     runs-on: ubuntu-slim
     environment: GitHub Release
     timeout-minutes: 15
     permissions:
-      contents: read # sparse-checkout scripts/sync-github-release.py
-      actions: read # download release-payload.tar artifact from the build job
+      contents: read # sparse checkout of the Bash release scripts
+      actions: read # download the macOS payload and Linux verifiers
     steps:
       - name: Checkout release helper script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -584,12 +652,28 @@ jobs:
         with:
           name: release-payload.tar
 
+      - name: Download Linux verifiers and checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: verifier-linux-*
+          path: linux-verifiers
+
+      - name: Assemble release payload
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          mkdir release-payload
+          tar -xf release-payload.tar -C release-payload
+          for platform in linux-x86_64 linux-arm64; do
+            verifier="linux-verifiers/verifier-$platform/bruk-verify-$RELEASE_TAG-$platform"
+            cp "$verifier" "$verifier.sha256" release-payload/assets/
+          done
+
       - name: Sync GitHub Release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.build.outputs.version }}
           RELEASE_MODE: ${{ needs.check-release.outputs.release_mode }}
           TARGET_SHA: ${{ github.sha }}
         run: |
@@ -598,30 +682,19 @@ jobs:
             exit 1
           fi
 
-          rm -rf release-payload
-          mkdir -p release-payload
-          tar -xf release-payload.tar -C release-payload
-
-          dmg="release-payload/assets/Bruk-${RELEASE_TAG}-macos-arm64.dmg"
-          sbom="release-payload/assets/Bruk-${RELEASE_TAG}-macos-arm64.cdx.json"
-          archive="release-payload/assets/Bruk-${RELEASE_VERSION}-macos-aarch64.tar.gz"
           notes_file="release-payload/release-notes.md"
           sync_args=(
             --repo "$GH_REPO"
             --tag "$RELEASE_TAG"
             --target "$TARGET_SHA"
             --mode "$RELEASE_MODE"
-            --asset "$dmg"
-            --asset "${dmg}.sha256"
-            --asset "$sbom"
-            --asset "${sbom}.sha256"
-            --asset "$archive"
-            --asset "${archive}.sha256"
-            --asset "release-payload/assets/latest.json"
-            --asset "release-payload/assets/latest.json.sig"
           )
-          if [ -s "$notes_file" ] && grep -q '[^[:space:]]' "$notes_file"; then
+          # sync verifies the full inventory and checksums before changing a draft.
+          for asset in release-payload/assets/*; do
+            sync_args+=(--asset "$asset")
+          done
+          if [ -s "$notes_file" ]; then
             sync_args+=(--notes-file "$notes_file")
           fi
 
-          python3 scripts/sync-github-release.py sync "${sync_args[@]}"
+          bash scripts/sync-github-release.sh sync "${sync_args[@]}"

@@ -7,7 +7,7 @@ set -euo pipefail
 #
 # This is the one rule for the previous release. compute-next-tag.sh bumps its
 # version, compute-release-bump.sh reads the `Version-Bump` trailers since it
-# and sync-github-release.py checks the rolling draft against it, so all three
+# and sync-github-release.sh checks the rolling draft against it, so all three
 # mean the same release. A prerelease after a stable release doesn't count:
 # the updater only offers stable releases (`releases/latest`), so the commits
 # since the last stable one are all still unreleased.

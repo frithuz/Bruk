@@ -2,9 +2,9 @@
 
 ## Platform targets
 
-- macOS 14 or later, on Apple silicon (arm64). macOS is the only platform the app targets and arm64
-  its only architecture: the toolchain, the tasks and the release workflow build for nothing else.
-- Releases are signed and notarized.
+- The app targets macOS 14 or later on Apple silicon (arm64).
+- The standalone `bruk-verify` tool also runs on Linux (x86-64 and arm64).
+- The macOS app and standalone verifier are signed and notarized.
 - Every pull request and push to `main` runs workspace Clippy and the full test suite on macOS.
   Linux runs the platform-independent lint checks and Clippy for the domain and module crates
   to cover their Linux-specific code. Both platforms exercise Langfuse artifact
@@ -108,7 +108,6 @@ Developer ID, notarization and the configured updater keys.
   `pnpm package` so nsh writes its workspace, then `pnpm exec bash scripts/sync-nsh-runners.sh`, which
   rewrites that crate from it. Run `pnpm install` again to vendor any changes. The sync script's
   `--check` option compares the generated dependencies with the runner manifest.
-- Python 3 for GitHub release synchronization.
 
 `pnpm run`, `pnpm exec` and pnpm pipelines put the managed `node` on `PATH`.
 Subprocesses inherit it, including the tools that Rust tests launch. The CI
@@ -163,6 +162,11 @@ Release discards nsh's preliminary archive and generates the update manifest fro
 archive of the signed, stapled app. Each GitHub Release also includes the packaged app's
 CycloneDX SBOM and its SHA-256 checksum. The release check saves the JSON it validated from
 `Bruk sbom` so the download matches the inventory embedded in that build.
+
+The workflow builds `bruk-verify` on a native runner for each platform. All three runners
+test the final binary against the same offline exports before computing its SHA-256 checksum.
+The release job checks all six checksums and requires the signed update manifest before
+changing a draft.
 
 Cargo's release profile strips debug info, which rustc does on macOS with the toolchain's
 `rust-objcopy`. Rust 1.100's can't load `libLLVM.dylib`
