@@ -108,7 +108,7 @@ Developer ID, notarization and the configured updater keys.
   `pnpm package` so nsh writes its workspace, then `pnpm exec bash scripts/sync-nsh-runners.sh`, which
   rewrites that crate from it. Run `pnpm install` again to vendor any changes. The sync script's
   `--check` option compares the generated dependencies with the runner manifest.
-- Python 3, for the other CI and release scripts and their tests.
+- Python 3 for GitHub release synchronization.
 
 `pnpm run`, `pnpm exec` and pnpm pipelines put the managed `node` on `PATH`.
 Subprocesses inherit it, including the tools that Rust tests launch. The CI
@@ -138,10 +138,15 @@ to the whole workspace, including unstaged changes.
 Before each push, `pnpm zizmor` audits GitHub Actions workflows and composite actions in
 the current checkout. A failed audit blocks the push.
 
-`pnpm pipeline` runs what CI runs, the pipeline in `pnpm-workspace.yaml`: after a frozen install, it
-runs every check at once and reports each failure rather than stopping at the first. It runs them
-when anything differs from `origin/main`, and `pnpm pipeline --full` runs them regardless. pnpm
-marks `pnpm pipeline` experimental.
+`pnpm pipeline` runs the default checks in [pnpm-workspace.yaml](../pnpm-workspace.yaml)
+after a frozen install. It selects changes since `origin/main`. Use `pnpm pipeline --full`
+to run the checks even on an unchanged checkout. Independent checks can run in parallel
+and report their own failures. Use `--workspace-concurrency 1` to run them sequentially.
+pnpm marks pipelines experimental.
+
+The default pipeline targets a macOS development checkout. CI also runs Linux checks,
+selects a commit range and audits workflows with a GitHub token. Checks that need a
+packaged app, the Collector or a live service are opt-in.
 
 `pnpm add rust@<version>` moves the Rust version, in `rust-toolchain.toml`. `pnpm outdated` lists
 the Rust release and the crates that have newer versions, and `pnpm update crate:<name>` updates a
@@ -249,8 +254,13 @@ tests, and in anything a test starts, never reads your global or system git conf
 needs a git setting sets it in its own repository. Headless tests don't start the system logger;
 run from a terminal with `RUST_LOG` set, the app also echoes matching log records to stderr.
 
+Use `pnpm test:scripts` for the Bats and Rust script tests. The default pipeline runs
+the Rust portion with the workspace tests. `pnpm test:native-modules` shares one frozen
+build of the standalone examples between the SDK host and conformance checks.
+
 The Documentation flows exercise the reader against the installed catalog. The stdio checks
-compare the executable's responses with the Rust catalog and the Markdown sources. On macOS,
+compare the headless and desktop executables' responses with the Rust catalog and Markdown.
+Use `pnpm test:help EXECUTABLE VERSION` to check another build. On macOS,
 the opt-in `pnpm pipeline manual` reuses one disposable Cargo target as the manual changes.
 This catches stale pages, headings and search results in both consumers. Use
 `pnpm pipeline manual --full` when the checkout matches `origin/main`.

@@ -22,7 +22,12 @@ const secret = "private-test-value";
 
 function scratch(t) {
   const path = mkdtempSync(join(tmpdir(), "Bruk conformance "));
-  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const cleanup = () => rmSync(path, { recursive: true, force: true });
+  process.once("exit", cleanup);
+  t.after(() => {
+    process.off("exit", cleanup);
+    cleanup();
+  });
   return path;
 }
 
@@ -41,8 +46,11 @@ async function check(t, args, failure, homes = scratch(t)) {
     grace = setTimeout(() => child.kill("SIGKILL"), 2000);
   };
   const timeout = setTimeout(stop, 60_000);
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
+  // Forward the signal before the runner removes the temporary profiles,
+  // even when it exits without waiting for the test's promise.
+  process.prependOnceListener("exit", stop);
+  process.prependOnceListener("SIGINT", stop);
+  process.prependOnceListener("SIGTERM", stop);
   try {
     const { status, stdout, stderr } = await promise;
     // No raw child error or output in a failed assertion before this check.
@@ -63,6 +71,7 @@ async function check(t, args, failure, homes = scratch(t)) {
   } finally {
     clearTimeout(timeout);
     clearTimeout(grace);
+    process.off("exit", stop);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
   }

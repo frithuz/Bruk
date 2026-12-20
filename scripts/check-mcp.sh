@@ -13,7 +13,7 @@ shift
 if (($#)); then shift; fi
 
 cd "$(dirname "$0")/.."
-tests=(cargo test --locked -p factory-mcp --test help -- --ignored --test-threads=1)
+tests=(cargo test --frozen -p factory-mcp --test help -- --ignored --test-threads=1)
 if (($#)); then
   # libtest succeeds if a filter matches no tests. Check each name even when
   # the rest of the selection is valid.

@@ -31,28 +31,41 @@ test("the package manifest matches the published package and hello reply", () =>
   assert.deepEqual(hello, fixture("hello-result.json").result);
 });
 
-async function stopGroup(pid, closed) {
-  if (!pid) return;
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch (error) {
-    if (error.code === "ESRCH") return;
-    // On macOS an exited process awaiting reap can briefly report EPERM.
-    if (error.code !== "EPERM" || !closed) throw error;
-    await Promise.race([closed, delay(100)]);
-    await stopGroup(pid);
-  }
-}
-
 async function session(exercise, { status = 0, initialized = true } = {}) {
   const home = mkdtempSync(join(tmpdir(), "bruk-sdk-"));
   const child = spawn(binary, [], { cwd: home, env: { HOME: home }, detached: true });
   const closed = new Promise(resolve => child.once("close", resolve));
   const { promise: failure, reject } = Promise.withResolvers();
-  const interrupt = () => reject(new Error("SDK host interrupted"));
+  // Node can exit on SIGTERM before running asynchronous finally blocks.
+  // Signal the detached group synchronously and clear its ID on success.
+  let group = child.pid;
+  function stopGroup() {
+    if (!group) return true;
+    try {
+      process.kill(-group, "SIGKILL");
+    } catch (error) {
+      // An exited process awaiting reap can briefly report EPERM on macOS.
+      if (error.code === "EPERM") return false;
+      if (error.code !== "ESRCH") throw error;
+    }
+    group = undefined;
+    return true;
+  }
+  const cleanup = () => {
+    try {
+      stopGroup();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  };
+  const interrupt = () => {
+    stopGroup();
+    reject(new Error("SDK host interrupted"));
+  };
   const timer = setTimeout(() => reject(new Error("SDK exchange exceeded 10 seconds")), 10_000);
-  process.once("SIGINT", interrupt);
-  process.once("SIGTERM", interrupt);
+  process.once("exit", cleanup);
+  process.prependOnceListener("SIGINT", interrupt);
+  process.prependOnceListener("SIGTERM", interrupt);
   for (const source of [child, child.stdin, child.stdout, child.stderr]) source.on("error", reject);
 
   let logs = "";
@@ -108,12 +121,16 @@ async function session(exercise, { status = 0, initialized = true } = {}) {
       child.stdin.destroy();
       child.stdout.destroy();
       child.stderr.destroy();
-      await stopGroup(child.pid, closed);
+      if (!stopGroup()) {
+        await Promise.race([closed, delay(100)]);
+        assert.ok(stopGroup(), "could not stop the SDK process group");
+      }
       await closed;
     } finally {
       process.off("SIGINT", interrupt);
       process.off("SIGTERM", interrupt);
-      rmSync(home, { recursive: true, force: true });
+      process.off("exit", cleanup);
+      cleanup();
     }
   }
 }

@@ -63,6 +63,11 @@ tasks:
   test:native-sdk:archive: { dependsOn: [build:native-modules] }
   test:native-sdk:delivery: { dependsOn: [build:native-modules] }
   test:module-conformance:checks: { dependsOn: [build:native-modules] }
+  # The workspace build already produces the Dev executable. The headless
+  # example needs a separate build. Neither help check gates Dev startup.
+  test:help:headless: { dependsOn: [build:headless] }
+  test:help:desktop: { dependsOn: [build] }
+  test:startup:dev: { dependsOn: [build] }
 
 # `pnpm pipeline` runs the checks CI runs, these scripts from package.json, all at once, and reports
 # every failure rather than stopping at the first. To pnpm the repository is one project, so it runs
@@ -81,7 +86,12 @@ pipelines:
     # The workspace test below already includes the Rust script tests.
     - test:scripts:bats
     - test
-    - build
+    - test:rustfs
+    - test:telemetry:core
+    - test:native-modules:workspace
+    - test:help:headless
+    - test:help:desktop
+    - test:startup:dev
   # CI supplies a revision range to lint:commits and limits the GitHub
   # token to lint:workflows. Both run separately from these shared checks.
   lint-checks:

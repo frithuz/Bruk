@@ -46,44 +46,66 @@ jobs:
           pnpr-token: ${{ secrets.PNPR_TOKEN }}
           sccache-rw-mode: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'READ_WRITE' || 'READ_ONLY' }}
 
-      # The standalone module has its own Cargo workspace and can build alongside Bruk.
+      # Share the outputs of one frozen build of the separate SDK workspace.
+      # The runner removes its temporary directory at the end of the job.
+      - name: Build the standalone modules
+        id: native-build
+        run: |
+          modules="$(mktemp -d "$RUNNER_TEMP/native-modules.XXXXXXXX")/packages"
+          BRUK_TEST_MODULES="$modules" pnpm build:native-modules
+          echo "modules=$modules" >> "$GITHUB_OUTPUT"
+
       - name: Exercise the standalone Rust module over stdio
         id: native-sdk
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
         background: true
-        run: pnpm test:native-sdk
+        env:
+          BRUK_TEST_MODULES: ${{ steps.native-build.outputs.modules }}
+        run: pnpm test:prepared-sdk
 
       - name: Check external modules offline with Node.js and the Rust SDK
         id: module-conformance
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
         background: true
-        run: pnpm test:module-conformance
+        env:
+          BRUK_TEST_MODULES: ${{ steps.native-build.outputs.modules }}
+        run: pnpm test:module-conformance:checks
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: pnpm lint
 
       # Run each suite even if Clippy or another suite failed.
+      - name: Check the installed RustFS
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: pnpm test:rustfs
+
       - name: Run automated tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: |
-          pnpm exec rustfs --version
-          cargo nextest run --workspace --exclude factory-bundle --exclude factory-verify --locked --no-fail-fast
+        run: pnpm test --exclude factory-bundle --exclude factory-verify --frozen --no-fail-fast
 
       - name: Check the headless help server
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
-          cargo build --locked -p factory-mcp --example help
-          bash scripts/check-mcp.sh target/debug/examples/help
+          pnpm build:headless
+          pnpm test:help:headless
 
       - name: Test core telemetry without linking the optional exporter
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: |
-          cargo test --locked -p factory-modules --no-default-features --lib telemetry::
+        run: pnpm test:telemetry:core
+
+      - name: Build the Dev executable
+        id: desktop-build
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: pnpm build:desktop
 
       - name: Check the desktop help server
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: |
-          cargo build --locked -p factory-desktop
-          bash scripts/check-mcp.sh target/debug/factory-desktop
-          bash scripts/bundle.sh startup dev target/debug/factory-desktop "$(jq -r .version nsh.json)"
+        if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' }}
+        run: pnpm test:help:desktop
+
+      - name: Check Dev startup
+        if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' }}
+        run: pnpm test:startup:dev
 
       - name: Wait for module tests
         wait-all: true
@@ -99,4 +121,4 @@ jobs:
 
       - name: Show sccache stats
         if: always() && env.RUSTC_WRAPPER != ''
-        run: sccache --show-stats
+        run: pnpm exec sccache --show-stats
