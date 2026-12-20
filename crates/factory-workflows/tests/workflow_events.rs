@@ -3,6 +3,7 @@ use factory_workflows::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 const DOCUMENT: &str = include_str!("../../../examples/workflow-events/document.json");
@@ -24,6 +25,72 @@ fn valid_declaration(input: Value) -> bool {
 
 fn valid_record(input: Value) -> bool {
     serde_json::from_value::<Record>(input).is_ok_and(|r| r.validate().is_ok())
+}
+
+#[test]
+fn query_fixture_logs_cover_the_development_declarations() {
+    let declarations = declarations(DEVELOPMENT);
+    let logs = include_str!("../../../examples/workflow-events/queries/fixtures/logs.jsonl");
+    let mut seen = BTreeSet::new();
+    for line in logs.lines() {
+        let request: Value = serde_json::from_str(line).unwrap();
+        let [resource] = request["resourceLogs"].as_array().unwrap().as_slice() else {
+            panic!("expected one resource per fixture request")
+        };
+        let [scope] = resource["scopeLogs"].as_array().unwrap().as_slice() else {
+            panic!("expected one scope per fixture resource")
+        };
+        for record in scope["logRecords"].as_array().unwrap() {
+            let name = record["eventName"].as_str().unwrap();
+            let mut attrs = BTreeMap::new();
+            for field in record["attributes"].as_array().unwrap() {
+                let key = field["key"].as_str().unwrap();
+                assert_eq!(field["value"].as_object().unwrap().len(), 1, "{name} {key}");
+                assert!(attrs.insert(key, &field["value"]).is_none(), "{name} {key}");
+            }
+            assert_eq!(
+                attrs["bruk.schema_version"]["intValue"],
+                declarations.schema_version.to_string()
+            );
+            let workflow = if name == "run.metadata" {
+                "bruk.metadata.workflow.id"
+            } else {
+                "bruk.workflow_id"
+            };
+            assert_eq!(
+                attrs[workflow]["stringValue"],
+                json!(declarations.workflow_id)
+            );
+            if name == "run.metadata" {
+                continue;
+            }
+            let step = &attrs["bruk.step_id"]["stringValue"];
+            assert!(declarations.steps.values().any(|id| step == id), "{name}");
+            let event = &declarations.events[name];
+            let mut fields = BTreeMap::new();
+            for (key, value) in attrs {
+                let Some(field) = key.strip_prefix("bruk.workflow.") else {
+                    continue;
+                };
+                let string = || value["stringValue"].as_str().unwrap().to_owned();
+                let attribute = match event.fields[field].kind {
+                    FieldType::Category => Attribute::Category(string()),
+                    FieldType::Reference => Attribute::Reference(string()),
+                    FieldType::ArtifactVersion => Attribute::ArtifactVersion(string()),
+                    FieldType::Boolean => Attribute::Boolean(value["boolValue"].as_bool().unwrap()),
+                    FieldType::Count => {
+                        Attribute::Count(value["intValue"].as_str().unwrap().parse().unwrap())
+                    }
+                };
+                fields.insert(field.to_owned(), attribute);
+            }
+            event
+                .validate_fields(&fields)
+                .unwrap_or_else(|e| panic!("{name} {e}"));
+            seen.insert(name.to_owned());
+        }
+    }
+    assert_eq!(seen, declarations.events.into_keys().collect());
 }
 
 #[test]

@@ -9,16 +9,19 @@ It has no connection to a running Bruk, its database, transcripts or audit recor
 
 ## Reproduce the answers
 
-From this directory, generate [the example records](example.py), run all the queries
-and check the expected results. Keep the generated JSON Lines to inspect the inputs.
+Copy [example.sh](example.sh) and the [fixtures directory](fixtures/) next to
+the runner. Bash alone can assemble either sample. Each line of the checked-in
+files holds one synthetic Collector request. The full sample concatenates
+[Logs](fixtures/logs.jsonl), [traces](fixtures/traces.jsonl) and
+[metrics](fixtures/metrics.jsonl) in that order. The Logs-only sample reads
+just the first file. These commands write two samples in the current directory.
+Choose unused output paths for both files.
 
 ```sh
-sample=$(mktemp -d)
-python3 example.py > "$sample/all.jsonl"
-python3 example.py --logs-only > "$sample/logs.jsonl"
-bash run.sh "$sample/all.jsonl"
-bash run.sh --view costs "$sample/logs.jsonl"
-python3 -B test_queries.py
+bash example.sh > all.jsonl
+bash example.sh --logs-only > logs.jsonl
+bash run.sh all.jsonl
+bash run.sh --view costs logs.jsonl
 ```
 
 The fixture uses the [development declarations](../development.json) and the
@@ -26,8 +29,15 @@ The fixture uses the [development declarations](../development.json) and the
 synthetic selections of records with additional cases for comparison. A and B run
 the same frozen revision on two machines. C supplies a mixed-model plan without a
 launch record. Run IDs repeat the corresponding lowercase letter 32 times.
-Replaying A's launch and last event after a restart and delivering one accounting
-span twice yields `duplicates = {"logs": 2, "spans": 1}`.
+The first Logs request has 50 records. The second replays A's launch and last
+event after a restart. The first trace request has 41 spans. The second delivers
+two copies of an earlier 500 micro-USD charge, after later spans have arrived.
+Expect `duplicates = {"logs": 2, "spans": 1}` for the full sample. Logs alone
+yield two duplicate Logs, no duplicate spans and `no_traces` cost coverage.
+
+In a development checkout, `cargo test -p factory-workflows --test workflow_events
+query_fixture_logs` checks the fixture against the event declarations.
+Run `python3 -B test_queries.py` from this directory for the query regression tests.
 
 ## Use a Collector capture
 
