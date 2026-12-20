@@ -3,6 +3,7 @@
 
 pub mod process;
 pub mod self_host;
+pub mod telemetry;
 
 use std::{
     fs::{File, OpenOptions},

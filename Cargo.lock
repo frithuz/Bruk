@@ -1466,6 +1466,7 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "base64 0.23.1",
+ "factory-test-support",
  "factory-types",
  "hex",
  "libc",

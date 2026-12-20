@@ -234,12 +234,18 @@ impl Probe {
         app: &mut Headless,
         host: &ModuleHost,
     ) -> Result<RunExecutionState, &'static str> {
-        let button = "id:wf-approve-gate-btn";
-        app.wait_for_within(button, LIMIT).map_err(|_| "gate")?;
+        // The other parallel lane can take focus while this one waits. The
+        // inbox exposes the pending review independently of the selected card.
+        app.wait_for_within("text:Needs approval", LIMIT)
+            .map_err(|_| "gate")?;
         if self.mode == "cancel" {
             app.press("id:wf-header-stop").map_err(|_| "stop run")?;
             return Ok(RunExecutionState::Stopped);
         }
+        app.press_key("mod+i").map_err(|_| "open inbox")?;
+        let button = "id:inbox-approve-review";
+        app.wait_for_within(button, LIMIT)
+            .map_err(|_| "pending review")?;
         if self.mode == "reset" || self.mode == "rotate" {
             app.wait_until("before settings change", LIMIT, |_| {
                 host.telemetry
@@ -380,6 +386,11 @@ impl Probe {
         host.telemetry.shutdown();
         if quit.elapsed() > Duration::from_secs(1) {
             return Err("blocked shutdown");
+        }
+        // The SDK expects module.shutdown after its exporter drains. An EOF
+        // from process exit alone reports a disconnected desktop to the peer.
+        if host.native_revision(ID).is_some() {
+            host.stop_native(&ModuleId::from_static(ID));
         }
         Ok(())
     }
