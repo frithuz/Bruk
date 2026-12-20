@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -15,7 +16,6 @@ import tempfile
 import threading
 
 import bucket
-import check
 import receive
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -122,7 +122,9 @@ def main():
         subprocess.run([sys.executable, ROOT / "examples/native-module/package.py",
                         "--example", "archive", root], check=True, stdout=subprocess.DEVNULL)
         package = root / "acme.archive"
-        check.check(package)
+        subprocess.run(["pnpm", "module:archive"], cwd=ROOT,
+                       env={**os.environ, "BRUK_TEST_ARCHIVE": str(package)},
+                       check=True, timeout=300)
         exe = launcher.snapshot(root / launcher.BUNDLE.name, args.build)
         summary = {}
         for mode in MODES:

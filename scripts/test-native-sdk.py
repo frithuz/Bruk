@@ -2,6 +2,7 @@
 """Build the standalone Notes executable offline and act as its host over stdio."""
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -49,12 +50,14 @@ class NativeSdk(unittest.TestCase):
 
     def test_archive_protocol(self):
         with tempfile.TemporaryDirectory() as out:
-            subprocess.run([
-                "python3", str(EXAMPLE / "package.py"), "--example", "archive", out,
-            ], cwd=EXAMPLE, check=True, timeout=300)
-            subprocess.run([
-                "python3", str(EXAMPLE / "archive/check.py"), str(Path(out) / "acme.archive"),
-            ], cwd=ROOT, check=True, timeout=90)
+            package = Path(out).resolve() / "acme.archive"
+            subprocess.run(["pnpm", "module:package", "--example", "archive", out],
+                           cwd=ROOT, check=True, timeout=300)
+            subprocess.run(["pnpm", "module:check", str(package)],
+                           cwd=ROOT, check=True, timeout=60)
+            subprocess.run(["pnpm", "module:archive"], cwd=ROOT,
+                           env={**os.environ, "BRUK_TEST_ARCHIVE": str(package)},
+                           check=True, timeout=300)
 
     def test_standalone(self):
         self.assertEqual(Path(self.metadata["workspace_root"]), EXAMPLE)

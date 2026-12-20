@@ -69,6 +69,8 @@ pipelines:
     - test:scripts:rust
   manual:
     - test:manual
+  archive:
+    - test:archive
   verifier:
     - release:verifier
   telemetry:

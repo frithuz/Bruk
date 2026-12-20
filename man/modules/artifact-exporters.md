@@ -23,8 +23,10 @@ same port in **Local file archive**. Use synthetic data. Look for
 the original and confirming its length and digest. Press Control-C to
 stop the receiver and discard its in-memory copies.
 
-The [protocol checks](../../examples/native-module/archive/check.py) run
-without a receiver. Use the packaged exercise to compare both exporters
+To run the [archive protocol checks](../../examples/native-module/archive/README.md#try-a-single-version)
+offline, use `pnpm module:archive`. It builds the example and tests the
+executable with simulated file reads and HTTP requests. No server is
+required. Use the packaged exercise to compare both exporters
 against the same [portable manifest](../workflows/exporting-artifacts.md#read-the-manifest).
 
 ## Register the exporter

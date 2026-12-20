@@ -9,19 +9,25 @@ Use synthetic files in a test profile.
 
 ## Try a single version
 
-From the checkout root with Rust, Python 3.9+, Node and workspace dependencies
-installed, choose a fresh output directory and run
+From the checkout root with workspace dependencies installed, choose a
+fresh output directory and run
 
 ```sh
 pnpm module:package --example archive target/archive-demo
-python3 examples/native-module/archive/check.py target/archive-demo/acme.archive
+pnpm module:check target/archive-demo/acme.archive
+BRUK_TEST_ARCHIVE="$PWD/target/archive-demo/acme.archive" pnpm module:archive
 pnpm module:receive archive
 ```
 
-The [protocol check](check.py) uses simulated callbacks without opening a
-socket. It checks negotiation, an unconfigured and a changed destination,
-inventory, a 64 KiB chunk followed by a short chunk, early EOF, typed failures
-and receipt restoration. A changed destination or receipt must fail to restore.
+For just the offline [archive checks](../../../crates/factory-test-support/tests/archive_sdk.rs),
+run `pnpm module:archive`. It builds the standalone example in a temporary
+directory. Setting `BRUK_TEST_ARCHIVE` selects an existing package instead.
+Use only a package you trust. The test starts its executable over stdio,
+answers settings and file reads, and checks each HTTP request in memory.
+It needs no server, desktop, bucket or Collector. It covers negotiation,
+inventory, a 64 KiB chunk followed by a short chunk, early EOF, changed
+bytes, retries and receipt restoration. A changed destination or receipt
+must fail to restore.
 
 Keep the receiver running at `http://127.0.0.1:4320/archive`. To change
 ports, run `pnpm module:receive archive --port 4321` and set the same port in

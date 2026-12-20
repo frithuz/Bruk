@@ -1978,6 +1978,7 @@ name = "factory-test-support"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "factory-module-api",
  "factory-module-protocol",
  "factory-types",

@@ -32,7 +32,7 @@ fn build(workspace: &Path, example: &str) -> Result<PathBuf> {
         ])
         .current_dir(workspace)
         .timeout(Duration::from_secs(300))
-        .run()?;
+        .run_cancellable(&crate::interrupt::cancelled)?;
     ensure!(
         output.success() && !output.output_incomplete,
         "could not build {example} ({}): {}",
