@@ -59,37 +59,38 @@ and a way to avoid handing private content to the handler.
 
 ## Reproduction
 
-Run `python3 check_stop.py` from this directory for our 12 retained synthetic
-cases. The 11 short cases and the sustained 429 ran in separate temporary
-profiles. Pass the linked `BRUK-552-detail-measurements.md` as an argument
-to check the earlier comparison. The JSON block alone also works.
-It checks the status matrix, invocation bounds and collisions without launching
-a provider.
+From the repository root, check the [12 retained cases](workspace-1.5.30.json)
+with the provider crate's offline example. It runs without Antigravity, an
+account or a network connection.
 
-For a fresh comparison use the
-[synthetic replay kit](https://plan.frithuz.dev/api/attachments/73351684-8c35-4cd9-9f14-a95dd822f21e/raw)
-on its pinned Bruk revision `8fee378`. Inspect the extracted sources and use
-only the kit's temporary checkout, isolated home, dummy API key, blocking
-proxy and loopback endpoint. Our run used the CLI with SHA-256
-`7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11`
-copied into a disposable managed install. To repeat with the kit's installer,
-keep its digest check and make these changes before running its replay.
+```sh
+cargo run --offline --locked -q -p factory-module-antigravity --example check_stop
+```
 
-1. Remove the call to `installhooks.py` in `replay.sh`. Before the second
-   `followup.py` pass set `export WORKSPACE_HOOKS=1`. In `followup.py` after
-   creating each synthetic repository, use the following. Omit the dummy
-   OTLP header and use only local synthetic data.
-   ```python
-   if os.environ.get("WORKSPACE_HOOKS"):
-       from installhooks import install
-       install(repo / ".agents/hooks.json", "workspace")
-   ```
-2. In `hook.py` read at most 64 KiB plus one byte of stdin and discard events
-   over 64 KiB. Skip any encoded diagnostic record over 2 KiB. Keep all raw
-   test output private and discard the temporary directory after comparing.
-3. Run `check_stop.py` on the resulting `details.json`. The kit calls the
-   second sample `profileHooks` regardless of where the hooks were installed.
-   Compare an isolated handler control by replaying only synthetic session
-   and status fields into a separate copy of the handler. Compare the
-   resulting records ignoring receipt time. Do not connect the control to a
-   running session.
+To check another local capture, pass one file after `--`. Both the earlier
+comparison and its JSON block work.
+
+```sh
+cargo run --offline --locked -q -p factory-module-antigravity --example check_stop -- details.json
+cargo run --offline --locked -q -p factory-module-antigravity --example check_stop -- BRUK-552-detail-measurements.md
+```
+
+Use synthetic or sanitized data only. Supply a JSON report with `version`
+`1.5.30` and the 12 cases under `workspaceHooks.cases` or `profileHooks.cases`.
+For Markdown, put that report in the first fenced `json` block. Keep the
+server's `modelAttempts` separate from the ordered session hooks. Keep aliases,
+the ACP `open`, `stop` and `acpUsage` arrays, and every retained Stop field so
+the check can compare resumed and concurrent turns. Additional scenarios in
+the comparison do not count toward the totals.
+
+The example reports 14 sessions, 28 model attempts, 12 Stop records and 1,792
+reported tokens across the 12 cases. A mismatch exits with a nonzero status.
+Run `cargo test --offline --locked -p factory-module-antigravity --test check_stop`
+to exercise failures, including reordered hooks and changed Stop records.
+
+The original [synthetic replay kit](https://plan.frithuz.dev/api/attachments/73351684-8c35-4cd9-9f14-a95dd822f21e/raw)
+ran on Bruk revision `8fee378` with a temporary checkout, isolated home, dummy
+API key, blocking proxy and loopback endpoint. We installed hooks in each
+synthetic repository and ran the sustained 429 in a separate temporary
+profile. The CLI had SHA-256
+`7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11`.
