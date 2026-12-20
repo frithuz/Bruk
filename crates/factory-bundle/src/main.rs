@@ -1,3 +1,4 @@
+mod licenses;
 mod probe;
 
 use std::path::Path;
@@ -28,7 +29,7 @@ fn main() -> Result<()> {
             println!("{channel} helpers passed with absent and occupied profiles");
             return Ok(());
         }
-        ["relay", rest @ ..] if rest.len() <= 2 => {
+        [operation @ ("relay" | "licenses"), rest @ ..] if rest.len() <= 2 => {
             listen_for_cancellation()?;
             let image = match rest.first() {
                 Some(image) => from.join(image),
@@ -40,15 +41,26 @@ fn main() -> Result<()> {
                         .join(format!("{}.app", factory_types::Channel::Dev.name())),
                 )?,
             };
-            Probe::new(&image, timeout(rest.get(1).unwrap_or(&"30"))?)?.relay()?;
-            println!(
-                "{} answers --bruk-mcp-relay as the relay to Bruk's own MCP server",
-                image.display()
-            );
+            let wait = timeout(rest.get(1).unwrap_or(&"30"))?;
+            if *operation == "relay" {
+                Probe::new(&image, wait)?.relay()?;
+                println!(
+                    "{} answers --bruk-mcp-relay as the relay to Bruk's own MCP server",
+                    image.display()
+                );
+            } else {
+                let version = std::env::var("RELEASE_VERSION").ok();
+                let destination = std::env::var_os("BRUK_RELEASE_SBOM").map(|path| from.join(path));
+                licenses::check(&image, wait, version.as_deref(), destination.as_deref())?;
+                println!(
+                    "{} prints the licenses of what it ships and its CycloneDX SBOM",
+                    image.display()
+                );
+            }
             return Ok(());
         }
         _ => bail!(
-            "usage: factory-bundle executable PATH | verify[-image|-unsigned] CHANNEL PATH | startup CHANNEL IMAGE VERSION [SECONDS] | relay [IMAGE [SECONDS]]"
+            "usage: factory-bundle executable PATH | verify[-image|-unsigned] CHANNEL PATH | startup CHANNEL IMAGE VERSION [SECONDS] | relay|licenses [IMAGE [SECONDS]]"
         ),
     };
     println!("{}", path.display());

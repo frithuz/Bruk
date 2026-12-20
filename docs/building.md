@@ -206,7 +206,10 @@ license `deny.toml` doesn't allow. Allowing another is a decision to make on pur
 crates; the crates nsh adds for the app it packages are checked against the same list as the
 packaged build lists them, and the release workflow checks that the packaged binary prints them,
 the standard library's notices, what the crates on its list need, and an SBOM for that runner
-and release (`scripts/check-license-notices.py`).
+and release. Run `pnpm exec bash scripts/bundle.sh licenses` for the signed Dev bundle,
+or pass the executable path and an optional timeout in seconds. Set `RELEASE_VERSION`
+to check the app version and `BRUK_RELEASE_SBOM` to save the original CycloneDX bytes
+after validation.
 
 ## Build flags
 

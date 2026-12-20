@@ -7,12 +7,12 @@ use std::{
 
 use factory_types::{ChildCommand, ChildOutput};
 
-fn relay(dir: &Path, script: &str, timeout: &str) -> ChildOutput {
+fn check(dir: &Path, operation: &str, script: &str, timeout: &str) -> ChildOutput {
     let path = dir.join("Bruk Test");
     fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     ChildCommand::new(env!("CARGO_BIN_EXE_factory-bundle"))
-        .arg("relay")
+        .arg(operation)
         .arg(path)
         .arg(timeout)
         .timeout(Duration::from_secs(10))
@@ -37,7 +37,7 @@ fn requires_status_one_and_a_diagnostic_for_the_requested_socket() {
             false,
         ),
     ] {
-        let output = relay(tmp.path(), &script, "2");
+        let output = check(tmp.path(), "relay", &script, "2");
         assert_eq!(output.success(), succeeds, "{}", output.stderr_text());
     }
 }
@@ -55,7 +55,7 @@ fn assert_gone(pid: i32) {
     }
 }
 
-fn check_group_cleanup(cancel: bool) {
+fn check_group_cleanup(operation: &str, cancel: bool) {
     let tmp = tempfile::tempdir().unwrap();
     // The fixture announces both PIDs only after the helper has started.
     // Cancel the verifier itself then, or let its fractional deadline expire.
@@ -69,7 +69,12 @@ wait
 "#,
         if cancel { "kill -TERM \"$PPID\"" } else { "" }
     );
-    let output = relay(tmp.path(), &script, if cancel { "20" } else { "0.5" });
+    let output = check(
+        tmp.path(),
+        operation,
+        &script,
+        if cancel { "20" } else { "0.5" },
+    );
     assert!(!output.success());
     let expected = if cancel {
         "cancelled"
@@ -94,10 +99,12 @@ wait
 
 #[test]
 fn cancellation_stops_the_whole_group() {
-    check_group_cleanup(true);
+    check_group_cleanup("relay", true);
+    check_group_cleanup("licenses", true);
 }
 
 #[test]
 fn fractional_timeout_stops_the_whole_group() {
-    check_group_cleanup(false);
+    check_group_cleanup("relay", false);
+    check_group_cleanup("licenses", false);
 }

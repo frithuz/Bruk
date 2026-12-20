@@ -33,7 +33,7 @@ pub fn listen_for_cancellation() -> Result<()> {
     Ok(())
 }
 
-fn cancelled() -> bool {
+pub fn cancelled() -> bool {
     CANCELLED.load(Ordering::Relaxed)
 }
 

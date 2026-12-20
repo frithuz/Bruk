@@ -349,7 +349,7 @@ jobs:
         run: |
           mkdir -p dist
           sbom="Bruk-${RELEASE_TAG}-macos-arm64.cdx.json"
-          BRUK_RELEASE_SBOM="dist/$sbom" python3 scripts/check-license-notices.py "$BRUK_RELEASE_EXE"
+          BRUK_RELEASE_SBOM="dist/$sbom" bash scripts/bundle.sh licenses "$BRUK_RELEASE_EXE"
           (cd dist && shasum -a 256 "$sbom" > "${sbom}.sha256")
 
       - name: Show sccache stats
