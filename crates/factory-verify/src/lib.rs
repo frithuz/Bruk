@@ -1,6 +1,9 @@
 //! Offline verification of version 1 artifact packages. Every export entry is
 //! untrusted data. A reference must come from separately authenticated evidence.
 
+mod command;
+pub use command::{run, run_if_asked};
+
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,

@@ -1443,6 +1443,7 @@ dependencies = [
  "factory-ui-projects",
  "factory-ui-workflows",
  "factory-updater",
+ "factory-verify",
  "factory-workflow-runtime",
  "factory-workflows",
  "futures",
@@ -1539,7 +1540,9 @@ name = "factory-desktop"
 version = "0.0.0"
 dependencies = [
  "factory-app",
+ "factory-types",
  "nsh-platform-macos",
+ "tempfile",
 ]
 
 [[package]]
@@ -2112,6 +2115,7 @@ dependencies = [
 name = "factory-verify"
 version = "0.0.0"
 dependencies = [
+ "factory-types",
  "hex",
  "rustix",
  "serde",

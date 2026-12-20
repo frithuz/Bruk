@@ -43,6 +43,7 @@ factory-ui-preferences.workspace = true
 factory-ui-projects.workspace = true
 factory-ui-workflows.workspace = true
 factory-updater.workspace = true
+factory-verify.workspace = true
 factory-workflow-runtime.workspace = true
 factory-workflows.workspace = true
 nsh-base.workspace = true

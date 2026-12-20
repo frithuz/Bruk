@@ -8,6 +8,11 @@ description = "Offline verification of Bruk artifact exports"
 [lib]
 doctest = false
 
+[[bin]]
+name = "bruk-verify"
+path = "src/main.rs"
+test = false
+
 [dependencies]
 hex.workspace = true
 rustix.workspace = true
@@ -17,4 +22,5 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+factory-types.workspace = true
 tempfile.workspace = true

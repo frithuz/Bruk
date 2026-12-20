@@ -7,7 +7,8 @@ use factory_types::Channel;
 static PENDING: Mutex<Option<Launch>> = Mutex::new(None);
 
 pub fn helpers(version: fn() -> String) {
-    if let Some(code) = factory_mcp::run_if_asked(version)
+    if let Some(code) = factory_verify::run_if_asked()
+        .or_else(|| factory_mcp::run_if_asked(version))
         .or_else(factory_licenses::run_if_asked)
         .or_else(factory_modules::McpRelay::run_if_asked)
     {

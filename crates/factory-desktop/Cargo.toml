@@ -19,3 +19,7 @@ factory-app.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos.workspace = true
+
+[dev-dependencies]
+factory-types.workspace = true
+tempfile.workspace = true
