@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Offline stand-in for the release helper's gh api calls. Use the test suite's
+# pinned jq to evaluate gh's built-in filter once per page (one array per page).
+set -euo pipefail
+: "${GH_FIXTURE:?}"
+[[ "${GH_TOKEN:-}" == test-token && $1 == api && $3 == --paginate && $4 == --jq && $# == 5 ]]
+echo "$2" >> "$GH_FIXTURE/requests"
+case "$2" in
+  'repos/frithuz/Bruk/releases?per_page=100') pages=releases ;;
+  'repos/frithuz/Bruk/releases/10/assets?per_page=100') pages=assets ;;
+  *) echo "unexpected request $2" >&2; exit 1 ;;
+esac
+"$TEST_JQ" -r "$5" "$GH_FIXTURE/$pages"
+if [[ "${FAIL_PAGE:-}" == "$pages" ]]; then
+  echo 'gh: page failed (HTTP 401)' >&2
+  exit 1
+fi
