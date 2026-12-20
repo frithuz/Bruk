@@ -1790,6 +1790,7 @@ dependencies = [
  "factory-module-protocol",
  "factory-module-sdk",
  "factory-secrets",
+ "factory-test-peer",
  "factory-test-support",
  "factory-types",
  "hex",

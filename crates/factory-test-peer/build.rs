@@ -13,7 +13,20 @@ use mode::Peer;
 
 fn main() -> Result<()> {
     let exe = env::current_exe()?;
-    for mode in [Peer::Notes, Peer::Approval] {
+    for mode in [
+        Peer::Notes,
+        Peer::Approval,
+        Peer::Handshake,
+        Peer::EarlySettings,
+        Peer::ErrorHello,
+        Peer::MalformedHello,
+        Peer::SilentHello,
+        Peer::SilentShutdown,
+        Peer::HungCall,
+        Peer::CancelCall,
+        Peer::Lifecycle,
+        Peer::Export,
+    ] {
         if exe.file_name().is_some_and(|name| name == mode.name()) {
             return peer::run(mode);
         }

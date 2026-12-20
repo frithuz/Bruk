@@ -1,8 +1,10 @@
 #![cfg(unix)]
 
+#[path = "support/native.rs"]
+mod support;
+
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{Arc, mpsc},
     thread,
@@ -18,11 +20,11 @@ use factory_modules::{
     offline_builtin_modules,
     packages::Package,
 };
+use factory_test_peer::Peer;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 
 const NOTES: &str = "acme.notes";
-const EXAMPLE: &str = "../../protocol/1.0/examples/acme.notes";
 const LIMIT: Duration = Duration::from_secs(5);
 const FIRST_RETRY: RestartStatus = RestartStatus::Scheduled {
     attempt: 1,
@@ -31,45 +33,6 @@ const FIRST_RETRY: RestartStatus = RestartStatus::Scheduled {
 
 // The second version adds a definition. Its settings request can be held open
 // to test the busy check independently of process startup and shutdown.
-const PEER: &str = r#"#!/usr/bin/env python3
-import json, sys, time
-from pathlib import Path
-
-root = Path(__file__).parent
-with (root / "started").open("a") as starts:
-    print("start", file=starts)
-hello = json.loads((root / "module.json").read_text())
-del hello["entrypoint"]
-for line in sys.stdin:
-    req = json.loads(line)
-    method = req["method"]
-    if method == "module.hello":
-        if (root / "mismatch").exists():
-            hello["manifest"]["version"] = "unreviewed"
-        result = hello
-    elif method == "module.init":
-        result = json.loads((root / "handlers.json").read_text())
-    elif method == "settings.settings_schema":
-        (root / "reading").touch()
-        while (root / "hold").exists():
-            time.sleep(0.01)
-        result = {"sections": [{"id": "updated", "title": "Updated notes"}]}
-    elif method == "settings.invoke_setting_action":
-        # The write succeeded, but the caller never received its reply.
-        with (root / "effects").open("a") as effects:
-            print(req["params"]["action_id"], file=effects)
-        sys.exit(23)
-    elif method == "module.shutdown":
-        if root.exists():
-            (root / "stopped").touch()
-        result = None
-    else:
-        sys.exit(1)
-    print(json.dumps(dict(jsonrpc="2.0", id=req["id"], result=result)), flush=True)
-    if method == "module.shutdown":
-        break
-"#;
-
 fn fixture(id: &str, extra_handler: bool) -> TempDir {
     let source = tempdir().unwrap();
     let dir = source.path();
@@ -78,16 +41,14 @@ fn fixture(id: &str, extra_handler: bool) -> TempDir {
         "../../../protocol/1.0/examples/acme.notes/module.json"
     ))
     .unwrap();
-    file["entrypoint"] = json!("peer");
+    file["entrypoint"] = json!(Peer::Lifecycle.name());
     file["manifest"]["id"] = json!(id);
     file["manifest"]["version"] = json!("2.0.0");
     file["manifest"]["contributions"]["definitions"] = json!(bundle.manifest());
     let handlers = json!({"settings_pane": true, "definitions": bundle, "commands": extra_handler});
     fs::write(dir.join("module.json"), file.to_string()).unwrap();
     fs::write(dir.join("handlers.json"), handlers.to_string()).unwrap();
-    let executable = dir.join("peer");
-    fs::write(&executable, PEER).unwrap();
-    fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+    Peer::Lifecycle.install(dir).unwrap();
     source
 }
 
@@ -151,7 +112,7 @@ fn off_and_failed_packages_expose_only_static_metadata_alongside_working_modules
     let sources = host.issue_sources();
     let definitions = host.definitions();
     assert!(!sources.is_empty());
-    let notes = install(&host, Path::new(EXAMPLE));
+    let notes = install(&host, support::notes().path());
     let bad = install(&host, fixture("acme.broken", true).path());
     fs::create_dir(root.path().join("external/acme.invalid")).unwrap();
     rescan(&host, 0);
@@ -198,7 +159,7 @@ fn off_and_failed_packages_expose_only_static_metadata_alongside_working_modules
 fn disable_reenable_update_and_remove_retire_the_old_session_and_its_contributions() {
     let root = tempdir().unwrap();
     let host = empty_host(&root);
-    let notes = install(&host, Path::new(EXAMPLE));
+    let notes = install(&host, support::notes().path());
     let id = notes.id();
     approve(&host, &notes);
     rescan(&host, 1);
@@ -303,7 +264,7 @@ fn a_pending_settings_request_keeps_the_module_busy_without_blocking_registry_re
     assert!(host.module_info(NOTES).unwrap().enabled);
     assert!(host.set_package_enabled(id, false).is_err());
     assert!(
-        host.replace_package(id, Path::new(EXAMPLE), &CancelToken::new())
+        host.replace_package(id, support::notes().path(), &CancelToken::new())
             .is_err()
     );
     assert!(host.uninstall_package(id).is_err());
@@ -340,14 +301,14 @@ fn replacing_the_host_and_quitting_stop_their_respective_sessions() {
     let first = tempdir().unwrap();
     let second = tempdir().unwrap();
     let host = empty_host(&first);
-    let notes = install(&host, Path::new(EXAMPLE));
+    let notes = install(&host, support::notes().path());
     approve(&host, &notes);
     rescan(&host, 1);
     let old = session(&host);
     let slot = ModuleHostSlot::running(host.clone());
     let start = slot.begin_start();
     let next = empty_host(&second);
-    let other = install(&next, Path::new(EXAMPLE));
+    let other = install(&next, support::notes().path());
     rescan(&next, 0);
     assert!(!status(&next, NOTES).running);
     slot.started(start, next.clone());
@@ -509,6 +470,7 @@ mod recovery {
         let pending = crash(&host, &changes, NOTES);
         assert_eq!(pending.restart, Some(FIRST_RETRY));
         assert!(old.peer().is_closed());
+        support::assert_reaped(&notes);
         assert_eq!(host.definitions().len(), 1);
         assert_eq!(&host.definitions()[0].0.id, good.id());
         assert!(host.module_settings_schema("acme.good").is_ok());
@@ -868,43 +830,9 @@ fn invalid_ack_and_silent_export_never_claim_success_or_block_shutdown() {
         "../../../examples/native-module/relay/module.json"
     ))
     .unwrap();
-    file["entrypoint"] = json!("peer");
+    file["entrypoint"] = json!(Peer::Export.name());
     fs::write(dir.path().join("module.json"), file.to_string()).unwrap();
-    let script = dir.path().join("peer");
-    fs::write(
-        &script,
-        r#"#!/usr/bin/env python3
-import json,sys
-from pathlib import Path
-root=Path(__file__).parent
-hello=json.loads((root/"module.json").read_text())
-del hello["entrypoint"]
-for line in sys.stdin:
-    req=json.loads(line)
-    method=req["method"]
-    if method=="module.hello":
-        result=hello
-    elif method=="module.init":
-        result=hello["manifest"]["contributions"]
-    elif method=="telemetry.destination":
-        result={"endpoint":"http://127.0.0.1:1/records","project":"fixture"}
-    elif method=="telemetry.export":
-        if (root/"seen").exists():
-            (root/"silent").touch()
-            continue
-        (root/"seen").touch()
-        result={"status":"delivered","unexpected":"invalid"}
-    elif method=="$/cancelRequest":
-        continue
-    else:
-        result=None
-    print(json.dumps(dict(jsonrpc="2.0",id=req["id"],result=result)),flush=True)
-    if method=="module.shutdown":
-        break
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    Peer::Export.install(dir.path()).unwrap();
     let relay = install(&host, dir.path());
     approve(&host, &relay);
     rescan(&host, 1);
@@ -930,12 +858,24 @@ for line in sys.stdin:
         .start(Operation::Run)
         .finish(Outcome::Success);
     wait(&|| host.telemetry.health(ID).is_some_and(|s| s.dropped == 1));
-    assert!(host.telemetry.health(ID).unwrap().last_success_ns.is_none());
+    let health = host.telemetry.health(ID).unwrap();
+    assert!(health.last_success_ns.is_none());
+    assert_eq!(
+        health.error,
+        Some("Delivery rejected. Check the destination and signal.")
+    );
     host.telemetry
         .start(Operation::Chat)
         .finish(Outcome::Success);
     wait(&|| relay.directory.join("silent").exists());
+    assert!(host.telemetry.health(ID).unwrap().last_success_ns.is_none());
     let start = Instant::now();
     host.shutdown();
     assert!(start.elapsed() < Duration::from_secs(3));
+    let calls = fs::read_to_string(relay.directory.join("calls")).unwrap();
+    assert_eq!(
+        calls.lines().filter(|m| *m == "telemetry.export").count(),
+        2
+    );
+    support::assert_reaped(&relay);
 }

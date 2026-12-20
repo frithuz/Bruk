@@ -1,4 +1,5 @@
 //! Line-framed JSON-RPC on the installed test peer's real stdio streams.
+mod native;
 mod notes;
 
 use std::{
@@ -19,6 +20,16 @@ pub fn run(mode: Peer) -> Result<()> {
     };
     match mode {
         Peer::Notes | Peer::Approval => notes::run(&mut rpc, mode),
+        Peer::Lifecycle => native::lifecycle(&mut rpc),
+        Peer::Export => native::export(&mut rpc),
+        Peer::Handshake
+        | Peer::EarlySettings
+        | Peer::ErrorHello
+        | Peer::MalformedHello
+        | Peer::SilentHello
+        | Peer::SilentShutdown
+        | Peer::HungCall
+        | Peer::CancelCall => native::handshake(&mut rpc, mode),
     }
 }
 
@@ -69,6 +80,10 @@ impl Rpc {
 
     fn request(&mut self, id: u64, method: &str, params: Value) -> Result<()> {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+    }
+
+    fn respond(&mut self, request: &Value, result: Value) -> Result<()> {
+        self.send(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
     }
 
     fn call(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {

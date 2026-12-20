@@ -1,9 +1,10 @@
 #![cfg(unix)]
 
+#[path = "support/native.rs"]
+mod support;
+
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
-    path::Path,
     process::Command,
     sync::{Arc, mpsc},
     thread,
@@ -17,60 +18,18 @@ use factory_modules::{
     native::{NativeModule, RestartStatus},
     packages::Package,
 };
+use factory_test_peer::Peer;
 use serde_json::{Value, json};
+use support::{assert_reaped, wait_for};
 use tempfile::tempdir;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
-// Record progress in the temporary package, independently of the RPC connection.
-// The peer can stall or disagree with the static declaration at specific stages.
-const PEER: &str = r#"#!/usr/bin/env python3
-import json, os, sys, time
-from pathlib import Path
-root = Path(__file__).parent
-with (root / "pids").open("a") as f:
-    print(os.getpid(), file=f)
-
-def receive(method):
-    req = json.loads(input())
-    assert req["method"] == method
-    (root / method).touch()
-    return req
-
-def respond(req, result):
-    print(json.dumps(dict(jsonrpc="2.0", id=req["id"], result=result)), flush=True)
-
-hello = json.loads((root / "module.json").read_text())
-del hello["entrypoint"]
-manifest = hello["manifest"]
-request = receive("module.hello")
-# before hello reply
-respond(request, hello)
-request = receive("module.init")
-params = request["params"]
-assert params["protocol"] == {"major": 1, "minor": 0}
-assert params["features"] == ["operation.verify"]
-assert params["api_version"] == manifest["api_version"]
-assert params["host"]["app_version"]
-respond(request, {"settings_pane": True})
-if (root / "hang").exists():
-    receive("settings.settings_schema")
-    time.sleep(30)
-request = receive("module.shutdown")
-# before shutdown reply
-respond(request, None)
-"#;
-
-fn install(host: &ModuleHost, hello: &str, shutdown: &str) -> Package {
+fn install(host: &ModuleHost, mode: Peer) -> Package {
     let source = tempdir().unwrap();
-    let executable = source.path().join("peer");
-    let script = PEER
-        .replace("# before hello reply", hello)
-        .replace("# before shutdown reply", shutdown);
-    fs::write(&executable, script).unwrap();
-    fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+    mode.install(source.path()).unwrap();
     let declaration = json!({
-        "entrypoint": "peer",
+        "entrypoint": mode.name(),
         "protocol": {"major": 1, "minor": 3},
         "features": ["future", "operation.verify"],
         "required_features": ["operation.verify"],
@@ -97,33 +56,6 @@ fn launch(host: &Arc<ModuleHost>, package: &Package) -> Result<Arc<NativeModule>
         .unwrap()
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the OS exposes neither a channel for peer marker files nor a signal for completed reaping"
-)]
-fn wait_for(event: &str, observed: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !observed() {
-        assert!(Instant::now() < deadline, "timed out waiting for {event}");
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn assert_reaped(package: &Package) {
-    let pids = fs::read_to_string(package.directory.join("pids")).unwrap();
-    let pid = pids.trim().parse::<u32>().expect("exactly one launch");
-    // The supervisor reserves the PID until the process group's kill grace expires.
-    wait_for(&format!("process {pid} to be reaped"), || {
-        !Command::new("/bin/kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .output()
-            .unwrap()
-            .status
-            .success()
-    });
-}
-
 #[test]
 fn launch_rechecks_approval_enabled_state_and_static_metadata_before_spawning() {
     let root = tempdir().unwrap();
@@ -131,7 +63,7 @@ fn launch_rechecks_approval_enabled_state_and_static_metadata_before_spawning() 
         ModuleHostConfig::new(root.path()),
         vec![],
     ));
-    let package = install(&host, "", "");
+    let package = install(&host, Peer::Handshake);
     assert!(launch(&host, &package).err().unwrap().contains("approve"));
     approve(&host, &package);
     host.set_package_enabled(package.id(), false).unwrap();
@@ -161,33 +93,32 @@ fn launch_rechecks_approval_enabled_state_and_static_metadata_before_spawning() 
 
 #[test]
 fn incompatible_or_unreviewed_live_declarations_are_reaped_before_init() {
-    for (change, reason) in [
+    for (change, value, reason) in [
+        ("/protocol/major", json!(2), "protocol"),
+        ("/manifest/api_version/major", json!(2), "API"),
+        ("/required_features", json!(["future"]), "feature"),
+        ("/manifest/id", json!("test.other"), "declaration"),
+        ("/manifest/version", json!("2.0"), "declaration"),
         (
-            r#"
-print(json.dumps(dict(jsonrpc="2.0", id=request["id"],
-                     error=dict(code=-32603, message="secret-value"))), flush=True)
-time.sleep(30)
-"#,
-            "module.hello",
-        ),
-        ("hello['protocol']['major'] = 2", "protocol"),
-        ("manifest['api_version']['major'] = 2", "API"),
-        ("hello['required_features'] = ['future']", "feature"),
-        ("manifest['id'] = 'test.other'", "declaration"),
-        ("manifest['version'] = '2.0'", "declaration"),
-        (
-            "manifest['capabilities'] = [{'kind':'storage'}]",
+            "/manifest/capabilities",
+            json!([{"kind":"storage"}]),
             "declaration",
         ),
-        ("manifest['contributions'] = {}", "declaration"),
-        ("hello['features'].remove('future')", "declaration"),
+        ("/manifest/contributions", json!({}), "declaration"),
+        ("/features", json!(["operation.verify"]), "declaration"),
     ] {
         let root = tempdir().unwrap();
         let host = Arc::new(ModuleHost::start(
             ModuleHostConfig::new(root.path()),
             vec![],
         ));
-        let package = install(&host, change, "");
+        let package = install(&host, Peer::Handshake);
+        let mut live: Value =
+            serde_json::from_slice(&fs::read(package.directory.join("module.json")).unwrap())
+                .unwrap();
+        live.as_object_mut().unwrap().remove("entrypoint");
+        *live.pointer_mut(change).unwrap() = value;
+        fs::write(package.directory.join("live.json"), live.to_string()).unwrap();
         approve(&host, &package);
         let err = launch(&host, &package).err().unwrap();
         assert!(err.contains(reason), "{change}: {err}");
@@ -198,18 +129,39 @@ time.sleep(30)
 }
 
 #[test]
-fn the_example_serves_calls_while_another_startup_is_silent() {
+fn error_and_malformed_hello_replies_are_sanitized_and_reaped() {
+    for (mode, reason) in [
+        (Peer::ErrorHello, "Native module request failed"),
+        (Peer::MalformedHello, "Invalid native module protocol frame"),
+    ] {
+        let root = tempdir().unwrap();
+        let host = Arc::new(ModuleHost::start(
+            ModuleHostConfig::new(root.path()),
+            vec![],
+        ));
+        let package = install(&host, mode);
+        approve(&host, &package);
+        let err = launch(&host, &package).err().unwrap();
+        assert!(
+            err.contains("module.hello") && err.contains(reason),
+            "{mode:?}: {err}"
+        );
+        assert!(!err.contains("secret-value"));
+        assert!(!package.directory.join("module.init").exists());
+        assert_reaped(&package);
+    }
+}
+
+#[test]
+fn notes_serves_calls_while_another_startup_is_silent() {
     let root = tempdir().unwrap();
     let host = Arc::new(ModuleHost::start(
         ModuleHostConfig::new(root.path()),
         vec![],
     ));
-    let silent = install(&host, "time.sleep(30)", "");
+    let silent = install(&host, Peer::SilentHello);
     let example = host
-        .install_package(
-            Path::new("../../protocol/1.0/examples/acme.notes"),
-            &CancelToken::new(),
-        )
+        .install_package(support::notes().path(), &CancelToken::new())
         .unwrap();
     approve(&host, &silent);
     approve(&host, &example);
@@ -268,22 +220,16 @@ fn simultaneous_starts_share_one_peer_with_no_credentials_or_early_access() {
         ModuleHostConfig::new(root.path()),
         vec![],
     ));
-    let package = install(
-        &host,
-        r#"
-assert not {"GH_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN", "SESSION_SECRET", "BRUK_NATIVE_TEST_CHILD"} & os.environ.keys()
-print(json.dumps(dict(jsonrpc="2.0", id=1, method="host.settings.load",
-                     params={"scope":{"scope":"global"}})), flush=True)
-reply = json.loads(input())
-assert reply["id"] == 1 and reply["error"]["code"] == -32005
-"#,
-        "",
-    );
+    let package = install(&host, Peer::EarlySettings);
     approve(&host, &package);
     let pending = host.start_native(package.id().clone());
     let module = launch(&host, &package).unwrap();
     let same = pending.recv_timeout(LIMIT).unwrap().unwrap();
     assert!(Arc::ptr_eq(&same, &module));
+    assert_eq!(
+        fs::read_to_string(package.directory.join("callbacks")).unwrap(),
+        "host.settings.load -32005\n"
+    );
     host.stop_native(package.id());
     assert!(module.peer().is_closed());
     assert!(package.directory.join("module.shutdown").exists());
@@ -294,18 +240,52 @@ assert reply["id"] == 1 and reply["error"]["code"] == -32005
 }
 
 #[test]
+fn cancellation_reaches_the_pending_call_without_timing_out_the_peer() {
+    let root = tempdir().unwrap();
+    let host = Arc::new(ModuleHost::start(
+        ModuleHostConfig::new(root.path()),
+        vec![],
+    ));
+    let package = install(&host, Peer::CancelCall);
+    approve(&host, &package);
+    let module = launch(&host, &package).unwrap();
+    let cancel = CancelToken::new();
+    let call = module.clone();
+    let stop = cancel.clone();
+    let pending = thread::spawn(move || {
+        call.peer()
+            .call("settings.settings_schema", json!({}), &stop, LIMIT)
+    });
+    wait_for("settings request", || {
+        package.directory.join("settings.settings_schema").exists()
+    });
+    cancel.cancel();
+    assert_eq!(pending.join().unwrap(), Err(RpcError::cancelled()));
+    wait_for("matching cancellation", || {
+        fs::read_to_string(package.directory.join("callbacks"))
+            .is_ok_and(|s| s == "$/cancelRequest\n")
+    });
+    assert!(!module.peer().is_closed());
+    assert!(!module.peer().timed_out());
+    host.shutdown();
+    assert!(package.directory.join("module.shutdown").exists());
+    assert_reaped(&package);
+}
+
+#[test]
 fn shutdown_reaps_a_peer_that_ignores_the_request() {
     let root = tempdir().unwrap();
     let host = Arc::new(ModuleHost::start(
         ModuleHostConfig::new(root.path()),
         vec![],
     ));
-    let package = install(&host, "", "time.sleep(30)");
+    let package = install(&host, Peer::SilentShutdown);
     approve(&host, &package);
     let module = launch(&host, &package).unwrap();
     let started = Instant::now();
     host.shutdown();
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // An immediate process exit would also pass an upper bound alone.
+    assert!((Duration::from_millis(500)..Duration::from_secs(2)).contains(&started.elapsed()));
     assert!(module.peer().is_closed());
     assert!(package.directory.join("module.shutdown").exists());
     assert_reaped(&package);
@@ -318,8 +298,7 @@ fn a_hung_peer_fails_other_pending_calls_and_is_reaped_before_recovery() {
         ModuleHostConfig::new(root.path()),
         vec![],
     ));
-    let package = install(&host, "", "");
-    fs::write(package.directory.join("hang"), []).unwrap();
+    let package = install(&host, Peer::HungCall);
     approve(&host, &package);
     let (changed, changes) = mpsc::channel();
     host.rescan_native(move || {
