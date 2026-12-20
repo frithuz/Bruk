@@ -1,6 +1,6 @@
 {
   "private": true,
-  "packageManager": "pnpm@12.29.0",
+  "packageManager": "pnpm@12.30.1",
   "devEngines": {
     "runtime": {
       "name": "node",
@@ -29,6 +29,9 @@
     "fmt": "cargo fmt --all",
     "lint": "cargo clippy --workspace --all-targets --frozen -- -D warnings",
     "lint:fix": "bash scripts/lint-fix.sh",
+    "repo:fmt:check": "pnpm -C scripts fmt:check",
+    "repo:lint:licenses": "pnpm -C scripts lint:licenses",
+    "repo:lint:nsh": "pnpm -C scripts lint:nsh",
     "lint:protocol": "node scripts/check-module-protocol.mjs",
     "lint:modules": "bash scripts/check-module-boundaries.sh",
     "zizmor": "zizmor --strict-collection --persona=auditor -- .",

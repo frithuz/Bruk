@@ -91,8 +91,61 @@ tasks:
   lint: *cargo
   lint:core: *cargo
   lint:fix: *cargo
-  lint:modules: *cargo
   lint:licenses: { dependsOn: [^lint:licenses], concurrencyGroup: cargo }
+
+  # These checks read files across packages. Run them from the root so
+  # their cache keys cover those files. pnpm 12 also evaluates inputs for
+  # missing scripts at the root, where +../ globs would leave the workspace.
+  repo:fmt:check:
+    concurrencyGroup: cargo
+    inputs:
+      - scripts/package.json
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/config.toml
+      - rust-toolchain.toml
+      - crates/*/Cargo.toml
+      - crates/**/*.rs
+      - rustfmt.toml
+      - .rustfmt.toml
+      - crates/**/rustfmt.toml
+      - crates/**/.rustfmt.toml
+    env: [RUSTFMT, RUSTUP_TOOLCHAIN]
+    outputs: []
+  lint:modules:
+    concurrencyGroup: cargo
+    inputs:
+      - scripts/check-module-boundaries.sh
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/config.toml
+      - rust-toolchain.toml
+      - crates/*/Cargo.toml
+    outputs: []
+  repo:lint:nsh:
+    inputs:
+      - scripts/package.json
+      - scripts/nsh-cli.sh
+      - scripts/channel.sh
+      - package.json
+      - Cargo.lock
+      - build-channel
+      - channels.json
+      - nsh.json
+    outputs: []
+  repo:lint:licenses:
+    concurrencyGroup: cargo
+    inputs:
+      - scripts/package.json
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/config.toml
+      - rust-toolchain.toml
+      - crates/*/Cargo.toml
+      - deny.toml
+      - crates/**/*LICENSE*
+      - crates/**/COPYING*
+    outputs: []
   # This offline validator reads only the checker, schemas and fixtures.
   lint:protocol:
     inputs:
@@ -144,13 +197,13 @@ tasks:
 # Each task name runs in every selected package that implements it.
 pipelines:
   default:
-    - fmt:check
+    - repo:fmt:check
     - lint
     - lint:modules
     - lint:protocol
     - lint:commits
-    - lint:nsh
-    - lint:licenses
+    - repo:lint:nsh
+    - repo:lint:licenses
     # The workspace test below already includes the Rust script tests.
     - test:scripts:bats
     - test
@@ -163,11 +216,11 @@ pipelines:
   # CI supplies a revision range to lint:commits and limits the GitHub
   # token to lint:workflows. Both run separately from these shared checks.
   lint-checks:
-    - fmt:check
+    - repo:fmt:check
     - lint:modules
     - lint:protocol
-    - lint:nsh
-    - lint:licenses
+    - repo:lint:nsh
+    - repo:lint:licenses
   lint-linux:
     - lint:core
     - test:licenses

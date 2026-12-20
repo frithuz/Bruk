@@ -149,8 +149,10 @@ has the build, so the SDK checks can share one set of executables.
 so a change inside any of them triggers the repository checks. Keep that list in sync
 when adding a package. Cargo tracks the Rust dependencies separately. CI uses `--full`
 to cover every package even on an unchanged checkout. Use `--dry-run` to inspect the plan
-without installing or running it. Only the offline protocol check caches its result.
-pnpm marks pipelines experimental.
+without installing or running it. The five checks in `lint-checks` cache successful results
+across pipelines. They run from the root so their inputs can include files from every
+package. Keep those inputs in sync with the files each check reads. Use `--no-cache`
+to run every selected check again. pnpm marks pipelines experimental.
 
 Tasks that invoke Cargo share one slot across worktrees using the same pnpm state
 directory. Include new Cargo tasks in the `cargo` group, even when a test script starts

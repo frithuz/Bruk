@@ -30,6 +30,44 @@ plan() {
   done
 }
 
+# pnpm replays logs on cache hits. Record actual script invocations outside the checkout.
+expect_lint_runs() {
+  : > "$LINT_CALLS"
+  pnpm pipeline lint-checks --full --offline --ignore-scripts --workspace-concurrency 1
+  diff -u <(for task in "$@"; do echo "$task"; done | LC_ALL=C sort) \
+          <(LC_ALL=C sort "$LINT_CALLS")
+}
+
+@test "lint checks reuse results until their workspace inputs change" {
+  local root="$PWD"
+  setup_test_repo
+  export LINT_CALLS="$BATS_TEST_TMPDIR/calls"
+  cp "$root"/{pnpm-workspace.yaml,.gitignore} .
+  mkdir -p crates/example/src scripts
+  cp "$root/scripts/package.json" scripts/
+  jq '{private, packageManager, scripts} |
+    .scripts |= with_entries(.value = "echo \(.key) >> \"$LINT_CALLS\"")' "$root/package.json" > package.json
+  # Cargo.toml is only a cache input in this fixture.
+  pnpm config delete --location=project cargo
+  pnpm install --lockfile-only --no-frozen-lockfile --offline --ignore-scripts
+  git add .
+  test_commit fixture
+
+  expect_lint_runs lint:modules lint:protocol repo:fmt:check repo:lint:licenses repo:lint:nsh
+  touch README.md
+  expect_lint_runs
+  touch crates/example/src/lib.rs
+  expect_lint_runs repo:fmt:check
+  touch crates/example/Cargo.toml
+  expect_lint_runs repo:fmt:check lint:modules repo:lint:licenses
+  touch deny.toml
+  expect_lint_runs repo:lint:licenses
+  touch channels.json
+  expect_lint_runs repo:lint:nsh
+  touch scripts/check-module-protocol.mjs
+  expect_lint_runs lint:protocol
+}
+
 @test "the default pipeline includes the root and builds both help servers" {
   plan default --full | jq -e '
     def task($name): .[] | select(.script == $name);
