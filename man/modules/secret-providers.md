@@ -16,8 +16,8 @@ independently of Bruk.
 
 ```sh
 out=$(mktemp -d)
-python3 examples/native-module/package.py --example vault "$out"
-node scripts/module-conformance.mjs "$out/acme.vault" \
+pnpm module:package --example vault "$out"
+pnpm module:check "$out/acme.vault" \
   --scenario examples/native-module/vault/scenario.json
 ```
 

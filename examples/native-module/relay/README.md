@@ -8,8 +8,8 @@ requires no credentials. Use a test profile and synthetic data.
 From the checkout root with the workspace dependencies installed, run
 
 ```sh
-python3 examples/native-module/package.py --example relay target/relay-demo
-node scripts/module-conformance.mjs target/relay-demo/acme.relay --scenario examples/native-module/relay/scenario.json
+pnpm module:package --example relay target/relay-demo
+pnpm module:check target/relay-demo/acme.relay --scenario examples/native-module/relay/scenario.json
 python3 examples/native-module/relay/receive.py
 ```
 

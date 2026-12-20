@@ -6,19 +6,23 @@ profile's preferences. No account, network service or project is needed.
 
 ## Build and check the package
 
-Start in a Bruk checkout with Rust, Python 3 and the checkout's JavaScript dependencies installed.
-Use a fresh output directory. The [packaging script](../../examples/native-module/package.py)
-runs `cargo build --locked --example greeting` in the example's own Cargo workspace.
+Start in a Bruk checkout after running `pnpm install`. Choose a fresh output directory.
+The packaging command builds Greeting in the example's own Cargo workspace using its
+locked dependencies.
 
 ```sh
 out="$(mktemp -d)"
-python3 examples/native-module/package.py "$out"
+pnpm module:package "$out"
 pnpm module:check "$out/acme.greeting" --scenario examples/native-module/greeting/scenario.json
 ```
 
-The script prints the folder and ZIP paths and refuses to replace either. The
-[scenario](../../examples/native-module/greeting/scenario.json) calls the command twice. It
-answers the settings request with an empty map and then with a saved name. Look for
+The command prints the folder and ZIP paths and refuses to replace either. To package
+another example, add `--example relay`, `--example archive`, `--example themes` or
+`--example vault`.
+
+The [Greeting scenario](../../examples/native-module/greeting/scenario.json) calls
+**Show greeting** twice. It answers the settings request with an empty map and
+then with a saved name. Look for
 `PASS contribution scenario`. See [Testing](testing.md#check-a-standalone-program) to run
 your own checks.
 

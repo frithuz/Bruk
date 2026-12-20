@@ -24,6 +24,7 @@
     "lint": "cargo clippy --workspace --all-targets -- -D warnings",
     "lint:fix": "bash scripts/lint-fix.sh",
     "lint:modules": "bash scripts/check-module-boundaries.sh",
+    "module:package": "cargo run --quiet --offline --locked -p factory-test-support --bin module-package --",
     "module:check": "node scripts/module-conformance.mjs",
     "lint:protocol": "node scripts/check-module-protocol.mjs",
     "lint:commits": "bash scripts/lint-commit-trailers.sh",

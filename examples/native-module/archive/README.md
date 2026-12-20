@@ -12,7 +12,7 @@ From the checkout root with Rust, Python 3.9+, Node and workspace dependencies
 installed, choose a fresh output directory and run
 
 ```sh
-python3 examples/native-module/package.py --example archive target/archive-demo
+pnpm module:package --example archive target/archive-demo
 python3 examples/native-module/archive/check.py target/archive-demo/acme.archive
 python3 examples/native-module/archive/receive.py --port 4320
 ```

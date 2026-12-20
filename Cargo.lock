@@ -1952,11 +1952,13 @@ dependencies = [
  "factory-module-api",
  "factory-module-protocol",
  "factory-types",
+ "flate2",
  "httparse",
  "libc",
  "serde_json",
  "socket2",
  "tempfile",
+ "zip",
 ]
 
 [[package]]

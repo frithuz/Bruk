@@ -92,7 +92,7 @@ From the checkout, build and check a copy in a fresh directory.
 
 ```sh
 output=$(mktemp -d)
-python3 examples/native-module/package.py "$output" --example themes
+pnpm module:package "$output" --example themes
 pnpm module:check "$output/acme.themes"
 ```
 

@@ -15,7 +15,7 @@ installed. Use a fresh output folder.
 
 ```sh
 out="$(mktemp -d)"
-python3 examples/native-module/package.py --example relay "$out"
+pnpm module:package --example relay "$out"
 pnpm module:check "$out/acme.relay" --scenario examples/native-module/relay/scenario.json
 python3 examples/native-module/relay/receive.py
 ```
