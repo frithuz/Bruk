@@ -1,4 +1,4 @@
--- Input tables and wire keys are in run.py. Logs and spans are already
+-- Input tables and wire keys are in load.sql. Logs and spans are already
 -- unique on (run_id, event_id) and (trace_id, span_id), respectively.
 CREATE VIEW delivery AS
 SELECT * FROM logs WHERE name LIKE 'delivery.%' AND workflow_id = 'delivery.two_slices';

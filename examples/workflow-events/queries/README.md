@@ -1,9 +1,11 @@
 # Query workflow events in SQLite
 
-Use these examples at the receiver. [run.py](run.py) reads Collector OTLP JSON Lines
-into a **new in-memory SQLite database**, runs [queries.sql](queries.sql) and prints
-JSON. It needs Python 3.9+ with SQLite 3.30+ and no packages. It has no connection to
-a running Bruk, its database, transcripts, files or audit records.
+Use these examples at the receiver. Copy [run.sh](run.sh), [load.sql](load.sql)
+and [queries.sql](queries.sql) into one directory. The runner needs only Bash and
+the SQLite CLI (`sqlite3` with JSON functions, JSON output and `readfile()`).
+Each invocation loads Collector OTLP JSON Lines into a **new in-memory database**
+and prints a JSON object containing duplicate counts and the requested reports.
+It has no connection to a running Bruk, its database, transcripts or audit records.
 
 ## Reproduce the answers
 
@@ -14,8 +16,8 @@ and check the expected results. Keep the generated JSON Lines to inspect the inp
 sample=$(mktemp -d)
 python3 example.py > "$sample/all.jsonl"
 python3 example.py --logs-only > "$sample/logs.jsonl"
-python3 run.py "$sample/all.jsonl"
-python3 run.py --view costs "$sample/logs.jsonl"
+bash run.sh "$sample/all.jsonl"
+bash run.sh --view costs "$sample/logs.jsonl"
 python3 -B test_queries.py
 ```
 
@@ -50,10 +52,18 @@ a file-free example and these queries against a disposable local Collector.
    Receiver storage, access and deletion policy apply to these files.
 
 ```sh
-python3 run.py logs.jsonl traces.jsonl metrics.jsonl
-python3 run.py --view operations logs.jsonl traces.jsonl
-python3 run.py --view plan_samples logs.jsonl
+bash run.sh logs.jsonl traces.jsonl metrics.jsonl
+bash run.sh --view operations logs.jsonl traces.jsonl
+bash run.sh --view plan_samples logs.jsonl
 ```
+
+Pass one or more readable files. Use `--` before a path
+beginning with a dash. Files and lines are read in argument order, so the first
+copy of a replayed record wins. Run `bash run.sh --help` for the report names.
+The default includes all ten summary reports. Select `operations` or
+`plan_samples` separately to inspect their underlying samples. Keep the inputs
+small enough to fit in memory together. Malformed JSON or an unsupported request
+shape stops the command without printing a partial report.
 
 ### Field map for another backend
 
