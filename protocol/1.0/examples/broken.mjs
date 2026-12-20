@@ -14,11 +14,13 @@ async function run() {
   const { createInterface } = await import("node:readline");
   const secret = "private-test-value";
   console.error(secret);
+  const fault = existsSync("fault") ? readFileSync("fault", "utf8").trim() : "malformed";
+  // Make accidental launch observable even before a host sends its first frame.
+  if (fault === "orphan") writeFileSync("trace", "started");
   const input = createInterface({ input: process.stdin });
   for await (const line of input) {
     const reply = { jsonrpc: "2.0", id: JSON.parse(line).id };
     const send = (fields) => console.log(JSON.stringify({ ...reply, ...fields }));
-    const fault = existsSync("fault") ? readFileSync("fault", "utf8").trim() : "malformed";
     switch (fault) {
       case "malformed":
         console.log("banner " + secret);

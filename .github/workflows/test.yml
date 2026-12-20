@@ -52,10 +52,10 @@ jobs:
         background: true
         run: pnpm test:native-sdk
 
-      - name: Check external modules offline with Python and the Rust SDK
+      - name: Check external modules offline with Node.js and the Rust SDK
         id: module-conformance
         background: true
-        run: python3 scripts/test-module-conformance.py
+        run: pnpm test:module-conformance
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -28,6 +28,11 @@ A failure names the contract or method to check. For example, try
 to see what happens when a program prints a banner on stdout. Keep diagnostics on stderr.
 The checker discards stderr and omits reply contents from its reports.
 
+Run `pnpm test:module-conformance` to compare the standalone Notes and Probe reports
+with their Rust SDK counterparts, check the packaged Greeting example and exercise
+failure handling. To include the [SDK tests](crate.md#standalone-executable) in the same
+offline build, run `pnpm test:native-modules`.
+
 For a [secret provider](secret-providers.md), run the [standalone vault example](../../examples/native-module/vault/README.md).
 Its [scenario](../../examples/native-module/vault/scenario.json) demonstrates a
 read-only store, a writable store and a receipt check by operation ID.

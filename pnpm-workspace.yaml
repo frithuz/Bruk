@@ -62,6 +62,7 @@ tasks:
   test:native-sdk:vault: { dependsOn: [build:native-modules] }
   test:native-sdk:archive: { dependsOn: [build:native-modules] }
   test:native-sdk:delivery: { dependsOn: [build:native-modules] }
+  test:module-conformance:checks: { dependsOn: [build:native-modules] }
 
 # `pnpm pipeline` runs the checks CI runs, these scripts from package.json, all at once, and reports
 # every failure rather than stopping at the first. To pnpm the repository is one project, so it runs
@@ -94,6 +95,15 @@ pipelines:
     - test:native-sdk:vault
     - test:native-sdk:archive
     - test:native-sdk:delivery
+  module-conformance:
+    - test:module-conformance:checks
+  native-modules:
+    - test:native-sdk:host
+    - test:native-sdk:relay
+    - test:native-sdk:vault
+    - test:native-sdk:archive
+    - test:native-sdk:delivery
+    - test:module-conformance:checks
   self-host:
     - test:self-host
   archive:
