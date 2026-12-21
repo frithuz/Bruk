@@ -6,19 +6,6 @@ on:
       timezone: "America/New_York"
   workflow_dispatch:
     inputs:
-      bump:
-        description: "SemVer bump to apply"
-        required: true
-        type: choice
-        default: patch
-        options:
-          - patch
-          - minor
-          - major
-      changelog:
-        description: "Release changelog text for the GitHub Release notes"
-        required: true
-        type: string
       draft:
         description: "Keep as a draft release for review before publishing"
         required: false
@@ -81,90 +68,53 @@ jobs:
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_BUMP: ${{ inputs.bump }}
-          INPUT_CHANGELOG: ${{ inputs.changelog }}
           INPUT_DRAFT: ${{ inputs.draft }}
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            bump="$(printf '%s' "${INPUT_BUMP:-}" | tr -d '[:space:]')"
-            case "$bump" in
-              major|minor|patch) ;;
-              *)
-                echo "error: bump input '${INPUT_BUMP:-}' must be one of: patch, minor, major" >&2
-                exit 1
-                ;;
-            esac
-
-            trimmed_changelog="${INPUT_CHANGELOG:-}"
-            trimmed_changelog="${trimmed_changelog#"${trimmed_changelog%%[![:space:]]*}"}"
-            trimmed_changelog="${trimmed_changelog%"${trimmed_changelog##*[![:space:]]}"}"
-            if [ -z "$trimmed_changelog" ]; then
-              echo "error: changelog input must not be empty" >&2
-              exit 1
-            fi
-
-            release_tag="$(bash scripts/compute-next-tag.sh "$bump" HEAD)"
-            if git rev-parse -q --verify "refs/tags/${release_tag}" >/dev/null 2>&1; then
-              echo "error: git tag '${release_tag}' already exists" >&2
-              exit 1
-            fi
-
-            release_mode="draft"
-            if [ "${INPUT_DRAFT:-true}" = "false" ]; then
-              release_mode="publish-rolling"
-            fi
-
-            echo "Manual release dispatch validated: bump=${bump}, next_tag=${release_tag}, mode=${release_mode}."
-            {
-              echo "should_release=true"
-              echo "bump=${bump}"
-              echo "tag=${release_tag}"
-              echo "release_mode=${release_mode}"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           bump="$(bash scripts/compute-release-bump.sh HEAD)"
           echo "Computed highest-order bump from Version-Bump trailers: ${bump}"
           if [ "$bump" = "none" ]; then
-            echo "No commits with Version-Bump trailers since the last tag; skipping draft release."
+            echo "No commits with Version-Bump trailers since the last tag; skipping release."
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           release_tag="$(bash scripts/compute-next-tag.sh "$bump" HEAD)"
-          release_version="${release_tag#v}"
           if git rev-parse -q --verify "refs/tags/${release_tag}" >/dev/null 2>&1; then
             echo "error: git tag '${release_tag}' already exists" >&2
             exit 1
           fi
 
-          draft_status_file="${RUNNER_TEMP}/draft-status.out"
-          rm -f "$draft_status_file"
-          GH_TOKEN="${RELEASE_TOKEN:-}" \
-            bash scripts/sync-github-release.sh check-draft \
-              --repo "$GH_REPO" \
-              --expected-tag "$release_tag" \
-              --expected-version "$release_version" \
-              --head HEAD \
-              --github-output "$draft_status_file"
+          release_mode=draft
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            draft_status_file="${RUNNER_TEMP}/draft-status.out"
+            rm -f "$draft_status_file"
+            GH_TOKEN="${RELEASE_TOKEN:-}" \
+              bash scripts/sync-github-release.sh check-draft \
+                --repo "$GH_REPO" \
+                --expected-tag "$release_tag" \
+                --expected-version "${release_tag#v}" \
+                --head HEAD \
+                --github-output "$draft_status_file"
 
-          needs_update="$(awk -F= '$1 == "needs_update" { print $2; exit }' "$draft_status_file")"
-          if [ "$needs_update" = "false" ]; then
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          elif [ "$needs_update" != "true" ]; then
-            echo "error: missing draft decision" >&2
-            exit 1
+            needs_update="$(awk -F= '$1 == "needs_update" { print $2; exit }' "$draft_status_file")"
+            if [ "$needs_update" = "false" ]; then
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif [ "$needs_update" != "true" ]; then
+              echo "error: missing draft decision" >&2
+              exit 1
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRAFT" = "false" ]; then
+            release_mode=publish-rolling
           fi
 
           {
             echo "should_release=true"
             echo "bump=${bump}"
             echo "tag=${release_tag}"
-            echo "release_mode=draft"
+            echo "release_mode=${release_mode}"
           } >> "$GITHUB_OUTPUT"
 
   verifier-linux:
@@ -245,56 +195,17 @@ jobs:
       - name: Resolve release version, changelog, and stamp manifests
         id: release
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_BUMP: ${{ inputs.bump }}
-          INPUT_CHANGELOG: ${{ inputs.changelog }}
           PLANNED_BUMP: ${{ needs.check-release.outputs.bump }}
           PLANNED_TAG: ${{ needs.check-release.outputs.tag }}
         run: |
           notes_file="${RUNNER_TEMP}/release-notes.md"
           rm -f "$notes_file"
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            bump="$(printf '%s' "${INPUT_BUMP:-${PLANNED_BUMP:-}}" | tr -d '[:space:]')"
-            case "$bump" in
-              major|minor|patch) ;;
-              *)
-                echo "error: bump input '${bump}' must be one of: patch, minor, major" >&2
-                exit 1
-                ;;
-            esac
-
-            trimmed_changelog="${INPUT_CHANGELOG:-}"
-            trimmed_changelog="${trimmed_changelog//$'\r'/}"
-            trimmed_changelog="${trimmed_changelog#"${trimmed_changelog%%[![:space:]]*}"}"
-            trimmed_changelog="${trimmed_changelog%"${trimmed_changelog##*[![:space:]]}"}"
-            if [ -z "$trimmed_changelog" ]; then
-              echo "error: changelog input must not be empty" >&2
-              exit 1
-            fi
-
-            release_tag="$(bash scripts/compute-next-tag.sh "$bump" HEAD)"
-            if git rev-parse -q --verify "refs/tags/${release_tag}" >/dev/null 2>&1; then
-              echo "error: git tag '${release_tag}' already exists" >&2
-              exit 1
-            fi
-
-            printf '%s\n' "$trimmed_changelog" > "$notes_file"
-          else
-            bump="${PLANNED_BUMP:-$(bash scripts/compute-release-bump.sh HEAD)}"
-            echo "Computed bump from Version-Bump trailers: ${bump}"
-            if [ "$bump" = "none" ]; then
-              echo "error: no commits with Version-Bump trailers since the last tag" >&2
-              exit 1
-            fi
-            release_tag="$(bash scripts/compute-next-tag.sh "$bump" HEAD)"
-
-            if git rev-parse -q --verify "refs/tags/${release_tag}" >/dev/null 2>&1; then
-              echo "error: git tag '${release_tag}' already exists" >&2
-              exit 1
-            fi
-
-            git-cliff --unreleased --tag "$release_tag" --output "$notes_file"
+          # A new tag may have landed since the release was planned.
+          release_tag="$(bash scripts/compute-next-tag.sh "$PLANNED_BUMP" HEAD)"
+          if git rev-parse -q --verify "refs/tags/${release_tag}" >/dev/null 2>&1; then
+            echo "error: git tag '${release_tag}' already exists" >&2
+            exit 1
           fi
 
           if [ "$release_tag" != "$PLANNED_TAG" ]; then
@@ -303,6 +214,7 @@ jobs:
           fi
           release_version="${release_tag#v}"
           echo "Resolved release_tag=${release_tag} release_version=${release_version}"
+          git-cliff --unreleased --tag "$release_tag" --output "$notes_file"
           bash scripts/stamp-version.sh "$release_version"
 
           echo "=== Release Notes ==="

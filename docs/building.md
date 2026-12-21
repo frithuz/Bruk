@@ -355,9 +355,12 @@ or running nightly or manual release. Publishing a draft creates the tag without
 another Release run.
 
 A commit can carry a `Version-Bump` trailer (`Major`, `Minor` or `Patch`) with one or more
-`Changelog` trailers; CI checks them, and releases take their version and release notes from them.
-A release bumps the previous release's version by the highest `Version-Bump` since it. The
-previous release is the highest stable `vX.Y.Z` tag the commit reaches, or the highest prerelease
+`Changelog` trailers. CI checks them. Both nightly and manual runs use the highest `Version-Bump`
+since the previous release and generate release notes from the `Changelog` trailers. Both skip
+the release if no commit requests a bump. Manual runs default to a draft and can publish it
+immediately if requested.
+
+The previous release is the highest stable `vX.Y.Z` tag the commit reaches, or the highest prerelease
 tag while there's no stable one (`scripts/compute-previous-tag.sh`), so a prerelease's bumps count
 again in the next stable release.
 
