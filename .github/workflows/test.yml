@@ -28,7 +28,7 @@ env:
 jobs:
   macos:
     name: Clippy and Test (macOS)
-    runs-on: blacksmith-12vcpu-macos-27
+    runs-on: xcode-27
     environment: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'CI Cache Write' || 'CI Cache Read' }}
     timeout-minutes: 60
     permissions:
