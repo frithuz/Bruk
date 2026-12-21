@@ -567,6 +567,7 @@ fn verify(app: &mut Headless, db: &ProjectDatabase, run: &str, export: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_workflows::StepTranscriptEntry;
 
     fn setup(root: &Path, agents: Agents) -> (Launch, Desktop) {
         let launch = Launch::isolated_dev(root, None).unwrap();
@@ -602,12 +603,12 @@ mod tests {
             let db = ProjectDatabase::open_profile(launch.profile().unwrap()).unwrap();
             assert!(db.artifact_versions(1, &run).unwrap().is_empty());
             let record = db.get_workflow_run_by_id(&run).unwrap().unwrap();
+            assert_eq!(record.summary, "Failed 'Local artifact cycle' at step 1");
+            let failure = record.view.steps[0].transcript.last();
             assert!(
-                record
-                    .summary
-                    .ends_with("Required output unavailable or invalid."),
-                "{:?}",
-                record.summary
+                matches!(failure, Some(StepTranscriptEntry::Failure { message })
+                    if message.ends_with("Required output unavailable or invalid.")),
+                "unexpected final entry {failure:?} for reply {reply:?}"
             );
         }
     }
