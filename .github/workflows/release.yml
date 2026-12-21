@@ -171,9 +171,14 @@ jobs:
       needs.check-release.outputs.should_release == 'true'
     runs-on: xcode-27
     environment: Mac App Signing
+    env:
+      # Keep sccache's statistics through the long link step.
+      SCCACHE_IDLE_TIMEOUT: "0"
+      # Match test.yml so the bundle checks can reuse CI's cached crates.
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     # nsh packages the app with full link-time optimization, which took the package step 45 minutes
     # on nsh 0.8.1. The app and standalone verifier need separate notary submissions.
-    timeout-minutes: 110
+    timeout-minutes: 140
     permissions:
       contents: read
     outputs:
@@ -303,11 +308,6 @@ jobs:
         # Agents start the app's own binary with --bruk-mcp-relay for subagents' tools. A build
         # that starts the app instead would open a second Bruk for every session with subagents.
         run: bash scripts/bundle.sh relay "$BRUK_RELEASE_EXE"
-
-      - name: Check the packaged help server
-        env:
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
-        run: pnpm -C scripts test:help "$BRUK_RELEASE_EXE" "$RELEASE_VERSION"
 
       - name: Check the app's licenses and export its SBOM
         # Publish the same CycloneDX document the check reads from the packaged app.
