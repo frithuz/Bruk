@@ -564,6 +564,14 @@ pub fn existing_release_database() -> Result<PathBuf, HomeError> {
     Folder::configured(&HomeEnvironment::system()?)?.database_path()
 }
 
+/// Path lookup only, like [`existing_release_database`], for the folder of installed modules.
+/// Never creates the folder. A folder without a database can still hold modules.
+pub fn existing_release_modules() -> Result<PathBuf, HomeError> {
+    let folder = Folder::configured(&HomeEnvironment::system()?)?;
+    folder.check(false)?;
+    Ok(folder.home.modules_dir())
+}
+
 pub fn existing_dev_database(name: &str, session: bool) -> Result<PathBuf, HomeError> {
     let kind = if session {
         Kind::session(name)?

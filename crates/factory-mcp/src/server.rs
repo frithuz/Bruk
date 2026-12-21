@@ -12,6 +12,8 @@ struct Route {
 
 pub(crate) struct Help {
     version: String,
+    /// Installed packages whose module guides join the manual. None includes only help embedded in Bruk.
+    modules: Option<Arc<std::path::PathBuf>>,
     routes: Vec<Route>,
     capacity: Semaphore,
     worker: Arc<Mutex<()>>,
@@ -22,14 +24,17 @@ impl Help {
         version: String,
         saved: Option<factory_storage::storage::inspection::Saved>,
         checkout: Option<crate::checkout::Checkout>,
+        modules: Option<std::path::PathBuf>,
     ) -> Self {
+        let modules = modules.map(Arc::new);
         let mut help = Self {
             version,
+            modules: modules.clone(),
             routes: Vec::new(),
             capacity: Semaphore::new(16),
             worker: Arc::default(),
         };
-        crate::docs::register(&mut help);
+        crate::docs::register(&mut help, modules);
         crate::operations::register(&mut help);
         crate::examples::register(&mut help);
         crate::draft::register(&mut help);
@@ -50,6 +55,11 @@ impl Help {
             crate::projects::register(&mut help, saved);
         }
         help
+    }
+
+    /// Read installed guides afresh, so a long-running client sees installs and removals.
+    fn catalog(&self) -> factory_manual::Catalog {
+        crate::guides::catalog(self.modules.as_deref().map(std::path::PathBuf::as_path))
     }
 
     pub fn add<T: serde::de::DeserializeOwned + schemars::JsonSchema + 'static>(
@@ -97,13 +107,17 @@ impl ServerHandler for Help {
         _: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         Ok(ListResourcesResult::with_all_items(
-            factory_manual::PAGES
-                .iter()
+            self.catalog()
+                .pages()
                 .map(|page| {
-                    Resource::new(page.uri, page.id)
-                        .with_title(page.title)
+                    let description = match &page.module {
+                        Some(m) => format!("{} module guide ({})", m.name, m.id),
+                        None => format!("Bruk {}", self.version),
+                    };
+                    Resource::new(page.uri.clone(), page.id.clone())
+                        .with_title(page.title.clone())
                         .with_size(page.markdown.len() as u64)
-                        .with_description(format!("Bruk {}", self.version))
+                        .with_description(description)
                         .with_mime_type("text/markdown")
                 })
                 .collect(),
@@ -114,11 +128,13 @@ impl ServerHandler for Help {
         req: ReadResourceRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        let Some(factory_manual::Link::Manual(p, None)) = factory_manual::citation(&req.uri) else {
+        let catalog = self.catalog();
+        let Some(factory_manual::Link::Manual(p, None)) = catalog.citation(&req.uri) else {
             return Err(ErrorData::invalid_params("Unknown manual page URI", None));
         };
         Ok(ReadResourceResult::new(vec![
-            ResourceContents::text(p.markdown, p.uri).with_mime_type("text/markdown"),
+            ResourceContents::text(p.markdown.to_string(), p.uri.clone())
+                .with_mime_type("text/markdown"),
         ])
         .into())
     }
@@ -187,7 +203,7 @@ mod tests {
     // worker while cancelling a real request so the test cannot race it.
     #[tokio::test]
     async fn cancellation_and_catalog_parity() {
-        let help = Help::new("test".into(), None, None);
+        let help = Help::new("test".into(), None, None, None);
         let blocked = help.worker.clone().lock_owned().await;
         let (client, server) = tokio::io::duplex(256 * 1024);
         let (input, output) = tokio::io::split(server);

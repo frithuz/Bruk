@@ -8,7 +8,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::{Location, contents, navigate, palette, reference};
+use super::{Location, contents, guides, navigate, palette, reference};
 use crate::ui::icons;
 
 const BATCH: usize = 8;
@@ -35,32 +35,30 @@ struct Passage {
     id: String,
     target: Location,
     excerpt: String,
+    source: String,
+    heading: String,
 }
 
 impl Passage {
     fn item(&self) -> CommandItem {
-        let page = factory_manual::page(self.target.page).unwrap();
-        let heading = page.heading(self.target.section.unwrap()).unwrap();
         CommandItem::new(
             self.id.clone(),
-            format!("{} — {}", page.title, heading.text),
+            format!("{} — {}", self.source, self.heading),
         )
     }
 
     fn row(&self) -> View {
-        let page = factory_manual::page(self.target.page).unwrap();
-        let heading = page.heading(self.target.section.unwrap()).unwrap();
         view()
             .test_id(&format!("docs-hit-{}", self.id))
             .p(px(9.))
             .gap(px(3.))
             .child(
-                text(page.title)
+                text(self.source.clone())
                     .text_size(sidebar::label(11.5))
                     .text_color(palette::text_muted()),
             )
             .child(
-                text(heading.text)
+                text(self.heading.clone())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(sidebar::label(13.))
                     .text_color(palette::text_primary()),
@@ -86,15 +84,21 @@ pub(super) fn sidebar() -> impl IntoElement {
             if q.trim().is_empty() || reference::is_address(q) {
                 Vec::new()
             } else {
-                factory_manual::search(q, limit.get() + 1)
+                guides::catalog()
+                    .search(q, limit.get() + 1)
                     .into_iter()
                     .map(|hit| Passage {
                         id: format!("{}#{}", hit.page.id, hit.heading.id),
                         target: Location {
-                            page: hit.page.id,
-                            section: Some(hit.heading.id),
+                            page: hit.page.id.clone(),
+                            section: Some(hit.heading.id.clone()),
                         },
                         excerpt: hit.excerpt,
+                        heading: hit.heading.text.clone(),
+                        source: match &hit.page.module {
+                            Some(module) => format!("{} · {}", hit.page.title, module.name),
+                            None => hit.page.title.clone(),
+                        },
                     })
                     .collect()
             }
@@ -141,8 +145,9 @@ pub(super) fn sidebar() -> impl IntoElement {
         .query(move || Some(query.get()))
         .on_query_change(change)
         .items(move || {
-            if let Some(target) = query.with(|q| reference::resolve(q)) {
-                let page = factory_manual::page(target.page).unwrap();
+            if let Some(target) = query.with(|q| reference::resolve(q))
+                && let Some(page) = guides::catalog().page(&target.page)
+            {
                 return vec![CommandItem::new("reference", format!("Open {}", page.title))];
             }
             let limit = limit.get();
@@ -170,7 +175,7 @@ pub(super) fn sidebar() -> impl IntoElement {
                 }
             }
             _ => {
-                let target = hits.with_untracked(|rows| rows.iter().find(|hit| hit.id == id.as_str()).map(|hit| hit.target));
+                let target = hits.with_untracked(|rows| rows.iter().find(|hit| hit.id == id.as_str()).map(|hit| hit.target.clone()));
                 if let Some(location) = target {
                     navigate(location);
                 }

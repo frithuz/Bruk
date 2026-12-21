@@ -11,7 +11,11 @@ its pages. With the keyboard, Tab to Contents and use Up and Down to read topics
 expands a topic or moves to its first page. Left collapses it or moves to its parent.
 
 **Using Bruk** covers everyday tasks, including managing modules. **Building on Bruk**
-covers writing modules. Use **On this page** to jump to a heading in the current article.
+covers writing modules. **Modules** lists help from installed modules, one entry per module.
+Pages and search results from a module name it. Contents and search change as soon as you
+install, update or remove a module. If a module's page you have open or in your history goes
+away, the reader says so and offers **Return to the Manual**. Use **On this page** to jump to
+a heading in the current article.
 
 **Help › Workflow Reference** opens [Authoring a workflow](../workflows/statecharts.md).
 **Help › Module API** takes you to [Writing a module](../modules/README.md#writing-a-module).

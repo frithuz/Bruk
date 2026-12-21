@@ -1,21 +1,22 @@
 //! The root index lists Managing modules among everyday tasks. Promote
 //! just that page out of the API guide, keeping the index's link order.
-use factory_manual::{Link, Page, page};
+//! Installed module guides follow under Modules, one entry per module.
+use factory_manual::{Catalog, Link, Page};
 use factory_ui_common::controls::{focus_ring, select};
 use factory_ui_kit::{long_text::TextInRow, sidebar};
 use nsh_base::{SelectItem, SelectValue, Tree, TreeApi, TreeEntry, TreeItem, tree};
 use nsh_core::prelude::*;
 
-use super::{Documentation, Location, navigate, palette, state};
+use super::{Documentation, Location, guides::catalog, navigate, palette, state};
 use crate::ui::icons;
 
 const MANAGING: &str = "modules/managing";
 
 fn topics(index: &'static Page) -> Vec<&'static Page> {
     let mut topics: Vec<&Page> = Vec::new();
-    for link in index.links {
+    for link in &index.links {
         if let Link::Manual(p, _) = index.resolve(link)
-            && (p.parent == Some(index.id) || p.id == MANAGING)
+            && (p.parent.as_ref() == Some(&index.id) || p.id == MANAGING)
             && !topics.iter().any(|other| other.id == p.id)
         {
             topics.push(p);
@@ -26,28 +27,52 @@ fn topics(index: &'static Page) -> Vec<&'static Page> {
 
 impl Documentation {
     pub(super) fn expand_parents(&mut self) {
-        let mut id = self.current.location.page;
+        let catalog = catalog();
+        let mut id = self.current.location.page.as_str();
         while id != MANAGING
-            && let Some(parent) = page(id).and_then(|p| p.parent)
+            && let Some(parent) = catalog.page(id).and_then(|p| p.parent.as_deref())
         {
             if parent == "index" {
                 break;
             }
-            self.expanded.insert(parent);
+            self.expanded.insert(parent.to_owned());
             id = parent;
         }
     }
 }
 
-fn topic(p: &'static Page) -> TreeItem {
-    TreeItem::new(p.id, p.title)
-        .children(p.children().filter(|child| child.id != MANAGING).map(topic))
+fn topic(catalog: &Catalog, p: &Page) -> TreeItem {
+    TreeItem::new(p.id.clone(), title(p).to_owned()).children(
+        catalog
+            .children(p)
+            .into_iter()
+            .filter(|child| child.id != MANAGING && child.module == p.module)
+            .map(|child| topic(catalog, child)),
+    )
+}
+
+/// A module's entry is named after the module. Its pages keep their own titles.
+fn title(p: &Page) -> &str {
+    match &p.module {
+        Some(module) if p.parent.as_deref() == Some("index") => &module.name,
+        _ => &p.title,
+    }
+}
+
+fn items() -> Vec<TreeItem> {
+    let catalog = catalog();
+    let index = factory_manual::page("index").unwrap();
+    let mut items = vec![TreeItem::new(index.id.clone(), index.title.clone())];
+    items.extend(topics(index).into_iter().map(|p| topic(&catalog, p)));
+    items.extend(catalog.modules().map(|p| topic(&catalog, p)));
+    items
 }
 
 fn open_topic(id: &str) {
-    let Some(p) = page(id) else { return };
+    let catalog = catalog();
+    let Some(p) = catalog.page(id) else { return };
     let location = Location {
-        page: p.id,
+        page: p.id.clone(),
         section: None,
     };
     if state().with_untracked(|s| s.current.location != location) {
@@ -56,14 +81,12 @@ fn open_topic(id: &str) {
 }
 
 pub(super) fn contents() -> impl IntoElement {
-    let index = page("index").unwrap();
-    let topics = topics(index);
-    let first = topics.first().map(|p| p.id);
-    let mut items = vec![TreeItem::new(index.id, index.title)];
-    items.extend(topics.into_iter().map(topic));
+    let index = factory_manual::page("index").unwrap();
+    let first = topics(index).first().map(|p| p.id.as_str());
+    let first_module = computed(|| catalog().modules().next().map(|p| p.id.clone()));
 
     let handle = component_ref::<Tree>();
-    let selected = computed(|| state().with(|s| s.current.location.page));
+    let selected = computed(|| state().with(|s| s.current.location.page.clone()));
     // A link, history entry or search can select a page before its row
     // exists. Reveal it through the virtualized tree once mounted.
     let mounted = signal(false);
@@ -71,7 +94,7 @@ pub(super) fn contents() -> impl IntoElement {
         if mounted.get()
             && let Some(api) = handle.api::<TreeApi>()
         {
-            api.reveal_item(selected.get().to_owned());
+            api.reveal_item(selected.get());
         }
     });
     view()
@@ -95,25 +118,36 @@ pub(super) fn contents() -> impl IntoElement {
                     Some(state().with(|s| {
                         s.expanded
                             .iter()
-                            .copied()
+                            .cloned()
                             .map(SharedString::from)
                             .collect::<Vec<_>>()
                     }))
                 })
                 .on_expanded_change(|ids: &Vec<SharedString>| {
                     state().update(|s| {
-                        s.expanded = ids.iter().filter_map(|id| page(id).map(|p| p.id)).collect()
+                        let catalog = catalog();
+                        s.expanded = ids
+                            .iter()
+                            .filter_map(|id| catalog.page(id).map(|p| p.id.clone()))
+                            .collect()
                     });
                 })
                 .item_class("group")
                 .render_item(move |entry: &TreeEntry| {
-                    let p = page(&entry.id).unwrap();
-                    let active = computed(move || selected.get() == p.id);
+                    // A removed guide's row can render once more before the tree updates.
+                    let catalog = catalog();
+                    let Some(p) = catalog.page(&entry.id) else {
+                        return view();
+                    };
+                    let id = p.id.clone();
+                    let active = computed(move || selected.get() == id);
                     let mut row = view().mx(px(10.)).my(px(2.));
-                    if Some(p.id) == first {
+                    if Some(p.id.as_str()) == first {
                         row = row.child(label("Using Bruk"));
                     } else if p.id == "modules" {
                         row = row.child(label("Building on Bruk"));
+                    } else if Some(p.id.as_str()) == first_module.get_untracked().as_deref() {
+                        row = row.child(label("Modules"));
                     }
                     let mut line = view()
                         .flex_row()
@@ -122,6 +156,7 @@ pub(super) fn contents() -> impl IntoElement {
                         .group_focus_visible(focus_ring)
                         .ml(px(14. * entry.depth as f32));
                     if entry.folder {
+                        let id = p.id.clone();
                         line = line.child(
                             view()
                                 .test_id(&format!("docs-toggle-{}", p.id))
@@ -131,7 +166,7 @@ pub(super) fn contents() -> impl IntoElement {
                                 .rounded(px(5.))
                                 .hover(|s| s.bg(palette::sidebar_hover_bg()))
                                 .child(dynamic(move || {
-                                    sidebar::disclosure(state().with(|s| s.expanded.contains(p.id)))
+                                    sidebar::disclosure(state().with(|s| s.expanded.contains(&id)))
                                 })),
                         );
                     } else {
@@ -139,6 +174,7 @@ pub(super) fn contents() -> impl IntoElement {
                     }
                     // Like Projects, the label itself opens an overview without
                     // toggling it. The rest of the row is the tree's disclosure.
+                    let id = p.id.clone();
                     row.child(
                         line.child(
                             view()
@@ -149,7 +185,7 @@ pub(super) fn contents() -> impl IntoElement {
                                     if let Some(api) = handle.api::<TreeApi>() {
                                         api.focus();
                                     }
-                                    open_topic(p.id);
+                                    open_topic(&id);
                                 })
                                 .flex_1()
                                 .min_w(px(0.))
@@ -171,7 +207,7 @@ pub(super) fn contents() -> impl IntoElement {
                                     }
                                 })
                                 .child(
-                                    text(p.title)
+                                    text(title(p).to_owned())
                                         .text_size(sidebar::label(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || {
@@ -201,7 +237,10 @@ fn label(title: &'static str) -> impl IntoElement {
 pub(super) fn outline(target: Memo<Location>) -> impl IntoElement {
     let current = computed(move || target.get().page);
     dynamic(move || {
-        let p = page(current.get()).unwrap();
+        let book = catalog();
+        let Some(p) = book.page(&current.get()) else {
+            return view();
+        };
         let mut bar = view()
             .flex_row()
             .items_center()
@@ -209,7 +248,7 @@ pub(super) fn outline(target: Memo<Location>) -> impl IntoElement {
             .flex_1()
             .min_w(px(0.))
             .child(
-                text(p.title)
+                text(p.title.clone())
                     .flex_1()
                     .shrink_and_truncate()
                     .text_size(px(13.))
@@ -221,12 +260,16 @@ pub(super) fn outline(target: Memo<Location>) -> impl IntoElement {
                     .test_id("docs-outline")
                     .accessibility_label("On this page")
                     .items(move || {
+                        let catalog = catalog();
+                        let Some(p) = catalog.page(&current.get()) else {
+                            return Vec::new();
+                        };
                         p.headings
                             .iter()
                             .skip(1)
                             .map(|h| {
                                 SelectItem::new(
-                                    h.id,
+                                    h.id.clone(),
                                     format!(
                                         "{}{}",
                                         "　".repeat(h.level.saturating_sub(2) as usize),
@@ -238,10 +281,10 @@ pub(super) fn outline(target: Memo<Location>) -> impl IntoElement {
                     })
                     .value(|| SelectValue::Controlled(None))
                     .on_change(move |value: &Option<SharedString>| {
-                        if let Some(h) = value.as_deref().and_then(|id| p.heading(id)) {
+                        if let Some(id) = value {
                             navigate(Location {
-                                page: p.id,
-                                section: Some(h.id),
+                                page: current.get_untracked(),
+                                section: Some(id.to_string()),
                             });
                         }
                     })

@@ -31,6 +31,7 @@ dirs.workspace = true
 factory-acp = { workspace = true, optional = true }
 factory-config.workspace = true
 factory-logging.workspace = true
+factory-manual.workspace = true
 factory-module-api.workspace = true
 factory-module-claude.workspace = true
 factory-module-codex.workspace = true

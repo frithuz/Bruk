@@ -4,6 +4,8 @@
 //!
 //! - [`secret_provider::SecretProvider`], a store for user-selected secrets and credentials.
 //! - [`themes::ThemeContribution`] (`theme`), a color theme for Settings › Appearance.
+//! - [`manual::ManualContribution`] (`manual`), bundled Markdown help under *Modules* in
+//!   Help › Documentation, also served by bruk-help.
 //! - [`artifact::Exporter`], which delivers approved workflow file versions and manifests
 //!   to the module's destination.
 //! - [`exporter::Exporter`], which receives independently approved traces, metrics and workflow Logs.
@@ -83,6 +85,7 @@ pub mod exporter;
 mod id;
 pub mod issues;
 mod manifest;
+pub mod manual;
 mod module;
 mod progress;
 pub mod secret;

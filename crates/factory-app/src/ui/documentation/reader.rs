@@ -1,4 +1,5 @@
 use factory_manual::{Heading, Page};
+use factory_ui_common::controls::button;
 use nsh_base::{
     text_view,
     text_view::{
@@ -8,7 +9,40 @@ use nsh_base::{
 };
 use nsh_core::prelude::*;
 
-use super::Visit;
+use super::{Location, Visit, guides, navigate, palette};
+
+/// A guide page removed by a module update or removal, while open or in history.
+fn unavailable() -> impl IntoElement {
+    view()
+        .test_id("docs-unavailable")
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .p(px(24.))
+        .child(
+            text("This page is unavailable. The module that added it was removed or no longer includes it.")
+                .text_size(px(13.5))
+                .text_color(palette::text_secondary()),
+        )
+        .child(
+            button()
+                .test_id("docs-return")
+                .accessibility_label("Return to the Manual")
+                .on_press(|| navigate(Location::default()))
+                .h(px(28.))
+                .px(px(12.))
+                .rounded(px(6.))
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .focus_visible(|s| s.border_color(palette::link_blue()))
+                .child(text("Return to the Manual").text_size(px(12.5))),
+        )
+}
 
 fn parse(source: &str) -> Document {
     Parser::new()
@@ -40,10 +74,15 @@ fn group(page: &Page, heading: &Heading) -> Document {
     document
 }
 
-pub(super) fn reader(target: Memo<Visit>, follow: fn(&'static Page, &str)) -> impl IntoElement {
-    let page = computed(move || target.with(|v| v.location.page));
+pub(super) fn reader(target: Memo<Visit>, follow: fn(&Page, &str)) -> impl IntoElement {
+    let id = computed(move || target.with(|v| v.location.page.clone()));
+
     dynamic(move || {
-        let page = factory_manual::page(page.get()).expect("validated manual page");
+        let catalog = guides::catalog();
+        let Some(page) = catalog.page(&id.get()) else {
+            return unavailable().into_element();
+        };
+        let article_id = page.id.clone();
         let viewport = element_ref();
         let ready = signal(false);
         let mut article = view()
@@ -51,10 +90,19 @@ pub(super) fn reader(target: Memo<Visit>, follow: fn(&'static Page, &str)) -> im
             .min_w(px(0.))
             .p(px(24.))
             .gap(px(20.));
+        if let Some(source) = guides::source(page) {
+            article = article.child(
+                text(source)
+                    .test_id("docs-module")
+                    .text_size(px(12.))
+                    .text_color(palette::text_muted()),
+            );
+        }
         let mut anchors = Vec::new();
-        for heading in page.headings {
+        for heading in &page.headings {
             let anchor = element_ref();
-            anchors.push((heading.id, anchor));
+            anchors.push((heading.id.clone(), anchor));
+            let source = page.id.clone();
             let document = group(page, heading);
             article = article.child(
                 view()
@@ -70,7 +118,9 @@ pub(super) fn reader(target: Memo<Visit>, follow: fn(&'static Page, &str)) -> im
                             })
                             .links(TextViewLinks::Report)
                             .on_link_press(move |event: &TextViewLinkPressEvent| {
-                                follow(page, &event.url)
+                                if let Some(page) = guides::catalog().page(&source) {
+                                    follow(page, &event.url)
+                                }
                             }),
                     ),
             );
@@ -87,7 +137,7 @@ pub(super) fn reader(target: Memo<Visit>, follow: fn(&'static Page, &str)) -> im
                 viewport.scroll_to(point(px(0.), offset), false);
             } else if let Some((_, anchor)) = anchors
                 .iter()
-                .find(|(id, _)| Some(*id) == requested.location.section)
+                .find(|(id, _)| Some(id) == requested.location.section.as_ref())
             {
                 anchor.reveal(nsh_core::RevealOptions::default().animated(false));
             } else {
@@ -98,7 +148,7 @@ pub(super) fn reader(target: Memo<Visit>, follow: fn(&'static Page, &str)) -> im
         scroll()
             .on_scroll(move |event: &ScrollEvent| {
                 target.with_untracked(|visit| {
-                    if visit.location.page == page.id {
+                    if visit.location.page == article_id {
                         visit.position.set(Some(event.offset.y));
                     }
                 });
@@ -109,6 +159,7 @@ pub(super) fn reader(target: Memo<Visit>, follow: fn(&'static Page, &str)) -> im
             .min_w(px(0.))
             .min_h(px(0.))
             .child(article)
+            .into_element()
     })
 }
 
@@ -145,8 +196,8 @@ mod tests {
                 .iter()
                 .any(|b| matches!(b, Block::CodeBlock(c) if !c.wrap && c.code == yaml))
         );
-        for page in factory_manual::PAGES {
-            for heading in page.headings {
+        for page in factory_manual::PAGES.iter() {
+            for heading in &page.headings {
                 let doc = group(page, heading);
                 assert!(
                     matches!(doc.blocks.first(), Some(Block::Heading { level, .. }) if *level == heading.level),
@@ -175,8 +226,8 @@ mod tests {
         let section = signal("approval-and-waiting-cycles");
         let target = computed(move || Visit {
             location: super::super::Location {
-                page: "workflows/statecharts",
-                section: Some(section.get()),
+                page: "workflows/statecharts".into(),
+                section: Some(section.get().to_owned()),
             },
             ..Default::default()
         });

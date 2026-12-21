@@ -54,10 +54,14 @@ fn emit(
     let p = &pages[file];
     let key = id(file);
     assert!(seen.insert(key.to_owned()), "Duplicate manual ID {key}");
-    let title = &p.headings[0].text;
+    // Module guide page IDs start with `module:`. Keep bundled IDs out of that namespace.
+    assert!(
+        !key.contains(':'),
+        "Manual file names cannot contain ':': {file}"
+    );
     let fences = &p.fences;
     let links = &p.links;
-    writeln!(code,r#"Page{{id:{key:?},source:{file:?},title:{title:?},uri:"bruk://manual/{key}",parent:{parent:?}, markdown:include_str!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../man/{file}")), fences:&{fences:?}, links:&{links:?}, headings:&{:?}}},"#,p.headings).unwrap();
+    writeln!(code,r#"Bundled{{id:{key:?},source:{file:?},parent:{parent:?}, markdown:include_str!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../man/{file}")), fences:&{fences:?}, links:&{links:?}, headings:&{:?}}},"#,p.headings).unwrap();
 
     // The first direct link in the folder index determines a child's position.
     if !file.ends_with("README.md") {
@@ -100,7 +104,7 @@ fn main() {
             }
         }
     }
-    let mut code = String::from("pub static PAGES:&[Page]=&[\n");
+    let mut code = String::from("static BUNDLED: &[Bundled] = &[\n");
     let mut seen = BTreeSet::new();
     emit("README.md", None, &pages, &mut seen, &mut code);
     assert_eq!(

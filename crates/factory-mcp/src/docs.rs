@@ -1,23 +1,30 @@
-use crate::server::Help;
+use std::{path::PathBuf, sync::Arc};
+
+use crate::{guides, server::Help};
+use factory_manual::Catalog;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub fn register(help: &mut Help) {
+/// Each call reads installed module guides afresh from `modules`.
+pub fn register(help: &mut Help, modules: Option<Arc<PathBuf>>) {
+    let load = move || guides::catalog(modules.as_deref().map(PathBuf::as_path));
+    let catalog = load.clone();
     help.add(
         "read_docs",
         "Read exact manual Markdown by page and optional section ID. Resume with next_offset in bytes.",
-        read,
+        move |a| read(&catalog(), a),
     );
+    let catalog = load.clone();
     help.add(
         "list_docs",
-        "Browse direct child pages and the selected page outline. Start at index.",
-        list,
+        "Browse direct child pages and the selected page outline. Start at index. Installed module guides are under index.",
+        move |a| list(&catalog(), a),
     );
     help.add(
         "search_docs",
-        "Search installed manual sections. Returns ranked citations and excerpts.",
-        search,
+        "Search installed manual sections, including installed module guides. Returns ranked citations and excerpts.",
+        move |a| search(&load(), a),
     );
 }
 
@@ -30,12 +37,13 @@ struct Search {
     limit: Option<usize>,
 }
 
-fn search(a: Search) -> Result<Value, &'static str> {
+fn search(catalog: &Catalog, a: Search) -> Result<Value, &'static str> {
     let limit = a.limit.unwrap_or(8);
     if a.query.trim().is_empty() || a.query.chars().count() > 256 || !(1..=25).contains(&limit) {
         return Err("Use 1–256 characters and a limit of 1–25.");
     }
-    let matches = factory_manual::search(&a.query, limit)
+    let matches = catalog
+        .search(&a.query, limit)
         .into_iter()
         .map(|h| {
             json!({
@@ -44,7 +52,8 @@ fn search(a: Search) -> Result<Value, &'static str> {
                 "uri": h.page.uri,
                 "section_id": h.heading.id,
                 "heading": h.heading.text,
-                "excerpt": h.excerpt
+                "excerpt": h.excerpt,
+                "module": guides::module(h.page)
             })
         })
         .collect::<Vec<_>>();
@@ -60,16 +69,18 @@ struct Directory {
     limit: Option<usize>,
 }
 
-fn list(a: Directory) -> Result<Value, &'static str> {
-    let p = factory_manual::page(a.page_id.as_deref().unwrap_or("index"))
+fn list(catalog: &Catalog, a: Directory) -> Result<Value, &'static str> {
+    let p = catalog
+        .page(a.page_id.as_deref().unwrap_or("index"))
         .ok_or("Unknown manual page ID.")?;
-    let children = p.children().map(|c| {
+    let children = catalog.children(p).into_iter().map(|c| {
         json!({
             "type": "page",
             "page_id": c.id,
             "title": c.title,
             "uri": c.uri,
-            "parent": p.id
+            "parent": p.id,
+            "module": guides::module(c)
         })
     });
     let headings = p.headings.iter().map(|h| {
@@ -94,6 +105,7 @@ fn list(a: Directory) -> Result<Value, &'static str> {
         "page_id": p.id,
         "title": p.title,
         "uri": p.uri,
+        "module": guides::module(p),
         "entries": &entries[offset..end],
         "next_offset": next
     }))
@@ -108,8 +120,8 @@ struct Read {
     offset: Option<usize>,
 }
 
-fn read(a: Read) -> Result<Value, &'static str> {
-    let p = factory_manual::page(&a.page_id).ok_or("Unknown manual page ID.")?;
+fn read(catalog: &Catalog, a: Read) -> Result<Value, &'static str> {
+    let p = catalog.page(&a.page_id).ok_or("Unknown manual page ID.")?;
     let (source, context) = match a.section_id.as_deref() {
         Some(id) => {
             let h = p.heading(id).ok_or("Unknown heading on this page.")?;
@@ -117,11 +129,11 @@ fn read(a: Read) -> Result<Value, &'static str> {
                 p.section(id).unwrap(),
                 p.context(h.own.start)
                     .into_iter()
-                    .map(|h| h.text)
+                    .map(|h| h.text.as_str())
                     .collect::<Vec<_>>(),
             )
         }
-        None => (p.markdown, vec![p.title]),
+        None => (p.markdown.as_ref(), vec![p.title.as_str()]),
     };
     let start = a.offset.unwrap_or_default();
     if !source.is_char_boundary(start) {
@@ -132,6 +144,7 @@ fn read(a: Read) -> Result<Value, &'static str> {
         "title": p.title,
         "uri": p.uri,
         "page_id": p.id,
+        "module": guides::module(p),
         "section_id": a.section_id,
         "context": context,
         "markdown": &source[start..end],

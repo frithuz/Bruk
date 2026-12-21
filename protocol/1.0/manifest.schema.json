@@ -184,6 +184,25 @@
         "artifact_exporter": {"$ref": "#/$defs/artifactExporter"},
         "exporter": {"$ref": "#/$defs/exporter"},
         "settings_pane": {"type": "boolean"},
+        "manual": {
+          "description": "Bundled Markdown for Help › Documentation and bruk-help. The first page is the landing page; the rest are its child pages in this order.",
+          "type": "object", "additionalProperties": false, "required": ["pages"],
+          "properties": {
+            "pages": {
+              "type": "array", "minItems": 1, "maxItems": 100,
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["id", "path"],
+                "properties": {
+                  "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"},
+                  "path": {
+                    "type": "string", "maxLength": 512,
+                    "pattern": "^(?!.*(^|/)\\.{1,2}(/|$))(?!.*//)[^/\\\\:\\u0000][^\\\\:\\u0000]*\\.md$"
+                  }
+                }
+              }
+            }
+          }
+        },
         "step_types": {"$ref": "#/$defs/ids"},
         "issue_sources": {"$ref": "#/$defs/ids"},
         "definitions": {

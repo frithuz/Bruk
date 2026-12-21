@@ -16,9 +16,10 @@ Add this entry in your MCP client's configuration and restart the client.
 The client starts a local copy over standard input and output. It works before first launch
 and while Bruk is closed. Leave the name `bruk` for Bruk's private subagent server.
 
-By default the server sees only bundled material and what the client sends in a call.
-Your client can send questions, drafts and results to its model. Leave credentials out of
-examples. You choose what to save or run. Remove the entry and restart the client to turn it off.
+The server sees bundled material and what the client sends in a call. It includes guides
+from installed modules by default. Their text can reach your client's model along with your
+questions, drafts and other results. Leave credentials out of examples.
+You choose what to save or run. Remove the entry and restart the client to turn it off.
 
 ## Manual resources
 
@@ -40,6 +41,23 @@ When a response has a non-null `next_offset`, pass it as `offset` with the same 
 Use `read_docs` with `{"page_id":"workflows/statecharts","section_id":"approval-and-waiting-cycles"}`
 for a section and its subsections. Omit `section_id` for the page. Join successive Markdown
 chunks without separators.
+
+## Module guides
+
+Guides that installed modules add under **Modules** in
+[Documentation](../about/documentation.md) are part of `list_docs`, `search_docs`,
+`read_docs` and the manual resources, with no flag. The server reads each module's
+packaged Markdown from the [installed package](../modules/managing.md) and never starts
+the module or fetches anything. A module that's switched off or awaiting approval still
+contributes its guide. Remove the module to remove its guide.
+
+A guide page's ID starts with `module:`, then the module ID and the page ID, as in
+`module:acme.tracker/setup`. Its address is `bruk://module-manual/acme.tracker/setup`,
+with `#heading-id` to cite a section. These are the same references Copy Reference gives in
+Documentation. The index lists each module's landing page, and `list_docs` on a landing
+page lists its other pages in the author's order. A page that a module update removes stops
+resolving, while the module's other references keep working. Bruk leaves out a guide it can't
+read and still serves the rest of the manual.
 
 ## Choosing workflow operations
 

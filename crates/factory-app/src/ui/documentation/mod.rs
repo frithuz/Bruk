@@ -1,5 +1,6 @@
 //! The installed manual, independent of the project and of the help server.
 mod contents;
+mod guides;
 mod navigation;
 mod reader;
 mod reference;
@@ -15,16 +16,16 @@ use nsh_core::{
 
 use super::palette;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Location {
-    page: &'static str,
-    section: Option<&'static str>,
+    page: String,
+    section: Option<String>,
 }
 
 impl Default for Location {
     fn default() -> Self {
         Self {
-            page: "index",
+            page: "index".to_owned(),
             section: None,
         }
     }
@@ -38,7 +39,7 @@ struct Documentation {
     back: Vec<Visit>,
     forward: Vec<Visit>,
     notice: Option<&'static str>,
-    expanded: std::collections::BTreeSet<&'static str>,
+    expanded: std::collections::BTreeSet<String>,
 }
 
 fn state() -> Signal<Documentation> {
@@ -120,7 +121,7 @@ pub(crate) fn documentation_window() -> impl IntoElement {
 fn surface() -> impl IntoElement {
     state().update(|s| s.window = Some(current_window()));
     let visit = computed(|| state().with(|s| s.current.clone()));
-    let target = computed(move || visit.with(|v| v.location));
+    let target = computed(move || visit.with(|v| v.location.clone()));
     view()
         .flex_1()
         .min_h(px(0.))

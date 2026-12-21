@@ -22,6 +22,12 @@ How to use Bruk, and how to build on its module API.
 | [Writing a module](modules/README.md) | [Build a standalone module](modules/standalone.md), [the Rust SDK](modules/crate.md), [native module protocol 1.0 and schemas](modules/protocol.md), [testing](modules/testing.md) and [compatibility](modules/compatibility.md) |
 | [Manifest and capabilities](modules/manifest.md) | [Loading](modules/loading.md), [host services](modules/host-services.md) and [what Bruk does for every module](modules/host-guarantees.md) |
 | [Agent providers](modules/agent-providers/README.md) | [Status and installing](modules/agent-providers/installing.md), [signing in](modules/agent-providers/signing-in.md), [settings](modules/agent-providers/settings.md) and [sessions](modules/agent-providers/sessions.md) |
-| [Contribution guides](modules/README.md#contribution-guides) | [Secret providers](modules/secret-providers.md), [artifact exporters](modules/artifact-exporters.md), [OpenTelemetry exporters](modules/exporters.md), [settings panes](modules/settings-panes.md), [color themes](modules/themes.md), [definitions](modules/definitions.md), [issue sources](modules/issue-sources.md), [step types](modules/step-types.md), [commands and window chrome](modules/commands.md) and [views](modules/views.md) |
+| [Contribution guides](modules/README.md#contribution-guides) | [Secret providers](modules/secret-providers.md), [artifact exporters](modules/artifact-exporters.md), [OpenTelemetry exporters](modules/exporters.md), [settings panes](modules/settings-panes.md), [color themes](modules/themes.md), [help pages](modules/manual.md), [definitions](modules/definitions.md), [issue sources](modules/issue-sources.md), [step types](modules/step-types.md), [commands and window chrome](modules/commands.md) and [views](modules/views.md) |
+
+## Modules
+
+Help from installed modules. Each module that adds a page or a guide has an entry here in
+Documentation, and [bruk-help](agents/bruk-help.md#module-guides) serves the same pages.
+To add help to your own module, see [Help pages](modules/manual.md).
 
 Documentation for working on Bruk itself is in [`docs/`](../docs/README.md).

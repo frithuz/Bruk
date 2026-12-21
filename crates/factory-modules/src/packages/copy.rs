@@ -20,7 +20,7 @@ const TOO_MANY: &str = "Too many files or directories in the module package";
 const BAD_TYPE: &str = "Module packages may contain only regular files and directories";
 
 #[cfg(unix)]
-fn open_source(dir: impl std::os::fd::AsFd, path: &Path) -> io::Result<File> {
+pub(super) fn open_source(dir: impl std::os::fd::AsFd, path: &Path) -> io::Result<File> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
 
     let stat = statat(&dir, path, AtFlags::SYMLINK_NOFOLLOW)?;
