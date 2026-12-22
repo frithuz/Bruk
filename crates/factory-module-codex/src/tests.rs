@@ -2515,8 +2515,8 @@ fn codex_runs_on_the_build_a_relinked_node_points_at_now() {
         "the next launch should use the rebuild: {opened:?}"
     );
     assert_eq!(
-        t.node.launched()[2..],
-        [new.clone()],
+        &t.node.launched()[2..],
+        std::slice::from_ref(&new),
         "the relinked build runs, and the old one isn't started"
     );
     assert_eq!(t.node.probes(), 2, "looked for once more");
@@ -2600,7 +2600,7 @@ fn a_node_that_cant_start_with_no_working_replacement_fails_once_saying_what_to_
     .unwrap();
 
     t.open_and_close().unwrap();
-    assert_eq!(t.node.launched(), [old.clone()]);
+    assert_eq!(t.node.launched(), std::slice::from_ref(&old));
     assert_eq!(t.node.probes(), 1);
 
     t.node.break_build(&old);
