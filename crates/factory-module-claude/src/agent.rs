@@ -15,7 +15,7 @@ use factory_module_api::{
     agent::{
         AccountMethod, AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider,
         AgentSession, AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod,
-        AuthStatus, InstallRequest, InstallStatus, LoginOwnership, PromptCapabilities,
+        AuthStatus, InstallRequest, InstallStatus, LoginOwnership, PromptCapabilities, SandboxMode,
         SessionStartRequest, SignInRequest,
     },
     services::{ProcessEnvMode, ProcessSpec},
@@ -366,7 +366,7 @@ impl ClaudeAgent {
         credentials
             .apply(home.apply(
                 launch.process_spec(),
-                scratch.path(),
+                &scratch.adapter_path(),
                 settings::mcp_timeout_ms(ctx),
             ))
             .with_current_dir(&request.working_dir)
@@ -508,7 +508,7 @@ fn caveats() -> [Notice; 6] {
             "local-ports",
             NoticeTone::Info,
             "Local ports and a temporary folder in Workspace write",
-            "In workspace-write sessions, commands in Claude's sandbox can listen on and connect to ports on this Mac, other programs' included, so a test suite can start a local server. They can also write to a temporary folder of the session's own ($TMPDIR), removed when the session ends. Other hosts are still decided by the project's Network & sandbox escapes settings.",
+            "In workspace-write sessions, commands in Claude's sandbox can listen on and connect to ports on this Mac, other programs' included, so a test suite can start a local server. Commands can write files and use Unix sockets in the session's own temporary folder ($TMPDIR). Bruk removes it when the session ends. Other hosts are still decided by the project's Network & sandbox escapes settings.",
         ),
         Notice::new(
             "ad-hoc-signed",
@@ -771,7 +771,11 @@ impl AgentProvider for ClaudeAgent {
         let credentials = Credentials::current(ctx, method.as_deref())?.ok_or_else(missing_key)?;
         let launch = self.installer.launch(ctx)?;
         let home = ClaudeHome::prepare(ctx)?;
-        let scratch = Scratch::create(ctx)?;
+        let mut scratch = Scratch::create(ctx)?;
+        let mut sandbox = Self::sandbox(ctx);
+        if sandbox.command_sandbox() && request.sandbox_mode == SandboxMode::WorkspaceWrite {
+            sandbox = sandbox.with_temp_dir(scratch.prepare_for_commands()?);
+        }
         let spec = Self::session_spec(ctx, &launch, &home, &scratch, &request, &credentials);
         let native = crate::native::for_launch(
             &launch,
@@ -787,8 +791,6 @@ impl AgentProvider for ClaudeAgent {
             None => spec,
         };
         let estimate = login::cost_is_estimate(method.as_deref());
-        // Claude makes the scratch folder (`CLAUDE_CODE_TMPDIR`) sandboxed commands' `TMPDIR`.
-        let sandbox = Self::sandbox(ctx).with_temp_dir(scratch.path());
         let adapter = Arc::new(ClaudeAdapter::new(sandbox, estimate).with_native(native));
         let connection =
             AcpConnection::spawn(ctx, spec, Self::client_options(ctx), adapter, cancel)?;

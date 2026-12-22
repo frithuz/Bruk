@@ -122,6 +122,10 @@ command sandbox off. The command sandbox asks before a command first reaches a h
 it creates `~/.config/anthropic`, `/tmp/claude-host-<uid>` and `/tmp/cc-daemon-<uid>`, which stay
 empty.
 
+In Workspace write, sandboxed commands can listen on local ports and connect to services on
+your Mac. Tests that use Unix sockets can create and connect to them inside the session's
+temporary folder (`$TMPDIR`). Bruk removes that folder when the session ends.
+
 Bruk disables `ScheduleWakeup` in every Claude session, including chats, workflow steps and
 subagents. A workflow step can end as soon as Claude replies, so Claude needs to finish its
 checks in the current turn or report what blocked them.

@@ -6,9 +6,8 @@
 //!   `settings.json` in it is Bruk's ([`sandbox::claude::config_settings`]), written before
 //!   every start: only that file turns off `auto` and `bypassPermissions`.
 //! - **Temporary files** (`CLAUDE_CODE_TMPDIR`) go in a folder of the module's scratch area for
-//!   each process, removed once the process has stopped, rather than `/tmp/claude-<uid>/`.
-//!   Claude's command sandbox makes it the `TMPDIR` of the commands it runs, so a workspace-write
-//!   session may write in it ([`ClaudeSandbox::with_temp_dir`](sandbox::ClaudeSandbox::with_temp_dir)).
+//!   each process, removed once the process has stopped. Workspace-write sessions give Claude a
+//!   short name for it so sandboxed commands keep their `TMPDIR` inside it.
 //! - **The environment** keeps `HOME` (the host never changes it; Claude finds the keychain
 //!   through it), pins ACP v1, shortens how long a hanging MCP server holds the first prompt, and
 //!   never has `CLAUDE_CODE_EXECUTABLE`, which would swap in another `claude` and pass the
@@ -116,13 +115,55 @@ impl ClaudeHome {
 #[derive(Debug)]
 pub(crate) struct Scratch {
     path: PathBuf,
+    short: Option<tempfile::TempDir>,
 }
 
 impl Scratch {
     pub(crate) fn create(ctx: &ModuleContext) -> Result<Self, ModuleError> {
         Ok(Self {
             path: ctx.storage().create_temp_dir("claude-")?,
+            short: None,
         })
+    }
+
+    /// Use a short name in the adapter's environment, but give the sandbox the resolved
+    /// path that macOS checks when a command binds or connects to a socket.
+    pub(crate) fn prepare_for_commands(&mut self) -> Result<PathBuf, ModuleError> {
+        let target = self.path.canonicalize().map_err(io_error)?;
+        #[cfg(unix)]
+        self.make_short_path(&target)?;
+        Ok(target)
+    }
+
+    /// Claude Code 2.1.347 appends `/claude-<uid>` and falls back to the shared
+    /// `/tmp/claude-<uid>` for sandboxed commands if the path is long. Keep the files
+    /// in module storage and only the link in a short, private folder.
+    #[cfg(unix)]
+    fn make_short_path(&mut self, target: &Path) -> Result<(), ModuleError> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // A parent sandbox may only allow writes in its own short TMPDIR. Leave room
+        // for /XXXXXX/t and Claude's /claude-501 suffix (44 bytes in total).
+        let temp = std::env::temp_dir();
+        let parent = if temp.is_absolute() && temp.as_os_str().len() <= 24 {
+            temp.as_path()
+        } else {
+            Path::new("/tmp")
+        };
+        let dir = tempfile::Builder::new()
+            .prefix("")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+            .map_err(io_error)?;
+        self.short = Some(dir);
+        symlink(target, self.adapter_path()).map_err(io_error)
+    }
+
+    pub(crate) fn adapter_path(&self) -> PathBuf {
+        match &self.short {
+            Some(dir) => dir.path().join("t"),
+            None => self.path.clone(),
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {

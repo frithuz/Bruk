@@ -28,16 +28,10 @@
 //!   `excludedCommands`, `filesystem.allowWrite`), as the settings schema of the Claude Code that
 //!   `claude-agent-acp` 0.114.0 ships says, and its code does for `allowLocalBinding`. The
 //!   repository's MCP servers stay out (`strictMcpConfig`).
-//! - The command sandbox keeps commands off local ports and out of `$TMPDIR` unless told
-//!   otherwise, so a test suite that starts a local server or calls `mktemp` fails in it, with
-//!   EPERM (BRUK-228). A bind is refused unless `network.allowLocalBinding` is on. And Claude sets
-//!   a sandboxed command's `TMPDIR` to the adapter's `CLAUDE_CODE_TMPDIR`, but lets it write only
-//!   in its own `claude-<uid>` folder inside that and in `/tmp/claude`, which nothing creates.
-//!   So a workspace-write session turns `allowLocalBinding` on and may write to its
-//!   `CLAUDE_CODE_TMPDIR` ([`ClaudeSandbox::with_temp_dir`]), both in `--settings`. With
-//!   `allowLocalBinding` on, the macOS sandbox lets commands bind any local address and accept
-//!   connections there, and connect to any port on `localhost`, other services' included, but
-//!   still reach no other host without asking.
+//! - In workspace write, `network.allowLocalBinding` lets commands bind local ports and connect
+//!   to services on `localhost` (BRUK-228). Unix sockets need their own permission. Restrict
+//!   them to the session's temporary folder, where tests can start local services such as
+//!   Bruk's MCP server. Other hosts still require permission.
 //! - Claude checks deny rules before allow rules, whichever settings file has them, so a deny rule
 //!   in the repository's settings that covers Bruk's own tools (`mcp__bruk`, `mcp__*`) beats
 //!   Bruk's `allow: ["mcp__bruk"]`, and Claude would refuse every call to the start and wait tools
@@ -534,9 +528,8 @@ impl ClaudeSandbox {
         }
     }
 
-    /// The same, for an adapter started with `temp_dir` as its `CLAUDE_CODE_TMPDIR`, which
-    /// Claude makes the `TMPDIR` of sandboxed commands: a workspace-write session's commands may
-    /// write in it ([`ClaudeSandbox::session_options`]), so `mktemp` and the like work (BRUK-228).
+    /// The session's private temporary folder. Pass the real path, even if the adapter uses
+    /// a shorter symlink for `CLAUDE_CODE_TMPDIR`. macOS checks sockets at the resolved path.
     #[must_use]
     pub fn with_temp_dir(mut self, temp_dir: impl Into<PathBuf>) -> Self {
         self.temp_dir = Some(temp_dir.into());
@@ -595,9 +588,8 @@ impl ClaudeSandbox {
     ///   still asking first;
     /// - workspace write: the sandbox on, with sandboxed commands not asking, unless the tool
     ///   lists allow only some commands ([`tools::claude::commands_must_ask`]), listening on and
-    ///   connecting to local ports (`network.allowLocalBinding`), and writing to their `TMPDIR`
-    ///   when it is known (`filesystem.allowWrite`, [`ClaudeSandbox::with_temp_dir`]), so a test
-    ///   suite runs (BRUK-228);
+    ///   connecting to local ports (`network.allowLocalBinding`), and writing files and using
+    ///   Unix sockets inside the folder set by [`ClaudeSandbox::with_temp_dir`];
     /// - full access, or without a working sandbox: the sandbox off.
     ///
     /// A session with Bruk's own MCP server
@@ -708,12 +700,12 @@ impl ClaudeSandbox {
                     .collect();
                 sandbox["filesystem"] = json!({ "denyWrite": protected });
             }
-            // A test suite's local server can listen, and its client reach it, and `mktemp`
-            // works (BRUK-228).
             SandboxMode::WorkspaceWrite => {
                 sandbox["network"] = json!({ "allowLocalBinding": true });
                 if let Some(dir) = &self.temp_dir {
-                    sandbox["filesystem"] = json!({ "allowWrite": [dir.display().to_string()] });
+                    let path = dir.display().to_string();
+                    sandbox["filesystem"] = json!({ "allowWrite": [&path] });
+                    sandbox["network"]["allowUnixSockets"] = json!([path]);
                 }
             }
             SandboxMode::FullAccess => {}
@@ -893,12 +885,15 @@ mod tests {
     }
 
     #[test]
-    fn workspace_write_commands_can_use_local_ports_and_their_temporary_folder() {
+    fn workspace_write_commands_can_use_local_ports_and_sockets_in_their_temporary_folder() {
         let sandbox = ClaudeSandbox::new(true).with_temp_dir("/b/modules/bruk.claude/tmp/claude-1");
         let write = sandbox.session_options(&request(SandboxMode::WorkspaceWrite));
         assert_eq!(
             write["settings"]["sandbox"]["network"],
-            json!({ "allowLocalBinding": true })
+            json!({
+                "allowLocalBinding": true,
+                "allowUnixSockets": ["/b/modules/bruk.claude/tmp/claude-1"]
+            })
         );
         assert_eq!(
             write["settings"]["sandbox"]["filesystem"],
@@ -915,8 +910,8 @@ mod tests {
             false
         );
         assert_eq!(
-            options["settings"]["sandbox"]["network"]["allowLocalBinding"],
-            true
+            options["settings"]["sandbox"]["network"],
+            write["settings"]["sandbox"]["network"]
         );
         assert_eq!(
             options["settings"]["sandbox"]["filesystem"]["allowWrite"],

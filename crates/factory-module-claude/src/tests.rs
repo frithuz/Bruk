@@ -342,7 +342,9 @@ fn the_descriptor_says_what_claude_does() {
     }
     let local = &descriptor.caveats[2].body;
     assert!(
-        local.contains("ports on this Mac") && local.contains("$TMPDIR"),
+        local.contains("ports on this Mac")
+            && local.contains("$TMPDIR")
+            && local.contains("Unix sockets"),
         "{local}"
     );
 }
@@ -491,12 +493,23 @@ fn sessions_start_apart_from_the_users_claude() {
     assert!(!spec.env.contains_key("HOME"), "HOME stays the user's");
     let tmp = PathBuf::from(&spec.env["CLAUDE_CODE_TMPDIR"]);
     assert!(tmp.is_dir());
+    let target = tmp.canonicalize().unwrap();
     let scratch = f.host.module_root().canonicalize().unwrap().join("tmp");
     assert!(
-        tmp.canonicalize().unwrap().starts_with(&scratch),
+        target.starts_with(&scratch),
         "{} isn't in the module's scratch area",
         tmp.display()
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Long overrides make Claude Code 2.1.347 use a shared /tmp/claude-<uid> instead.
+        assert!(tmp.as_os_str().len() <= 33, "{}", tmp.display());
+        assert!(tmp.is_symlink());
+        let parent = tmp.parent().unwrap().metadata().unwrap();
+        assert_eq!(parent.permissions().mode() & 0o777, 0o700);
+    }
 
     // Bruk's settings file: no `auto`, no `bypassPermissions`, sessions start in `default`.
     let settings: Value =
@@ -533,15 +546,14 @@ fn sessions_start_apart_from_the_users_claude() {
         options["settings"]["sandbox"]["allowUnsandboxedCommands"],
         false
     );
-    // Its commands can use local ports, and write to their `TMPDIR`, which Claude makes the
-    // adapter's `CLAUDE_CODE_TMPDIR` (BRUK-228).
+    // Seatbelt checks the real path, even when commands use the short name.
     assert_eq!(
-        options["settings"]["sandbox"]["network"]["allowLocalBinding"],
-        true
+        options["settings"]["sandbox"]["network"],
+        json!({ "allowLocalBinding": true, "allowUnixSockets": [&target] })
     );
     assert_eq!(
         options["settings"]["sandbox"]["filesystem"]["allowWrite"],
-        json!([tmp.display().to_string()])
+        json!([&target])
     );
     let prompt = new["systemPrompt"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(new["systemPrompt"]["mode"], "append");
@@ -603,7 +615,13 @@ fn sessions_start_apart_from_the_users_claude() {
     // Closing stops the adapter and removes its temporary folder.
     session.close().unwrap();
     drop(session);
-    assert!(!tmp.exists(), "{} is left behind", tmp.display());
+    assert!(!target.exists(), "{} is left behind", target.display());
+    #[cfg(unix)]
+    assert!(
+        !tmp.parent().unwrap().exists(),
+        "{} is left behind",
+        tmp.display()
+    );
 }
 
 /// An adapter that offers `fast` and `ultracode` as `on`/`off` selects, as `claude-agent-acp`
@@ -671,6 +689,8 @@ fn read_only_sessions_have_no_writing_tools() {
         json!([])
     );
     let settings = &new["_meta"]["claudeCode"]["options"]["settings"];
+    assert!(settings["sandbox"].get("network").is_none());
+    assert!(!Path::new(&f.adapter_spec(0).env["CLAUDE_CODE_TMPDIR"]).is_symlink());
     // Read-only sessions also deny the writing tools.
     assert_eq!(
         settings["permissions"]["deny"],
