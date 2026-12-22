@@ -15,6 +15,7 @@ setup() {
 #!/bin/sh
 echo "$CARGO_BUILD_JOBS $*" >> calls
 if [ "$1" = clippy ]; then
+  if [ "$2" != --fix ]; then exit "${CHECK_EXIT:-0}"; fi
   if [ -n "$FIX" ]; then echo fixed > crates/one/src/lib.rs; fi
   exit "${CLIPPY_EXIT:-0}"
 fi
@@ -58,6 +59,7 @@ SH
   /bin/bash scripts/lint-fix.sh --staged
   grep -qx '2 clippy --fix --locked --allow-dirty --all-targets -p one -p two' calls
   grep -qx '2 fmt -p one -p two' calls
+  grep -qx '2 clippy --all-targets --frozen -p one -p two -- -D warnings' calls
 }
 
 @test "manual lint:fix runs on the whole workspace" {
@@ -83,6 +85,7 @@ SH
 
   git add crates/one
   pnpm lint:fix --staged
+  [ "$(tail -1 calls)" = '2 clippy --all-targets --frozen -p one -- -D warnings' ]
 }
 
 @test "the hook protects partially staged files before running either tool" {
@@ -104,4 +107,16 @@ SH
   [ "$status" -ne 0 ]
   [ "$(wc -l < calls)" -eq 1 ]
   grep -q 'clippy' calls
+}
+
+@test "pre-commit rejects warnings left after a successful Clippy fix pass" {
+  sh etc/git/install.sh
+  printf '#!/bin/sh\nexit 0\n' > zizmor
+  chmod +x zizmor
+  touch crates/one/src/lib.rs
+  git add crates/one
+  export CHECK_EXIT=101
+  run git hook run pre-commit
+  [ "$status" -ne 0 ]
+  [ "$(tail -1 calls)" = '2 clippy --all-targets --frozen -p one -- -D warnings' ]
 }

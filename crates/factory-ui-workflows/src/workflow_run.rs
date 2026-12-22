@@ -1350,6 +1350,31 @@ fn module_tab_content(module_tab: Memo<Option<String>>) -> impl IntoElement {
 
 // --- Output Tab -------------------------------------------------------------------------
 
+fn output_entries(step: &RunStepDetail) -> Vec<(usize, StepTranscriptEntry)> {
+    let mut entries = step
+        .transcript
+        .iter()
+        .cloned()
+        .enumerate()
+        .collect::<Vec<_>>();
+    // Older shell transcripts marked all stderr as ERR. Modules use ERR for actual errors.
+    if step.step_kind != "shell_command" {
+        return entries;
+    }
+    for (_, entry) in &mut entries {
+        let StepTranscriptEntry::ToolCall { output_lines, .. } = entry else {
+            continue;
+        };
+        for line in output_lines {
+            if line.badge.as_deref() == Some("ERR") {
+                line.badge = Some("stderr".to_owned());
+                line.badge_tone = TerminalBadgeTone::Info;
+            }
+        }
+    }
+    entries
+}
+
 /// The Output tab of the run's step `step_index`: its transcript, each entry kept as others land
 /// and drawn again only when it changes itself, then what the step waits for, if anything.
 fn output_tab_view(
@@ -1362,13 +1387,7 @@ fn output_tab_view(
         run.with(|run| {
             run.steps
                 .get(step_index)
-                .map(|step| {
-                    step.transcript
-                        .iter()
-                        .cloned()
-                        .enumerate()
-                        .collect::<Vec<_>>()
-                })
+                .map(output_entries)
                 .unwrap_or_default()
         })
     });
@@ -2327,7 +2346,7 @@ fn terminal_output_row(line: &TerminalLine) -> impl IntoElement {
         };
         row = row.child(
             text(badge.clone())
-                .w(px(36.0))
+                .min_w(px(36.0))
                 .flex_shrink_0()
                 .app_class("font-mono")
                 .text_size(px(11.5))

@@ -132,8 +132,10 @@ Existing checkouts can run `pnpm run postinstall` if pnpm skips an up-to-date in
 Before a commit, Clippy applies automatic fixes and rustfmt formats the workspace crates with
 staged Rust sources or crate manifests. Both tools can edit a whole crate, so the hook stops
 before touching a crate with unstaged Rust changes. If it makes edits, review and stage them
-before retrying the commit. The hook leaves the index alone. `pnpm lint:fix` applies both tools
-to the whole workspace, including unstaged changes.
+before retrying the commit. The hook leaves the index alone. Once the sources match the index,
+the hook runs Clippy again on all targets of those crates. As in CI, any remaining warning
+blocks the commit. `pnpm lint:fix` applies both tools to the whole workspace, including
+unstaged changes.
 
 Before each commit, `pnpm zizmor` audits GitHub Actions workflows and composite actions in
 the current checkout. A failed audit blocks the commit.

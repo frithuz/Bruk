@@ -45,3 +45,6 @@ check_sources "Stage or set aside these unstaged Rust changes before applying fi
 "${clippy[@]}" "${packages[@]}"
 cargo fmt "${packages[@]}"
 check_sources "Clippy or rustfmt changed files. Review the diff, stage the fixes and retry the commit."
+
+# --fix can downgrade denied lints to warnings. Check the reviewed sources as CI does.
+cargo clippy --all-targets --frozen "${packages[@]}" -- -D warnings

@@ -213,6 +213,11 @@ attempt ran, the result it returned and the route taken. A skipped path differs 
 ran and failed. Follow a wait to its gate, timer or held operation. A new run picks up edits
 to the source. Earlier runs keep their diagram and history.
 
+In a shell step's **Output**, expand **Run** to see the command's output. The `stderr`
+label marks the stream many tools use for progress and warnings. Check the exit code
+on the command to see whether it succeeded. For long output, Bruk shows the beginning
+and end of each stream and counts the lines omitted in between.
+
 For a run with agents, compare **Configured** at launch with **Used** for actual attempts.
 An account on a skipped path can be configured without being used. Check any
 [account changes](held-runs.md#account-changes) and select a step to see its **Account**

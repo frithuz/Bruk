@@ -1406,6 +1406,7 @@ states:
         number: 1,
         step_id: "test".to_owned(),
         node_path: NodePath::new().child("test").child("test"),
+        step_kind: "shell_command".to_owned(),
         title: "Test".to_owned(),
         status: RunStepStatus::Done,
         actor_badge: factory_workflows::shell_step_actor(LONG_COMMAND),
@@ -1419,7 +1420,8 @@ states:
                     line(None, LONG_OUTPUT_LINE, None),
                     line(Some("New"), LONG_READ_PATH, Some("+12 \u{2212}0")),
                     line(None, UNBROKEN_LINE, None),
-                    line(None, "test result: ok", None),
+                    // Earlier runs saved even successful shell diagnostics as ERR.
+                    line(Some("ERR"), "test result: ok", None),
                 ],
                 expanded: true,
             },
@@ -1611,6 +1613,8 @@ fn long_pills_tool_titles_and_output_lines_stay_inside_the_run_view() {
         layout.assert_inside(whole, output);
     }
     assert_eq!(layout.edges(&badge).top, layout.edges(&new_path).top);
+    layout.assert_one_line(&inside("text:stderr"));
+    assert!(!app.screen().matches(&inside("text:ERR")).unwrap());
     layout.assert_one_line(&inside("text:test result: ok"));
     let unbroken = inside(&format!("text:{UNBROKEN_LINE}"));
     layout.assert_one_line(&unbroken);
