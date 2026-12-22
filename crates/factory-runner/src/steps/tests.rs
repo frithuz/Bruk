@@ -21,7 +21,7 @@ use factory_workflows::{
         ShellCommandStepDef,
     },
     node_path::NodePath,
-    workflow_run::{RunStepStatus, StepTranscriptEntry},
+    workflow_run::{RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, ToolStatusTone},
 };
 use tempfile::TempDir;
 
@@ -211,6 +211,55 @@ fn a_shell_steps_actor_is_one_short_line_of_its_rendered_command() {
         actor(&events),
         "Shell · true --one --two --three --four --five --s…"
     );
+}
+
+#[test]
+fn shell_stderr_labels_the_stream_and_exit_status_reports_failure() {
+    for (code, tone) in [(0, ToolStatusTone::Success), (3, ToolStatusTone::Error)] {
+        let StepTranscriptEntry::ToolCall {
+            status_text,
+            status_tone,
+            output_lines,
+            expanded,
+            ..
+        } = super::run_entry(
+            "publish".into(),
+            code,
+            &["PR URL".into()],
+            &["Checking crates".into(), "warning: unused".into()],
+        )
+        else {
+            panic!("expected a command");
+        };
+        assert_eq!(status_text, format!("exit {code}"));
+        assert_eq!(status_tone, tone);
+        assert_eq!(expanded, code != 0);
+        assert_eq!(output_lines.len(), 3);
+        assert_eq!(output_lines[0].badge, None);
+        for line in &output_lines[1..] {
+            assert_eq!(line.badge.as_deref(), Some("stderr"));
+            assert_eq!(line.badge_tone, TerminalBadgeTone::Info);
+        }
+    }
+}
+
+#[test]
+fn long_shell_output_keeps_each_streams_start_and_end_and_counts_omissions() {
+    let lines = (1..=90).map(|n| n.to_string()).collect::<Vec<_>>();
+    let StepTranscriptEntry::ToolCall { output_lines, .. } =
+        super::run_entry("check".into(), 0, &lines, &lines[..41])
+    else {
+        panic!("expected a command");
+    };
+    assert_eq!(output_lines.len(), 120);
+    let (stdout, stderr) = output_lines.split_at(80);
+    assert_eq!(stdout[0].text, "1");
+    assert_eq!(stdout[40].text, "… 11 lines omitted …");
+    assert_eq!(stdout[79].text, "90");
+    assert_eq!(stderr[0].text, "1");
+    assert_eq!(stderr[20].text, "… 2 lines omitted …");
+    assert_eq!(stderr[20].badge.as_deref(), Some("stderr"));
+    assert_eq!(stderr[39].text, "41");
 }
 
 /// Process exit is data in every state, including a retry.

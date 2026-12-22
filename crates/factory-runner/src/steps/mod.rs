@@ -518,36 +518,44 @@ const RUN_ENTRY_STDOUT_LINES: usize = 80;
 /// How many lines of what a command printed to stderr its `Run` entry shows, after its stdout.
 const RUN_ENTRY_STDERR_LINES: usize = 40;
 
-/// The `Run` entry a step's transcript shows for a command that ran to its end, `target` as the
-/// entry names it: its exit code, then the first lines it printed to `stdout` and the first it
-/// printed to `stderr`, badged ERR, expanded when it failed. The caller redacts the lines
-/// before passing them in.
+/// Keep the command's opening context and final diagnostics within the stream's line budget.
+fn append_stream(
+    output: &mut Vec<TerminalLine>,
+    lines: &[String],
+    limit: usize,
+    badge: Option<&str>,
+) {
+    let line = |text| TerminalLine {
+        badge: badge.map(str::to_owned),
+        badge_tone: TerminalBadgeTone::Info,
+        text,
+        muted_suffix: None,
+    };
+    if lines.len() <= limit {
+        output.extend(lines.iter().cloned().map(line));
+        return;
+    }
+    let head = limit / 2;
+    let omitted = lines.len() - limit + 1; // The marker takes one line.
+    output.extend(lines[..head].iter().cloned().map(line));
+    output.push(line(format!("… {omitted} lines omitted …")));
+    output.extend(lines[head + omitted..].iter().cloned().map(line));
+}
+
+/// The caller redacts both streams. The exit code determines the command's status.
 pub(crate) fn run_entry(
     target: String,
     exit_code: i32,
     stdout: &[String],
     stderr: &[String],
 ) -> StepTranscriptEntry {
-    let mut output_lines: Vec<TerminalLine> = stdout
-        .iter()
-        .take(RUN_ENTRY_STDOUT_LINES)
-        .map(|line| TerminalLine {
-            badge: None,
-            badge_tone: TerminalBadgeTone::Info,
-            text: line.clone(),
-            muted_suffix: None,
-        })
-        .collect();
-    output_lines.extend(
-        stderr
-            .iter()
-            .take(RUN_ENTRY_STDERR_LINES)
-            .map(|line| TerminalLine {
-                badge: Some("ERR".to_owned()),
-                badge_tone: TerminalBadgeTone::Fail,
-                text: line.clone(),
-                muted_suffix: None,
-            }),
+    let mut output_lines = Vec::new();
+    append_stream(&mut output_lines, stdout, RUN_ENTRY_STDOUT_LINES, None);
+    append_stream(
+        &mut output_lines,
+        stderr,
+        RUN_ENTRY_STDERR_LINES,
+        Some("stderr"),
     );
     StepTranscriptEntry::ToolCall {
         verb: "Run".to_owned(),
