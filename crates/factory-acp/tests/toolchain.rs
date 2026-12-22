@@ -17,7 +17,7 @@ use factory_acp::{
 };
 use factory_module_api::{
     CancelToken, NoProgress,
-    services::{Checksum, HttpError, ProcessSpec},
+    services::{Checksum, HttpError, ProcessOutput, ProcessSpec},
     settings::{SettingActionOutcome, SettingsItem},
     testing::{RecordingProgress, TestHost},
 };
@@ -613,4 +613,79 @@ fn a_copy_that_has_gone_is_looked_for_again() {
     let selection = toolchain.node(&ctx, None, &cancel());
     assert!(selection.selected.is_none());
     assert!(selection.note.is_some());
+}
+
+/// BRUK-912: Homebrew relinks `bin/node` to a rebuild of the same version and leaves the old
+/// build on disk. The probe of the link reports whichever build it points at now, as Node.js's
+/// `process.execPath` does.
+#[cfg(unix)]
+#[test]
+fn a_node_whose_symlink_now_points_at_another_build_is_looked_for_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(dir.path());
+    let ctx = host.context();
+    let bin = dir.path().join("homebrew/bin");
+    host.process().set_login_shell_path([bin.clone()]);
+    let cellar = dir.path().join("homebrew/Cellar/node");
+    let old = cellar.join("26.15.1/bin/node");
+    let new = cellar.join("26.15.1_1/bin/node");
+    put(&old, BINARY);
+    put(&new, BINARY);
+    let found_at = bin.join("node");
+    link(&old, &found_at);
+    {
+        let found_at = found_at.clone();
+        host.process().respond_with(move |spec: &ProcessSpec| {
+            (spec.program == found_at && spec.args.first().map(String::as_str) == Some("-e")).then(
+                || {
+                    let exec_path = fs::canonicalize(&found_at).unwrap();
+                    Ok(ProcessOutput::ok(format!(
+                        "\n__BRUK_NODE__{}\n",
+                        serde_json::json!({ "version": "v26.15.1", "execPath": exec_path })
+                    )))
+                },
+            )
+        });
+    }
+    let old = fs::canonicalize(&old).unwrap();
+    let new = fs::canonicalize(&new).unwrap();
+    let toolchain = toolchain();
+
+    let selected = toolchain.node(&ctx, None, &cancel()).selected.unwrap();
+    assert_eq!(selected.program, old);
+
+    // Unchanged, it isn't asked again.
+    toolchain.node(&ctx, None, &cancel());
+    assert_eq!(probes_of(&host, &found_at).len(), 1);
+
+    // Relinked to the rebuild; the old build is still there.
+    fs::remove_file(&found_at).unwrap();
+    link(&new, &found_at);
+    assert!(old.is_file());
+
+    let selection = toolchain.node(&ctx, None, &cancel());
+    let selected = selection.selected.unwrap();
+    assert_eq!(
+        selected.program, new,
+        "the next launch should use the build the link points at now"
+    );
+    assert_eq!(selected.origin, ToolOrigin::User);
+    assert_eq!(selected.version, "26.15.1");
+    assert_eq!(selection.note, None);
+    assert_eq!(
+        probes_of(&host, &found_at).len(),
+        2,
+        "looked for once more, after the link changed"
+    );
+
+    // And remembered again.
+    toolchain.node(&ctx, None, &cancel());
+    assert_eq!(probes_of(&host, &found_at).len(), 2);
+
+    // "Use Bruk's copy" still wins over the user's Node.js, without asking it again.
+    toolchain
+        .set_choice(&ctx, Tool::Node, ToolChoice::Bruks)
+        .unwrap();
+    assert!(toolchain.node(&ctx, None, &cancel()).selected.is_none());
+    assert_eq!(probes_of(&host, &found_at).len(), 2);
 }

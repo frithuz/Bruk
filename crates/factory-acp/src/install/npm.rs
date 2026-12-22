@@ -466,6 +466,48 @@ impl NpmAgentInstaller {
         })
     }
 
+    /// After the Node.js at `failed` ([`AgentLaunch::program`]) ended before the agent
+    /// initialized (`error`): when it was the user's (`bruks_copy` false, no
+    /// [`AgentLaunch::runtime_lease`]), looks for their Node.js once more, which runs each
+    /// candidate, and launches on the Node.js that finds when it's another one. Otherwise an error
+    /// that names the Node.js that failed and says what to do. Call it at most once a launch,
+    /// before any session.
+    pub fn relaunch_after_failed_start(
+        &self,
+        ctx: &ModuleContext,
+        failed: &Path,
+        bruks_copy: bool,
+        error: AgentError,
+        cancel: &CancelToken,
+    ) -> Result<AgentLaunch, AgentError> {
+        let name = &self.spec.name;
+        let node = failed.display();
+        if !bruks_copy {
+            ctx.log().warn(
+                LOG_TARGET,
+                &format!("npm.launch.node_failed agent={name} looking_again=true"),
+            );
+            self.toolchain.redetect(ctx, cancel);
+            if cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            if let Ok(launch) = self.launch(ctx)
+                && launch.program != failed
+            {
+                return Ok(launch);
+            }
+        }
+        Err(AgentError::ProcessFailed {
+            message: format!(
+                "{error}\n\nThe Node.js at {node} couldn't start {name}, and Bruk found no other Node.js that works. Repair or reinstall it and choose Re-detect in {name}'s settings, choose Use Bruk's copy there, or restart Bruk."
+            ),
+            exit_code: match error {
+                AgentError::ProcessFailed { exit_code, .. } => exit_code,
+                _ => None,
+            },
+        })
+    }
+
     /// The agent's sections for its settings page:
     ///
     /// - [`RUNTIME_SECTION`], "Node.js and pnpm": [`Toolchain::settings_items`], with the

@@ -162,6 +162,20 @@ pub struct FoundTool {
     pub program: PathBuf,
     /// Where it was found (`/opt/homebrew/bin/node`, a shim, a pnpm `cmd-shim` script).
     pub found_at: PathBuf,
+    /// For Node.js, what `found_at` resolved to when it was found: when it resolves elsewhere
+    /// now (Homebrew relinked it), Bruk looks again. A version manager's shim resolves to itself
+    /// however it switches, so it isn't asked again on every launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_at_target: Option<PathBuf>,
+}
+
+impl FoundTool {
+    /// Whether `found_at` now resolves to something other than when it was found.
+    pub(crate) fn relinked(&self) -> bool {
+        self.found_at_target
+            .as_ref()
+            .is_some_and(|target| fs::canonicalize(&self.found_at).ok().as_ref() != Some(target))
+    }
 }
 
 /// A Node.js or pnpm of the user's that Bruk can't use, and why.
@@ -340,6 +354,7 @@ fn find_node(
                 tool: Tool::Node,
                 version: version.to_string(),
                 program,
+                found_at_target: fs::canonicalize(&candidate).ok(),
                 found_at: candidate,
             });
         }
@@ -444,6 +459,7 @@ fn find_pnpm(
                 version: version.to_string(),
                 program,
                 found_at: candidate,
+                found_at_target: None,
             });
         }
     }
