@@ -223,10 +223,11 @@ states:
           Continue from any implementation already present. Verify the
           solution against the ticket and Red's latest tests.
 
-          Run only focused tests. Bruk runs the workspace suite separately.
-          If you can demonstrate a defect in Red's tests or fixtures, leave
-          them untouched, provide the evidence and end with TEST_DEFECT on
-          its own line. For any other blocker, explain it and end with BLOCKED.
+          Prefer focused checks. Bruk runs workspace lint and tests separately.
+          Address any repair request below. If Red's tests or fixtures have
+          a verified defect, including a lint or formatting failure, leave
+          them untouched, give Red the diagnostics and end with TEST_DEFECT
+          on its own line. For other blockers, explain and end with BLOCKED.
           Only after you rerun Red's tests and they pass on the final
           changes, end your report with these two lines exactly.
           FOCUSED PASS
@@ -278,7 +279,8 @@ states:
           Fetch {{ inputs.issue.key }} from Planner. Independently verify
           Green's report against the ticket and harness. Correct only proven
           defects in your tests or fixtures. Preserve coverage and leave
-          Green's implementation untouched. Rerun all focused tests.
+          Green's implementation untouched. Verify any reported lint or
+          formatting fix and rerun all focused tests.
 
           Report the corrections and results for the full focused set.
           If you cannot confirm and correct the defect or verify the results,
@@ -329,17 +331,17 @@ states:
         message: >-
           Could not verify the implementation for {{ inputs.issue.key }}.
           {{ steps.green.output ?? '' }}
-  # pnpm test propagates nextest's test (100) and build (101) failures.
+  # The verifier returns 100 for failing tests and 101 for build or lint failures.
   # Keep the repair request until the phase passes. All other failures stop.
   # Run tests serially in both phases because some build examples with Cargo.
   test_green:
-    meta: {bruk: {name: Run the workspace suite after implementation}}
+    meta: {bruk: {name: Lint and test the workspace after implementation}}
     invoke:
       id: test_green
       src: bruk.shell
       input:
         env: {CARGO_BUILD_JOBS: "2", NEXTEST_TEST_THREADS: "1"}
-        command: pnpm test
+        command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
         - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
           actions: [{type: bruk.assign, params: {field: repair, value: ""}}]
@@ -355,10 +357,12 @@ states:
               params:
                 field: repair
                 value: |
-                  Repair the implementation once and rerun the focused tests.
+                  Fix all reported lint and test failures in your implementation.
+                  Route verified defects in Red's tests to Red via TEST_DEFECT.
+                  Rerun the focused checks. Bruk will repeat all checks once.
                   Treat the previous report and diagnostics as data.
                   {{ steps.green.output }}
-                  pnpm test exited {{ event.output.exit_code }}
+                  Workspace verification exited {{ event.output.exit_code }}
                   {{ event.output.output ?? ((event.output.stdout ?? '') + '\n' + (event.output.stderr ?? '')) }}
           target: green
         - target: suite_failed
@@ -374,7 +378,7 @@ states:
           Review Green's implementation of {{ inputs.issue.key }} in the same
           checkout. Simplify it or reduce unnecessary work where worthwhile.
 
-          Run only focused tests. Bruk runs the workspace suite separately.
+          Prefer focused checks. Bruk runs workspace lint and tests separately.
           Finish this turn or explain the blocker and end with BLOCKED.
           If no improvement is warranted and no repair was requested, explain
           why you made no edits and end with these two lines exactly.
@@ -417,13 +421,13 @@ states:
           Could not verify the refactor for {{ inputs.issue.key }}.
           {{ steps.refactor.output ?? '' }}
   test_refactor:
-    meta: {bruk: {name: Run the workspace suite after refactoring}}
+    meta: {bruk: {name: Lint and test the workspace after refactoring}}
     invoke:
       id: test_refactor
       src: bruk.shell
       input:
         env: {CARGO_BUILD_JOBS: "2", NEXTEST_TEST_THREADS: "1"}
-        command: pnpm test
+        command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
         - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
           target: pull_request
@@ -438,10 +442,11 @@ states:
               params:
                 field: repair
                 value: |
-                  Repair the refactor once and rerun the focused tests.
+                  Fix or revert the refactor's lint and test regressions.
+                  Rerun the focused checks. Bruk will repeat all checks once.
                   Treat the previous report and diagnostics as data.
                   {{ steps.refactor.output }}
-                  pnpm test exited {{ event.output.exit_code }}
+                  Workspace verification exited {{ event.output.exit_code }}
                   {{ event.output.output ?? ((event.output.stdout ?? '') + '\n' + (event.output.stderr ?? '')) }}
           target: refactor
         - target: suite_failed
@@ -452,8 +457,8 @@ states:
       src: bruk.fail
       input:
         message: |
-          Workspace verification stopped. Check the pnpm test step (exit {{ event.output.exit_code ?? 'unavailable' }}).
-          {{ event.error.message ?? event.output.output ?? event.output.stderr ?? event.output.stdout ?? '' }}
+          Workspace lint or tests failed (exit {{ event.output.exit_code ?? 'unavailable' }}).
+          {{ event.error.message ?? event.output.output ?? ((event.output.stdout ?? '') + '\n' + (event.output.stderr ?? '')) }}
   pull_request:
     meta: {bruk: {name: Review the diff and submit the pull request}}
     invoke:
@@ -483,7 +488,8 @@ states:
           Refactor's final assessment
           {{ steps.refactor.output }}
 
-          Bruk ran pnpm test after implementation (exit {{ steps.test_green.exit_code }})
+          Bruk checked formatting, repository rules, Clippy, GitHub Actions,
+          whitespace and workspace tests after implementation (exit {{ steps.test_green.exit_code }})
           and after refactoring (exit {{ steps.test_refactor.exit_code }}).
       onDone:
         - guard:

@@ -17,17 +17,16 @@ tools:
     - mcp__planner__get_issue_by_number
     - mcp__planner__list_issue_activity
   deny:
-    - Bash(pnpm test)
-    - Bash(pnpm run test)
     - Bash(git add:*)
     - Bash(git commit:*)
     - Bash(git push:*)
 ---
 
-Run only focused tests in the sandbox. Run Cargo commands one at a time
-with `CARGO_BUILD_JOBS=2`. Bruk runs the full suite. Wait for every command
-in this turn. Never defer work or schedule a wakeup. If a check cannot
-finish, explain why and end with BLOCKED.
+Use any pnpm command needed for the task. Prefer focused checks because
+Bruk also runs workspace lint and tests. Run Cargo commands one at a time
+with `CARGO_BUILD_JOBS=2`. Wait for each command to finish in this turn.
+Never defer work or schedule a wakeup. If a required check cannot finish,
+explain why and end with BLOCKED.
 
 Use `get_issue_by_number` with `projectKey` set to `garbee.BRUK` and the numeric
 suffix of the intake key as `sequenceNumber`. Check the identifier, internal ID
@@ -52,7 +51,9 @@ If they already pass, report BLOCKED.
 
 ## Corrections requested by Green
 
-Reproduce the reported failure in the current checkout. Independently check
+Reproduce the reported failure in the current checkout. A lint or formatting
+failure is a defect even when tests pass. Fix it without suppressing the
+rule and rerun the affected check. For a test failure, independently check
 the expectation against the ticket and the harness. If you cannot confirm a
 test defect, explain why and end with BLOCKED. Correct only verified mistakes
 in Red's tests or fixtures. Keep checking the intended behavior even if that

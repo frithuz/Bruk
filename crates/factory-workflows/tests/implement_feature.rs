@@ -1,4 +1,5 @@
 //! Exercise Bruk's own project workflow without running agents or publishing.
+use factory_module_api::agent::{ToolCheck, ToolPolicy};
 use factory_types::ProjectSandboxMode;
 use factory_workflows::{
     definitions::BrukCatalog,
@@ -58,7 +59,10 @@ fn prompt(run: &Run) -> &str {
 fn suite(run: &mut Run, id: &str, code: i32) {
     let work = &run.pending()[0];
     assert_eq!(work.src, "bruk.shell");
-    assert_eq!(work.input["command"], "pnpm test");
+    assert_eq!(
+        work.input["command"],
+        "bash .agents/bruk/scripts/verify-workspace.sh"
+    );
     assert_eq!(work.input["env"]["CARGO_BUILD_JOBS"], "2");
     assert_eq!(work.input["env"]["NEXTEST_TEST_THREADS"], "1");
     finish(
@@ -90,15 +94,30 @@ fn refactored(report: &str) -> Run {
 }
 
 #[test]
-fn focused_agents_remain_sandboxed_and_leave_the_workspace_suite_to_bruk() {
+fn coding_agents_can_run_pnpm_but_leave_publication_to_bruk() {
     let catalog = project();
     for name in ["red", "green", "refactor"] {
         let agent = catalog.resolve_agent(name).unwrap();
         assert_eq!(agent.sandbox, Some(ProjectSandboxMode::WorkspaceWrite));
-        for tool in ["Bash(pnpm test)", "Bash(pnpm run test)"] {
+        let policy = ToolPolicy::new(&agent.tools.allow, &agent.tools.deny);
+        for command in [
+            "pnpm test",
+            "pnpm run test",
+            "pnpm lint",
+            "pnpm run lint",
+            "pnpm -C scripts fmt:check",
+            "pnpm exec cargo test -p factory-workflows",
+        ] {
+            assert_eq!(
+                policy.check("Bash", Some(command)),
+                ToolCheck::Allowed,
+                "{name}: {command}"
+            );
+        }
+        for command in ["git add .", "git commit -m work", "git push origin HEAD"] {
             assert!(
-                agent.tools.deny.iter().any(|rule| rule == tool),
-                "{name}: {tool}"
+                matches!(policy.check("Bash", Some(command)), ToolCheck::Denied(_)),
+                "{name}: {command}"
             );
         }
     }
@@ -274,6 +293,29 @@ fn test_correction_does_not_reset_the_suite_repair_limit() {
 }
 
 #[test]
+fn lint_in_passing_tests_can_go_back_to_red_before_a_fresh_check() {
+    let mut run = implemented();
+    let diagnostic = "tests.rs:2517: unnecessary clone\npnpm lint exited 101\npnpm test passed";
+    finish(
+        &mut run,
+        "test_green",
+        json!({"exit_code":101,"output":diagnostic}),
+    );
+    assert!(prompt(&run).contains(diagnostic));
+    assert!(prompt(&run).contains("TEST_DEFECT"));
+    reply(&mut run, "green", &format!("{diagnostic}\nTEST_DEFECT"));
+    assert!(prompt(&run).contains(diagnostic));
+    correct_tests(&mut run, CORRECTED);
+    reply(&mut run, "green", GREEN);
+    suite(&mut run, "test_green", 0);
+    assert!(!prompt(&run).contains(diagnostic));
+    reply(&mut run, "refactor", REFACTORED);
+    suite(&mut run, "test_refactor", 0);
+    assert_eq!(run.pending()[0].invoke_id, "pull_request");
+    assert!(prompt(&run).contains("Clippy"));
+}
+
+#[test]
 fn shell_launch_errors_and_missing_exit_codes_stop_the_run() {
     for mut run in [start(), implemented(), refactored(REFACTORED)] {
         let id = run.pending()[0].id.clone();
@@ -338,8 +380,19 @@ fn repeated_failure_or_incomplete_verification_stops_before_publication() {
         }
         suite(&mut run, check, 100);
         reply(&mut run, agent, report);
-        suite(&mut run, check, 101);
-        assert_eq!(run.pending()[0].src, "bruk.fail");
+        finish(
+            &mut run,
+            check,
+            json!({"exit_code":101,"stdout":"pnpm lint","stderr":"lint still failing"}),
+        );
+        let failure = &run.pending()[0];
+        assert_eq!(failure.src, "bruk.fail");
+        assert!(
+            failure.input["message"]
+                .as_str()
+                .unwrap()
+                .contains("pnpm lint\nlint still failing")
+        );
     }
 }
 
