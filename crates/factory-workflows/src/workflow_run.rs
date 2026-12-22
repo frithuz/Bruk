@@ -1,7 +1,8 @@
 //! Live workflow run domain model, step transcripts, diffs, and mocked fixtures.
 
 use factory_types::{
-    GateChoice, SubagentRun, SubagentStatus, SubagentWait, cents_to_micros, format_cost_micros,
+    AgentQuestion, GateChoice, SubagentRun, SubagentStatus, SubagentWait, cents_to_micros,
+    format_cost_micros,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -344,6 +345,17 @@ pub struct RunStepDetail {
     /// For a step the run skipped (BRUK-173): where the branch is that took another case.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_by: Option<NodePath>,
+    /// The question round the step's agent waits on (BRUK-911), so the run's chat area can
+    /// answer it as the Inbox does. Saved with the run, so it comes back after a restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question_round: Option<QuestionRound>,
+}
+
+/// A round of questions a conversational agent asked, by the id its answers are sent to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRound {
+    pub id: String,
+    pub questions: Vec<AgentQuestion>,
 }
 
 impl RunStepDetail {
@@ -790,6 +802,7 @@ impl WorkflowRunViewData {
                 gate_id: None,
                 gate_choices: Vec::new(),
                 skipped_by: None,
+                question_round: None,
             },
             RunStepDetail {
                 number: 2,
@@ -854,6 +867,7 @@ impl WorkflowRunViewData {
                 gate_id: None,
                 gate_choices: Vec::new(),
                 skipped_by: None,
+                question_round: None,
             },
             RunStepDetail {
                 number: 3,
@@ -986,6 +1000,7 @@ impl WorkflowRunViewData {
                 gate_id: None,
                 gate_choices: Vec::new(),
                 skipped_by: None,
+                question_round: None,
             },
             RunStepDetail {
                 number: 4,
@@ -1040,6 +1055,7 @@ impl WorkflowRunViewData {
                 gate_id: None,
                 gate_choices: Vec::new(),
                 skipped_by: None,
+                question_round: None,
             },
             RunStepDetail {
                 number: 5,
@@ -1091,6 +1107,7 @@ impl WorkflowRunViewData {
                 gate_id: None,
                 gate_choices: Vec::new(),
                 skipped_by: None,
+                question_round: None,
             },
         ];
 

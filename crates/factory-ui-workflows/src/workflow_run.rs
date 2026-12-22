@@ -11,8 +11,8 @@ use factory_ui_common::diff::diff_file_card;
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_ui_common::split::with_inspector;
 use factory_workflows::{
-    NodePath, RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus, StepTranscriptEntry,
-    TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
+    NodePath, QuestionRound, RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus,
+    StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
     workflow_run::StepSubagentRun,
 };
 use nsh_base::{SelectItem, SelectValue};
@@ -91,6 +91,11 @@ pub fn workflow_run_view() -> impl IntoElement {
                     )),
             ),
         )
+        // The questions the run's agents wait on, answered here as in the Inbox (BRUK-911).
+        .child(when(
+            || !store::active_workflow_run().is_empty(),
+            question_rounds_bar,
+        ))
         .child(when(
             // A run held before a step has no step to steer.
             || {
@@ -2530,6 +2535,133 @@ fn diff_tab_body(run: &RunDiffs, collapsed_files: Signal<BTreeSet<String>>) -> A
     }
 
     list.into_element()
+}
+
+// --- Agent Questions --------------------------------------------------------------------
+
+/// The question rounds the run's agents wait on (BRUK-911), answered here as in the Inbox: the
+/// drafts and the sending are the round's, so either view sends them once and both stop asking.
+fn question_rounds_bar() -> impl IntoElement {
+    // Read in place: copying the whole run view on every runner event isn't needed for this.
+    let rounds = computed(store::workflow_run_question_rounds);
+    view()
+        .px(px(22.0))
+        .pt(px(8.0))
+        .gap(px(10.0))
+        .child(dynamic(move || {
+            let mut list = view().gap(px(10.0));
+            for (title, round) in rounds.get() {
+                list = list.child(question_round_card(&title, &round));
+            }
+            list.into_element()
+        }))
+}
+
+fn question_round_card(title: &str, round: &QuestionRound) -> impl IntoElement {
+    let id = round.id.clone();
+    let sending = computed(move || store::sending_answers(&id));
+    let mut card = view()
+        .test_id("wf-run-questions")
+        .p(px(12.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::callout_amber_border())
+        .bg(palette::callout_amber_bg())
+        .gap(px(10.0))
+        .child(
+            text(format!("{title} · Waiting for answers"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::attempt_banner_text()),
+        );
+    for (index, item) in round.questions.iter().enumerate() {
+        let mut entry = view().gap(px(6.0)).child(
+            text(format!("{}. {}", index + 1, item.question))
+                .shrink_and_wrap()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        );
+        if !item.options.is_empty() {
+            let mut choices = view().flex_row().flex_wrap().gap(px(6.0));
+            for (option, label) in item.options.iter().enumerate() {
+                let id = round.id.clone();
+                let answer = label.clone();
+                choices = choices.child(
+                    button()
+                        .test_id(&format!("wf-run-suggestion-{index}-{option}"))
+                        .disabled(sending)
+                        .accessibility_label(label.clone())
+                        .on_press(move || store::set_answer_draft(&id, index, answer.clone()))
+                        .max_w(relative(1.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(palette::border_color())
+                        .bg(palette::control_bg())
+                        .hover(|s| s.bg(palette::subtle_surface_bg()))
+                        .child(
+                            text(label.clone())
+                                .shrink_and_wrap()
+                                .text_size(px(12.5))
+                                .text_color(palette::text_primary()),
+                        ),
+                );
+            }
+            entry = entry.child(choices);
+        }
+        let read = round.id.clone();
+        let write = read.clone();
+        card = card.child(
+            entry.child(
+                input(format!("Answer to {}", item.question))
+                    .test_id(&format!("wf-run-answer-{index}"))
+                    .readonly(sending)
+                    .placeholder("Type your answer…")
+                    .value(move || store::answer_draft(&read, index))
+                    .on_change(move |value: &str| {
+                        store::set_answer_draft(&write, index, value.into())
+                    })
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(palette::field_border())
+                    .bg(palette::control_bg())
+                    .text_size(px(12.5))
+                    .text_color(palette::text_primary()),
+            ),
+        );
+    }
+    let count = round.questions.len();
+    let check = round.id.clone();
+    let send = round.id.clone();
+    card.child(
+        view().flex_row().child(
+            button()
+                .test_id("wf-run-send-answers")
+                .accessibility_label("Send Answers")
+                .disabled(move || {
+                    sending.get()
+                        || (0..count)
+                            .any(|index| store::answer_draft(&check, index).trim().is_empty())
+                })
+                .on_press(move || store::send_answers(&send))
+                .px(px(14.0))
+                .py(px(6.5))
+                .rounded(px(7.0))
+                .bg(palette::nav_active_bg())
+                .active(|s| s.opacity(0.85))
+                .disabled_style(|s| s.opacity(0.5))
+                .child(
+                    text("Send Answers")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::nav_active_fg()),
+                ),
+        ),
+    )
 }
 
 // --- Docked Steering Composer -----------------------------------------------------------

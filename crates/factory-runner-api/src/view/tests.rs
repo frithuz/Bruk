@@ -510,3 +510,143 @@ fn pausing_tracks_both_lanes_until_the_saved_end_and_resume_acknowledgements() {
     assert_eq!(view.usage.tokens, 12);
     assert!(view.steps.iter().all(|step| step.status == Step::Done));
 }
+
+fn questions_requested(id: &str, questions: &[(&str, &[&str])]) -> RunnerEvent {
+    RunnerEvent::QuestionsRequested {
+        id: id.to_owned(),
+        step_index: 0,
+        node_path: path("plan"),
+        step_title: "Plan".to_owned(),
+        provider: AgentProviderId::from_static("claude"),
+        questions: questions
+            .iter()
+            .map(|(question, options)| factory_types::AgentQuestion {
+                question: (*question).to_owned(),
+                options: options.iter().map(|option| (*option).to_owned()).collect(),
+            })
+            .collect(),
+        usage: factory_workflows::RunUsage::default(),
+        elapsed_ms: 1_000,
+    }
+}
+
+fn conversation_view() -> WorkflowRunViewData {
+    let mut view = WorkflowRunViewData::starting("project", "workflow", 4);
+    view.steps.push(RunStepDetail {
+        title: "Plan".into(),
+        node_path: path("plan"),
+        status: factory_workflows::RunStepStatus::Running,
+        ..Default::default()
+    });
+    view
+}
+
+/// What the run view keeps of its steps, as the run's chat area reads it and as it is saved.
+fn step_text(view: &WorkflowRunViewData) -> String {
+    serde_json::to_string(&view.steps[0]).expect("a step serializes")
+}
+
+/// The open run's chat area shows the round the agent waits on (BRUK-911): which round it is, so
+/// an answer from there reaches that round, each question and each suggested option. Once the
+/// answers are saved the step leaves the wait, and a follow-up round shows there too.
+#[test]
+fn the_run_view_shows_each_question_round_with_its_options_and_follow_ups() {
+    use factory_workflows::RunStepStatus as Step;
+    let mut view = conversation_view();
+    apply_runner_event_to_view_data(
+        &mut view,
+        &questions_requested(
+            "round-first-911",
+            &[
+                (
+                    "Which database should the cache use?",
+                    &["Postgres-911", "SQLite-911"],
+                ),
+                ("Who reviews the migration?", &[]),
+            ],
+        ),
+    );
+    assert_eq!(view.steps[0].status, Step::WaitingForAnswers);
+    let shown = step_text(&view);
+    for expected in [
+        "round-first-911",
+        "Which database should the cache use?",
+        "Postgres-911",
+        "SQLite-911",
+        "Who reviews the migration?",
+    ] {
+        assert!(
+            shown.contains(expected),
+            "the run view should show {expected:?} of the pending round, but its step was {shown}"
+        );
+    }
+
+    apply_runner_event_to_view_data(
+        &mut view,
+        &RunnerEvent::AnswersSaved {
+            id: "round-first-911".to_owned(),
+            step_index: 0,
+            node_path: path("plan"),
+        },
+    );
+    assert_ne!(view.steps[0].status, Step::WaitingForAnswers);
+
+    apply_runner_event_to_view_data(
+        &mut view,
+        &questions_requested(
+            "round-follow-up-911",
+            &[(
+                "Should the old cache be dropped?",
+                &["Drop-911", "Keep-911"],
+            )],
+        ),
+    );
+    assert_eq!(view.steps[0].status, Step::WaitingForAnswers);
+    let shown = step_text(&view);
+    for expected in [
+        "round-follow-up-911",
+        "Should the old cache be dropped?",
+        "Drop-911",
+        "Keep-911",
+    ] {
+        assert!(
+            shown.contains(expected),
+            "the run view should show {expected:?} of the follow-up round, but its step was {shown}"
+        );
+    }
+}
+
+/// A run saved while it waits for answers comes back after a restart with the round still in its
+/// run view (BRUK-911), as it comes back in the Inbox.
+#[test]
+fn a_pending_question_round_comes_back_with_the_saved_run_view() {
+    let mut view = conversation_view();
+    apply_runner_event_to_view_data(
+        &mut view,
+        &questions_requested(
+            "round-saved-911",
+            &[(
+                "Which branch should it target?",
+                &["main-911", "release-911"],
+            )],
+        ),
+    );
+    let saved = serde_json::to_string(&view).expect("the view saves");
+    let restored: WorkflowRunViewData = serde_json::from_str(&saved).expect("the view loads");
+    assert_eq!(
+        restored.steps[0].status,
+        factory_workflows::RunStepStatus::WaitingForAnswers
+    );
+    let shown = step_text(&restored);
+    for expected in [
+        "round-saved-911",
+        "Which branch should it target?",
+        "main-911",
+        "release-911",
+    ] {
+        assert!(
+            shown.contains(expected),
+            "the restored run view should show {expected:?} of the pending round, but its step was {shown}"
+        );
+    }
+}
