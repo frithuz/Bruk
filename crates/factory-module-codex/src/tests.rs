@@ -18,7 +18,10 @@ use factory_module_api::{
         McpServerTransport, PromptRequest, SandboxMode, SessionStartRequest, SignInRequest,
         ToolPolicy,
     },
-    services::{ProcessEnvMode, SessionEnvToken},
+    services::{
+        PipedProcess, ProcessEnvMode, ProcessError, ProcessExit, ProcessOutput, ProcessService,
+        ProcessSpec, SessionEnvToken,
+    },
     settings::{FieldKind, SelectChoice, SettingsSchema},
     testing::{RecordingSessionCallbacks, TestHost},
 };
@@ -2254,4 +2257,369 @@ fn browser_port_contention_and_cancellation_leave_other_methods_available() {
     assert!(
         matches!(status.auth, AuthStatus::SignedIn{method_id:Some(method), ..} if method == login::API_KEY)
     );
+}
+
+/// BRUK-912: the user's Node.js, behind `<bin>/node`, for Codex's launches. Probes of
+/// `<bin>/node` report the build it runs now (`execPath`): the link's target, or `shim_runs` for
+/// a version manager's shim. A build in `broken` aborts as soon as it starts (signal 6, a missing
+/// library), whether probed or launched; everything else goes to the fake Codex.
+#[derive(Clone)]
+struct UserNode {
+    fake: FakeAcpAgent,
+    found_at: PathBuf,
+    state: Arc<std::sync::Mutex<UserNodeState>>,
+}
+
+#[derive(Default)]
+struct UserNodeState {
+    shim_runs: Option<PathBuf>,
+    broken: Vec<PathBuf>,
+    probes: usize,
+    launched: Vec<PathBuf>,
+}
+
+const DYLD: &str =
+    "dyld[4242]: Library not loaded: /opt/homebrew/opt/simdutf/lib/libsimdutf.39.dylib";
+
+impl UserNode {
+    fn state(&self) -> std::sync::MutexGuard<'_, UserNodeState> {
+        self.state.lock().unwrap()
+    }
+
+    fn runs_now(&self) -> PathBuf {
+        let shim_runs = self.state().shim_runs.clone();
+        shim_runs.unwrap_or_else(|| fs::canonicalize(&self.found_at).unwrap())
+    }
+
+    fn is_broken(&self, program: &Path) -> bool {
+        let program = fs::canonicalize(program).unwrap_or_else(|_| program.to_owned());
+        self.state().broken.contains(&program)
+    }
+
+    fn break_build(&self, build: &Path) {
+        self.state().broken.push(fs::canonicalize(build).unwrap());
+    }
+
+    fn probes(&self) -> usize {
+        self.state().probes
+    }
+
+    /// The programs Codex was started with, in order.
+    fn launched(&self) -> Vec<PathBuf> {
+        self.state().launched.clone()
+    }
+}
+
+impl ProcessService for UserNode {
+    fn run(&self, spec: ProcessSpec, cancel: &CancelToken) -> Result<ProcessOutput, ProcessError> {
+        if spec.program != self.found_at || spec.args.first().map(String::as_str) != Some("-e") {
+            return self.fake.run(spec, cancel);
+        }
+        self.state().probes += 1;
+        let runs = self.runs_now();
+        if self.is_broken(&runs) {
+            return Ok(ProcessOutput::new(ProcessExit::killed(6), "", DYLD));
+        }
+        Ok(ProcessOutput::ok(format!(
+            "\n__BRUK_NODE__{}\n",
+            json!({ "version": "v26.15.1", "execPath": runs })
+        )))
+    }
+
+    fn spawn_piped(
+        &self,
+        spec: ProcessSpec,
+        cancel: &CancelToken,
+    ) -> Result<Box<dyn PipedProcess>, ProcessError> {
+        self.spawn_piped_with_exit(spec, cancel, Box::new(|_, _| {}))
+    }
+
+    fn spawn_piped_with_exit(
+        &self,
+        spec: ProcessSpec,
+        cancel: &CancelToken,
+        report: Box<dyn FnOnce(u32, Option<ProcessExit>) + Send>,
+    ) -> Result<Box<dyn PipedProcess>, ProcessError> {
+        let program = fs::canonicalize(&spec.program).unwrap_or_else(|_| spec.program.clone());
+        self.state().launched.push(program.clone());
+        if self.is_broken(&program) {
+            let exit = ProcessExit::killed(6);
+            report(9001, Some(exit));
+            return Ok(Box::new(AbortedAtStart {
+                stderr: std::sync::Mutex::new(Some(format!("{DYLD}\n"))),
+            }));
+        }
+        self.fake.spawn_piped_with_exit(spec, cancel, report)
+    }
+
+    fn login_shell_path(&self) -> Result<Vec<PathBuf>, ProcessError> {
+        Ok(vec![self.found_at.parent().unwrap().to_owned()])
+    }
+}
+
+/// A Node.js that aborted before it read anything: stdin's reader gone (writes fail with a broken
+/// pipe, as they do to a dead process), stdout closed, the loader's complaint on stderr.
+struct AbortedAtStart {
+    stderr: std::sync::Mutex<Option<String>>,
+}
+
+impl PipedProcess for AbortedAtStart {
+    fn pid(&self) -> u32 {
+        9001
+    }
+
+    fn take_stdin(&self) -> Option<Box<dyn std::io::Write + Send>> {
+        let (reader, writer) = std::io::pipe().ok()?;
+        drop(reader);
+        Some(Box::new(writer))
+    }
+
+    fn take_stdout(&self) -> Option<Box<dyn std::io::Read + Send>> {
+        Some(Box::new(std::io::empty()))
+    }
+
+    fn take_stderr(&self) -> Option<Box<dyn std::io::Read + Send>> {
+        self.stderr
+            .lock()
+            .unwrap()
+            .take()
+            .map(|text| Box::new(std::io::Cursor::new(text)) as Box<dyn std::io::Read + Send>)
+    }
+
+    fn wait(&self) -> Result<ProcessExit, ProcessError> {
+        Ok(ProcessExit::killed(6))
+    }
+
+    fn try_wait(&self) -> Result<Option<ProcessExit>, ProcessError> {
+        Ok(Some(ProcessExit::killed(6)))
+    }
+
+    fn terminate(&self) -> Result<(), ProcessError> {
+        Ok(())
+    }
+}
+
+/// [`Fixture`], with Codex running on the user's Node.js found at `<dir>/bin/node`
+/// ([`UserNode`]), searched for only on the login shell's `PATH`.
+struct UserNodeFixture {
+    f: Fixture,
+    ctx: ModuleContext,
+    agent: CodexAgent,
+    node: UserNode,
+    root: PathBuf,
+}
+
+impl UserNodeFixture {
+    /// `found_at` is made by `make`, given the folder for `bin/node`.
+    fn new(make: impl FnOnce(&Path, &Path)) -> Self {
+        let f = Fixture::new();
+        let root = fs::canonicalize(f._dir.path()).unwrap().join("user-node");
+        let found_at = root.join("bin/node");
+        make(&root, &found_at);
+        let node = UserNode {
+            fake: f.fake.clone(),
+            found_at,
+            state: Arc::default(),
+        };
+        let ctx = ModuleContext::new(
+            f.ctx.module_id().clone(),
+            f.ctx.host().clone(),
+            f.ctx
+                .services()
+                .clone()
+                .with_process(Arc::new(node.clone())),
+        );
+        let agent = CodexAgent {
+            installer: factory_acp::install::NpmAgentInstaller::new(
+                factory_acp::install::NpmAgentSpec::new(crate::REGISTRY_ID, "Codex")
+                    .with_component("Codex", "@openai/codex"),
+                Arc::new(factory_acp::registry::RegistryClient::new()),
+                Arc::new(factory_acp::toolchain::Toolchain::with_search(
+                    factory_acp::toolchain::SearchConfig::login_shell_only(),
+                )),
+            ),
+            user_auth_files: Some(vec![f.user_file.clone()]),
+        };
+        Self {
+            f,
+            ctx,
+            agent,
+            node,
+            root,
+        }
+    }
+
+    fn build(&self, name: &str) -> PathBuf {
+        self.root.join(name).join("bin/node")
+    }
+
+    fn open_and_close(&self) -> Result<(), AgentError> {
+        self.agent
+            .open_session(
+                &self.ctx,
+                self.f.request(),
+                Arc::new(RecordingSessionCallbacks::new()),
+                &CancelToken::new(),
+            )?
+            .close()
+    }
+
+    fn opens(&self) -> usize {
+        self.f.fake.received("session/new").len()
+    }
+}
+
+#[cfg(unix)]
+fn put_build(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, b"\xcf\xfa\xed\xfe native").unwrap();
+}
+
+#[cfg(unix)]
+fn relink(target: &Path, link: &Path) {
+    if fs::symlink_metadata(link).is_ok() {
+        fs::remove_file(link).unwrap();
+    }
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// Homebrew relinks `bin/node` to a rebuild of the same version while Bruk is open, leaving the
+/// old build, which can no longer load its libraries. The next launch uses the rebuild, without
+/// a restart or Re-detect, and without first starting the old build.
+#[cfg(unix)]
+#[test]
+fn codex_runs_on_the_build_a_relinked_node_points_at_now() {
+    let t = UserNodeFixture::new(|root, found_at| {
+        put_build(&root.join("Cellar/26.15.1/bin/node"));
+        put_build(&root.join("Cellar/26.15.1_1/bin/node"));
+        relink(&root.join("Cellar/26.15.1/bin/node"), found_at);
+    });
+    let old = t.build("Cellar/26.15.1");
+    let new = t.build("Cellar/26.15.1_1");
+
+    // A healthy install: found once, started once a launch.
+    t.open_and_close().unwrap();
+    t.open_and_close().unwrap();
+    assert_eq!(t.node.launched(), [old.clone(), old.clone()]);
+    assert_eq!(t.node.probes(), 1);
+    assert_eq!(t.opens(), 2);
+
+    relink(&new, &t.node.found_at);
+    t.node.break_build(&old);
+    assert!(old.is_file());
+
+    let opened = t.open_and_close();
+    assert!(
+        opened.is_ok(),
+        "the next launch should use the rebuild: {opened:?}"
+    );
+    assert_eq!(
+        t.node.launched()[2..],
+        [new.clone()],
+        "the relinked build runs, and the old one isn't started"
+    );
+    assert_eq!(t.node.probes(), 2, "looked for once more");
+    assert_eq!(t.opens(), 3);
+
+    // From then on, the rebuild, without looking again.
+    t.open_and_close().unwrap();
+    assert_eq!(t.node.launched()[3..], [new]);
+    assert_eq!(t.node.probes(), 2);
+}
+
+/// A version manager's shim (Volta's, a binary linked as `bin/node`) runs another build than the
+/// one Bruk found, and that one can't start. Bruk doesn't ask the shim on every launch; when the
+/// cached build aborts before Codex initializes, it looks once more and starts Codex once more on
+/// the working build the shim runs now.
+#[cfg(unix)]
+#[test]
+fn a_node_that_cant_start_is_looked_for_again_and_replaced_once() {
+    let t = UserNodeFixture::new(|root, found_at| {
+        put_build(&root.join("volta/bin/volta-shim"));
+        put_build(&root.join("tools/26.15.1/bin/node"));
+        put_build(&root.join("tools/26.15.1_1/bin/node"));
+        relink(&root.join("volta/bin/volta-shim"), found_at);
+    });
+    let old = t.build("tools/26.15.1");
+    let new = t.build("tools/26.15.1_1");
+    t.node.state().shim_runs = Some(old.clone());
+
+    // A healthy install: the shim is asked once, though it isn't the build it runs.
+    t.open_and_close().unwrap();
+    t.open_and_close().unwrap();
+    assert_eq!(t.node.launched(), [old.clone(), old.clone()]);
+    assert_eq!(t.node.probes(), 1);
+    assert_eq!(t.opens(), 2);
+    let initialized = t.f.fake.received("initialize").len();
+
+    // The shim moves to a rebuild; the old build stays, and aborts when started.
+    t.node.state().shim_runs = Some(new.clone());
+    t.node.break_build(&old);
+
+    let opened = t.open_and_close();
+    assert!(
+        opened.is_ok(),
+        "a cached Node.js that can't start should be replaced: {opened:?}"
+    );
+    assert_eq!(
+        t.node.launched()[2..],
+        [old.clone(), new.clone()],
+        "one failed start, then one on the working build"
+    );
+    assert_eq!(t.node.probes(), 2, "looked for exactly once more");
+    assert_eq!(t.f.fake.received("initialize").len(), initialized + 1);
+    assert_eq!(t.opens(), 3, "one session, on the rebuild");
+
+    // The rebuild is remembered.
+    t.open_and_close().unwrap();
+    assert_eq!(t.node.launched()[4..], [new]);
+    assert_eq!(t.node.probes(), 2);
+}
+
+/// The build `bin/node` points at can't start any more, and nothing replaces it: Bruk looks once,
+/// doesn't start Codex again, and says which Node.js failed and what to do.
+#[cfg(unix)]
+#[test]
+fn a_node_that_cant_start_with_no_working_replacement_fails_once_saying_what_to_do() {
+    let t = UserNodeFixture::new(|root, found_at| {
+        put_build(&root.join("Cellar/26.15.1/bin/node"));
+        put_build(&root.join("Cellar/26.15.1_1/bin/node"));
+        relink(&root.join("Cellar/26.15.1/bin/node"), found_at);
+    });
+    let old = t.build("Cellar/26.15.1");
+    // Only the user's Node.js: Bruk's copy isn't downloaded.
+    fs::remove_dir_all(
+        t.ctx
+            .storage()
+            .data_dir()
+            .unwrap()
+            .join(factory_acp::toolchain::RUNTIMES_DIR)
+            .join("node"),
+    )
+    .unwrap();
+
+    t.open_and_close().unwrap();
+    assert_eq!(t.node.launched(), [old.clone()]);
+    assert_eq!(t.node.probes(), 1);
+
+    t.node.break_build(&old);
+
+    let err = t.open_and_close().unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains(&old.display().to_string()),
+        "the error should name the Node.js that failed: {message}"
+    );
+    assert!(
+        message.contains("Re-detect"),
+        "the error should say what to do: {message}"
+    );
+    assert_eq!(
+        t.node.launched()[1..],
+        [old],
+        "started once, and not again without a working replacement"
+    );
+    assert_eq!(t.node.probes(), 2, "looked for exactly once more");
+    assert_eq!(t.opens(), 1, "no session was opened");
 }

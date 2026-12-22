@@ -64,7 +64,7 @@ pub use auth::{
     AcpAccount, AcpAuthMethod, AcpAuthState, AcpAuthStatus, SignInOptions, TerminalAuthCommand,
     UrlOpening, find_urls, run_terminal_auth, url_events,
 };
-pub use connection::{AcpConnection, AgentInfo};
+pub use connection::{AcpConnection, AgentInfo, StartFailure};
 pub use content::file_uri;
 pub use error::{RpcError, classify};
 use factory_module_api::HostInfo;

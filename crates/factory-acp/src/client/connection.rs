@@ -552,6 +552,42 @@ impl std::fmt::Debug for AcpConnection {
     }
 }
 
+/// Why [`AcpConnection::spawn_or_exit`] failed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct StartFailure {
+    pub error: AgentError,
+    /// How the agent's process ended, when it ended by itself, unsuccessfully, before the
+    /// connection initialized.
+    pub exited: Option<ProcessExit>,
+}
+
+impl From<AgentError> for StartFailure {
+    fn from(error: AgentError) -> Self {
+        Self {
+            error,
+            exited: None,
+        }
+    }
+}
+
+/// How `process` ended, if it ended unsuccessfully. A process whose pipes have just failed can
+/// take a moment to be reaped, so this waits up to half a second for one that's still running.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "polls for the agent's exit for up to half a second: the process service has no wait that gives up"
+)]
+fn exited_by_itself(process: &dyn PipedProcess) -> Option<ProcessExit> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match process.try_wait() {
+            Ok(Some(exit)) => return (!exit.success()).then_some(exit),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => return None,
+        }
+    }
+}
+
 impl AcpConnection {
     /// Starts the agent with `spec` and initializes the connection.
     ///
@@ -565,6 +601,18 @@ impl AcpConnection {
         adapter: Arc<dyn AcpAdapter>,
         cancel: &CancelToken,
     ) -> Result<Arc<Self>, AgentError> {
+        Self::spawn_or_exit(ctx, spec, options, adapter, cancel).map_err(|failed| failed.error)
+    }
+
+    /// [`Self::spawn`], saying when it failed because the agent's process ended by itself, unsuccessfully,
+    /// before the connection initialized: it couldn't start (a runtime missing its libraries).
+    pub fn spawn_or_exit(
+        ctx: &ModuleContext,
+        spec: ProcessSpec,
+        options: ClientOptions,
+        adapter: Arc<dyn AcpAdapter>,
+        cancel: &CancelToken,
+    ) -> Result<Arc<Self>, StartFailure> {
         let label = adapter.label().to_owned();
         let shared = Arc::new(Shared {
             label: label.clone(),
@@ -575,7 +623,7 @@ impl AcpConnection {
             auth_changed: Condvar::new(),
         });
         if cancel.is_cancelled() {
-            return Err(AgentError::Cancelled);
+            return Err(AgentError::Cancelled.into());
         }
         let process_token = CancelToken::new();
         let _startup = ctx.log().agent_startup();
@@ -601,9 +649,10 @@ impl AcpConnection {
                     &format!("acp.agent.exited agent={agent} pid={pid} code={code} signal={signal} expected={expected}"));
             })
         };
-        let process =
-            ctx.process()
-                .spawn_piped_with_exit(spec.clone(), &process_token, report_exit)?;
+        let process = ctx
+            .process()
+            .spawn_piped_with_exit(spec.clone(), &process_token, report_exit)
+            .map_err(AgentError::from)?;
         ctx.log().info(
             LOG_TARGET,
             &format!("acp.agent.spawned agent={label} pid={}", process.pid()),
@@ -637,11 +686,15 @@ impl AcpConnection {
         let (lines, stderr) = match started {
             Ok(started) => started,
             Err(err) => {
+                let exited = exited_by_itself(&*process);
                 let _ = process.terminate();
                 process_token.cancel();
-                return Err(AgentError::ProcessFailed {
-                    message: format!("couldn't talk to {label}: {err}"),
-                    exit_code: None,
+                return Err(StartFailure {
+                    error: AgentError::ProcessFailed {
+                        message: format!("couldn't talk to {label}: {err}"),
+                        exit_code: None,
+                    },
+                    exited,
                 });
             }
         };
@@ -699,18 +752,23 @@ impl AcpConnection {
                 process_token.cancel();
                 return Err(AgentError::other(format!(
                     "couldn't start the thread for {label}: {err}"
-                )));
+                ))
+                .into());
             }
         };
         let cx = match cx_rx.recv_timeout(CONNECT_TIMEOUT) {
             Ok(cx) => cx,
             Err(_) => {
+                let exited = exited_by_itself(&*process);
                 let _ = process.terminate();
                 process_token.cancel();
                 let reason = lock(&ended.reason).clone().unwrap_or_default();
-                return Err(AgentError::ProcessFailed {
-                    message: format!("couldn't connect to {label}: {reason}"),
-                    exit_code: None,
+                return Err(StartFailure {
+                    error: AgentError::ProcessFailed {
+                        message: format!("couldn't connect to {label}: {reason}"),
+                        exit_code: None,
+                    },
+                    exited,
                 });
             }
         };
@@ -740,8 +798,13 @@ impl AcpConnection {
                         err.kind()
                     ),
                 );
+                // Before shutting down, which closes its stdin and so ends a healthy agent too.
+                let exited = match err {
+                    AgentError::Cancelled | AgentError::Timeout { .. } => None,
+                    _ => exited_by_itself(&*connection.process),
+                };
                 connection.shutdown();
-                return Err(err);
+                return Err(StartFailure { error: err, exited });
             }
         };
         connection.info = AgentInfo::from_initialize(raw);
@@ -764,7 +827,8 @@ impl AcpConnection {
             return Err(AgentError::protocol(format!(
                 "{} chose ACP protocol version {version}, and Bruk speaks version 1",
                 connection.shared.label
-            )));
+            ))
+            .into());
         }
         Ok(Arc::new(connection))
     }

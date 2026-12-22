@@ -6,8 +6,8 @@ use std::{
 
 use factory_acp::{
     choices::SessionChoices,
-    client::{AcpConnection, ClientOptions, SessionOptions},
-    install::{NpmAgentInstaller, NpmAgentSpec, package_version},
+    client::{AcpConnection, ClientOptions, SessionOptions, StartFailure},
+    install::{AgentLaunch, NpmAgentInstaller, NpmAgentSpec, package_version},
     registry::RegistryClient,
     sign_in::codex as login,
     toolchain::Toolchain,
@@ -20,6 +20,7 @@ use factory_module_api::{
         InstallStatus, LoginOwnership, PromptCapabilities, SandboxMode, SessionStartRequest,
         SignInRequest,
     },
+    services::ProcessSpec,
     settings::{Notice, NoticeTone, SettingActionOutcome, SettingsMap, SettingsSchema},
 };
 
@@ -201,6 +202,51 @@ impl CodexAgent {
             None => RepositoryConfig::default(),
         };
         let launch = self.installer.launch(ctx)?;
+        let node = launch.program.clone();
+        let bruks_copy = launch.runtime_lease.is_some();
+        let start = |launch| -> Result<_, StartFailure> {
+            let (spec, options, adapter) = self.prepare(
+                ctx,
+                home,
+                request,
+                &repository,
+                failures.clone(),
+                callbacks,
+                launch,
+            )?;
+            AcpConnection::spawn_or_exit(ctx, spec, options, Arc::new(adapter), cancel)
+        };
+        match start(launch) {
+            Ok(conn) => Ok(conn),
+            // Node.js couldn't start (Homebrew left a build whose libraries it replaced, BRUK-912):
+            // once, before any session, on another Node.js that works, if there is one.
+            Err(StartFailure {
+                error,
+                exited: Some(_),
+                ..
+            }) => {
+                let launch = self
+                    .installer
+                    .relaunch_after_failed_start(ctx, &node, bruks_copy, error, cancel)?;
+                start(launch).map_err(|failed| failed.error)
+            }
+            Err(failed) => Err(failed.error),
+        }
+    }
+
+    /// What [`Self::connect_with`] starts Codex with on `launch`: its process, client options
+    /// and adapter.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &self,
+        ctx: &ModuleContext,
+        home: &LockedHome,
+        request: Option<&SessionStartRequest>,
+        repository: &RepositoryConfig,
+        failures: TurnFailures,
+        callbacks: Option<&dyn AgentSessionCallbacks>,
+        launch: AgentLaunch,
+    ) -> Result<(ProcessSpec, ClientOptions, CodexAdapter), AgentError> {
         let runtime = package_version(
             &launch.install_dir,
             "@agentclientprotocol/codex-acp",
@@ -224,7 +270,7 @@ impl CodexAgent {
         let spec = home.process(
             launch.process_spec(),
             request,
-            &repository,
+            repository,
             temp_dir.as_ref(),
             native.as_ref(),
         )?;
@@ -242,19 +288,14 @@ impl CodexAgent {
                 .map(|target| (home.path.clone(), target)),
             _ => None,
         };
-        AcpConnection::spawn(
-            ctx,
-            spec,
-            options,
-            Arc::new(CodexAdapter {
-                _launch: launch,
-                temp_dir,
-                linked,
-                failures,
-                moved_servers: repository.moved_names(),
-            }),
-            cancel,
-        )
+        let adapter = CodexAdapter {
+            _launch: launch,
+            temp_dir,
+            linked,
+            failures,
+            moved_servers: repository.moved_names(),
+        };
+        Ok((spec, options, adapter))
     }
 
     fn methods(&self, conn: &AcpConnection, user_file: Option<&Path>) -> Vec<AuthMethod> {

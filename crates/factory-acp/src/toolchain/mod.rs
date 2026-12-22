@@ -266,13 +266,14 @@ impl Toolchain {
     }
 
     /// [`Toolchain::detect`], looking again if a copy it found has gone (uninstalled, or
-    /// upgraded into another folder).
+    /// upgraded into another folder) or the link it was found through points elsewhere now
+    /// (Homebrew relinked it to another build, leaving the old one).
     fn current_detection(&self, ctx: &ModuleContext, cancel: &CancelToken) -> Detection {
         let detection = self.detect(ctx, cancel);
         let gone = [&detection.node, &detection.pnpm]
             .into_iter()
             .flatten()
-            .any(|found| !found.program.is_file());
+            .any(|found| !found.program.is_file() || found.relinked());
         if gone {
             self.redetect(ctx, cancel)
         } else {
