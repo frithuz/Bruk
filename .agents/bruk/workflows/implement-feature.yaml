@@ -462,8 +462,10 @@ states:
       input:
         agent: pull-request
         prompt: |
-          Open the pull request for {{ inputs.issue.key }}. If blocked, explain
-          why and end with BLOCKED. Otherwise reply in plain text without fences.
+          Review the tested changes for {{ inputs.issue.key }} and prepare the
+          request for the publish step. Leave all changes untouched.
+          If blocked, explain why and end with BLOCKED. Otherwise reply in
+          plain text without fences.
           Start with OPEN_PR on its own line. List every changed repository path
           to include, one per line, including both paths for renames. Leave one
           blank line before the title, then one blank line before the body.
