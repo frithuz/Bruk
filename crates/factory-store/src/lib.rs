@@ -307,8 +307,8 @@ pub use runs::view::{
     select_workflow_run_step, set_workflow_run_tab, start_run_step_without_mcp_server,
     start_run_step_without_mcp_servers, steer_workflow_run_step, stop_workflow_run,
     stop_workflow_run_by_id, toggle_pause_workflow_run, toggle_workflow_run_inspector,
-    try_run_step_again, workflow_run_inspector_visible, workflow_run_selected_step,
-    workflow_run_tab, workflow_run_waiting_review_steps,
+    try_run_step_again, workflow_run_inspector_visible, workflow_run_question_rounds,
+    workflow_run_selected_step, workflow_run_tab, workflow_run_waiting_review_steps,
 };
 pub use secret_picks::SettingChange;
 pub use secrets::destinations::{

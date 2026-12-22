@@ -10,7 +10,8 @@ use factory_runner_api::{
 use factory_storage::{PersistedWorkflowRun, WorkflowRunSummary};
 use factory_types::{AgentProviderId, ProjectId};
 use factory_workflows::{
-    RunDetailTab, RunExecutionState, RunHold, RunStatusEvent, RunStepStatus, WorkflowRunViewData,
+    QuestionRound, RunDetailTab, RunExecutionState, RunHold, RunStatusEvent, RunStepStatus,
+    WorkflowRunViewData,
 };
 use nsh_core::prelude::*;
 
@@ -673,6 +674,24 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
         }
     }
     sent
+}
+
+/// The question rounds the run view's steps wait on (BRUK-911), with each step's title, without
+/// copying the run's view.
+pub fn workflow_run_question_rounds() -> Vec<(String, QuestionRound)> {
+    run_views().with(|views| {
+        let Some(run) = views
+            .workflow_runs_detail
+            .get(&views.active_workflow_run_key)
+        else {
+            return Vec::new();
+        };
+        run.steps
+            .iter()
+            .filter(|step| step.status == RunStepStatus::WaitingForAnswers)
+            .filter_map(|step| Some((step.title.clone(), step.question_round.clone()?)))
+            .collect()
+    })
 }
 
 /// The review gates that still need an answer in the run view. A runner can accept an

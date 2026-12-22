@@ -52,7 +52,7 @@ pub use step_context::{
     step_provider_and_model,
 };
 pub use workflow_run::{
-    AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, LaneDiff, RunDetailTab,
+    AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, LaneDiff, QuestionRound, RunDetailTab,
     RunExecutionState, RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo,
     StepIoBinding, StepOutputChip, StepProgressInfo, StepTranscriptEntry, TerminalBadgeTone,
     TerminalLine, ToolStatusTone, WorkflowRunError, WorkflowRunViewData,

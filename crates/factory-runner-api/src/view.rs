@@ -5,8 +5,8 @@ use factory_workflows::{
     node_path::NodePath,
     run_status::RunStatusEvent,
     workflow_run::{
-        RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo, StepOutputChip,
-        StepProgressInfo, WorkflowRunViewData,
+        QuestionRound, RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo,
+        StepOutputChip, StepProgressInfo, WorkflowRunViewData,
     },
 };
 
@@ -150,6 +150,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     gate_id: None,
                     gate_choices: Vec::new(),
                     skipped_by: None,
+                    question_round: None,
                 })
                 .collect();
         }
@@ -192,6 +193,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     gate_id: None,
                     gate_choices: Vec::new(),
                     skipped_by: None,
+                    question_round: None,
                 });
             }
             let step = &mut view.steps[*step_index];
@@ -333,6 +335,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         } => {
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = *status;
+                step.question_round = None;
                 step.duration = Some(format_duration_ms(*duration_ms));
                 step.progress.elapsed = format_duration_ms(*duration_ms);
                 if *tokens_used > 0 {
@@ -399,6 +402,9 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 if *status == RunStepStatus::Stopped {
                     step.gate_choices.clear();
                 }
+                if *status != RunStepStatus::WaitingForAnswers {
+                    step.question_round = None;
+                }
             }
             view.settle_status();
         }
@@ -462,7 +468,9 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             diffs,
         } => view.set_lane_diff(block, block_name, lane, diffs.clone()),
         RunnerEvent::QuestionsRequested {
+            id,
             step_index,
+            questions,
             usage,
             elapsed_ms,
             ..
@@ -473,8 +481,12 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 replace_usage(&mut view.usage, previous, usage);
                 step.next_callout = Some((
                     step.status.label().into(),
-                    "Reply to the agent in the Inbox.".into(),
+                    "Reply to the agent here or in the Inbox.".into(),
                 ));
+                step.question_round = Some(QuestionRound {
+                    id: id.clone(),
+                    questions: questions.clone(),
+                });
                 step.progress.tokens_used = usage.tokens;
                 step.progress.tokens = format!("{} tok", usage.tokens);
                 step.progress.cost_micros = usage.spent_micros;
@@ -484,11 +496,12 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             view.settle_status();
         }
         RunnerEvent::AnswersSaved { step_index, .. } => {
-            if let Some(step) = view.steps.get_mut(*step_index)
-                && step.status == RunStepStatus::WaitingForAnswers
-            {
-                step.status = RunStepStatus::Queued;
-                step.next_callout = None;
+            if let Some(step) = view.steps.get_mut(*step_index) {
+                step.question_round = None;
+                if step.status == RunStepStatus::WaitingForAnswers {
+                    step.status = RunStepStatus::Queued;
+                    step.next_callout = None;
+                }
             }
             view.settle_status();
         }

@@ -158,9 +158,12 @@ pub fn set_answer_draft(id: &str, index: usize, value: String) {
     });
 }
 
+/// Sends the drafts for a pending round, from the Inbox or the run's chat area (BRUK-911),
+/// whatever the Inbox has selected. A round already on its way or no longer pending is ignored,
+/// so the answers reach the agent once.
 pub fn send_answers(id: &str) {
     let Some((run, answers)) = inbox().with_untracked(|s| {
-        if s.inbox_selected_id.as_deref() != Some(id) || s.sending_answers.contains_key(id) {
+        if s.sending_answers.contains_key(id) {
             return None;
         }
         let AttentionRequestBody::Conversation { run_id, .. } = &s.inbox.pending_by_id(id)?.body
@@ -393,5 +396,96 @@ mod tests {
         assert!(!inbox.sending_answers.contains_key("pending"));
         assert_eq!(inbox.sending_answers.len(), 2);
         assert!(inbox.inbox_feedback.unwrap().contains("Send them again"));
+    }
+
+    /// The open run's chat area answers the round it shows (BRUK-911): sending from there goes
+    /// through the Inbox's own send path whether the Inbox has nothing selected or has another
+    /// item selected, and the drafts are the round's, not the Inbox selection's.
+    ///
+    /// The store's unit tests have no task executor (only the app's core can install one), so a
+    /// delivery that reaches the background secret check can't run here. The round's run is
+    /// neither live nor saved, so the send stops at the run lookup, just before that check. That
+    /// shows the send was not ignored for the selection, read the round's drafts and looked up
+    /// its run. The exactly-once checks after the secret check are the runner's and the
+    /// journal's, which have their own tests.
+    #[test]
+    fn the_run_view_sends_a_rounds_answers_whatever_the_inbox_has_selected() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        crate::state::update_app_state(|s| {
+            s.set(crate::tests::state_for(&temp.path().join("factory.db")));
+        });
+        let context = PermissionContext {
+            project_name: "project",
+            workflow_name: "Plan",
+            work: None,
+            run_number: 1,
+            step_title: "Plan",
+            provider: factory_types::AgentProviderId::from_static("claude"),
+        };
+        let question = |text: &str| AgentQuestion {
+            question: text.into(),
+            options: vec!["Friday".into(), "Monday".into()],
+        };
+        let runs = [
+            (
+                "run-911-view-nothing-selected",
+                "round-911-nothing-selected",
+            ),
+            ("run-911-view-other-selected", "round-911-other-selected"),
+        ];
+        inbox().update(|s| {
+            s.file_questions(
+                &context,
+                "run-911-elsewhere",
+                0,
+                "round-911-elsewhere",
+                &[question("Elsewhere?")],
+            );
+            for (run, id) in runs {
+                s.file_questions(&context, run, 0, id, &[question("When should it ship?")]);
+            }
+        });
+        let send = |id: &str| {
+            inbox().update(|s| s.inbox_feedback = None);
+            send_answers(id);
+            inbox().with_untracked(|s| s.inbox_feedback.clone())
+        };
+
+        let selections = [None, Some("round-911-elsewhere".to_owned())];
+        for ((_, id), selected) in runs.into_iter().zip(selections) {
+            inbox().update(|s| s.inbox_selected_id.clone_from(&selected));
+
+            assert_eq!(
+                send(id).as_deref(),
+                Some("Answer every question before sending."),
+                "sending {id} from the run view with no answer, while the Inbox has {selected:?} selected, should check the round's drafts"
+            );
+
+            set_answer_draft(id, 0, "Friday".into());
+            assert_eq!(answer_draft(id, 0), "Friday");
+            let feedback = send(id);
+            assert!(
+                feedback
+                    .as_deref()
+                    .is_some_and(|f| f.contains("no longer waiting")),
+                "sending {id} from the run view, while the Inbox has {selected:?} selected, should deliver its answers to the round's run; Inbox feedback: {feedback:?}"
+            );
+            assert!(
+                !sending_answers(id),
+                "a round whose run can't take answers isn't left sending"
+            );
+            assert_eq!(
+                answer_draft(id, 0),
+                "Friday",
+                "the round keeps its draft to send again"
+            );
+            assert_eq!(
+                inbox().with_untracked(|s| s.inbox_selected_id.clone()),
+                selected,
+                "sending from the run view leaves the Inbox selection alone"
+            );
+        }
     }
 }
